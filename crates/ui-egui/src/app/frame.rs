@@ -89,7 +89,7 @@ impl LightcraftApp {
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }
-        self.renderer.measure_scope = self.ui.scope;
+        self.renderer.measure_scope = self.ui.scopes.front();
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -280,6 +280,7 @@ impl LightcraftApp {
             self.cancel_gestures_for_barrier(batch_in_flight, "a modal prompt appeared");
         }
         panels::library_problem::prepare_ui_pass(self, ctx, batch_in_flight);
+        panels::detail::end_crop_gesture_off_loupe(self);
         let now = self.tick_now();
         // the last pass's time is fine here: this is a UI phase, not a hidden tick
         let t = ctx.input(|i| i.time);

@@ -1036,7 +1036,7 @@ fn find_missing_planned_on_a_worker_matches_the_command() {
     use crate::cmd::missing::{find_candidates, plan_find_missing};
     let (dir, mut s) = renamed_and_ambiguous_scene("missing-worker");
     let folder = dir.join("moved").to_string_lossy().to_string();
-    let candidates = find_candidates(&s.catalog);
+    let candidates = find_candidates(&s);
     let f = folder.clone();
     let plan = std::thread::spawn(move || plan_find_missing(&candidates, &f)).join().unwrap().unwrap();
     assert_eq!((plan.found.len(), plan.missing, plan.ambiguous.len()), (2, 1, 1), "{plan:?}");
@@ -1050,13 +1050,197 @@ fn find_missing_planned_on_a_worker_matches_the_command() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A second copy of A has the name B is missing. With A located elsewhere the
+/// worker can only offer it to B. Undo makes A a contender again (#5539).
+#[test]
+fn find_missing_undo_restores_a_content_claim_before_a_name_only_relink() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let dir = temp_dir("missing-undo-content");
+    let folder = dir.join("found");
+    std::fs::create_dir_all(&folder).unwrap();
+    let bytes = b"original A";
+    let present = dir.join("located.png");
+    std::fs::write(&present, bytes).unwrap();
+    std::fs::copy(&present, folder.join("b.png")).unwrap();
+    let mut s = Session::new();
+    let mut add = |name: &str, hash| {
+        let id = s.catalog.alloc_photo_id();
+        let source = Source::File { path: dir.join(name).to_string_lossy().into_owned() };
+        let mut p = Photo::new(id, source, name, "PNG", 48, 32, CLOCK);
+        p.content_hash = hash;
+        p.file_size = bytes.len() as u64;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let a = add("a.png", Some(lightcraft_preview::hash_bytes(bytes).to_string()));
+    let b = add("b.png", None);
+    s.execute("photo.relink", &json!({"id": a.0, "path": present})).unwrap();
+    let search = |s: &Session| plan_find_missing(&find_candidates(s), &folder.to_string_lossy()).unwrap();
+    let plan = search(&s);
+    assert_eq!(plan.found.len(), 1);
+    assert_eq!(plan.found[0].id, b);
+    assert!(!plan.found[0].verified);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let revision = s.catalog.revision;
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"], json!([]), "the stale name match took A's file: {result}");
+    assert_eq!(result["missing"], 1);
+    assert_eq!(s.catalog.revision, revision, "a skipped plan does not create an undo step");
+    let retry = search(&s);
+    assert_eq!(retry.found.len(), 1);
+    assert_eq!(retry.found[0].id, a);
+    assert!(retry.found[0].verified);
+    assert_eq!(retry.missing, 1);
+    // Skipping an unsafe plan must also leave Redo available.
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a).unwrap().library_file(), present.to_str());
+    assert_eq!(s.execute("library.findMissing", &retry.to_json()).unwrap()["found"], json!([]));
+    // A redo that restores membership can revive a content claim too.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.commit("Delete", Op::SetDeleted { id: a, deleted: true }).unwrap();
+    s.commit("Restore", Op::SetDeleted { id: a, deleted: false }).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let pending = search(&s);
+    assert_eq!(pending.found[0].id, b);
+    s.execute("edit.redo", &json!({})).unwrap();
+    let result = s.execute("library.findMissing", &pending.to_json()).unwrap();
+    assert_eq!(result["found"], json!([]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A same-name hit can be content-verified. Keep that distinction across
+/// the worker's JSON handoff, and ignore ratings when validating the snapshot.
+#[test]
+fn find_missing_rechecks_only_unverified_matches_after_file_changes() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::Op;
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-revision");
+    let moved = dir.join("moved");
+    std::fs::rename(moved.join("Trip-001.png"), moved.join("a.png")).unwrap();
+    std::fs::remove_file(moved.join("real/c.png")).unwrap();
+    let search = |s: &Session| plan_find_missing(&find_candidates(s), &moved.to_string_lossy()).unwrap();
+    let plan = search(&s);
+    let a = plan.found.iter().find(|f| f.from.ends_with("a.png")).unwrap();
+    let b = plan.found.iter().find(|f| f.from.ends_with("b.png")).unwrap();
+    let c = plan.found.iter().find(|f| f.from.ends_with("c.png")).unwrap();
+    assert!(a.verified && !c.verified);
+    s.commit("Rating", Op::SetRating { id: c.id, rating: 3 }).unwrap();
+    let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(r["found"].as_array().unwrap().len(), 3, "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let plan = search(&s);
+    s.execute("photo.relink", &json!({"id": b.id.0, "path": b.to})).unwrap();
+    let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(r["found"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["found"][0]["id"], a.id.0, "{r}");
+    assert_eq!(r["missing"], 1, "{r}");
+    assert_eq!(s.catalog.photo(c.id).unwrap().library_file(), Some(c.from.as_str()));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a.id).unwrap().library_file(), Some(a.from.as_str()));
+    assert_eq!(s.catalog.photo(b.id).unwrap().library_file(), Some(b.to.as_str()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Album, stack and Local browsing operations can invalidate catalog-wide
+/// tallies without changing any of the files in the search.
+#[test]
+fn find_missing_folder_browsing_keeps_a_name_match() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::Op;
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-browse");
+    let moved = dir.join("moved");
+    std::fs::remove_file(moved.join("real/c.png")).unwrap();
+    let mut snapshot = find_candidates(&s);
+    snapshot.retain(|c| c.path.ends_with("c.png"));
+    let plan = plan_find_missing(&snapshot, &moved.to_string_lossy()).unwrap();
+    assert_eq!(plan.found.len(), 1);
+    assert!(!plan.found[0].verified);
+    s.catalog.apply(Op::SetBrowsed { folder: "elsewhere".into(), at: Some(CLOCK.into()) }).unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"].as_array().unwrap().len(), 1, "{result}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A plan checked the previous content. Undoing a content change can
+/// restore different bytes at the same catalog path during the search.
+#[test]
+fn find_missing_verified_hit_must_still_match_the_recorded_content() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::Op;
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-reload");
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
+    let a = plan.found.iter().find(|f| f.from.ends_with("a.png")).unwrap();
+    assert!(a.verified);
+    let photo = s.catalog.photo(a.id).unwrap();
+    let op = Op::SetContent {
+        id: a.id,
+        width: photo.width,
+        height: photo.height,
+        file_size: photo.file_size,
+        content_hash: Some(lightcraft_preview::hash_bytes(b"different file").to_string()),
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    s.commit("Reload", op).unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["missing"], 2);
+    assert_eq!(s.catalog.photo(a.id).unwrap().library_file(), Some(a.from.as_str()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn find_missing_worker_cannot_commit_to_another_library_with_matching_ids() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+
+    let (dir, s) = renamed_and_ambiguous_scene("missing-switch");
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
+    let mut other = Session::new();
+    other.catalog = s.catalog.clone();
+    assert!(other.execute("library.findMissing", &plan.to_json()).is_err());
+    assert_eq!(other.catalog.revision, s.catalog.revision);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn find_missing_keeps_legacy_lists_and_rejects_damaged_worker_stamps() {
+    use crate::cmd::missing::{FindPlan, find_candidates, plan_find_missing};
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-json");
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
+    let mut pending = plan.to_json();
+    assert_eq!(FindPlan::from_json(&pending), plan);
+    for field in ["snapshotLibrary", "snapshotRevision"] {
+        let mut partial = pending.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        let revision = s.catalog.revision;
+        assert!(s.execute("library.findMissing", &partial).is_err(), "missing {field}");
+        assert_eq!(s.catalog.revision, revision);
+    }
+    pending["snapshotRevision"] = json!("invalid");
+    assert!(s.execute("library.findMissing", &pending).is_err());
+
+    // The explicit relink command predates worker stamps and verification.
+    let hit = &plan.found[0];
+    let legacy = json!({"found":[{"id":hit.id.0,"from":hit.from,"to":hit.to,"by":"name"}]});
+    let result = s.execute("library.findMissing", &legacy).unwrap();
+    assert_eq!(result, json!({"found":[{"id":hit.id.0,"from":hit.from,"to":hit.to,"by":"name","verified":false}],"missing":0,"ambiguous":[]}));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #104: a plan made on a worker is re-checked when it is applied: a photo relinked
 /// meanwhile is left alone, and a file that is now another photo's original isn't used.
 #[test]
 fn find_missing_plan_is_rechecked_when_applied() {
     use crate::cmd::missing::{find_candidates, plan_find_missing};
     let (dir, mut s) = renamed_and_ambiguous_scene("missing-recheck");
-    let plan = plan_find_missing(&find_candidates(&s.catalog), &dir.join("moved").to_string_lossy()).unwrap();
+    let plan = plan_find_missing(&find_candidates(&s), &dir.join("moved").to_string_lossy()).unwrap();
     let to = |name: &str| plan.found.iter().find(|f| f.from.ends_with(name)).unwrap().clone();
     let (a, b) = (to("a.png"), to("b.png"));
     // meanwhile: a is relinked by hand (elsewhere), and the ambiguous c is pointed at b's file
@@ -2856,11 +3040,90 @@ fn empty_recently_deleted_removes_only_trashed_photos() {
     let keep = r["imported"][0].as_u64().unwrap();
     let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
     assert_eq!(r["deleted"], 1, "{r}");
+    assert_eq!(r["filesKept"], 1, "the result says how many files stay on disk: {r}");
+    assert!(src.join("a.png").exists(), "the file stays on disk");
     assert!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).is_none());
     assert!(s.catalog.photo(lightcraft_catalog::PhotoId(keep)).is_some());
     // nothing to empty is not an error
     assert_eq!(s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap()["deleted"], 0);
     s.execute("edit.undo", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Emptying the trash must never offer a surviving photo's source for cleanup (#5525).
+#[test]
+fn empty_recently_deleted_excludes_files_still_in_use() {
+    let src = temp_dir("trash-empty-live-copy");
+    write_png(&src.join("a.png"), 1);
+    for (delete_original, mixed) in [(true, false), (false, false), (true, true)] {
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [src.join("a.png")]})).unwrap();
+        let original = r["imported"][0].as_u64().unwrap();
+        s.execute("library.select", &json!({"ids": [original]})).unwrap();
+        let r = s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap();
+        let copy = r["ids"][0].as_u64().unwrap();
+        let (trash, keep) = if delete_original { (original, copy) } else { (copy, original) };
+        s.execute("photo.delete", &json!({"ids": [trash]})).unwrap();
+        let preview = crate::cmd::library::recently_deleted_files(&s.catalog);
+        assert_eq!(preview, (vec![lightcraft_catalog::PhotoId(trash)], Vec::<String>::new()));
+
+        // Also exercise a mixed trash where only the second file becomes unused.
+        if mixed {
+            write_png(&src.join("b.png"), 2);
+            let r = s.execute("library.import", &json!({"paths": [src.join("b.png")]})).unwrap();
+            s.execute("photo.delete", &json!({"ids": r["imported"]})).unwrap();
+        }
+        let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
+        let unused = usize::from(mixed);
+        assert_eq!(r, json!({"deleted": 1 + unused, "filesKept": unused, "keptPaths": if mixed { vec![src.join("b.png")] } else { vec![] }}));
+        assert!(s.catalog.photo(lightcraft_catalog::PhotoId(keep)).is_some_and(|p| !p.deleted));
+    }
+    assert!(src.join("a.png").exists());
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Independent records can refer to the same offline source with different spellings.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn empty_recently_deleted_compares_source_paths() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+    let mut catalog = Catalog::new();
+    let absolute = std::env::current_dir().unwrap().join("offline/a.nef");
+    let paths = [
+        ("./offline/a.nef", true),
+        (absolute.to_str().unwrap(), false),
+        ("offline/b.nef", true),
+        ("offline/./b.nef", true),
+        ("other/b.nef", false),
+        ("offline/c.nef", true),
+        ("offline/sub/../c.nef", false),
+    ];
+    for (i, (path, deleted)) in paths.into_iter().enumerate() {
+        let mut p = Photo::new(PhotoId(i as u64 + 1), Source::File { path: path.into() }, "offline", "NEF", 16, 12, "2026-01-01T00:00:00");
+        p.deleted = deleted;
+        catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let (ids, unused) = crate::cmd::library::recently_deleted_files(&catalog);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(unused, ["offline/b.nef"], "only offline/b.nef loses its last reference, under its first trashed spelling");
+}
+
+/// A virtual copy shares its original's file: trashed together they keep one file, not two.
+#[test]
+fn empty_recently_deleted_counts_a_shared_file_once() {
+    let src = temp_dir("trash-empty-vc");
+    write_png(&src.join("a.png"), 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.virtualCopy", &json!({"ids": [id]})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "the photo and its virtual copy");
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    s.execute("photo.delete", &json!({"ids": ids})).unwrap();
+    let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
+    assert_eq!(r, json!({"deleted": 2, "filesKept": 1, "keptPaths": [src.join("a.png")]}));
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -4662,6 +4925,7 @@ fn heic_exif_reaches_the_catalog_and_all_metadata() {
     assert_eq!(m.model.as_deref(), Some("Issue sweep camera"));
     assert_eq!(m.capture_time.map(|d| d.to_iso()).as_deref(), Some("2026-10-12T12:34:56"));
     if !lightcraft_codecs::Format::Heif.can_decode() {
+        lightcraft_testkit::skip!(Feature, "HEIF decoding is off in this build");
         return; // importing needs the decoder; `heic_imports_as_a_normal_photo_or_says_why_not` checks the error
     }
     let src = temp_dir("heic-exif");
@@ -4673,6 +4937,28 @@ fn heic_exif_reaches_the_catalog_and_all_metadata() {
     assert_eq!((p.meta.camera.as_str(), p.captured.as_deref()), ("Synthetic Issue sweep camera", Some("2026-10-12T12:34:56")));
     let all = s.execute("photo.allMetadata", &json!({"id": p.id.0})).unwrap();
     assert!(all["exif"].as_array().unwrap().iter().any(|r| r["name"] == "Model" && r["value"] == "Issue sweep camera"), "{all}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A rating set on the camera comes through a HEIF's import as a JPEG's does (#5075). The file's metadata reaches
+/// the import as one XMP packet (`ProbeInfo::xmp`: the XMP item, or one made from an Exif rating), which the import
+/// used to read only for raws and a fixed list of rendered formats; this HEIF carries its rating as Exif `Rating`.
+#[test]
+fn heic_import_preserves_embedded_rating() {
+    use craft_heif::testdata::{Spec, build};
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { rating: Some(4), ..Default::default() });
+    let bytes = build(&Spec { exif: Some(exif), ..Spec::new(96, 64, &|x, y| [(x * 3 % 200) as u16, (y * 5 % 200) as u16, 90]) });
+    assert_eq!(lightcraft_meta::extract(&bytes).rating, Some(4), "the reader finds it");
+    if !lightcraft_codecs::Format::Heif.can_decode() {
+        lightcraft_testkit::skip!(Feature, "HEIF decoding is off in this build");
+        return; // importing needs the decoder; `heic_imports_as_a_normal_photo_or_says_why_not` checks the error
+    }
+    let src = temp_dir("heic-embedded-rating");
+    std::fs::write(src.join("DSC00001.HEIC"), &bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert_eq!(s.catalog.photos().next().unwrap().rating, 4);
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -5126,4 +5412,480 @@ fn a_broken_link_before_dotdot_is_an_error() {
     // without reading the disk the spelling is still the folder by name
     assert_eq!(crate::import::browse_spelling(&link.join("..")).unwrap(), dir);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reload_relinked_virtual_copy_reads_its_own_file() {
+    reload_relinked_virtual_copy(true);
+}
+
+#[test]
+fn reload_original_leaves_relinked_virtual_copy_unchanged() {
+    reload_relinked_virtual_copy(false);
+}
+
+#[test]
+fn reload_copy_refreshes_family_and_keeps_the_metadata_target() {
+    reload_copy_family_metadata(false);
+}
+
+#[test]
+fn reload_selected_copies_fill_metadata_after_deduplication() {
+    reload_copy_family_metadata(true);
+}
+
+fn reload_copy_family_metadata(select_sibling: bool) {
+    use crate::cmd::reload;
+    let dir = super::TestDir::new(&format!("reload-copy-family-{select_sibling}"));
+    let path = dir.join("original.png");
+    write_png(&path, 10);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let original = s.active().unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let sibling = PhotoId(r["ids"][0].as_u64().unwrap());
+    s.execute("develop.set", &json!({"ids": [copy.0], "control": "light.exposure", "value": 0.7})).unwrap();
+    let before: Vec<_> = [original, copy, sibling].map(|id| s.catalog.photo(id).unwrap().clone()).into();
+    let old_items = reload::plan(&mut s, &json!({"ids": [original.0]})).unwrap();
+    let old_info = reload::file_probe(&s).unwrap()(&path.to_string_lossy()).unwrap();
+    write_png(&path, 200);
+    let targets = if select_sibling { vec![copy.0, sibling.0, copy.0, sibling.0] } else { vec![copy.0, copy.0] };
+    let items = reload::plan(&mut s, &json!({"ids": targets})).unwrap();
+    assert_eq!(items.len(), 1, "one probe per shared file");
+    assert_eq!(items[0].id, copy, "keep the explicit metadata target");
+    assert_eq!(items[0].metadata_targets.len(), if select_sibling { 2 } else { 1 }, "each selected photo counts once");
+    let mut info = reload::file_probe(&s).unwrap()(&path.to_string_lossy()).unwrap();
+    info.meta.camera = "new camera metadata".into();
+    let changed = reload::apply(&mut s, items, vec![Ok(info)]).unwrap().reloaded;
+    assert_eq!(changed.len(), 3);
+    for old in &before {
+        let new = s.catalog.photo(old.id).unwrap();
+        assert_ne!(new.content_hash, old.content_hash);
+        assert_eq!(new.develop, old.develop);
+        assert_eq!(new.meta.camera, if old.id == copy || (select_sibling && old.id == sibling) { "new camera metadata" } else { "" });
+    }
+    assert!(
+        reload::apply(&mut s, old_items, vec![Ok(old_info)]).unwrap().reloaded.is_empty(),
+        "the newer copy reload supersedes its original's old result"
+    );
+    s.execute("edit.undo", &json!({})).unwrap();
+    for old in &before {
+        assert_eq!(s.catalog.photo(old.id).unwrap(), old);
+    }
+    s.execute("edit.redo", &json!({})).unwrap();
+    for old in &before {
+        assert_ne!(s.catalog.photo(old.id).unwrap().content_hash, old.content_hash);
+    }
+}
+
+fn reload_relinked_virtual_copy(from_copy: bool) {
+    let dir = super::TestDir::new(&format!("reload-relinked-copy-{from_copy}"));
+    let original_path = dir.join("original.png");
+    let copy_path = dir.join("other.png");
+    write_png(&original_path, 10);
+    write_png(&copy_path, 20);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [original_path.to_string_lossy()]})).unwrap();
+    let original = PhotoId(r["imported"][0].as_u64().unwrap());
+    let mut copies = Vec::new();
+    for _ in 0..2 {
+        let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+        copies.push(PhotoId(r["ids"][0].as_u64().unwrap()));
+    }
+    let (copy, sibling) = (copies[0], copies[1]);
+    s.execute("photo.relink", &json!({"id": copy.0, "path": copy_path.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, Some(original));
+    let before: Vec<_> = [original, sibling, copy].into_iter().map(|id| s.catalog.photo(id).unwrap().clone()).collect();
+    write_png(&original_path, 100);
+    write_png(&copy_path, 200);
+
+    if from_copy {
+        // A relinked copy keeps its own probe; same-file siblings still share one original probe.
+        let items = crate::cmd::reload::plan(&mut s, &json!({"ids": [copy.0, original.0, sibling.0]})).unwrap();
+        assert_eq!(items.iter().map(|item| item.id).collect::<Vec<_>>(), vec![copy, original]);
+        assert_eq!(items[0].path, copy_path.to_string_lossy());
+        assert_eq!(items[1].path, original_path.to_string_lossy());
+    }
+    let target = if from_copy { copy } else { original };
+    let changed = if from_copy { vec![copy] } else { vec![original, sibling] };
+    let r = s.execute("photo.reload", &json!({"ids": [target.0]})).unwrap();
+    assert_eq!(r["reloaded"], json!(changed.iter().map(|id| id.0).collect::<Vec<_>>()));
+    for old in &before {
+        let new = s.catalog.photo(old.id).unwrap();
+        if changed.contains(&old.id) {
+            assert_ne!(new.content_hash, old.content_hash);
+            assert_eq!(new.develop, old.develop);
+        } else {
+            assert_eq!(new, old, "a photo using another file stays unchanged");
+        }
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for old in &before {
+        assert_eq!(s.catalog.photo(old.id).unwrap(), old, "reload remains one undo step");
+    }
+}
+
+#[test]
+fn reload_ticket_stays_with_its_file_after_a_copy_is_relinked() {
+    use crate::cmd::reload;
+    let dir = super::TestDir::new("reload-relinked-ticket");
+    let original_path = dir.join("original.png");
+    let other_path = dir.join("other.png");
+    write_png(&original_path, 10);
+    write_png(&other_path, 20);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original_path.to_string_lossy()]})).unwrap();
+    let original = s.active().unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    s.execute("photo.relink", &json!({"id": copy.0, "path": other_path.to_string_lossy()})).unwrap();
+    write_png(&original_path, 100);
+    let original_items = reload::plan(&mut s, &json!({"ids": [original.0]})).unwrap();
+    let original_info = reload::file_probe(&s).unwrap()(&original_path.to_string_lossy()).unwrap();
+    let expected = original_info.content_hash.clone();
+    let copy_items = reload::plan(&mut s, &json!({"ids": [copy.0]})).unwrap();
+    let copy_info = reload::file_probe(&s).unwrap()(&other_path.to_string_lossy()).unwrap();
+    reload::apply(&mut s, copy_items, vec![Ok(copy_info)]).unwrap();
+    s.execute("photo.relink", &json!({"id": copy.0, "path": original_path.to_string_lossy()})).unwrap();
+
+    let changed = reload::apply(&mut s, original_items, vec![Ok(original_info)]).unwrap().reloaded;
+    assert!(changed.contains(&original), "a newer read of another file must not supersede this result");
+    assert_eq!(s.catalog.photo(original).unwrap().content_hash, expected);
+    assert_eq!(s.catalog.photo(copy).unwrap().content_hash, expected);
+}
+
+#[test]
+fn reload_keeps_selected_targets_when_the_probe_representative_relinks() {
+    use crate::cmd::reload;
+    let dir = super::TestDir::new("reload-relinked-representative");
+    let original_path = dir.join("original.png");
+    let other_path = dir.join("other.png");
+    write_png(&original_path, 10);
+    write_png(&other_path, 20);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original_path.to_string_lossy()]})).unwrap();
+    let original = s.active().unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    let items = reload::plan(&mut s, &json!({"ids": [copy.0, original.0]})).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, copy);
+    write_png(&original_path, 100);
+    let mut info = reload::file_probe(&s).unwrap()(&original_path.to_string_lossy()).unwrap();
+    let expected = info.content_hash.clone();
+    info.meta.camera = "fresh metadata".into();
+    s.execute("photo.relink", &json!({"id": copy.0, "path": other_path.to_string_lossy()})).unwrap();
+    let relinked = s.catalog.photo(copy).unwrap().clone();
+
+    assert_eq!(reload::apply(&mut s, items, vec![Ok(info)]).unwrap().reloaded, vec![original]);
+    let parent = s.catalog.photo(original).unwrap();
+    assert_eq!(parent.content_hash, expected);
+    assert_eq!(parent.meta.camera, "fresh metadata");
+    assert_eq!(s.catalog.photo(copy).unwrap(), &relinked);
+}
+
+#[test]
+fn review_relink_rejects_old_reload_facts_only_for_the_changed_photo() {
+    use crate::cmd::reload;
+    let dir = super::TestDir::new("reload-relink-aba");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.relink", &json!({"id": copy.0, "path": a.to_string_lossy()})).unwrap();
+    let items = reload::plan(&mut s, &json!({"ids": [id.0, copy.0]})).unwrap();
+    let mut old = reload::file_probe(&s).unwrap()(&a.to_string_lossy()).unwrap();
+    old.meta.camera = "old probe metadata".into();
+    s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
+    write_png(&a, 200);
+    s.execute("photo.relink", &json!({"id": id.0, "path": a.to_string_lossy()})).unwrap();
+    let current = s.catalog.photo(id).unwrap().clone();
+    let changed = reload::apply(&mut s, items, vec![Ok(old)]).unwrap().reloaded;
+    assert!(!changed.contains(&id));
+    assert_eq!(s.catalog.photo(id).unwrap(), &current, "the replaced A keeps its current facts");
+    assert_eq!(s.catalog.photo(copy).unwrap().meta.camera, "old probe metadata", "the untouched sibling keeps its pending reload");
+    write_png(&a, 201);
+    let fresh = s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    assert!(fresh["reloaded"].as_array().unwrap().contains(&json!(id.0)), "a newly planned reload is accepted");
+}
+
+#[test]
+fn source_history_rejects_pending_reload_without_cancelling_untouched_siblings() {
+    use crate::cmd::reload;
+    for redo in [false, true] {
+        let dir = super::TestDir::new(&format!("reload-history-{redo}"));
+        let path = dir.join("original.png");
+        write_png(&path, 10);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = s.active().unwrap();
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"id": id.0})).unwrap()["ids"][0].as_u64().unwrap());
+        write_png(&path, 20);
+        s.execute("photo.relink", &json!({"id": id.0, "path": path.to_string_lossy()})).unwrap();
+        if redo {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let items = reload::plan(&mut s, &json!({"ids": [id.0, copy.0]})).unwrap();
+        write_png(&path, 30);
+        let old = reload::file_probe(&s).unwrap()(&path.to_string_lossy()).unwrap();
+        s.execute(if redo { "edit.redo" } else { "edit.undo" }, &json!({})).unwrap();
+        let current = s.catalog.photo(id).unwrap().clone();
+        let changed = reload::apply(&mut s, items, vec![Ok(old)]).unwrap().reloaded;
+        assert_eq!(s.catalog.photo(id).unwrap(), &current, "history protects the restored source facts");
+        assert_eq!(changed, [copy], "history leaves an untouched sibling's pending read usable");
+        assert_eq!(s.execute("photo.reload", &json!({"id": id.0})).unwrap()["reloaded"], json!([id.0]));
+    }
+}
+
+#[test]
+fn review_relinked_reload_keeps_an_implicit_same_file_copy() {
+    use crate::cmd::reload;
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("reload-relink-implicit-copy");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let p = s.catalog.photo(copy).unwrap().clone();
+    let mut metadata = p.meta.clone();
+    metadata.shutter = "1/2".into();
+    s.catalog.apply(Op::SetMeta { id: copy, meta: Box::new(metadata) }).unwrap();
+    s.catalog
+        .apply(Op::SetContent {
+            id: copy,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: Some("old unsupported source".into()),
+            preview_checked: "old".into(),
+        })
+        .unwrap();
+    let items = reload::plan(&mut s, &json!({"ids": [id.0]})).unwrap();
+    let mut old = reload::file_probe(&s).unwrap()(&a.to_string_lossy()).unwrap();
+    old.meta.camera = "must not fill the unselected copy".into();
+    old.meta.lens = "must not fill the unselected copy".into();
+    old.meta.shutter = "0.4".into();
+    old.meta.exposure_time = Some(0.4);
+    s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
+    write_png(&a, 200);
+    s.execute("photo.relink", &json!({"id": id.0, "path": a.to_string_lossy()})).unwrap();
+    let current = s.catalog.photo(id).unwrap().clone();
+    let changed = reload::apply(&mut s, items, vec![Ok(old)]).unwrap().reloaded;
+    assert!(!changed.contains(&id) && changed.contains(&copy));
+    assert_eq!(s.catalog.photo(id).unwrap(), &current);
+    let sibling = s.catalog.photo(copy).unwrap();
+    assert!(sibling.preview_only.is_none());
+    assert!(sibling.meta.camera.is_empty() && sibling.meta.lens.is_empty());
+    assert_eq!((sibling.meta.shutter.as_str(), sibling.meta.exposure_time), ("0.4", Some(0.4)));
+}
+
+#[test]
+fn review_reload_keeps_an_implicit_copy_when_its_selected_parent_moves() {
+    use crate::cmd::reload;
+    let dir = super::TestDir::new("reload-parent-moves");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let items = reload::plan(&mut s, &json!({"ids": [id.0]})).unwrap();
+    write_png(&a, 200);
+    let mut info = reload::file_probe(&s).unwrap()(&a.to_string_lossy()).unwrap();
+    let hash = info.content_hash.clone();
+    info.meta.camera = "must not fill implicit metadata".into();
+    s.execute("photo.relink", &json!({"id": id.0, "path": b.to_string_lossy()})).unwrap();
+    let parent = s.catalog.photo(id).unwrap().clone();
+    let before = s.catalog.photo(copy).unwrap().clone();
+    assert_eq!(reload::apply(&mut s, items, vec![Ok(info)]).unwrap().reloaded, vec![copy]);
+    let photo = s.catalog.photo(copy).unwrap();
+    assert_eq!(photo.content_hash, hash);
+    assert_ne!(photo.content_hash, before.content_hash);
+    assert_eq!(photo.meta.camera, before.meta.camera);
+    assert_eq!(s.catalog.photo(id).unwrap(), &parent);
+}
+
+#[test]
+fn review_relink_recognizes_an_extensionless_dng() {
+    use lightcraft_catalog::MediaKind;
+    let dir = super::TestDir::new("relink-extensionless-raw");
+    let image = dir.join("old.png");
+    let raw = dir.join("new-source");
+    write_png(&image, 10);
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"id": id.0, "control": "light.exposure", "value": 0.4})).unwrap();
+    let develop = s.catalog.photo(id).unwrap().develop.clone();
+    let wb = crate::cmd::reload::file_probe(&s).unwrap()(&raw.to_string_lossy()).unwrap().as_shot_wb;
+    assert!(wb.is_some());
+    s.execute("photo.relink", &json!({"id": id.0, "path": raw.to_string_lossy()})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.kind, p.format.as_str()), (MediaKind::Raw, "DNG"));
+    assert_eq!(p.as_shot_wb, wb, "the replacement raw supplies its verified As Shot value");
+    assert_eq!(p.develop, develop, "the relink preserves the user's Develop settings");
+}
+
+#[test]
+fn followup_relink_replaces_database_lens_without_changing_develop_settings() {
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("relink-database-lens");
+    let raw = dir.join("sensor.dng");
+    let rendered = dir.join("rendered.png");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    write_png(&rendered, 30);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let lens = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Database, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    assert!(!before.develop.optics.lens_profile);
+    s.execute("photo.relink", &json!({"id": id.0, "path": rendered.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(id).unwrap().clone();
+    assert!(after.embedded_lens.is_none(), "the old database profile does not belong to the replacement image");
+    assert_eq!(after.develop, before.develop, "reading lens facts does not enable a correction");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap(), &before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap(), &after);
+}
+
+#[test]
+fn relink_uses_the_replacement_cameras_white_balance_scale() {
+    use lightcraft_catalog::MediaKind;
+    let dir = super::TestDir::new("relink-camera-wb");
+    let original = dir.join("original.png");
+    let replacement = dir.join("replacement.arw");
+    write_png(&original, 10);
+    std::fs::write(&replacement, []).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(|path| {
+        let mut info = crate::media::ProbeInfo { kind: MediaKind::Raw, format: "ARW".into(), as_shot_wb: Some((4300.0, 7.0)), ..Default::default() };
+        info.meta.camera = "SONY ILCA-99M2".into();
+        if path.ends_with("replacement.arw") {
+            info.meta.lens = "Replacement lens".into();
+            info.meta.lens_make = "Replacement maker".into();
+        }
+        Ok(info)
+    }));
+    s.execute("photo.relink", &json!({"id": id.0, "path": replacement.to_string_lossy()})).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.develops_raw() && !photo.relative_wb());
+    assert_eq!(photo.as_shot_wb, Some((4300.0, 7.0)));
+    assert_eq!(photo.meta.lens, "Replacement lens");
+    assert_eq!(photo.meta.lens_make, "Replacement maker");
+    s.execute("photo.relink", &json!({"id": id.0, "path": original.to_string_lossy()})).unwrap();
+    let meta = &s.catalog.photo(id).unwrap().meta;
+    assert_eq!((meta.lens.as_str(), meta.lens_make.as_str()), ("Replacement lens", "Replacement maker"));
+}
+
+#[test]
+fn relink_keeps_a_missing_white_balance_measurement_only_for_the_same_content() {
+    use lightcraft_catalog::{MediaKind, Op};
+    let dir = super::TestDir::new("relink-missing-wb");
+    let original = dir.join("original.dng");
+    let moved = dir.join("moved.dng");
+    let other = dir.join("other.dng");
+    let raw = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    for path in [&original, &moved, &other] {
+        std::fs::write(path, &raw).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let measured = Some((4300.0, 7.0));
+    s.commit("Set as shot", Op::SetAsShotWb { id, wb: measured }).unwrap();
+    let old = s.catalog.photo(id).unwrap().clone();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path| {
+        let changed = path.ends_with("other.dng");
+        Ok(crate::media::ProbeInfo {
+            kind: MediaKind::Raw,
+            format: "DNG".into(),
+            width: old.width,
+            height: old.height,
+            file_size: old.file_size,
+            content_hash: if changed { Some("replacement-content".into()) } else { old.content_hash.clone() },
+            ..Default::default()
+        })
+    }));
+    s.execute("photo.relink", &json!({"path": moved.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, measured, "identical contents retain their measured fallback");
+    s.execute("photo.relink", &json!({"path": other.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, measured);
+}
+
+#[test]
+fn reload_refreshes_a_copy_created_during_the_probe() {
+    use crate::cmd::reload;
+    let dir = super::TestDir::new("reload-late-copy");
+    let file = dir.join("a.png");
+    write_png(&file, 10);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let items = reload::plan(&mut s, &json!({"id": id.0})).unwrap();
+    write_png(&file, 200);
+    let info = reload::file_probe(&s).unwrap()(&file.to_string_lossy()).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"id": id.0})).unwrap()["ids"][0].as_u64().unwrap());
+    assert_ne!(s.catalog.photo(copy).unwrap().content_hash, info.content_hash);
+    let hash = info.content_hash.clone();
+    let out = reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
+    assert!(out.reloaded.contains(&copy));
+    assert_eq!(s.catalog.photo(copy).unwrap().content_hash, hash);
+}
+
+#[test]
+fn reload_repairs_old_source_classification_without_replacing_edits() {
+    use lightcraft_catalog::{MediaKind, Op};
+    for raw in [false, true] {
+        let dir = super::TestDir::new(&format!("reload-kind-{raw}"));
+        let file = dir.join(if raw { "sensor.dng" } else { "rendered.png" });
+        if raw {
+            std::fs::write(&file, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        } else {
+            write_png(&file, 50);
+        }
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = s.active().unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.75})).unwrap();
+        let correct = s.catalog.photo(id).unwrap().clone();
+        assert!(correct.is_edited());
+        let mut old = (*correct).clone();
+        old.kind = if raw { MediaKind::Image } else { MediaKind::Raw };
+        old.format = if raw { "JPEG" } else { "ORF" }.into();
+        old.preview_checked = old.preview_stamp(&old.preview_only);
+        old.as_shot_wb = Some((4300.0, 7.0));
+        s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(old) }).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([id.0]));
+        let repaired = s.catalog.photo(id).unwrap().clone();
+        assert_eq!((repaired.kind, &repaired.format, &repaired.preview_checked), (correct.kind, &correct.format, &correct.preview_checked));
+        assert_eq!((repaired.develop.clone(), repaired.meta.clone()), (before.develop.clone(), before.meta.clone()));
+        assert_eq!(repaired.as_shot_wb, correct.as_shot_wb);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &before);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &repaired);
+    }
 }

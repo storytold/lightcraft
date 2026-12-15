@@ -54,3 +54,41 @@ fn the_counts_are_opt_in_and_bad_parameters_are_refused() {
         assert!(s.execute("photo.waveform", &bad).is_err(), "{bad}");
     }
 }
+
+/// A channel's mean level (0..1) from its cell counts, rows running from 100 % at the top.
+fn mean_level(r: &serde_json::Value, channel: &str) -> f64 {
+    let levels = r["levels"].as_u64().unwrap() as usize;
+    let columns = r["columns"].as_u64().unwrap() as usize;
+    let counts: Vec<f64> = r[channel]["counts"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect();
+    let total: f64 = counts.iter().sum();
+    assert!(total > 0.0, "{channel}");
+    let weighted: f64 = counts.iter().enumerate().map(|(i, n)| n * (levels - 1 - i / columns) as f64 / (levels - 1) as f64).sum();
+    weighted / total
+}
+
+/// Warming the photo lifts red against blue on the channel grids.
+#[test]
+fn warming_the_photo_raises_red_over_blue() {
+    let mut s = demo();
+    let gap = |r: &serde_json::Value| mean_level(r, "red") - mean_level(r, "blue");
+    let before = s.execute("photo.waveform", &json!({"size": 128, "cells": true})).unwrap();
+    s.execute("develop.set", &json!({"control": "wb.temp", "value": 9000.0})).unwrap();
+    let after = s.execute("photo.waveform", &json!({"size": 128, "cells": true})).unwrap();
+    assert!(gap(&after) > gap(&before), "{} vs {}", gap(&after), gap(&before));
+}
+
+/// With cells asked for, every channel's counts hold each counted pixel once.
+#[test]
+fn each_channel_counts_every_pixel() {
+    let mut s = demo();
+    let r = s.execute("photo.waveform", &json!({"size": 64, "cells": true})).unwrap();
+    let total = r["total"].as_u64().unwrap();
+    let cells = (r["columns"].as_u64().unwrap() * r["levels"].as_u64().unwrap()) as usize;
+    for channel in ["red", "green", "blue"] {
+        let counts = r[channel]["counts"].as_array().unwrap();
+        assert_eq!(counts.len(), cells, "{channel}");
+        assert_eq!(counts.iter().filter_map(|c| c.as_u64()).sum::<u64>(), total, "{channel}");
+    }
+    let summary = s.execute("photo.waveform", &json!({"size": 64})).unwrap();
+    assert!(summary["red"].get("counts").is_none());
+}

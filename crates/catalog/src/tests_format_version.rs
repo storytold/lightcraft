@@ -98,8 +98,8 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
 }
 
 #[test]
-fn pre_v17_libraries_mark_capture_times_manual_on_upgrade() {
-    for old_version in [9, 10, 15, 16] {
+fn pre_v19_libraries_mark_capture_times_manual_on_upgrade() {
+    for old_version in [9, 10, 15, 16, 17, 18] {
         let mut c = Catalog::new();
         let id1 = c.alloc_photo_id();
         let mut p1 = Photo::new(id1, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -129,7 +129,7 @@ fn pre_v17_libraries_mark_capture_times_manual_on_upgrade() {
         assert!(!loaded.photo(id2).unwrap().captured_manual);
         assert!(!loaded.photo(id3).unwrap().captured_manual, "local browsed photo must not be marked manual on upgrade");
 
-        // Reopening the upgraded v17 catalog leaves values unchanged
+        // Reopening the upgraded v19 catalog leaves values unchanged
         let (_, reopened, r2) = Journal::open(Box::new(m)).unwrap();
         assert_eq!(r2.upgraded_from, None);
         assert!(reopened.photo(id1).unwrap().captured_manual);
@@ -158,7 +158,7 @@ fn catalog_repair_clears_spurious_captured_manual_on_local_photos() {
 }
 
 #[test]
-fn v17_library_preserves_captured_manual_values() {
+fn v19_library_preserves_captured_manual_values() {
     let mut c = Catalog::new();
     let id1 = c.alloc_photo_id();
     let mut p1 = Photo::new(id1, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -183,8 +183,8 @@ fn v17_library_preserves_captured_manual_values() {
 }
 
 #[test]
-fn pre_v17_library_replaying_v17_records_after_failed_snapshot_preserves_explicit_manual_values() {
-    for old_version in [9, 15, 16] {
+fn pre_v19_library_replaying_v19_records_after_failed_snapshot_preserves_explicit_manual_values() {
+    for old_version in [9, 15, 16, 17, 18] {
         let mut c = Catalog::new();
         let id1 = c.alloc_photo_id();
         let mut p1 = Photo::new(id1, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -226,8 +226,8 @@ fn pre_v17_library_replaying_v17_records_after_failed_snapshot_preserves_explici
 }
 
 #[test]
-fn pre_v17_set_captured_record_in_log_deserializes_as_manual_true() {
-    for old_version in [9, 15, 16] {
+fn pre_v19_set_captured_record_in_log_deserializes_as_manual_true() {
+    for old_version in [9, 15, 16, 17, 18] {
         let mut c = Catalog::new();
         let id = c.alloc_photo_id();
         let p = Photo::new(id, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -237,7 +237,7 @@ fn pre_v17_set_captured_record_in_log_deserializes_as_manual_true() {
         let m = MemStore::new();
         m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":{old_version},\"seq\":1,\"catalog\":{snap}}}\n").into_bytes());
 
-        // Pre-v17 SetCaptured log record (without the "manual" field):
+        // Pre-v19 SetCaptured log record (without the "manual" field):
         let body = format!(r#"{{"op":"setCaptured","id":{},"captured":"2026-01-01T16:00:00"}}"#, id.0);
         let line = format!("{{\"seq\":2,\"crc\":{},\"op\":{body}}}\n", crc32fast::hash(body.as_bytes()));
         m.set(LOG, line.into_bytes());
@@ -245,7 +245,7 @@ fn pre_v17_set_captured_record_in_log_deserializes_as_manual_true() {
         let (_, loaded, r) = Journal::open(Box::new(m)).unwrap();
         assert_eq!(r.upgraded_from, Some(old_version));
         assert_eq!(loaded.photo(id).unwrap().captured.as_deref(), Some("2026-01-01T16:00:00"));
-        assert!(loaded.photo(id).unwrap().captured_manual, "pre-v17 SetCaptured record without manual field must deserialize as manual: true");
+        assert!(loaded.photo(id).unwrap().captured_manual, "pre-v19 SetCaptured record without manual field must deserialize as manual: true");
     }
 }
 
@@ -768,14 +768,127 @@ fn op_variants_are_versioned() {
             Op::SetAsShotWb { .. } => 7,
             Op::SetHistoryCursor { .. } => 8,
             Op::SetLensChecked { .. } => 16,
+            Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v17: `Photo.captured_manual` and `Op::SetCaptured.manual` (v16: `Photo.lens_checked`; v15: `Enhance.denoise_model`;
-    /// v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and `SegMask.grid`; v11: `EmbeddedLens.source`;
-    /// v10: `Mask.on_photo`; v9: `Photo.preview_checked` and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 17;
-    let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
+    /// v19: `Photo.captured_manual` and `Op::SetCaptured.manual`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`;
+    /// v17: `EmbeddedLens.source = chosen`. Earlier fields include the lens lookup stamp (v16), denoiser choice (v15),
+    /// rank (v14) and Lens Blur (v13).
+    const NEWEST_FIELDS: u32 = 19;
+    let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+}
+
+#[test]
+fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/old.dng".into() }, "old.dng", "DNG", 4, 3, "");
+    p.kind = MediaKind::Raw;
+    Arc::make_mut(&mut p.develop).enhance.denoise = 25.0;
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let legacy: Op = serde_json::from_value(serde_json::json!({
+        "op": "relink", "id": id.0, "file_name": "moved.dng",
+        "source": {"type": "file", "path": "/moved.dng"}, "format": "DNG"
+    }))
+    .unwrap();
+    let record = encode_record(1, &legacy);
+    assert!(!record.contains("\"kind\""), "old path-only records omit classification");
+    let store = MemStore::new();
+    store.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":0,\"catalog\":{}}}\n", c.to_snapshot()).into_bytes());
+    store.set(LOG, format!("{record}\n").into_bytes());
+    let (mut journal, mut c, report) = Journal::open(Box::new(store.clone())).unwrap();
+    assert_eq!((report.replayed, report.upgraded_from), (1, Some(15)));
+    assert_eq!(snapshot_version(&store), u64::from(VERSION));
+    assert_eq!(c.photo(id).unwrap().file_name, "moved.dng");
+    assert_eq!(c.photo(id).unwrap().source, Source::File { path: "/moved.dng".into() });
+    let before = c.photo(id).unwrap().clone();
+    assert_eq!(before.kind, MediaKind::Raw);
+    assert!(before.develop.enhance.denoise_model.is_none(), "upgrading v15 must not pin the legacy v14 denoiser");
+    let updated = Op::Relink {
+        id,
+        file_name: "image.png".into(),
+        source: Source::File { path: "/image.png".into() },
+        format: Some("PNG".into()),
+        kind: Some(MediaKind::Image),
+    };
+    let inverse = c.apply(updated.clone()).unwrap();
+    assert_eq!((c.photo(id).unwrap().kind, c.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+    assert!(matches!(&inverse, Op::Relink { kind: Some(MediaKind::Raw), format: Some(format), .. } if format == "DNG"));
+    c.apply(inverse).unwrap();
+    assert_eq!(c.photo(id).unwrap(), &before);
+    c.apply(updated.clone()).unwrap();
+    journal.append(&[updated]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+#[test]
+fn format_17_chosen_lens_survives_the_source_facts_upgrade() {
+    use lightcraft_develop::{EmbeddedLens, LensSource};
+
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(17, &catalog, ""));
+    let chosen = Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() })) };
+    files.set(LOG, format!("{}\n", encode_record(3, &chosen)).into_bytes());
+
+    let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(17));
+    assert_eq!(reopened.photo(id).unwrap().embedded_lens.as_ref().map(|lens| lens.source), Some(LensSource::Chosen));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+}
+
+#[test]
+fn format_16_lens_stamps_survive_the_source_facts_upgrade() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(16, &catalog, ""));
+    let stamp = Op::SetLensChecked { id, checked: "1:old".into() };
+    files.set(LOG, format!("{}\n", encode_record(3, &stamp)).into_bytes());
+
+    let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(16));
+    assert_eq!(reopened.photo(id).unwrap().lens_checked, "1:old");
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+}
+
+#[test]
+fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    let id = catalog.photos().next().unwrap().id;
+    let op = Op::Batch {
+        ops: vec![Op::Relink {
+            id,
+            file_name: "raw.dng".into(),
+            source: Source::File { path: "/raw.dng".into() },
+            format: Some("DNG".into()),
+            kind: Some(MediaKind::Raw),
+        }],
+    };
+    let before = files.get(LOG);
+    assert!(journal.append(std::slice::from_ref(&op)).is_err());
+    assert_eq!(files.get(LOG), before);
+    assert!(journal.append(&[Op::SetRating { id, rating: 5 }]).is_ok(), "older operations remain writable");
+    drop(journal);
+
+    let (mut journal, mut base, _) = Journal::open(Box::new(files.clone())).unwrap();
+    base.apply(op.clone()).unwrap();
+    journal.append(&[op]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap(), base.photo(id).unwrap());
 }
 
 // ---- an upgrade keeps what it replaces
@@ -1362,4 +1475,28 @@ fn the_report_says_whether_the_store_keeps_files() {
     let (m, _, _) = v6_library();
     let (_, _, r) = Journal::open(Box::new(m)).unwrap();
     assert!(r.kept_files);
+}
+
+/// A lens profile chosen by hand (#1049) is a value of `EmbeddedLens.source` that builds before format 17 can't read:
+/// a library from one is upgraded (its files kept, so the older build refuses the new one as newer instead of
+/// misreading it), and the chosen profile is there when the library is opened again.
+#[test]
+fn a_library_before_chosen_lens_profiles_is_upgraded() {
+    use lightcraft_develop::{EmbeddedLens, LensSource};
+    for older in [15, 16] {
+        let (base, _, _) = legacy_parts();
+        let m = MemStore::new();
+        m.set(
+            SNAPSHOT,
+            format!("{{\"format\":\"lightcraft-catalog\",\"version\":{older},\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes(),
+        );
+        let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+        assert_eq!(r.upgraded_from, Some(older), "v{older}");
+        assert!(!r.kept.is_empty(), "v{older}: the files it was are kept");
+        let id = c.photos().next().unwrap().id;
+        j.append(&[Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() })) }]).unwrap();
+        drop(j);
+        let (_, c, _) = Journal::open(Box::new(m)).unwrap();
+        assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
+    }
 }

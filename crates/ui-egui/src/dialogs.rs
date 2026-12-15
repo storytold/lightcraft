@@ -266,6 +266,8 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::LightroomCatalog { .. } => 440.0,
         Dialog::LightroomDestination { .. } => 480.0,
         Dialog::Welcome { .. } => 460.0,
+        // release notes are running text: at the 380 default every note wraps into a tall, thin column (#4382)
+        Dialog::WhatsNew => 560.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
@@ -871,6 +873,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::MergeResult { .. } => "Photo Merge Result",
         Dialog::Settings { .. } => "Settings",
         Dialog::ConfirmDelete { .. } => "Delete Photos",
+        Dialog::EmptyRecentlyDeleted { .. } => "Empty Recently Deleted",
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
@@ -934,7 +937,9 @@ fn cancel_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 fn ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool, sam: &SamState) -> String {
     match dlg {
         Dialog::Import { opts } => import_ok_label(opts),
-        Dialog::Export { .. } => photos_ok_label("Export", app.session.selection.ids.len().max(1)),
+        Dialog::Export { photos, .. } => {
+            photos_ok_label("Export", photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len()))
+        }
         Dialog::SamModel { .. } => sam_ok_label(dlg, sam).to_string(),
         _ => fixed_ok_label(app, dlg, informational).to_string(),
     }
@@ -976,6 +981,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
         Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
+        Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
         | Dialog::NewAlbum { .. }
         | Dialog::NewSmartAlbum { .. }
@@ -1049,7 +1055,7 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     );
     let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
         if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
-    !rename_blocked && (informational || (!waiting && !bad_rules))
+    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules))
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
@@ -1118,9 +1124,10 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             }
             closed = true;
         }
-        Err(e) if matches!(dlg, Dialog::MovePhotos { .. }) => {
+        // (nor is a refusal to empty Recently Deleted dropped in silence)
+        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. }) => {
             app.toast(ctx, e);
-            closed = true;
+            closed = !dlg.waits_for_path_copy();
         }
         // photos whose capture time doesn't read are left as they were: say so
         Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["unreadable"].as_u64().is_some_and(|n| n > 0) => {
@@ -1415,6 +1422,59 @@ fn lightroom_result_body(ui: &mut egui::Ui, dlg: &mut Dialog) {
     }
     for detail in details.iter() {
         ui.add(egui::Label::new(detail).wrap().selectable(true));
+    }
+}
+
+/// The browser can confirm or reject a copy asynchronously and can offer the same paths as a file.
+fn kept_path_buttons(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    paths: &[String],
+    copy_result: &mut Option<std::sync::Arc<std::sync::OnceLock<bool>>>,
+) {
+    if let Some(copied) = copy_result.as_ref().and_then(|result| result.get()).copied()
+        && !ui.is_sizing_pass()
+        && !craft::ui::runtime::measure::active(ui.ctx())
+    {
+        *copy_result = None;
+        if copied {
+            app.toast(ui.ctx(), crate::i18n::copied_file_paths(paths.len()));
+        } else {
+            app.toast_error(ui.ctx(), crate::i18n::tr("The browser could not copy the paths. Use Save Path List to keep a text file."));
+        }
+    }
+    if copy_result.is_some() {
+        ui.label(crate::i18n::tr("Waiting for clipboard access…"));
+    } else if dialog_button(ui, "button:copyKeptPaths", "Copy File Paths") {
+        if let Some(copy) = &app.services.copy_file_paths {
+            let result = std::sync::Arc::new(std::sync::OnceLock::new());
+            *copy_result = Some(result.clone());
+            let ctx = ui.ctx().clone();
+            copy(
+                paths,
+                Box::new(move |copied| {
+                    let _ = result.set(copied);
+                    ctx.request_repaint();
+                }),
+            );
+        } else {
+            ui.ctx().copy_text(paths.join("\n"));
+            let message = if paths.len() == 1 {
+                crate::i18n::tr("Copy requested for one file path").to_owned()
+            } else {
+                crate::i18n::tr_format!("Copy requested for {count} file paths", count = paths.len())
+            };
+            app.toast(ui.ctx(), message);
+        }
+    }
+    if app.services.copy_file_paths.is_some()
+        && let Some(write) = &mut app.services.write
+        && dialog_button(ui, "button:saveKeptPaths", "Save Path List")
+    {
+        match write("recently-deleted-paths.txt", paths.join("\n").as_bytes()) {
+            Ok(()) => app.toast(ui.ctx(), crate::i18n::tr("Path list sent for saving")),
+            Err(error) => app.toast_error(ui.ctx(), crate::i18n::tr_format!("Could not save the path list: {error}", error = error)),
+        }
     }
 }
 
@@ -2331,6 +2391,35 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
+        }
+        Dialog::EmptyRecentlyDeleted { ids, files, paths, copy_result, .. } => {
+            let what = if ids.len() == 1 {
+                crate::i18n::tr("this photo").to_string()
+            } else {
+                crate::i18n::tr_format!("these {count} photos", count = ids.len())
+            };
+            ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
+            // Even distinct source paths can be aliases. A path count is never advice to erase a file.
+            let storage = if cfg!(target_arch = "wasm32") {
+                crate::i18n::tr("No files will be deleted from browser storage.")
+            } else {
+                crate::i18n::tr("No files will be deleted from disk.")
+            };
+            ui.label(egui::RichText::new(storage).color(t.text_dim));
+            match *files {
+                0 => {}
+                1 => {
+                    ui.label(egui::RichText::new(crate::i18n::tr("This library will stop using one source path.")).color(t.text_dim));
+                }
+                n => {
+                    let count = crate::i18n::tr_format!("This library will stop using {files} source paths.", files = n);
+                    ui.label(egui::RichText::new(count).color(t.text_dim));
+                }
+            }
+            if !paths.is_empty() {
+                kept_path_buttons(app, ui, paths, copy_result);
+            }
+            ui.label(egui::RichText::new(crate::i18n::tr("Undo returns the photos to Recently Deleted.")).color(t.text_dim));
         }
         Dialog::MovePhotos { .. } => move_photos_body(ui, t, dlg),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),

@@ -11,6 +11,7 @@
 //! - while a text field has keyboard focus, accelerators without ⌘ (`G`, `1`, `Delete`…) and the
 //!   text-editing ones (⌘A/⌘C/⌘V/⌘X/⌘Z) are removed, so typing and text editing work; they come
 //!   back when the field loses focus.
+//! - while a system Open or Save panel is up, another menu bar is installed ([`crate::panel_menu`]).
 //!
 //! Menu events never pass through the egui shortcut handler. [`NativeMenu::update`] therefore runs
 //! every queued command through [`lightcraft_ui_egui::menubar::run_native_command`]: while the
@@ -27,6 +28,8 @@ use lightcraft_ui_egui::menubar::{
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use serde_json::Value;
+
+use crate::panel_menu::Bar;
 
 const QUIT: &str = "app.quit";
 /// Settings… (the app menu on macOS; Edit elsewhere).
@@ -444,6 +447,7 @@ impl NativeMenu {
         };
         m.rebuild(app);
         app.native_menu = true;
+        crate::panel_menu::install(ctx);
         m
     }
 
@@ -622,6 +626,13 @@ impl NativeMenu {
             if lightcraft_ui_egui::menubar::run_native_command(app, &cmd, params) == lightcraft_ui_egui::menubar::NativeCommand::Quit {
                 quit = true;
             }
+        }
+        // A system Open or Save panel has a menu bar of its own (`panel_menu`): installing or
+        // syncing this one would take ⌘V and the like from the panel's text fields again.
+        match crate::panel_menu::frame() {
+            Bar::Own => {}
+            Bar::Panel => return quit,
+            Bar::Restore(_panel_bar) => self.menu.init_for_nsapp(),
         }
         let bar = menu_bar(app);
         if structure_of(&bar, &app.ui.settings.keymap) != self.structure {
