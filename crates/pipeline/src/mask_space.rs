@@ -148,6 +148,21 @@ fn turned(turn: Orientation, p: Point) -> Point {
     Point::new(x, y)
 }
 
+/// Turn a fixed Lens Blur area with the oriented photo.
+pub fn turn_focus_area(area: &mut lightcraft_develop::FocusArea, turn: Orientation) {
+    area.center = turned(turn, area.center);
+    if turn.to_parts().1 % 2 != 0 {
+        std::mem::swap(&mut area.rx, &mut area.ry);
+    }
+}
+
+/// Turn a Lens Blur brush stroke with the oriented photo.
+pub fn turn_lens_blur_stroke(stroke: &mut lightcraft_develop::BrushStroke, turn: Orientation) {
+    for point in &mut stroke.points {
+        *point = turned(turn, *point);
+    }
+}
+
 /// A normalized offset (a vector, not a place) under `turn`: the image of its tip less the
 /// image of the origin, so a flip or quarter turn changes its direction but not where it starts.
 fn turned_offset(turn: Orientation, v: Point) -> Point {

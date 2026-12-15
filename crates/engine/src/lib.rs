@@ -2003,6 +2003,21 @@ impl Session {
         if let Some(now) = self.develop_of(id)
             && let Some(t) = orientation_change(now.orientation, settings.orientation)
         {
+            if settings.lens_blur.area == now.lens_blur.area
+                && let Some(area) = &mut settings.lens_blur.area
+            {
+                lightcraft_pipeline::mask_space::turn_focus_area(area, t);
+            }
+            for stroke in &mut settings.lens_blur.focus_strokes {
+                if now.lens_blur.focus_strokes.contains(stroke) {
+                    lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t);
+                }
+            }
+            for stroke in &mut settings.lens_blur.blur_strokes {
+                if now.lens_blur.blur_strokes.contains(stroke) {
+                    lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t);
+                }
+            }
             let kept_spot = |s: &lightcraft_develop::Spot| now.spots.contains(s);
             let kept_eye = |e: &lightcraft_develop::RedEye| now.red_eye.contains(e);
             if (settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))

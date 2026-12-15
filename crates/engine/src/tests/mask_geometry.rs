@@ -410,3 +410,49 @@ fn a_pending_click_on_an_old_object_mask_is_in_the_masks_coordinates() {
         assert!((got.x - want.x).abs() < 1e-9 && (got.y - want.y).abs() < 1e-9, "{got:?} vs {want:?}");
     }
 }
+
+#[test]
+fn lens_blur_follows_photo_rotation_and_keeps_pasted_geometry() {
+    use lightcraft_develop::{BrushStroke, FocusArea};
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    let p = Point::new(0.2, 0.3);
+    d.lens_blur.area = Some(FocusArea { center: p, rx: 0.3, ry: 0.1 });
+    d.lens_blur.focus_strokes = vec![BrushStroke { points: vec![p], ..Default::default() }];
+    d.lens_blur.blur_strokes = d.lens_blur.focus_strokes.clone();
+    s.set_develop(id, d, "Lens Blur").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let d = active_dev(&s);
+    let area = d.lens_blur.area.unwrap();
+    let near = |a: Point, b: Point| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9;
+    assert!(near(area.center, Point::new(0.7, 0.2)) && area.rx == 0.1 && area.ry == 0.3);
+    assert!(near(d.lens_blur.focus_strokes[0].points[0], area.center));
+    assert!(near(d.lens_blur.blur_strokes[0].points[0], area.center));
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let d = active_dev(&s);
+    let area = d.lens_blur.area.unwrap();
+    assert!(near(area.center, p) && area.rx == 0.3 && area.ry == 0.1);
+    assert!(near(d.lens_blur.focus_strokes[0].points[0], p));
+    assert!(near(d.lens_blur.blur_strokes[0].points[0], p));
+
+    let mut orientation_edit = d.clone();
+    orientation_edit.orientation = orientation_edit.orientation.rotated(true);
+    s.set_develop(id, orientation_edit, "Sync orientation").unwrap();
+    let turned = active_dev(&s);
+    assert!(near(turned.lens_blur.area.unwrap().center, Point::new(0.7, 0.2)));
+    assert!(near(turned.lens_blur.focus_strokes[0].points[0], Point::new(0.7, 0.2)));
+    assert!(near(turned.lens_blur.blur_strokes[0].points[0], Point::new(0.7, 0.2)));
+
+    let mut pasted = turned;
+    pasted.orientation = pasted.orientation.rotated(true);
+    let q = Point::new(0.4, 0.6);
+    pasted.lens_blur.area.as_mut().unwrap().center = q;
+    pasted.lens_blur.focus_strokes[0].points[0] = q;
+    pasted.lens_blur.blur_strokes[0].points[0] = q;
+    s.set_develop(id, pasted, "Paste").unwrap();
+    let d = active_dev(&s);
+    assert!(near(d.lens_blur.area.unwrap().center, q));
+    assert!(near(d.lens_blur.focus_strokes[0].points[0], q));
+    assert!(near(d.lens_blur.blur_strokes[0].points[0], q));
+}
