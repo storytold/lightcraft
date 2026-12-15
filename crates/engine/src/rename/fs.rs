@@ -144,25 +144,24 @@ impl MoveFs for RealFs {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use rustix::fs::{CWD, RenameFlags, renameat_with};
+            use rustix::io::Errno;
             match renameat_with(CWD, a, CWD, b, RenameFlags::NOREPLACE) {
                 Ok(()) => return Ok(()),
-                Err(rustix::io::Errno::XDEV) => return move_across_volumes(self, a, b),
-                Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::NOTSUP) => {}
+                Err(Errno::XDEV) => return move_across_volumes(self, a, b),
+                // (a list, not a pattern: NOTSUP and OPNOTSUPP are one value on Linux, two on macOS)
+                Err(e) if [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        // Older systems and volumes without exclusive rename can still link exclusively.
+        // Without exclusive rename a hard link still fails when `b` exists. Volumes with
+        // neither (FAT, some network shares) fall back to a plain rename after the check above.
         match std::fs::hard_link(a, b) {
             Ok(()) => std::fs::remove_file(a).inspect_err(|_| {
                 // both names are the same file: dropping the new one loses nothing
                 let _ = std::fs::remove_file(b);
             }),
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => move_across_volumes(self, a, b),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Err(e) => Err(e),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             Err(_) => std::fs::rename(a, b)
                 .or_else(|e| if e.kind() == std::io::ErrorKind::CrossesDevices { move_across_volumes(self, a, b) } else { Err(e) }),
         }
@@ -192,8 +191,11 @@ impl MoveFs for RealFs {
         }
         // Only clean up a partial we actually created. Another writer may have won the name.
         let mut from = open_regular(a, &checked)?;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
-        let copied = crate::import_move::copy_in_chunks(&mut from, &mut f).and_then(|_| f.sync_all());
+        let mut f = partial_options().open(&partial)?;
+        let copied = crate::import_move::copy_in_chunks(&mut from, &mut f)
+            // after the bytes, so a read-only original can't stop the writes
+            .and_then(|_| keep_permissions(&f, &checked))
+            .and_then(|()| f.sync_all());
         drop(f);
         let placed = copied.and_then(|()| self.rename_no_replace(&partial, b));
         if placed.is_err() {
@@ -209,6 +211,32 @@ impl MoveFs for RealFs {
     fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
         crate::import_move::sibling_photo(sidecar)
     }
+}
+
+/// How a copy's temporary file is made: new, and on Unix private until it is whole, so a private
+/// original is never readable by others while it is copied.
+fn partial_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+/// Gives the copy `f` the permissions of the original (`of`), so a private file stays private. A
+/// disk whose modes are fixed when it is mounted (FAT, some shares) refuses and keeps its own.
+#[cfg(unix)]
+fn keep_permissions(f: &std::fs::File, of: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match f.set_permissions(std::fs::Permissions::from_mode(of.permissions().mode() & 0o777)) {
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_permissions(_f: &std::fs::File, _of: &std::fs::Metadata) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Opens `a` for reading and checks the open handle is the regular file `checked` (the
@@ -383,10 +411,34 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(b);
         return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", b.display())));
     }
+    if let Err(e) = sync_parent(b) {
+        let _ = std::fs::remove_file(b);
+        return Err(e);
+    }
     std::fs::remove_file(a).inspect_err(|_| {
         // the original stays: drop the copy so the file isn't in two places
         let _ = std::fs::remove_file(b);
     })
+}
+
+/// Makes the new name `b` durable before the original goes, so a power cut never leaves the file
+/// under neither name. A folder that can't be synced (a file system without it, or one we may
+/// write to but not read) leaves nothing more to do.
+#[cfg(unix)]
+fn sync_parent(b: &Path) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    let dir = b.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let cannot = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY, Errno::NOSYS, Errno::ACCESS];
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if !cannot.iter().any(|n| e.raw_os_error() == Some(n.raw_os_error())) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Windows can't open a folder to sync it (NTFS journals the new name), and the web has none.
+#[cfg(not(unix))]
+fn sync_parent(_b: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub(super) use crate::import_move::same_bytes as same_contents;
@@ -455,6 +507,30 @@ mod open_regular_tests {
         }
         std::fs::remove_dir_all(dir)?;
         assert!(matches!(result, Ok(true)), "FIFO should be refused without waiting: {result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_keeps_the_original_s_permissions() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        /// The scratch folder goes away with the test, also when it fails.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("lc-copy-mode-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let guard = Scratch(dir);
+        let (a, b) = (guard.0.join("a.raw"), guard.0.join("b.raw"));
+        std::fs::write(&a, b"photo")?;
+        // (a mode no usual umask gives a new file)
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o604))?;
+        RealFs.copy_no_replace(&a, &b)?;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
+        let (from, to) = (mode(&a)?, mode(&b)?);
+        assert_eq!(to, from, "the copy is no more open than the original");
         Ok(())
     }
 

@@ -22,6 +22,7 @@ pub mod library_problem;
 pub mod map;
 pub mod mask_effects;
 pub mod masking;
+pub mod negative;
 pub mod notices;
 pub mod people;
 pub mod person;

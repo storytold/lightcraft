@@ -654,17 +654,29 @@ fn a_gpu_lost_while_running_turns_the_gpu_off_next_time() {
 #[test]
 fn a_lost_window_device_is_recognised_from_the_panic() {
     let payload: Box<dyn std::any::Any + Send> = Box::new("called `Result::unwrap()` on an `Err` value: Lost".to_string());
-    assert_eq!(lost_device_panic(payload.as_ref()).as_deref(), Some("the window's GPU device was lost"));
+    assert_eq!(lost_device_panic(payload.as_ref(), false).as_deref(), Some("the window's GPU device was lost"));
     let payload: Box<dyn std::any::Any + Send> = Box::new("Validation Error\n\nCaused by:\n  Parent device is lost");
-    assert!(lost_device_panic(payload.as_ref()).is_some());
+    assert!(lost_device_panic(payload.as_ref(), false).is_some());
     let payload: Box<dyn std::any::Any + Send> = Box::new("device lost (Unknown): Device is lost".to_string());
-    assert!(lost_device_panic(payload.as_ref()).is_some());
+    assert!(lost_device_panic(payload.as_ref(), false).is_some());
     for other in ["index out of bounds: the len is 3 but the index is 7", "called `Result::unwrap()` on an `Err` value: Lost connection to peer"] {
         let payload: Box<dyn std::any::Any + Send> = Box::new(other.to_string());
-        assert_eq!(lost_device_panic(payload.as_ref()), None, "{other}");
+        assert_eq!(lost_device_panic(payload.as_ref(), false), None, "{other}");
     }
     let payload: Box<dyn std::any::Any + Send> = Box::new(42u32);
-    assert_eq!(lost_device_panic(payload.as_ref()), None, "not a message");
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None, "not a message");
+}
+
+/// Issue #5566: on Linux/Vulkan the window shares its device with the GPU renderer, which got the
+/// device-lost callback; egui-wgpu then panicked with a message that does not name the loss. With
+/// the shared device reported lost the panic is a lost window device; on a healthy device the same
+/// panic is not mistaken for one.
+#[test]
+fn a_renderer_panic_after_the_shared_device_was_lost_is_a_lost_window_device() {
+    let msg = "Failed to create staging buffer for index data. Index count: 70338. Required index buffer size: 281352. Actual size 434064 and capacity: 434064 (bytes)";
+    let payload: Box<dyn std::any::Any + Send> = Box::new(msg.to_string());
+    assert!(lost_device_panic(payload.as_ref(), true).is_some());
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None);
 }
 
 /// Issue #1337: the restart keeps the options and the library the launch chose (also one named

@@ -870,6 +870,7 @@ fn partial_rollback_follows_a_stranded_original_and_recovers_it() {
                 retry_inverse: vec![],
                 retry_sidecars: vec![],
                 stem_shares: Default::default(),
+                album_selection: None,
             };
             if command == "undo" {
                 s.undo.push(entry);
@@ -919,6 +920,7 @@ fn refused_catalog_rename_with_stranded_file_can_be_undone() {
                 retry_inverse: vec![],
                 retry_sidecars: vec![],
                 stem_shares: Default::default(),
+                album_selection: None,
             };
             if command == "undo" {
                 s.undo.push(entry)

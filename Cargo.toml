@@ -100,7 +100,6 @@ chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 rayon = "1"
 # free/total space of a drive (engine's low-disk alert); MIT OR Apache-2.0, pure Rust (rustix / windows-sys)
 fs4 = { version = "1.1", default-features = false }
-rustix = { version = "1.1", features = ["fs"] } # atomic no-replace file moves
 winapi-util = "0.1" # lightcraft-catalog reads a file's volume serial number and file index with it on Windows
 proptest = "1"
 bytemuck = { version = "1", features = ["derive"] }
@@ -108,6 +107,7 @@ crc32fast = "1"
 siphasher = "1"
 libm = "0.2" # pure-Rust maths for lightcraft-film (target-independent results)
 libc = "0.2" # Unix nonblocking file opens and process CPU time in benches
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] } # safe geteuid, no-follow opens and no-replace renames (the engine forbids unsafe)
 dhat = "0.3" # opt-in heap profiling (lightcraft-cli --features dhat-heap) and heap tests; never in product builds
 
 # The host's time zone: the catalog stores local civil times, so a file's modification time and

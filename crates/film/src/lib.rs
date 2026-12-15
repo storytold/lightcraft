@@ -266,6 +266,12 @@ impl Converter {
         self.enc
     }
 
+    /// Whether the neutral sample this was made with changed the white balance: it was given, and could be
+    /// made grey (a sample with a channel at black levels to black, which has no colour, and is ignored).
+    pub fn neutral_used(&self) -> bool {
+        self.colour.neutral_used
+    }
+
     /// The levelled linear positive of channel `ch`'s scan value, exposure folded in, capped at
     /// [`LEVELS_CAP`].
     fn levelled(&self, v: f32, ch: usize) -> f32 {
