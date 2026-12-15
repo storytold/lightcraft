@@ -1695,6 +1695,55 @@ fn copy_with_a_folder_template() {
 }
 
 #[test]
+fn import_templates_read_each_cameras_serial_and_preserve_the_original_digits() {
+    let root = temp_dir("camera-tags");
+    let src = root.join("Card");
+    let dest = root.join("Photos");
+    for (i, body) in ["A", "B"].into_iter().enumerate() {
+        let meta = lightcraft_meta::Metadata {
+            make: Some("Studio".into()),
+            serial_number: Some(format!("007{body}")),
+            lens_make: Some("Optics".into()),
+            lens_serial_number: Some("Other".into()),
+            capture_time: lightcraft_meta::DateTime::parse_iso("2025-08-09T12:34:56"),
+            ..Default::default()
+        };
+        let xmp = lightcraft_meta::write_xmp(&meta, None);
+        write_png_with_metadata(&src.join(body).join("IMG_0031.png"), i as u8, None, Some(&xmp));
+    }
+    let mut s = Session::new().with_fs();
+    let report = s
+        .execute(
+            "library.import",
+            &json!({
+                "paths": [src], "mode": "copy", "destination": dest,
+                "organize": "{camera_make}/{lens_make}/{event}", "event": "Concert",
+                "rename": "{camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}"
+            }),
+        )
+        .unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    for serial in ["007A", "007B"] {
+        let name = format!("{serial}_20250809123456_0031.png");
+        assert!(dest.join("Studio/Optics/Concert").join(name).is_file(), "{report}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn import_camera_tags_are_literal_and_missing_metadata_uses_the_normal_fallbacks() {
+    use crate::import::{Organize, file_name};
+    let mut q = crate::rename::sample_photo();
+    q.meta.serial_number = "A/{seq}".into();
+    let org = Organize::Template("{camera_serial_number}".into());
+    assert_eq!(org.folders(&q), ["A-{seq}"]);
+    assert_eq!(file_name("{CAMERA_SERIAL_NUMBER}-{name}", &q, 7, ""), "A-{seq}-IMG_0042.CR3");
+    q.meta.serial_number.clear();
+    assert_eq!(org.folders(&q), ["unknown"]);
+    assert_eq!(file_name("{camera_serial_number}", &q, 7, ""), q.file_name);
+}
+
+#[test]
 fn import_event_is_literal_in_folder_and_file_names_and_lasts_one_import() {
     let root = temp_dir("import-event");
     let src = root.join("Card");

@@ -604,8 +604,8 @@ fn native_tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, id: egui::Id
         let height = ui.ctx().data(|data| data.get_temp::<f32>(height_key)).unwrap_or(212.0);
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     } else {
-        let event = (&lightcraft_engine::import::EVENT_TOKEN, crate::i18n::tr("Spring concert").to_owned());
-        let shown = ui.scope(|ui| tag_help_with(ui, key, text, id, Some(event)));
+        let tags = lightcraft_engine::import::IMPORT_TOKENS.iter().map(|(tag, example)| (tag, crate::i18n::tr(example).to_owned()));
+        let shown = ui.scope(|ui| tag_help_with(ui, key, text, id, tags));
         ui.ctx().data_mut(|data| data.insert_temp(height_key, shown.response.rect.height()));
     }
 }

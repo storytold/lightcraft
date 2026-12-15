@@ -30,7 +30,7 @@ pub(crate) fn unknown_tags_warning(ui: &mut egui::Ui, template: &str) {
 
 pub(super) fn import_unknown_tags_warning(ui: &mut egui::Ui, template: &str) {
     let mut unknown = lightcraft_engine::rename::unknown_tokens(template);
-    unknown.retain(|tag| !lightcraft_engine::import::event_tag(tag));
+    unknown.retain(|tag| !lightcraft_engine::import::import_tag(tag));
     show_unknown_tags(ui, unknown);
 }
 
@@ -105,7 +105,7 @@ pub(super) fn tag_help_with(
     key: &str,
     text: &mut String,
     edit_id: egui::Id,
-    extra: Option<(&lightcraft_engine::rename::TokenHelp, String)>,
+    extra: impl IntoIterator<Item = (&'static lightcraft_engine::rename::TokenHelp, String)>,
 ) {
     use lightcraft_engine::rename::{DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, token_example};
     let t = Tokens::get(ui.ctx());
