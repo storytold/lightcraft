@@ -28,7 +28,8 @@ const INSET: f32 = 20.0;
 /// A burst's title row.
 const TITLE_H: f32 = 30.0;
 
-/// The bursts shown, by the view's generation (which follows every catalog change).
+/// The bursts shown, by the view's generation (which moves with every catalog change but one that changed only
+/// develop state, which bursts don't read).
 pub type Shown = Arc<Vec<(u32, Vec<PhotoId>)>>;
 
 /// The bursts among the photos in view and the hidden members of their stacks, in view order.
@@ -58,7 +59,8 @@ fn bursts(app: &mut LightcraftApp) -> Shown {
 /// Every burst of the library: its number → its photos, pick first.
 pub type All = Arc<HashMap<u32, Vec<PhotoId>>>;
 
-/// Every burst of the library, built once per view generation (it follows every catalog change).
+/// Every burst of the library, built once per view generation (it moves with every catalog change but one that
+/// changed only develop state, which bursts don't read).
 fn all_bursts(app: &mut LightcraftApp) -> All {
     let (generation, _) = app.session.visible_shared();
     if let Some((g, b)) = &app.caches.burst_index

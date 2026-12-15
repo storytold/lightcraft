@@ -38,6 +38,8 @@ pub(crate) use rows::disclosure_name;
 pub(crate) use rows::{INDENT_STEP, MIN_INDENT_STEP, indent_step, step_for};
 use rows::{LIBFOLDER_REVEALED, SCROLL_TO_ROW, SideEvent, SideRow, SideSpec, content_width, set_tree_open, settle_layout, side_list};
 pub(crate) use sections::PlacedSection;
+#[cfg(test)]
+pub(crate) use sections::missing_counted_at;
 pub use sections::section_drag_feedback;
 
 /// Where the sidebar's visible part ends this frame (its inner right edge while the sidebar
