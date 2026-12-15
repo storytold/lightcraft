@@ -1397,7 +1397,7 @@ fn reorder_drop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect
 
 /// The header of a library view (All Photos, an album, a library folder…): the source's title and
 /// the photo count.
-fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
+fn library_header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
     let t = Tokens::get(ui.ctx());
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
     ui.painter().rect_filled(hr, 0.0, t.canvas);
@@ -1413,9 +1413,21 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
         .ceil()
         .min((hr.width() - 96.0).max(0.0).floor());
     let room = (hr.width() - 20.0 - count_w - 36.0).max(0.0);
-    let font = Tokens::role(ui, TypeRole::Heading);
-    let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
-    let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
+    let chosen = app.session.library_folder.clone().filter(|_| app.session.source == lightcraft_engine::LibrarySource::LibraryFolder);
+    if let Some(path) = chosen {
+        // a folder chosen under Folders: where it is, as a breadcrumb like a Local folder's
+        let crumbs = Rect::from_min_size(pos2(hr.left() + 20.0, hr.center().y - 12.0), vec2(room, 24.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(crumbs).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            folder_breadcrumbs(app, ui, &path, Crumbs::Library);
+        });
+        register(ui, "grid:title", crumbs);
+    } else {
+        let font = Tokens::role(ui, TypeRole::Heading);
+        let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
+        let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
+        // the title reads in full on hover only where it was trimmed
+        crate::widgets::register_with_tooltip(ui, "grid:title", title_rect, (title != full).then_some(full.as_str()));
+    }
     let count_box = Rect::from_min_max(pos2(hr.right() - 20.0 - count_w, hr.top()), pos2(hr.right() - 20.0, hr.bottom()));
     let label = egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim))
         .truncate()
@@ -1423,8 +1435,6 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
     let count = ui
         .scope_builder(egui::UiBuilder::new().max_rect(count_box).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| ui.add(label))
         .inner;
-    // the title reads in full on hover only where it was trimmed
-    crate::widgets::register_with_tooltip(ui, "grid:title", title_rect, (title != full).then_some(full.as_str()));
     crate::widgets::register(ui, "grid:count", count.rect);
     craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
     hr
@@ -1462,11 +1472,13 @@ fn folder_header(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_engi
                     .min((ui.available_width() * 0.45).floor());
                 let path_w = (ui.available_width() - count_w - gap.item).max(0.0).floor();
                 ui.allocate_ui_with_layout(vec2(path_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    folder_breadcrumbs(app, ui, &b.path);
+                    folder_breadcrumbs(app, ui, &b.path, Crumbs::Local);
                 });
                 let count = ui.add_sized(
                     vec2(count_w, 24.0),
-                    egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim)).truncate(),
+                    egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim))
+                        .truncate()
+                        .show_tooltip_when_elided(false),
                 );
                 register(ui, "grid:count", count.rect);
                 craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
@@ -1562,9 +1574,20 @@ pub(crate) fn crumbs(path: &str) -> Vec<(&str, String)> {
     out
 }
 
-fn folder_breadcrumbs(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
+/// Which view a breadcrumb heads, so what its folders open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Crumbs {
+    /// A Local folder: every folder above it opens under Local.
+    Local,
+    /// A folder chosen under Folders: a folder above it opens there when Folders has a row for
+    /// it that can be chosen; the others are only named.
+    Library,
+}
+
+fn folder_breadcrumbs(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, kind: Crumbs) {
     let t = Tokens::get(ui.ctx());
     ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
+    let tree = if kind == Crumbs::Library { Some(app.caches.folder_tree(&app.session.catalog)) } else { None };
     let crumbs = crumbs(path);
     let parts: Vec<&str> = crumbs.iter().map(|(name, _)| *name).collect();
     // With all sidebars open even four ellipses and their separators can exceed the row.
@@ -1595,11 +1618,25 @@ fn folder_breadcrumbs(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
             continue;
         }
         if last {
-            // the folder being shown: its name, with the whole path on hover
+            // the folder being shown: its name, with the whole path on hover (and not also egui's own
+            // tooltip of a name that is cut short)
             let text = egui::RichText::new(*part).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text);
-            let label = ui.put(rect, egui::Label::new(text).truncate());
+            let label = ui.put(rect, egui::Label::new(text).truncate().show_tooltip_when_elided(false));
             craft::ui::contract::tooltip::attach(&label, &path.to_owned().into());
             crate::widgets::register_response(format!("crumb:{i}"), rect, &label);
+        } else if let Some(tree) = &tree
+            && !crumbs.get(i).and_then(|(_, to)| super::left::folder_row_of(tree, to)).is_some_and(|n| n.selectable)
+        {
+            // a folder above it that Folders can't show on its own: only its name
+            let label = ui.put(
+                rect,
+                egui::Label::new(egui::RichText::new(*part).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim))
+                    .truncate()
+                    .show_tooltip_when_elided(false),
+            );
+            craft::ui::contract::tooltip::attach(&label, &path.to_owned().into());
+            crate::widgets::register_response(format!("crumb:{i}"), rect, &label);
+            separator(ui);
         } else {
             // an ancestor: a flat button that opens that folder
             let shown = Button::new((*part).to_owned())
@@ -1611,7 +1648,10 @@ fn folder_breadcrumbs(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
             if shown.clicked()
                 && let Some((_, to)) = crumbs.get(i)
             {
-                let _ = app.run("library.browse", json!({"path": to}));
+                let _ = match kind {
+                    Crumbs::Local => app.run("library.browse", json!({"path": to})),
+                    Crumbs::Library => app.run("library.source", json!({"kind": "libraryFolder", "path": to})),
+                };
             }
             separator(ui);
         }

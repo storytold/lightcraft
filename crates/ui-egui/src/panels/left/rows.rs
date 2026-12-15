@@ -541,8 +541,10 @@ struct Pinned {
     cells: Vec<(ColumnKey, Rect)>,
     /// The name as drawn: cut with an ellipsis where it does not fit before the count.
     label: String,
-    /// Whether the name had to be cut.
+    /// Whether the row shows less than the whole name.
     cut: bool,
+    /// Where the name starts.
+    name_left: f32,
     /// The name as far as it is drawn, from the row's start.
     label_rect: Rect,
     /// The count's text where it sits (only for a row that shows one).
@@ -557,8 +559,9 @@ impl Pinned {
     fn of(style: &StyleCx<'_>, rect: Rect, cells: &[(ColumnKey, Rect)], item: &SideRow, counts: Counts) -> Self {
         let ctx = style.frame_ctx();
         let measure = |text: &str| style.text_width(item.label_role(), text);
-        let disclosure = item.group || (counts.tree && item.depth == 0);
-        let indent = if counts.tree { indent_x(ctx, item.steps()) } else { 0.0 };
+        // (a leaf in a tree keeps the triangle's slot, which is wider than a narrowed step)
+        let disclosure = item.group || counts.tree;
+        let indent = if counts.tree { indent_x(ctx, item.depth) } else { 0.0 };
         let lead = label_lead(style, disclosure, item.icon.is_some()) + indent;
         let count_text = counts.text(item);
         let name_at = cells.iter().position(|(column, _)| *column == NAME);
@@ -566,7 +569,15 @@ impl Pinned {
         let gap_at = cells.iter().position(|(column, _)| *column == GAP);
         let Some(name_cell) = name_at.and_then(|at| cells.get(at)).map(|(_, rect)| *rect) else {
             // a list without columns: the row is all label
-            return Pinned { cells: cells.to_vec(), label: item.label.clone(), cut: false, label_rect: rect, count: None, dot: None };
+            return Pinned {
+                cells: cells.to_vec(),
+                label: item.label.clone(),
+                cut: false,
+                name_left: rect.left(),
+                label_rect: rect,
+                count: None,
+                dot: None,
+            };
         };
         let name_w = measure(&item.label);
         let mark_w = if item.mark.is_some() { GAP_MARK } else { 0.0 };
@@ -609,6 +620,15 @@ impl Pinned {
                 let (left, right) = (count_left - pad, count_left + width + pad);
                 cells[at].1 = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
             }
+        } else {
+            // the list's own cut, made here so that the row knows of it
+            let room = (name_cell.right() - style.tokens.space.pad.regular - label_left).max(0.0);
+            if name_w > room {
+                label = crate::widgets::elide_head(&item.label, room, measure);
+                drawn = measure(&label).min(room);
+            }
+            // (without a count to stop at, a row wider than the panel runs on past its edge)
+            cut = name_w > room.min(visible - label_left);
         }
         let count = count_at.and_then(|at| match pinned {
             Some(count_left) => {
@@ -625,7 +645,7 @@ impl Pinned {
             Rect::from_center_size(pos2(x, rect.center().y), vec2(8.0, 8.0))
         });
         let label_rect = Rect::from_min_size(name_cell.min, vec2((lead + drawn).min(name_cell.width()), name_cell.height()));
-        Pinned { cells, label, cut, label_rect, count, dot }
+        Pinned { cells, label, cut, name_left: label_left, label_rect, count, dot }
     }
 }
 
@@ -1080,16 +1100,10 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
             // declared disclosure-part response; no invented hit geometry.
             icx.part_opener(DISCLOSURE);
         }
-        if pinned.cut || item.tip.is_some() {
-            // the whole name where the pin cut it short, then what resting on the row says
-            let (full, cut, tip) = (item.label.clone(), pinned.cut, item.tip.clone());
+        if let Some(tip) = item.tip.clone() {
+            // (a name cut short is not said here: `full_name` shows it in its place)
             icx.tip(move |ui| {
-                if cut {
-                    ui.label(full);
-                }
-                if let Some(tip) = &tip {
-                    ui.label(tip.as_str());
-                }
+                ui.label(tip);
             });
         }
         list_row(item, &pinned, tree, show_counts)
@@ -1178,7 +1192,89 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
         };
         super::set_focused_folder(ui.ctx(), section.map_or(super::FocusedFolder::Leaf, super::FocusedFolder::SectionLeaf));
     }
+    full_name(ui, &out, source, selected, focused_key.as_deref(), counts, &style);
     SideOut { shown, events, response: Some(out.response.clone()), focused_key }
+}
+
+/// The whole name of a row that shows it cut short, where the short one is: on the row the pointer
+/// is over, or the one the arrow keys are on. It runs past the panel's edge over what is beside it,
+/// in the row's own colours, and only paints: the clicks and drags are the row's.
+fn full_name<E>(
+    ui: &mut egui::Ui,
+    out: &CollectionResponse<String, E>,
+    source: &SideRows,
+    selected: Option<&str>,
+    focused: Option<&str>,
+    counts: Counts,
+    style: &StyleCx<'_>,
+) {
+    let ctx = ui.ctx().clone();
+    if crate::widgets::carrying(&ctx) || ctx.input(|i| i.pointer.is_decidedly_dragging()) {
+        return;
+    }
+    let by_key = moved_by_key(&ctx);
+    let keyed = focused.filter(|_| by_key);
+    let pressed_at = ctx.input(|i| i.pointer.any_down().then(|| i.pointer.interact_pos()).flatten()).filter(|_| out.response.contains_pointer());
+    let row = out.shown.iter().find(|row| match keyed {
+        Some(key) => row.key == key,
+        // (a press takes the hover from the row: its name stays until the button is up)
+        None => row.hovered || pressed_at.is_some_and(|at| row.rect.contains(at)),
+    });
+    let Some(row) = row else { return };
+    let item = &source.rows[source.index[&row.key]];
+    if item.fill.is_some() || !item.register {
+        return;
+    }
+    let pinned = Pinned::of(style, row.rect, &row.cells, item, counts);
+    if !pinned.cut {
+        return;
+    }
+    let t = Tokens::get(&ctx);
+    // what the panel shows of the list: its rows scroll under the panel's top and a pinned header
+    let mut view = ui.clip_rect();
+    if let Some(header) = ctx.data(|d| d.get_temp::<Option<Rect>>(egui::Id::unique("left-pinned-rect"))).flatten()
+        && header.x_range().contains(row.rect.center().x)
+    {
+        view.min.y = view.min.y.max(header.bottom());
+    }
+    let band = row.rect.intersect(view);
+    if !band.is_positive() {
+        return;
+    }
+    let colors = &style.tokens.color;
+    let (fill, ink) = if selected == Some(row.key.as_str()) {
+        (colors.state.selected_hover, colors.text.on_selected)
+    } else {
+        (colors.state.hover, colors.text.normal)
+    };
+    let pad = style.control().pad_x;
+    let left = pinned.name_left.max(band.left() + pad);
+    let screen = ctx.content_rect();
+    let mut job = egui::text::LayoutJob::simple_singleline(item.label.clone(), Tokens::role(ui, item.label_role()), style.color(ink).egui());
+    // (a name longer than the window is wide)
+    job.wrap = egui::text::TextWrapping::truncate_at_width((screen.right() - left - pad).max(0.0));
+    let galley = ui.painter().layout_job(job);
+    // (at least to the panel's edge, so that no half of the count is left beside it)
+    let right = (left + galley.size().x + pad).max(super::sections::visible_right_of(&ctx).min(row.rect.right()));
+    let room = Rect::from_x_y_ranges(left..=right, band.y_range());
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("left-full-name"))).with_clip_rect(room);
+    painter.rect_filled(room, 0.0, t.chrome);
+    painter.rect_filled(room, 0.0, style.color(fill).egui());
+    painter.galley(pos2(left, row.rect.center().y - galley.size().y / 2.0), galley, t.text);
+    register(ui, format!("fullName:{}", item.id), room);
+}
+
+/// Whether the keyboard was used after the pointer: a list then shows where its arrow keys are, and
+/// not what the resting pointer happens to be over.
+fn moved_by_key(ctx: &egui::Context) -> bool {
+    let id = egui::Id::unique("left-moved-by-key");
+    // (the framework takes the keys it handles out of egui's own input)
+    let key = craft::ui::runtime::keys::pass_events(ctx).iter().any(|(_, event)| matches!(event, egui::Event::Key { pressed: true, .. }));
+    let pointer = ctx.input(|i| i.pointer.is_moving() || i.pointer.any_pressed());
+    if key || pointer {
+        ctx.data_mut(|d| d.insert_temp(id, key));
+    }
+    ctx.data(|d| d.get_temp(id)).unwrap_or(false)
 }
 
 /// The rows the list showed, listed under the names the control channel knows them by (and the

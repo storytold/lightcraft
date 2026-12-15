@@ -577,7 +577,7 @@ fn flatten(
     }
     let key = format!("local:{place}\u{1f}{path}");
     let id = format!("local:{path}");
-    rows.push(SideRow::new(id, "folder", name).key(key.clone()).depth(depth).group(open, format!("folderToggle:{path}")).tip(path));
+    rows.push(SideRow::new(id, "folder", name).key(key.clone()).depth(depth).group(open, format!("folderToggle:{path}")));
     meta.insert(key, Meta { path: path.to_string(), depth, transient, place: place.to_string() });
     if open {
         // An expansion owns the listing at its origin as well as the rows it opened.
@@ -623,7 +623,8 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     let mut meta = HashMap::new();
     let mut listings = LocalListings::default();
     let mut admitted = expansion_admissions(ui.ctx());
-    for (i, (name, path)) in local.places.iter().enumerate() {
+    let names = distinct_names(&local.places, &home_folder());
+    for (i, ((_, path), name)) in local.places.iter().zip(&names).enumerate() {
         let transient = local.browse_root.as_deref() == Some(path.as_str());
         let reveal = local.owner == Some(i);
         flatten(ui, path, name, path, 0, now, reveal, transient, &mut rows, &mut meta, LocalAbove::default(), &mut admitted, &mut listings);
@@ -808,6 +809,27 @@ pub(crate) struct LocalPlaces {
     /// A folder listed only for this session because the browsed folder is in no saved
     /// location (browsed from a breadcrumb, the CLI…); it stays while browsing below it.
     pub browse_root: Option<String>,
+}
+
+/// What Local calls each of `places`: its own name, and where two share one, as much of the end of
+/// the path as tells them apart (`Weddings/2024` and `Travel/2024`), from `~` in the home folder. A
+/// place shown under a name that is not its folder's (Home, a translated Pictures) keeps it.
+fn distinct_names(places: &[(String, String)], home: &str) -> Vec<String> {
+    let mut names: Vec<String> = places.iter().map(|(name, _)| name.clone()).collect();
+    for (at, (name, path)) in places.iter().enumerate() {
+        if folder_label(path) != *name || !places.iter().enumerate().any(|(other, (n, _))| other != at && n == name) {
+            continue;
+        }
+        // this one first, then the paths of the others that share its name
+        let mut paths = vec![path.clone()];
+        paths.extend(places.iter().enumerate().filter(|(other, (n, _))| *other != at && n == name).map(|(_, (_, p))| p.clone()));
+        let label = crate::panels::settings::recent_library_labels(&paths, Some(home)).into_iter().next().filter(|label| label != name);
+        if let Some(own) = names.get_mut(at) {
+            // (a place whose folder is called something else shares the name and not the path's end)
+            *own = label.unwrap_or_else(|| lightcraft_catalog::folders::folder_label(path));
+        }
+    }
+    names
 }
 
 fn folder_label(path: &str) -> String {
@@ -1403,6 +1425,21 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the skipped read should be immediately eligible to retry");
             std::thread::yield_now();
         }
+    }
+    /// Two places called the same are told apart by the folders they are in; the others keep their names.
+    #[test]
+    fn places_that_share_a_name_are_told_apart() {
+        let names = |places: &[(&str, &str)]| {
+            super::distinct_names(&places.iter().map(|(n, p)| (n.to_string(), p.to_string())).collect::<Vec<_>>(), "/home/me")
+        };
+        let kept =
+            names(&[("Pictures", "/home/me/Pictures"), ("2024", "/disk/Weddings/2024"), ("2024", "/disk/Travel/2024"), ("trip", "/disk/trip")]);
+        assert_eq!(kept, ["Pictures", "Weddings/2024", "Travel/2024", "trip"]);
+        // the same parent too: up to where they part
+        assert_eq!(names(&[("2024", "/a/jobs/2024"), ("2024", "/b/jobs/2024")]), ["a/jobs/2024", "b/jobs/2024"]);
+        assert_eq!(names(&[("Pictures", "/home/me/Pictures"), ("Pictures", "/disk/Pictures")]), ["~/Pictures", "disk/Pictures"]);
+        // a place shown under a name of its own keeps it, and the folder called that says where it is
+        assert_eq!(names(&[("Home", "/home/me"), ("Home", "/disk/Home")]), ["Home", "disk/Home"]);
     }
     #[test]
     fn the_standard_places_under_a_home_are_built_in_and_nothing_else_is() {

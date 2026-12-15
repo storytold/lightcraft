@@ -94,7 +94,7 @@ fn a_long_library_count_stays_inside_a_narrow_header() {
                 app.raw_input_hook(&ctx, &mut raw);
                 let mut out = ctx.run_ui(raw, |ui| {
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                        header = super::library_header(&app, ui, &cnt);
+                        header = super::library_header(&mut app, ui, &cnt);
                     });
                 });
                 out.textures_delta.clear();
