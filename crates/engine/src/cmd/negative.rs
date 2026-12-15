@@ -170,7 +170,7 @@ fn measure_scan(
 }
 
 /// Keeps a stored measurement the one its balance choice makes. An edit (`partial`, a merge or a
-/// preset's settings) that changes `measure_neutral` without naming a `measured` measures `after`
+/// preset's settings) that changes `measure_neutral` or `measure_border` without naming a `measured` measures `after`
 /// again with the new choice, as `develop.negative` does; one that carries a measurement of its
 /// own, and a photo without a measurement, are left as they are.
 pub(crate) fn measure_for_choice(
@@ -200,9 +200,10 @@ pub(crate) fn measure_for_preset_choice(
 }
 
 /// Whether [`remeasure_for_choice`] would measure: the edit names no measurement, the photo has one,
-/// and the balance choice changes.
+/// and the balance choice or the border changes.
 pub(crate) fn choice_needs_measuring(before: &DevelopSettings, after: &DevelopSettings, names_measurement: bool) -> bool {
-    !names_measurement && before.negative.measured.is_some() && after.negative.measure_neutral != before.negative.measure_neutral
+    let (b, a) = (&before.negative, &after.negative);
+    !names_measurement && b.measured.is_some() && (a.measure_neutral != b.measure_neutral || a.measure_border != b.measure_border)
 }
 
 /// [`measure_for_choice`] for an edit known to name a measurement or not. `fit`: the edit is stored

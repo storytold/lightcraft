@@ -1597,3 +1597,31 @@ fn later_measurements_keep_the_stated_border() {
     s.execute("develop.negative", &json!({"border": 20, "balance": "scene"})).unwrap();
     assert_eq!(negative(&s).measured, Some(scene));
 }
+
+/// An edit that changes only the border measures again with it, in one undo step, unless it
+/// carries a measurement of its own.
+#[test]
+fn a_border_only_edit_measures_again() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({"border": 8})).unwrap();
+    let old = negative(&s).measured.unwrap();
+    s.execute("develop.negative", &json!({"border": 30, "measure": true})).unwrap();
+    let wide = negative(&s).measured.unwrap();
+    assert_ne!(old, wide, "the border changes the area measured");
+    s.execute("develop.negative", &json!({"border": 8, "measure": true})).unwrap();
+    assert_eq!(negative(&s).measured, Some(old));
+
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measure_border": 0.3}}})).unwrap();
+    assert_eq!(negative(&s).measure_border, 0.3);
+    assert_eq!(negative(&s).measured, Some(wide), "the merge measured with the new border");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(negative(&s).measure_border, 0.08, "one undo step restores the border");
+    assert_eq!(negative(&s).measured, Some(old), "and the measurement");
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measure_border": 0.3}}})).unwrap();
+
+    // a merge that carries its own measurement keeps it
+    s.execute("develop.negative", &json!({"border": 8, "measure": true})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measure_border": 0.3, "measured": wide}}})).unwrap();
+    assert_eq!(negative(&s).measured, Some(wide));
+    assert_ne!(Some(wide), Some(old));
+}
