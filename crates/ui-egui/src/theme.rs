@@ -791,6 +791,10 @@ mod tests {
             let t = Tokens::for_kind(kind);
             let on_card = contrast(t.button, t.field);
             assert!(on_card >= STEP, "{kind:?}: a button on a scope card: {on_card:.2}");
+            // strips filled with the canvas (filter chips, the preview-only notice) outline their
+            // text buttons, because Paper's button fill is within 1.01:1 of its canvas
+            let outline = contrast(t.button_border, t.canvas);
+            assert!(outline >= 1.3, "{kind:?}: the outline of a button on the canvas: {outline:.2}");
             let cell = contrast(t.cell_selected, t.chrome);
             assert!(cell >= STEP, "{kind:?}: the selected cell off the panel: {cell:.2}");
             if kind.is_dark() {
