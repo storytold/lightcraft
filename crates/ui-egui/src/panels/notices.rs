@@ -1,9 +1,10 @@
 //! Things the user must not miss (issue #103): what the library says when it opens (a library that
-//! was upgraded, a lock that couldn't be taken, settings files that were damaged or unreadable) and
-//! host warnings such as a damaged `ui.json` or a graphics problem, each under a heading that says
-//! what it is about ([`Notice`], issue #5658); and quitting while changes are only in memory or
-//! while tasks that would be cut short are running (issue #345). Also, once per session, that the
-//! drive holding the preview cache is running low ([`disk_space_notice`]).
+//! was upgraded, a lock that couldn't be taken, settings files that were damaged or unreadable, a
+//! saved map source that can't be used) and host warnings such as a damaged `ui.json` or a graphics
+//! problem, each under a heading that says what it is about ([`Notice`], issue #5658); and quitting
+//! while changes are only in memory or while tasks that would be cut short are running (issue #345).
+//! Also, once per session, that the drive holding the preview cache is running low
+//! ([`disk_space_notice`]).
 
 use egui::RichText;
 use lightcraft_engine::library::{LibraryWarning, LibraryWarningKind};
@@ -32,6 +33,8 @@ pub const GRAPHICS_PROBLEM: &str = "Graphics problem";
 pub const CLOSED_UNEXPECTEDLY: &str = "LightCraft closed unexpectedly";
 /// Heading of the notice that the session's exit could not be recorded.
 pub const CRASH_REPORTING_UNAVAILABLE: &str = "Crash reporting unavailable";
+/// Heading of a notice that the library's saved map source can't be used, so the map shows OpenStreetMap.
+pub const MAP_SOURCE_UNAVAILABLE: &str = "Map source unavailable";
 
 /// A notice the user must not miss: its heading (an English translation key) and text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +54,7 @@ impl Notice {
             LibraryWarningKind::Upgraded => LIBRARY_UPGRADED,
             LibraryWarningKind::Unlocked => LIBRARY_NOT_LOCKED,
             LibraryWarningKind::Settings => SETTINGS_FILE_PROBLEM,
+            LibraryWarningKind::MapSource => MAP_SOURCE_UNAVAILABLE,
         };
         Self::new(heading, warning.text)
     }
@@ -662,9 +666,6 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
     chosen
 }
 
-/// Draw the prompt owning input, if any, and act on its answer: quit-while-tasks cancels jobs
-/// and re-checks for unsaved changes; quit-with-unsaved retries, quits or cancels; a settings
-/// notice is removed when acknowledged. Returns without drawing when no prompt is up.
 /// The notice the window shows now, if any: none while a quit prompt is up (it is drawn instead), nor a
 /// low-disk notice of the library open before, which [`show`] leaves undrawn until [`logic`] drops it.
 pub(crate) fn shown_notice(app: &LightcraftApp) -> Option<&Notice> {
@@ -676,6 +677,9 @@ pub(crate) fn shown_notice(app: &LightcraftApp) -> Option<&Notice> {
     (!stale).then_some(notice)
 }
 
+/// Draw the prompt owning input, if any, and act on its answer: quit-while-tasks cancels jobs
+/// and re-checks for unsaved changes; quit-with-unsaved retries, quits or cancels; a settings
+/// notice is removed when acknowledged. Returns without drawing when no prompt is up.
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     if let Some(QuitPrompt::Tasks(text)) = app.quit_prompt.clone() {
         let buttons = [("quitAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];

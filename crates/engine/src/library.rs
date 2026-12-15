@@ -206,8 +206,9 @@ pub struct Library {
     presets_saved: PresetsSaved,
     view_written: Vec<u8>,
     /// Settings files that were unreadable or damaged when the library opened (`library.info` →
-    /// `settingsWarnings`), what opening or a snapshot upgraded, and a lock that couldn't be taken;
-    /// shown by the UI once, see [`Session::take_library_notices`].
+    /// `settingsWarnings`), what opening or a snapshot upgraded, a lock that couldn't be taken, and
+    /// a saved map source that can't be used; shown by the UI once, see
+    /// [`Session::take_library_notices`].
     pub settings_warnings: Vec<LibraryWarning>,
     warnings_reported: usize,
     /// Settings files that couldn't be read or set aside: never overwritten this session.
@@ -530,6 +531,8 @@ pub enum LibraryWarningKind {
     Unlocked,
     /// A settings file was damaged, unreadable, or partly unusable.
     Settings,
+    /// The saved map source can't be used (an Esri layer without an ArcGIS key): the map shows OpenStreetMap.
+    MapSource,
 }
 
 /// A warning about the open library: what it is about, and the text to show.
@@ -1003,9 +1006,7 @@ impl Session {
         };
         self.gps_edited = owned(&prefs.gps_owned);
         self.captured_edited = owned(&prefs.captured_owned);
-        if let Some(notice) = self.map.load_source(prefs.map_source) {
-            settings.warnings.push(notice);
-        }
+        let map_notice = self.map.load_source(prefs.map_source);
         self.refresh_view();
         self.smart_previews_dir = prefs.smart_previews_dir.filter(|_| on_disk).map(PathBuf::from);
         if let Some(d) = &self.smart_previews_dir {
@@ -1100,6 +1101,7 @@ impl Session {
                 .map(|text| LibraryWarning { kind: LibraryWarningKind::Unlocked, text })
                 .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
                 .chain(settings.warnings.into_iter().map(|text| LibraryWarning { kind: LibraryWarningKind::Settings, text }))
+                .chain(map_notice.map(|text| LibraryWarning { kind: LibraryWarningKind::MapSource, text }))
                 .collect(),
             warnings_reported: 0,
             blocked: settings.blocked,
@@ -1597,8 +1599,8 @@ impl Session {
     }
 
     /// Warnings about the open library not handed out yet: its settings files, an upgrade that
-    /// kept the files it was, and a lock that couldn't be taken (the UI shows each once; the CLI
-    /// and MCP print them on stderr).
+    /// kept the files it was, a lock that couldn't be taken, and a saved map source that can't be
+    /// used (the UI shows each once; the CLI and MCP print them on stderr).
     pub fn take_library_warnings(&mut self) -> Vec<String> {
         self.take_library_notices().into_iter().map(|w| w.text).collect()
     }
