@@ -382,7 +382,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("develop.adjust", "Nudge Develop Value", [], None, "{control, delta}", has_active, |s, p| {
+        cmd!("develop.adjust", "Nudge Develop Value", [], None, "{control, delta, interaction?: number}", has_active, |s, p| {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.adjust", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.adjust", "unknown control"))?;
             let delta = f64_req(p, "delta", "develop.adjust")?;
@@ -486,7 +486,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Section",
             [],
             None,
-            "{section: profile|light|curve|color|mixer|grading|effects|vignette|grain|detail|optics|geometry}",
+            "{section: profile|light|curve|color|mixer|grading|effects|vignette|grain|detail|optics|geometry, interaction?: number}",
             has_active,
             |s, p| {
                 let sec = section_param(p, "develop.resetSection")?;
@@ -496,7 +496,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("develop.resetControl", "Reset Control", [], None, "{control}", has_active, |s, p| {
+        cmd!("develop.resetControl", "Reset Control", [], None, "{control, interaction?: number}", has_active, |s, p| {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
@@ -512,7 +512,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Lens Blur Brush Stroke",
             [],
             None,
-            "{mode: \"focus\"|\"blur\", points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?: 0..100, flow?: 1..100, amount?: 1..100 (how far the stroke refines), erase?: bool, autoMask?: bool, pressure?: [p,…] 0..1 per point} — Lens Blur Brush Refinement: Focus strokes stay sharp, Blur strokes are blurred",
+            "{mode: \"focus\"|\"blur\", points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?: 0..100, flow?: 1..100, amount?: 1..100 (how far the stroke refines), erase?: bool, autoMask?: bool, pressure?: [p,…] 0..1 per point, interaction?: number} — Lens Blur Brush Refinement: Focus strokes stay sharp, Blur strokes are blurred",
             has_active,
             |s, p| {
                 const C: &str = "lensBlur.brushStroke";
@@ -630,7 +630,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Lens Blur Brush",
             [],
             None,
-            "{mode?: \"focus\"|\"blur\"} — removes that brush's strokes (both brushes without `mode`)",
+            "{mode?: \"focus\"|\"blur\", interaction?: number} — removes that brush's strokes (both brushes without `mode`)",
             has_active,
             |s, p| {
                 const C: &str = "lensBlur.brushReset";
@@ -651,7 +651,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool}", has_active, |s, p| {
+        cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool, interaction?: number}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
             let on = bool_or(p, "enabled", true);
             edit(s, "develop.sectionEnabled", "Toggle Section", |d| {
@@ -738,7 +738,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "White Balance",
             [],
             None,
-            "{mode: asShot|auto|daylight|cloudy|shade|tungsten|fluorescent|flash|custom, temp?, tint?}",
+            "{mode: asShot|auto|daylight|cloudy|shade|tungsten|fluorescent|flash|custom, temp?, tint?, interaction?: number}",
             has_active,
             |s, p| {
                 let mode: WbMode =
@@ -883,38 +883,54 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"mixer": d.channel_mixer}))
             }
         ),
-        cmd!("develop.treatment", "Black & White", ["Photo"], Some("V"), "{bw?: bool} (toggles when omitted)", has_active, |s, p| {
-            edit(s, "develop.treatment", "Treatment", |d| {
-                let bw = p.get("bw").and_then(Value::as_bool).unwrap_or(d.treatment != Treatment::Bw);
-                d.treatment = if bw { Treatment::Bw } else { Treatment::Color };
-                Ok(())
-            })
-        }),
-        cmd!("develop.profile", "Set Profile", [], None, "{id: profile id (see profiles.list), amount?: 0..200}", has_active, |s, p| {
-            let id = str_param(p, "id").ok_or_else(|| bad("develop.profile", "missing id"))?.to_string();
-            if !crate::presets::PROFILES.iter().any(|x| x.id == id)
-                && !s.lut_profiles.iter().any(|x| x.id == id)
-                && !s.dcp_profiles.iter().any(|x| x.id == id)
-            {
-                return Err(bad("develop.profile", format!("unknown profile `{id}`")));
+        cmd!(
+            "develop.treatment",
+            "Black & White",
+            ["Photo"],
+            Some("V"),
+            "{bw?: bool, interaction?: number} (toggles when omitted)",
+            has_active,
+            |s, p| {
+                edit(s, "develop.treatment", "Treatment", |d| {
+                    let bw = p.get("bw").and_then(Value::as_bool).unwrap_or(d.treatment != Treatment::Bw);
+                    d.treatment = if bw { Treatment::Bw } else { Treatment::Color };
+                    Ok(())
+                })
             }
-            // an imported camera profile whose file is missing or damaged: choosing it would develop with the
-            // file's own colour without saying so
-            if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
-                return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
+        ),
+        cmd!(
+            "develop.profile",
+            "Set Profile",
+            [],
+            None,
+            "{id: profile id (see profiles.list), amount?: 0..200, interaction?: number}",
+            has_active,
+            |s, p| {
+                let id = str_param(p, "id").ok_or_else(|| bad("develop.profile", "missing id"))?.to_string();
+                if !crate::presets::PROFILES.iter().any(|x| x.id == id)
+                    && !s.lut_profiles.iter().any(|x| x.id == id)
+                    && !s.dcp_profiles.iter().any(|x| x.id == id)
+                {
+                    return Err(bad("develop.profile", format!("unknown profile `{id}`")));
+                }
+                // an imported camera profile whose file is missing or damaged: choosing it would develop with the
+                // file's own colour without saying so
+                if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
+                    return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
+                }
+                // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
+                if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
+                    return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
+                }
+                edit(s, "develop.profile", "Profile", |d| {
+                    d.profile.id = id.clone();
+                    d.profile.amount = f64_or(p, "amount", d.profile.amount).clamp(0.0, 200.0);
+                    Ok(())
+                })?;
+                s.note_profile_used(&id);
+                ok()
             }
-            // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
-            if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
-                return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
-            }
-            edit(s, "develop.profile", "Profile", |d| {
-                d.profile.id = id.clone();
-                d.profile.amount = f64_or(p, "amount", d.profile.amount).clamp(0.0, 200.0);
-                Ok(())
-            })?;
-            s.note_profile_used(&id);
-            ok()
-        }),
+        ),
         cmd!("profile.favorite", "Favorite Profile", [], None, "{id, favorite?: bool} (toggles when omitted)", always, |s, p| {
             let id = str_param(p, "id").ok_or_else(|| bad("profile.favorite", "missing id"))?.to_string();
             if crate::presets::profile(&id).is_none() && !s.lut_profiles.iter().any(|x| x.id == id) && !s.dcp_profiles.iter().any(|x| x.id == id) {
@@ -929,28 +945,36 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"favorite": want}))
         }),
-        cmd!("develop.curve", "Set Point Curve", [], None, "{channel: master|red|green|blue, points: [[x,y],...] in 0..1}", has_active, |s, p| {
-            let ch = str_param(p, "channel").unwrap_or("master").to_string();
-            let mut pts: Vec<Point> = p
-                .get("points")
-                .and_then(Value::as_array)
-                .ok_or_else(|| bad("develop.curve", "missing points"))?
-                .iter()
-                .filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?.clamp(0.0, 1.0), q.get(1)?.as_f64()?.clamp(0.0, 1.0))))
-                .collect();
-            // stored in the order the curve runs, as the editor draws and drags them
-            pts.sort_by(|a, b| a.x.total_cmp(&b.x));
-            edit(s, "develop.curve", "Tone Curve", |d| {
-                match ch.as_str() {
-                    "master" | "rgb" => d.curve.master = pts,
-                    "red" => d.curve.red = pts,
-                    "green" => d.curve.green = pts,
-                    "blue" => d.curve.blue = pts,
-                    other => return Err(bad("develop.curve", format!("unknown channel `{other}`"))),
-                }
-                Ok(())
-            })
-        }),
+        cmd!(
+            "develop.curve",
+            "Set Point Curve",
+            [],
+            None,
+            "{channel: master|red|green|blue, points: [[x,y],...] in 0..1, interaction?: number}",
+            has_active,
+            |s, p| {
+                let ch = str_param(p, "channel").unwrap_or("master").to_string();
+                let mut pts: Vec<Point> = p
+                    .get("points")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| bad("develop.curve", "missing points"))?
+                    .iter()
+                    .filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?.clamp(0.0, 1.0), q.get(1)?.as_f64()?.clamp(0.0, 1.0))))
+                    .collect();
+                // stored in the order the curve runs, as the editor draws and drags them
+                pts.sort_by(|a, b| a.x.total_cmp(&b.x));
+                edit(s, "develop.curve", "Tone Curve", |d| {
+                    match ch.as_str() {
+                        "master" | "rgb" => d.curve.master = pts,
+                        "red" => d.curve.red = pts,
+                        "green" => d.curve.green = pts,
+                        "blue" => d.curve.blue = pts,
+                        other => return Err(bad("develop.curve", format!("unknown channel `{other}`"))),
+                    }
+                    Ok(())
+                })
+            }
+        ),
         // ---- crop & rotate
         cmd!(
             "crop.set",
@@ -1144,7 +1168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Aspect",
             [],
             None,
-            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\"} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either",
+            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\", interaction?: number} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either",
             has_active,
             |s, p| {
                 let id = active(s, "crop.aspect")?;
@@ -1197,7 +1221,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{}", has_active, |s, _| {
+        cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{interaction?: number}", has_active, |s, _| {
             let id = active(s, "crop.rotateAspect")?;
             let (w, h) = crop_dims(s, id);
             edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
@@ -1210,7 +1234,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
-        cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{}", has_active, |s, _| {
+        cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{interaction?: number}", has_active, |s, _| {
             edit(s, "crop.reset", "Reset Crop", |d| {
                 d.crop = Default::default();
                 Ok(())
@@ -1222,7 +1246,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "HDR",
             [],
             None,
-            "{enabled?: bool (default: toggle), maxEv?: number 0..5 (headroom limit, stops above SDR white)} — HDR editing: highlights above SDR white for HDR exports and displays; every SDR render uses the SDR rendition (the hdr.sdr* controls)",
+            "{enabled?: bool (default: toggle), maxEv?: number 0..5 (headroom limit, stops above SDR white), interaction?: number} — HDR editing: highlights above SDR white for HDR exports and displays; every SDR render uses the SDR rendition (the hdr.sdr* controls)",
             has_active,
             |s, p| {
                 let id = active(s, "develop.hdr")?;

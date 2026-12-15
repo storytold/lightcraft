@@ -753,6 +753,10 @@ impl Session {
         };
         let serial =
             v.as_u64().ok_or_else(|| EngineError::BadParams { cmd: cmd.to_string(), msg: "`interaction` must be a non-negative integer".into() })?;
+        // serials count up from 1: 0 and anything past the last one issued never named an interaction
+        if serial == 0 || serial > self.interaction_serial {
+            return Err(EngineError::BadParams { cmd: cmd.to_string(), msg: format!("unknown interaction {serial}") });
+        }
         match self.interaction_serial() {
             Some(current) if current == serial => Ok(()),
             Some(current) => {

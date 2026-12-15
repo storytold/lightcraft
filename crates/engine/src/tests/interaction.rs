@@ -60,3 +60,17 @@ fn writes_and_end_naming_a_replaced_interaction_are_rejected_and_leave_the_new_o
     assert_eq!(s.interaction_serial(), None);
     assert_eq!(s.develop_of(id).unwrap().light.exposure, 1.0);
 }
+
+#[test]
+fn a_serial_never_issued_is_unknown_not_replaced_or_ended() {
+    let mut s = Session::with_demo();
+    let serial = s.execute("develop.beginInteraction", &json!({"label": "Crop"})).unwrap()["interaction"].as_u64().expect("serial");
+    for bad in [0, serial + 100] {
+        let err = s.execute("develop.set", &json!({"control": "light.contrast", "value": 10.0, "interaction": bad})).unwrap_err();
+        assert!(matches!(err, EngineError::BadParams { ref msg, .. } if msg.contains("unknown interaction")), "{err}");
+    }
+    assert_eq!(s.interaction_serial(), Some(serial));
+    s.execute("develop.endInteraction", &json!({"interaction": serial})).unwrap();
+    let err = s.execute("develop.set", &json!({"control": "light.contrast", "value": 10.0, "interaction": serial + 100})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { ref msg, .. } if msg.contains("unknown interaction")), "{err}");
+}
