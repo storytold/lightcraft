@@ -224,6 +224,32 @@ fn render_keys(s: &mut Session, id: PhotoId) -> [lightcraft_preview::Hash128; 3]
     ]
 }
 
+/// A preset preview remembered for a photo is worked out again when an imported camera profile changes under the
+/// same id: the catalog and the settings stay as they were, but the profile decodes to other colour.
+#[test]
+fn a_remembered_preset_preview_is_dropped_when_its_camera_profile_is_replaced() {
+    let dir = temp_dir("preview-replace");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let mut preset = s.presets[0].clone();
+    preset.settings = json!({"negative": {"enabled": true}, "profile": {"id": dcp_id}});
+    s.preset_applied(id, &preset, 1.0).unwrap();
+    assert_eq!(s.auto_wb_memo.len(), 1, "worked out and remembered");
+    s.auto_wb_memo[0].2.light.exposure = 3.0;
+    assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().light.exposure, 3.0, "remembered while nothing changes");
+    s.execute("profile.deleteImported", &json!({"id": dcp_id})).unwrap();
+    let other_dir = dir.join("files").join("b");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let mut other = swapping_profile("Swap");
+    other.color.color_matrix = [Some(Mat3([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]])), None];
+    std::fs::write(other_dir.join("Swap.dcp"), write_dcp(&other).unwrap()).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [other_dir.join("Swap.dcp").to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"][0]["id"], dcp_id.as_str(), "{r}");
+    assert_eq!(s.auto_wb_memo_at, s.catalog.revision, "the catalog did not change, so only the profile can drop the memo");
+    assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().light.exposure, 3.0, "worked out again with the new profile");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A camera profile deleted, or replaced by a different file under the same id, never has renders or decoded
 /// sources made with the old one stand in: before, the cache keys followed only the profile id, which the photo keeps.
 #[test]
@@ -337,6 +363,32 @@ fn smart_previews_are_built_without_the_imported_camera_profile() {
     let proxy = crate::smart::load(&crate::smart::existing_file_path(&smart_dir, crate::smart::sharded_file_path(&smart_dir, &p))).unwrap();
     let got = mean_rgb(&proxy.image);
     assert!(distance(got, plain) < distance(got, with), "the proxy has the file's own colour: {got:?}, plain {plain:?}, profiled {with:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read made with settings that change the camera profile isn't served from a smart preview, which keeps the file's
+/// own colour: its pixels aren't what the profile gives. A read with the photo's profile or none still is.
+#[test]
+fn a_read_with_another_camera_profile_is_not_served_from_a_smart_preview() {
+    use crate::media::SourceLevel;
+    let dir = temp_dir("proxy-profile-read");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    let plain = lightcraft_develop::DevelopSettings::default().profile.id;
+    s.execute("develop.profile", &json!({"id": plain})).unwrap();
+    s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap();
+    let files = dir.join("files");
+    std::fs::rename(&files, dir.join("files-offline")).unwrap();
+    s.media.forget(id);
+    assert_eq!(s.execute("photo.smartPreview", &json!({})).unwrap()["originalOnline"], false);
+    let own = s.develop_of(id).unwrap();
+    let mut profiled = (*own).clone();
+    profiled.profile.id = dcp_id;
+    let mut read = |d: &std::sync::Arc<lightcraft_develop::DevelopSettings>| s.sources_with(&[(id, Some(d.clone()))], SourceLevel::Thumb).remove(0).1;
+    let err = read(&std::sync::Arc::new(profiled)).expect_err("the proxy can't give the profile");
+    assert!(err.contains("smart preview"), "{err}");
+    let mut other = (*own).clone();
+    other.light.exposure = 1.0;
+    assert!(read(&std::sync::Arc::new(other)).is_ok(), "an edit that keeps the profile reads from the proxy");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -559,5 +611,99 @@ fn an_oversized_camera_profile_is_refused_while_it_is_read() {
     let r = s.execute("profile.import", &json!({"paths": [big.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"], json!([]), "{r}");
     assert_eq!(r["failed"][0][1], json!("the camera profile is larger than 64 MiB"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A merge that turns the conversion on and chooses an imported camera profile works the Auto white balance out on the
+/// positive of the photo developed with that profile, as choosing the profile first and then converting does.
+#[test]
+fn a_merge_choosing_a_profile_and_converting_reads_the_new_profile() {
+    let dir = temp_dir("merge-profile");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    let wb = |s: &Session| {
+        let d = s.develop_of(id).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    let convert = json!({"negative": {"enabled": true}});
+    // the photo's colour with the profile, converted
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    s.execute("develop.merge", &json!({"settings": convert})).unwrap();
+    let with = wb(&s);
+    // the same in one merge, the photo not having the profile yet
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    s.execute("develop.merge", &json!({"settings": convert})).unwrap();
+    let without = wb(&s);
+    assert_ne!(with, without, "the profile changes the Auto result, or the test shows nothing");
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "profile": {"id": dcp_id}}})).unwrap();
+    assert_eq!(wb(&s), with);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A command that could not work an Auto white balance out (the pixels did not load) still succeeds, keeps the
+/// white balance, and names the photo in its result.
+#[test]
+fn a_command_names_the_photos_whose_auto_white_balance_was_kept() {
+    let dir = temp_dir("kept");
+    let (mut s, id, _) = library_with_profile(&dir);
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let before = s.develop_of(id).unwrap().wb;
+    let fine = s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    assert!(fine.get("autoWbKept").is_none(), "{fine}");
+    s.media.forget(id);
+    std::fs::remove_file(dir.join("files").join("IMG_0003.dng")).unwrap();
+    let r = s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+    assert!(s.develop_of(id).unwrap().negative.enabled);
+    assert_eq!(s.develop_of(id).unwrap().wb, before);
+    let r = s.execute("develop.negative", &json!({"on": false})).unwrap();
+    assert!(r.get("autoWbKept").is_some(), "{r}");
+    // the next command starts clean
+    let r = s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    assert!(r.get("autoWbKept").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read of the photo as an edit would leave it (a hover preview, a refresh of Auto white balance) with a camera
+/// profile the photo doesn't have records no as-shot white balance: that is outside Undo, and it is the profile's
+/// reading, not the file's.
+#[test]
+fn a_read_with_another_camera_profile_does_not_record_the_as_shot_white() {
+    use crate::media::SourceLevel;
+    let dir = temp_dir("as-shot-substitute");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
+    let sentinel = Some((4000.0, 3.0));
+    s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: sentinel }).unwrap();
+    let mut with = (*s.develop_of(id).unwrap()).clone();
+    with.profile.id = dcp_id;
+    s.media.forget(id);
+    let read = s.sources_with(&[(id, Some(std::sync::Arc::new(with)))], SourceLevel::Thumb);
+    assert!(read[0].1.is_ok());
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, sentinel, "the substituted read teaches the catalog nothing");
+    // the photo as it is does
+    s.media.forget(id);
+    s.sources_with(&[(id, None)], SourceLevel::Thumb);
+    assert_ne!(s.catalog.photo(id).unwrap().as_shot_wb, sentinel);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read of the photo with a camera profile it doesn't have (a preset's preview) doesn't take the place of the decode
+/// the photo itself uses: when the original is gone, a read of the photo as it is still gets its pixels.
+#[test]
+fn a_read_with_another_camera_profile_leaves_the_photos_cached_decode() {
+    use crate::media::SourceLevel;
+    let dir = temp_dir("substitute-cache");
+    let (mut s, id, _) = library_with_profile(&dir);
+    assert!(s.sources_with(&[(id, None)], SourceLevel::Preview)[0].1.is_ok());
+    let mut with = (*s.develop_of(id).unwrap()).clone();
+    with.profile.id = "lc.color".into();
+    assert!(s.sources_with(&[(id, Some(std::sync::Arc::new(with)))], SourceLevel::Preview)[0].1.is_ok());
+    std::fs::remove_file(dir.join("files").join("IMG_0003.dng")).unwrap();
+    let again = s.sources_with(&[(id, None)], SourceLevel::Preview);
+    assert!(again[0].1.is_ok(), "{:?}", again[0].1.as_ref().err());
     let _ = std::fs::remove_dir_all(&dir);
 }

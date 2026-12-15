@@ -335,6 +335,9 @@ impl<'a> Placer<'a> {
                 if let Some(why) = &e.gpu_fallback {
                     entry["gpuFallback"] = json!(why);
                 }
+                if let Some(why) = &e.location_removed {
+                    entry["locationRemoved"] = json!(why);
+                }
                 self.out.push(entry);
             }
             Err(err) if self.stop_on_error => return Err(err),

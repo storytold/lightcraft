@@ -103,6 +103,10 @@ pub struct MapUi {
     /// The hover card shown over a pin (kept while the pointer is on it). Not saved.
     #[serde(skip)]
     pub hover_card: Option<crate::panels::map::HoverCard>,
+    /// What the list last did to a row that may not be on screen afterwards (a move into a closed
+    /// folder), shown and announced until the next thing it does. Not saved.
+    #[serde(skip)]
+    pub said: Option<String>,
     /// Photos in a private location whose Info panel map was asked for (Show Map): the photo, the
     /// location's id and its centre (bits), so another location, or another place under a reused id,
     /// asks again. Cleared when another library is opened. Not saved.
@@ -114,6 +118,11 @@ pub struct MapUi {
     /// library is opened. Not saved.
     #[serde(skip)]
     pub private_view_shown: Vec<(u64, u64, u64)>,
+    /// The maps were asked to show tiles (Show Map) while the saved locations are incomplete (one
+    /// left out may have been private): one approval for the Map view and the Info panel. Cleared
+    /// when another library is opened. Not saved.
+    #[serde(skip)]
+    pub incomplete_shown: bool,
 }
 
 impl MapUi {
@@ -136,8 +145,10 @@ impl MapUi {
         self.editing_radius = None;
         self.radius_typed = false;
         self.hover_card = None;
+        self.said = None;
         self.private_shown.clear();
         self.private_view_shown.clear();
+        self.incomplete_shown = false;
     }
 }
 
@@ -185,8 +196,10 @@ impl Default for MapUi {
             editing_radius: None,
             radius_typed: false,
             hover_card: None,
+            said: None,
             private_shown: Vec::new(),
             private_view_shown: Vec::new(),
+            incomplete_shown: false,
         }
     }
 }

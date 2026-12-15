@@ -925,18 +925,17 @@ fn map_hover_card_validates_all_its_parameters_first() {
     assert_eq!(s["hoverCard"]["index"], 1, "opened, then stepped");
 }
 
-/// Given Lock Markers on and only an active photo (no selection) without a position, When Paste Coordinates
-/// runs, Then that photo gets the copied position instead of the error that every selected photo has one.
+/// Lock Markers and no selection, only an active photo without a position: Paste Coordinates
+/// places it (as without the lock), not "every selected photo already has a position".
 #[test]
-fn paste_coordinates_with_lock_markers_reaches_an_active_photo() {
-    let (mut h, ids) = demo();
+fn lock_markers_pastes_coordinates_to_the_active_photo_alone() {
+    let (mut h, _) = demo();
     let all = ids_all(&mut h);
     let untagged = *all.iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
-    h.app.run("map.copyCoordinates", json!({"id": ids[0]})).unwrap();
-    h.app.run("library.select", json!({"ids": [untagged]})).unwrap();
+    h.app.ui.map.copied_gps = Some((10.0, 20.0));
+    h.app.ui.map.locked = true;
     h.app.session.selection.ids.clear();
     h.app.session.selection.active = Some(PhotoId(untagged));
-    h.app.ui.map.locked = true;
     h.app.run("map.pasteCoordinates", json!({})).unwrap();
-    assert_eq!(gps(&h, untagged), Some(PLACES[0]), "the active photo took the position");
+    assert_eq!(gps(&h, untagged), Some((10.0, 20.0)));
 }

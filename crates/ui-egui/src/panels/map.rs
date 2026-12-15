@@ -81,8 +81,9 @@ pub struct Points {
     /// Photos of the list without a valid position.
     pub without: usize,
     /// Each saved location's photos among [`Points::points`] (by location id), and the saved
-    /// locations' revision they were found for: found again only when the points (a new
-    /// [`Points`]) or the locations change, not every frame.
+    /// locations' membership revision (`membership_revision()`: what the locations and folders
+    /// hold, which opening, closing or renaming a folder leaves alone) they were found for: found
+    /// again only when the points (a new [`Points`]) or what the locations hold change, not every frame.
     inside: Option<(u64, std::collections::HashMap<u64, Vec<u64>>)>,
     /// How many of [`Points::points`] each location folder holds (every location inside it, at any
     /// depth, each photo once), found with [`Points::inside`] for the same revision. Only the count is
@@ -437,12 +438,25 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
                 .iter()
                 .any(|id| app.session.catalog.photo(*id).is_some_and(|ph| lightcraft_engine::map::from_gps(ph.meta.gps).is_some()));
             let m = &app.ui.map;
-            let q = if placed {
+            let mut q = if placed {
                 json!({"name": name, "fromSelection": true})
             } else {
                 json!({"name": name, "lat": m.center_lat, "lon": m.center_lon, "radius": 1000.0})
             };
-            app.run("map.location.add", q).inspect(|v| app.ui.map.active_location = v["id"].as_u64())
+            // into the folder picked in the list, as the list's + does
+            let folder = m.active_folder.filter(|f| app.session.map.locations.folder(*f).is_some());
+            if let Some(f) = folder {
+                q["folder"] = json!(f);
+            }
+            let made = app.run("map.location.add", q);
+            if let Ok(v) = &made {
+                app.ui.map.active_location = v["id"].as_u64();
+                let folder = v["folder"].as_u64();
+                if let Err(e) = locations::reveal(app, folder) {
+                    return Some(Err(e));
+                }
+            }
+            made
         }
         // {on?}: without it, toggles (H in the Map view, the toolbar's Hide Pins)
         "map.showPins" => {
@@ -797,7 +811,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.drop = drop;
 
     map_notes(app, ui, canvas_rect, &map_ui);
-    private_view_note(ui, canvas_rect, private_gate, &mut map_ui.private_view_shown);
+    if let Some(gate) = private_gate {
+        private_view_note(ui, canvas_rect, gate, &mut map_ui);
+    }
 
     // 5. Top Location Filter Bar & Breadcrumb
     if map_ui.show_filter_bar {
@@ -1177,8 +1193,10 @@ fn follow_view_area(app: &LightcraftApp, ui: &egui::Ui, map_ui: &mut crate::stat
 /// The private saved location the Map view is centred inside, when it wasn't asked to show it (Show Map): its
 /// approval key (its id and centre, so another place under a reused id asks again) and its name. While there is
 /// one the view fetches no tiles, so a place the person marked private isn't sent to a tile server unasked, as
-/// for the Info panel's map. Panning the view out of the location, or approving it, ends it.
-fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapUi) -> Option<((u64, u64, u64), String)> {
+/// for the Info panel's map. Panning the view out of the location, or approving it, ends it. Else, while the
+/// saved locations are incomplete ([`incomplete_note`]), the same with no key: the approval is
+/// `incomplete_shown`. Returns the key and what to say.
+fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapUi) -> Option<(Option<(u64, u64, u64)>, String)> {
     let at = Some((center.lat, center.lon));
     app.session
         .map
@@ -1188,18 +1206,20 @@ fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapU
         .filter(|l| l.private && l.contains(at))
         .map(|l| ((l.id, l.lat.to_bits(), l.lon.to_bits()), l.name.clone()))
         .find(|(key, _)| !m.private_view_shown.contains(key))
+        .map(|(key, name)| (Some(key), crate::i18n::tr_format!("In private location “{name}”", name = name)))
+        .or_else(|| incomplete_note(app, m).map(|note| (None, note)))
 }
 
 /// Tiles (the service is asked for the view plus one ring), unless the view is centred inside a private
-/// saved location nobody asked to see ([`private_view_gate`], returned): then none are fetched, as for the
-/// Info panel's map.
+/// saved location nobody asked to see, or the saved locations are incomplete ([`private_view_gate`],
+/// returned): then none are fetched, as for the Info panel's map.
 fn draw_tiles(
     app: &mut LightcraftApp,
     painter: &egui::Painter,
     canvas_rect: Rect,
     (center, zoom): (LatLon, f64),
     m: &crate::state::MapUi,
-) -> Option<((u64, u64, u64), String)> {
+) -> Option<(Option<(u64, u64, u64)>, String)> {
     let gate = private_view_gate(app, center, m);
     if gate.is_some() {
         painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
@@ -1209,13 +1229,29 @@ fn draw_tiles(
     gate
 }
 
-/// What the Map view says in place of its tiles while it is centred inside a private location (`gate`), with
-/// Show Map, which adds the location to `shown`.
-fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, gate: Option<((u64, u64, u64), String)>, shown: &mut Vec<(u64, u64, u64)>) {
-    let Some((key, name)) = gate else { return };
+/// While the saved locations are incomplete (entries of locations.json were left out, or it couldn't be
+/// read), one left out may have been private, so no map fetches tiles until Show Map, as exports then leave
+/// out every photo's location. What the maps say instead; `None` once complete or asked (`incomplete_shown`).
+pub(crate) fn incomplete_note(app: &LightcraftApp, m: &crate::state::MapUi) -> Option<String> {
+    if !app.session.map.locations.is_incomplete() || m.incomplete_shown {
+        return None;
+    }
+    // a file that couldn't be read can't be kept as it is (map.locations.confirm refuses): reopening reads it
+    let note = if app.session.locations_writable().is_err() {
+        crate::i18n::tr("Saved locations couldn't be read, so a private location may be here. Make locations.json readable, then reopen the library.")
+    } else {
+        crate::i18n::tr(
+            "Some saved locations couldn't be read, so a private location may be here. Check the saved locations, then choose Keep This List.",
+        )
+    };
+    Some(note.to_string())
+}
+
+/// What the Map view says in place of its tiles while [`private_view_gate`] holds them back, with Show Map.
+/// Show Map records the approval in `m`.
+fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, (key, text): (Option<(u64, u64, u64)>, String), m: &mut crate::state::MapUi) {
     let t = Tokens::get(ui.ctx());
-    let text = crate::i18n::tr_format!("In private location “{name}”", name = name);
-    let galley = ui.painter().layout(text.to_string(), FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+    let galley = ui.painter().layout(text, FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
     let button_h = 24.0;
     let size = vec2(galley.size().x.max(120.0) + 24.0, galley.size().y + button_h + 30.0);
     let card = Rect::from_center_size(canvas_rect.center(), size);
@@ -1228,7 +1264,10 @@ fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, gate: Option<((u64, u
     let below = Rect::from_min_max(pos2(card.left(), label_bottom + 6.0), card.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
     if child.vertical_centered(|ui| crate::widgets::text_button(ui, "showPrivateMapView", crate::i18n::tr("Show Map"), false).clicked()).inner {
-        shown.push(key);
+        match key {
+            Some(key) => m.private_view_shown.push(key),
+            None => m.incomplete_shown = true,
+        }
     }
 }
 
@@ -1478,7 +1517,7 @@ fn zoomed_to_box(vp: Viewport, (a, b): (Point, Point), top: f64, max_zoom: f64) 
 /// map's menu place only those); `None` when markers aren't locked, so every selected photo is set.
 pub(crate) fn gps_targets(app: &LightcraftApp, locked: bool) -> Option<Vec<u64>> {
     locked.then(|| {
-        // (the selection, or the active photo alone when nothing else is selected: what the commands act on)
+        // (no selection: the active photo, as the command takes without the lock)
         app.session
             .selected()
             .iter()

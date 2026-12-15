@@ -162,6 +162,23 @@ pub fn apply_in(img: &mut Rgb32f, s: &DevelopSettings, frame: Option<&Frame>) {
     });
 }
 
+/// The conversion of one source pixel (linear Rec.2020) to the positive the pipeline sees, for a
+/// few samples (a picker): the identity while the settings convert no negative.
+pub fn pixel_converter(s: &DevelopSettings) -> impl Fn([f32; 3]) -> [f32; 3] + use<> {
+    let on = enabled(s).then(|| {
+        let c = converter(&s.negative);
+        let mut tables = Box::new(Tables::blank());
+        c.tables(&mut tables);
+        (c, tables)
+    });
+    let (into, back) = (to_srgb().to_f32(), to_rec2020().to_f32());
+    move |px| {
+        let Some((c, tables)) = &on else { return px };
+        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
+        mul(&back, c.convert_with(tables, mul(&into, px).map(unit)))
+    }
+}
+
 /// `src` as the rest of the pipeline sees it: converted to a positive when the settings convert a
 /// negative. For the automatic adjustments (Auto, auto white balance and its selector, the B&W
 /// mix), which measure the source directly.
@@ -177,6 +194,20 @@ pub fn positive<'a>(src: &'a Rgb32f, s: &DevelopSettings) -> std::borrow::Cow<'a
 /// The linear sRGB colour of a source pixel (linear Rec.2020), as the panel's picker stores it.
 pub fn scan_colour(rec2020: [f32; 3]) -> [f64; 3] {
     to_srgb().apply(rec2020.map(f64::from)).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+}
+
+/// The picker's colour for a neighbourhood of source pixels (linear Rec.2020): each pixel is taken
+/// to linear sRGB and clamped to 0..1 as [`apply`] does before it converts, then the colours are
+/// averaged. Clamping the average instead would store a colour no rendered pixel has.
+pub fn scan_colour_mean(pixels: &[[f32; 3]]) -> [f64; 3] {
+    let mut acc = [0.0f64; 3];
+    for px in pixels {
+        let c = scan_colour(*px);
+        for i in 0..3 {
+            acc[i] += c[i];
+        }
+    }
+    acc.map(|v| v / pixels.len().max(1) as f64)
 }
 
 /// Measures `src` (linear Rec.2020, the whole scan) as a negative, leaving `border` (a fraction of
@@ -336,6 +367,22 @@ mod tests {
         assert_ne!(run(true).data, plain.data);
     }
 
+    /// The Advanced flag alone changes nothing: with every Advanced-only choice at its default, Advanced converts as
+    /// Simple does (what lets a flag-only edit leave an Auto white balance alone).
+    #[test]
+    fn the_advanced_flag_alone_leaves_the_positive_alone() {
+        let raw = scan(60, 40);
+        for preset in lightcraft_film::PRESETS.iter() {
+            let run = |advanced: bool| {
+                let mut img = raw.clone();
+                let negative = Negative { enabled: true, advanced, preset: preset.name.into(), ..Negative::default() };
+                apply(&mut img, &DevelopSettings { negative, ..DevelopSettings::default() });
+                img
+            };
+            assert_eq!(run(true).data, run(false).data, "{}", preset.name);
+        }
+    }
+
     #[test]
     fn the_sections_eye_switches_the_conversion_off_and_keeps_it() {
         let raw = scan(30, 20);
@@ -366,6 +413,32 @@ mod tests {
         let mut applied = raw.clone();
         apply(&mut applied, &s);
         assert_eq!(positive(&raw, &s).data, applied.data);
+    }
+
+    #[test]
+    fn the_picker_clamps_each_pixel_before_it_averages() {
+        // two sRGB samples either side of the clamp: 1.8 renders as 1.0 and -0.4 as 0.0
+        let back = to_rec2020().to_f32();
+        let px = |g: f32| back.map(|r| (r[0] + r[1] + r[2]) * g);
+        let mean = scan_colour_mean(&[px(1.8), px(-0.4)]);
+        for c in mean {
+            assert!((c - 0.5).abs() < 1e-5, "{mean:?}");
+        }
+        // clamping the average would give (1.8 - 0.4) / 2 = 0.7
+        assert!(scan_colour([0, 1, 2].map(|i| (px(1.8)[i] + px(-0.4)[i]) / 2.0)).iter().all(|c| (c - 0.7).abs() < 1e-5));
+    }
+
+    #[test]
+    fn a_pixel_converts_as_the_image_does() {
+        let raw = scan(30, 20);
+        let mut s = DevelopSettings::default();
+        let off = pixel_converter(&s);
+        assert_eq!(off(raw.data[40]), raw.data[40]);
+        s.negative.enabled = true;
+        let mut img = raw.clone();
+        apply(&mut img, &s);
+        let on = pixel_converter(&s);
+        assert_eq!(on(raw.data[40]), img.data[40]);
     }
 
     #[test]

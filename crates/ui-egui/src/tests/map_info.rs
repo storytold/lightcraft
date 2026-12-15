@@ -12,8 +12,8 @@ use crate::headless::Headless;
 use crate::{LightcraftApp, Services};
 
 /// Serves one flat 256 px PNG for every tile and records the URLs asked for.
-struct FakeTiles {
-    urls: Mutex<Vec<String>>,
+pub(super) struct FakeTiles {
+    pub(super) urls: Mutex<Vec<String>>,
     png: Vec<u8>,
 }
 
@@ -30,7 +30,7 @@ impl lightcraft_engine::map::Transport for FakeTiles {
     }
 }
 
-fn fake() -> Arc<FakeTiles> {
+pub(super) fn fake() -> Arc<FakeTiles> {
     use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, encode_png};
     let data: Vec<u8> = (0..256 * 256).flat_map(|_| [40u8, 160, 90, 255]).collect();
     let png = encode_png(&EncodeImage::new(256, 256, 4, Samples::U8(&data)), &EncodeMeta::default()).unwrap();
