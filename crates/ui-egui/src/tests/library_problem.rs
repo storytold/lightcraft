@@ -27,7 +27,10 @@ fn a_notice_prompt_hides_the_library_problem_window_and_takes_its_keys() {
     h.step();
     h.step();
     assert!(has(&h, "button:libraryRetry"), "the library problem window is shown without a prompt");
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(has(&h, "button:noticeOk"), "the settings notice is laid out");
@@ -54,7 +57,10 @@ fn a_notice_prompt_over_the_launch_list_takes_escape_without_quitting_it() {
     h.step();
     assert!(has(&h, "button:libraryOpen"), "the launch list is shown without a prompt");
     let selected = h.app.library_problem.as_ref().and_then(|p| p.chooser.as_ref()).map(|c| c.selected);
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(has(&h, "button:noticeOk"), "the settings notice is laid out");
@@ -534,7 +540,10 @@ fn a_notice_dismissal_shields_the_library_windows_first_return_frame() {
     h.step();
     h.step();
     assert!(has(&h, "button:libraryRetry"), "the error window is settled");
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(has(&h, "button:noticeOk") && !has(&h, "button:libraryRetry"), "the notice hides the settling window");
@@ -575,7 +584,10 @@ fn a_library_window_created_under_a_notice_shields_the_first_frame_after_dismiss
     h.settle(T);
     let photo = select_first_photo(&mut h);
     let before = rating(&h, photo);
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(has(&h, "button:noticeOk"));
