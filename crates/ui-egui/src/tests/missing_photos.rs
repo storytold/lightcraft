@@ -150,8 +150,8 @@ fn with_nothing_missing_the_window_says_so() {
     assert!(h.app.ui.dialog.is_none(), "its only button closes it");
 }
 
-/// Typed paths start checking …
-fn check_paths(h: &mut Headless, paths: &[(u64, PathBuf)]) {
+/// Rows given new paths, as if typed …
+fn type_paths(h: &mut Headless, paths: &[(u64, PathBuf)]) {
     if let Some(Dialog::MissingPhotos { rows: Some(rows), .. }) = h.app.ui.dialog.as_mut() {
         for (id, path) in paths {
             if let Some(r) = rows.iter_mut().find(|r| r.id == *id) {
@@ -159,6 +159,11 @@ fn check_paths(h: &mut Headless, paths: &[(u64, PathBuf)]) {
             }
         }
     }
+}
+
+/// … and checked, by the Check button.
+fn check_paths(h: &mut Headless, paths: &[(u64, PathBuf)]) {
+    type_paths(h, paths);
     h.step();
     ok(h, "ui.clickWidget", json!({"id": "button:missingPhotosCheck"}));
 }
@@ -193,8 +198,10 @@ fn a_check_ending_in_another_library_closes_the_window() {
     crate::menus::run_ui_command(&mut h.app, "file.missingPhotos", &json!({})).unwrap().unwrap();
     assert!(h.step_until(T, |h| rows(h).is_some()));
     let a = rows(&h).unwrap_or_default().into_iter().find(|r| r.path.ends_with("a.png")).unwrap();
-    check_paths(&mut h, &[(a.id, root.join("Disk E/Photos/2020/a.png"))]);
-    // (its answer comes on a later frame: by then another library is open)
+    type_paths(&mut h, &[(a.id, root.join("Disk E/Photos/2020/a.png"))]);
+    // the check starts, and before any frame applies its answer another library is open
+    crate::missing_photos::check(&mut h.app).unwrap();
+    assert!(h.app.tasks.is_running("Check Missing Photos"), "the check didn't start");
     h.app.session.close_library().unwrap();
     h.app.session.open_library(root.join("Other"), false).unwrap();
     assert!(h.step_until(T, |h| h.app.ui.dialog.is_none()), "the window stayed: {:?}", rows(&h));
