@@ -160,6 +160,11 @@ fn the_measurement_is_taken_inside_the_crop_and_orientation() {
     let cropped = negative(&s).measured.unwrap();
     assert_ne!(whole, cropped, "the measurement follows the crop");
     assert!(cropped.base.iter().chain(&cropped.black).chain(&cropped.white).all(|v| v.is_finite()));
+    // the crop is in the oriented photo: the same box after a turn covers other pixels of the scan
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let turned = negative(&s).measured.unwrap();
+    assert_ne!(cropped, turned, "the measurement follows the orientation");
 }
 
 #[test]
@@ -313,8 +318,8 @@ fn auto_sync_white_balance_follows_a_conversion_switched_off() {
     assert_eq!(wb(&s), alone);
 }
 
-/// Switching the conversion on hands the other frames the active photo's measurement, though it
-/// didn't change; an active photo without one leaves them their own.
+/// Auto Sync switching the conversion on carries the active photo's measurement to the other selected photos, though
+/// no measurement leaf of the edit changed; an active photo without one leaves them their own.
 #[test]
 fn auto_sync_switching_on_carries_the_active_measurement() {
     use super::autosync_wb::three_raws;
@@ -528,6 +533,23 @@ mod auto_wb_follows {
         s.catalog.apply(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
         s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
         (s, id)
+    }
+
+    /// The balance choice alone does not change the positive: the measurement it made does. Stored
+    /// without a measurement, a change of it leaves Auto alone (the photo is unreadable, so a
+    /// refresh attempt would be named).
+    #[test]
+    fn the_balance_choice_alone_leaves_auto_alone() {
+        let (mut s, _) = unreadable_auto();
+        let merge = |s: &mut Session, n: serde_json::Value| s.execute("develop.merge", &json!({"settings": {"negative": n}})).unwrap();
+        assert!(merge(&mut s, json!({"enabled": true})).get("autoWbKept").is_some(), "switching it on converts");
+        let r = merge(&mut s, json!({"measure_neutral": false}));
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        let r = merge(
+            &mut s,
+            json!({"measured": {"base": [0.5, 0.4, 0.3], "black": [0.1, 0.1, 0.1], "white": [0.9, 0.9, 0.9], "balance": [1.0, 1.0, 1.0]}}),
+        );
+        assert!(r.get("autoWbKept").is_some(), "a measurement changes the positive: {r}");
     }
 
     /// In Simple the Advanced-only choices don't reach the positive: changing one doesn't work Auto out again (the
@@ -1085,4 +1107,459 @@ mod auto_wb_follows {
         assert_eq!(s.develop_of(b).unwrap().wb, b_before);
         assert_eq!(s.undo.len(), undo, "no step for a drag that came back");
     }
+}
+
+/// A straightened crop is measured as the render shows it, not as the box of the unturned scan.
+#[test]
+fn the_measurement_follows_a_straightened_crop() {
+    let mut s = Session::with_demo();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9], "angle": 0.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let flat = negative(&s).measured.unwrap();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9], "angle": 12.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let turned = negative(&s).measured.unwrap();
+    assert_ne!(flat, turned, "the turned crop covers other pixels");
+    assert!(turned.base.iter().chain(&turned.black).chain(&turned.white).chain(&turned.balance).all(|v| v.is_finite()));
+}
+
+/// Lens and perspective adjustments are not part of the film: a turned crop is measured from the
+/// same pixels with or without them.
+#[test]
+fn a_straightened_measurement_ignores_optics() {
+    let mut s = Session::with_demo();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9], "angle": 12.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let plain = negative(&s).measured.unwrap();
+    for (control, value) in [("optics.vignetting", 100), ("optics.distortion", 50), ("geometry.vertical", 40)] {
+        s.execute("develop.set", &json!({"control": control, "value": value})).unwrap();
+    }
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    assert_eq!(negative(&s).measured.unwrap(), plain);
+}
+
+/// A scan with a colour cast, as `the_mixer_neutral_pick_reads_the_positive` makes one.
+fn cast_scan() -> Session {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 0.0, false, 1.3);
+    s
+}
+
+/// "neutral" brings the channel medians together, so a scan with a cast gets a balance; "scene"
+/// keeps the cast and has none. Each is one undo step, and the choice is stated.
+#[test]
+fn the_balance_choice_measures_the_scan_again_in_one_edit() {
+    let mut s = cast_scan();
+    let r = s.execute("develop.negative", &json!({})).unwrap();
+    assert_eq!(r["balance"], "neutral", "{r}");
+    let neutral = negative(&s);
+    assert!(neutral.measure_neutral);
+    let m = neutral.measured.unwrap();
+    assert_ne!(m.balance, [1.0; 3], "a cast is balanced out");
+
+    let r = s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    assert_eq!(r["balance"], "scene", "{r}");
+    let scene = negative(&s);
+    assert!(!scene.measure_neutral);
+    let m2 = scene.measured.unwrap();
+    assert_eq!(m2.balance, [1.0; 3], "the scene keeps its colour");
+    assert_ne!(m, m2);
+    // the conversion renders differently, so a cached render of the other choice is not reused
+    let hash = |n: lightcraft_develop::Negative| lightcraft_develop::DevelopSettings { negative: n, ..Default::default() }.hash64();
+    // (the same Negative but for the choice: the measurements differ too, which would tell the hashes apart alone)
+    let choice_alone = lightcraft_develop::Negative { measure_neutral: false, ..neutral.clone() };
+    assert_ne!(hash(neutral.clone()), hash(choice_alone));
+    assert_ne!(hash(neutral.clone()), hash(scene));
+
+    // one undo step: back to the neutral choice and its measurement
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(negative(&s), neutral);
+
+    // the same choice again leaves the settings as they are (the command is an edit all the same, with no change in it)
+    s.execute("develop.negative", &json!({"balance": "neutral"})).unwrap();
+    assert_eq!(negative(&s), neutral);
+}
+
+#[test]
+fn measuring_again_and_switching_on_keep_the_stored_balance() {
+    let mut s = cast_scan();
+    s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    let n = negative(&s);
+    assert!(!n.measure_neutral);
+    assert_eq!(n.measured.unwrap().balance, [1.0; 3]);
+    // off keeps the choice, and switching on again does not reset it
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    assert!(!negative(&s).measure_neutral);
+    s.execute("develop.negative", &json!({})).unwrap();
+    let n = negative(&s);
+    assert!(n.enabled && !n.measure_neutral, "switching on again keeps the choice");
+    assert_eq!(n.measured.unwrap().balance, [1.0; 3], "and the measurement it made");
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    // a change while off measures too
+    s.execute("develop.negative", &json!({"on": false, "balance": "neutral"})).unwrap();
+    let n = negative(&s);
+    assert!(!n.enabled && n.measure_neutral);
+    assert_ne!(n.measured.unwrap().balance, [1.0; 3]);
+    // the picker's first measurement uses the stored choice too
+    // (the choice is stored without a measurement, so the picker measures first)
+    let mut t = cast_scan();
+    t.execute("develop.merge", &json!({"settings": {"negative": {"measure_neutral": false}}})).unwrap();
+    assert!(!negative(&t).measure_neutral && negative(&t).measured.is_none());
+    t.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).unwrap();
+    let scene = negative(&t).measured.unwrap().balance;
+    let mut u = cast_scan();
+    u.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).unwrap();
+    assert!(negative(&u).measure_neutral);
+    assert_ne!(scene, negative(&u).measured.unwrap().balance);
+    assert!(!negative(&t).measure_neutral);
+}
+
+#[test]
+fn a_bad_balance_is_an_error_and_changes_nothing() {
+    let mut s = cast_scan();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let before = negative(&s);
+    for p in [
+        json!({"balance": "auto"}),
+        json!({"balance": true}),
+        json!({"balance": 1}),
+        json!({"balance": "Scene"}),
+        json!({"balance": "scene", "tone": "spicy"}),
+    ] {
+        assert!(s.execute("develop.negative", &p).is_err(), "{p}");
+        assert_eq!(negative(&s), before, "{p}");
+    }
+}
+
+/// A merge that changes only the balance choice measures the scan again with it, as
+/// `develop.negative` does, so the stored measurement stays the one its choice makes. One that
+/// carries its own measurement keeps it, and without a measurement the choice is just stored.
+#[test]
+fn a_merge_of_the_balance_choice_alone_measures_again() {
+    let choice = |neutral: bool| json!({"settings": {"negative": {"measure_neutral": neutral}}});
+    let mut s = cast_scan();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let neutral = negative(&s);
+    s.execute("develop.merge", &choice(false)).unwrap();
+    let merged = negative(&s);
+    assert!(!merged.measure_neutral);
+    assert_ne!(merged.measured, neutral.measured, "the neutral measurement was replaced");
+    let mut t = cast_scan();
+    t.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    assert_eq!(merged.measured, negative(&t).measured, "as develop.negative with that balance measures");
+    // and back
+    s.execute("develop.merge", &choice(true)).unwrap();
+    assert_eq!(negative(&s).measured, neutral.measured);
+    // a complete pair is kept as it comes
+    let pair = json!({"settings": {"negative": {"measure_neutral": false, "measured": neutral.measured}}});
+    s.execute("develop.merge", &pair).unwrap();
+    let n = negative(&s);
+    assert_eq!((n.measure_neutral, n.measured), (false, neutral.measured));
+    // without a measurement the choice is stored and nothing is measured
+    let mut u = cast_scan();
+    u.execute("develop.merge", &choice(false)).unwrap();
+    let n = negative(&u);
+    assert!(!n.measure_neutral && n.measured.is_none() && !n.enabled);
+}
+
+/// A preset that names only the balance choice acts as a merge of it.
+#[test]
+fn a_preset_of_the_balance_choice_alone_measures_again() {
+    let mut s = cast_scan();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let neutral = negative(&s);
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.scene".into(),
+        name: "Scene".into(),
+        group: "Test".into(),
+        settings: json!({"negative": {"measure_neutral": false}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.scene"})).unwrap();
+    let n = negative(&s);
+    assert!(!n.measure_neutral);
+    assert_ne!(n.measured, neutral.measured);
+    let mut t = cast_scan();
+    t.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    assert_eq!(n.measured, negative(&t).measured);
+}
+
+/// `preset.apply` stores a constrained crop as composed, so a measurement it makes is of that
+/// crop: Measure Again then reads the same rectangle and gives the same numbers.
+#[test]
+fn a_preset_measures_the_crop_it_stores() {
+    let mut s = cast_scan();
+    let id = s.active().unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"crop": {"geometry": {"rect": [0.0, 0.0, 1.0, 1.0]}}}})).unwrap();
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.shrunk".into(),
+        name: "Shrunk".into(),
+        group: "Test".into(),
+        settings: json!({"geometry": {"constrain_crop": true, "scale": 50.0}, "negative": {"measure_neutral": false}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.shrunk"})).unwrap();
+    let applied = s.develop_of(id).unwrap();
+    assert!(applied.geometry.constrain_crop && !applied.negative.measure_neutral);
+    let stored = applied.negative.measured;
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    assert_eq!(negative(&s).measured, stored, "Measure Again reads the crop the preset stored");
+}
+
+/// A crop with an area that has no pixels at the size of the scan (a hair-thin one from
+/// `develop.merge`) is an error, not a measurement of the whole scan; nothing changes.
+#[test]
+fn a_crop_without_pixels_is_not_measured_as_the_whole_scan() {
+    for angle in [0.0, 12.0] {
+        let mut s = Session::with_demo();
+        s.execute("develop.negative", &json!({})).unwrap();
+        let before = negative(&s);
+        let crop = json!({"crop": {"geometry": {"rect": [0.5, 0.5, 0.5001, 0.5001], "angle": angle}}});
+        s.execute("develop.merge", &json!({"settings": crop})).unwrap();
+        let tiny = s.develop_of(s.active().unwrap()).unwrap().crop.geometry.rect;
+        assert!(!tiny.is_empty(), "the merge kept the crop: {tiny:?}");
+        for p in [json!({"measure": true}), json!({"on": false, "measure": true}), json!({"balance": "scene"})] {
+            let e = s.execute("develop.negative", &p).expect_err("too small to measure");
+            assert!(e.to_string().contains("too small"), "{e}");
+            assert_eq!(negative(&s), before, "nothing changed by {p}");
+        }
+    }
+}
+
+/// A crop narrower than a pixel is rejected by its extent, not by where its endpoints round to:
+/// 0.2 px wide across a pixel boundary has endpoints that round to a one-column crop.
+#[test]
+fn a_crop_narrower_than_a_pixel_is_not_measured_with_or_without_straightening() {
+    for angle in [0.0, 12.0] {
+        let mut s = Session::with_demo();
+        s.execute("develop.negative", &json!({})).unwrap();
+        let before = negative(&s);
+        let id = s.active().unwrap();
+        let w = s.source_now(id, crate::media::SourceLevel::Preview).unwrap().width as f64;
+        let (x0, x1) = (100.4 / w, 100.6 / w);
+        let crop = json!({"crop": {"geometry": {"rect": [x0, 0.2, x1, 0.8], "angle": angle}}});
+        s.execute("develop.merge", &json!({"settings": crop})).unwrap();
+        let e = s.execute("develop.negative", &json!({"measure": true})).expect_err("too small to measure");
+        assert!(e.to_string().contains("too small"), "angle {angle}: {e}");
+        assert_eq!(negative(&s), before, "nothing changed at angle {angle}");
+    }
+}
+
+/// Switching on measures a scan that has no measurement: with such a crop it is an error too.
+#[test]
+fn switching_on_with_a_crop_without_pixels_is_an_error() {
+    let mut s = Session::with_demo();
+    s.execute("develop.merge", &json!({"settings": {"crop": {"geometry": {"rect": [0.5, 0.5, 0.5001, 0.5001]}}}})).unwrap();
+    assert!(s.execute("develop.negative", &json!({})).is_err());
+    assert!(!negative(&s).enabled && negative(&s).measured.is_none());
+}
+
+/// Auto Sync sends a measurement with the choice it was made with: a photo measured the other way
+/// does not keep its own choice beside the active photo's measurement.
+#[test]
+fn auto_sync_sends_the_measurement_with_its_balance_choice() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, _]) = three_raws();
+    s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    let neutral = |s: &Session, id| s.develop_of(id).unwrap().negative.measure_neutral;
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    assert!(!neutral(&s, b));
+    // A's crop changes with Auto Sync off, then A is measured again beside B with it on
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.3, 0.3, 0.9, 0.9]})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    let (da, db) = (s.develop_of(a).unwrap(), s.develop_of(b).unwrap());
+    assert_eq!(db.negative.measured, da.negative.measured, "B got A's measurement");
+    assert!(neutral(&s, a) && neutral(&s, b), "and the choice it was made with");
+}
+
+/// A turned crop that lies outside the scan has no pixels to measure: it is not the whole scan.
+#[test]
+fn a_turned_crop_outside_the_scan_is_not_measured() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let before = negative(&s);
+    let crop = json!({"crop": {"geometry": {"rect": [2.0, 2.0, 3.0, 3.0], "angle": 12.0}}});
+    s.execute("develop.merge", &json!({"settings": crop})).unwrap();
+    let e = s.execute("develop.negative", &json!({"measure": true})).expect_err("outside the scan");
+    assert!(e.to_string().contains("too small"), "{e}");
+    assert_eq!(negative(&s), before);
+}
+
+/// A choice changed on a photo without a measurement does not clear another photo's measurement,
+/// which keeps the choice it was made with; a photo without one takes the new choice. Clearing a
+/// measurement on the active photo clears it on the others.
+#[test]
+fn auto_sync_a_choice_without_a_measurement_leaves_a_measured_photo_whole() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, c]) = three_raws();
+    let of = |s: &Session, id: lightcraft_catalog::PhotoId| s.develop_of(id).unwrap().negative.clone();
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let own = of(&s, b);
+    assert!(own.measured.is_some() && own.measure_neutral);
+    s.execute("library.select", &json!({"ids": [a.0, b.0, c.0], "active": a.0})).unwrap();
+    assert!(of(&s, a).measured.is_none());
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measure_neutral": false}}})).unwrap();
+    assert!(!of(&s, a).measure_neutral);
+    assert_eq!(of(&s, b).measured, own.measured, "B keeps its measurement");
+    assert!(of(&s, b).measure_neutral, "and the choice it was made with");
+    assert!(!of(&s, c).measure_neutral, "a photo without one takes the choice");
+    // a real clear on the active photo clears the others
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": null}}})).unwrap();
+    assert!(of(&s, a).measured.is_none());
+    assert!(of(&s, b).measured.is_none(), "cleared on A, cleared on B");
+}
+
+/// A preset that names only the balance choice measures the scan again in its preview, as applying it
+/// does: hover and click show the same colors. The preview is remembered; one that does not change the
+/// choice decodes nothing.
+#[test]
+fn the_preset_preview_measures_for_a_changed_choice() {
+    let mut s = cast_scan();
+    let id = s.active().unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let before = s.develop_of(id).unwrap();
+    assert!(before.negative.measure_neutral);
+    let mut preset = s.presets[0].clone();
+    preset.id = "test.scene".into();
+    preset.name = "Scene balance".into();
+    preset.settings = json!({"negative": {"measure_neutral": false}});
+    s.presets.push(preset.clone());
+    let shown = s.preset_applied(id, &preset, 1.0).unwrap();
+    assert!(!shown.negative.measure_neutral);
+    assert_ne!(shown.negative.measured, before.negative.measured, "the preview has the other choice's measurement");
+    assert_eq!(s.auto_wb_memo.len(), 1);
+    assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap(), shown);
+    assert_eq!(s.auto_wb_memo.len(), 1, "worked out once");
+    s.execute("preset.apply", &json!({"id": preset.id})).unwrap();
+    assert_eq!(*s.develop_of(id).unwrap(), shown, "a click commits what the hover showed");
+    // a preset that leaves the choice alone costs nothing
+    s.auto_wb_memo.clear();
+    preset.settings = json!({"light": {"exposure": 1.0}});
+    s.preset_applied(id, &preset, 1.0).unwrap();
+    assert!(s.auto_wb_memo.is_empty());
+}
+
+/// Two presets can compose to the same settings while only one measures again: one that names the current
+/// measurement keeps it, one that only switches the balance choice measures the scan. Each preview is what
+/// applying that preset commits, whichever was previewed first.
+#[test]
+fn previews_of_presets_that_measure_differently_are_not_mixed_up() {
+    let converted = || {
+        let mut s = cast_scan();
+        s.execute("develop.negative", &json!({})).unwrap();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        s
+    };
+    let mut s = converted();
+    let id = s.active().unwrap();
+    let measured = s.develop_of(id).unwrap().negative.measured;
+    let mut switch = s.presets[0].clone();
+    switch.id = "test.switch".into();
+    switch.settings = json!({"negative": {"measure_neutral": false, "temp": -40}});
+    let mut names = switch.clone();
+    names.id = "test.names".into();
+    names.settings = json!({"negative": {"measure_neutral": false, "temp": -40, "measured": measured}});
+    s.presets.push(switch.clone());
+    s.presets.push(names.clone());
+    let shown_switch = s.preset_applied(id, &switch, 1.0).unwrap();
+    let shown_names = s.preset_applied(id, &names, 1.0).unwrap();
+    assert_ne!(shown_switch.negative.measured, shown_names.negative.measured, "only one measures again");
+    // (previewed again in the other order, each entry is reused)
+    assert_eq!(s.preset_applied(id, &names, 1.0).unwrap(), shown_names);
+    assert_eq!(s.preset_applied(id, &switch, 1.0).unwrap(), shown_switch);
+    assert_eq!(s.auto_wb_memo.len(), 2);
+    for (preset, shown) in [(&switch, shown_switch), (&names, shown_names)] {
+        let mut fresh = converted();
+        fresh.presets.push(preset.clone());
+        fresh.execute("preset.apply", &json!({"id": preset.id})).unwrap();
+        assert_eq!(*fresh.develop_of(id).unwrap(), shown, "{}", preset.id);
+    }
+}
+
+/// A preview whose measurement failed (the scan did not load) measures again once its entry is old, and shows the
+/// measurement then.
+#[test]
+fn a_preview_whose_measurement_failed_measures_again_when_old() {
+    let (mut s, id) = super::negative::auto_wb_follows::unreadable_auto();
+    let mut measured = cast_scan();
+    measured.execute("develop.negative", &json!({})).unwrap();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.negative = measured.develop_of(measured.active().unwrap()).unwrap().negative.clone();
+    s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
+    let mut preset = s.presets[0].clone();
+    preset.settings = json!({"negative": {"measure_neutral": false}});
+    let before = s.develop_of(id).unwrap();
+    let shown = s.preset_applied(id, &preset, 1.0).unwrap();
+    assert_eq!(shown.negative.measured, before.negative.measured, "nothing measured, the photo's own settings");
+    assert!(s.auto_wb_memo.iter().all(|m| m.3.is_some()), "the failure is remembered");
+    super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 0.0, false, 1.3);
+    assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap(), shown, "not again at once");
+    let old = web_time::Instant::now().checked_sub(crate::presets::AUTO_WB_RETRY * 2).expect("an instant in the past");
+    s.auto_wb_memo[0].3 = Some(old);
+    let again = s.preset_applied(id, &preset, 1.0).unwrap();
+    assert_ne!(again.negative.measured, before.negative.measured, "measured when old");
+    assert!(s.auto_wb_memo.iter().all(|m| m.3.is_none()), "the new answer is a success");
+}
+
+/// The picker's first measurement refuses a turned crop clear of the scan too, and stores nothing.
+#[test]
+fn the_picker_does_not_measure_a_turned_crop_clear_of_the_scan() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let src = s.source_now(id, crate::media::SourceLevel::Preview).unwrap();
+    let (w, h) = (src.width as f64, src.height as f64);
+    // a small box at the corner of the bounding box of the scan turned 45 degrees, where no scan pixel is
+    let bw = (w + h) * std::f64::consts::FRAC_1_SQRT_2;
+    let (bx, by) = ((w - bw) / 2.0, (h - bw) / 2.0);
+    let rect = [bx / w, by / h, (bx + 0.02 * bw) / w, (by + 0.02 * bw) / h];
+    s.execute("develop.merge", &json!({"settings": {"crop": {"geometry": {"rect": rect, "angle": 45.0}}}})).unwrap();
+    let before = negative(&s);
+    let e = s.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).expect_err("nothing to measure under the crop");
+    assert!(e.to_string().contains("too small"), "{e}");
+    assert_eq!(negative(&s), before);
+}
+
+/// One merge that turns Constrain Crop on and changes the balance choice measures the crop the edit
+/// stores (fitted to the warp), as the same two edits one after the other do.
+#[test]
+fn a_merge_measures_the_crop_it_stores() {
+    let settings = |n: serde_json::Value, g: serde_json::Value| json!({"settings": {"negative": n, "geometry": g}});
+    let measured = |s: &Session| negative(s).measured.unwrap();
+    let mut together = cast_scan();
+    together.execute("develop.negative", &json!({})).unwrap();
+    let full = measured(&together);
+    together.execute("develop.merge", &settings(json!({"measure_neutral": false}), json!({"scale": 50, "constrain_crop": true}))).unwrap();
+    let mut apart = cast_scan();
+    apart.execute("develop.negative", &json!({})).unwrap();
+    apart.execute("develop.merge", &json!({"settings": {"geometry": {"scale": 50, "constrain_crop": true}}})).unwrap();
+    let fitted = |s: &Session| s.develop_of(s.active().unwrap()).unwrap().crop.geometry.rect;
+    assert!(fitted(&apart).width() < 1.0, "the fit shrank the crop: {:?}", fitted(&apart));
+    assert_eq!(fitted(&together), fitted(&apart));
+    assert_eq!(measured(&apart), full, "the fit alone keeps the measurement");
+    apart.execute("develop.merge", &json!({"settings": {"negative": {"measure_neutral": false}}})).unwrap();
+    assert_eq!(measured(&together), measured(&apart));
+    assert_ne!(measured(&together), full, "the scan reads differently under the fitted crop");
+    // a measurement the edit brings is kept
+    let mut given = cast_scan();
+    given.execute("develop.negative", &json!({})).unwrap();
+    let m = measured(&given);
+    given
+        .execute("develop.merge", &settings(json!({"measure_neutral": false, "measured": m}), json!({"scale": 50, "constrain_crop": true})))
+        .unwrap();
+    assert_eq!(measured(&given), m);
 }

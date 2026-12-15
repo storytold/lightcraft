@@ -158,6 +158,26 @@ impl Outcome for IconButtonOutput {
 pub(super) fn show(ui: &mut Ui, id: &str, icon: Icon, size: Vec2, active: bool, enabled: bool, tooltip: &str) -> IconButtonOutput {
     let tooltip = crate::i18n::tr(tooltip);
     let (label, hint) = super::split_key_hint(tooltip);
+    show_named(ui, id, icon, size, active, enabled, (label, hint, tooltip))
+}
+
+/// [`show`] with `name` as the button's whole accessible name, brackets and all (text that is not
+/// a tooltip written with a key hint, such as one made from a person's folder name), and as its
+/// tooltip. It is already in the person's language: not looked up.
+pub(super) fn show_with_name(ui: &mut Ui, id: &str, icon: Icon, size: Vec2, active: bool, enabled: bool, name: &str) -> IconButtonOutput {
+    show_named(ui, id, icon, size, active, enabled, (name, None, name))
+}
+
+/// The button with its accessible `(name, key hint, tooltip)`.
+fn show_named(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: Vec2,
+    active: bool,
+    enabled: bool,
+    (label, hint, tooltip): (&str, Option<&str>, &str),
+) -> IconButtonOutput {
     // allocate_space is allocate_exact_size's allocation, without its egui interaction. Pass
     // that same auto ID and full justified hit rectangle to the SDK: no second click owner.
     let (widget_id, hit) = ui.allocate_space(size);

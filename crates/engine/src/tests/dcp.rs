@@ -707,3 +707,27 @@ fn a_read_with_another_camera_profile_leaves_the_photos_cached_decode() {
     assert!(again[0].1.is_ok(), "{:?}", again[0].1.as_ref().err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A merge that changes the camera profile and the balance choice measures the scan as the new
+/// profile decodes it, as choosing the profile first and then the choice does.
+#[test]
+fn a_merge_changing_profile_and_balance_choice_measures_the_new_profile() {
+    let dir = temp_dir("merge-choice");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    let measured = |s: &Session| s.develop_of(id).unwrap().negative.measured;
+    s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let old = measured(&s);
+    // the profile first, then the choice
+    s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    let step_by_step = measured(&s);
+    assert_ne!(step_by_step, old, "the profile changes the measurement, or the test shows nothing");
+    // both in one merge, from the same start
+    s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "neutral", "measure": true})).unwrap();
+    assert_eq!(measured(&s), old);
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": dcp_id}, "negative": {"measure_neutral": false}}})).unwrap();
+    assert_eq!(measured(&s), step_by_step);
+    let _ = std::fs::remove_dir_all(&dir);
+}

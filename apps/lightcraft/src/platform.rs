@@ -17,7 +17,7 @@ pub(crate) fn open_url_with(url: &str, opener: impl FnOnce(&str) -> std::process
 
 /// The command that opens `url` in the default browser on this system.
 pub(crate) fn open_url_command(url: &str) -> std::process::Command {
-    if cfg!(target_os = "macos") {
+    let mut c = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("open");
         c.arg(url);
         c
@@ -27,7 +27,9 @@ pub(crate) fn open_url_command(url: &str) -> std::process::Command {
         let mut c = std::process::Command::new("xdg-open");
         c.arg(url);
         c
-    }
+    };
+    crate::window_gpu::strip_relaunch_env(&mut c);
+    c
 }
 
 /// Start `cmd` (a link opener: `open`, `xdg-open`, `rundll32`) and return without waiting for it.
@@ -35,6 +37,7 @@ pub(crate) fn open_url_command(url: &str) -> std::process::Command {
 /// it is reaped, and a failure is logged. Waiting on the UI thread froze LightCraft for as long as
 /// an opener that stays attached to the browser ran (some `xdg-open` set-ups do; review of #3694).
 pub(crate) fn launch(mut cmd: std::process::Command) -> Result<(), String> {
+    crate::window_gpu::strip_relaunch_env(&mut cmd);
     let program = cmd.get_program().to_string_lossy().to_string();
     let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
     let waiter = std::thread::Builder::new().name("lc-open-url".into()).spawn(move || match child.wait() {
@@ -55,6 +58,7 @@ pub(crate) fn launch(mut cmd: std::process::Command) -> Result<(), String> {
 /// `?`, `&` and `#` need no escaping.
 pub(crate) fn windows_open_url_command(url: &str) -> std::process::Command {
     let mut c = std::process::Command::new("rundll32");
+    crate::window_gpu::strip_relaunch_env(&mut c);
     c.args(["url.dll,FileProtocolHandler", url]);
     c
 }
@@ -79,6 +83,7 @@ pub(crate) fn explorer_select_arg(path: &str) -> String {
 /// recognise, so on Windows the switch goes on the command line exactly as built.
 pub(crate) fn explorer_select_command(path: &str) -> std::process::Command {
     let mut c = std::process::Command::new("explorer");
+    crate::window_gpu::strip_relaunch_env(&mut c);
     let arg = explorer_select_arg(path);
     #[cfg(windows)]
     {
@@ -199,7 +204,9 @@ fn show_items_on_bus(uris: Vec<String>) -> Result<(), String> {
 /// started, so the task's activity row ends and a later failure is not reported. Safe because the
 /// reveal runs on a worker thread (`Services::reveal_many`), never the UI thread (issue #4658).
 fn xdg_open_dir(dir: &std::path::Path) -> Result<(), String> {
-    let child = std::process::Command::new("xdg-open").arg(dir).spawn().map_err(|e| e.to_string())?;
+    let mut c = std::process::Command::new("xdg-open");
+    crate::window_gpu::strip_relaunch_env(&mut c);
+    let child = c.arg(dir).spawn().map_err(|e| e.to_string())?;
     wait_briefly(child, REVEAL_OPEN_GRACE)
 }
 
