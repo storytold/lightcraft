@@ -368,9 +368,10 @@ pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_cro
 ///
 /// Each stage is keyed by exactly the inputs it depends on: the resampled source by the source
 /// buffer, framing and output size; the white-balanced, retouched, denoised image by those plus
-/// white balance, spots and noise reduction; each spatial plane by that plus its own radius. So a
-/// tone or colour slider drag (or exposure) re-runs only the per-pixel stage, a clarity drag skips
-/// resampling and noise reduction, and so on. Holds the last few output sizes (a draft-size and a
+/// white balance, spots and noise reduction; each spatial plane by that plus its own radius; each
+/// mask's alpha by its definition, the framing and, for masks that read them, that image and the
+/// exposure ([`masks::alpha_key`]). So a tone or colour slider drag (or exposure) re-runs only the
+/// per-pixel stage, a clarity drag skips resampling and noise reduction, and so on. Holds the last few output sizes (a draft-size and a
 /// full-size render of the same view both stay warm).
 pub struct StageCache {
     entries: Mutex<Vec<CacheEntry>>,
@@ -446,8 +447,12 @@ impl StageCache {
             }
             let pl = &e.planes;
             let planes = pl.log_l.iter().chain(pl.base.iter().map(|x| &x.1)).chain(pl.clarity.iter().map(|x| &x.1));
-            for p in planes.chain(pl.texture.iter().map(|x| &x.1)).chain(pl.sharpen.iter().map(|x| &x.1)).chain(pl.dark.iter().map(|x| &x.1)) {
+            let planes = planes.chain(pl.texture.iter().map(|x| &x.1)).chain(pl.sharpen.iter().map(|x| &x.1));
+            for p in planes.chain(pl.dark.iter().map(|x| &x.1)).chain(e.masks.planes()) {
                 add(Arc::as_ptr(p) as usize, size(p));
+            }
+            if let Some((_, c)) = &pl.chroma {
+                add(Arc::as_ptr(c) as usize, size(c));
             }
         }
         total
@@ -494,6 +499,9 @@ struct CacheEntry {
     /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::noise_key`] too.
     black_noise: Option<(u64, Option<f32>)>,
     planes: local::Planes,
+    /// Alphas of the last render's masks (kept across changes to the image: those of masks that
+    /// don't read it stay valid).
+    masks: masks::AlphaCache,
 }
 
 fn hash_of(parts: impl std::hash::Hash) -> u64 {
@@ -964,6 +972,7 @@ fn prepare_cpu(
         }
     };
     lap("wb/spots/nr", t);
+    let mut alphas = cached.as_ref().map(|e| e.masks.clone()).unwrap_or_default();
     let mut planes = match cached.map(|e| e.planes) {
         Some(p) if p.key == lin_key => p,
         // A draft while noise reduction changes (a slider drag): the wide, edge-aware planes of the
@@ -973,13 +982,23 @@ fn prepare_cpu(
         Some(p) if req.quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
         _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
     };
-    let mut prep = local::prepare(lin.clone(), plan, req.quality, &mut planes);
+    let keys = masks::AlphaKeys { geo, image: lin_key };
+    let mut prep = local::prepare(lin.clone(), plan, req.quality, &mut planes, (&mut alphas, keys));
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
     lap("prepare", t);
     if let Some((a, c)) = shared {
-        c.put(CacheEntry { src: Arc::downgrade(a), geo, sampled, lin: Some((lin_key, lin)), colour_noise, black_noise: black, planes });
+        c.put(CacheEntry {
+            src: Arc::downgrade(a),
+            geo,
+            sampled,
+            lin: Some((lin_key, lin)),
+            colour_noise,
+            black_noise: black,
+            planes,
+            masks: alphas,
+        });
     }
     prep
 }
@@ -1089,7 +1108,7 @@ fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> 
     }
     let m = o.mask(&plan.settings)?;
     if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
-        return Some(e.alpha.clone());
+        return Some((*e.alpha).clone());
     }
     let ev = plan.settings.light.exposure as f32;
     Some(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()))
@@ -1106,7 +1125,7 @@ fn overlay_alphas_all<'a>(o: Overlay, plan: &Plan<'_>, prep: &'a Prepared) -> Op
     // the same first `max_masks` the render evaluates, so an over-cap document shows the same masks on every backend
     for m in masks::evaluated(&plan.settings.masks, &plan.frame, prep.img.width, prep.img.height) {
         if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
-            out.push(Cow::Borrowed(&e.alpha));
+            out.push(Cow::Borrowed(&*e.alpha));
         } else {
             out.push(Cow::Owned(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref())));
         }
