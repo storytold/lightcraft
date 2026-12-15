@@ -1,6 +1,8 @@
 use super::settings_hash::SettingsHashes;
 use super::source::{DecodedSource, DenoiseSpec, PairLoader, RENDERED_MEM_BYTES, SourceLevel, SourceRef, THUMB_SOURCE_BYTES};
-use super::{Arc, DevelopSettings, Hasher128, Lru, MediaCache, Photo, PhotoId, PreviewCache, Rgb32f, Source, SourceInfo};
+use super::{Arc, DcpProfile, DevelopSettings, HashMap, Hasher128, Lru, MediaCache, Photo, PhotoId, PreviewCache, Rgb32f, Source, SourceInfo};
+use lightcraft_develop::EmbeddedLens;
+use lightcraft_preview::WriteGate;
 
 /// The photos that have a cached denoised picture for the denoise model in use. Only memory: nothing here touches the
 /// file system, so it can be asked on the UI thread.
@@ -64,37 +66,46 @@ impl Default for MediaCache {
             reduced_loader: None,
             file_probe: None,
             preview_loader: None,
+            online_only: crate::cloud_files::path_is_placeholder,
             file_bytes: None,
             smart_dir: None,
             availability: Default::default(),
             scenes: Vec::new(),
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
             denoise: DenoiseIndex::default(),
+            camera_profiles: HashMap::new(),
         }
     }
 }
 
-/// Memory for rendered previews out of the cache share.
-fn rendered_budget(share: usize) -> usize {
-    RENDERED_MEM_BYTES.min(share / 4)
+/// Memory for rendered previews out of the cache share: a quarter of it, so a big budget keeps
+/// a whole shoot's previews (a 20 GB budget holds about 230 standard previews, or 1 500 loupe
+/// renders at 1 200 px), and at least [`RENDERED_MEM_BYTES`] where the share allows.
+pub(crate) fn rendered_budget(share: usize) -> usize {
+    (share / 4).max(RENDERED_MEM_BYTES.min(share / 2))
 }
 
 impl MediaCache {
     /// Keep rendered thumbnails on disk in `dir` as well. The cache this replaces is retired
     /// (its files stay): render jobs still holding it can't write through it any more, even
-    /// into a directory a later clear emptied (`dir` may be the same one).
-    pub fn attach_disk_cache(&mut self, dir: &std::path::Path, disk_bytes: u64) {
+    /// into a directory a later clear emptied (`dir` may be the same one). `gate` is asked before
+    /// the cache changes its folder (`lightcraft_preview::DiskCache::set_gate`).
+    pub fn attach_disk_cache(&mut self, dir: &std::path::Path, disk_bytes: u64, gate: Option<WriteGate>) {
         self.rendered.retire();
-        self.rendered = Arc::new(PreviewCache::with_disk(rendered_budget(self.budget), dir, disk_bytes));
+        let cache = PreviewCache::with_disk(rendered_budget(self.budget), dir, disk_bytes);
+        if let (Some(disk), Some(gate)) = (cache.disk(), gate) {
+            disk.set_gate(gate);
+        }
+        self.rendered = Arc::new(cache);
     }
 
     /// Change the disk budget of the cache in `dir`: in place when that cache is attached (its
     /// thumbnails are keyed by content, so they and the textures shown from them stay valid,
-    /// and the same cache object keeps its generation), else attach it.
-    pub fn set_disk_cache_bytes(&mut self, dir: &std::path::Path, disk_bytes: u64) {
+    /// and the same cache object keeps its generation), else attach it (with `gate`).
+    pub fn set_disk_cache_bytes(&mut self, dir: &std::path::Path, disk_bytes: u64, gate: Option<WriteGate>) {
         match self.rendered.disk().filter(|d| d.dir() == dir) {
             Some(d) => d.set_budget(disk_bytes),
-            None => self.attach_disk_cache(dir, disk_bytes),
+            None => self.attach_disk_cache(dir, disk_bytes, gate),
         }
     }
 
@@ -202,14 +213,17 @@ impl MediaCache {
     }
 
     /// The facts of photo `id`'s cached sources: the decoder's when one has them, else `header`
-    /// (with a smart preview's stored camera tone curve).
-    pub(super) fn source_facts(&self, id: PhotoId, header: SourceInfo) -> SourceInfo {
+    /// (with a smart preview's stored camera tone curve). Only sources developed with `profile` (the photo's imported
+    /// camera profile tag, [`Self::camera_profile_of`], or none) and with the profile chosen by hand `lens`
+    /// ([`chosen_lens`]) count: one made with another has its facts.
+    pub(super) fn source_facts(&self, id: PhotoId, header: SourceInfo, profile: Option<&str>, lens: Option<&EmbeddedLens>) -> SourceInfo {
         let cached = || {
             self.thumbs
                 .peek(&id)
                 .into_iter()
                 .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
                 .chain(self.full.iter().filter(|e| e.0 == id).map(|e| &e.1))
+                .filter(|s| s.camera_profile.as_deref() == profile && s.fits_lens(lens))
         };
         match cached().find(|s| s.info.is_some()).or_else(|| cached().next()) {
             Some(s) => s.info_or(header),
@@ -221,7 +235,13 @@ impl MediaCache {
         self.insert_source(id, level, DecodedSource::new(img, None));
     }
 
-    pub(super) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
+    /// A decoded source with what the decoder reported about it (tests: photos of another as-shot white).
+    #[cfg(test)]
+    pub(crate) fn insert_with_info(&mut self, id: PhotoId, level: SourceLevel, img: Arc<Rgb32f>, info: lightcraft_pipeline::SourceInfo) {
+        self.insert_source(id, level, DecodedSource::new(img, Some(info)));
+    }
+
+    pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
         let tick = lightcraft_preview::next_tick();
         match level {
             SourceLevel::Thumb => {
@@ -296,24 +316,54 @@ impl MediaCache {
         self.source_ref_with(p, level, false)
     }
 
+    /// [`Self::source_ref`] without the photo's imported camera profile (keeping its denoised picture): a smart
+    /// preview keeps the file's own colour, and a cached source developed with the profile doesn't stand in for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn source_ref_without_profile(&mut self, p: &Photo, level: SourceLevel) -> SourceRef {
+        self.source_ref_for(p, level, true, None)
+    }
+
     fn source_ref_with(&mut self, p: &Photo, level: SourceLevel, cached: bool) -> SourceRef {
-        let mut r = self.source_ref_plain(p, level, cached);
+        let wanted = self.camera_profile_of(p);
+        self.source_ref_for(p, level, cached, wanted)
+    }
+
+    /// [`Self::source_ref_with`] developed with camera profile `wanted` (none: the file's own colour).
+    fn source_ref_for(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
+        let mut r = self.source_ref_plain(p, level, cached, wanted);
         if let (SourceRef::File { denoise, .. }, Some((spec, loader))) = (&mut r, self.denoise.get(p.id)) {
             *denoise = Some((spec.clone(), loader.clone()));
         }
         r
     }
 
-    fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool) -> SourceRef {
-        if cached && let Some(a) = self.get_source(p.id, level) {
+    /// Is photo `p`'s original known to be missing (cached answer only)?
+    fn original_offline(&self, p: &Photo) -> bool {
+        matches!(&p.source, Source::File { path } if self.availability.is_offline(path))
+    }
+
+    fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
+        let outliers = p.develop.removes_hot_pixels();
+        let lens = chosen_lens(p);
+        // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
+        // has no camera profile, so a cached proxy source only stands in while the original is offline —
+        // both profiles being none is not a match)
+        if cached
+            && let Some(a) = self
+                .get_source(p.id, level)
+                .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+        {
             return SourceRef::Loaded(Box::new(a));
         }
-        // a thumbnail of a photo whose preview is decoded (the one in the loupe) is cut from it; not
-        // with a denoised picture, which the thumbnail would lose
+        // a thumbnail of a photo whose preview or full source is decoded (the one in the loupe) is cut from it; not
+        // with a denoised picture, which the thumbnail would lose, nor from one decoded with another camera profile
         if cached
             && level == SourceLevel::Thumb
             && self.denoise.spec(p.id).is_none()
-            && let Some(big) = self.get_source(p.id, SourceLevel::Preview)
+            && let Some(big) = [SourceLevel::Preview, SourceLevel::Full].into_iter().find_map(|level| {
+                self.get_source(p.id, level)
+                    .filter(|b| b.fits_outliers(outliers) && b.fits_lens(lens.as_deref()) && self.cached_source_stands_in(b, p, wanted.as_ref()))
+            })
         {
             return SourceRef::Fit { from: Box::new(big), max_edge: level.max_edge() };
         }
@@ -336,12 +386,64 @@ impl MediaCache {
                 return SourceRef::Smart { path: sp };
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, .. } = &mut r {
+            if let SourceRef::File { fallback, camera_profile, outliers: o, lens: l, .. } = &mut r {
                 *fallback = Some(sp);
+                *camera_profile = wanted;
+                *o = outliers;
+                *l = lens;
             }
             return r;
         }
-        self.origin_ref(&p.source, max_edge)
+        let mut r = self.origin_ref(&p.source, max_edge);
+        if let SourceRef::File { camera_profile, outliers: o, lens: l, .. } = &mut r {
+            *camera_profile = wanted;
+            *o = outliers;
+            *l = lens;
+        }
+        r
+    }
+
+    /// The imported camera profile photo `p` develops with, when its profile setting names one this library has: what a
+    /// source decoded with it is tagged with (its id and the file's fingerprint), and the profile.
+    pub fn camera_profile_of(&self, p: &Photo) -> Option<(String, Arc<DcpProfile>)> {
+        let id = &p.develop.profile.id;
+        if !crate::cmd::dcp_profiles::is_dcp_id(id) {
+            return None;
+        }
+        self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
+    }
+
+    /// What the imported camera profiles decode to, as one number: it changes when a profile is added, removed or
+    /// replaced by other data under the same id, whatever the catalog did.
+    pub fn camera_profiles_stamp(&self) -> u64 {
+        self.camera_profiles.iter().fold(0u64, |a, (id, d)| a.wrapping_add(Hasher128::new().str(id).u64(d.fingerprint).finish().0 as u64))
+    }
+
+    /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, 0
+    /// for any other profile and for a camera profile this library no longer has (it renders without it).
+    pub fn camera_profile_salt(&self, profile_id: &str) -> u64 {
+        if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
+            return 0;
+        }
+        self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
+    }
+
+    /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.
+    /// A source decoded from a smart preview only stands in while the original is offline: its
+    /// camera profile is also none, so a profile match would keep the proxy after the drive returns.
+    fn cached_source_stands_in(&self, a: &DecodedSource, p: &Photo, wanted: Option<&(String, Arc<DcpProfile>)>) -> bool {
+        if a.from_proxy { self.original_offline(p) } else { a.camera_profile.as_deref() == wanted.map(|(id, _)| id.as_str()) }
+    }
+
+    /// How to load photo `p`'s original at most `max_edge` pixels long, with the photo's Remove Hot
+    /// Pixels setting and its profile chosen by hand (the opening smart-preview refresh must not drop either).
+    pub fn origin_ref_of(&mut self, p: &Photo, max_edge: usize) -> SourceRef {
+        let mut r = self.origin_ref(&p.source, max_edge);
+        if let SourceRef::File { outliers: o, lens, .. } = &mut r {
+            *o = p.develop.removes_hot_pixels();
+            *lens = chosen_lens(p);
+        }
+        r
     }
 
     /// How to load `origin` at most `max_edge` pixels long, ignoring decoded sources in memory (a
@@ -354,12 +456,36 @@ impl MediaCache {
                 }
                 match self.scenes.iter().find(|s| s.id == *scene) {
                     Some(s) => SourceRef::Demo { scene: Box::new(s.clone()), max_edge },
-                    None => SourceRef::File { path: format!("demo:{scene}"), max_edge, loader: None, fallback: None, denoise: None, reduced: None },
+                    None => SourceRef::File {
+                        path: format!("demo:{scene}"),
+                        max_edge,
+                        loader: None,
+                        fallback: None,
+                        denoise: None,
+                        camera_profile: None,
+                        outliers: false,
+                        lens: None,
+                        reduced: None,
+                    },
                 }
             }
-            Source::File { path } => {
-                SourceRef::File { path: path.clone(), max_edge, loader: self.file_loader.clone(), fallback: None, denoise: None, reduced: None }
-            }
+            Source::File { path } => SourceRef::File {
+                path: path.clone(),
+                max_edge,
+                loader: self.file_loader.clone(),
+                fallback: None,
+                denoise: None,
+                camera_profile: None,
+                outliers: false,
+                lens: None,
+                reduced: None,
+            },
         }
     }
+}
+
+/// The profile chosen by hand for photo `p` ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which its raw is
+/// decoded with ([`super::RawDecode::lens`]); `None` for a profile the file or the lens database gave it.
+pub fn chosen_lens(p: &Photo) -> Option<Box<EmbeddedLens>> {
+    p.embedded_lens.clone().filter(|l| l.source == lightcraft_develop::LensSource::Chosen)
 }

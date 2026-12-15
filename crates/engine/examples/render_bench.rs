@@ -144,7 +144,7 @@ fn benchmark_load(args: &[String], n: usize, only: &str) {
         }
         println!("  {:<36} {}", "load_bytes(2560):", best(n, || drop(lightcraft_engine::files::load_bytes(&bytes, 2560).expect("load"))));
         let (loader, _) = lightcraft_engine::files::fs_hooks();
-        println!("  {:<36} {}", "fs loader (2560, read+load):", best(n, || drop(loader(path, 2560).expect("load"))));
+        println!("  {:<36} {}", "fs loader (2560, read+load):", best(n, || drop(loader(path, 2560, Default::default()).expect("load"))));
     }
 }
 
@@ -394,7 +394,7 @@ fn main() {
     if run("batch") && args.len() > 1 {
         // full-size JPEG export of all the files given (decode + render + encode), as the Export
         // dialog runs it: several photos side by side (`export_parallelism`), files discarded
-        use lightcraft_engine::export::{Destination, export_batch};
+        use lightcraft_engine::export::{Destination, Disk, export_batch};
         let mut session = lightcraft_engine::Session::new().with_fs();
         let r = session.execute("library.import", &serde_json::json!({"paths": args})).expect("import");
         let ids: Vec<_> = r["imported"].as_array().expect("ids").iter().filter_map(|v| v.as_u64()).map(lightcraft_engine::catalog::PhotoId).collect();
@@ -402,7 +402,8 @@ fn main() {
         let lanes = lightcraft_engine::export::export_parallelism(ids.len());
         row(&format!("batch export of {} files, {lanes} at a time (decode+render+JPEG):", ids.len()), &mut |g| {
             lightcraft_engine::gpu::set_enabled(g);
-            let files = export_batch(&mut session, &ids, &o, &Destination::default(), &mut |_, _| Ok(()), &|_| false).expect("export");
+            let files =
+                export_batch(&mut session, &ids, &o, &Destination::default(), &mut |_, _| Ok(()), Disk::with_exists(&|_| false)).expect("export");
             assert_eq!(files.len(), ids.len());
             for &id in &ids {
                 session.media.forget(id); // every original is decoded once per run

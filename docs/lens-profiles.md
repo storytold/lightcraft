@@ -1,23 +1,71 @@
 # Lens profiles from a lens database
 
 Raws that carry no lens correction of their own (DNG `OpcodeList3`, or a camera correction a raw reader converts,
-see [sony-lens-corrections.md](sony-lens-corrections.md) and [nikon-lens-corrections.md](nikon-lens-corrections.md)) can be corrected from a **lens database in the lensfun
-XML format** that you supply. The app does not ship any lens database: lensfun's data is licensed CC-BY-SA 3.0 and
-stays a separate download. Adobe LCP profiles are never used.
+see [sony-lens-corrections.md](sony-lens-corrections.md) and [nikon-lens-corrections.md](nikon-lens-corrections.md)) are corrected from a **lens database in the lensfun
+XML format**. The app does not ship any lens database: lensfun's data is licensed CC BY-SA 3.0 and is downloaded at
+run time, never bundled and never committed. Adobe LCP profiles are never used.
 
-## Setup
+## Setup: one click
 
-1. Get the lensfun database (the `data/db/*.xml` files of <https://github.com/lensfun/lensfun>, or the copy a Linux
-   distribution installs under `/usr/share/lensfun/version_1/`).
-2. Point `LIGHTCRAFT_LENSFUN_DIR` at that directory and start the app (or the CLI).
+1. Nothing is downloaded without the user's click. On the first launch the desktop app asks once: "Download lens
+   profiles? LightCraft can correct distortion and vignetting for many lenses using the open lens database
+   (lensfun, about N MB)", with **Download** and **Not Now** (N is the pinned files' sizes added up). Not Now (or
+   Esc) downloads nothing and the app doesn't ask again; Settings ▸ General ▸ Lens profiles has **Download Lens
+   Database** and a switch that turns the offer back on. The answer is kept with the app's settings (`ui.json`,
+   `lensDatabase`: `ask` / `accepted` / `declined`; a value it can't read asks again), and
+   `lensfun_download::fetch_on_start` is the one place that decides. After a yes, a start that finds the database
+   missing or from an older pin downloads it again (an interrupted download resumes).
+   Download fetches lensfun's `data/db` (56 XML files, about 5 MB) into the app's data folder
+   (`<config dir>/lensfun`, beside the face and denoise models; see `crates/engine/src/config.rs`), with a row in
+   the activity stack (its ✕ stops it). The files are pinned to one lensfun commit by name,
+   size and SHA-256 (`crates/engine/src/lensfun_download.rs`); a file that differs is thrown away. A later build with
+   a newer pin replaces them once. The files are staged in `<config dir>/lensfun.download`, `SOURCE.txt` (the commit
+   and the licence) is written there last, and the staged folder then replaces the old one as a whole: until it is
+   in place the previous complete database is used, and if the swap fails it is put back. The app's folder is read
+   only when it has `SOURCE.txt`, and a folder whose pinned files are missing or cut short is downloaded again.
+   The CLI (`render`, `merge`, `snapshot`) and the headless MCP server read this folder too, but never ask and never
+   fetch on their own; `lens.downloadDatabase` fetches it on request from any of them.
+2. By default the files come from lensfun's GitHub repository at the pinned commit. `LIGHTCRAFT_LENSFUN_URL` lists
+   other places serving the same files (base URLs, tried first), e.g. a copy on LightCraft's own server.
+3. `LIGHTCRAFT_LENSFUN_DIR` points at a database of your own instead (lensfun's `data/db`, or a Linux
+   distribution's `/usr/share/lensfun/version_1/`); then the app doesn't offer the download, and that folder is read
+   even after `lens.downloadDatabase` fetches the app's own copy.
 
-Files are read once per process. Invalid files are skipped with a warning in the log. Without the variable nothing
-changes.
+When the database arrives (or changes), every library raw without a profile whose lens it knows is read again in the
+background and gets its profile; a photo still as imported gets the correction switched on, as import would, and an
+edited one keeps its settings. When a download replaced the database's files, the raws whose profile came from the
+old database are read again too (they get the new profile, or lose one it no longer gives), and so are raws whose
+file named no lens at import. A raw from a camera with a built-in lens that names no lens is read like one whose lens
+the database knows, and so is one that names only its lens's specification when the profile of that built-in lens fits
+it (issue #3855). Ticking **Enable Lens Corrections** on a photo without a profile looks it up again
+too. A raw whose file was read against a database and gave no profile (a lens the database knows by name may still
+have no profile for that file: a Nikon DSLR names only its lens's range, which needs a profile named exactly by it)
+is remembered with that database's content hash, and isn't read again when a library opens until the database
+changes or the way LightCraft finds lenses does (issue #3767). Those raws are also read again when the database
+changes, when **Enable Lens Corrections** is ticked on one, or when its file changed or was replaced (Reload from
+Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
+`library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
+downloaded folder) and `lens.databaseStatus` do the same for agents.
+
+A database profile is pinned to the photo: every render (fresh decode, cached preview, thumbnail, export) uses the
+profile the catalog holds, never one a decode looked up in a newer database, and the profile is part of the render
+and thumbnail cache keys, so a changed profile never shows an old cached render. A file's own correction comes from
+the file as before.
+
+The Optics panel says which profile is loaded: "Profile: from the file", "Profile: <lens> (lens database)", or
+"No lens profile found for <lens>". A profile is never copied between photos: presets, Copy / Paste, Sync and Auto
+Sync carry Enable Lens Corrections and its amounts, and each photo keeps the profile of its own lens
+(`crates/engine/src/tests/lens_refresh.rs`).
+
+Files are read once per folder and again after a download. Invalid files are skipped with a warning in the log.
+Each read logs the folder, whether it is the download or `LIGHTCRAFT_LENSFUN_DIR`, and how many lenses and cameras
+it holds; a folder that is missing or holds no lenses is logged as a warning (#2511). The app's own folder before a
+download has finished is not read, and says so at info level, since that is the state before the first download.
 
 ## What is applied
 
 The lens is identified from EXIF: camera make / model (for the mount and crop factor; the 35 mm equivalent focal
-length is used when the camera isn't listed) and the lens model string. Lens names match on their words; every
+length is used when the camera isn't listed or its crop factor is unknown) and the lens model string. Lens names match on their words; every
 number (focal lengths, apertures) in the database name must appear in the EXIF name, and the lens maker must agree
 when the file names one.
 
@@ -29,6 +77,18 @@ The specification fits every maker's lens with that range (a Nikkor, a Sigma, a 
 nor a name with a maker in it ("Samyang 85mm f/1.4" for "85mm f/1.4") is taken; a database that should correct such
 files names its profile that way, e.g. a lensfun entry with an extra `<model>24-70mm f/2.8</model>` for the one
 24-70 f/2.8 the photographer owns. lensfun's own database has no such names, so it doesn't correct these files.
+
+A fixed-lens camera's file may name no lens (a Canon PowerShot G7 X CR2, a Sony RX100 II ARW). Its lens can't be
+changed, and lensfun files the lens's profile under the camera's own mount (`canonG7X`), so such a file gets its
+camera's built-in lens. [Lensfun reserves lowercase initial mount names for fixed-lens cameras](https://lensfun.github.io/manual/latest/el_mount.html);
+a body's mount starts with a capital (`Canon EF`), and any lens of the mount could have been on it, so its file gets
+none. Without a lens specification, or with one that has an unknown value (an aperture of 0, which EXIF writes when it
+doesn't know), exactly one profile with the camera's case-sensitive mount is accepted. With one,
+the specification's focal range picks among the mount's profiles (the lens alone, the lens with a converter); a profile
+named by focal length (`18-46mm f/3.5-6.4`) must name the same specification. Missing, uppercase, mismatching or
+ambiguous mounts get no profile. This identifies an available correction, not evidence that the camera JPEG uses it:
+calibration still requires the independent geometry gates described in
+[Camera preview colour](camera-preview-colour.md).
 
 | Correction | Models | Interpolated over |
 |---|---|---|
@@ -42,13 +102,54 @@ corrections: **Enable Profile Corrections** and its Distortion / Vignetting amou
 stage (one resample), orientation handling and DNG export. A conversion whose radial error exceeds 0.001 of the
 half diagonal, or that would fold the image, is not applied.
 
+A raw whose look is fitted to its own camera JPEG (Sony, Nikon, Pentax, Olympus and others without a colour
+matrix, and a DNG whose tone is fitted to its preview, [camera-preview-colour.md](camera-preview-colour.md)) has that fit made on the sensor with only the
+share of a profile's vignetting correction its camera JPEG shows, measured per photo: the profile describes the
+lens, not what the camera did to its JPEG relative to the raw (a Sony JPEG with shading compensation Auto can show
+none of it). With an accepted CR3 lens warp, the fit follows the JPEG framing and warp back to the sensor
+position for each gain. It keeps the whole correction when the share cannot be measured, for example when too few
+usable pixels remain or the warp's source positions are unavailable. The render still applies the profile at the Vignetting amount.
+
 Normalisation follows lensfun's documentation: distortion and TCA radii are 1 at half the shorter side of the
 calibration frame (its `cropfactor` and `aspect-ratio`), vignetting radii 1 at its corner; the optical centre is
-the image centre (lensfun's `<center>` offsets are not read).
+the image centre (lensfun's `<center>` offsets are not read). Missing or invalid crop factors remain unknown;
+only finite values from 0.05 through 20 are accepted. A calibration inherits the lens's crop factor only when its
+`cropfactor` attribute is omitted; an explicit invalid override remains unknown. Profiles with an unknown
+calibration crop factor are not applied. An explicit crop factor of 1 still means full frame.
+On exact lookup-score ties, matching by the file's lens name prefers a known calibration crop; a higher match score
+still wins even when its crop is unknown. Without a lens name, the built-in lens lookup takes no profile on a tie, even
+when only one of the tied profiles has a known crop.
+
+## Choosing a profile by hand
+
+When the file names no lens, or names it in a way the database doesn't recognise (an old or adapted lens), choose the
+profile yourself: with **Enable Lens Corrections** ticked, Optics ▸ **Lens Profile** lists the database's lenses for the
+camera's mount and for the mounts the database lists as fitting it (EF lenses on an EF-S body, adapted M42 lenses;
+every lens when the database doesn't know the camera); type part of a name to narrow the list, and click the lens or
+reach it with the arrow keys and press Enter (issue #1049). Esc closes the list without a choice. The arrow keys and the
+wheel on the closed field don't step through the lenses: each step would change the photo. `lens.profiles` lists the same names and
+`photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
+
+The profile is read for each photo's own focal length and aperture (a photo that records no focal length can take a
+prime, not a zoom), and the photo's **Lens** field takes the profile's name, so the Optics panel ("Profile: … (chosen)"),
+the Lens column and the Lens filter say which lens it is. A chosen profile is kept when the file is read again (Reload
+from Disk) or the database is looked up again, and it is used even over the file's own correction. Choosing is one undo
+step. It isn't written to XMP yet. A photo and its virtual copies that share its file share the choice: choosing on any
+of them gives it to all.
+
+The camera look (the tone and colour fitted to the camera's JPEG) is fitted with the chosen profile, as with one the
+database found, so its vignetting isn't counted twice. A file with its own correction keeps that one for the fit, as it
+is what the camera's JPEG shows. The colour written into a DNG (Photo Merge, Export as DNG, Convert or Copy as DNG)
+and a camera profile made from raws still line the raw up with its JPEG by the profile found automatically.
+
+Only Undo takes a choice back: there is no entry yet that returns the photo to automatic matching or to its file's own
+correction, and the lens name the file recorded is replaced by the profile's (Reload from Disk doesn't restore it).
+Choosing another profile replaces the first.
 
 ## Limits
 
 - Only raws: rendered images (JPEG, HEIF, TIFF) are often already corrected in camera.
 - The focus distance is not read from maker notes yet: vignetting uses the farthest calibrated distance.
-- No manual make / model picker yet; matching is automatic.
-- Not yet validated against real photos and another renderer; the tests use synthetic profiles and grids.
+- A profile can be chosen by hand (above), but there is no picker for the camera or for an own calibration yet;
+  otherwise matching is automatic and the file's own correction wins.
+- Automated tests use synthetic profiles and grids. Historical validation of the fixed-mount fallback and its use for colour correspondences covered five private G7 X II photographs; it was not rerun on the subsequently synchronized source and does not establish geometric accuracy across other cameras or profiles.

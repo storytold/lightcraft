@@ -30,6 +30,11 @@ pub use model::{Distortion, Tca, Vignetting};
 const MAX_FILE_BYTES: u64 = 16 << 20;
 /// Most files read from one directory.
 const MAX_FILES: usize = 2000;
+/// Most bytes of lens names that profiles may copy per parsed document (each calibration owns a copy): a real
+/// database copies about a megabyte.
+const MAX_PROFILE_COPY_BYTES: usize = 32 << 20;
+/// What one copied name costs besides its bytes: the `String` slot in its `Vec` and the allocator's header and rounding.
+const NAME_ALLOCATION: usize = std::mem::size_of::<String>() + 32;
 /// Largest radial error (half-diagonal units) accepted when converting a distortion to the DNG polynomial.
 pub const MAX_WARP_ERROR: f64 = 0.001;
 /// Largest relative error accepted when converting vignetting to the DNG polynomial.
@@ -60,7 +65,8 @@ pub struct Camera {
     pub maker: String,
     pub model: String,
     pub mount: String,
-    pub crop_factor: f64,
+    /// Sensor crop relative to 35 mm; missing or invalid XML remains unknown.
+    pub crop_factor: Option<f64>,
 }
 
 /// One calibrated vignetting point.
@@ -80,8 +86,8 @@ pub struct Profile {
     /// Every name the lens goes by (EXIF variants, translations).
     pub models: Vec<String>,
     pub mounts: Vec<String>,
-    /// Crop factor of the camera the calibration was made on.
-    pub crop_factor: f64,
+    /// Crop factor of the calibration frame; missing or invalid XML remains unknown.
+    pub crop_factor: Option<f64>,
     /// Long / short side of the calibration frame.
     pub aspect_ratio: f64,
     /// False for fisheye and other non-rectilinear projections: distortion is then not applied.
@@ -108,11 +114,20 @@ pub struct Shot {
     pub height: f64,
 }
 
+/// A lensfun `<mount>` record: lenses made for one of the `compat` mounts also fit a camera on mount `name` (by an
+/// adapter, or because the mount takes the older one's lenses: a Canon EF-S body takes Canon EF lenses).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mount {
+    pub name: String,
+    pub compat: Vec<String>,
+}
+
 /// A set of lens and camera profiles.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LensDb {
     pub cameras: Vec<Camera>,
     pub lenses: Vec<Profile>,
+    pub mounts: Vec<Mount>,
 }
 
 impl LensDb {
@@ -142,15 +157,34 @@ impl LensDb {
     /// Parse one lensfun-format XML document.
     pub fn parse(xml: &str) -> Result<LensDb, Error> {
         let root = xml::parse(xml)?;
-        let Some(top) = root.kid("lensdatabase") else { return Err(Error::Xml("no <lensdatabase> element".into())) };
-        let cameras = top.kids("camera").filter_map(camera).collect();
-        let lenses = top.kids("lens").flat_map(lens).collect();
-        Ok(LensDb { cameras, lenses })
+        if root.name != "lensdatabase" {
+            return Err(Error::Xml("no <lensdatabase> element".into()));
+        }
+        let cameras = root.children("camera").filter_map(camera).collect();
+        let mut budget = MAX_PROFILE_COPY_BYTES;
+        let lenses = root.children("lens").flat_map(|n| lens(n, &mut budget)).collect();
+        let mounts = root.children("mount").filter_map(mount).collect();
+        Ok(LensDb { cameras, lenses, mounts })
     }
 
     pub fn extend(&mut self, other: LensDb) {
         self.cameras.extend(other.cameras);
         self.lenses.extend(other.lenses);
+        self.mounts.extend(other.mounts);
+    }
+
+    /// The mounts whose lenses fit a camera on `mount`: `mount` itself, then the ones its `<mount>` records list as
+    /// compatible (the records may be in any file of the database), each once.
+    pub fn mounts_fitting<'a>(&'a self, mount: &'a str) -> Vec<&'a str> {
+        let mut out = vec![mount];
+        for m in self.mounts.iter().filter(|m| m.name.eq_ignore_ascii_case(mount)) {
+            for c in &m.compat {
+                if !out.iter().any(|o| o.eq_ignore_ascii_case(c)) {
+                    out.push(c);
+                }
+            }
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
@@ -186,6 +220,24 @@ impl LensDb {
         self.best_lens(lens_make, name, camera, |l| l.names_exactly(name))
     }
 
+    /// The profile of `camera`'s built-in lens, for a file that names no lens. `spec` is the lens text the file does
+    /// have, a [`spec_name`] ("8.8-36.8mm f/1.8-2.8") or nothing: with several profiles on the camera's mount (the
+    /// lens alone, the lens with a converter) its focal range picks one, and without it only a sole profile is taken.
+    /// A profile named by focal length ("18-46mm f/3.5-6.4") must have the words of `spec`, whole.
+    /// Profiles that fit the focal range equally well are ambiguous, and none is taken, nor is a profile whose mount
+    /// is not exactly the camera's, case included. `None` for a body whose lens can be changed, since any lens of its
+    /// mount could be on it: the database starts the mount name of a camera with a fixed lens with a lower-case letter
+    /// ("canonG7X"), a body's with a capital ("Canon EF"), see <https://lensfun.github.io/manual/latest/el_mount.html>.
+    pub fn find_built_in_lens(&self, spec: &str, camera: &Camera) -> Option<&Profile> {
+        if !camera.mount.starts_with(char::is_lowercase) {
+            return None;
+        }
+        let spec_words = words(spec);
+        let names_spec = |model: &String| spec_words.is_empty() || words(model).windows(spec_words.len()).any(|w| w == spec_words);
+        let eligible = |l: &Profile| l.mounts.contains(&camera.mount) && (!l.named_by_focal_length() || l.models.iter().any(names_spec));
+        self.fixed_lens_match(&tokens(spec), eligible).filter(|&(_, unique)| unique).map(|(p, _)| p)
+    }
+
     fn best_lens(&self, lens_make: Option<&str>, lens_model: &str, camera: Option<&Camera>, eligible: impl Fn(&Profile) -> bool) -> Option<&Profile> {
         let exif = tokens(lens_model);
         if exif.is_empty() {
@@ -205,7 +257,7 @@ impl LensDb {
             {
                 score *= 0.8;
             }
-            if score >= 0.6 && best.is_none_or(|(s, _)| score > s) {
+            if score >= 0.6 && best.is_none_or(|(s, b)| score > s || (score == s && b.crop_factor.is_none() && lens.crop_factor.is_some())) {
                 best = Some((score, lens));
             }
         }
@@ -219,24 +271,26 @@ impl LensDb {
         if cam.mount.is_empty() {
             return None;
         }
-        let cands: Vec<&Profile> = self
-            .lenses
-            .iter()
-            .filter(|l| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)))
-            .filter(|l| !l.models.iter().any(|m| tokens(m).iter().any(|t| t == "mm")))
-            .collect();
+        let eligible = |l: &Profile| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)) && !l.named_by_focal_length();
+        self.fixed_lens_match(exif, eligible).map(|(p, _)| p)
+    }
+
+    /// The `eligible` profile that best fits the focal range in `exif`, and whether no other profile scored as high.
+    fn fixed_lens_match(&self, exif: &[String], eligible: impl Fn(&Profile) -> bool) -> Option<(&Profile, bool)> {
+        let cands: Vec<&Profile> = self.lenses.iter().filter(|l| eligible(l)).collect();
         // an interchangeable mount has many lenses; a built-in lens has one or a few profiles
         if cands.is_empty() || cands.len() > MAX_FIXED_CANDIDATES {
             return None;
         }
         let Some((lo, hi)) = exif_focal_range(exif) else {
-            return (cands.len() == 1).then(|| cands[0]);
+            return (cands.len() == 1).then(|| (cands[0], true));
         };
         let (lo, hi) = (lo * 0.9, hi * 1.1);
         if !lo.is_finite() || !hi.is_finite() {
             return None;
         }
         let mut best: Option<(f64, &Profile)> = None;
+        let mut tied = false;
         for p in cands {
             let focals: Vec<f64> =
                 p.distortion.iter().map(|d| d.0).chain(p.tca.iter().map(|t| t.0)).chain(p.vignetting.iter().map(|v| v.focal)).collect();
@@ -244,11 +298,23 @@ impl LensDb {
                 continue;
             }
             let score = focals.iter().filter(|f| (lo..=hi).contains(*f)).count() as f64 / focals.len() as f64;
-            if score > 0.0 && best.is_none_or(|(s, _)| score > s) {
-                best = Some((score, p));
+            if score <= 0.0 {
+                continue;
             }
+            match best {
+                Some((s, _)) if score < s => continue,
+                // a tie prefers a profile whose calibration crop is known
+                Some((s, b)) if score == s => {
+                    tied = true;
+                    if b.crop_factor.is_some() || p.crop_factor.is_none() {
+                        continue;
+                    }
+                }
+                _ => tied = false,
+            }
+            best = Some((score, p));
         }
-        best.map(|(_, p)| p)
+        best.map(|(_, p)| (p, !tied))
     }
 }
 
@@ -271,13 +337,54 @@ fn exif_focal_range(exif: &[String]) -> Option<(f64, f64)> {
     (lo.is_finite() && hi > 0.0).then_some((lo, hi))
 }
 
+fn open_profile(path: &Path) -> std::io::Result<std::fs::File> {
+    // The path can become a FIFO before open. Check the handle without waiting for a writer.
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    options.open(path)
+}
+
 fn read_capped(path: &Path) -> Result<String, Error> {
-    let len = std::fs::metadata(path).map_err(|e| Error::Io(e.to_string()))?.len();
-    if len > MAX_FILE_BYTES {
+    use std::io::Read;
+    let io = |e: std::io::Error| Error::Io(e.to_string());
+    if !std::fs::metadata(path).map_err(io)?.is_file() {
+        return Err(Error::Io(format!("{}: not a regular file", path.display())));
+    }
+    let file = open_profile(path).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(Error::Io(format!("{}: not a regular file", path.display())));
+    }
+    if meta.len() > MAX_FILE_BYTES {
         return Err(Error::TooLarge);
     }
-    let bytes = std::fs::read(path).map_err(|e| Error::Io(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(io)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::TooLarge);
+    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The [`tokens`] of each word, a range and its "mm" being one word ("C1 - 18 - 46 mm f/3.5" → [c, 1], [], [18, 46, mm],
+/// [f, 3.5]).
+fn words(s: &str) -> Vec<Vec<String>> {
+    let mut words: Vec<String> = Vec::new();
+    let is_number = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    for part in s.to_lowercase().split_whitespace() {
+        let after_dash = part.trim_start_matches('-');
+        match words.last_mut().filter(|w| is_number(w.trim_start_matches(['f', '/']))) {
+            Some(number)
+                if part.starts_with("mm") || after_dash.is_empty() || is_number(after_dash) && (part.starts_with('-') || number.ends_with('-')) =>
+            {
+                number.push_str(part)
+            }
+            _ => words.push(part.to_string()),
+        }
+    }
+    words.iter().map(|w| tokens(w)).collect()
 }
 
 /// Lower-case word tokens; letters and digits are split ("24-105mm" → 24, 105, mm), decimals kept ("2.8").
@@ -327,7 +434,9 @@ fn maker_matches(a: &[String], b: &[String]) -> bool {
 }
 
 /// How well a database name matches the EXIF name, 0..1. Every number in the database name (focal lengths,
-/// apertures) must appear in the EXIF name; the maker's words are ignored on both sides (EXIF often omits them).
+/// apertures) must appear in the EXIF name and vice versa; the maker's words are ignored on both sides (EXIF
+/// often omits them). Extra EXIF words only lower the score; they name a different lens only when they mark
+/// a teleconverter, a different optical system than the bare lens.
 fn name_score(db: &[String], exif: &[String], maker: &[String]) -> f64 {
     let db: Vec<&String> = db.iter().filter(|t| !maker.contains(t)).collect();
     let exif: Vec<&String> = exif.iter().filter(|t| !maker.contains(t)).collect();
@@ -337,17 +446,39 @@ fn name_score(db: &[String], exif: &[String], maker: &[String]) -> f64 {
     if db.iter().any(|t| is_number(t) && !exif.contains(t)) || exif.iter().any(|t| is_number(t) && !db.contains(t)) {
         return 0.0;
     }
+    // A teleconverter combo is a different optical system from the bare lens:
+    // reject it whichever side carries the marker, independent of which tokens
+    // the names drop or add.
+    let db_tc = db.iter().any(|t| is_teleconverter_marker(t.as_str()));
+    let exif_tc = exif.iter().any(|t| is_teleconverter_marker(t.as_str()));
+    if db_tc != exif_tc {
+        return 0.0;
+    }
     let common = db.iter().filter(|t| exif.contains(t)).count() as f64;
     common / db.len().max(exif.len()) as f64
 }
 
+/// Teleconverter markers in a lens name. A name carrying one names a different
+/// optical system than the bare lens, so a match whose sides disagree on the
+/// marker is rejected before scoring. Converter factors such as `1.4x`
+/// tokenise into a number the base profile lacks, so the numeric check above
+/// already rejects them.
+fn is_teleconverter_marker(t: &str) -> bool {
+    t == "tc" || t == "teleconverter"
+}
+
 fn camera(n: &xml::Node) -> Option<Camera> {
     Some(Camera {
-        maker: n.kid_text("maker")?.to_string(),
-        model: n.kid_text("model")?.to_string(),
-        mount: n.kid_text("mount").unwrap_or_default().to_string(),
-        crop_factor: crop_of(n.kid_text("cropfactor")).unwrap_or(1.0),
+        maker: xml::kid_text(n, "maker")?,
+        model: xml::kid_text(n, "model")?,
+        mount: xml::kid_text(n, "mount").unwrap_or_default(),
+        crop_factor: crop_of(xml::kid_text(n, "cropfactor").as_deref()),
     })
+}
+
+fn mount(n: &xml::Node) -> Option<Mount> {
+    let compat = n.children("compat").map(|c| c.text().trim().to_string()).filter(|c| !c.is_empty()).collect();
+    Some(Mount { name: xml::kid_text(n, "name")?, compat })
 }
 
 fn crop_of(s: Option<&str>) -> Option<f64> {
@@ -369,60 +500,80 @@ fn positive(v: Option<f64>) -> Option<f64> {
 }
 
 /// One `<lens>` element → one profile per `<calibration>` (newer files give each its own crop factor and aspect).
-fn lens(n: &xml::Node) -> Vec<Profile> {
-    let Some(maker) = n.kid_text("maker") else { return Vec::new() };
-    let models: Vec<String> = n.kids("model").map(|m| m.text.trim().to_string()).filter(|m| !m.is_empty()).collect();
+fn lens(n: &xml::Node, copy_budget: &mut usize) -> Vec<Profile> {
+    let Some(maker) = xml::kid_text(n, "maker") else { return Vec::new() };
+    let models: Vec<String> = n.children("model").map(|m| m.text().trim().to_string()).filter(|m| !m.is_empty()).collect();
     if models.is_empty() {
         return Vec::new();
     }
-    let crop = crop_of(n.kid_text("cropfactor")).unwrap_or(1.0);
-    let aspect = aspect_of(n.kid_text("aspect-ratio")).unwrap_or(1.5);
-    let rectilinear = n.kid_text("type").is_none_or(|t| t.eq_ignore_ascii_case("rectilinear"));
-    let mounts = n.kids("mount").map(|m| m.text.trim().to_string()).filter(|m| !m.is_empty()).collect::<Vec<_>>();
-    n.kids("calibration")
-        .map(|cal| {
-            let mut p = Profile {
-                maker: maker.to_string(),
-                models: models.clone(),
-                mounts: mounts.clone(),
-                crop_factor: crop_of(cal.attr("cropfactor")).unwrap_or(crop),
-                aspect_ratio: aspect_of(cal.attr("aspect-ratio")).unwrap_or(aspect),
-                rectilinear,
-                distortion: Vec::new(),
-                tca: Vec::new(),
-                vignetting: Vec::new(),
-            };
-            for c in &cal.children {
-                let Some(focal) = positive(c.num("focal")) else { continue };
-                let k = |name: &str| c.num(name).unwrap_or(0.0);
-                match (c.name.as_str(), c.attr("model")) {
-                    ("distortion", Some("poly3")) => p.distortion.push((focal, Distortion::Poly3 { k1: k("k1") })),
-                    ("distortion", Some("poly5")) => p.distortion.push((focal, Distortion::Poly5 { k1: k("k1"), k2: k("k2") })),
-                    ("distortion", Some("ptlens")) => p.distortion.push((focal, Distortion::PtLens { a: k("a"), b: k("b"), c: k("c") })),
-                    ("tca", Some("linear")) => {
-                        let one = |name: &str| c.num(name).unwrap_or(1.0);
-                        p.tca.push((focal, Tca::Linear { kr: one("kr"), kb: one("kb") }));
-                    }
-                    ("tca", Some("poly3")) => {
-                        let one = |name: &str| c.num(name).unwrap_or(1.0);
-                        p.tca.push((focal, Tca::Poly3 { vr: one("vr"), vb: one("vb"), cr: k("cr"), cb: k("cb"), br: k("br"), bb: k("bb") }));
-                    }
-                    ("vignetting", Some("pa")) => {
-                        let (Some(aperture), distance) = (positive(c.num("aperture")), positive(c.num("distance")).unwrap_or(1000.0)) else {
-                            continue;
-                        };
-                        let model = Vignetting { k1: k("k1"), k2: k("k2"), k3: k("k3") };
-                        p.vignetting.push(VignettingPoint { focal, aperture, distance, model });
-                    }
-                    _ => {}
+    let crop = crop_of(xml::kid_text(n, "cropfactor").as_deref());
+    let aspect = aspect_of(xml::kid_text(n, "aspect-ratio").as_deref()).unwrap_or(1.5);
+    let rectilinear = xml::kid_text(n, "type").is_none_or(|t| t.eq_ignore_ascii_case("rectilinear"));
+    let mounts = n.children("mount").map(|m| m.text().trim().to_string()).filter(|m| !m.is_empty()).collect::<Vec<_>>();
+    // every kept calibration owns a copy of the lens's names, charged to the document's shared copy budget (the
+    // strings' own allocations count, not only their bytes): when it can't cover another copy, the rest are left out
+    let meta_bytes = std::mem::size_of::<Profile>()
+        + NAME_ALLOCATION
+        + maker.len()
+        + models.iter().chain(&mounts).map(|m| m.len() + NAME_ALLOCATION).sum::<usize>();
+    let mut out = Vec::new();
+    for cal in n.children("calibration") {
+        if *copy_budget < meta_bytes {
+            break;
+        }
+        let mut p = Profile {
+            maker: String::new(),
+            models: Vec::new(),
+            mounts: Vec::new(),
+            // Only an omitted override inherits; an explicit invalid value remains unknown.
+            crop_factor: match cal.attr("cropfactor") {
+                Some(value) => crop_of(Some(value)),
+                None => crop,
+            },
+            aspect_ratio: aspect_of(cal.attr("aspect-ratio")).unwrap_or(aspect),
+            rectilinear,
+            distortion: Vec::new(),
+            tca: Vec::new(),
+            vignetting: Vec::new(),
+        };
+        for c in cal.elements() {
+            let Some(focal) = positive(xml::num(c, "focal")) else { continue };
+            let k = |name: &str| xml::num(c, name).unwrap_or(0.0);
+            match (c.name.as_str(), c.attr("model")) {
+                ("distortion", Some("poly3")) => p.distortion.push((focal, Distortion::Poly3 { k1: k("k1") })),
+                ("distortion", Some("poly5")) => p.distortion.push((focal, Distortion::Poly5 { k1: k("k1"), k2: k("k2") })),
+                ("distortion", Some("ptlens")) => p.distortion.push((focal, Distortion::PtLens { a: k("a"), b: k("b"), c: k("c") })),
+                ("tca", Some("linear")) => {
+                    let one = |name: &str| xml::num(c, name).unwrap_or(1.0);
+                    p.tca.push((focal, Tca::Linear { kr: one("kr"), kb: one("kb") }));
                 }
+                ("tca", Some("poly3")) => {
+                    let one = |name: &str| xml::num(c, name).unwrap_or(1.0);
+                    p.tca.push((focal, Tca::Poly3 { vr: one("vr"), vb: one("vb"), cr: k("cr"), cb: k("cb"), br: k("br"), bb: k("bb") }));
+                }
+                ("vignetting", Some("pa")) => {
+                    let (Some(aperture), distance) = (positive(xml::num(c, "aperture")), positive(xml::num(c, "distance")).unwrap_or(1000.0)) else {
+                        continue;
+                    };
+                    let model = Vignetting { k1: k("k1"), k2: k("k2"), k3: k("k3") };
+                    p.vignetting.push(VignettingPoint { focal, aperture, distance, model });
+                }
+                _ => {}
             }
-            p.distortion.sort_by(|a, b| a.0.total_cmp(&b.0));
-            p.tca.sort_by(|a, b| a.0.total_cmp(&b.0));
-            p
-        })
-        .filter(|p| !p.distortion.is_empty() || !p.tca.is_empty() || !p.vignetting.is_empty())
-        .collect()
+        }
+        // a calibration with nothing to apply is dropped before its names are copied or charged
+        if p.distortion.is_empty() && p.tca.is_empty() && p.vignetting.is_empty() {
+            continue;
+        }
+        *copy_budget -= meta_bytes;
+        p.maker = maker.to_string();
+        p.models = models.clone();
+        p.mounts = mounts.clone();
+        p.distortion.sort_by(|a, b| a.0.total_cmp(&b.0));
+        p.tca.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.push(p);
+    }
+    out
 }
 
 /// Linear interpolation weights in a sorted key list: the bracketing indices and the weight of the upper one.
@@ -472,6 +623,11 @@ impl Profile {
         !want.is_empty() && self.models.iter().any(|m| tokens(m) == want)
     }
 
+    /// Whether one of the profile's names states a focal length ("18-55mm f/3.5-5.6"), not just a camera.
+    fn named_by_focal_length(&self) -> bool {
+        self.models.iter().any(|m| tokens(m).iter().any(|t| t == "mm"))
+    }
+
     /// Distortion ratio `r_d / r_u` at lensfun radius `r` for `focal` (1 when the profile has none).
     pub fn distortion_ratio(&self, focal: f64, r: f64) -> f64 {
         if !self.rectilinear {
@@ -514,14 +670,16 @@ impl Profile {
     /// The correction for `shot`, as the DNG opcode polynomials the pipeline applies, centred on the image.
     /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
     /// ([`MAX_WARP_ERROR`], [`MAX_VIGNETTE_ERROR`]) or that would fold the image is left out.
+    /// An unknown or invalid calibration crop factor cannot be converted.
     pub fn correction(&self, shot: &Shot) -> Option<EmbeddedLens> {
         let (w, h) = (shot.width, shot.height);
         if !(w >= 2.0 && h >= 2.0 && w.is_finite() && h.is_finite() && shot.focal.is_finite() && shot.focal > 0.0) {
             return None;
         }
-        let cam = shot.crop_factor.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(self.crop_factor);
+        let calibration_crop = self.crop_factor.filter(|c| c.is_finite() && (0.05..=20.0).contains(c))?;
+        let cam = shot.crop_factor.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(calibration_crop);
         // DNG radius (1 = image half diagonal) → lensfun radii
-        let to_vig = self.crop_factor / cam;
+        let to_vig = calibration_crop / cam;
         let to_dist = to_vig * (1.0 + self.aspect_ratio * self.aspect_ratio).sqrt();
         let center = Point::new(0.5, 0.5);
         let radius = w.hypot(h) / 2.0 / w.max(h);
