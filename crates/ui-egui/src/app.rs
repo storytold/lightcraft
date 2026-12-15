@@ -292,7 +292,7 @@ impl LightcraftApp {
         self.gesture = None;
         self.brush_live = None;
         if went_live {
-            let _ = self.session.execute("develop.endInteraction", &serde_json::json!({}));
+            self.end_drag();
         }
     }
 
