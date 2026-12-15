@@ -151,7 +151,7 @@ fn turned(turn: Orientation, p: Point) -> Point {
 /// Turn a fixed Lens Blur area with the oriented photo.
 pub fn turn_focus_area(area: &mut lightcraft_develop::FocusArea, turn: Orientation) {
     area.center = turned(turn, area.center);
-    if turn.to_parts().1 % 2 != 0 {
+    if !turn.to_parts().1.is_multiple_of(2) {
         std::mem::swap(&mut area.rx, &mut area.ry);
     }
 }
