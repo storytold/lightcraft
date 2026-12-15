@@ -53,6 +53,12 @@ pub enum Kind {
     /// One of a fixed set: (id, label). Rules store the id; people see the label.
     Choice(&'static [(&'static str, &'static str)]),
     Bool,
+    /// A place on Earth, `{south, west, north, east}` in degrees ([`GpsArea`]): the photo's GPS
+    /// position is inside it or outside it.
+    Area,
+    /// A circle on Earth, `{lat, lon, radius}` (degrees, metres; [`GpsCircle`]): the photo's GPS
+    /// position is within `radius` of the centre (along the Earth's surface) or not.
+    Circle,
 }
 
 /// The fields rules can test: (id, label, kind), in field-menu order ([`TOP_LEVEL_FIELDS`], then
@@ -78,6 +84,7 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("kind", "File Type", Kind::Choice(&[("image", "Image"), ("raw", "Raw"), ("video", "Video")])),
     ("format", "File Format", Kind::Text),
     ("duration", "Video Duration", Kind::Number),
+    ("sameContent", "Same Content as Another Photo", Kind::Bool),
     // Date
     ("captureDate", "Capture Date", Kind::Date),
     ("importDate", "Import Date", Kind::Date),
@@ -105,12 +112,17 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("aperture", "Aperture", Kind::Number),
     ("shutterSpeed", "Shutter Speed", Kind::Number),
     ("iso", "ISO Speed", Kind::Number),
+    ("flash", "Flash", Kind::Bool),
+    ("exposureBias", "Exposure Bias", Kind::Number),
+    ("cameraSerial", "Camera Serial Number", Kind::Text),
     // Location
     ("location", "Location", Kind::Text),
     ("city", "City", Kind::Text),
     ("state", "State / Province", Kind::Text),
     ("country", "Country", Kind::Text),
     ("hasGps", "Has GPS", Kind::Bool),
+    ("gpsArea", "GPS Area", Kind::Area),
+    ("gpsRadius", "GPS Radius", Kind::Circle),
     // Size
     ("longEdge", "Long Edge", Kind::Number),
     ("shortEdge", "Short Edge", Kind::Number),
@@ -132,12 +144,12 @@ pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text"];
 /// once or in [`TOP_LEVEL_FIELDS`].
 pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Source", &["album", "virtualCopy", "copyName", "stacked"]),
-    ("File", &["fileName", "extension", "filePath", "kind", "format", "duration"]),
+    ("File", &["fileName", "extension", "filePath", "kind", "format", "duration", "sameContent"]),
     ("Date", &["captureDate", "importDate", "editDate"]),
     ("Keywords & People", &["keywords", "keywordCount", "person", "personCount"]),
     ("Description", &["title", "caption", "altText", "creator", "copyright", "copyrightStatus"]),
-    ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso"]),
-    ("Location", &["location", "city", "state", "country", "hasGps"]),
+    ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial"]),
+    ("Location", &["location", "city", "state", "country", "hasGps", "gpsArea", "gpsRadius"]),
     ("Size", &["longEdge", "shortEdge", "aspect", "megapixels"]),
     ("Develop", &["edited", "cropped", "treatment"]),
     ("Assisted Culling", &["sharpness", "bestOfGroup"]),
@@ -196,10 +208,16 @@ pub enum Issue {
     AlbumLoop,
     FolderAlbum,
     EmptyGroup,
+    /// GPS Area: not four numbers in range.
+    NeedsArea,
+    /// GPS Area: its south edge is north of its north edge.
+    AreaReversed,
+    /// GPS Radius: not a centre in range and a radius of 1 m to 1000 km.
+    NeedsCircle,
 }
 
 impl Issue {
-    pub const ALL: [Issue; 22] = [
+    pub const ALL: [Issue; 25] = [
         Issue::UnknownField,
         Issue::NoSuchOperator,
         Issue::NotYesNo,
@@ -222,6 +240,9 @@ impl Issue {
         Issue::AlbumLoop,
         Issue::FolderAlbum,
         Issue::EmptyGroup,
+        Issue::NeedsArea,
+        Issue::AreaReversed,
+        Issue::NeedsCircle,
     ];
 
     /// The issue in a few words, to follow the field's name; a message for translation catalogs.
@@ -249,6 +270,9 @@ impl Issue {
             Issue::AlbumLoop => "would make this album include itself through other smart albums",
             Issue::FolderAlbum => "can't test a folder; choose an album in it",
             Issue::EmptyGroup => "This group is empty: add a rule or remove it.",
+            Issue::NeedsArea => "needs south, west, north and east in degrees (latitude −90…90, longitude −180…180)",
+            Issue::AreaReversed => "has its south edge north of its north edge",
+            Issue::NeedsCircle => "needs a centre (latitude −90…90, longitude −180…180) and a radius of 1 m to 1000 km",
         }
     }
 }
@@ -268,6 +292,16 @@ fn field_problem(field: &str, op: &str, value: &Value, cat: &Catalog, owner: Opt
     match kind {
         Kind::Bool => bool_value(value).is_none().then(|| (Issue::NotYesNo, format!("`{field}` is yes or no, not {value}"))),
         Kind::Album => album_problem(value, cat, owner),
+        Kind::Area => GpsArea::parse(value).err().map(|issue| {
+            let message = match issue {
+                Issue::AreaReversed => format!("`{field}`: the south edge is north of the north edge in {value}"),
+                _ => format!("`{field}` needs {{south, west, north, east}} in degrees (latitude −90…90, longitude −180…180), not {value}"),
+            };
+            (issue, message)
+        }),
+        Kind::Circle => GpsCircle::parse(value).err().map(|issue| {
+            (issue, format!("`{field}` needs {{lat, lon, radius}}: a centre in degrees (latitude −90…90, longitude −180…180) and a radius of 1 m to 1000 km, not {value}"))
+        }),
         Kind::Number => {
             let each = match value {
                 Value::Array(a) if op == "between" && a.len() == 2 => a.iter().find_map(|v| number_problem(field, v)),
@@ -490,6 +524,12 @@ fn pass_answer(id: crate::AlbumId, photo: crate::PhotoId) -> Option<bool> {
 
 #[cfg(test)]
 thread_local! {
+    /// Tests: test rules in the order they were written, as before [`RuleSet::by_cost`].
+    pub(crate) static WRITTEN_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// How many times a smart album's rules were worked out on this thread (tests count them).
     pub(crate) static EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -514,9 +554,11 @@ pub(crate) fn smart_album_holds(id: crate::AlbumId, photo: crate::PhotoId, match
             }
         }
     }
-    let _forget = Forget(EVALUATING.with_borrow(Vec::is_empty));
+    let outermost = EVALUATING.with_borrow(Vec::is_empty);
+    let _forget = Forget(outermost);
     let answer = evaluating(id, matches);
-    if let Some(a) = answer {
+    // (the outermost answer would be forgotten as this returns: only what a nested question worked out is kept)
+    if let (Some(a), false) = (answer, outermost) {
         ANSWERS.with_borrow_mut(|known| known.insert((id, photo), a));
     }
     answer.unwrap_or(false)
@@ -586,6 +628,176 @@ pub fn bool_label(b: bool) -> &'static str {
     if b { "Yes" } else { "No" }
 }
 
+/// A photo's GPS position (`(latitude, longitude)`, as `Meta.gps` stores it) when it is one: both
+/// finite, latitude −90…90, longitude −180…180. Rules (Has GPS, GPS Area) and the map read
+/// positions this way, so a corrupt one is never "on the map".
+pub fn valid_gps(gps: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    gps.filter(|(lat, lon)| lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(lat) && (-180.0..=180.0).contains(lon))
+}
+
+/// The value of a GPS Area rule: a latitude / longitude box in degrees, `{south, west, north,
+/// east}`. `east < west` means the box crosses the antimeridian (±180°) and wraps: `{west: 170,
+/// east: -170}` is the 20° around it. `west: -180, east: 180` is every longitude.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpsArea {
+    pub south: f64,
+    pub west: f64,
+    pub north: f64,
+    pub east: f64,
+}
+
+impl GpsArea {
+    /// The whole world.
+    pub const WORLD: GpsArea = GpsArea { south: -90.0, west: -180.0, north: 90.0, east: 180.0 };
+
+    /// A rule's value as an area: an object with the four edges as finite numbers, latitudes
+    /// −90…90 (south not north of north), longitudes −180…180. Anything else (NaN, a missing
+    /// edge, text, out of range) is [`Issue::NeedsArea`] or [`Issue::AreaReversed`], and matches
+    /// nothing.
+    pub fn parse(value: &Value) -> Result<GpsArea, Issue> {
+        let edge = |k: &str| value.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or(Issue::NeedsArea);
+        let a = GpsArea { south: edge("south")?, west: edge("west")?, north: edge("north")?, east: edge("east")? };
+        let lat = |v: f64| (-90.0..=90.0).contains(&v);
+        let lon = |v: f64| (-180.0..=180.0).contains(&v);
+        if !(lat(a.south) && lat(a.north) && lon(a.west) && lon(a.east)) {
+            return Err(Issue::NeedsArea);
+        }
+        if a.south > a.north {
+            return Err(Issue::AreaReversed);
+        }
+        Ok(a)
+    }
+
+    /// The rule value: `{south, west, north, east}`.
+    pub fn to_value(self) -> Value {
+        serde_json::json!({"south": self.south, "west": self.west, "north": self.north, "east": self.east})
+    }
+
+    /// Whether the position `lat`, `lon` (degrees) is inside, edges included. Longitude ±180 is
+    /// one meridian: a box reaching either side of it holds both.
+    pub fn contains(&self, lat: f64, lon: f64) -> bool {
+        if !(lat >= self.south && lat <= self.north) || !lon.is_finite() {
+            return false;
+        }
+        let within = |lon: f64| if self.west <= self.east { lon >= self.west && lon <= self.east } else { lon >= self.west || lon <= self.east };
+        within(lon) || (lon.abs() == 180.0 && within(-lon))
+    }
+
+    /// `12.5, -4 – 13, 2.25` (south, west – north, east), as rule summaries show it.
+    pub fn describe(&self) -> String {
+        format!("{}, {} – {}, {}", self.south, self.west, self.north, self.east)
+    }
+}
+
+/// Mean radius of the Earth in metres (IUGG), for distances along its surface.
+pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
+/// The smallest and largest radius of a [`GpsCircle`] (metres): 1 m to 1000 km.
+pub const MIN_RADIUS_M: f64 = 1.0;
+pub const MAX_RADIUS_M: f64 = 1_000_000.0;
+
+/// The distance in metres between two positions (degrees) along the Earth's surface (haversine,
+/// on a sphere of [`EARTH_RADIUS_M`]). Exact across the antimeridian and at the poles; NaN in,
+/// NaN out (and NaN compares as "not within" anything).
+pub fn distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let dp = p2 - p1;
+    let dl = (lon2 - lon1).to_radians();
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * EARTH_RADIUS_M * a.clamp(0.0, 1.0).sqrt().asin()
+}
+
+/// The position `dist_m` metres from `lat, lon` (degrees) heading `bearing_deg` (0 = north,
+/// clockwise), along a great circle. The longitude is returned *unwrapped* (`lon` plus the
+/// change, possibly beyond ±180) so that a ring of points around a centre stays continuous.
+pub fn destination(lat: f64, lon: f64, bearing_deg: f64, dist_m: f64) -> (f64, f64) {
+    let d = dist_m / EARTH_RADIUS_M;
+    let (p1, b) = (lat.to_radians(), bearing_deg.to_radians());
+    let p2 = (p1.sin() * d.cos() + p1.cos() * d.sin() * b.cos()).clamp(-1.0, 1.0).asin();
+    let dl = (b.sin() * d.sin() * p1.cos()).atan2(d.cos() - p1.sin() * p2.sin());
+    (p2.to_degrees(), lon + dl.to_degrees())
+}
+
+/// The value of a GPS Radius rule and the shape of a saved location: the positions within
+/// `radius` metres of `lat, lon` (degrees) along the Earth's surface, edge included. Measured on
+/// the sphere, so a circle across the antimeridian or around a pole needs nothing special.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpsCircle {
+    pub lat: f64,
+    pub lon: f64,
+    /// Metres, [`MIN_RADIUS_M`]…[`MAX_RADIUS_M`].
+    pub radius: f64,
+}
+
+impl GpsCircle {
+    /// A circle when the numbers make one: all finite, latitude −90…90, longitude −180…180,
+    /// radius 1 m…1000 km. Anything else is [`Issue::NeedsCircle`].
+    pub fn new(lat: f64, lon: f64, radius: f64) -> Result<GpsCircle, Issue> {
+        let ok = lat.is_finite()
+            && lon.is_finite()
+            && radius.is_finite()
+            && (-90.0..=90.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lon)
+            && (MIN_RADIUS_M..=MAX_RADIUS_M).contains(&radius);
+        if ok { Ok(GpsCircle { lat, lon, radius }) } else { Err(Issue::NeedsCircle) }
+    }
+
+    /// A rule's value `{lat, lon, radius}` as a circle ([`GpsCircle::new`]'s checks).
+    pub fn parse(value: &Value) -> Result<GpsCircle, Issue> {
+        let n = |k: &str| value.get(k).and_then(Value::as_f64).ok_or(Issue::NeedsCircle);
+        GpsCircle::new(n("lat")?, n("lon")?, n("radius")?)
+    }
+
+    /// The rule value: `{lat, lon, radius}`.
+    pub fn to_value(self) -> Value {
+        serde_json::json!({"lat": self.lat, "lon": self.lon, "radius": self.radius})
+    }
+
+    /// Whether `lat, lon` (degrees) is within the radius, edge included (a millimetre of slack
+    /// for rounding). A position that isn't one (NaN) is not.
+    pub fn contains(&self, lat: f64, lon: f64) -> bool {
+        distance_m(self.lat, self.lon, lat, lon) <= self.radius + 1e-3
+    }
+
+    /// The latitudes the circle reaches, `(south, north)` in degrees, clamped to the poles: every
+    /// position inside has a latitude in this range (a cheap first test before
+    /// [`GpsCircle::contains`]).
+    pub fn lat_range(&self) -> (f64, f64) {
+        let d = (self.radius / EARTH_RADIUS_M).to_degrees();
+        ((self.lat - d).max(-90.0), (self.lat + d).min(90.0))
+    }
+
+    /// The pole inside the circle, if any: `Some(true)` the north pole, `Some(false)` the south.
+    pub fn pole(&self) -> Option<bool> {
+        if self.contains(90.0, 0.0) {
+            Some(true)
+        } else if self.contains(-90.0, 0.0) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// `within 500 m of 48.8584, 2.2945`, as rule summaries show it.
+    pub fn describe(&self) -> String {
+        format!("within {} of {}, {}", format_distance(self.radius), self.lat, self.lon)
+    }
+}
+
+/// `850 m`, `1.5 km`, `120 km`: a radius as people read it.
+pub fn format_distance(m: f64) -> String {
+    if !m.is_finite() {
+        return "? m".into();
+    }
+    if m < 1000.0 {
+        format!("{} m", m.round())
+    } else if m < 10_000.0 {
+        let km = (m / 100.0).round() / 10.0;
+        format!("{km} km")
+    } else {
+        format!("{} km", (m / 1000.0).round())
+    }
+}
+
 /// The display label of choice `id` of `field` ("Public Domain" for `publicDomain`); `None` when
 /// `field` isn't a choice field or has no such choice.
 pub fn choice_label(field: &str, id: &str) -> Option<&'static str> {
@@ -633,6 +845,7 @@ pub fn ops_for(kind: Kind) -> &'static [(&'static str, &'static str)] {
         ],
         Kind::Choice(_) | Kind::Album => &[("is", "is"), ("isNot", "isn't")],
         Kind::Bool => &[("is", "is")],
+        Kind::Area | Kind::Circle => &[("inside", "is inside"), ("outside", "is outside")],
     }
 }
 
@@ -702,8 +915,37 @@ fn lower(v: &Value) -> String {
     }
 }
 
+/// What a Text rule looks through for `p`: its file name, title, caption, camera, lens, location, city,
+/// state, country, alt text, format, keywords, people and copy name, trimmed and lower-cased.
+pub(crate) fn rule_text(p: &Photo) -> String {
+    let m = &p.meta;
+    let all = [
+        p.file_name.as_str(),
+        &m.title,
+        &m.caption,
+        &m.camera,
+        &m.lens,
+        &m.location,
+        &m.city,
+        &m.state,
+        &m.country,
+        &m.alt_text,
+        &p.format,
+        &m.keywords.join(" "),
+        &p.people().join(" "),
+        p.copy_name.as_deref().unwrap_or(""),
+    ]
+    .join(" ");
+    let all = all.trim();
+    if all.is_ascii() { all.to_ascii_lowercase() } else { all.to_lowercase() }
+}
+
 fn text_op(op: &str, have: &str, want: &str) -> bool {
-    let have = have.trim().to_lowercase();
+    text_op_lowered(op, &have.trim().to_lowercase(), want)
+}
+
+/// [`text_op`] for a `have` that is trimmed and lower-cased already.
+fn text_op_lowered(op: &str, have: &str, want: &str) -> bool {
     match op {
         "contains" => want.split_whitespace().all(|w| have.contains(w)),
         "notContains" => !want.split_whitespace().any(|w| have.contains(w)),
@@ -901,9 +1143,11 @@ fn path_bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
     tail.iter().enumerate().any(|(j, &c)| at(tail_from + j, c))
 }
 
-/// A `filePath` rule. The common case (an ASCII path and an ASCII text) is compared in place, folding
-/// case and `\` as it goes, with nothing allocated per photo; any other text takes
-/// [`file_path_matches_slow`], so Unicode lower-casing (ß, İ, final sigma…) behaves as it always did.
+/// A `filePath` rule. An ASCII path and an ASCII text are compared as bytes, a path or text with other
+/// characters folded into stack buffers ([`file_path_matches_folded`]); both fold case and `\` as they
+/// go, with nothing allocated per photo. Only what that can't reproduce (a text that is not a string, a
+/// path or text longer than the buffers, or a capital sigma, whose lower case depends on its neighbors)
+/// takes [`file_path_matches_slow`], so Unicode lower-casing (ß, İ, final sigma…) behaves as it always did.
 fn file_path_matches(op: &str, source: &Source, value: &Value) -> bool {
     let path = match source {
         Source::File { path } => path.as_str(),
@@ -911,7 +1155,7 @@ fn file_path_matches(op: &str, source: &Source, value: &Value) -> bool {
     };
     let Value::String(want) = value else { return file_path_matches_slow(op, path, value) };
     if !path.is_ascii() || !want.is_ascii() {
-        return file_path_matches_slow(op, path, value);
+        return file_path_matches_folded(op, path, want).unwrap_or_else(|| file_path_matches_slow(op, path, value));
     }
     let (path, want) = (path.trim().as_bytes(), want.trim().as_bytes());
     match op {
@@ -926,6 +1170,70 @@ fn file_path_matches(op: &str, source: &Source, value: &Value) -> bool {
         "isNotEmpty" => !path.is_empty(),
         _ => false,
     }
+}
+
+/// Room for a folded path (a path of 1 KiB; the fold of a character is at most 1.5 times its bytes) and a folded text.
+const FOLDED_PATH_BYTES: usize = 1536;
+const FOLDED_TEXT_BYTES: usize = 384;
+/// The pair tried first.
+const SMALL_PATH_BYTES: usize = 256;
+const SMALL_TEXT_BYTES: usize = 96;
+
+/// `s` as the `filePath` rules compare it, written into `buf`: `\` as `/`, every character lower-cased
+/// the way [`str::to_lowercase`] does (`İ` becomes `i` and U+0307). `None` when it doesn't fit, or for a
+/// capital sigma, which `to_lowercase` writes as `ς` at the end of a word and `σ` elsewhere, by Unicode
+/// tables this module can't reach; the caller takes the allocating comparison.
+fn fold_path<'b>(s: &str, buf: &'b mut [u8]) -> Option<&'b str> {
+    let (mut n, mut at) = (0, 0);
+    while at < s.len() {
+        // an ASCII run is copied and folded as one block
+        let run = s.as_bytes()[at..].iter().position(|b| !b.is_ascii()).unwrap_or(s.len() - at);
+        if run > 0 {
+            let out = buf.get_mut(n..n + run)?;
+            out.copy_from_slice(&s.as_bytes()[at..at + run]);
+            out.iter_mut().for_each(|b| *b = fold_path_byte(*b));
+            (n, at) = (n + run, at + run);
+            continue;
+        }
+        let c = s[at..].chars().next()?;
+        if c == '\u{3a3}' {
+            return None;
+        }
+        for l in c.to_lowercase() {
+            n += l.encode_utf8(buf.get_mut(n..)?.get_mut(..l.len_utf8())?).len();
+        }
+        at += c.len_utf8();
+    }
+    std::str::from_utf8(&buf[..n]).ok()
+}
+
+/// [`file_path_matches`] for a path or text with non-ASCII characters: both folded into stack buffers, then
+/// compared as the allocating comparison does, so the answers are the same by construction (a match may
+/// begin inside one character's several lower-case characters, `İ` then U+0307, as it does there).
+/// Photo paths are short, so a small pair of buffers goes first (clearing a big one costs more than a
+/// short path's fold); `None` where [`fold_path`] can't fold them in the large pair either.
+fn file_path_matches_folded(op: &str, path: &str, want: &str) -> Option<bool> {
+    file_path_matches_folded_in::<{ SMALL_PATH_BYTES }, { SMALL_TEXT_BYTES }>(op, path, want)
+        .or_else(|| file_path_matches_folded_in::<{ FOLDED_PATH_BYTES }, { FOLDED_TEXT_BYTES }>(op, path, want))
+}
+
+fn file_path_matches_folded_in<const PATH: usize, const TEXT: usize>(op: &str, path: &str, want: &str) -> Option<bool> {
+    if matches!(op, "isEmpty" | "isNotEmpty") {
+        return Some((op == "isEmpty") == path.trim().is_empty());
+    }
+    let mut want_buf = [0u8; TEXT];
+    let mut path_buf = [0u8; PATH];
+    let want = fold_path(want.trim(), &mut want_buf)?;
+    Some(match op {
+        // the whole string, spaces included (not word by word like the other text fields)
+        "contains" => !want.is_empty() && fold_path(path, &mut path_buf)?.contains(want),
+        "notContains" => want.is_empty() || !fold_path(path, &mut path_buf)?.contains(want),
+        "is" => fold_path(path.trim(), &mut path_buf)? == want,
+        "isNot" => fold_path(path.trim(), &mut path_buf)? != want,
+        "startsWith" => fold_path(path.trim(), &mut path_buf)?.starts_with(want),
+        "endsWith" => fold_path(path.trim(), &mut path_buf)?.ends_with(want),
+        _ => false,
+    })
 }
 
 /// [`file_path_matches`] for any text: the path and the text are normalised into new strings.
@@ -951,6 +1259,27 @@ impl Rule {
             return file_path_matches(op, &p.source, value);
         }
         let m = &p.meta;
+        // the GPS fields first: they don't need the value as text (a GPS Area's would be its JSON,
+        // written out for every photo of a Visible on Map filter)
+        match field {
+            // a position the map can place (NaN or out of range counts as none, as on the map)
+            "hasGps" => return bool_value(value).is_some_and(|b| valid_gps(m.gps).is_some() == b),
+            // a photo without a position is in no area, and outside none
+            "gpsArea" => {
+                return match (valid_gps(m.gps), GpsArea::parse(value)) {
+                    (Some((lat, lon)), Ok(area)) => area.contains(lat, lon) == (op == "inside"),
+                    _ => false,
+                };
+            }
+            // within a distance of a point (a saved location's circle)
+            "gpsRadius" => {
+                return match (valid_gps(m.gps), GpsCircle::parse(value)) {
+                    (Some((lat, lon)), Ok(c)) => c.contains(lat, lon) == (op == "inside"),
+                    _ => false,
+                };
+            }
+            _ => {}
+        }
         let want = lower(value);
         let text = |have: &str| text_op(op, have, &want);
         let yes = |have: bool| bool_value(value).is_some_and(|b| have == b);
@@ -968,10 +1297,10 @@ impl Rule {
             }
             "kind" => (kind_name(p.kind) == want) == (op == "is"),
             "edited" => yes(p.is_edited()),
-            "hasGps" => yes(m.gps.is_some()),
             "virtualCopy" => yes(p.copy_of.is_some()),
             "copyName" => text(p.copy_name.as_deref().unwrap_or("")),
             "stacked" => yes(cat.stack_of(p.id).is_some()),
+            "sameContent" => yes(cat.has_same_content(p)),
             "cropped" => yes(p.is_cropped()),
             "treatment" => {
                 let t = if p.develop.treatment == lightcraft_develop::Treatment::Bw { "monochrome" } else { "color" };
@@ -981,26 +1310,10 @@ impl Rule {
             "keywordCount" => num_op(op, Some(p.keyword_count() as f64), value),
             "person" => names_op(op, &p.people(), &want),
             "personCount" => num_op(op, Some(p.people().len() as f64), value),
-            "text" => {
-                let all = [
-                    p.file_name.as_str(),
-                    &m.title,
-                    &m.caption,
-                    &m.camera,
-                    &m.lens,
-                    &m.location,
-                    &m.city,
-                    &m.state,
-                    &m.country,
-                    &m.alt_text,
-                    &p.format,
-                    &m.keywords.join(" "),
-                    &p.people().join(" "),
-                    p.copy_name.as_deref().unwrap_or(""),
-                ]
-                .join(" ");
-                text(&all)
-            }
+            "text" => match cat.rule_text_of(p) {
+                Some(have) => text_op_lowered(op, have, &want),
+                None => text_op_lowered(op, &rule_text(p), &want),
+            },
             "fileName" => text(&p.file_name),
             "extension" => text_op(op, p.extension(), want.trim_start_matches('.')),
             "duration" => num_op(op, p.duration.filter(|d| d.is_finite()), value),
@@ -1023,8 +1336,13 @@ impl Rule {
             "captureDate" => date_op(op, p.captured.as_deref(), value),
             "importDate" => date_op(op, Some(&p.imported), value),
             "editDate" => date_op(op, p.edited.as_deref(), value),
+            // (the shown shutter text, not the exact time kept for export: a rule matches the value the
+            // photo shows, `1/3` or `0.3571`, at every op, including `is` and the edges of a range)
             "shutterSpeed" => num_op(op, crate::parse_shutter_seconds(&m.shutter), &shutter_value(value)),
             "iso" => num_op(op, m.iso.map(|v| v as f64), value),
+            "flash" => yes(m.flash.unwrap_or(false)),
+            "exposureBias" => num_op(op, m.exposure_bias.map(f32_as_decimal), value),
+            "cameraSerial" => text(&m.serial_number),
             "aperture" => num_op(op, m.aperture.map(f32_as_decimal), value),
             "focalLength" => num_op(op, m.focal_mm.map(f32_as_decimal), value),
             "longEdge" | "shortEdge" => {
@@ -1048,6 +1366,48 @@ impl Rule {
     }
 }
 
+/// How much work one rule is, in tiers: [`RuleSet::by_cost`] tests the cheaper first.
+const COST_SCALAR: u8 = 0;
+const COST_SMALL: u8 = 1;
+const COST_TEXT: u8 = 2;
+const COST_ALBUM: u8 = 3;
+
+impl Rule {
+    /// A rule's tier: 0 numbers, choices and yes/no questions about one photo's own record (and
+    /// anything that is settled at once: an unknown field or a missing album); 1 dates, keyword and
+    /// people lists, short single fields, an index lookup and a plain album's list (a folder holds no photos here: an empty lookup); 2 text built
+    /// from several fields and file paths (long strings, matched for each photo); 3 a smart album,
+    /// which runs a whole rule set for the photo. A group costs as much as its dearest rule.
+    fn cost(&self, cat: &Catalog) -> u8 {
+        match self {
+            Rule::Group { group } => group.rules.iter().map(|r| r.cost(cat)).max().unwrap_or(COST_SCALAR),
+            Rule::Field { field, value, .. } => match field.as_str() {
+                "album" => album_rule_id(value).map_or(COST_SCALAR, |id| match cat.albums.get(&id) {
+                    None => COST_SCALAR,
+                    Some(a) if a.smart.is_some() => COST_ALBUM,
+                    Some(_) => COST_SMALL,
+                }),
+                "text" | "filePath" | "location" => COST_TEXT,
+                "keywords" | "person" | "personCount" | "stacked" | "copyName" | "fileName" | "extension" | "format" | "title" | "caption"
+                | "altText" | "city" | "state" | "country" | "camera" | "lens" | "creator" | "copyright" | "captureDate" | "importDate"
+                | "editDate" | "shutterSpeed" | "aspect" | "flash" | "cameraSerial" | "exposureBias" => COST_SMALL,
+                _ => COST_SCALAR,
+            },
+        }
+    }
+
+    /// This rule with its nested groups ordered by cost, and its tier.
+    fn by_cost(&self, cat: &Catalog) -> (u8, Rule) {
+        match self {
+            Rule::Group { group } => {
+                let group = group.by_cost(cat);
+                (group.rules.iter().map(|r| r.cost(cat)).max().unwrap_or(COST_SCALAR), Rule::Group { group })
+            }
+            field => (field.cost(cat), field.clone()),
+        }
+    }
+}
+
 impl RuleSet {
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
         if self.rules.is_empty() {
@@ -1060,12 +1420,36 @@ impl RuleSet {
         }
     }
 
+    /// This rule set with its rules (and those of nested groups) in the order to test them: the
+    /// cheapest first ([`Rule::cost`]), the user's order among equals. Rules are pure (they read
+    /// the photo and the catalog; a smart album's answer is the same however it is reached as long
+    /// as no smart album tests itself and no chain is cut by the depth limit, which callers check first: [`Catalog::keeps_written_order`]),
+    /// so for all, any and none the photos that match are the same in any order; only the work
+    /// differs. Worked out once for a pass, never per photo. The saved rules are untouched.
+    pub(crate) fn by_cost(&self, cat: &Catalog) -> RuleSet {
+        #[cfg(test)]
+        if WRITTEN_ORDER.get() {
+            return self.clone();
+        }
+        let mut rules: Vec<(u8, Rule)> = self.rules.iter().map(|r| r.by_cost(cat)).collect();
+        rules.sort_by_key(|(cost, _)| *cost);
+        RuleSet { mode: self.mode, rules: rules.into_iter().map(|(_, r)| r).collect() }
+    }
+
     /// Whether matches depend on the clock ("in the last…" rules, nested groups included): the
     /// same photos can enter or leave the set without any catalog change.
     pub fn depends_on_now(&self) -> bool {
         self.rules.iter().any(|r| match r {
             Rule::Group { group } => group.depends_on_now(),
             Rule::Field { op, .. } => op == "inLast" || op == "notInLast",
+        })
+    }
+
+    /// Whether a rule (nested groups included) tests `field`.
+    pub fn reads(&self, field: &str) -> bool {
+        self.rules.iter().any(|r| match r {
+            Rule::Group { group } => group.reads(field),
+            Rule::Field { field: f, .. } => f == field,
         })
     }
 
@@ -1156,6 +1540,8 @@ impl RuleSet {
                     let op = field_kind(field).and_then(|k| ops_for(k).iter().find(|o| o.0 == op)).map_or(op.as_str(), |o| o.1);
                     let v = match value {
                         _ if field == "album" && cat.is_some() => album_name(value, cat),
+                        _ if field_kind(field) == Some(Kind::Area) => GpsArea::parse(value).map_or_else(|_| value.to_string(), |a| a.describe()),
+                        _ if field_kind(field) == Some(Kind::Circle) => GpsCircle::parse(value).map_or_else(|_| value.to_string(), |c| c.describe()),
                         _ if field_kind(field) == Some(Kind::Bool) => {
                             bool_value(value).map_or_else(|| value.to_string(), |b| bool_label(b).to_lowercase())
                         }
@@ -1180,3 +1566,5 @@ impl RuleSet {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_path_fold;

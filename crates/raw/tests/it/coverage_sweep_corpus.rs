@@ -30,7 +30,7 @@ fn coverage_sweep_sensor_decodes_are_pinned() {
             }
             Err(error) => panic!("{}: {error}", path.display()),
         };
-        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), columns[5], "{name}: file SHA-256");
+        assert_eq!(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(), columns[5], "{name}: file SHA-256");
         let raw = decode(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
         raw.validate().unwrap();
         assert_eq!(raw.info(), probe_info(&bytes).unwrap(), "{name}: probe and decode disagree");

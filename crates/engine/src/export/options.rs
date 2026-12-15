@@ -198,6 +198,11 @@ pub struct ExportPreset {
 }
 
 /// The built-in export presets (File → Export with Preset).
+///
+/// A preset sets output options (format, quality, size, colour space, sharpening, metadata), never a
+/// crop. "Instagram Story / Reel" therefore applies no crop to 9:16: it sets a 1920 px long edge only, so
+/// a 3:2 photo exports at 1920 × 1280. The export options have no crop-to-aspect setting; a photo's own
+/// crop is the only way to change its shape before export.
 pub fn builtin_presets() -> Vec<ExportPreset> {
     let p = |name: &str, params: serde_json::Value| ExportPreset { name: name.into(), params };
     vec![
@@ -205,6 +210,13 @@ pub fn builtin_presets() -> Vec<ExportPreset> {
         p("JPEG (Large)", serde_json::json!({"format": "jpeg", "quality": 92, "longEdge": 0, "colorSpace": "srgb"})),
         p("Original + Settings", serde_json::json!({"format": "original"})),
         p("DNG", serde_json::json!({"format": "dng"})),
+        p("Instagram Feed", serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 1080, "colorSpace": "srgb", "sharpen": "screen"})),
+        p(
+            "Instagram Story / Reel",
+            serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 1920, "colorSpace": "srgb", "sharpen": "screen"}),
+        ),
+        p("Web / Portfolio", serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb", "metadata": "copyright"})),
+        p("Full Resolution Master", serde_json::json!({"format": "jpeg", "quality": 95, "longEdge": 0, "colorSpace": "displayP3"})),
     ]
 }
 
@@ -300,6 +312,52 @@ impl HdrCurve {
         match self {
             Self::Pq => lightcraft_codecs::HdrTransfer::Pq,
             Self::Hlg => lightcraft_codecs::HdrTransfer::Hlg,
+        }
+    }
+}
+
+/// Rights metadata written into an export in place of the photo's catalogue values (issue #5067).
+/// A field left out keeps the catalogue value; a given text replaces it, and an empty (or all-space) text leaves the field out of the file.
+/// The catalogue and the photo's sidecar are not changed. The creator also feeds `{creator}` in export file names.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RightsOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    /// `Unknown` leaves `xmpRights:Marked` out of the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copyright_status: Option<lightcraft_catalog::CopyrightStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_terms: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copyright_url: Option<String>,
+}
+
+impl RightsOverride {
+    /// Whether no field is given (the override changes nothing).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Replace the rights fields of `m` with the ones given here.
+    pub fn apply(&self, m: &mut lightcraft_meta::Metadata) {
+        let text = |s: &String| (!s.trim().is_empty()).then(|| s.clone());
+        if let Some(s) = &self.creator {
+            m.artist = text(s);
+        }
+        if let Some(s) = &self.copyright {
+            m.copyright = text(s);
+        }
+        if let Some(s) = &self.usage_terms {
+            m.usage_terms = text(s);
+        }
+        if let Some(s) = &self.copyright_url {
+            m.copyright_url = text(s);
+        }
+        if let Some(s) = self.copyright_status {
+            m.copyright_marked = s.marked();
         }
     }
 }

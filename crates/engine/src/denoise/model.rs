@@ -4,9 +4,9 @@ use super::gpu::{GPU_CRASHED, GPU_MAX_FALLBACKS, GPU_PARALLEL, GPU_SLOW, GPU_STU
 use super::settings::{installed_models, read_settings};
 #[cfg(feature = "denoise")]
 use super::state::Pace;
-use super::{Arc, DenoiserManifest, Mutex, Path, TileRunner, Value, json};
+use super::{Arc, DenoiserManifest, Mutex, Path, PoisonError, TileRunner, Value, json};
 #[cfg(feature = "denoise")]
-use super::{AtomicBool, AtomicUsize, OnceLock, Ordering, PathBuf, PoisonError, RunError};
+use super::{AtomicBool, AtomicUsize, OnceLock, Ordering, PathBuf, RunError};
 /// Stack of the threads that run the model (the runtime recurses through its graph).
 pub(super) const STACK: usize = 16 << 20;
 
@@ -51,6 +51,8 @@ pub(crate) trait Model: Send + Sync {
     /// What runs a photo's tiles, and how many to run at once, when `threads` may be used and the setting is `run_on`
     /// (a graphics card is kept busy by a few). The first time the card may be used it is set up and checked here.
     fn runner(&self, run_on: RunOn, threads: usize) -> (&dyn TileRunner, usize);
+    /// Called once per photo with its whole mosaic before the tiles run, for a model that adapts to the photo.
+    fn prepare(&self, _mosaic: &[f32], _width: usize, _height: usize) {}
     /// Check it does something sensible: the test's result, or why not. Unless `run_on` is the processor the graphics
     /// card is set up and checked too, and the result says where the work will run.
     fn self_test(&self, run_on: RunOn) -> Result<Value, String>;
@@ -410,7 +412,7 @@ pub fn serving(dir: Option<&Path>, id: Option<&str>, run_on: RunOn) -> Result<Se
     let want = match id {
         Some(i) => i.to_string(),
         None => read_settings(&dir).model.ok_or_else(|| {
-            format!("no denoise model is selected in {} (install one in Settings ▸ AI Denoise, or name it with --model)", dir.display())
+            format!("no denoise model is selected in {} (install one in Settings → AI Denoise, or name it with --model)", dir.display())
         })?,
     };
     let installed = installed_models(&dir)
@@ -437,4 +439,29 @@ pub fn serving(dir: Option<&Path>, id: Option<&str>, run_on: RunOn) -> Result<Se
 }
 
 /// A model that is loaded on first use and kept, shared by the background job and the exports.
-pub(crate) type ModelSlot = Arc<Mutex<Option<Arc<dyn Model>>>>;
+type CachedNetwork = Mutex<Option<Arc<dyn Model>>>;
+pub(crate) type ModelSlot = Arc<CachedNetwork>;
+
+/// Only the most recently loaded network stays resident between jobs. Concurrent inference owns its own Arc.
+#[derive(Default)]
+pub(crate) struct WarmModel(Mutex<std::sync::Weak<CachedNetwork>>);
+
+impl WarmModel {
+    pub(super) fn keep(&self, slot: &ModelSlot, model: Arc<dyn Model>) {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = last.upgrade()
+            && !Arc::ptr_eq(&previous, slot)
+        {
+            previous.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(model);
+        *last = Arc::downgrade(slot);
+    }
+
+    pub(super) fn forget(&self) {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = std::mem::take(&mut *last).upgrade() {
+            slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+    }
+}

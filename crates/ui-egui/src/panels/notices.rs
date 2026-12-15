@@ -1,24 +1,61 @@
 //! Things the user must not miss (issue #103): settings files that were damaged or unreadable when
 //! the library opened (and host warnings such as a damaged `ui.json`), and quitting while changes
-//! are only in memory or while tasks that would be cut short are running (issue #345).
+//! are only in memory or while tasks that would be cut short are running (issue #345). Also, once
+//! per session, that the drive holding the preview cache is running low ([`disk_space_notice`]).
 
-use egui::{Align2, RichText, vec2};
+use egui::RichText;
 
 use crate::theme::Tokens;
 use crate::widgets::WidgetHit;
 use crate::{LightcraftApp, QuitPrompt};
 
-/// Collect the library's settings-file warnings (each is shown once), and the no-GPU notice once the GPU device has
-/// been tried.
-pub fn logic(app: &mut LightcraftApp) {
+/// Collect the library's settings-file warnings (each is shown once), the no-GPU notice once the GPU device has
+/// been tried, and the low-disk notice (once per session).
+pub fn logic(app: &mut LightcraftApp, ctx: &egui::Context) {
     let new = app.session.take_library_warnings();
     app.notices.extend(new);
+    // a low-disk notice still queued from the library that was open before is not this one's
+    if let Some((generation, text)) = app.disk_notice.as_ref()
+        && *generation != app.session.library_generation()
+    {
+        let text = text.clone();
+        app.notices.retain(|n| *n != text);
+        app.disk_notice = None;
+    }
+    if app.disk_space_notice {
+        // the cache grows with every thumbnail and preview, not only while previews are built: the
+        // engine reads the free space at most every few minutes (a clock check otherwise)
+        app.session.check_disk_space(false);
+        // an idle window still takes the read's answer and makes the next check: a pass soon while
+        // the read runs, and one when the next check is due
+        if !app.session.disk_space_alert_raised() {
+            let s = &app.session;
+            ctx.request_repaint_after(disk_check_wait(s.disk_space_read_running_for(), s.disk_space_next_check_in()));
+        }
+        if let Some(alert) = app.session.take_disk_space_alert() {
+            let text = disk_space_notice(&alert);
+            app.disk_notice = Some((app.session.library_generation(), text.clone()));
+            app.notices.push(text);
+        }
+    }
     use lightcraft_engine::gpu;
     if app.gpu_notice && app.gpu_applied == Some(true) && gpu::ready() {
         app.gpu_notice = false;
         if !gpu::available() {
             app.notices.extend(gpu_notice(gpu::unavailable_reason().as_deref(), app.ui.settings.gpu));
         }
+    }
+}
+
+/// How soon the notice logic looks again for the free-space read: soon while a read runs, less often once it has
+/// run for a while (a drive that hangs must not keep an idle window drawing four times a second for good), and
+/// when the next check is due (`next_in`: sooner after a read that couldn't start) when none runs.
+fn disk_check_wait(running_for: Option<std::time::Duration>, next_in: Option<std::time::Duration>) -> std::time::Duration {
+    use std::time::Duration;
+    match running_for {
+        Some(d) if d < Duration::from_secs(5) => Duration::from_millis(250),
+        Some(_) => Duration::from_secs(5),
+        None => next_in.unwrap_or(lightcraft_engine::disk_space::CHECK_EVERY),
     }
 }
 
@@ -38,6 +75,34 @@ pub fn gpu_notice(reason: Option<&str>, enabled: bool) -> Option<String> {
         text.push_str(crate::i18n::tr("On NixOS, start it from `nix develop`."));
     }
     Some(text)
+}
+
+/// Bytes in plain words: "12.3 GB", "850 MB" (binary units, as the cache size choices).
+fn size_words(bytes: u64) -> String {
+    const GB: f64 = (1u64 << 30) as f64;
+    const MB: f64 = (1u64 << 20) as f64;
+    let b = bytes as f64;
+    if b >= 100.0 * GB {
+        format!("{:.0} GB", b / GB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else {
+        format!("{:.0} MB", b / MB)
+    }
+}
+
+/// What to tell the user when the drive holding the preview cache runs low: its free space, the
+/// cache's size, and where a limit can be set (the notice's button opens Settings ▸ Performance).
+pub fn disk_space_notice(alert: &lightcraft_engine::disk_space::LowDiskAlert) -> String {
+    let free = size_words(alert.space.available);
+    let total = size_words(alert.space.total);
+    let cache = size_words(alert.cache_bytes);
+    crate::i18n::tr_format!(
+        "The drive with this library's previews is almost full: {free} free of {total}. The preview cache takes {cache} and grows as the library does. To keep it smaller, set a size limit in Settings → Performance.",
+        free = free,
+        total = total,
+        cache = cache
+    )
 }
 
 /// The quit prompt's text while `count` cancellable tasks run (`names` lists them).
@@ -65,24 +130,43 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     }
     // before the library is touched: a Cancel here keeps working with it
     let running = app.session.activity.running_cancellable();
-    if !running.is_empty() {
-        let names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>().join(", ");
-        app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(running.len(), &names)));
+    let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
+    // an import handed its files this tick (files that waited for a library, #2779) is listed only
+    // from its first tick on, and files still waiting will be imported too
+    let unlisted = app.import.as_ref().is_some_and(|t| !t.listed()) || !app.waiting_import.files.is_empty();
+    if unlisted && !running.iter().any(|t| t.kind == "import") {
+        names.push(crate::i18n::tr("Importing"));
+    }
+    if !names.is_empty() {
+        app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
         return false;
     }
-    if app.session.unsaved().is_none() {
+    // what the catalog log's thread was handed is written first, and what it holds read now: a
+    // change it accepted but hasn't written yet must not pass for saved (review of #3557)
+    let flushed = app.session.flush_log();
+    if flushed.is_ok() && app.session.unsaved().is_none() {
         return true;
     }
     let _ = app.session.persist();
-    if app.session.unsaved().is_some()
-        && let Err(e) = app.session.close_library()
-    {
-        log::error!("quit: library not saved: {e}");
+    // a snapshot of everything in memory saves what the log couldn't take
+    let mut closed = Ok(());
+    if flushed.is_err() || app.session.unsaved().is_some() {
+        closed = app.session.close_library();
+        if let Err(e) = &closed {
+            log::error!("quit: library not saved: {e}");
+        }
     }
-    match app.session.unsaved() {
-        None => true,
-        Some((n, e)) => {
+    match (app.session.unsaved(), flushed, closed) {
+        (None, Ok(()), _) | (None, _, Ok(())) => true,
+        (Some((n, e)), _, _) => {
             app.quit_prompt = Some(QuitPrompt::Unsaved(unsaved_message(n, e)));
+            false
+        }
+        // the snapshot landed; only the log's reset after it failed
+        (None, Err(_), Err(_)) if app.session.snapshot_holds_everything() => true,
+        // the log's thread didn't finish and the snapshot failed: changes may be lost
+        (None, Err(_), Err(e)) => {
+            app.quit_prompt = Some(QuitPrompt::Unsaved(unsaved_message(1, &e.to_string())));
             false
         }
     }
@@ -94,21 +178,28 @@ enum Choice {
     QuitAnyway,
     Cancel,
     Ok,
+    Settings,
 }
 
-/// The prompt (quit or settings notice) that owns input this frame, if any.
+/// The framework dialog id of the prompt (quit or settings notice) that owns input this frame, if any.
+fn prompt_id(app: &LightcraftApp) -> Option<&'static str> {
+    match (&app.quit_prompt, app.notices.is_empty()) {
+        (Some(QuitPrompt::Tasks(_)), _) => Some("quit-tasks"),
+        (Some(QuitPrompt::Unsaved(_)), _) => Some("quit-unsaved"),
+        (None, false) => Some("settings-notice"),
+        (None, true) => None,
+    }
+}
+
+/// The layer of the prompt (quit or settings notice) that owns input this frame, if any: its
+/// framework dialog's modal layer.
 ///
-/// The dim area is `Order::Foreground`, so a settled egui pass routes pointer input to it before
-/// the main view or a `Middle` dialog. The control channel and raw keyboard/event handlers do not
-/// go through that hit test, however: they must consult this explicit barrier as well.
+/// The prompt's scrim covers the main view and a dialog under it, so a settled egui pass routes
+/// pointer input to the prompt. The control channel and raw keyboard/event handlers do not go
+/// through that hit test, however: they must consult this explicit barrier as well.
 pub(crate) fn prompt_layer(app: &LightcraftApp) -> Option<egui::LayerId> {
-    let id = match (&app.quit_prompt, app.notices.is_empty()) {
-        (Some(QuitPrompt::Tasks(_)), _) => "quit-tasks",
-        (Some(QuitPrompt::Unsaved(_)), _) => "quit-unsaved",
-        (None, false) => "settings-notice",
-        (None, true) => return None,
-    };
-    Some(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(id)))
+    // The layer it was shown on, once drawn; before that, the one the framework shows a dialog of its id on.
+    prompt_id(app).map(|id| app.notice_input.layer.unwrap_or_else(|| crate::dialogs::framework_dialog_layer(egui::Id::unique(id))))
 }
 
 /// Whether a prompt is on screen and owns all pointer and keyboard input.
@@ -146,54 +237,52 @@ fn prompt_key(app: &LightcraftApp) -> Option<PromptKey> {
     Some(PromptKey { layer, text, queue_len })
 }
 
-/// The prompt's keyboard/focus state, isolated from the still-drawn background.
+/// The prompt's input state, isolated from the still-drawn background.
 ///
 /// The first host frame of a new prompt is a shielding pass: pointer/touch/key/accessibility input
 /// is removed before panels are drawn, and the frame is discarded so a second pass can lay out the
-/// new `Area` without any input. From then on this state routes only the prompt's own keys and
-/// AccessKit actions; everything else is dropped before egui or the panels can see it.
+/// new dialog without any input. From then on only the prompt's own keys (which the framework
+/// dialog routes: Tab between its buttons, Return, Space and Escape) and AccessKit actions on its
+/// buttons reach egui; everything else is dropped before egui or the panels can see it.
 #[derive(Default)]
 pub(crate) struct PromptInput {
     key: Option<PromptKey>,
-    /// The prompt has completed a layout pass; its `Area`s are interactable and its button ids are
+    drawn: bool,
+    /// The prompt has completed a layout pass; its layer is interactable and its button ids are
     /// known. Before this, input must not reach it or the panels under it.
     laid_out: bool,
     /// The next `pass 0` is the shielding pass for a newly shown prompt.
     transition: bool,
-    /// Focused button index; `focus_set` distinguishes "not chosen yet" from index 0.
-    focus: usize,
-    focus_set: bool,
-    /// Enter/Space or an AccessKit Click on a prompt button.
+    /// A button index chosen outside the dialog's own input, taken by the next draw.
     activate: Option<usize>,
-    /// Escape (safe cancel).
-    cancel: bool,
-    /// Actual egui response ids of the prompt's buttons from its latest draw.
+    /// The access node ids of the prompt's buttons from its latest draw.
     button_ids: Vec<(String, egui::Id)>,
     /// Pointer state saved before the background draws. Restored only while the prompt itself is
     /// drawn (egui's `Response::clicked` needs `pointer_events`), then hidden again for the
     /// dialogs and overlays drawn after it.
     pointer: Option<egui::PointerState>,
+    /// The prompt's own keys, pointer events and AccessKit actions of this pass, taken out of the
+    /// live input before the background draws and given back while the prompt draws: the
+    /// framework dialog reads them during the pass.
+    events: Vec<egui::Event>,
+    /// The egui layer the prompt's framework dialog was shown on in its latest real draw.
+    layer: Option<egui::LayerId>,
 }
 
 impl PromptInput {
-    /// Reset the prompt input state for `key`, discarding layout, focus, button ids and pending
+    /// Reset the prompt input state for `key`, discarding layout, button ids and pending
     /// activation. A present key arms the shield transition; `None` leaves input unowned.
     fn reset_to(&mut self, key: Option<PromptKey>) {
         let transition = key.is_some();
         self.key = key;
+        self.drawn = false;
         self.laid_out = false;
         self.transition = transition;
-        self.focus = 0;
-        self.focus_set = false;
         self.activate = None;
-        self.cancel = false;
         self.button_ids.clear();
         self.pointer = None;
-    }
-
-    /// The index of the prompt button whose real egui id matches AccessKit's `node`, if any.
-    fn button_index(&self, accesskit_node: egui::accesskit::NodeId) -> Option<usize> {
-        self.button_ids.iter().position(|(_, id)| id.accesskit_id() == accesskit_node)
+        self.events.clear();
+        self.layer = None;
     }
 }
 
@@ -280,6 +369,19 @@ pub(crate) fn prompt_allows_event(app: &LightcraftApp, event: &egui::Event) -> b
     }
 }
 
+/// Whether `event` is one the prompt's framework dialog reads while it draws: a key, a pointer
+/// event or an AccessKit action (the host barrier already let only the prompt's own through).
+fn prompt_event(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { .. }
+            | egui::Event::PointerMoved(_)
+            | egui::Event::PointerButton { .. }
+            | egui::Event::PointerGone
+            | egui::Event::AccessKitActionRequest(_)
+    )
+}
+
 /// Restore the pointer state saved for the prompt just before it is drawn. The background has
 /// already drawn with no pointer; egui's `Response::clicked` still needs the pass's pointer events
 /// to turn the interaction snapshot into a click on a prompt button.
@@ -334,47 +436,13 @@ pub(crate) fn prepare_ui_pass(app: &mut LightcraftApp, ctx: &egui::Context) -> b
     }
     let shield = ctx.current_pass_index() == 0 && app.notice_input.transition;
     let laid_out = app.notice_input.laid_out && !shield;
-    if laid_out {
-        // A screen reader's Focus/Click can target only a button whose actual response id we
-        // recorded in a completed prompt pass. Tab/Shift+Tab and Enter/Space/Escape are handled
-        // here too, so no background panel sees a key that belongs to the prompt.
-        let events = ctx.input(|input| input.events.clone());
-        for event in &events {
-            match event {
-                egui::Event::Key { key, pressed: true, modifiers, .. } if prompt_key_allowed(*key, *modifiers) => match key {
-                    egui::Key::Tab => {
-                        let len = app.notice_input.button_ids.len();
-                        if len > 0 {
-                            app.notice_input.focus_set = true;
-                            app.notice_input.focus = if modifiers.shift_only() {
-                                app.notice_input.focus.checked_add(len - 1).map_or(0, |i| i % len)
-                            } else {
-                                app.notice_input.focus.checked_add(1).map_or(0, |i| i % len)
-                            };
-                        }
-                    }
-                    egui::Key::Enter | egui::Key::Space => {
-                        app.notice_input.focus_set = true;
-                        app.notice_input.activate = Some(app.notice_input.focus);
-                    }
-                    egui::Key::Escape => app.notice_input.cancel = true,
-                    _ => {}
-                },
-                egui::Event::AccessKitActionRequest(request) => {
-                    if let Some(index) = app.notice_input.button_index(request.target_node) {
-                        app.notice_input.focus_set = true;
-                        app.notice_input.focus = index;
-                        if request.action == egui::accesskit::Action::Click {
-                            app.notice_input.activate = Some(index);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    // The prompt's own keys and AccessKit actions were routed by the framework from the host input
+    // (`prompt_allows_event` let only those through); none is left here for a covered panel.
     if laid_out {
         app.notice_input.pointer = Some(ctx.input(|input| input.pointer.clone()));
+        app.notice_input.events = ctx.input(|input| input.events.iter().filter(|event| prompt_event(event)).cloned().collect());
+    } else {
+        app.notice_input.events.clear();
     }
     ctx.input_mut(|input| {
         if shield || !laid_out {
@@ -399,9 +467,9 @@ pub(crate) fn prepare_ui_pass(app: &mut LightcraftApp, ctx: &egui::Context) -> b
             | egui::Event::MouseWheel { .. }
             | egui::Event::Zoom(_)
             | egui::Event::Rotate(_) => false,
-            // The allowed Focus/Click was already dispatched above to the prompt's own button;
-            // dropping every AccessKit request here leaves no residual for a covered panel to act
-            // on in this pass (including a request that targeted a background node).
+            // The allowed Focus/Click was already routed by the framework to the prompt's own
+            // button; dropping every AccessKit request here leaves no residual for a covered panel
+            // to act on in this pass (including a request that targeted a background node).
             egui::Event::AccessKitActionRequest(_) => false,
             egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::PointerGone => false,
             // A touch End/Cancel must reach egui even in this creation pass; Start/Move is
@@ -425,96 +493,119 @@ pub(crate) fn shield_pass(app: &LightcraftApp, ctx: &egui::Context) -> bool {
 /// A completed, nondiscarded pass has laid out and focused the prompt: input may reach it from the
 /// next host frame. A changed/dismissed prompt is reset here as well, so a queued next notice is
 /// treated as a new transition.
-pub(crate) fn finish_ui_pass(app: &mut LightcraftApp, ctx: &egui::Context) {
-    if ctx.will_discard() {
+pub(crate) struct PromptCompletion(Option<PromptKey>, bool);
+pub(crate) fn begin_draw(app: &mut LightcraftApp) {
+    app.notice_input.drawn = false;
+}
+pub(crate) fn capture_completion(app: &LightcraftApp) -> PromptCompletion {
+    PromptCompletion(prompt_key(app), app.notice_input.drawn)
+}
+pub(crate) fn apply_completion(app: &mut LightcraftApp, completion: PromptCompletion) {
+    let PromptCompletion(current, drawn) = completion;
+    if prompt_key(app) != current {
         return;
     }
-    let current = prompt_key(app);
     if app.notice_input.key != current {
         // A prompt can change during the draw itself (Tasks -> Unsaved, or OK -> next notice).
         // Leave it in its transition state so the next host frame shields the new prompt too.
         app.notice_input.reset_to(current);
         return;
     }
-    if current.is_some() {
+    if current.is_some() && drawn {
         app.notice_input.laid_out = true;
         app.notice_input.transition = false;
     }
 }
 
-/// Draw one modal prompt and return the index of the chosen button. The dim takes the modal
-/// layer and a sizing pass is discarded so the first interactive pass has settled geometry;
-/// `input` keeps focus on the safe Cancel/OK button unless a keyboard or AccessKit choice arrives.
+/// Draw one modal prompt, a framework alert dialog over a scrim, and return the index of the chosen
+/// button. The safe Cancel/OK takes the keyboard focus, so Return and Space press it; Escape gives
+/// it too. A sizing pass is discarded so the first interactive pass has settled geometry.
 fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&str, &str, Choice)], input: &mut PromptInput) -> Option<usize> {
+    use craft::ui::contract::{Bind, Props as _, ShowContainer as _};
+    use craft::ui::dialog::Dialog;
+    use craft::ui::runtime::focus::{self, FocusTarget};
+    use craft::ui::runtime::overlay::Backdrop;
+    use std::cell::{Cell, RefCell};
     let t = Tokens::get(ctx);
-    let screen = ctx.content_rect();
     let last = buttons.len().checked_sub(1)?;
+    input.drawn = true;
     let cancel_index = buttons.iter().position(|(_, _, choice)| matches!(choice, Choice::Cancel | Choice::Ok)).unwrap_or(last);
-    if !input.focus_set {
-        input.focus = cancel_index;
-        input.focus_set = true;
+    let mut chosen = input.activate.take().filter(|index| *index <= last);
+    let specs: Vec<crate::dialogs::FooterSpec> = buttons
+        .iter()
+        .map(|(bid, label, _)| crate::dialogs::FooterSpec {
+            label: crate::i18n::tr(label).to_string(),
+            name: format!("button:{bid}"),
+            enabled: true,
+            primary: false,
+        })
+        .collect();
+    let picked = Cell::new(None);
+    let shown_layer: Cell<Option<egui::LayerId>> = Cell::new(None);
+    let responses: RefCell<Vec<egui::Response>> = RefCell::new(Vec::new());
+    // The prompt's own input of this pass, taken from the background, is the prompt's while it draws.
+    let restored = std::mem::take(&mut input.events);
+    let gave_back = !restored.is_empty();
+    if gave_back {
+        ctx.input_mut(|live| live.events.extend(restored));
     }
-    input.focus = input.focus.min(last);
-    let focus = input.focus;
-    let manual = if std::mem::take(&mut input.cancel) { Some(cancel_index) } else { input.activate.take().filter(|index| *index <= last) };
-    // The backdrop must cover modal Middle-order dialogs as well as the main view.
-    let dim = egui::Area::new(egui::Id::unique((id, "dim"))).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-        // The first layout of a newly shown Area is a sizing pass: egui keeps it invisible and
-        // `interactable = false`. A release injected before the next host frame would then bypass
-        // the layer check and reach the widget below. Finish the real hit area in this same frame.
-        if ui.is_sizing_pass() {
-            ctx.request_discard("notice dim: settle the modal hit area before input");
-        }
-        ui.allocate_rect(screen, egui::Sense::click_and_drag());
-        ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(140));
-    });
-    // The dim (with its full-screen hit area) is the modal scope; the prompt window below is moved
-    // above it. Everything below the dim, including a Middle-order Settings dialog, is then
-    // outside egui's modal layer and loses keyboard focus registration as well as pointer hits.
-    ctx.memory_mut(|memory| memory.set_modal_layer(dim.response.layer_id));
-    let mut chosen = manual;
-    let mut seen = Vec::with_capacity(buttons.len());
-    let frame = egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::symmetric(18, 14));
-    let shown = egui::Window::new(crate::i18n::tr(title))
-        .id(egui::Id::unique(id))
-        .order(egui::Order::Foreground)
-        .collapsible(false)
-        .resizable(false)
-        .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(440.0)
-        .show(ctx, |ui| {
-            // The prompt window has the same first-pass sizing rule as the dim above.
-            if ui.is_sizing_pass() {
-                ctx.request_discard("notice prompt: settle its buttons before input");
+    // The prompt is the top of the dialog stack (`STACK_PROMPT`), above a dialog or library window under it, however
+    // the layers appeared.
+    craft::ui::runtime::overlay::stack_place(ctx, crate::dialogs::STACK_PROMPT, egui::Id::unique(id), || {
+        crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+            let output = Dialog::new(crate::i18n::tr(title).to_owned())
+                .id(egui::Id::unique(id))
+                .opened(Bind::given(true))
+                .closable(false)
+                .backdrop(Backdrop::Scrim)
+                .footer(|ui, _| {
+                    let (clicked, shown) = crate::dialogs::footer_button_responses(ui, id, &specs);
+                    if clicked.is_some() {
+                        picked.set(clicked);
+                    }
+                    if !shown.is_empty() {
+                        *responses.borrow_mut() = shown;
+                    }
+                })
+                .show(ui, |ui, _| {
+                    // The first layout of a new layer is a sizing pass: finish its real hit areas in this same frame.
+                    if ui.is_sizing_pass() {
+                        ctx.request_discard("notice prompt: settle its buttons before input");
+                    } else if !craft::ui::runtime::measure::active(ui.ctx()) {
+                        shown_layer.set(Some(ui.layer_id()));
+                    }
+                    // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
+                    ui.set_width(420.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
+                })
+                .output;
+            if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ctx) {
+                return;
             }
-            // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
-            ui.set_width(420.0);
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                for (i, (bid, label, _)) in buttons.iter().enumerate() {
-                    let r = ui.add(egui::Button::new(crate::i18n::tr(label)).min_size(vec2(0.0, 26.0)));
-                    let widget = format!("button:{bid}");
-                    // The real response id is the AccessKit node a screen reader targets. A hover
-                    // probe's id would make every Focus/Click action fail to match the button.
-                    crate::widgets::register_response(widget.clone(), r.rect, &r);
-                    if i == focus {
-                        r.request_focus();
-                    }
-                    seen.push((widget, r.id));
-                    if r.clicked() && chosen.is_none() {
-                        chosen = Some(i);
-                    }
-                }
-            });
-        });
-    // A backdrop press can raise its area; keep the prompt buttons above it.
-    if let Some(window) = shown {
-        ctx.move_to_top(window.response.layer_id);
+            if let Some(layer) = shown_layer.get() {
+                input.layer = Some(layer);
+            }
+            let responses = responses.borrow();
+            // The real response ids are the AccessKit nodes a screen reader targets.
+            input.button_ids = specs.iter().zip(responses.iter()).map(|(spec, response)| (spec.name.clone(), response.id)).collect();
+            // The safe Cancel/OK starts focused, and takes the focus back while nothing in the prompt has it.
+            if let Some(safe) = responses.get(cancel_index)
+                && !responses.iter().any(egui::Response::has_focus)
+            {
+                focus::request(ctx, FocusTarget::Id(safe.id));
+            }
+            crate::widgets::announce_dialog(ctx, &output.response, crate::widgets::Modal::Alert);
+            crate::widgets::describe_dialog(ctx, &output.response, text);
+            if chosen.is_none() {
+                chosen = picked.get().filter(|index| *index <= last).or(output.closed.map(|_| cancel_index));
+            }
+        })
+    });
+    if gave_back {
+        // and nothing drawn after the prompt sees it
+        ctx.input_mut(|live| live.events.retain(|event| !prompt_event(event)));
     }
-    input.button_ids = seen;
     if chosen.is_some() {
         // The focused prompt button is about to disappear. Drop its focus now so this pass's
         // `egui_wants_keyboard_input` (and `text_focus`) does not make the next Esc look like it
@@ -536,6 +627,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.quit_prompt = None;
         if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::QuitAnyway) {
             app.session.activity.cancel_all();
+            // files waiting for an import, and one handed its files but not started, are given up
+            // too, or `may_close` would ask about them again
+            app.waiting_import = Default::default();
+            if app.import.as_ref().is_some_and(|t| !t.listed()) {
+                app.import = None;
+            }
             // unsaved changes still get their own question
             if may_close(app) {
                 app.ui.quit = true;
@@ -570,11 +667,27 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.quit_confirmed = true;
                 app.ui.quit = true;
             }
-            Some(Choice::Cancel | Choice::Ok) | None => app.quit_prompt = None,
+            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => app.quit_prompt = None,
         }
         return;
     }
     if let Some(text) = app.notices.first().cloned() {
+        let disk = app.disk_notice.as_ref().filter(|(_, t)| *t == text).map(|(generation, _)| *generation);
+        if let Some(generation) = disk {
+            // another library opened since `logic` ran this frame: the notice is the previous library's,
+            // and the next `logic` takes it away
+            if generation != app.session.library_generation() {
+                return;
+            }
+            let buttons = [("noticeSettings", "Open Performance Settings", Choice::Settings), ("noticeOk", "OK", Choice::Ok)];
+            let Some(i) = window(ctx, "settings-notice", "Drive almost full", &text, &buttons, &mut app.notice_input) else { return };
+            app.notices.remove(0);
+            app.disk_notice = None;
+            if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::Settings) {
+                app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "performance".into() });
+            }
+            return;
+        }
         let buttons = [("noticeOk", "OK", Choice::Ok)];
         if window(ctx, "settings-notice", "Settings file problem", &text, &buttons, &mut app.notice_input).is_some() {
             app.notices.remove(0);
@@ -585,6 +698,44 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{PromptKey, gpu_notice, prepare_ui_pass, prompt_allows_event, prompt_key};
+
+    /// A library switch between `logic` and drawing leaves the previous library's low-disk notice queued for
+    /// that frame: it is not drawn, nor answered (CodeRabbit on #3577).
+    #[test]
+    fn a_low_disk_notice_of_the_library_before_is_not_drawn() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // the prompt is a framework dialog
+        app.install_framework(&ctx);
+        let text = "Drive almost full".to_string();
+        app.notices.push(text.clone());
+        app.disk_notice = Some((app.session.library_generation().wrapping_add(1), text));
+        // the prompt's first button pressed, as Enter would
+        app.notice_input.activate = Some(0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        assert_eq!(app.notices.len(), 1, "not answered");
+        assert!(app.ui.dialog.is_none(), "Settings didn't open");
+        // the current library's: drawn and answered
+        app.disk_notice = app.disk_notice.take().map(|(_, t)| (app.session.library_generation(), t));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        assert!(app.notices.is_empty(), "answered");
+    }
+
+    /// The window wakes four times a second while a free-space read runs, then every few seconds once it hangs
+    /// (CodeRabbit on #3577: it asked for 250 ms passes for as long as the drive hung).
+    #[test]
+    fn a_hanging_free_space_read_is_looked_at_less_often() {
+        use lightcraft_engine::disk_space::{CHECK_EVERY, RETRY_AFTER};
+        use std::time::Duration;
+        assert_eq!(super::disk_check_wait(Some(Duration::ZERO), None), Duration::from_millis(250));
+        assert_eq!(super::disk_check_wait(Some(Duration::from_secs(60)), None), Duration::from_secs(5));
+        assert_eq!(super::disk_check_wait(Some(Duration::MAX), None), Duration::from_secs(5));
+        assert_eq!(super::disk_check_wait(None, None), CHECK_EVERY);
+        // after a read that couldn't start: at the retry, not five minutes on (CodeRabbit on #3077)
+        assert_eq!(super::disk_check_wait(None, Some(RETRY_AFTER)), RETRY_AFTER);
+    }
 
     /// The prompt barrier keeps its own keys and pointer input, drops text/wheel input, and drops
     /// the start/move half of a new touch gesture while keeping End/Cancel to clear egui's private
@@ -690,5 +841,28 @@ mod tests {
             assert_eq!(gpu_notice(Some(reason), true), None, "{reason}");
         }
         assert_eq!(gpu_notice(None, true), None, "the GPU is in use");
+    }
+
+    #[test]
+    fn late_output_completion_settles_only_its_actual_unchanged_prompt_draw() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.install_framework(&ctx);
+        app.notices.push("own prompt".into());
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            super::begin_draw(&mut app);
+            super::prepare_ui_pass(&mut app, ui.ctx());
+            super::show(&mut app, ui.ctx());
+            app.capture_ui_completion(ui.ctx());
+        })
+        .drop_without_applying_deltas();
+        assert!(!app.notice_input.laid_out);
+        app.drain_ui_completions(&ctx);
+        assert!(app.notice_input.laid_out);
+        let old = super::capture_completion(&app);
+        app.notices.push("next".into());
+        super::prepare_ui_pass(&mut app, &ctx);
+        super::apply_completion(&mut app, old);
+        assert!(!app.notice_input.laid_out, "new notice must retain its shield");
     }
 }

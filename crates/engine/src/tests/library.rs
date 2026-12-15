@@ -69,7 +69,9 @@ fn threshold_compaction_runs_in_the_background() {
             background += 1;
         }
         if k == 30 {
-            // a crash while a compaction may be in flight
+            // a crash while a compaction may be in flight (once the log's thread has written what it
+            // was handed: a process that crashes in LightCraft's code keeps running it)
+            s.library.as_mut().unwrap().journal_mut().flush().unwrap();
             let expect = s.catalog.to_snapshot();
             let copy = temp_dir("bg-compact-crash");
             std::fs::create_dir_all(&copy).unwrap();
@@ -357,6 +359,61 @@ fn filter_any_of_several_labels() {
     assert!(s.visible_cloned().len() > want);
 }
 
+/// The filter bar's flag multi-select (#2588): Picked and Unflagged together hide only the rejects,
+/// as Lightroom Classic's flag toggles do; one chip clears both, and the old single `flag` still filters.
+#[test]
+fn filter_any_of_several_flags() {
+    use lightcraft_catalog::Flag;
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<u64> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
+    for (id, f) in ids.iter().zip(["pick", "pick", "reject", "none"]) {
+        s.execute("photo.flag", &json!({"ids": [id], "flag": f})).unwrap();
+    }
+    let count = |s: &Session, want: &[Flag]| s.catalog.photos().filter(|p| p.in_library() && want.contains(&p.flag)).count();
+    let (picks, rejects, all) = (count(&s, &[Flag::Pick]), count(&s, &[Flag::Reject]), count(&s, &[Flag::Pick, Flag::Reject, Flag::None]));
+    assert!(picks >= 2 && rejects >= 1 && all > picks + rejects, "picks {picks}, rejects {rejects}, all {all}");
+    s.execute("library.filter", &json!({"flags": ["pick", "none"]})).unwrap();
+    let vis = s.visible_cloned();
+    assert_eq!(vis.len(), all - rejects);
+    assert!(vis.iter().all(|id| s.catalog.photo(*id).unwrap().flag != Flag::Reject));
+    assert!(s.filter.describe().contains("flag pick or none"), "{}", s.filter.describe());
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    let chip = chips.iter().find(|c| c.label.starts_with("Flag")).expect("a flag chip");
+    assert_eq!(chip.label, "Flag: pick or none");
+    s.execute("library.filter", &chip.clear).unwrap();
+    assert_eq!(s.visible_cloned().len(), all);
+    // `null` clears the list, as it clears the single flag
+    s.execute("library.filter", &json!({"flags": ["reject"]})).unwrap();
+    assert_eq!(s.visible_cloned().len(), rejects);
+    s.execute("library.filter", &json!({"flags": null})).unwrap();
+    assert!(s.filter.flags.is_empty());
+    assert_eq!(s.visible_cloned().len(), all);
+    // the single flag of saved filters and agents filters as before
+    s.execute("library.filter", &json!({"flag": "pick"})).unwrap();
+    assert_eq!(s.visible_cloned().len(), picks);
+}
+
+/// `flag` and `flags` set together (only through `library.filter`) AND, and the chip says what
+/// they let through, not their union.
+#[test]
+fn filter_flag_and_flags_together_chip() {
+    use lightcraft_catalog::Flag;
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+    for (id, f) in ids.iter().zip(["pick", "reject", "none"]) {
+        s.execute("photo.flag", &json!({"ids": [id], "flag": f})).unwrap();
+    }
+    let picks = s.catalog.photos().filter(|p| p.in_library() && p.flag == Flag::Pick).count();
+    let chip = |s: &Session| crate::filter_chips(&s.filter, &s.catalog).into_iter().find(|c| c.label.starts_with("Flag")).expect("a flag chip").label;
+    s.execute("library.filter", &json!({"flag": "pick", "flags": ["pick", "none"]})).unwrap();
+    assert_eq!(s.visible_cloned().len(), picks);
+    assert_eq!(chip(&s), "Flag: pick");
+    // nothing passes both: the chip names both constraints
+    s.execute("library.filter", &json!({"flag": "pick", "flags": ["reject", "none"]})).unwrap();
+    assert_eq!(s.visible_cloned().len(), 0);
+    assert_eq!(chip(&s), "Flag: pick and (reject or none)");
+}
+
 /// Quick Collection / target album: B toggles the selection in it (created on first use);
 /// another album can be the target; clear empties it; all undoable.
 #[test]
@@ -463,13 +520,13 @@ fn scale_100k_library_queries() {
     m("undo", &mut || {
         s.execute("edit.undo", &serde_json::json!({})).unwrap();
     });
-    // a 20k-photo album shown in its own order (capture-date sort, no filter)
+    // a 20k-photo album sorted by capture date (no filter)
     let big = s.execute("album.create", &serde_json::json!({"name": "Big"})).unwrap()["id"].as_u64().unwrap();
     let ids: Vec<u64> = (0..n).rev().step_by(5).map(|i| i + 1).collect();
     m("add 20k to an album", &mut || {
         s.execute("album.addPhotos", &serde_json::json!({"id": big, "ids": ids})).unwrap();
     });
-    m("album of 20k (album order)", &mut || {
+    m("album of 20k (capture-date sort)", &mut || {
         s.execute("library.source", &serde_json::json!({"kind": "album", "id": big})).unwrap();
         let _ = s.visible_cloned();
     });
@@ -489,6 +546,8 @@ fn a_library_open_elsewhere_is_refused() {
     let dir = temp_dir("locked");
     let mut s = open(&dir, true);
     s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    // (written by the log's own thread)
+    s.library.as_mut().unwrap().journal_mut().flush().unwrap();
     let log = std::fs::read(dir.join("catalog.log")).unwrap();
 
     let mut other = Session::new();
@@ -652,6 +711,24 @@ fn set_rules_with_a_name_is_one_step() {
     // a blank name keeps the album's
     s.execute("album.setRules", &serde_json::json!({"id": id, "name": "  ", "rules": {"rating": 5}})).unwrap();
     assert_eq!(album(&s).name, "Old");
+}
+
+/// The rules dialog sends `replace` and has no album field: a view of an album saved as a smart
+/// album stays limited to that album after OK, until a call says `album: null`.
+#[test]
+fn editing_a_smart_album_made_from_an_album_view_keeps_the_album() {
+    use lightcraft_catalog::AlbumId;
+    let mut s = crate::Session::with_demo();
+    let trip = s.execute("album.create", &serde_json::json!({"name": "Trip", "addSelected": false})).unwrap()["id"].as_u64().unwrap();
+    let all = s.catalog.photos().map(|p| p.id.0).collect::<Vec<_>>();
+    s.execute("album.addPhotos", &serde_json::json!({"id": trip, "ids": [all[0], all[1]]})).unwrap();
+    s.execute("library.source", &serde_json::json!({"kind": "album", "id": trip})).unwrap();
+    let id = s.execute("album.createSmart", &serde_json::json!({"name": "From Trip"})).unwrap()["id"].as_u64().unwrap();
+    let album_of = |s: &crate::Session| s.catalog.album(AlbumId(id)).unwrap().smart.as_ref().unwrap().album;
+    let r = s.execute("album.setRules", &serde_json::json!({"id": id, "replace": true, "rules": {"ruleSet": {"rules": []}}})).unwrap();
+    assert_eq!((album_of(&s), r["count"].as_u64()), (Some(AlbumId(trip)), Some(2)), "still limited to the album: {r}");
+    let r = s.execute("album.setRules", &serde_json::json!({"id": id, "replace": true, "rules": {"album": null}})).unwrap();
+    assert_eq!(album_of(&s), None, "and dropped on purpose: {r}");
 }
 
 /// albums.list says which smart albums have rules that no longer check, and why.
@@ -838,4 +915,30 @@ fn the_hold_of_the_view_is_kept_with_the_library_and_holds_nothing_over_from_ano
     assert!(!s.visible_cloned().contains(&id));
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4411: a regular album sorted by Capture Date lists its photos by capture date, as All Photos does,
+/// not in the order they were added to the album; descending is the reverse of ascending.
+#[test]
+fn an_album_sorted_by_capture_date_follows_capture_dates_not_the_order_added() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(4).map(|p| p.id).collect();
+    for (i, id) in ids.iter().enumerate() {
+        let captured = Some(format!("2020-0{}-01T10:00:00", i + 1));
+        s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id: *id, captured }).unwrap();
+    }
+    // added neither oldest first nor newest first
+    let added = [ids[2], ids[0], ids[3], ids[1]];
+    let album = s.execute("album.create", &json!({"name": "Mixed"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": added.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+
+    for ascending in [false, true] {
+        s.execute("library.sort", &json!({"key": "captureDate", "ascending": ascending})).unwrap();
+        s.execute("library.source", &json!({"kind": "all"})).unwrap();
+        let expected: Vec<_> = s.visible_cloned().into_iter().filter(|id| added.contains(id)).collect();
+        s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        let shown = s.visible_cloned();
+        assert_eq!(shown, expected, "ascending={ascending}: the album follows the capture dates, as All Photos does");
+        assert_ne!(shown, added, "ascending={ascending}: not the order they were added");
+    }
 }

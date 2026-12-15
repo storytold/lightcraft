@@ -84,17 +84,99 @@ pub enum Process {
     /// Highlights and Shadows keep the local contrast of the tones they move: their edge-aware base
     /// is taken of a fine median of log luminance (issue #632).
     V2,
+    /// Pixel-scale sharpening with working Radius and Detail controls.
+    V3,
+    /// V3, with Contrast and Blacks on a raw's camera look calibrated to Lightroom: the
+    /// camera curve keeps V2 Whites and fitted pointwise operators follow it
+    /// (`lightcraft_pipeline::light_v3`, `docs/light-v3.md`).
+    V4,
+    /// V4, with a raw's tone curve rolling off into white in stops past its last fitted knot, so
+    /// highlights the sensor recorded keep their detail when Exposure lifts them (issue #1632).
+    V5,
+    /// V5, with colour noise reduction on the linear colour differences R−Y and B−Y, leaving Y alone, with
+    /// edge-aware weights from a denoised guide and a brake for isolated colour specks (issue #815).
+    V6,
+    /// V6, with film grain from a stack of crystal layers (after Aurélien Pierre's model): resolution
+    /// independent, fading out at black and white; V1 to V6 keep their value noise.
+    V7,
+    /// V7, with the Highlights/Shadows base taken of log luminance without its fine detail (clamped
+    /// between a fine and a 3× wider median), so gaps in dark lettering aren't lifted into bright blocks.
+    V8,
+    /// V8, with the checked Bradford white-balance fallback (`Mat3::IDENTITY` when a source
+    /// illuminant's Bradford blue cone response is `<= 0.0`, `craft-libs#587`).
+    /// `ProcessVersion(9)` names no process: a saved 9 renders as V8.
+    V10,
+    /// V10, calibrated against Lightroom exports of real edits: global Shadows answers large amounts
+    /// compressively (`lightcraft_pipeline::finish::tone_slider`), a negative Texture smooths less
+    /// (`finish::texture_slider`) and the Global grading wheel tints less (`colorops::global_wheel`).
+    /// `ProcessVersion(11)` and `ProcessVersion(12)` name no process: a saved 11 or 12 renders as V10.
+    V13,
+    /// V13, with Heal and Remove spots pinned to the photo on the spot's edge: the correction is a
+    /// membrane fill of the log ratio of photo to source, the source's fine detail is matched to its
+    /// surroundings, and every spot reads its source at whole pixels
+    /// (`lightcraft_pipeline::spots::HealMethod`).
+    V14,
+    /// V14, with brush Flow as the coverage a stroke adds per brush radius it travels, as in
+    /// Lightroom: a dab adds `1 − (1 − flow)^(distance from the previous dab / radius)`, so a
+    /// stroke's strength no longer depends on how densely its dabs lie; V1 to V14 add `flow` per dab.
+    V15,
+    /// V15, with a brush stroke's edge feathered as one dab's is: a stroke's coverage is its Flow
+    /// build-up times the highest falloff of the dabs that reach a point, so overlapping dabs no
+    /// longer pile their soft edges up into a hard one; V1 to V15 accumulate each dab's falloff.
+    V16,
+    /// V16, with Apple ProRAW's tone sliders running in Lightroom's fitted tone chain
+    /// (`lightcraft_pipeline::proraw`).
+    V17,
+    /// V17, with Whites and the parametric curve from a fitted model, and the tone curves applied
+    /// hue-preserving: Whites, the parametric and point curve in linear ProPhoto RGB, then the red, green and
+    /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
+    /// `docs/curve-stage.md`).
+    V18,
+    /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
+    V19,
 }
 
 impl Process {
-    /// Every process, oldest first.
-    pub const ALL: [Process; 2] = [Process::V1, Process::V2];
-    pub const LATEST: Process = Process::V2;
+    /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
+    /// render as V10).
+    pub const ALL: [Process; 16] = [
+        Process::V1,
+        Process::V2,
+        Process::V3,
+        Process::V4,
+        Process::V5,
+        Process::V6,
+        Process::V7,
+        Process::V8,
+        Process::V10,
+        Process::V13,
+        Process::V14,
+        Process::V15,
+        Process::V16,
+        Process::V17,
+        Process::V18,
+        Process::V19,
+    ];
+    pub const LATEST: Process = Process::V19;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
             Process::V1 => ProcessVersion(1),
             Process::V2 => ProcessVersion(2),
+            Process::V3 => ProcessVersion(3),
+            Process::V4 => ProcessVersion(4),
+            Process::V5 => ProcessVersion(5),
+            Process::V6 => ProcessVersion(6),
+            Process::V7 => ProcessVersion(7),
+            Process::V8 => ProcessVersion(8),
+            Process::V10 => ProcessVersion(10),
+            Process::V13 => ProcessVersion(13),
+            Process::V14 => ProcessVersion(14),
+            Process::V15 => ProcessVersion(15),
+            Process::V16 => ProcessVersion(16),
+            Process::V17 => ProcessVersion(17),
+            Process::V18 => ProcessVersion(18),
+            Process::V19 => ProcessVersion(19),
         }
     }
 }
@@ -109,6 +191,12 @@ pub struct DevelopSettings {
     /// value that isn't a process number.
     #[serde(default = "ProcessVersion::legacy", skip_serializing_if = "ProcessVersion::is_legacy")]
     pub process: ProcessVersion,
+    /// Convert Negative: a scanned film negative rendered as a positive, first in the scene-linear
+    /// stage (after the geometry stage).
+    /// Not written while it is the default, so settings of ordinary photos keep their JSON and
+    /// `hash64` (and every cached preview stays valid).
+    #[serde(skip_serializing_if = "Negative::is_default")]
+    pub negative: Negative,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -134,11 +222,16 @@ pub struct DevelopSettings {
     pub orientation: Orientation,
     pub masks: Vec<Mask>,
     pub spots: Vec<Spot>,
+    /// Red eye corrections; the first [`MAX_RED_EYES`] render.
     pub red_eye: Vec<RedEye>,
     pub lens_blur: LensBlur,
     pub enhance: Enhance,
     /// Camera calibration: shadows tint and primary hue/saturation (applied before tone mapping).
     pub calibration: Calibration,
+    /// RGB channel mixer; see [`ChannelMixer`] for where it runs and how it is stored (left out of the JSON while it
+    /// is the identity).
+    #[serde(skip_serializing_if = "ChannelMixer::is_identity")]
+    pub channel_mixer: ChannelMixer,
     /// Section on/off toggles (the "eye" buttons on panel headers): section id → enabled.
     pub disabled_sections: Vec<String>,
 }
@@ -148,6 +241,7 @@ impl Default for DevelopSettings {
         Self {
             version: SCHEMA_VERSION,
             process: ProcessVersion::LATEST,
+            negative: Negative::default(),
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
@@ -173,9 +267,186 @@ impl Default for DevelopSettings {
             lens_blur: LensBlur::default(),
             enhance: Enhance::default(),
             calibration: Calibration::default(),
+            channel_mixer: ChannelMixer::default(),
             disabled_sections: Vec::new(),
         }
     }
+}
+
+/// Convert Negative: the photo is a scan of a film negative (a camera or scanner capture of colour
+/// or black-and-white film), rendered as a positive by the film model of `lightcraft-film`. The
+/// conversion opens the scene-linear stage, after the geometry stage, and the stages after it edit
+/// the positive as usual.
+///
+/// What belongs to the scan (the film base, each channel's black and white point, the neutral
+/// balance) is a whole-scan measurement kept in [`Negative::measured`], so every render of the
+/// photo converts with the same numbers. This crate only stores and applies it; the engine's
+/// `develop.negative` and `develop.negativePick` measure the scan and switch the conversion on.
+/// What belongs to the film is the
+/// [`Negative::preset`]; the sliders are the panel's. Without [`Negative::advanced`] the preset
+/// and the basic sliders apply; with it the rest apply too.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Negative {
+    pub enabled: bool,
+    /// The Advanced panel: the film base and gray point picked from the scan, tone, white balance
+    /// and colour controls apply. Off, the conversion is the Simple one and those are ignored.
+    pub advanced: bool,
+    /// The film preset's name (`lightcraft_film::PRESETS`; any spelling, unknown names are
+    /// Standard).
+    pub preset: String,
+    /// Stops.
+    pub exposure: f64,
+    /// −50..50 (the film model's units, as are the rest).
+    pub brightness: f64,
+    pub contrast: f64,
+    pub temp: f64,
+    pub tint: f64,
+    pub saturation: f64,
+    /// Advanced: the tone profile (`lightcraft_film::Tone` names); empty is the preset's.
+    pub tone: String,
+    /// Advanced: the colour model (`lightcraft_film::Look` names); empty is the preset's.
+    pub look: String,
+    /// Advanced: a white-balance preset (`lightcraft_film::WbPreset` names); empty is As Shot.
+    pub wb: String,
+    pub highlights: f64,
+    pub shadows: f64,
+    pub whites: f64,
+    pub blacks: f64,
+    /// −100..100.
+    pub fade: f64,
+    pub glow: f64,
+    /// Stops of scene brightness between black and white (1..10).
+    pub range: f64,
+    /// Advanced: the film base picked from the unexposed border (linear sRGB, 0..1). Over the
+    /// measured base; the measured white point still applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<[f64; 3]>,
+    /// Advanced: a scan colour that should come out grey (linear sRGB, 0..1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gray: Option<[f64; 3]>,
+    /// The whole-scan measurement; `None` converts from the film base alone (the picked one in
+    /// Advanced, else the preset's typical mask colour).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
+    pub measured: Option<NegativeMeasurement>,
+    /// How the measurement balances colour: on (the default), it brings each channel's median to
+    /// the common one, which makes a grey scene average and over-corrects a scene dominated by one
+    /// colour; off, the black and white points are neutral and the scene keeps its own colour. It
+    /// is the choice the stored measurement was made with, so changing it measures again. The
+    /// measurement belongs to the scan and applies in Simple too, though only Advanced offers the
+    /// choice. Left out of the stored JSON while on.
+    #[serde(skip_serializing_if = "is_true")]
+    pub measure_neutral: bool,
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// A measurement that states all of `base`, `black` and `white` (the balance defaults to none);
+/// one that leaves a level out is no measurement, as a missing level would read as an extreme
+/// point nobody measured.
+fn complete_measurement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NegativeMeasurement>, D::Error> {
+    #[derive(Deserialize)]
+    struct Stated {
+        base: Option<[f64; 3]>,
+        black: Option<[f64; 3]>,
+        white: Option<[f64; 3]>,
+        balance: Option<[f64; 3]>,
+    }
+    let stated = Option::<Stated>::deserialize(d)?;
+    Ok(stated.and_then(|m| Some(NegativeMeasurement { base: m.base?, black: m.black?, white: m.white?, balance: m.balance.unwrap_or([1.0; 3]) })))
+}
+
+impl Default for Negative {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            advanced: false,
+            preset: "Standard".into(),
+            exposure: 0.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            temp: 0.0,
+            tint: 0.0,
+            saturation: 0.0,
+            tone: String::new(),
+            look: String::new(),
+            wb: String::new(),
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            fade: 0.0,
+            glow: 0.0,
+            range: 3.0,
+            base: None,
+            gray: None,
+            measured: None,
+            measure_neutral: true,
+        }
+    }
+}
+
+impl Default for NegativeMeasurement {
+    /// No measurement: the levels at 0 and the balance neutral (1 = none).
+    fn default() -> Self {
+        Self { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] }
+    }
+}
+
+impl Negative {
+    pub fn is_default(&self) -> bool {
+        *self == Negative::default()
+    }
+
+    /// `self` with every number finite and inside its control's range, and every scan colour in
+    /// 0..1 (a value that is not a number becomes the default, as [`controls::ControlSpec::clamp`]
+    /// does). Settings read from a file or a client are untrusted until they pass here.
+    pub fn sanitized(&self) -> Negative {
+        let fit = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        let unit = |c: [f64; 3]| c.map(|v| fit(v, 0.0, 1.0, 0.0));
+        let mut n = self.clone();
+        n.exposure = fit(n.exposure, -5.0, 5.0, 0.0);
+        for v in [
+            &mut n.brightness,
+            &mut n.contrast,
+            &mut n.temp,
+            &mut n.tint,
+            &mut n.saturation,
+            &mut n.highlights,
+            &mut n.shadows,
+            &mut n.whites,
+            &mut n.blacks,
+        ] {
+            *v = fit(*v, -50.0, 50.0, 0.0);
+        }
+        n.fade = fit(n.fade, -100.0, 100.0, 0.0);
+        n.glow = fit(n.glow, -100.0, 100.0, 0.0);
+        n.range = fit(n.range, 1.0, 10.0, 3.0);
+        n.base = n.base.map(unit);
+        n.gray = n.gray.map(unit);
+        n.measured = n.measured.map(|m| NegativeMeasurement {
+            base: unit(m.base),
+            black: unit(m.black),
+            white: unit(m.white),
+            balance: m.balance.map(|v| fit(v, 0.4, 2.5, 1.0)),
+        });
+        n
+    }
+}
+
+/// A scan's measurement for [`Negative`]: scan values in linear sRGB, 0..1, per channel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NegativeMeasurement {
+    /// The film base (unexposed film): scene black.
+    pub base: [f64; 3],
+    /// The brightest value that still counts as exposed, and the densest: black and white.
+    pub black: [f64; 3],
+    pub white: [f64; 3],
+    /// Per-channel mid-tone gammas that make the scene average grey (1 = none).
+    pub balance: [f64; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -560,6 +831,69 @@ impl Calibration {
     }
 }
 
+/// One output channel of the [`ChannelMixer`]: how much of the red, green and blue input it takes, in percent.
+/// Each field ranges over −200..200 (the `channelMixer.*` controls); 100 is all of that input, 0 none of it, and a
+/// negative value subtracts it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MixRow {
+    /// Share of the red input, in percent (−200..200).
+    pub red: f64,
+    /// Share of the green input, in percent (−200..200).
+    pub green: f64,
+    /// Share of the blue input, in percent (−200..200).
+    pub blue: f64,
+}
+
+impl Default for MixRow {
+    fn default() -> Self {
+        MixRow { red: 0.0, green: 0.0, blue: 0.0 }
+    }
+}
+
+/// RGB channel mixer (issue #2158): each output channel as a weighted sum of the input channels, in percent
+/// (−200..200). Mainly for infrared, where it swaps red and blue or pulls down a channel white balance can't reach.
+///
+/// This is the one place its behaviour is described:
+/// - **Working space:** scene-linear Rec.2020, after white balance and Exposure.
+/// - **Order:** the mixer matrix is applied before the calibration matrix, and both before the tone map.
+/// - **Identity and storage:** the default is the identity (each output 100 % of its own input, 0 % of the others),
+///   which leaves the photo as it is. [`DevelopSettings::channel_mixer`] is not serialized while it is the identity,
+///   so settings that never used the mixer keep their JSON and `hash64`, and every cached preview stays valid.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelMixer {
+    /// The red output channel.
+    pub red: MixRow,
+    /// The green output channel.
+    pub green: MixRow,
+    /// The blue output channel.
+    pub blue: MixRow,
+}
+
+impl Default for ChannelMixer {
+    fn default() -> Self {
+        ChannelMixer {
+            red: MixRow { red: 100.0, ..MixRow::default() },
+            green: MixRow { green: 100.0, ..MixRow::default() },
+            blue: MixRow { blue: 100.0, ..MixRow::default() },
+        }
+    }
+}
+
+impl ChannelMixer {
+    /// Whether this is the default mixer (each output 100 % of its own input), which renders as no mixer at all and
+    /// is left out of the stored settings.
+    pub fn is_identity(&self) -> bool {
+        *self == ChannelMixer::default()
+    }
+    /// The mixer as a 3×3 matrix of percentages: rows are the red, green and blue outputs; within a row, columns
+    /// are the red, green and blue inputs (−200..200; divide by 100 for the linear matrix the pipeline applies).
+    pub fn rows(&self) -> [[f64; 3]; 3] {
+        [self.red, self.green, self.blue].map(|r| [r.red, r.green, r.blue])
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
@@ -623,6 +957,13 @@ pub struct Detail {
     pub nr_color: f64,
     pub nr_color_detail: f64,
     pub nr_color_smoothness: f64,
+    /// Replace single outlier photosites (noise spikes far above all their same-colour neighbours) in the
+    /// raw mosaic before demosaicing, so they do not become coloured dots (#1345). On for newly imported
+    /// raws ([`crate::DevelopSettings::for_raw`]); off for edits saved before it existed, so they look the
+    /// same. Raw files only. Omitted when off, so settings saved before it keep their JSON (and hash, and with it
+    /// their cached thumbnails).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nr_outliers: bool,
 }
 
 impl Default for Detail {
@@ -640,6 +981,7 @@ impl Default for Detail {
             nr_color: 0.0,
             nr_color_detail: 50.0,
             nr_color_smoothness: 50.0,
+            nr_outliers: false,
         }
     }
 }
@@ -664,6 +1006,18 @@ pub struct Optics {
     /// automatic estimate when `remove_ca` is on.
     pub ca_red: f64,
     pub ca_blue: f64,
+    /// AI Defringe's Amount, 0..100 (docs/ai-defringe.md).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ai_defringe: f64,
+    /// Whether AI Defringe is on (`None`: on when its Amount is above 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_defringe_on: Option<bool>,
+}
+
+impl Optics {
+    pub fn ai_defringe_enabled(&self) -> bool {
+        self.ai_defringe_on.unwrap_or(self.ai_defringe > 0.0)
+    }
 }
 
 impl Default for Optics {
@@ -684,6 +1038,8 @@ impl Default for Optics {
             vignetting_midpoint: 50.0,
             ca_red: 0.0,
             ca_blue: 0.0,
+            ai_defringe: 0.0,
+            ai_defringe_on: None,
         }
     }
 }
@@ -698,9 +1054,38 @@ impl Default for Optics {
 pub struct EmbeddedLens {
     pub warp: Option<EmbeddedWarp>,
     pub vignette: Option<EmbeddedVignette>,
+    /// Where the correction came from: the file itself, or a lens database looked up by the
+    /// lens named in the file (what the Optics panel says is loaded).
+    #[serde(skip_serializing_if = "LensSource::is_file")]
+    pub source: LensSource,
     /// A DNG 1.6 `WarpRectilinear2` chain (up to [`WARP_STAGES`] stages, in `OpcodeList3` order; each stage warps
     /// the result of the one before it). When any is set, `warp` is `None`: the chain holds every warp opcode.
     pub stages: [Option<EmbeddedWarpStage>; WARP_STAGES],
+}
+
+/// Where an [`EmbeddedLens`] came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LensSource {
+    /// The file's own correction (DNG opcodes, a camera's correction a raw reader converts).
+    #[default]
+    File,
+    /// A profile from a lensfun-format lens database, matched by the lens named in the file.
+    Database,
+    /// A lens database profile the user chose for the photo (issue #1049): kept when the file is read again or the
+    /// database is looked up again, and preferred to the file's own correction.
+    Chosen,
+}
+
+impl LensSource {
+    pub fn is_file(&self) -> bool {
+        *self == LensSource::File
+    }
+
+    /// A profile the catalog holds for the photo (looked up in or chosen from a lens database), not the file's own.
+    pub fn from_database(&self) -> bool {
+        matches!(self, LensSource::Database | LensSource::Chosen)
+    }
 }
 
 /// Most warp stages an [`EmbeddedLens`] chain keeps.
@@ -844,6 +1229,25 @@ pub struct LocalAdjustments {
     pub noise: f64,
     pub moire: f64,
     pub defringe: f64,
+    /// Lens Blur inside the mask, 0..100 (`lightcraft_pipeline::lens_blur`): disc (bokeh) blur
+    /// whose radius follows the mask's strength. Omitted while 0, so masks without it keep their
+    /// JSON (and hash).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub lens_blur: f64,
+    /// The mask's Lens Blur block switched off (its values kept).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lens_blur_off: bool,
+    /// Blur what the mask leaves out instead of what it selects (the mask's other adjustments
+    /// still go where it selects).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lens_blur_outside: bool,
+    /// Brighter bokeh highlights in the mask's blur, 0..100.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub lens_blur_boost: f64,
+    /// How gradually the mask's blur grows away from what stays sharp, 0..100 (0: it follows the
+    /// mask's own edge).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub lens_blur_transition: f64,
     /// Colour overlay (hue degrees, saturation 0..100); sat 0 = none.
     pub color_hue: f64,
     pub color_sat: f64,
@@ -871,6 +1275,11 @@ impl Default for LocalAdjustments {
             noise: 0.0,
             moire: 0.0,
             defringe: 0.0,
+            lens_blur: 0.0,
+            lens_blur_off: false,
+            lens_blur_outside: false,
+            lens_blur_boost: 0.0,
+            lens_blur_transition: 0.0,
             color_hue: 0.0,
             color_sat: 0.0,
             amount: 100.0,
@@ -921,6 +1330,35 @@ impl Default for BrushStroke {
     }
 }
 
+/// Most samples a colour-range mask keeps. It compares every pixel against every sample, so render and export cost
+/// is pixels x samples; the interactive sampler stops at 5, and a sidecar, preset or `mask.add` with thousands could
+/// stall a render or lose the GPU device (issue #2556).
+pub const MAX_COLOR_RANGE_SAMPLES: usize = 64;
+
+/// Deserialize a colour range's samples, keeping the first [`MAX_COLOR_RANGE_SAMPLES`] (the rest are skipped without
+/// being stored), however the settings arrive: sidecar, catalog, history, preset or merge.
+fn de_color_range_samples<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<[f64; 3]>, D::Error> {
+    struct Capped;
+    impl<'de> serde::de::Visitor<'de> for Capped {
+        type Value = Vec<[f64; 3]>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of OkLab colours")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<[f64; 3]>, A::Error> {
+            let mut out = Vec::new();
+            while out.len() < MAX_COLOR_RANGE_SAMPLES {
+                match seq.next_element::<[f64; 3]>()? {
+                    Some(s) => out.push(s),
+                    None => return Ok(out),
+                }
+            }
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Capped)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MaskShape {
@@ -941,8 +1379,9 @@ pub enum MaskShape {
         feather: f64,
         invert: bool,
     },
-    /// Colour range: sampled OkLab colours with a refine amount 0..100.
+    /// Colour range: sampled OkLab colours (at most [`MAX_COLOR_RANGE_SAMPLES`]) with a refine amount 0..100.
     ColorRange {
+        #[serde(deserialize_with = "de_color_range_samples")]
         samples: Vec<[f64; 3]>,
         refine: f64,
     },
@@ -1023,15 +1462,101 @@ pub struct Mask {
     /// Refine Edges 0..100: the mask's edges snap to the photo's (guided filter).
     #[serde(skip_serializing_if = "is_zero")]
     pub refine: f64,
+    /// Where its coordinates (gradients, brush strokes, AI selections) live: `true`, on the photo as
+    /// shot (user orientation, before lens corrections, Upright and Transform), so the mask stays
+    /// on the same content whatever those do; `false`, a mask from before that, on the corrected
+    /// frame. Read as `false` when absent; [`Mask::default`] (every new mask) is `true`, and an
+    /// edit converts an old one (`lightcraft_pipeline::mask_space::attach`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on_photo: bool,
 }
 
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 impl Default for Mask {
     fn default() -> Self {
-        Self { id: 0, name: "Mask 1".into(), visible: true, invert: false, components: Vec::new(), adjust: LocalAdjustments::default(), refine: 0.0 }
+        Self {
+            id: 0,
+            name: "Mask 1".into(),
+            visible: true,
+            invert: false,
+            components: Vec::new(),
+            adjust: LocalAdjustments::default(),
+            refine: 0.0,
+            on_photo: true,
+        }
+    }
+}
+
+impl DevelopSettings {
+    /// Calls `f` for every segmentation grid stored in these settings (the `seg` and `detail`
+    /// of Object and Prompt mask shapes).
+    pub fn visit_seg_masks(&self, f: &mut impl FnMut(&crate::SegMask)) {
+        for mask in &self.masks {
+            for component in &mask.components {
+                visit_shape(&component.shape, f);
+            }
+        }
+    }
+
+    /// [`DevelopSettings::visit_seg_masks`] with mutable access (resolving references into a
+    /// snapshot's grid table).
+    pub fn visit_seg_masks_mut(&mut self, f: &mut impl FnMut(&mut crate::SegMask)) {
+        for mask in &mut self.masks {
+            for component in &mut mask.components {
+                visit_shape_mut(&mut component.shape, f);
+            }
+        }
+    }
+}
+
+fn visit_shape(shape: &MaskShape, f: &mut impl FnMut(&crate::SegMask)) {
+    match shape {
+        MaskShape::Object { seg, detail, .. } => {
+            if let Some(seg) = seg {
+                f(seg);
+            }
+            for d in detail {
+                f(d);
+            }
+        }
+        MaskShape::Prompt { seg, detail, .. } => {
+            if let Some(seg) = seg {
+                f(seg);
+            }
+            for d in detail {
+                f(d);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_shape_mut(shape: &mut MaskShape, f: &mut impl FnMut(&mut crate::SegMask)) {
+    match shape {
+        MaskShape::Object { seg, detail, .. } => {
+            if let Some(seg) = seg.as_mut() {
+                f(seg);
+            }
+            for d in detail {
+                f(d);
+            }
+        }
+        MaskShape::Prompt { seg, detail, .. } => {
+            if let Some(seg) = seg.as_mut() {
+                f(seg);
+            }
+            for d in detail {
+                f(d);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1069,6 +1594,10 @@ impl Default for Spot {
     }
 }
 
+/// Most red eye / pet eye corrections a photo renders. Every output pixel goes through every eye, so render cost is
+/// pixels x eyes; a sidecar, preset or agent with thousands could stall a render for hours (issue #2556).
+pub const MAX_RED_EYES: usize = 64;
+
 /// A red eye / pet eye correction: the user's ellipse (centre normalized, radii as fractions of
 /// the long edge); the pupil inside it is found automatically.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1092,21 +1621,176 @@ impl Default for RedEye {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Lens Blur: a shallow depth of field added after the fact (`lightcraft_pipeline::lens_blur`).
+/// What stays sharp is the photo's subject, or the selection of the mask [`LensBlur::focus_mask`]
+/// names; everything else gets disc-shaped (bokeh) blur up to [`LensBlur::amount`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LensBlur {
     pub enabled: bool,
+    /// Blur of what is out of focus, 0..100 (100: a disc of 3.5 % of the long edge).
     pub amount: f64,
+    /// Reserved for a depth map (not rendered yet).
     pub focal_distance: f64,
+    /// Reserved for a depth map (not rendered yet).
     pub focal_range: f64,
+    /// How much brighter the out-of-focus highlights turn into bokeh discs, 0..100. Omitted while
+    /// 0, so settings without it keep their JSON (and hash).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub boost: f64,
+    /// The id of the mask whose selection stays in focus (any mask, shown or hidden); `None`, or a
+    /// mask that no longer exists: the photo's subject.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_mask: Option<u32>,
+    /// Brush Refinement, Focus brush: strokes painted in focus (their strength: how far; erase
+    /// strokes take it back). Omitted while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub focus_strokes: Vec<BrushStroke>,
+    /// Brush Refinement, Blur brush: strokes painted out of focus, over the focus and the Focus
+    /// brush. Omitted while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blur_strokes: Vec<BrushStroke>,
+    /// How gradually the blur grows away from what is in focus, 0..100: 0 a sharp cut at the
+    /// focus's edge, higher a longer ramp (a stand-in for depth until there is a depth map).
+    /// Omitted at its default, so settings without it keep their JSON (and hash).
+    #[serde(skip_serializing_if = "LensBlur::is_default_transition")]
+    pub transition: f64,
+    /// What stays in focus without a focus mask: the subject estimate, or a fixed shape in the
+    /// middle of the framing. Omitted while automatic.
+    #[serde(skip_serializing_if = "FocusShape::is_auto")]
+    pub shape: FocusShape,
+    /// Where a fixed shape sits and how large it is, once moved or resized on the photo; `None`:
+    /// the shape's preset, in the middle of the crop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<FocusArea>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// A fixed focus shape on the photo: an upright ellipse.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FocusArea {
+    /// Normalized (uncropped, oriented) photo coordinates, as mask shapes.
+    pub center: Point,
+    /// Half-width and half-height, in units of the photo's long edge.
+    pub rx: f64,
+    pub ry: f64,
+}
+
+impl FocusArea {
+    /// Smallest and largest radius (long-edge units).
+    pub const MIN_RADIUS: f64 = 0.02;
+    pub const MAX_RADIUS: f64 = 1.0;
+
+    /// Usable values: finite, the radii within range, the centre no farther than a photo's width
+    /// outside it. A hostile value falls back to the middle and the default size.
+    pub fn sanitized(self) -> FocusArea {
+        let r = |v: f64, d: f64| if v.is_finite() { v.clamp(Self::MIN_RADIUS, Self::MAX_RADIUS) } else { d };
+        let c = |v: f64| if v.is_finite() { v.clamp(-1.0, 2.0) } else { 0.5 };
+        FocusArea { center: Point::new(c(self.center.x), c(self.center.y)), rx: r(self.rx, 0.22), ry: r(self.ry, 0.22) }
+    }
+}
+
+impl LensBlur {
+    /// The fixed focus shape in effect, if any: the moved / resized [`LensBlur::area`], else the
+    /// shape's preset centred on `crop_center`. `None` for [`FocusShape::Auto`].
+    pub fn focus_area(&self, crop_center: Point) -> Option<FocusArea> {
+        let (rx, ry) = self.shape.radii()?;
+        Some(self.area.unwrap_or(FocusArea { center: crop_center, rx, ry }).sanitized())
+    }
+}
+
+/// The focus area [`LensBlur`] uses when no mask says what is in focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FocusShape {
+    /// A circle.
+    Round,
+    /// An oval lying down (landscape).
+    Wide,
+    /// An oval standing up (portrait).
+    Tall,
+    /// The photo's subject, estimated (person mattes, else a saliency heuristic). Also what a
+    /// shape this build doesn't know reads as (so it is last: serde's `other`).
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl FocusShape {
+    pub const ALL: [FocusShape; 4] = [FocusShape::Auto, FocusShape::Round, FocusShape::Wide, FocusShape::Tall];
+
+    /// Whether this is the default (Auto: no fixed shape), for skipping it in the JSON.
+    fn is_auto(&self) -> bool {
+        *self == FocusShape::Auto
+    }
+
+    /// The fixed shape's half-width and half-height, in units of the photo's long edge; `None`
+    /// for [`FocusShape::Auto`].
+    pub fn radii(self) -> Option<(f64, f64)> {
+        match self {
+            FocusShape::Auto => None,
+            FocusShape::Round => Some((0.22, 0.22)),
+            FocusShape::Wide => Some((0.32, 0.17)),
+            FocusShape::Tall => Some((0.17, 0.32)),
+        }
+    }
+
+    /// The name shown on the shape's button (translated by the UI).
+    pub fn label(self) -> &'static str {
+        match self {
+            FocusShape::Auto => "Auto",
+            FocusShape::Round => "Round",
+            FocusShape::Wide => "Horizontal",
+            FocusShape::Tall => "Vertical",
+        }
+    }
+}
+
+impl LensBlur {
+    /// [`LensBlur::transition`]'s default.
+    pub const DEFAULT_TRANSITION: f64 = 50.0;
+
+    /// Whether `v` is [`Self::DEFAULT_TRANSITION`], for skipping it in the JSON.
+    fn is_default_transition(v: &f64) -> bool {
+        *v == Self::DEFAULT_TRANSITION
+    }
+}
+
+impl Default for LensBlur {
+    /// Off, with the default Transition and everything else empty.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            amount: 0.0,
+            focal_distance: 0.0,
+            focal_range: 0.0,
+            boost: 0.0,
+            focus_mask: None,
+            focus_strokes: Vec::new(),
+            blur_strokes: Vec::new(),
+            transition: Self::DEFAULT_TRANSITION,
+            shape: FocusShape::Auto,
+            area: None,
+        }
+    }
+}
+
+/// The model identity saved with a photo's denoise settings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DenoiseModelPin {
+    pub id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Enhance {
     pub denoise: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denoise_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denoise_model: Option<DenoiseModelPin>,
     pub raw_details: bool,
     pub super_resolution: bool,
 }
@@ -1114,6 +1798,11 @@ pub struct Enhance {
 impl Enhance {
     pub fn denoise_enabled(&self) -> bool {
         self.denoise_on.unwrap_or(self.denoise > 0.0)
+    }
+
+    /// Remember the model when denoise is enabled, or when a disabled switch retains a positive amount.
+    pub fn needs_denoise_model(&self) -> bool {
+        self.denoise_model.is_none() && (self.denoise_enabled() || self.denoise > 0.0)
     }
 }
 
