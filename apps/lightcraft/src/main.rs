@@ -240,6 +240,12 @@ fn adopt_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context)
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
+/// Whether the host is inside its logic or UI pass on this thread: `on_exit` must not start a
+/// nested pass there (the macOS menu quit calls it from `logic`), so it only drains there.
+std::thread_local! {
+    static IN_HOST_PASS: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable DirectComposition window is a presentation workaround;
@@ -247,6 +253,7 @@ impl eframe::App for App {
         egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        IN_HOST_PASS.with(|inside| inside.set(true));
         note_for_restart(&self.0);
         self.0.drain_ui_completions(ctx);
         #[cfg(target_os = "macos")]
@@ -272,6 +279,7 @@ impl eframe::App for App {
             traffic_lights::centre_on_bar(bar.map(|(_, bar)| bar.height() * ctx.zoom_factor()));
         }
         self.1.tick(&mut self.0, ctx);
+        IN_HOST_PASS.with(|inside| inside.set(false));
     }
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
     /// modal/prompt input barriers and queued synthetic or dropped input ahead of the panels.
@@ -280,6 +288,7 @@ impl eframe::App for App {
         self.0.raw_input_hook(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        IN_HOST_PASS.with(|inside| inside.set(true));
         self.0.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
         // the GPU renderer adopted the window's device: its renders can be drawn as they are
         if lightcraft_engine::gpu::on_window_device()
@@ -288,10 +297,26 @@ impl eframe::App for App {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
         self.0.ui(ui);
+        IN_HOST_PASS.with(|inside| inside.set(false));
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(window) = &self.2 {
-            self.0.drain_ui_completions(&window.ctx);
+        let ctx = self.2.as_ref().map(|window| window.ctx.clone());
+        if let Some(ctx) = ctx {
+            self.0.drain_ui_completions(&ctx);
+            // No next frame will publish the last frame's body and widgets, so run
+            // one final pass with no input and drain its completion before saving.
+            // Inside a host pass (the macOS menu quit path) a nested pass is not possible;
+            // the drain above is all that can be taken there.
+            if !IN_HOST_PASS.with(|inside| inside.get()) {
+                IN_HOST_PASS.with(|inside| inside.set(true));
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    self.0.logic(ui.ctx());
+                    self.0.ui(ui);
+                })
+                .drop_without_applying_deltas();
+                IN_HOST_PASS.with(|inside| inside.set(false));
+                self.0.drain_ui_completions(&ctx);
+            }
         }
         // (a size the window was just given is remembered too)
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
@@ -966,5 +991,42 @@ fn wayland_session_does_not_force_x11() {
     assert!(
         guard.contains("WAYLAND_DISPLAY"),
         "the X11 forcing in `main` must require WAYLAND_DISPLAY to be unset, so a Wayland session keeps the native backend"
+    );
+}
+
+/// Source-only regression declaration: the real exit seam must drain before save/shutdown.
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn native_exit_drains_the_final_owned_output_before_shutdown_review_regression_1() {
+    if std::env::var_os("LIGHTCRAFT_TEST_COMPLETION_EXIT_REVIEW_1").is_some() {
+        let ctx = egui::Context::default();
+        let inner = LightcraftApp::new(Session::new(), Services::default());
+        inner.install_framework(&ctx);
+        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        app.0.ui.settings.gpu = false;
+        for _ in 0..3 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.0.logic(ui.ctx());
+                app.0.ui(ui);
+            })
+            .drop_without_applying_deltas();
+        }
+        app.0.widgets.clear(); // make the last pending publication observable at the actual exit seam
+        eframe::App::on_exit(&mut app, None);
+        assert!(!app.0.widgets.is_empty(), "exit failed to take the final body snapshot");
+        return;
+    }
+    // Shutdown is process-global: isolate it just like the existing native on_exit tests.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native_exit_drains_the_final_owned_output_before_shutdown_review_regression_1", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_COMPLETION_EXIT_REVIEW_1", "1")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
