@@ -90,7 +90,7 @@ fn starting_colour_for(
     );
     if look.is_none() && dng_tone_eligible(raw, &t) {
         let look = fit_dng_tone(raw, bytes, &t, embedded);
-        return (xy, t, look);
+        return (xy, t, look.map(capped_chroma));
     }
     (xy, t, look)
 }
@@ -127,6 +127,15 @@ pub(super) fn starting_colour_with(
     starting_colour_at(false, raw, fit, monochrome, dark)
 }
 
+/// The fitted look with its chroma gains capped at 1: a gain above 1 was fitted on the binned proxy and
+/// amplifies colour noise at full resolution (in midtones such as skin), as the DNG path's dropping the chroma
+/// curve avoids. Gains below 1, which remove colour, are kept.
+fn capped_chroma(look: CameraLook) -> CameraLook {
+    let capped = (*look.tone.chroma()).map(|k| k.min(1.0));
+    let Some(tone) = look.tone.with_chroma(capped) else { return look };
+    CameraLook { tone, ..look }
+}
+
 /// [`starting_colour_with`]; `keep_baseline` leaves the file's baseline exposure on the fit, for a render that keeps it
 /// ([`starting_colour_at_file_gain`]).
 pub(super) fn starting_colour_at(
@@ -155,7 +164,7 @@ pub(super) fn starting_colour_at(
     let fitted_at = if keep_baseline { t } else { CameraTransform { baseline_exposure: 0.0, ..t } };
     let (look, black_and_white) = fit(raw, &fitted_at);
     if let Some(look) = look {
-        return (xy, fitted_at, Some(look));
+        return (xy, fitted_at, Some(capped_chroma(look)));
     }
     let (xy, t) = match raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model)) {
         Some(camera) => {
@@ -169,7 +178,7 @@ pub(super) fn starting_colour_at(
     };
     // A black-and-white JPEG first tries its existing tone fit on the chosen colour.
     let look = if black_and_white { monochrome(raw, &t) } else { None };
-    (xy, t, look.or_else(|| dark(raw, &t)))
+    (xy, t, look.or_else(|| dark(raw, &t)).map(capped_chroma))
 }
 
 /// Resolve the file or database correction before the pooled and DNG colour fits remove lens opcodes.

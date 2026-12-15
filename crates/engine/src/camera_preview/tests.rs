@@ -822,6 +822,23 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
     }
 }
 
+/// A chroma gain fitted above 1 on the binned proxy amplifies colour noise at full resolution, so the starting
+/// look caps it at 1 (gains below 1, which remove colour, are kept).
+#[test]
+fn fitted_look_chroma_gain_is_capped_at_unity() {
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+    let (_, _, look) = starting_colour_with(
+        &mut raw,
+        |_, _| (Some(fitted.clone()), false),
+        |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
+        |_, _| panic!("no dark tone fit after an accepted fit"),
+    );
+    let look = look.expect("the fitted look is kept");
+    assert!(look.tone.chroma().iter().all(|k| *k <= 1.0), "chroma gains capped at 1: {:?}", look.tone.chroma());
+    assert_eq!(look.tone.chroma(), &[1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.6, 0.3][..], "gains below 1 are kept");
+}
+
 /// Step 4: when the JPEG fit fails (here: no camera JPEG at all), a model with a spectral row takes its matrices,
 /// whether or not it has a camera profile (the ILCE-7M4 has a bundled one).
 #[test]
