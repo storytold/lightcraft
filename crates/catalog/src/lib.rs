@@ -217,9 +217,12 @@ pub enum Op {
         id: PhotoId,
         file_name: String,
         source: Source,
-        /// The file's format when it changes too (Convert to DNG).
+        /// The file's format when it changes too (Convert to DNG or a fresh probe).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<String>,
+        /// A fresh probe's media kind; omitted by older journals and path-only moves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<MediaKind>,
     },
     /// What a photo's file is now (after it changed on disk: Reload).
     SetContent {
@@ -243,12 +246,25 @@ pub enum Op {
         id: PhotoId,
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     },
+    /// The lens database a lens-profile lookup read a photo's file against and found no profile in (see
+    /// [`Photo::lens_checked`]; empty = none). Bookkeeping: nothing a tally or a render depends on.
+    SetLensChecked {
+        id: PhotoId,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        checked: String,
+    },
     /// A raw's as-shot white balance (Kelvin, tint) as its file reads now: what a decode or Reload finds when the
     /// camera's colour matrices give the file a Kelvin scale it was imported without (issue #730). Bookkeeping,
     /// not an edit: the look does not change, only the As Shot readout.
     SetAsShotWb {
         id: PhotoId,
         wb: Option<(f64, f64)>,
+    },
+    /// Source white balance verified from the file when its camera and catalog metadata disagree.
+    SetSourceWb {
+        id: PhotoId,
+        wb: Option<(f64, f64)>,
+        relative: Option<bool>,
     },
     /// The name shown for a colour label (`None` = its colour's name).
     SetLabelName {
@@ -347,6 +363,10 @@ impl Aspects {
     /// The keyword list (keywords on their own and their attributes): of no photo, and read by no rule, filter or
     /// sort, only by what lists keywords (the keyword tree, export names).
     pub const KEYWORD_LIST: Aspects = Aspects(1 << 9);
+    /// The photo's keywords. An op that changes them says [`Aspects::META`] too, so what reads all the metadata
+    /// needs no more; what reads only keywords (the keyword tree and index) reads this one, and a title, a place
+    /// or a face region set leaves it as it was.
+    pub const KEYWORDS: Aspects = Aspects(1 << 10);
     /// Everything: the photo may count differently for any tally.
     pub const ALL: Aspects = Aspects(u16::MAX);
 
@@ -798,7 +818,7 @@ impl Catalog {
         if !self.remembers(revision) {
             return None;
         }
-        let photos = self.changes.touched.iter().filter(|(r, _, _)| *r > revision).fold(Aspects::NONE, |all, (_, _, a)| all.with(*a));
+        let photos = self.changes.touched.iter().rev().take_while(|(r, _, _)| *r > revision).fold(Aspects::NONE, |all, (_, _, a)| all.with(*a));
         Some(if self.changes.keyword_list > revision { photos.with(Aspects::KEYWORD_LIST) } else { photos })
     }
 
@@ -858,6 +878,7 @@ impl Catalog {
         }
         let broad = self.changes.broad;
         let keyword_list = self.changes.keyword_list;
+        let before = self.revision;
         let inv = match self.apply_inner(op) {
             Ok(inv) => inv,
             Err(cause) => {
@@ -880,11 +901,15 @@ impl Catalog {
                 self.changes.broad = made;
                 self.revision = made;
                 self.changes.seen = made;
+                self.index.keywords_changed();
                 return Err(CatalogError::PartlyApplied { cause: Box::new(cause), remaining: Box::new(Op::Batch { ops: left }) });
             }
         };
         self.revision += 1;
         self.changes.seen = self.revision;
+        if self.aspects_since(before).is_none_or(|a| a.any_of(Aspects::KEYWORDS.with(Aspects::PRESENCE).with(Aspects::KEYWORD_LIST))) {
+            self.index.keywords_changed();
+        }
         Ok(inv)
     }
 
@@ -964,16 +989,24 @@ impl Catalog {
                 self.changes.now = Aspects::ALL;
                 self.touch(*id);
             }
-            Op::SetDeleted { .. } | Op::SetLocal { .. } | Op::SetContent { .. } | Op::SetEmbeddedLens { .. } | Op::SetAsShotWb { .. } => {
-                self.changes.now = Aspects::ALL
-            }
+            Op::SetDeleted { .. }
+            | Op::SetLocal { .. }
+            | Op::SetContent { .. }
+            | Op::SetEmbeddedLens { .. }
+            | Op::SetAsShotWb { .. }
+            | Op::SetSourceWb { .. } => self.changes.now = Aspects::ALL,
             Op::SetRating { .. } => self.changes.now = Aspects::RATING,
             Op::SetFlag { .. } => self.changes.now = Aspects::FLAG,
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
-            Op::SetMeta { .. } => self.changes.now = Aspects::META,
+            Op::SetMeta { id, meta } => {
+                let same = self.photos.get(id).is_some_and(|p| p.meta.keywords == meta.keywords);
+                self.changes.now = if same { Aspects::META } else { Aspects::META.with(Aspects::KEYWORDS) }
+            }
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
+            Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
+            Op::SetLensChecked { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1231,14 +1264,16 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetCaptured { id, captured: std::mem::replace(&mut p.captured, captured) }
             }
-            Op::Relink { id, file_name, source, format } => {
+            Op::Relink { id, file_name, source, format, kind } => {
                 if let Some(p) = self.photos.get(&id) {
                     self.index.file_changed(id, file_path(&p.source), file_path(&source));
                 }
                 let p = self.photo_mut(id)?;
                 let old_name = std::mem::replace(&mut p.file_name, file_name);
                 let old_format = format.map(|f| std::mem::replace(&mut p.format, f));
-                let old = Op::Relink { id, file_name: old_name, source: std::mem::replace(&mut p.source, source), format: old_format };
+                let old_kind = kind.map(|k| std::mem::replace(&mut p.kind, k));
+                let old =
+                    Op::Relink { id, file_name: old_name, source: std::mem::replace(&mut p.source, source), format: old_format, kind: old_kind };
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 old
             }
@@ -1258,12 +1293,23 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetEmbeddedLens { id, lens: std::mem::replace(&mut p.embedded_lens, lens) }
             }
+            Op::SetLensChecked { id, checked } => {
+                let p = self.photo_mut(id)?;
+                Op::SetLensChecked { id, checked: std::mem::replace(&mut p.lens_checked, checked) }
+            }
             Op::SetAsShotWb { id, wb } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
                     return Err(CatalogError::Invalid("as-shot white balance is not a number".into()));
                 }
                 let p = self.photo_mut(id)?;
                 Op::SetAsShotWb { id, wb: std::mem::replace(&mut p.as_shot_wb, wb) }
+            }
+            Op::SetSourceWb { id, wb, relative } => {
+                if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
+                    return Err(CatalogError::Invalid("as-shot white balance is not a number".into()));
+                }
+                let p = self.photo_mut(id)?;
+                Op::SetSourceWb { id, wb: std::mem::replace(&mut p.as_shot_wb, wb), relative: std::mem::replace(&mut p.source_relative_wb, relative) }
             }
             Op::SetFile { id, file_name, source } => {
                 if file_name.trim().is_empty() {
@@ -1574,7 +1620,9 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetLocal { .. }
         | Op::SetContent { .. }
         | Op::SetEmbeddedLens { .. }
+        | Op::SetLensChecked { .. }
         | Op::SetAsShotWb { .. }
+        | Op::SetSourceWb { .. }
         | Op::SetRating { .. }
         | Op::SetFlag { .. }
         | Op::SetLabel { .. }

@@ -293,3 +293,51 @@ fn a_panel_shown_and_closed_within_one_batch_forgets_the_arrangement_too() {
     app.run("view.filmstrip", json!({})).unwrap();
     assert!(app.ui.hidden_panels.is_none(), "showing the filmstrip dropped the snapshot");
 }
+
+/// Plain F6 toggles the filmstrip and moves no focus, so after a click put the focus on a sidebar row, F6 does not make
+/// the keyboard the one in charge: one Escape still goes back from Detail.
+#[test]
+fn f6_after_a_click_leaves_escape_to_go_back() {
+    let mut h = loupe();
+    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "sidebar": ["albums"]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let row = h.app.widgets.iter().find(|(w, _)| w.starts_with("source:album:")).map(|(w, _)| w.clone()).expect("the sidebar shows an album row");
+    let r = h.request("ui.clickWidget", json!({"id": row}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    key(&mut h, "D", false);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail, "D opens Detail");
+    let filmstrip = h.app.ui.filmstrip;
+    key(&mut h, "F6", false);
+    assert_ne!(h.app.ui.filmstrip, filmstrip, "F6 toggled the filmstrip");
+    key(&mut h, "Escape", false);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid, "one Escape goes back to the grid");
+}
+
+#[test]
+fn escape_after_tab_gives_the_arrows_back_to_the_photos() {
+    for view in ["photoGrid", "detail"] {
+        let mut h = loupe();
+        let r = h.request("ui.set", json!({"view": view}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let first = h.app.session.visible_cloned()[0];
+        let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let shown = h.app.ui.view;
+        assert_eq!(h.app.session.selection.active, Some(first));
+        key(&mut h, "Tab", false);
+        assert!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some(), "{view}: Tab puts a control in charge of the keyboard");
+        key(&mut h, "Escape", false);
+        assert!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_none(), "{view}: Escape lets go of it");
+        assert_eq!(h.app.ui.view, shown, "{view}: and does nothing else");
+        key(&mut h, "ArrowRight", false);
+        assert_ne!(h.app.session.selection.active, Some(first), "{view}: the arrows move between photos again");
+        if shown == crate::state::ViewMode::Detail {
+            key(&mut h, "Escape", false);
+            assert_ne!(h.app.ui.view, shown, "{view}: the next Escape goes back");
+        }
+    }
+}

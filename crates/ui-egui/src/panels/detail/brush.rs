@@ -151,7 +151,8 @@ pub(super) fn brush_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui
     };
     let (mods, secondary) = ui.input(|i| (i.modifiers, i.pointer.secondary_down()));
     if resp.drag_started()
-        && ((mods.ctrl && mods.alt) || (mods.alt && secondary))
+        && mods.alt
+        && (mods.ctrl || secondary)
         && let Some(o) = ui.input(|i| i.pointer.press_origin())
     {
         deselect_spot(app, right);

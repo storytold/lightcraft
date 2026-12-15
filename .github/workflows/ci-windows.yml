@@ -71,7 +71,9 @@ jobs:
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       targets: ""
       tools: ""
-      timeout-minutes: 90
+      # Separate command and job limits leave time to report a gate timeout before cleanup.
+      timeout-minutes: 120
+      gate-timeout-minutes: 110
       windows-command: |
         pkgs=(-p lightcraft-wincolor -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli)
         cargo clippy "${pkgs[@]}" --all-targets --keep-going -- -D warnings

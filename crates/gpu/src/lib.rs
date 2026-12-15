@@ -478,11 +478,12 @@ struct WarmUpHold(Option<exit::Work<'static>>);
 
 /// A substitute device warm-up in flight, held until the returned guard is dropped — the same
 /// gate the real [`warm_up`] enters, so a caller can prove a warm-up is pending and that a wait
-/// waits for it, without a GPU, a device or a race. Test support for one test,
+/// waits for it, without a GPU, a device or a race. Test support for the tests of those waits,
 /// `tests::gpu_warm_up::dropping_the_app_waits_for_a_warm_up_that_is_in_flight` in
-/// lightcraft-ui-egui (a `#[cfg(test)]` helper here would not be visible to that crate's test
-/// build); not for production code — a real warm-up is started with [`warm_up`]. `None` only
-/// when the process is ending, when no warm-up can be in flight anyway.
+/// lightcraft-ui-egui and `tests::quitting_waits_for_a_warm_up_past_the_exit_wait` in the
+/// lightcraft app (a `#[cfg(test)]` helper here would not be visible to their test builds); not
+/// for production code — a real warm-up is started with [`warm_up`]. `None` only when the process
+/// is ending, when no warm-up can be in flight anyway.
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn hold_warm_up_for_test() -> Option<impl Drop> {
@@ -667,6 +668,20 @@ pub fn on_window_device() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         existing_device().is_some_and(|g| g.window)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+/// The window's device was lost under the renderer: renders ran on it ([`adopt_window_device`])
+/// and wgpu reported it lost (a driver reset). The window's own renderer fails on it too, with
+/// whatever message its failing call gives (issue #5566).
+pub fn window_device_lost() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        on_window_device() && ctx::device_lost()
     }
     #[cfg(target_arch = "wasm32")]
     {
