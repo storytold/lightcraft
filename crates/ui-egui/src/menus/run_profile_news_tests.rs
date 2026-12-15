@@ -7,7 +7,7 @@ use serde_json::json;
 use super::{ImportNews, profile_news};
 
 fn said(rows: &[serde_json::Value]) -> String {
-    let mut news = ImportNews { parts: Vec::new(), problems: Vec::new() };
+    let mut news = ImportNews::default();
     profile_news(rows, &mut news);
     news.parts.join(" | ")
 }
@@ -46,7 +46,7 @@ fn table_states_are_told_from_the_rows_fields() {
 }
 
 fn parts(rows: &[serde_json::Value]) -> Vec<String> {
-    let mut news = ImportNews { parts: Vec::new(), problems: Vec::new() };
+    let mut news = ImportNews::default();
     profile_news(rows, &mut news);
     news.parts
 }

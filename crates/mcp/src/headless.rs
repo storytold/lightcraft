@@ -89,11 +89,11 @@ impl Headless {
         let write = &mut lightcraft_engine::export::write_file;
         // Add to Apple Photos: refused before anything is written when it can't be done
         let after = self.session.after_export(&opts)?;
-        let warning = lightcraft_engine::export::subfolder_album_warning(
+        let warning = lightcraft_engine::export::subfolder_album_warning_for(
             &self.session,
             &opts,
-            Some(&Destination { dir: dir.to_string(), exact: exact.map(str::to_string) }),
-            ids.len(),
+            &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
+            &ids,
         );
         let items = prepare_batch(&mut self.session, &ids, &opts)?;
         let total = items.len();

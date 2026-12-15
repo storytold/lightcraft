@@ -519,7 +519,9 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
 /// The end of an automatic import or of one that only browses: a toast only when there is something to warn about.
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
     if !task.warnings.is_empty() {
-        app.toast_for(ctx, xmp_warnings_text(&task.warnings), 8.0);
+        // (an Auto Import's photos that kept their own profile are said here too, as without warnings)
+        let kept = crate::app::kept_own_profile_text(task.kept_own_profile).filter(|_| task.auto).map(|t| format!("{t}\n\n")).unwrap_or_default();
+        app.toast_for(ctx, kept + &xmp_warnings_text(&task.warnings), 8.0);
     } else if task.auto && task.imported > 0 {
         let added = crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported));
         app.toast(ctx, added + &kept_own_profile_text(task));
@@ -607,4 +609,36 @@ fn show_existing(app: &mut LightcraftApp, ctx: &egui::Context, existing: &[u64])
     };
     app.toast_for(ctx, msg, 6.0);
     true
+}
+
+#[cfg(test)]
+mod kept_profile_tests {
+    use super::*;
+
+    /// An Auto Import whose photos kept their own profile says so also when it has XMP warnings to show. Before, the
+    /// warnings-only toast left the count out, so those photos were passed over.
+    #[test]
+    fn an_auto_import_with_warnings_says_which_photos_kept_their_profile() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false).auto();
+        (task.imported, task.kept_own_profile) = (2, 1);
+        task.warnings.push(ImportWarning {
+            path: "/photos/a.jpg".into(),
+            code: ImportWarningCode::UnmappedXmp,
+            profile: None,
+            mode: None,
+            fields: vec!["Foo".into()],
+        });
+        quiet_finish(&mut app, &ctx, &task);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+        // a browse import says nothing of the kind, as without warnings
+        let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
+        (browse.kept_own_profile, browse.warnings) = (1, task.warnings.clone());
+        app.ui.toast = None;
+        quiet_finish(&mut app, &ctx, &browse);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(!toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+    }
 }

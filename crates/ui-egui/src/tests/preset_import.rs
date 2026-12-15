@@ -186,3 +186,36 @@ fn zip_of(name: &str, text: &str) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_le_bytes());
     out
 }
+
+/// A profile XMP file `name` in `group`, with `uuid` (none when empty).
+fn look_file(name: &str, uuid: &str) -> String {
+    let uuid = if uuid.is_empty() { String::new() } else { format!(r#"crs:UUID="{uuid}""#) };
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Look"
+   crs:Cluster="Refused Pack" {uuid} crs:SupportsAmount="True" crs:Contrast2012="+10" crs:HasSettings="True">
+  <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">{name}</rdf:li></rdf:Alt></crs:Name>
+ </rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// A profile file the import leaves out (`not imported`: without a UUID, it has the name and group of two profiles
+/// with different UUIDs) is said as a file that wasn't imported, once, also when the folder goes to both halves of
+/// the import. Before, the toast said only that the other two were imported, a full success.
+#[test]
+fn a_profile_file_left_out_is_said() {
+    let dir = temp_dir("refused");
+    let pack = dir.join("Refused Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join("a.xmp"), look_file("Twin", "AAAA0001")).unwrap();
+    std::fs::write(pack.join("b.xmp"), look_file("Twin", "BBBB0002")).unwrap();
+    std::fs::write(pack.join("plain.xmp"), look_file("Twin", "")).unwrap();
+    let mut h = app();
+    let r = import(&mut h, &[&pack]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("Imported 2 profiles"), "{t}");
+    assert_eq!(t.matches("plain: not imported").count(), 1, "the file left out, once: {t}");
+    assert!(t.contains("1 failed"), "{t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

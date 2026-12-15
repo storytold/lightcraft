@@ -2343,3 +2343,59 @@ fn a_library_without_disk_storage_never_claims_a_table_it_lost() {
     assert!(p.table_note().is_some_and(|n| n.contains("keeps no copy")), "{:?}", p.table_note());
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// Two different files that share a name and fail the same way (a pack's `Color/Warm.xmp` and `B&W/Warm.xmp`, both
+/// damaged) are two `failed` rows: every file read has a row. Before, a row equal to one already listed was dropped
+/// (meant for a zip both halves of the import read), so one damaged file went unreported.
+#[test]
+fn two_damaged_files_with_one_name_are_two_failed_rows() {
+    let src = temp_dir("samestem");
+    let pack = src.join("Same Stem");
+    for sub in ["Color", "BW"] {
+        std::fs::create_dir_all(pack.join(sub)).unwrap();
+        write(&pack.join(sub), "Warm.xmp", "<x:xmpmeta><rdf:RDF");
+    }
+    let mut s = Session::with_demo();
+    let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy()]})).unwrap();
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 2, "one row per damaged file: {r}");
+    assert!(failed.iter().all(|f| f[0] == "Warm"), "{r}");
+    // a zip that can't be read is still one row, whichever half reads it first
+    let zip = src.join("broken.zip");
+    std::fs::write(&zip, b"not a zip").unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [zip.to_string_lossy()]})).unwrap();
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Two versions of one profile in a batch keep the last; when the last can't be imported (its copy can't be written,
+/// here because the Profiles folder can't be made), nothing replaced the first: its row says it wasn't imported, not
+/// that the other file stands in for it. Before, the first was reported "replaced by" a file that had failed.
+#[test]
+fn a_version_replaced_by_one_that_fails_is_not_reported_as_replaced() {
+    let src = temp_dir("replacedfail");
+    let lib = temp_dir("replacedfail-lib");
+    let group = "Replaced Fail";
+    let first = write(&src, "1-old.xmp", &look_xmp("Old", Some(group), "ACAC", SETTINGS, None));
+    let last = write(&src, "2-new.xmp", &look_xmp("New", Some(group), "ACAC", SETTINGS, None));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    // a file stands where the Profiles folder goes
+    let _ = std::fs::remove_dir_all(lib.join("Profiles"));
+    std::fs::write(lib.join("Profiles"), b"in the way").unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [first, last]})).unwrap();
+    assert!(r["imported"].as_array().unwrap().is_empty(), "{r}");
+    let failed: Vec<&str> = r["failed"].as_array().unwrap().iter().filter_map(|f| f[0].as_str()).collect();
+    assert_eq!(failed, ["2-new"], "{r}");
+    let skipped = r["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{r}");
+    assert_eq!(skipped[0][0], "1-old", "{r}");
+    let reason = skipped[0][1].as_str().unwrap();
+    assert!(reason.starts_with("not imported:") && reason.contains("2-new"), "{r}");
+    // with the folder there, the first is replaced by the last, as before
+    std::fs::remove_file(lib.join("Profiles")).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [first, last]})).unwrap();
+    assert_eq!(r["skipped"], json!([["1-old", "replaced by 2-new"]]), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
