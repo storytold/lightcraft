@@ -34,7 +34,7 @@ enum CheckResultResponse {
 pub(crate) struct Runtime {
     #[cfg(not(target_arch = "wasm32"))]
     updater: Updater,
-    /// Where the updater puts its startup prompt; it runs every frame.
+    /// Where the updater puts its startup prompt; it runs on frames with no other LightCraft modal open.
     #[cfg(not(target_arch = "wasm32"))]
     dialogs: DialogHost,
     /// The desktop app turns the check at start on; tests and the web build leave it off.
@@ -334,6 +334,8 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         // The background updater still ticks while another dialog owns the UI. Wait until it
         // clears before enqueuing an offer or consuming any input in the SDK host.
         if another_modal_open(app) {
+            // A press outside the result dialog must not wait for a release across the modal.
+            ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("lightcraft.updates.outside-press")));
             return;
         }
         // The close for a ready update waits until nothing is unsaved.

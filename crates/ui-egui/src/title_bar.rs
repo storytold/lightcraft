@@ -1,8 +1,10 @@
 //! A strip of the app's own UI as the window's title bar: its empty part moves the window when
-//! dragged and follows the system's title-bar double-click setting.
+//! dragged. On macOS a double-click follows the system's title-bar double-click setting; on
+//! Windows and Linux it toggles between maximized and restored.
 //!
-//! The framework moved craft-window's egui title bar into AppShell. Until LightCraft uses that
-//! shell, keep the existing LightCraft strip behavior from craft-window at b2d2a1e9.
+//! The framework moved craft-window's egui title bar into AppShell. LightCraft already shows its
+//! main window through AppShell, with its own top bar in the title slot; this strip stays until
+//! the top bar uses the framework's TitleBar.
 //!
 //! On macOS the full-size content view makes AppKit hand every click in the title-bar band to the
 //! app, and AppKit does not zoom the window. It does move the window when a drag starts anywhere in
