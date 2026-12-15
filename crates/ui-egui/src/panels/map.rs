@@ -706,7 +706,7 @@ fn navigate(
 
     // Scroll wheel zoom anchored to cursor; a double-click on the empty map zooms in
     let hovered_before = pointer.filter(|p| canvas_rect.contains(*p)).and_then(|p| pin_at(&before, local(p)));
-    if canvas_response.hovered() {
+    if crate::panels::wheel_hovered(ui.ctx(), canvas_response) {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         let delta_zoom = if canvas_response.double_clicked() && hovered_before.is_none() {
             1.0
