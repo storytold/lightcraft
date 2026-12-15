@@ -1967,10 +1967,11 @@ fn batch_file(i: usize, name: &str, uuid: &str) -> crate::look_profiles::LookFil
 /// A batch of thousands of profiles (a zip may hold far more) is grouped by indexing its files, never by comparing
 /// every pair: all different, all namesakes without a UUID, or namesakes around one UUID, it takes about as long per
 /// file. Before, every pair was compared twice, and each file without a UUID scanned the batch for its namesakes'
-/// UUIDs: 20 000 files were billions of comparisons.
+/// UUIDs: 30 000 files were billions of comparisons (20 000 took over 12 s in a debug build, where this takes well under
+/// a second).
 #[test]
 fn a_large_batch_of_profiles_groups_in_linear_time() {
-    const N: usize = 20_000;
+    const N: usize = 30_000;
     let distinct: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Profile {i}"), &format!("{i:032x}"))).collect();
     let namesakes: Vec<_> = (0..N).map(|i| batch_file(i, "Same Name", "")).collect();
     let around_one: Vec<_> = (0..N).map(|i| batch_file(i, "One Name", if i % 2 == 0 { "ab12" } else { "" })).collect();
@@ -1984,7 +1985,8 @@ fn a_large_batch_of_profiles_groups_in_linear_time() {
     let one = crate::look_profiles::add(&mut s, around_one, true).unwrap();
     assert_eq!((one.rows.len(), one.skipped.len()), (1, N - 1));
     let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(8), "{N} files took {took:?}");
+    eprintln!("{N} files, three batches: {took:?}");
+    assert!(took < std::time::Duration::from_secs(4), "{N} files took {took:?}");
 }
 
 /// A profile browser tile (a variant job: settings that can't change, naming one profile) holds just that profile in
