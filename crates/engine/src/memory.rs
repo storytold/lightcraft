@@ -237,8 +237,14 @@ pub fn export_gate() -> &'static WorkGate {
 /// holder of a gate proceeds whatever its size, so one photo's peak still runs alone on a
 /// small machine (where [`crate::export::export_parallelism`] is 1).
 pub fn export_share(budget: usize) -> usize {
+    export_share_for(budget, total_ram())
+}
+
+/// [`export_share`] for an explicit RAM size (bytes), `None` when unknown: twice the budget,
+/// capped at 1 GiB on a small machine and at half the machine otherwise.
+pub fn export_share_for(budget: usize, ram: Option<usize>) -> usize {
     let unbounded = budget.saturating_mul(2);
-    match total_ram() {
+    match ram {
         Some(ram) if ram <= SMALL_MACHINE => unbounded.min(1usize << 30),
         Some(ram) => unbounded.min(ram / 2),
         None => unbounded,

@@ -274,58 +274,64 @@ fn prepare_guarded(
         o
     };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
-    let (work, weight) =
-        if o.format.is_rendered() {
-            let (w, h) = output_size(p, o);
-            let (nw, nh) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
-            let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
-            let label = p.file_name.clone();
-            let denoise = p.develop.denoise_amount() > 0.0;
-            let meta = export_metadata(p, &session.catalog, o);
-            let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
-            let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
-            job.request.exact_size = true;
-            job.key ^= 0x86e2_fadc_0917_b435;
-            let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
-            let weight = render_weight(full_px, long, job.level, w.saturating_mul(h))
-                .saturating_add(spot_copies)
-                .saturating_add(export_weight_extras(w.saturating_mul(h), gain_map, o.effective_depth(), denoise, lightcraft_gpu::ready()));
-            if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
-                return Err(format!("{label}: {why}"));
-            }
-            let hdr_job = if gain_map {
-                let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
-                hdr.request.exact_size = true;
-                hdr.key ^= 0x86e2_fadc_0917_b435;
-                Some(hdr)
-            } else {
-                None
-            };
-            (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone(), locations_unknown })), weight)
+    let (work, weight) = if o.format.is_rendered() {
+        let (w, h) = output_size(p, o);
+        let (nw, nh) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
+        let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
+        let label = p.file_name.clone();
+        let denoise = p.develop.denoise_amount() > 0.0;
+        let meta = export_metadata(p, &session.catalog, o);
+        let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
+        let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
+        job.request.exact_size = true;
+        job.key ^= 0x86e2_fadc_0917_b435;
+        let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
+        let out_px = w.saturating_mul(h);
+        let src_px = source_px(full_px, long, job.level);
+        let weight = render_weight(full_px, long, job.level, out_px).saturating_add(spot_copies).saturating_add(export_weight_extras(
+            src_px,
+            out_px,
+            gain_map,
+            o.effective_depth(),
+            denoise,
+            lightcraft_gpu::ready(),
+        ));
+        if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
+            return Err(format!("{label}: {why}"));
+        }
+        let hdr_job = if gain_map {
+            let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
+            hdr.request.exact_size = true;
+            hdr.key ^= 0x86e2_fadc_0917_b435;
+            Some(hdr)
         } else {
-            let lightcraft_catalog::Source::File { path } = &p.source else {
-                return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
-            };
-            let dng = (o.format == ExportFormat::Dng).then_some(o.dng_compression);
-            // the file's bytes; a DNG also decodes the raw data (16-bit samples) and writes it again
-            let weight = (p.file_size as usize).saturating_add(if dng.is_some() { full_px.saturating_mul(6) } else { 0 });
-            let work = Work::File {
-                path: path.clone(),
-                read: session.media.file_bytes.clone(),
-                packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
-                dng,
-                quality: o.quality,
-                lossy_edge: o.resize.is_some().then(|| {
-                    let (w, h) = output_size(p, o);
-                    u32::try_from(w.max(h)).unwrap_or(u32::MAX)
-                }),
-                remove_location: removes_location(p, &session.catalog, o),
-                locations_unknown,
-                label: p.file_name.clone(),
-                size: (p.width as usize, p.height as usize),
-            };
-            (work, weight)
+            None
         };
+        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone(), locations_unknown })), weight)
+    } else {
+        let lightcraft_catalog::Source::File { path } = &p.source else {
+            return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
+        };
+        let dng = (o.format == ExportFormat::Dng).then_some(o.dng_compression);
+        // the file's bytes; a DNG also decodes the raw data (16-bit samples) and writes it again
+        let weight = (p.file_size as usize).saturating_add(if dng.is_some() { full_px.saturating_mul(6) } else { 0 });
+        let work = Work::File {
+            path: path.clone(),
+            read: session.media.file_bytes.clone(),
+            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
+            dng,
+            quality: o.quality,
+            lossy_edge: o.resize.is_some().then(|| {
+                let (w, h) = output_size(p, o);
+                u32::try_from(w.max(h)).unwrap_or(u32::MAX)
+            }),
+            remove_location: removes_location(p, &session.catalog, o),
+            locations_unknown,
+            label: p.file_name.clone(),
+            size: (p.width as usize, p.height as usize),
+        };
+        (work, weight)
+    };
     Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
 }
 
@@ -360,22 +366,35 @@ pub(super) fn too_big_for_memory(out: (usize, usize), native_px: usize, weight: 
     ))
 }
 
+/// Source-level pixels of a photo of `full_px` pixels (long edge `long`) at source level `level`:
+/// how many decoded RGB f32 samples an export reads before it is resized to the output.
+pub(super) fn source_px(full_px: usize, long: usize, level: crate::media::SourceLevel) -> usize {
+    let edge = level.max_edge().min(long.max(1));
+    let scale = edge as f64 / long.max(1) as f64;
+    (full_px as f64 * scale * scale).min(usize::MAX as f64 / 64.0) as usize
+}
+
 /// Working memory of rendering a photo of `full_px` pixels (long edge `long`) from source level
 /// `level` into `out_px` output pixels: the decoded source (linear RGB f32, 12 B/px) plus the
 /// pipeline's planes and the encoded output (~36 B per output pixel). Measured: a 24 MP export
 /// peaks at ~1.2 GB, one at 2048 px from the 2560 px preview at ~150 MB.
 pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::SourceLevel, out_px: usize) -> usize {
-    let edge = level.max_edge().min(long.max(1));
-    let scale = edge as f64 / long.max(1) as f64;
-    let src_px = (full_px as f64 * scale * scale).min(usize::MAX as f64 / 64.0) as usize;
-    src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
+    source_px(full_px, long, level).saturating_mul(12).saturating_add(out_px.saturating_mul(36))
 }
 
 /// Working memory [`render_weight`] does not count for this export: a gain-map JPEG holds two
 /// full renders (SDR + HDR) at once, a high-bit-depth file keeps float/16-bit samples beside the
-/// 8-bit image, AI Denoise holds the denoised picture with the plain one, and a GPU render keeps
-/// device buffers (shared with system RAM on an iGPU) for the source and intermediates.
-pub(super) fn export_weight_extras(out_px: usize, gain_map: bool, depth: lightcraft_pipeline::OutputDepth, denoise: bool, gpu: bool) -> usize {
+/// 8-bit image, AI Denoise holds the denoised picture with the plain one at source size, and a
+/// GPU render uploads the source (shared with system RAM on an iGPU). Gain-map and depth terms
+/// are sized by `out_px`; denoise and GPU by `src_px`.
+pub(super) fn export_weight_extras(
+    src_px: usize,
+    out_px: usize,
+    gain_map: bool,
+    depth: lightcraft_pipeline::OutputDepth,
+    denoise: bool,
+    gpu: bool,
+) -> usize {
     let mut extra = 0usize;
     if gain_map {
         // a second full-size render, measured the same way as the first
@@ -388,11 +407,11 @@ pub(super) fn export_weight_extras(out_px: usize, gain_map: bool, depth: lightcr
     }
     if denoise {
         // the denoised picture is mixed with the plain one at source size
-        extra = extra.saturating_add(out_px.saturating_mul(12));
+        extra = extra.saturating_add(src_px.saturating_mul(12));
     }
     if gpu {
-        // one storage pass over the frame (source-sized RGB f32) beside the CPU buffers
-        extra = extra.saturating_add(out_px.saturating_mul(12));
+        // the source is uploaded as RGB f32 (12 B/px) beside the CPU buffers
+        extra = extra.saturating_add(src_px.saturating_mul(12));
     }
     extra
 }

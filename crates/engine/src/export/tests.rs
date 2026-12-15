@@ -1762,18 +1762,24 @@ fn export_weights_follow_the_source_and_output_sizes() {
 fn export_weight_extras_are_relations_not_exact_bytes() {
     use lightcraft_pipeline::OutputDepth;
     let out = 6000 * 4000;
-    let plain = export_weight_extras(out, false, OutputDepth::U8, false, false);
-    let gain_map = export_weight_extras(out, true, OutputDepth::U8, false, false);
-    let deep = export_weight_extras(out, false, OutputDepth::F32Hdr, false, false);
-    let denoise = export_weight_extras(out, false, OutputDepth::U8, true, false);
-    let gpu = export_weight_extras(out, false, OutputDepth::U8, false, true);
+    // a 2048 px export still reads a full-size source when the photo is larger than the preview level
+    let small_src = 2048 * 1365;
+    let plain = export_weight_extras(small_src, out, false, OutputDepth::U8, false, false);
+    let gain_map = export_weight_extras(small_src, out, true, OutputDepth::U8, false, false);
+    let deep = export_weight_extras(small_src, out, false, OutputDepth::F32Hdr, false, false);
+    let denoise = export_weight_extras(small_src, out, false, OutputDepth::U8, true, false);
+    let gpu = export_weight_extras(small_src, out, false, OutputDepth::U8, false, true);
+    let denoise_full_src = export_weight_extras(out, out, false, OutputDepth::U8, true, false);
+    let gpu_full_src = export_weight_extras(out, out, false, OutputDepth::U8, false, true);
     assert_eq!(plain, 0, "an ordinary 8-bit CPU JPEG has no extras");
     assert!(gain_map > plain, "a gain-map JPEG holds a second render");
     assert!(deep > plain, "float output keeps deep samples");
     assert!(denoise > plain, "a denoised source is mixed with the plain one");
     assert!(gpu > plain, "a GPU render holds device buffers");
-    assert!(export_weight_extras(0, true, OutputDepth::U16, true, true) == 0, "no pixels, no extras");
-    assert!(export_weight_extras(usize::MAX, true, OutputDepth::F32Hdr, true, true) > 0, "no overflow");
+    assert!(denoise_full_src > denoise, "denoise is sized by the source, not the output");
+    assert!(gpu_full_src > gpu, "the GPU upload is sized by the source, not the output");
+    assert_eq!(export_weight_extras(0, 0, true, OutputDepth::U16, true, true), 0, "no pixels, no extras");
+    assert!(export_weight_extras(usize::MAX, usize::MAX, true, OutputDepth::F32Hdr, true, true) > 0, "no overflow");
 }
 
 #[test]
@@ -1789,17 +1795,29 @@ fn export_parallelism_is_one_on_a_small_machine() {
 }
 
 #[test]
-fn export_gate_limit_stays_below_the_machine() {
-    let (_, limit) = crate::memory::export_gate().usage();
-    let budget = crate::memory::budget();
+fn export_share_follows_the_configured_policy() {
+    let mb = |n: usize| n << 20;
+    let gb = |n: usize| n << 30;
+    use crate::memory::export_share_for;
+    // small machine (≤ 8 GiB): at most 1 GiB of export work, whatever the budget
+    assert_eq!(export_share_for(gb(2), Some(gb(8))), gb(1), "2 GiB budget on 8 GiB caps at 1 GiB");
+    assert_eq!(export_share_for(mb(512), Some(gb(8))), gb(1), "512 MiB budget on 8 GiB hits the 1 GiB cap");
+    assert_eq!(export_share_for(mb(256), Some(gb(4))), mb(512), "256 MiB budget on 4 GiB stays at 2×");
+    // large machine: min(2 × budget, half of RAM) — half of RAM can win over twice the budget
+    assert_eq!(export_share_for(gb(2), Some(gb(32))), gb(4), "2× budget when the machine has room");
+    assert_eq!(export_share_for(gb(9), Some(gb(16))), gb(8), "half of RAM wins over a 9 GiB budget on 16 GiB");
+    // unknown RAM: 2× budget
+    assert_eq!(export_share_for(gb(1), None), gb(2));
+    // the live share is a pure function of the budget and this machine
     if let Some(ram) = crate::memory::total_ram() {
-        assert!(limit <= ram / 2, "the batch must not take more than half the machine ({limit} vs {ram})");
-        if ram <= 8usize << 30 {
-            assert!(limit <= 1usize << 30, "a small machine gets at most 1 GiB of export work");
-        } else {
-            assert!(limit >= budget, "one photo's peak still has to fit on a large machine");
-        }
+        assert_eq!(crate::memory::export_share(crate::memory::budget()), export_share_for(crate::memory::budget(), Some(ram)));
     }
+}
+
+#[test]
+fn export_gate_limit_matches_the_policy() {
+    let (_, limit) = crate::memory::export_gate().usage();
+    assert_eq!(limit, crate::memory::export_share(crate::memory::budget()), "the gate is exactly what the policy says");
 }
 
 /// A raw's linear Rec.2020 near black as decoding leaves it since it stopped clamping channels at zero: a flat dark
