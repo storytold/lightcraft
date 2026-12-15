@@ -1583,7 +1583,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         // (a profile made for another camera than this photo's stays off it, counted for the report)
                         let (next, kept) = s.preset_composed_kept(id, &preset, amount)?;
                         if kept {
-                            s.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            s.note_kept_own_profile(id);
                         }
                         s.develop_op(id, next, &format!("Preset: {}", preset.name))
                     })

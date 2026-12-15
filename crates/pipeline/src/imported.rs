@@ -156,6 +156,16 @@ impl ImportedProfile {
         }
     }
 
+    /// Whether it changes a render at profile Amount `amount` (0–200 %): its `.cube` table at an Amount above 0, its
+    /// look where the Amount applies it ([`Look::applies_at`]), or its colour table at the fraction of it the table
+    /// applies at ([`crate::color_table::ColorTable::amount_fraction`]). At 0 % a profile with an Amount is not in the
+    /// render at all, so nothing of it (its being made for SDR only included) may change the photo.
+    pub fn applies_at(&self, amount: f64) -> bool {
+        (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0)
+            || self.look.as_ref().is_some_and(|l| l.applies_at(amount))
+            || self.table.as_ref().is_some_and(|t| t.amount_fraction(amount) > 0.0)
+    }
+
     /// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use it.
     pub fn fits_camera(&self, camera: &str) -> bool {
         self.camera.as_deref().is_none_or(|want| camera_matches(want, camera))
@@ -167,12 +177,15 @@ fn norm_camera(s: &str) -> String {
     s.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ")
 }
 
-/// Whether camera `camera` (maker and model, as the catalog has it) is the camera `want` names (a
-/// profile's `crs:CameraModelRestriction`: a model, with or without its maker). Case, spacing and
-/// the maker on one side only don't count.
+/// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use a profile made for the
+/// camera `want` names (a profile's `crs:CameraModelRestriction`: a model, with or without its maker): it is that
+/// camera (case, spacing and the maker on one side only don't count), or the photo's camera isn't recorded. The rule
+/// is that a profile made for another camera never applies, and a camera that isn't known is not another camera: a
+/// photo without one (an offline catalogue record, a file whose metadata has no camera) keeps and renders the
+/// profile it names, and is offered it, rather than losing it.
 pub fn camera_matches(want: &str, camera: &str) -> bool {
     let (want, camera) = (norm_camera(want), norm_camera(camera));
-    if want.is_empty() {
+    if want.is_empty() || camera.is_empty() {
         return true;
     }
     // (a catalog name without the maker matches a restriction with it only when it names more than a bare
@@ -259,6 +272,19 @@ impl ImportedProfiles {
             && let Some(gone) = Arc::make_mut(&mut self.map).remove(id)
         {
             self.restricted = self.restricted.saturating_sub(usize::from(gone.camera.is_some()));
+        }
+    }
+
+    /// Just profile `id`, when a photo from camera `camera` can use it (empty otherwise): the snapshot of a render job
+    /// whose settings can't change and name `id` (a profile browser's variant tile). Looked up, never a pass over the
+    /// whole catalogue, so a browser of many tiles over many profiles costs one lookup per tile.
+    pub fn for_profile(&self, id: &str, camera: &str) -> ImportedProfiles {
+        match self.map.get(id).filter(|p| p.fits_camera(camera)) {
+            Some(p) => {
+                let restricted = usize::from(p.camera.is_some());
+                ImportedProfiles { map: Arc::new(HashMap::from([(id.to_string(), p.clone())])), restricted }
+            }
+            None => ImportedProfiles::default(),
         }
     }
 
@@ -438,7 +464,12 @@ mod tests {
             assert!(c.for_camera(camera).get(id).is_some(), "{camera}");
             assert_ne!(c.fingerprint_for(id, camera), 0, "{camera}");
         }
-        for camera in ["Testmaker Synthetic X2", "", "Othermaker Q 9", "S1"] {
+        // (a camera that isn't recorded is not another camera: see `camera_matches`)
+        for camera in ["", "  "] {
+            assert!(c.for_camera(camera).get(id).is_some(), "{camera:?}");
+            assert_ne!(c.fingerprint_for(id, camera), 0, "{camera:?}");
+        }
+        for camera in ["Testmaker Synthetic X2", "Othermaker Q 9", "S1"] {
             assert!(c.for_camera(camera).get(id).is_none(), "{camera}");
             assert_eq!(c.fingerprint_for(id, camera), 0, "{camera}");
             assert!(c.for_camera(camera).get("lut:test-any").is_some(), "an unrestricted one stays: {camera}");

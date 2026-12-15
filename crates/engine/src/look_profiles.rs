@@ -59,10 +59,15 @@ pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, 
     let group = first(props, "crs:Group").or_else(|| first(props, "crs:Cluster")).map(str::to_string).or(group).unwrap_or_else(|| "Imported".into());
     let (mut settings, mut unmapped) = crate::crs::to_partial_report(props, Some(values), crate::crs::Target::Any, crate::crs_masks::DEFAULT_ASPECT);
     if let Some(o) = settings.as_object_mut() {
-        // a profile's look is tone and colour: not a profile of its own, framing or white balance
-        // (nor a process version: the photo's own process renders it)
-        for k in ["profile", "crop", "geometry", "wb", "process"] {
-            o.remove(k);
+        // a profile's look is tone and colour: not a profile of its own, framing or white balance (nor a process
+        // version: the photo's own process renders it). What the file sets of them is left out, and said, as any
+        // other setting the look doesn't carry is; a section that changes nothing ("As Shot") is nothing to say
+        for (k, name) in [("profile", "Profile"), ("crop", "Crop"), ("geometry", "Geometry"), ("wb", "White balance"), ("process", "")] {
+            let Some(v) = o.remove(k) else { continue };
+            let base = lightcraft_develop::DevelopSettings::default();
+            if !name.is_empty() && base.merged(&json!({ k: v })).is_ok_and(|d| d != base) {
+                unmapped.push(name.into());
+            }
         }
     }
     // settings that don't make develop settings are dropped rather than kept to fail later
@@ -247,17 +252,25 @@ pub struct Added {
 impl Added {
     /// `luts` (the session's imported profiles) as they would be after a dry run.
     pub fn over(&self, luts: &[LutProfile]) -> Vec<LutProfile> {
-        let mut out: Vec<LutProfile> = luts.iter().map(|p| self.provisional.iter().find(|q| q.id == p.id).unwrap_or(p).clone()).collect();
-        out.extend(self.provisional.iter().filter(|q| !luts.iter().any(|p| p.id == q.id)).cloned());
+        // (by id, so a large batch over a large library stays linear)
+        let provisional: std::collections::HashMap<&str, &LutProfile> = self.provisional.iter().map(|q| (q.id.as_str(), q)).collect();
+        let had: std::collections::HashSet<&str> = luts.iter().map(|p| p.id.as_str()).collect();
+        let mut out: Vec<LutProfile> = luts.iter().map(|p| (*provisional.get(p.id.as_str()).unwrap_or(&p)).clone()).collect();
+        out.extend(self.provisional.iter().filter(|q| !had.contains(q.id.as_str())).cloned());
         out
     }
 }
 
-/// The row an import reports for `p` (`unmapped`: what of its file's settings it leaves out).
-fn row(p: &LutProfile, existing: bool, unmapped: &[String]) -> Value {
+/// The row an import reports for `p` (`unmapped`: what of its file's settings it leaves out). `existing`: it was
+/// imported before; `updated`: and the file changed it (its name, group, settings, flags or what it renders with),
+/// so it is not merely "already imported".
+fn row(p: &LutProfile, existing: bool, updated: bool, unmapped: &[String]) -> Value {
     let mut r = json!({"id": p.id, "name": p.name, "group": p.group});
     if existing {
         r["existing"] = json!(true);
+    }
+    if existing && updated {
+        r["updated"] = json!(true);
     }
     p.report_fields(&mut r);
     if !unmapped.is_empty() {
@@ -285,17 +298,12 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&st
     Ok(f.to_string_lossy().to_string())
 }
 
-/// Whether two profiles read from XMP, `(name, group, uuid)` each, are the same profile: the same UUID, or the same
-/// name and group when either has none.
-fn same_profile(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
-    if !a.2.is_empty() && !b.2.is_empty() { a.2 == b.2 } else { a.0 == b.0 && a.1 == b.1 }
-}
-
 /// `looks` (each file with the profile of the library it replaces, `lib`'s index) with one file for each profile:
 /// the last one read, where the last one would stand after the import anyway. Files stand for one profile when they
 /// share a UUID (a folder and its zip, two versions in a pack), when they replace the same profile of the library, or
-/// when one without a UUID has the other's name and group ([`same_profile`]), as long as that doesn't make one profile
-/// of two that have different UUIDs. That is an equivalence (the groups are joined, never chained pairwise): no
+/// when one without a UUID has the other's name and group (two profiles are the same by their UUIDs when both have
+/// one, else by name and group), as long as that doesn't
+/// make one profile of two that have different UUIDs. That is an equivalence (the groups are joined, never chained pairwise): no
 /// profile is left out for a namesake's, and each file left out is a `skipped` row naming the file its group keeps.
 ///
 /// A group is one profile, so what it is is decided for the group as a whole, never taken from the file that happens
@@ -309,7 +317,6 @@ fn same_profile(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
 /// without a UUID that is the namesake of two, so which groups form never depends on the order the files are read
 /// in.)
 fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (Vec<(LookFile, Option<usize>)>, Vec<Value>) {
-    let same_target = |a: &Option<usize>, b: &Option<usize>| a.is_some() && a == b;
     let n = looks.len();
     // union-find over the files; each group's UUIDs (more than one only through a library profile they all replace)
     let mut parent: Vec<usize> = (0..n).collect();
@@ -343,21 +350,37 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
             *slot = both;
         }
     };
-    let pairs = || (0..n).flat_map(move |i| (i.saturating_add(1)..n).map(move |j| (i, j)));
-    // first the firm ties: one UUID, one profile of the library replaced
-    for (i, j) in pairs() {
-        if let (Some(a), Some(b)) = (looks.get(i), looks.get(j))
-            && ((!a.0.info.uuid.is_empty() && a.0.info.uuid == b.0.info.uuid) || same_target(&a.1, &b.1))
-        {
-            join(&mut parent, &mut uuids, i, j, true);
+    // The ties are found by indexing the files (by UUID, by the profile of the library they replace, by name and
+    // group), never by comparing every pair: a batch of thousands of profiles (a zip holds up to its entry limit) is
+    // grouped in time linear in its size, whether its files are all different or all namesakes.
+    let mut by_uuid: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut by_target: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut by_name: std::collections::HashMap<(&str, &str), Vec<usize>> = std::collections::HashMap::new();
+    for (i, l) in looks.iter().enumerate() {
+        by_name.entry((l.0.name.as_str(), l.0.group.as_str())).or_default().push(i);
+    }
+    // first the firm ties: one UUID, one profile of the library replaced (joined to the first file of each: the
+    // groups are the same as joining every pair)
+    for (i, l) in looks.iter().enumerate() {
+        if !l.0.info.uuid.is_empty() {
+            let first = *by_uuid.entry(l.0.info.uuid.as_str()).or_insert(i);
+            join(&mut parent, &mut uuids, first, i, true);
+        }
+        if let Some(t) = l.1 {
+            let first = *by_target.entry(t).or_insert(i);
+            join(&mut parent, &mut uuids, first, i, true);
         }
     }
-    // then a file without a UUID joins its namesakes, never two UUIDs into one
-    for (i, j) in pairs() {
-        if let (Some(a), Some(b)) = (looks.get(i), looks.get(j))
-            && same_profile((&a.0.name, &a.0.group, &a.0.info.uuid), (&b.0.name, &b.0.group, &b.0.info.uuid))
-        {
-            join(&mut parent, &mut uuids, i, j, false);
+    // then a file without a UUID joins its namesakes (two files with UUIDs are the same profile only by them, joined
+    // above), never two UUIDs into one. A file without a UUID is a tie to every namesake, so the
+    // namesakes of one join through the first of them without a UUID.
+    let mut names: Vec<&Vec<usize>> = by_name.values().collect();
+    // (in the order of the files, so what joins first is what came first)
+    names.sort_unstable_by_key(|v| v.first().copied().unwrap_or(usize::MAX));
+    for members in names {
+        let Some(&plain) = members.iter().find(|&&i| looks.get(i).is_some_and(|l| l.0.info.uuid.is_empty())) else { continue };
+        for &i in members {
+            join(&mut parent, &mut uuids, plain, i, false);
         }
     }
     // each file's keeper: its group's last file
@@ -428,10 +451,76 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
     (kept, skipped)
 }
 
+/// Each file of `looks` with the profile of the library `lib` it replaces (its index): the one with its UUID, else
+/// its namesake without one (that isn't another UUID's namesake too); for a file without a UUID, its namesake with
+/// a UUID first. And the files left out (`skipped` rows).
+///
+/// The UUIDs of the profiles named `name` in `group`, the library's and the batch's, decide: one without a UUID is
+/// the same profile as a namesake with one; the namesake of two different UUIDs could be either, so it joins neither:
+/// the file is left out (its row says why), a profile of the library is replaced by neither. Which profile each file
+/// is, and so what the import keeps, is then the same whatever order the files are read in, and no profile with a
+/// UUID is lost to a namesake. Everything is looked up in indexes built once, so a batch of thousands of files over a
+/// library of thousands of profiles takes time linear in their sizes.
+fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<(LookFile, Option<usize>)>, Vec<Value>) {
+    use std::collections::{BTreeSet, HashMap};
+    let mut named: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    let entries = lib
+        .iter()
+        .filter_map(|p| p.look.as_ref().map(|i| (&p.name, &p.group, &i.uuid)))
+        .chain(looks.iter().map(|l| (&l.name, &l.group, &l.info.uuid)));
+    for (name, group, uuid) in entries.filter(|e| !e.2.is_empty()) {
+        named.entry((name.clone(), group.clone())).or_default().insert(uuid.clone());
+    }
+    // the library's profiles read from XMP: the first with each UUID, and per name and group the first with a UUID,
+    // the first without one and the first of all (what a scan of the library in order would find)
+    #[derive(Default)]
+    struct Firsts {
+        with_uuid: Option<usize>,
+        without_uuid: Option<usize>,
+        any: Option<usize>,
+    }
+    let mut by_uuid: HashMap<&str, usize> = HashMap::new();
+    let mut by_name: HashMap<(&str, &str), Firsts> = HashMap::new();
+    for (i, p) in lib.iter().enumerate() {
+        let Some(info) = p.look.as_ref() else { continue };
+        let f = by_name.entry((p.name.as_str(), p.group.as_str())).or_default();
+        f.any.get_or_insert(i);
+        if info.uuid.is_empty() {
+            f.without_uuid.get_or_insert(i);
+        } else {
+            f.with_uuid.get_or_insert(i);
+            by_uuid.entry(info.uuid.as_str()).or_insert(i);
+        }
+    }
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    for l in looks {
+        let key = (l.name.clone(), l.group.clone());
+        let uuids = named.get(&key).map_or(0, BTreeSet::len);
+        let firsts = by_name.get(&(l.name.as_str(), l.group.as_str()));
+        let target = if l.info.uuid.is_empty() {
+            if uuids > 1 {
+                let list: Vec<&str> = named.get(&key).into_iter().flatten().map(String::as_str).collect();
+                skipped.push(json!([
+                    l.file,
+                    format!("not imported: {} profiles with different UUIDs ({}) have its name and group", list.len(), list.join(", "))
+                ]));
+                continue;
+            }
+            firsts.and_then(|f| f.with_uuid.or(f.any))
+        } else {
+            by_uuid.get(l.info.uuid.as_str()).copied().or_else(|| firsts.and_then(|f| f.without_uuid).filter(|_| uuids <= 1))
+        };
+        out.push((l, target));
+    }
+    (out, skipped)
+}
+
 /// Add `looks` to the imported profiles (`dry`: report only). A profile imported before (the same
 /// UUID, or the same name and group when it has none) keeps its id and is replaced: its name,
 /// group, settings and the library's copy of its file are the new file's. It is reported as
-/// `existing`, so a pack read by both import commands is imported once. A file whose copy can't be
+/// `existing`, so a pack read by both import commands is imported once, and as `updated` too when the
+/// file changed what the profile is or renders with (a new version, not the same file again). A file whose copy can't be
 /// written is a `failed` row ([`Added::failed`]): the others are still added, and saved.
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Added> {
     let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new(), skipped: Vec::new() };
@@ -443,54 +532,17 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
     let dir_error = if dry { None } else { crate::cmd::lut_profiles::ready_profiles_dir(dir.as_deref()) };
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();
-    let same =
-        |p: &LutProfile, l: &LookFile| p.look.as_ref().is_some_and(|i| same_profile((&p.name, &p.group, &i.uuid), (&l.name, &l.group, &l.info.uuid)));
-    // The UUIDs of the profiles named `name` in `group`, the library's and the batch's. One without a UUID is the
-    // same profile as a namesake with one; the namesake of two different UUIDs could be either, so it joins neither:
-    // a file is left out (its row says why), a profile of the library is replaced by neither. Which profile each file
-    // is, and so what the import keeps, is then the same whatever order the files are read in, and no profile with a
-    // UUID is lost to a namesake.
-    let mut with_uuid: Vec<(String, String, String)> = s
-        .lut_profiles
-        .iter()
-        .filter_map(|p| p.look.as_ref().map(|i| (p.name.clone(), p.group.clone(), i.uuid.clone())))
-        .chain(looks.iter().map(|l| (l.name.clone(), l.group.clone(), l.info.uuid.clone())))
-        .filter(|x| !x.2.is_empty())
-        .collect();
-    with_uuid.sort_unstable();
-    with_uuid.dedup();
-    let uuids_named =
-        |name: &str, group: &str| -> Vec<&str> { with_uuid.iter().filter(|x| x.0 == name && x.1 == group).map(|x| x.2.as_str()).collect() };
-    // each file with the profile it replaces: the one with its UUID, else its namesake without one (that isn't
-    // another UUID's namesake too); for a file without a UUID, its namesake with the UUID first
-    let mut looks_with_target: Vec<(LookFile, Option<usize>)> = Vec::new();
-    for l in looks {
-        let uuid = |p: &LutProfile| p.look.as_ref().map(|i| i.uuid.clone()).unwrap_or_default();
-        let target = if l.info.uuid.is_empty() {
-            let named = uuids_named(&l.name, &l.group);
-            if named.len() > 1 {
-                out.skipped.push(json!([
-                    l.file,
-                    format!("not imported: {} profiles with different UUIDs ({}) have its name and group", named.len(), named.join(", "))
-                ]));
-                continue;
-            }
-            s.lut_profiles.iter().position(|p| same(p, &l) && !uuid(p).is_empty()).or_else(|| s.lut_profiles.iter().position(|p| same(p, &l)))
-        } else {
-            s.lut_profiles
-                .iter()
-                .position(|p| uuid(p) == l.info.uuid && p.look.is_some())
-                .or_else(|| s.lut_profiles.iter().position(|p| same(p, &l) && uuid(p).is_empty() && uuids_named(&p.name, &p.group).len() <= 1))
-        };
-        looks_with_target.push((l, target));
-    }
+    let (looks_with_target, left_out) = with_targets(looks, &s.lut_profiles);
+    out.skipped.extend(left_out);
     // two files that replace the same profile keep the last, as two versions of one profile in a batch do: one
     // replacement, and the earlier file's row says which file replaced it
     let (looks, skipped) = last_of_each(looks_with_target, &s.lut_profiles);
     out.skipped.extend(skipped);
     let mut changed = false;
+    let mut provisional_ids = std::collections::HashSet::new();
     for (l, target) in looks {
-        let (mut p, existing) = match target.and_then(|i| s.lut_profiles.get(i)) {
+        let before = target.and_then(|i| s.lut_profiles.get(i)).cloned();
+        let (mut p, existing) = match &before {
             Some(old) => {
                 let mut p = old.clone();
                 p.name = l.name.clone();
@@ -531,13 +583,20 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                 }
             }
         }
-        out.rows.push(row(&p, existing, &l.unmapped));
+        // what the profile is (its name, group, settings and flags) changed, or what it renders with
+        let described = before.as_ref().is_some_and(|b| (&b.name, &b.group, &b.look) != (&p.name, &p.group, &p.look));
         if dry {
-            out.provisional.retain(|q| q.id != p.id);
+            out.rows.push(row(&p, existing, described, &l.unmapped));
+            if !provisional_ids.insert(p.id.clone()) {
+                out.provisional.retain(|q| q.id != p.id);
+            }
             out.provisional.push(p);
             continue;
         }
+        let rendered = s.media.imported_profiles.fingerprint(&p.id);
         p.publish(&mut s.media.imported_profiles, None, l.table);
+        let renders_otherwise = rendered != s.media.imported_profiles.fingerprint(&p.id);
+        out.rows.push(row(&p, existing, described || renders_otherwise, &l.unmapped));
         changed = true;
         match target.and_then(|i| s.lut_profiles.get_mut(i)) {
             Some(slot) => *slot = p,
@@ -545,9 +604,10 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         }
     }
     if changed {
-        s.save_prefs()?;
-        // presets that name these profiles use them now
+        // presets that name these profiles use them now, whether or not the list can be saved: the profiles are this
+        // session's either way (a failed save is the command's error, and the list is saved again with the next change)
         crate::profile_refs::refresh(s);
+        s.save_prefs()?;
     }
     Ok(out)
 }

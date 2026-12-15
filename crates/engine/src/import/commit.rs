@@ -451,6 +451,9 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 }
                 report.imported.push(id.0);
                 report.kept_own_profile += usize::from(kept_own_profile);
+                if kept_own_profile {
+                    report.kept_own_profile_photos.insert(id.0);
+                }
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
                 p.local = opts.local;
                 if opts.local {

@@ -418,18 +418,24 @@ impl LightcraftApp {
         }
         // an edit carried to photos (Sync, Paste, Auto Sync, a preset) that some of them couldn't take whole: their
         // profile is made for another camera, so they kept their own. Said, not passed over as a full success
-        if let Some(text) = r.as_ref().ok().and_then(|v| kept_own_profile_text(kept_own_profile_count(v))) {
+        let kept_profile = r.as_ref().ok().and_then(|v| kept_own_profile_text(kept_own_profile_count(v)));
+        if let Some(text) = &kept_profile {
             let now = self.tick_now();
-            self.ui.toast = Some((text, now + TOAST_SECONDS, None));
+            self.ui.toast = Some((text.clone(), now + TOAST_SECONDS, None));
         }
-        // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
+        // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged (after the
+        // kept profiles when the same command kept both: one toast with both notices, neither replacing the other)
         let kept = r.as_ref().ok().and_then(|v| v.get("autoWbKept")).and_then(Value::as_array).map_or(0, Vec::len);
         if kept > 0 {
             let message =
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
             let until = self.tick_now() + TOAST_SECONDS;
             self.ui.kept_wb_toast = Some((message.clone(), until));
-            self.ui.toast = Some((message, until, None));
+            let shown = match &kept_profile {
+                Some(profile) => format!("{profile}. {message}"),
+                None => message,
+            };
+            self.ui.toast = Some((shown, until, None));
         }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared

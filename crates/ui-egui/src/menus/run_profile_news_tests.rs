@@ -79,3 +79,15 @@ fn each_note_stays_with_its_category() {
     assert!(told[0].contains("Point colors") && !told[0].contains("Test Cam X1"), "{told:?}");
     assert!(told[1].contains("Test Cam X1") && !told[1].contains("Point colors"), "{told:?}");
 }
+
+/// A profile imported again from a new version of its file (`updated`) is said as updated, never as "already
+/// imported" (which is for the same file again); each clause counts its own profiles.
+#[test]
+fn an_updated_profile_is_not_already_imported() {
+    let told = parts(&[json!({"id": "lut:a", "existing": true, "updated": true}), json!({"id": "lut:b", "existing": true})]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    let same = parts(&[json!({"id": "lut:b", "existing": true})]);
+    assert_eq!(told[1], same[0], "the same file again: {told:?}");
+    assert_ne!(told[0], same[0], "a new version is said apart: {told:?}");
+    assert!(told[0].contains("Updated 1 profile"), "{told:?}");
+}

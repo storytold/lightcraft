@@ -296,7 +296,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: self.media.with_profiles_for(&p, source_info(&p)),
+            info: self.media.with_profile_for(&p, &settings.profile.id, source_info(&p)),
             settings,
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ self.denoise.texture_epoch(denoise_salt),

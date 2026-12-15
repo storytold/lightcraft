@@ -2483,16 +2483,24 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// What an import says about the profiles it imported (`rows`: `{existing?, colorTable?, tableError?,
-/// curveAssumed?, cameraModel?, unmapped?}` each, see [`profile_row_note`]): how many are new, how many were there already (updated from their file), and for
-/// each of the two what of them can't be used — their colour table (and why), the
+/// What an import says about the profiles it imported (`rows`: `{existing?, updated?, colorTable?, tableError?,
+/// curveAssumed?, cameraModel?, unmapped?}` each, see [`profile_row_note`]): how many are new, how many were updated by
+/// a new version of their file, how many were there already (the same file again), and for
+/// each what of them can't be used — their colour table (and why), the
 /// camera they are made for — and the settings they don't carry over. Each clause speaks of its own profiles only.
 fn profile_news(rows: &[Value], news: &mut ImportNews) {
     let (old, new): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|i| i["existing"] == true);
+    // a profile imported before that the file changed (a new version) is not "already imported": it is said apart
+    let (updated, old): (Vec<&Value>, Vec<&Value>) = old.into_iter().partition(|i| i["updated"] == true);
     if !new.is_empty() {
         let n = new.len();
         let head = crate::i18n::tr_format!("Imported {profiles} profile{} (Profile browser → their groups)", crate::i18n::plural_s(n), profiles = n);
         news.parts.push(head + &profile_notes(&new));
+    }
+    if !updated.is_empty() {
+        let n = updated.len();
+        let head = crate::i18n::tr_format!("Updated {updated} profile{} from a new version of its file", crate::i18n::plural_s(n), updated = n);
+        news.parts.push(head + &profile_notes(&updated));
     }
     if !old.is_empty() {
         let n = old.len();

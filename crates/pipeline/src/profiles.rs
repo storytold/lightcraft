@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use lightcraft_develop::controls::{self, Section};
-use lightcraft_develop::{DevelopSettings, Treatment, VignetteStyle};
+use lightcraft_develop::{DevelopSettings, ToneCurve, Treatment, VignetteStyle};
 use lightcraft_geom::Point;
 
 pub use craft_develop::profiles::LOOK_IDS;
@@ -46,8 +46,11 @@ fn look_section(c: &controls::ControlSpec) -> bool {
         && !matches!(c.section, Section::Optics | Section::Geometry | Section::Profile | Section::PointColor | Section::RedEye | Section::LensBlur)
 }
 
+/// Whether point curve `c` changes nothing: the renderer's own test ([`ToneCurve::point_curve_is_identity`]), so a
+/// curve the render treats as the identity (any number of points on the diagonal) is one here too, both for the look's
+/// curves and for the photo's own, which a look's curve replaces only when it is the identity.
 fn identity(c: &[Point]) -> bool {
-    c.is_empty() || (c.len() == 2 && c.iter().all(|p| (p.x - p.y).abs() < 1e-9))
+    ToneCurve::point_curve_is_identity(c)
 }
 
 impl Look {
@@ -100,6 +103,12 @@ impl Look {
             .filter_map(|(id, d)| controls::CONTROLS.iter().find(|c| c.id == id.as_str() && look_section(c)).map(|c| (c.id, *d)))
             .collect();
         Look { deltas, bw: p.bw, curves: p.curves, vignette_style: p.vignette_style, supports_amount: p.supports_amount }
+    }
+
+    /// Whether the look changes a render at profile Amount `amount` (0–200 %): it has something to apply, and the
+    /// Amount applies it ([`effective`]: a look without an Amount applies fully at any).
+    pub fn applies_at(&self, amount: f64) -> bool {
+        !self.is_empty() && (!self.supports_amount || (amount / 100.0).clamp(0.0, 2.0) > 0.0)
     }
 
     /// Whether the look changes anything.
@@ -222,6 +231,16 @@ mod tests {
             let y = e.curve.master.first().map(|p| p.y);
             assert!(y.zip(y0).map_or(y0.is_none() && identity(&e.curve.master), |(a, b)| (a - b).abs() < 1e-9), "{amount}: {y:?}");
         }
+        // a photo curve of three points on the diagonal is the identity to the renderer, and so to the look: the look's
+        // curve applies (before, only two points counted, and the photo's do-nothing curve kept the look's off)
+        s.profile.amount = 100.0;
+        s.curve.master = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.5), Point::new(1.0, 1.0)];
+        assert_eq!(effective(&s, &with).curve.master.first().map(|p| p.y), Some(0.1), "the look's curve applies");
+        s.curve.master.clear();
+        // and a look whose curve is three points on the diagonal has no curve of its own
+        let mut flat = l.clone();
+        flat.curve.master = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.5), Point::new(1.0, 1.0)];
+        assert_eq!(Look::new(&flat, true).curves[0], None);
         // a look without Amount applies fully
         let fixed = info(Look::new(&l, false));
         s.profile.amount = 0.0;

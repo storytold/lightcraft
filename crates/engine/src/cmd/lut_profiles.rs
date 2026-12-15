@@ -612,9 +612,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let (cameras, camera_failed) = super::dcp_profiles::import_files(s, &paths)?;
     imported.extend(cameras);
     failed.extend(camera_failed);
-    s.save_prefs()?;
-    // presets that name these profiles use them now
+    // presets that name these profiles use them now, also when the list can't be saved (the profiles are this
+    // session's either way; the failed save is the command's error)
     crate::profile_refs::refresh(s);
+    s.save_prefs()?;
     Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
 }
 
@@ -625,7 +626,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Profiles",
             [],
             None,
-            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount and whose colour table, when they have one, applies too (a row has colorTable: supported | notSupported | missing, and a note when it can't be used); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed, skipped: [[file, \"replaced by <file>\" | \"not imported: …\"]]} (existing: true when that profile was already imported and nothing was added; skipped: profile XMP files a later file of the batch stands in for, the same profile, the last one read wins; or one without a UUID that two profiles with different UUIDs share a name and group with; or one whose profile's versions replace different profiles of the library, none with its UUID)",
+            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount and whose colour table, when they have one, applies too (a row has colorTable: supported | notSupported | missing, and a note when it can't be used); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed, skipped: [[file, \"replaced by <file>\" | \"not imported: …\"]]} (existing: true when that profile was already imported and nothing was added; updated: true beside it when the file is a new version of a profile read from XMP that changes what it is or renders with; skipped: profile XMP files a later file of the batch stands in for, the same profile, the last one read wins; or one without a UUID that two profiles with different UUIDs share a name and group with; or one whose profile's versions replace different profiles of the library, none with its UUID)",
             always,
             import
         ),
@@ -642,8 +643,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let _ = std::fs::remove_file(&gone.file);
             }
             s.media.imported_profiles.remove(&id);
-            s.save_prefs()?;
+            // (presets stop naming it before the save, which may fail: it is gone from the session either way)
             crate::profile_refs::refresh(s);
+            s.save_prefs()?;
             Ok(json!({"deleted": id}))
         }),
     ]

@@ -688,7 +688,7 @@ impl Session {
         }
         let fitted = lightcraft_develop::apply_partial(current, &without_profile(partial), 1.0);
         if kept_own_profile(&current.profile, &asked.profile, &fitted.profile) {
-            self.kept_own_profile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.note_kept_own_profile(photo);
         }
         fitted
     }
@@ -703,8 +703,8 @@ impl Session {
         let p = self.lut_profiles.iter().find(|x| x.id == id)?;
         let model = p.camera_model().unwrap_or_default();
         let camera = self.catalog.photo(photo).map(|ph| ph.meta.camera.clone()).unwrap_or_default();
-        let from = if camera.trim().is_empty() { "a camera that isn't recorded".to_string() } else { camera };
-        Some(format!("profile “{}” is made for the {model} only; this photo is from {from}", p.name))
+        // (a photo whose camera isn't recorded fits every profile: this one's camera is another)
+        Some(format!("profile “{}” is made for the {model} only; this photo is from {camera}", p.name))
     }
 
     /// [`Self::imported_profiles`] as the profile menu and browser offer them for the active photo: without those

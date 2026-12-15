@@ -1411,8 +1411,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
         // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
         let mut offline = false;
-        // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`)
-        let mut kept = false;
+        // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`. A photo this
+        // import's file step made starts from what that step gave it: its default preset or sidecar may have named a
+        // profile made for another camera, which the steps below keep unless the catalogue gives it another)
+        let from_file_step = existing_id.is_some_and(|id| files.kept_own_profile_photos.contains(&id.0));
+        let mut kept = from_file_step;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
                 in_trash.insert(id.id);
@@ -1568,8 +1571,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
         if keep_develop {
             (p.develop, p.edited) = previous_develop;
-            // (nothing was carried onto the record's own settings)
-            kept = false;
+            // (nothing was carried onto the record's own settings: what it has is what it had, the file step's for a
+            // photo that step made)
+            kept = from_file_step;
         }
         kept_own_profile += usize::from(kept);
         s.pin_import_denoisers(&mut p, &mut default_denoiser);

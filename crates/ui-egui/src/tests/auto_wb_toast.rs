@@ -118,3 +118,31 @@ fn ui_set_keeps_the_kept_warning() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.kept_wb_toast, kept);
 }
+
+/// One command whose result has both notices (`keptOwnProfile` and `autoWbKept`): the toast says both. Before, the
+/// Auto white balance notice replaced the kept-profile one.
+#[test]
+fn a_kept_profile_and_a_kept_auto_white_balance_are_both_toasted() {
+    let mut s = unreadable_with_preset();
+    let mut p = (**s.catalog.photo(PhotoId(1)).unwrap()).clone();
+    p.meta.camera = "Testmaker Synthetic X2".into();
+    s.catalog.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(p.meta) }).unwrap();
+    s.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:toast-both-s1".into(),
+        name: "Toast Both S1".into(),
+        group: "Toast Both".into(),
+        file: String::new(),
+        look: Some(lightcraft_engine::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+    });
+    let mut preset = s.presets.iter().find(|p| p.id == "user.convert").unwrap().clone();
+    (preset.id, preset.name) = ("user.convert-s1".into(), "Convert S1".into());
+    preset.settings = json!({"negative": {"enabled": true}, "profile": {"id": "lut:toast-both-s1", "amount": 80}});
+    s.presets.push(preset);
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.step();
+    h.app.ui.toast = None;
+    let r = h.app.run("preset.apply", json!({"id": "user.convert-s1", "ids": [1]})).unwrap();
+    assert_eq!((r["keptOwnProfile"].clone(), r["autoWbKept"].clone()), (json!(1), json!([1])), "{r}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("kept its own profile") && toast.contains("Auto white balance kept on 1 photo"), "both notices: {toast}");
+}
