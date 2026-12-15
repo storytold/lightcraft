@@ -52,6 +52,26 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     }
 }
 
+/// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
+/// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
+/// the photos that could not be measured are returned with the reason.
+fn paste_ops(s: &mut Session, ids: &[PhotoId], partial: &Value, label: &str) -> (Vec<Op>, Vec<(PhotoId, String)>) {
+    let mut items: Vec<(PhotoId, DevelopSettings)> =
+        ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, lightcraft_develop::apply_partial(&d, partial, 1.0)))).collect();
+    let failed = super::negative::measure_unmeasured(s, &mut items, partial);
+    let ops = items.into_iter().filter_map(|(id, d)| s.develop_op(id, d, label)).collect();
+    (ops, failed)
+}
+
+/// `{changed}` with the photos that could not be measured, when there are some.
+fn pasted(changed: usize, failed: &[(PhotoId, String)]) -> Value {
+    let mut out = json!({"changed": changed});
+    if !failed.is_empty() {
+        out["notMeasured"] = super::negative::not_measured_json(failed);
+    }
+    out
+}
+
 /// The leaves of `a` that differ from `b` (same shape), as a partial JSON object: `None` when they
 /// are equal. Used to store only what a batch-edit recipe names, so applying the saved preset
 /// later never overrides the settings the recipe doesn't name.
@@ -1375,17 +1395,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let ops = ids
-                    .iter()
-                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
-                    .collect::<Vec<_>>();
+                let (ops, failed) = paste_ops(s, &ids, &partial, "Paste from Previous");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
                     s.commit("Paste from Previous", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n, "from": prev.0}))
+                let mut out = pasted(n, &failed);
+                out["from"] = json!(prev.0);
+                Ok(out)
             }
         ),
         cmd!(
@@ -1393,7 +1411,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)}",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}]} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed)",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1405,17 +1423,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                let ops = ids
-                    .iter()
-                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
-                    .collect::<Vec<_>>();
+                let (ops, failed) = paste_ops(s, &ids, &clip, "Paste Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
                     s.commit("Paste Settings", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n}))
+                Ok(pasted(n, &failed))
             }
         ),
         cmd!(
@@ -1423,7 +1437,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sync Settings",
             [],
             None,
-            "{groups?} — copy the active photo's settings to all selected photos",
+            "{groups?} — copy the active photo's settings to all selected photos → {changed, notMeasured?: [{id, reason}]} (as develop.paste)",
             has_selection,
             |s, p| {
                 let c = "develop.sync";
@@ -1431,21 +1445,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
-                let ops = s
-                    .selection
-                    .ids
-                    .clone()
-                    .into_iter()
-                    .filter(|x| *x != id)
-                    .filter_map(|x| s.develop_of(x).map(|d| (x, d)))
-                    .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
-                    .collect::<Vec<_>>();
+                let ids: Vec<PhotoId> = s.selection.ids.clone().into_iter().filter(|x| *x != id).collect();
+                let (ops, failed) = paste_ops(s, &ids, &partial, "Sync Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
                     s.commit("Sync Settings", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n}))
+                Ok(pasted(n, &failed))
             }
         ),
         cmd!(

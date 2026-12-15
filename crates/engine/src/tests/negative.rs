@@ -1678,3 +1678,232 @@ fn a_border_only_edit_measures_again() {
     assert_eq!(negative(&s).measured, Some(wide));
     assert_ne!(Some(wide), Some(old));
 }
+
+// ---- converting and measuring a selection
+
+const BASE: [f32; 3] = [0.6, 0.35, 0.15];
+
+/// The scan of a gray patch every frame of a synthetic roll has in its middle: the same film, the same light.
+fn patch() -> [f32; 3] {
+    let e = (0.5f32 * lightcraft_pipeline::negative::film::RANGE_STOPS).exp2();
+    BASE.map(|b| lightcraft_pipeline::negative::film::film::transmittance(e, b))
+}
+
+/// A frame of a roll: a ramp of scene exposures across the width, `off` stops brighter in the scene than the first
+/// frame's, with the common gray patch in the middle.
+fn roll_frame(off: f32) -> lightcraft_raster::Rgb32f {
+    let (w, h) = (96usize, 64usize);
+    let p = patch();
+    lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+        if x.abs_diff(w / 2) < 6 && y.abs_diff(h / 2) < 6 {
+            return p;
+        }
+        let e = (x as f32 / (w - 1) as f32 * lightcraft_pipeline::negative::film::RANGE_STOPS + off).exp2();
+        BASE.map(|b| lightcraft_pipeline::negative::film::film::transmittance(e, b))
+    })
+}
+
+/// A demo session whose first photos have the scans `frames`; their ids.
+fn roll(frames: Vec<lightcraft_raster::Rgb32f>) -> (Session, Vec<u64>) {
+    use crate::media::SourceLevel;
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().map(|p| p.0).take(frames.len()).collect();
+    assert_eq!(ids.len(), frames.len(), "the demo has enough photos");
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    for (id, img) in ids.iter().zip(frames) {
+        let img = std::sync::Arc::new(img);
+        s.media.insert_with_info(crate::PhotoId(*id), SourceLevel::Thumb, img.clone(), info.clone());
+        s.media.insert_with_info(crate::PhotoId(*id), SourceLevel::Preview, img, info.clone());
+    }
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    (s, ids)
+}
+
+fn negative_of(s: &Session, id: u64) -> lightcraft_develop::Negative {
+    s.develop_of(crate::PhotoId(id)).unwrap().negative.clone()
+}
+
+fn measured(s: &Session, id: u64) -> lightcraft_develop::NegativeMeasurement {
+    negative_of(s, id).measured.expect("a measurement")
+}
+
+#[test]
+fn a_selection_converts_with_each_frames_own_measurement_in_one_undo_step() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5), roll_frame(-1.5)]);
+    // what each frame measures when it is converted alone
+    let alone: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            s.execute("library.select", &json!({"ids": [id], "active": id})).unwrap();
+            s.execute("develop.negative", &json!({})).unwrap();
+            let m = measured(&s, *id);
+            s.execute("edit.undo", &json!({})).unwrap();
+            m
+        })
+        .collect();
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    let r = s.execute("develop.negative", &json!({"photos": ids, "preset": "Portra 400"})).unwrap();
+    assert_eq!(r["photos"].as_array().map(Vec::len), Some(3), "{r}");
+    assert!(r.get("notMeasured").is_none(), "{r}");
+    for (id, own) in ids.iter().zip(&alone) {
+        let n = negative_of(&s, *id);
+        assert!(n.enabled && n.preset == "Portra 400", "{n:?}");
+        assert_eq!(n.measured.as_ref(), Some(own), "frame {id} is measured on its own scan");
+    }
+    assert!(alone[0] != alone[1] && alone[1] != alone[2], "the scans measure differently");
+    // one step takes back all three
+    s.execute("edit.undo", &json!({})).unwrap();
+    for id in &ids {
+        assert_eq!(negative_of(&s, *id), lightcraft_develop::Negative::default());
+    }
+}
+
+#[test]
+fn a_flat_frame_in_the_selection_is_listed_and_still_converts() {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![roll_frame(0.0), flat, roll_frame(1.0)]);
+    let r = s.execute("develop.negative", &json!({"photos": ids})).unwrap();
+    let listed: Vec<u64> = r["notMeasured"].as_array().unwrap().iter().map(|e| e["id"].as_u64().unwrap()).collect();
+    assert_eq!(listed, [ids[1]], "{r}");
+    assert!(r["notMeasured"][0]["reason"].as_str().is_some_and(|w| !w.is_empty()), "{r}");
+    let n = negative_of(&s, ids[1]);
+    assert!(n.enabled && n.measured.is_none(), "{n:?}");
+    assert!(negative_of(&s, ids[0]).measured.is_some() && negative_of(&s, ids[2]).measured.is_some());
+    // a stated measurement that fails is an error and changes nothing, as for one photo
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.execute("develop.negative", &json!({"photos": ids, "measure": true})).is_err());
+    assert!(!negative_of(&s, ids[0]).enabled, "nothing changed");
+}
+
+#[test]
+fn one_photo_in_photos_keeps_the_single_photo_result() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0)]);
+    let r = s.execute("develop.negative", &json!({"photos": [ids[1]]})).unwrap();
+    assert!(r.get("photos").is_none() && r["enabled"] == true, "{r}");
+    assert!(negative_of(&s, ids[1]).enabled && !negative_of(&s, ids[0]).enabled);
+    assert!(s.execute("develop.negative", &json!({"photos": []})).is_err());
+    assert!(s.execute("develop.negative", &json!({"photos": [999_999_999]})).is_err());
+    assert!(s.execute("develop.negative", &json!({"photos": "all"})).is_err());
+}
+
+/// A frame converted and then given a conversion with `exposure` from frame `from`, copied as `groups`.
+fn copy_from(s: &mut Session, from: u64, groups: serde_json::Value) {
+    s.execute("library.select", &json!({"ids": [from], "active": from})).unwrap();
+    s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    s.execute("develop.set", &json!({"control": "negative.exposure", "value": 1.5})).unwrap();
+    s.execute("develop.copy", &json!({"groups": groups})).unwrap();
+}
+
+#[test]
+fn pasting_the_conversion_without_the_measurement_keeps_each_frames_own() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5), roll_frame(-1.5)]);
+    // the target has its own measurement and another preset
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.negative", &json!({"preset": "Portra 400"})).unwrap();
+    let own = measured(&s, ids[1]);
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    assert_ne!(measured(&s, ids[0]), own);
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    let r = s.execute("develop.paste", &json!({})).unwrap();
+    assert!(r.get("notMeasured").is_none(), "{r}");
+    let n = negative_of(&s, ids[1]);
+    assert_eq!((n.preset.as_str(), n.exposure), ("Gold 200", 1.5), "the conversion came over");
+    assert_eq!(n.measured, Some(own), "the measurement stayed");
+    // a target with no measurement is measured on its own scan
+    s.execute("library.select", &json!({"ids": [ids[2]], "active": ids[2]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let n = negative_of(&s, ids[2]);
+    assert!(n.enabled && n.preset == "Gold 200", "{n:?}");
+    let m = n.measured.expect("measured when pasted");
+    assert!(m != measured(&s, ids[0]) && m != measured(&s, ids[1]), "on its own scan, not the source's");
+}
+
+#[test]
+fn a_pasted_conversion_that_cannot_be_measured_is_listed_and_still_converts() {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![roll_frame(0.0), flat]);
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    let r = s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(r["notMeasured"][0]["id"], json!(ids[1]), "{r}");
+    let n = negative_of(&s, ids[1]);
+    assert!(n.enabled && n.measured.is_none(), "{n:?}");
+}
+
+#[test]
+fn a_saved_selection_naming_the_old_group_still_carries_both() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.negative", &json!({"preset": "Portra 400"})).unwrap();
+    copy_from(&mut s, ids[0], json!(["negative"]));
+    let r = s.execute("develop.copy", &json!({"groups": ["negative"]})).unwrap();
+    assert_eq!(r["groups"], json!(["convertNegative", "negativeMeasurement"]), "{r}");
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let (from, to) = (negative_of(&s, ids[0]), negative_of(&s, ids[1]));
+    assert_eq!((to.preset.as_str(), &to.measured), ("Gold 200", &from.measured), "the measurement came with the conversion");
+}
+
+#[test]
+fn a_roll_measurement_lies_between_the_frames_and_is_the_same_on_each() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5), roll_frame(-1.5)]);
+    s.execute("develop.negative", &json!({"photos": ids})).unwrap();
+    let own: Vec<_> = ids.iter().map(|id| measured(&s, *id)).collect();
+    let r = s.execute("develop.negativeRoll", &json!({})).unwrap();
+    assert_eq!(r["measured"], json!(ids), "{r}");
+    assert_eq!(r["skipped"], json!([]), "{r}");
+    let m = measured(&s, ids[0]);
+    assert!(ids.iter().all(|id| measured(&s, *id) == m), "one measurement on every frame");
+    for ch in 0..3 {
+        let span = |f: fn(&lightcraft_develop::NegativeMeasurement) -> [f64; 3]| {
+            let v: Vec<f64> = own.iter().map(|o| f(o)[ch]).collect();
+            (v.iter().cloned().fold(f64::INFINITY, f64::min), v.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
+        };
+        let (lo, hi) = span(|m| m.black);
+        assert!(m.black[ch] >= lo && m.black[ch] <= hi, "black {ch}: {} not in {lo}..{hi}", m.black[ch]);
+        let (lo, hi) = span(|m| m.white);
+        assert!(m.white[ch] >= lo && m.white[ch] <= hi, "white {ch}: {} not in {lo}..{hi}", m.white[ch]);
+    }
+    assert!(own.iter().all(|o| *o != m));
+    // one undo step gives each frame its own back
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (id, o) in ids.iter().zip(&own) {
+        assert_eq!(&measured(&s, *id), o);
+    }
+}
+
+#[test]
+fn a_roll_skips_a_frame_with_no_pixels_and_fails_when_none_contribute() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0), roll_frame(-1.0)]);
+    // a crop narrower than a pixel of the scan has nothing to measure
+    s.execute("library.select", &json!({"ids": [ids[2]], "active": ids[2]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"crop": {"geometry": {"rect": {"x0": 0.5, "y0": 0.0, "x1": 0.5001, "y1": 1.0}}}}})).unwrap();
+    let r = s.execute("develop.negativeRoll", &json!({"photos": ids})).unwrap();
+    assert_eq!(r["measured"], json!([ids[0], ids[1]]), "{r}");
+    assert_eq!(r["skipped"][0]["id"], json!(ids[2]), "{r}");
+    assert!(negative_of(&s, ids[2]).measured.is_none(), "a skipped frame is left as it was");
+    assert!(negative_of(&s, ids[0]).measured.is_some());
+    assert!(s.execute("develop.negativeRoll", &json!({"photos": [ids[2]]})).is_err());
+}
+
+/// The positive of the roll's common gray patch in frame `id`, as its stored conversion renders it.
+fn patch_positive(s: &Session, id: u64) -> [f32; 3] {
+    lightcraft_pipeline::negative::pixel_converter(&s.develop_of(crate::PhotoId(id)).unwrap())(patch())
+}
+
+#[test]
+fn frames_of_a_roll_render_a_shared_patch_closer_with_the_roll_measurement() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(2.0), roll_frame(-2.0)]);
+    s.execute("develop.negative", &json!({"photos": ids})).unwrap();
+    let spread = |s: &Session| {
+        let v: Vec<[f32; 3]> = ids.iter().map(|id| patch_positive(s, *id)).collect();
+        (0..3)
+            .map(|ch| v.iter().map(|p| p[ch]).fold(f32::NEG_INFINITY, f32::max) - v.iter().map(|p| p[ch]).fold(f32::INFINITY, f32::min))
+            .sum::<f32>()
+    };
+    let own = spread(&s);
+    s.execute("develop.negativeRoll", &json!({})).unwrap();
+    let pooled = spread(&s);
+    assert!(own > 0.05, "each frame's own levels move the patch: {own}");
+    assert!(pooled < own * 0.1, "the roll's levels keep it where it was: {pooled} against {own}");
+}

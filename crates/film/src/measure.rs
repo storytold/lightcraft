@@ -83,16 +83,11 @@ pub fn measure_pooled(frames: &[Frame], o: &MeasureOptions) -> Result<Measuremen
 
 /// The samples of the frames of a roll added so far, for a host that reads one frame at a time
 /// ([`measure_pooled`] is the same for frames already in memory).
+#[derive(Default)]
 pub struct Pool {
     // The histogram is binned on the sRGB-encoded values, which spread the dense end (the
     // highlights, near 0 in linear light) over many more bins than a linear scale would.
     hist: ValueHistogram,
-}
-
-impl Default for Pool {
-    fn default() -> Self {
-        Self { hist: ValueHistogram::new() }
-    }
 }
 
 impl Pool {
