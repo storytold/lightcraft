@@ -53,26 +53,48 @@ impl Measurement {
     }
 }
 
-/// Measures a `w × h` scan of linear samples (row-major, 0..1 per channel).
+/// One frame of a roll: a `w × h` scan of linear samples (row-major, 0..1 per channel) and the fraction of
+/// each of its edges the measurement leaves out (0..0.45).
+#[derive(Clone, Copy, Debug)]
+pub struct Frame<'a> {
+    pub pixels: &'a [[f32; 3]],
+    pub w: usize,
+    pub h: usize,
+    pub border: f32,
+}
+
+/// Measures a `w × h` scan of linear samples (row-major, 0..1 per channel); `o.border` is left out.
 pub fn measure(pixels: &[[f32; 3]], w: usize, h: usize, o: &MeasureOptions) -> Result<Measurement, String> {
-    if pixels.len() < w.saturating_mul(h) {
-        return Err("the image is smaller than its size says".into());
-    }
-    let border = if o.border.is_finite() { o.border.clamp(0.0, 0.45) } else { 0.0 };
-    let (bx, by) = ((w as f32 * border) as usize, (h as f32 * border) as usize);
-    let (x0, x1, y0, y1) = (bx, w.saturating_sub(bx), by, h.saturating_sub(by));
-    if x1 <= x0 || y1 <= y0 {
-        return Err("the border leaves no pixels to measure".into());
-    }
-    let area = (x1 - x0).saturating_mul(y1 - y0);
-    let step = (libm::ceil(libm::sqrt(area as f64 / o.max_samples.max(1) as f64)) as usize).max(1);
+    measure_pooled(&[Frame { pixels, w, h, border: o.border }], o)
+}
+
+/// Measures several frames together: each is sampled on its own (inside its own `border`, at most
+/// `o.max_samples` pixels on a regular grid), and the samples of all of them make one histogram per channel, so
+/// the black and white points and the balance are the roll's. One frame gives the same measurement as
+/// [`measure`]. `o.border` is not read: each frame has its own. A frame with no samples (its border leaves no
+/// pixels) is an error, as in [`measure`].
+pub fn measure_pooled(frames: &[Frame], o: &MeasureOptions) -> Result<Measurement, String> {
     // The histogram is binned on the sRGB-encoded values, which spread the dense end (the
     // highlights, near 0 in linear light) over many more bins than a linear scale would.
     let mut hist = ValueHistogram::new();
-    for y in (y0..y1).step_by(step) {
-        for x in (x0..x1).step_by(step) {
-            if let Some(p) = pixels.get(y * w + x) {
-                hist.push(Encoding::Srgb.encode3(*p));
+    for f in frames {
+        let (w, h) = (f.w, f.h);
+        if f.pixels.len() < w.saturating_mul(h) {
+            return Err("the image is smaller than its size says".into());
+        }
+        let border = if f.border.is_finite() { f.border.clamp(0.0, 0.45) } else { 0.0 };
+        let (bx, by) = ((w as f32 * border) as usize, (h as f32 * border) as usize);
+        let (x0, x1, y0, y1) = (bx, w.saturating_sub(bx), by, h.saturating_sub(by));
+        if x1 <= x0 || y1 <= y0 {
+            return Err("the border leaves no pixels to measure".into());
+        }
+        let area = (x1 - x0).saturating_mul(y1 - y0);
+        let step = (libm::ceil(libm::sqrt(area as f64 / o.max_samples.max(1) as f64)) as usize).max(1);
+        for y in (y0..y1).step_by(step) {
+            for x in (x0..x1).step_by(step) {
+                if let Some(p) = f.pixels.get(y * w + x) {
+                    hist.push(Encoding::Srgb.encode3(*p));
+                }
             }
         }
     }
@@ -156,6 +178,32 @@ mod tests {
         let picked = m.analysis(Some(BASE)).unwrap();
         assert_eq!(picked.base, BASE);
         assert_eq!(picked.black, [1.0; 3]);
+    }
+
+    /// Pooling one frame is measuring it, and two frames of different exposure measure between their own.
+    #[test]
+    fn a_pooled_measurement_of_one_frame_is_its_own_and_two_frames_lie_between() {
+        let (w, h) = (300, 200);
+        let o = MeasureOptions { border: 0.12, ..MeasureOptions::default() };
+        let px = scan(w, h);
+        let alone = measure(&px, w, h, &o).unwrap();
+        fn frame(pixels: &[[f32; 3]], w: usize, h: usize, border: f32) -> Frame<'_> {
+            Frame { pixels, w, h, border }
+        }
+        let frame = |pixels| frame(pixels, w, h, o.border);
+        assert_eq!(measure_pooled(&[frame(&px)], &o).unwrap(), alone);
+        // a frame exposed one stop denser: its values are scaled toward the white point
+        let dense: Vec<[f32; 3]> = px.iter().map(|p| p.map(|v| v * 0.5)).collect();
+        let (a, b) = (measure(&dense, w, h, &o).unwrap(), alone);
+        let pooled = measure_pooled(&[frame(&px), frame(&dense)], &o).unwrap();
+        for ch in 0..3 {
+            let (lo, hi) = (a.white[ch].min(b.white[ch]), a.white[ch].max(b.white[ch]));
+            assert!(pooled.white[ch] >= lo * 0.999 && pooled.white[ch] <= hi * 1.001, "white {ch}: {pooled:?} {a:?} {b:?}");
+            let (lo, hi) = (a.black[ch].min(b.black[ch]), a.black[ch].max(b.black[ch]));
+            assert!(pooled.black[ch] >= lo * 0.999 && pooled.black[ch] <= hi * 1.001, "black {ch}: {pooled:?} {a:?} {b:?}");
+        }
+        // a frame with no pixels fails the roll
+        assert!(measure_pooled(&[frame(&px), Frame { border: 0.1, w: 0, h: 0, pixels: &[] }], &o).is_err());
     }
 
     #[test]

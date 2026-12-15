@@ -236,28 +236,42 @@ pub fn scan_colour_mean(pixels: &[[f32; 3]]) -> [f64; 3] {
 /// `border` is 0 to 0.45 (the film model's limit); anything else, including not a number, is an
 /// error.
 pub fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasurement, String> {
+    measure_pooled(&[(src, border)], neutral)
+}
+
+/// One measurement of several frames of a roll, each `(scan, border)` read inside its own border
+/// ([`lightcraft_film::measure::measure_pooled`]). One frame gives [`measure`].
+pub fn measure_pooled(frames: &[(&Rgb32f, f64)], neutral: bool) -> Result<NegativeMeasurement, String> {
     use rayon::prelude::*;
-    if !border.is_finite() || !(0.0..=0.45).contains(&border) {
-        return Err(format!("the border must be between 0 and 0.45 of each edge, not {border}"));
+    if let Some(b) = frames.iter().map(|f| f.1).find(|b| !b.is_finite() || !(0.0..=0.45).contains(b)) {
+        return Err(format!("the border must be between 0 and 0.45 of each edge, not {b}"));
     }
     let m = to_srgb().to_f32();
-    let o = lightcraft_film::MeasureOptions { border: border as f32, neutral, ..Default::default() };
-    // The film measurement reads at most `max_samples` pixels on a regular grid: convert only a
+    let o = lightcraft_film::MeasureOptions { neutral, ..Default::default() };
+    // The film measurement reads at most `max_samples` pixels of a frame on a regular grid: convert only a
     // grid of that size (every `step`th pixel of every `step`th row), not the whole scan.
-    let (w, h) = (src.width, src.height);
-    let step = (((w as f64 * h as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
-    let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
-    let px: Vec<[f32; 3]> = (0..sh)
-        .into_par_iter()
-        .flat_map_iter(|y| {
-            let row = &src.data[(y * step * w).min(src.data.len())..];
-            (0..sw).map(move |x| match row.get(x * step) {
-                Some(v) => m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2])),
-                None => [0.0; 3],
-            })
+    let grids: Vec<(Vec<[f32; 3]>, usize, usize, f32)> = frames
+        .iter()
+        .map(|(src, border)| {
+            let (w, h) = (src.width, src.height);
+            let step = (((w as f64 * h as f64) / o.max_samples.max(1) as f64).sqrt().ceil() as usize).max(1);
+            let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
+            let px: Vec<[f32; 3]> = (0..sh)
+                .into_par_iter()
+                .flat_map_iter(|y| {
+                    let row = &src.data[(y * step * w).min(src.data.len())..];
+                    (0..sw).map(move |x| match row.get(x * step) {
+                        Some(v) => m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2])),
+                        None => [0.0; 3],
+                    })
+                })
+                .collect();
+            (px, sw, sh, *border as f32)
         })
         .collect();
-    let m = lightcraft_film::measure::measure(&px, sw, sh, &o)?;
+    let frames: Vec<lightcraft_film::measure::Frame> =
+        grids.iter().map(|(pixels, w, h, border)| lightcraft_film::measure::Frame { pixels, w: *w, h: *h, border: *border }).collect();
+    let m = lightcraft_film::measure::measure_pooled(&frames, &o)?;
     let d = |v: [f32; 3]| v.map(f64::from);
     Ok(NegativeMeasurement { base: d(m.base), black: d(m.black), white: d(m.white), balance: d(m.balance) })
 }
