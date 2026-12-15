@@ -105,3 +105,8 @@ sync_github_name = true
 
 [people.waterdropxel]
 sync_github_name = true
+
+[people.SamLovick]
+real_name = "Sam Lovick"
+display_name = "Sam Lovick"
+sync_github_name = false
