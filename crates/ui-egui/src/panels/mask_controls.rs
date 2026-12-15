@@ -47,7 +47,7 @@ struct MaskHit {
     #[common]
     common: Common,
     #[style_key]
-    accent: Color32,
+    focus: Color32,
     fill: Fill,
     selected: bool,
     drag: bool,
@@ -63,7 +63,7 @@ impl Component for MaskHit {
 
     fn style(_: &StyleCx<'_>, key: MaskHitStyleKey) -> HitStyle {
         // Inside the control, so a narrow panel's clipping never hides the keyboard focus ring.
-        HitStyle { focus: FocusLook::new(Stroke::new(1.5, key.accent), -2.0), metrics: Metrics::new() }
+        HitStyle { focus: FocusLook::new(Stroke::new(1.5, key.focus), -2.0), metrics: Metrics::new() }
     }
 
     fn sense(&self) -> Sense {
@@ -223,7 +223,7 @@ impl<'a> Hit<'a> {
         let t = Tokens::get(ui.ctx());
         let hit = MaskHit {
             common: Common::new(),
-            accent: t.accent,
+            focus: t.focus,
             fill: self.fill,
             selected: self.selected,
             drag: self.drag,

@@ -85,8 +85,8 @@ fn the_area_face_paints_under_the_keyboard_focus_ring() {
     frames.frame(key(egui::Key::X), &mut draw);
     frames.frame(Vec::new(), &mut draw);
     let rects = frames.rects();
-    let accent = Tokens::get(&frames.ctx).accent;
+    let focus = Tokens::get(&frames.ctx).focus;
     let face = rects.iter().position(|rect| rect.fill == FACE).expect("the caller's face is painted");
-    let ring = rects.iter().position(|rect| rect.stroke.width == 2.0 && rect.stroke.color == accent).expect("the keyboard focus ring is painted");
+    let ring = rects.iter().position(|rect| rect.stroke.width == 2.0 && rect.stroke.color == focus).expect("the keyboard focus ring is painted");
     assert!(face < ring, "the focus ring paints above the face: face at {face}, ring at {ring}");
 }

@@ -21,14 +21,14 @@ struct Palette {
     button: Color32,
     hover: Color32,
     pressed: Color32,
-    border: Color32,
     text: Color32,
     focus: Color32,
+    border: Color32,
 }
 
 impl From<&Tokens> for Palette {
     fn from(t: &Tokens) -> Self {
-        Self { button: t.button, hover: t.hover, pressed: t.pressed, border: t.button_border, text: t.text, focus: t.accent }
+        Self { button: t.button, hover: t.hover, pressed: t.pressed, text: t.text, focus: t.focus, border: t.button_border }
     }
 }
 
@@ -50,15 +50,20 @@ struct DenseTextButton {
     palette: Palette,
     #[style_key]
     active: bool,
+    /// Outlined, for a strip filled with the canvas colour, where the plain fill would vanish.
+    #[style_key]
+    outlined: bool,
     galley: Arc<Galley>,
     opacity: f32,
 }
 
 impl DenseTextButton {
-    fn new(ui: &Ui, label: &str, active: bool) -> Self {
+    fn new(ui: &Ui, label: &str, active: bool, outlined: bool) -> Self {
         let t = Tokens::get(ui.ctx());
         let galley = ui.painter().layout_no_wrap(label.to_owned(), t.semibold(11.5), t.text);
-        Self { common: Common::new(), palette: Palette::from(&t), active, galley, opacity: ui.opacity() }.label(label.to_owned()).selected(active)
+        Self { common: Common::new(), palette: Palette::from(&t), active, outlined, galley, opacity: ui.opacity() }
+            .label(label.to_owned())
+            .selected(active)
     }
 
     fn desired_size(&self) -> Vec2 {
@@ -83,8 +88,10 @@ impl Component for DenseTextButton {
         } else {
             Stateful::new(color(p.button)).off(States::new(color(p.button), color(p.hover), color(p.hover), color(p.button)))
         };
+        let surface = SurfaceLook::new(fill).radius(CornerRadius::same(4));
+        let surface = if key.outlined { surface.border(Stateful::new(color(p.border)), 1.0) } else { surface };
         DenseStyle {
-            surface: SurfaceLook::new(fill).radius(CornerRadius::same(4)).border(Stateful::new(color(p.border)), 1.0),
+            surface,
             // Inside the control so narrow/mobile clipping never hides the keyboard focus ring.
             focus: FocusLook::new(Stroke::new(2.0, p.focus), -2.0),
             metrics: Metrics::new(),
@@ -146,9 +153,9 @@ impl Outcome for TextButtonOutput {
     }
 }
 
-pub(super) fn show(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
+pub(super) fn show(ui: &mut Ui, id: &str, label: &str, active: bool, outlined: bool) -> TextButtonOutput {
     let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
-    let button = DenseTextButton::new(ui, label, active);
+    let button = DenseTextButton::new(ui, label, active, outlined);
     // Use the existing egui layout allocation, not SDK flow allocation, to retain horizontal_wrapped
     // rows and RTL placement. It reserves the room and senses nothing: only the SDK leaf owns clicks.
     let (_, rect) = ui.allocate_space(button.desired_size());

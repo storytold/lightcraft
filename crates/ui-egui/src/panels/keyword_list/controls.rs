@@ -46,7 +46,7 @@ struct KeywordControl {
     #[common]
     common: Common,
     #[style_key]
-    accent: Color32,
+    focus: Color32,
     face: Face,
     tokens: Tokens,
     opacity: f32,
@@ -60,7 +60,7 @@ impl Component for KeywordControl {
     type Output = ControlOutput;
 
     fn style(_: &StyleCx<'_>, key: KeywordControlStyleKey) -> ControlStyle {
-        ControlStyle { focus: FocusLook::new(Stroke::new(1.5, key.accent), -2.0), metrics: Metrics::new() }
+        ControlStyle { focus: FocusLook::new(Stroke::new(1.5, key.focus), -2.0), metrics: Metrics::new() }
     }
 
     fn sense(&self) -> Sense {
@@ -210,7 +210,7 @@ impl Outcome for ControlOutput {
 
 pub(super) fn show(ui: &mut Ui, widget: &str, rect: Rect, face: Face, label: String, enabled: bool) -> ControlOutput {
     let t = Tokens::get(ui.ctx());
-    let control = KeywordControl { common: Common::new(), accent: t.accent, face, tokens: t, opacity: ui.opacity() };
+    let control = KeywordControl { common: Common::new(), focus: t.focus, face, tokens: t, opacity: ui.opacity() };
     let shown = control.label(label).id(egui::Id::unique(widget)).enabled(enabled && ui.is_enabled()).show_at(ui, rect);
     if !super::measuring(ui) {
         let visual = if matches!(face, Face::Check { .. }) { rect.shrink(3.0) } else { rect };

@@ -264,7 +264,7 @@ fn selected_plate_and_keyboard_focus_remain_visible_in_every_theme() {
         let t = Tokens::get(&frames.ctx);
         let plate = Rect::from_center_size(frames.rect("icon:selected").center(), vec2(32.0, 32.0));
         assert!(rects.iter().any(|r| r.rect == plate && r.fill == t.tool_active), "selected plate in {kind:?}");
-        assert!(rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.accent), "keyboard focus in {kind:?}");
+        assert!(rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.focus), "keyboard focus in {kind:?}");
         assert_eq!(frames.nodes.get("Edit").unwrap().toggled(), Some(egui::accesskit::Toggled::True), "the current tool reports pressed");
         assert_eq!(frames.nodes.get("Edit").unwrap().description(), Some("E"));
     }
