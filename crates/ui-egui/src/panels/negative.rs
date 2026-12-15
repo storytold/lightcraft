@@ -162,8 +162,10 @@ pub fn put_selector_away(app: &mut LightcraftApp) {
 
 /// The Done button: as Return (`tool.done`), back to the Edit panel.
 fn done_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    if text_button(ui, "negative-done", "Done", false).clicked() {
-        let _ = app.run("tool.done", json!({}));
+    if text_button(ui, "negative-done", "Done", false).clicked()
+        && let Err(error) = app.run("tool.done", json!({}))
+    {
+        app.toast_error(ui.ctx(), error);
     }
 }
 

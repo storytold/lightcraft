@@ -85,8 +85,9 @@ fn nav_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, search_left: f32) {
         ui.spacing_mut().item_spacing.x = 4.0;
         if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), app.ui.left_panel, true, crate::i18n::tr("Show/hide My Photos panel"))
             .clicked()
+            && let Err(error) = app.run("view.leftPanel", json!({}))
         {
-            let _ = app.run("view.leftPanel", json!({}));
+            app.toast_error(ui.ctx(), error);
         }
         ui.add_space(8.0);
         if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, true, crate::i18n::tr("Back")).clicked() {

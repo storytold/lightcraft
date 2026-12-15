@@ -878,6 +878,13 @@ fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advanc
     }
 }
 
+/// Whether a key's command that fails says why in a toast: an export that can't start, and the panel
+/// commands a locked workspace refuses.
+fn says_refusal(id: &str) -> bool {
+    matches!(id, "app.export" | "app.exportPrevious" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels")
+        || id.starts_with("panel.")
+}
+
 /// Run a fixed alias (a second key for a command).
 fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: serde_json::Value) {
     // a slideshow: Space pauses / resumes
@@ -913,10 +920,10 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
         }
         cull(app, id, params, advance);
     } else if let Err(e) = app.run(id, params)
-        && matches!(id, "app.export" | "app.exportPrevious")
+        && says_refusal(id)
     {
-        // an export that can't start (e.g. no folder) says why instead of doing nothing
-        app.toast(ctx, e);
+        // an export that can't start (e.g. no folder), or a panel a locked workspace keeps, says why instead of doing nothing
+        app.toast_error(ctx, e);
     }
 }
 
@@ -957,9 +964,9 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
     }
     // an export that can't start (e.g. no folder) says why instead of doing nothing
     if let Err(e) = app.run(f, json!({}))
-        && matches!(f, "app.export" | "app.exportPrevious")
+        && says_refusal(f)
     {
-        app.toast(ctx, e);
+        app.toast_error(ctx, e);
     }
     match f {
         "photo.pick" => flag_toast(app, ctx, lightcraft_catalog::Flag::Pick),
