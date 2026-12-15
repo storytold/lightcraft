@@ -37,8 +37,9 @@ memory; each holds only the pixels it changes.
 
 Inference runs in pure Rust on the processor, with the same ONNX reader and convolution runner as AI Denoise
 (`crates/denoise/src/defringe.rs`). The network runs on 256 px tiles overlapping by 32 px, blended with linear ramps,
-and tiles without an edge are skipped. The picture is worked through in bands of 768 rows, so memory stays bounded on
-large photos; the result is identical to working on it whole (`bands_and_tiles_leave_no_seams`). On an Apple M-series
+and tiles without an edge are skipped. The picture is converted to OkLab once, as one plane covering the whole picture
+(12 bytes a pixel, about 288 MB for 24 MP). The network's output is built in bands of 768 rows, so only one band's
+blend buffers exist at a time; the result is identical to working on the picture whole (`bands_and_tiles_leave_no_seams`). On an Apple M-series
 processor a 24 MP photo's tiles take about 1.5 s with ten threads. There is no graphics card path yet.
 
 ### What the host does with the network's output

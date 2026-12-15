@@ -10,8 +10,9 @@
 //! may not leave a pixel more colourful than its neighbourhood, and keeps only the part that moves the pixel toward
 //! the colour around it. Pixels the change leaves alone keep their exact values.
 //!
-//! The picture is worked through in bands of rows, so memory stays bounded on large photos; the result is the same
-//! as working on it whole.
+//! The picture is converted to OkLab once, as a plane covering the whole picture (12 bytes a pixel, kept for the whole
+//! run). The network's output is then built in bands of rows, so only one band's blend buffers exist at a time; the
+//! result is the same as working on the picture whole.
 
 use crate::cpu::NetRunner;
 use crate::net::{Net, NetError};
