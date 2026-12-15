@@ -3,6 +3,7 @@
 use serde_json::json;
 
 use crate::Session;
+use lightcraft_develop::Process;
 
 fn demo() -> Session {
     Session::with_demo()
@@ -111,30 +112,35 @@ fn natural_spline_through(p: [(f64, f64); 3], x: f64) -> f64 {
     a * y0 + b * y1 + ((a.powi(3) - a) * m_lo + (b.powi(3) - b) * m_hi) * h * h / 6.0
 }
 
-/// The point the targeted adjustment adds sits on the curve as it is drawn and rendered. With a
-/// master curve that bends that is the natural cubic spline through its points; the monotone one
-/// the point curve used before gives another value there.
+/// The point the targeted adjustment adds sits on the curve as it is drawn and rendered: with a
+/// master curve that bends, the natural cubic spline through its points from process V22, the
+/// monotone one before it.
 #[test]
-fn targeted_adjustment_adds_its_point_on_the_spline_of_a_curved_master_curve() {
-    let mut s = demo();
-    let by = |s: &mut Session, delta: f64| {
-        s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.5, "y": 0.35, "delta": delta})).unwrap()
-    };
-    // the tone of the sampled pixel: a step of 0 adds a point there on the straight curve
-    by(&mut s, 0.0);
-    let v = active_dev(&s).curve.master[1].x;
-    assert!((0.1..0.9).contains(&v), "{v}");
-    // a curve that bends through a point to the right of it
-    let bent = [(0.0, 0.0), (v + (1.0 - v) / 2.0, 0.5), (1.0, 1.0)];
-    s.execute("develop.curve", &json!({"channel": "master", "points": bent})).unwrap();
-    by(&mut s, -12.75);
-    let m = active_dev(&s).curve.master;
-    assert_eq!(m.len(), 4, "{m:?}");
-    let added = m.iter().find(|q| (q.x - v).abs() < 1e-9).unwrap_or_else(|| panic!("no point at {v}: {m:?}"));
-    let want = natural_spline_through(bent, v) - 12.75 / 255.0;
-    assert!((added.y - want).abs() < 1e-6, "the point is at {} where the spline, lowered by the step, gives {want}", added.y);
-    let monotone = lightcraft_color::spline::MonotoneCurve::new(&bent).eval(v) - 12.75 / 255.0;
-    assert!((monotone - want).abs() > 0.02, "the monotone curve would give {monotone}: the test must tell the two apart");
+fn targeted_adjustment_adds_its_point_on_the_curve_of_the_photos_process() {
+    for process in [Process::V19, Process::V22] {
+        let mut s = demo();
+        s.execute("develop.merge", &json!({"settings": {"process": process.version()}})).unwrap();
+        assert_eq!(active_dev(&s).process.process(), process);
+        let by = |s: &mut Session, delta: f64| {
+            s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.5, "y": 0.35, "delta": delta})).unwrap()
+        };
+        // the tone of the sampled pixel: a step of 0 adds a point there on the straight curve
+        by(&mut s, 0.0);
+        let v = active_dev(&s).curve.master[1].x;
+        assert!((0.1..0.9).contains(&v), "{v}");
+        // a curve that bends through a point to the right of it
+        let bent = [(0.0, 0.0), (v + (1.0 - v) / 2.0, 0.5), (1.0, 1.0)];
+        s.execute("develop.curve", &json!({"channel": "master", "points": bent})).unwrap();
+        by(&mut s, -12.75);
+        let m = active_dev(&s).curve.master;
+        assert_eq!(m.len(), 4, "{m:?}");
+        let added = m.iter().find(|q| (q.x - v).abs() < 1e-9).unwrap_or_else(|| panic!("no point at {v}: {m:?}"));
+        let (natural, monotone) = (natural_spline_through(bent, v), lightcraft_color::spline::MonotoneCurve::new(&bent).eval(v));
+        assert!((monotone - natural).abs() > 0.02, "the test must tell {monotone} and {natural} apart");
+        let on_curve = if process >= Process::V22 { natural } else { monotone };
+        let want = on_curve - 12.75 / 255.0;
+        assert!((added.y - want).abs() < 1e-6, "{process:?}: the point is at {} where the curve, lowered by the step, gives {want}", added.y);
+    }
 }
 
 #[test]

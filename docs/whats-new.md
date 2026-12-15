@@ -217,12 +217,14 @@
   narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
   again (issue #1049).
 
-### The point curve bends like Lightroom Classic's
+### The point curve bends like Lightroom Classic's (process 22)
 - The curve through the Point Curve's points is now a smooth cubic spline, as in Lightroom Classic, and is cut off
   flat at black and white. With a few points it swings past them (a bump between two points, a dip after a steep
   rise), where before it stayed between its neighbours. A point curve read from a Lightroom sidecar or preset
-  (`ToneCurvePV2012`) now renders as it does there. A curve of two points, or of points on a straight line, is
-  unchanged; saved edits keep their points, but a curve with three or more points can look different.
+  (`ToneCurvePV2012`) now renders as it does there. A curve of two points, or of points on a straight line, looks
+  the same.
+  This is rendering process 22: new photos (and Reset) get it, photos you already edited keep their look until you
+  choose Photo ▸ Update to Current Process.
 
 ## 2026-12-01
 

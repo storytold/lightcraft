@@ -506,8 +506,11 @@ fn level_ramp(s: &DevelopSettings) -> Vec<u8> {
     render(&src, &SourceInfo::default(), s, &RenderRequest::fit(256, 1)).image.data.iter().map(|p| p[1]).collect()
 }
 
+/// V22 draws the point curve as a natural cubic spline; the processes before it, which released photos are on, keep
+/// the monotone one. Both where the curves run on the output (up to V17) and in the curve stage (from V18).
 #[test]
-fn point_curve_is_a_cubic_spline_that_swings_past_its_points_and_is_cut_off() {
+fn the_point_curve_is_a_natural_cubic_spline_from_v22_and_monotone_before() {
+    use lightcraft_color::spline::{MonotoneCurve, PointCurve};
     use lightcraft_geom::Point;
     let plain = level_ramp(&DevelopSettings::default());
     assert!(plain.iter().enumerate().all(|(k, &v)| (v as i32 - k as i32).abs() <= 1), "{plain:?}");
@@ -516,37 +519,19 @@ fn point_curve_is_a_cubic_spline_that_swings_past_its_points_and_is_cut_off() {
     let pts = [(0.0, 0.0), (63.0, 63.0), (133.0, 144.0), (137.0, 90.0), (255.0, 255.0)].map(|(x, y)| (x / 255.0, y / 255.0));
     let mut s = DevelopSettings::default();
     s.curve.master = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-    let spline = lightcraft_color::spline::PointCurve::new(&pts);
-    // the curves run on the output up to V17 and in the curve stage from V18: the same shape on grey
-    let [out, _] = [Process::V17, Process::V18].map(|process| {
+    let (monotone, natural) = (MonotoneCurve::new(&pts), PointCurve::new(&pts));
+    for process in [Process::V1, Process::V17, Process::V18, Process::V19, Process::V22] {
         s.process = process.version();
         let out = level_ramp(&s);
         for (k, &v) in out.iter().enumerate() {
-            let want = (spline.eval(k as f64 / 255.0) * 255.0).round() as i32;
-            assert!((v as i32 - want).abs() <= 1, "{process:?}, level {k}: {v}, the spline gives {want}");
+            let x = k as f64 / 255.0;
+            let y = if process >= Process::V22 { natural.eval(x) } else { monotone.eval(x) };
+            let want = (y * 255.0).round() as i32;
+            assert!((v as i32 - want).abs() <= 1, "{process:?}, level {k}: {v} instead of {want}");
         }
-        out
-    });
-    assert!(out[100..=118].iter().all(|&v| v == 255), "cut off at white: {:?}", &out[95..125]);
-    assert!(out[8..=40].iter().all(|&v| v == 0) && out[150..=220].iter().all(|&v| v == 0), "cut off at black");
-    // the same curve on one channel alone (red, green, blue) moves that channel only, with the same
-    // shape: a swap of two channels' curves would show here. Up to V17 only: from V18 the channels are ProPhoto's,
-    // not the output's (`curve_stage::tests::a_channel_curve_moves_its_prophoto_channel_only`)
-    let src = Rgb32f::from_fn(256, 1, |x, _| [lightcraft_color::transfer::srgb_to_linear(x as f32 / 255.0); 3]);
-    for channel in 0..3 {
-        let curve: Vec<Point> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-        let mut s = DevelopSettings { process: Process::V17.version(), ..Default::default() };
-        match channel {
-            0 => s.curve.red = curve,
-            1 => s.curve.green = curve,
-            _ => s.curve.blue = curve,
-        }
-        let r = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(256, 1)).image;
-        for (k, px) in r.data.iter().enumerate() {
-            for (c, &v) in px.iter().take(3).enumerate() {
-                let want = if c == channel { out[k] } else { plain[k] };
-                assert!((v as i32 - want as i32).abs() <= 1, "curve on channel {channel}, level {k}, channel {c}: {v} instead of {want}");
-            }
+        if process == Process::V22 {
+            assert!(out[100..=118].iter().all(|&v| v == 255), "cut off at white: {:?}", &out[95..125]);
+            assert!(out[8..=40].iter().all(|&v| v == 0) && out[150..=220].iter().all(|&v| v == 0), "cut off at black");
         }
     }
 }

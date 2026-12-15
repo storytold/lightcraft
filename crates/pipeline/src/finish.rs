@@ -1,7 +1,7 @@
 //! The per-pixel stage: everything after the spatial planes are ready, in one parallel pass.
 
 use lightcraft_color::luminance_2020;
-use lightcraft_color::spline::{Lut1, PointCurve};
+use lightcraft_color::spline::{Lut1, MonotoneCurve};
 use lightcraft_color::transfer::linear_to_srgb;
 use lightcraft_develop::{DevelopSettings, LocalAdjustments, Process, ToneCurve, VignetteStyle};
 use lightcraft_geom::Point;
@@ -37,13 +37,13 @@ pub(crate) fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
     let mut base = crate::curve::ParametricCurve::new(c).to_lut();
     let to_pts = |p: &[Point]| p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>();
     if master {
-        base = PointCurve::new(&to_pts(&c.master)).to_lut(N).compose_len(&base, N);
+        base = MonotoneCurve::new(&to_pts(&c.master)).to_lut(N).compose_len(&base, N);
     }
     let per = [&c.red, &c.green, &c.blue];
     Some(std::array::from_fn(|i| {
         if chans.get(i).copied().unwrap_or(false) {
             let pts = per.get(i).map(|&p| to_pts(p)).unwrap_or_default();
-            PointCurve::new(&pts).to_lut(N).compose_len(&base, N)
+            MonotoneCurve::new(&pts).to_lut(N).compose_len(&base, N)
         } else {
             base.clone()
         }
@@ -158,6 +158,7 @@ impl GrainModel {
             | Process::V17
             | Process::V18
             | Process::V19
+            | Process::V22
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -171,7 +172,8 @@ impl GrainModel {
             | Process::V16
             | Process::V17
             | Process::V18
-            | Process::V19 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V19
+            | Process::V22 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -516,7 +518,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`)
-        Process::V18 | Process::V19 => match info.camera_tone.as_ref().filter(|_| info.raw) {
+        Process::V18 | Process::V19 | Process::V22 => match info.camera_tone.as_ref().filter(|_| info.raw) {
             Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -1228,9 +1230,9 @@ mod tests {
             assert_eq!(lut.v.len(), 1024);
         }
         let param = crate::curve::ParametricCurve::new(&c).to_lut();
-        let master = PointCurve::new(&[(0.0, 0.04), (0.5, 0.56), (1.0, 0.96)]).to_lut(1024);
-        let red = PointCurve::new(&[(0.0, 0.0), (0.4, 0.46), (1.0, 1.0)]).to_lut(1024);
-        let blue = PointCurve::new(&[(0.0, 0.0), (0.6, 0.54), (1.0, 1.0)]).to_lut(1024);
+        let master = MonotoneCurve::new(&[(0.0, 0.04), (0.5, 0.56), (1.0, 0.96)]).to_lut(1024);
+        let red = MonotoneCurve::new(&[(0.0, 0.0), (0.4, 0.46), (1.0, 1.0)]).to_lut(1024);
+        let blue = MonotoneCurve::new(&[(0.0, 0.0), (0.6, 0.54), (1.0, 1.0)]).to_lut(1024);
         let x = 512.0 / 1023.0;
         let base_mid = master.eval(param.eval(x));
         assert!((luts[1].v[512] - base_mid).abs() < 1e-4, "green/master-only mismatch");

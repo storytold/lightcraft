@@ -13,7 +13,7 @@
 //! The stage runs after the tone map and Process V4's calibrated Contrast and Blacks, before the colour stage. It
 //! replaces the curves of V17 and earlier on encoded output values; the tone map leaves Whites to it.
 
-use lightcraft_color::spline::{Lut1, PointCurve};
+use lightcraft_color::spline::Lut1;
 use lightcraft_color::transfer::{linear_to_srgb, srgb_to_linear};
 use lightcraft_develop::{DevelopSettings, Process, ToneCurve};
 use lightcraft_geom::Point;
@@ -237,17 +237,17 @@ impl CurveStage {
         if w.is_none() && !parametric_on && !master && !chans.iter().any(|b| *b) {
             return None;
         }
-        let to_pts = |p: &[Point]| p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>();
+        let point_lut = |p: &[Point]| s.process.process().point_curve(&p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>()).to_lut(N);
         let mut base = if parametric_on { parametric(c) } else { Lut1::identity(N) };
         if let Some(w) = &w {
             base = base.compose_len(w, N);
         }
         if master {
-            base = PointCurve::new(&to_pts(&c.master)).to_lut(N).compose_len(&base, N);
+            base = point_lut(&c.master).compose_len(&base, N);
         }
         let per = [&c.red, &c.green, &c.blue];
         let chan = std::array::from_fn(|i| match per.get(i) {
-            Some(p) if chans.get(i).copied().unwrap_or(false) => PointCurve::new(&to_pts(p)).to_lut(N),
+            Some(p) if chans.get(i).copied().unwrap_or(false) => point_lut(p),
             _ => Lut1::identity(N),
         });
         let curves_on = parametric_on || master || chans.iter().any(|b| *b);
@@ -335,11 +335,11 @@ mod tests {
     #[test]
     fn a_channel_curve_moves_its_prophoto_channel_only() {
         let pts = [(0.0, 0.0), (63.0, 63.0), (133.0, 144.0), (137.0, 90.0), (255.0, 255.0)].map(|(x, y)| (x / 255.0, y / 255.0));
-        let spline = PointCurve::new(&pts);
+        let spline = Process::V22.point_curve(&pts);
         let (to, from) = matrices();
         for channel in 0..3 {
             let curve: Vec<Point> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-            let mut s = v18();
+            let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
             match channel {
                 0 => s.curve.red = curve,
                 1 => s.curve.green = curve,

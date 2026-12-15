@@ -98,8 +98,9 @@ predicted from the grey-step curves under the hue-preserving rule in step 3. The
 ## Limits
 
 - The regions are fitted with Lightroom's default splits. Moved splits use the earlier analytic model.
-- The point curves' shape between the points is a natural cubic spline, measured on two captures of Lightroom Classic's
-  curve graph (`crates/color/src/spline.rs`), not on these renders. What is measured here for them is how
+- The point curves' shape between the points is LightCraft's monotone spline under V18 and V19. From V22 it is a natural
+  cubic spline, measured on two captures of Lightroom Classic's curve graph (`crates/color/src/spline.rs`), not on
+  these renders. What is measured here for them is how
   they apply: hue preserving, then the red, green and blue curves per channel.
 - Local (mask) Whites keeps the earlier processes' operator.
 - Apple ProRAW keeps V17's Lightroom tone chain (`crate::proraw`), which applies Whites itself. On those photos the
