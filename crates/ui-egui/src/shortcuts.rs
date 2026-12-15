@@ -480,7 +480,8 @@ pub(crate) fn bound(app: &LightcraftApp, mods: Modifiers, key: Key) -> bool {
 /// its Cmd+K locks the markers instead of adding keywords (Lightroom Classic's Map module keys). In
 /// the Map view also: H hides / shows the pins (Remove elsewhere), O shows / hides the saved
 /// locations list (the mask overlay elsewhere), `=` / `-` zoom the map (the grid's thumbnail size
-/// elsewhere), and Cmd+= / Cmd+- / Cmd+0 zoom it in, out and fit it to the photos.
+/// elsewhere), Cmd+= / Cmd+- / Cmd+0 zoom it in, out and fit it to the photos, Cmd+1… pick the Map Style
+/// list's styles (the edit sections elsewhere) and Cmd+Shift+K shows / hides the map legend.
 /// Remapped brush and Show Original keys retain their action, and a saved assignment of the key to
 /// another command takes precedence over this default.
 fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id: &'static str, shortcut: (Modifiers, Key)) -> Option<&'static str> {
@@ -494,6 +495,13 @@ fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id
         (_, "view.zoomIn", (m, Key::Equals)) if map && m == Modifiers::COMMAND && !fullscreen => "map.zoomIn",
         (_, "view.zoomOut", (m, Key::Minus)) if map && m == Modifiers::COMMAND && !fullscreen => "map.zoomOut",
         (_, "view.zoomFit", (m, Key::Num0)) if map && m == Modifiers::COMMAND && !fullscreen => "map.fit",
+        (_, "panel.editKeywords", (m, Key::K)) if map && m == Modifiers::COMMAND | Modifiers::SHIFT && !fullscreen => "map.legend",
+        (_, "section.light", (m, Key::Num1)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style1",
+        (_, "section.color", (m, Key::Num2)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style2",
+        (_, "section.effects", (m, Key::Num3)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style3",
+        (_, "section.detail", (m, Key::Num4)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style4",
+        (_, "section.optics", (m, Key::Num5)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style5",
+        (_, "section.lensBlur", (m, Key::Num6)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style6",
         (true, "brush.smaller", (m, Key::OpenBracket)) if m == Modifiers::NONE => "photo.decreaseRating",
         (true, "brush.larger", (m, Key::CloseBracket)) if m == Modifiers::NONE => "photo.increaseRating",
         (true, "view.showOriginal", (m, Key::Backslash)) if m == Modifiers::NONE && !fullscreen => "view.filterBar",
@@ -502,9 +510,26 @@ fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id
     if keymap.iter().any(|(other, sc)| other != id && find_bindable(other).is_some() && parse(sc) == Some(shortcut)) { None } else { Some(command) }
 }
 
+/// Whether the Map view takes `sc`, the key of menu command `id`, for its own command (Cmd+1 picks a
+/// map style there, not the Light section): the menus then don't show it on `id`, so the macOS menu
+/// bar doesn't claim the key before the Map view sees it.
+pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
+    let (Some(b), Some(key)) = (find_bindable(id), parse(sc)) else { return false };
+    app.ui.view == crate::state::ViewMode::Map
+        && grid_key_command(&app.ui.settings.keymap, false, true, app.ui.fullscreen, b.id, key).is_some_and(|c| c != b.id)
+}
+
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
 fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    // a row of the Map view's saved-locations list keeps the keys it acts on (F2 renames it, not the photos)
+    if crate::panels::map::locations::row_has_focus(ctx) {
+        return ctx.input(|input| {
+            [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Space, Key::F2, Key::Menu, Key::F10]
+                .iter()
+                .any(|key| input.key_pressed(*key))
+        });
+    }
     // A framework stop keeps the keys it uses (the runtime takes them); only one that types owns the rest.
     if craft::ui::runtime::focus::focused_rec(ctx).is_some() {
         // A focused control that doesn't type still owns activation and navigation (Enter, Space, Tab and the
@@ -677,7 +702,7 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut input = ctx.input(|i| i.clone());
     input.events = held;
     let popup_open = popup_open(app, ctx);
-    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open);
+    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
         let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
@@ -705,6 +730,20 @@ fn pressed_commands(
     let popup_owns_escape = craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
     let window_escape =
         !popup_owns_escape && craft::ui::runtime::keys::with_window_intents(ctx, false, |w| w.take(craft::ui::runtime::keys::Intent::Cancel));
+    let popup_open = popup_open(app, ctx);
+    // An Escape nothing took also lets go of a focused control that doesn't type, so the arrows go back to
+    // the photos (#5656). When the keyboard put the control in charge (Tab), that is all the Escape does and the next
+    // one runs Back; after a click on the control it still runs its command too.
+    let mut escape_spent = false;
+    if window_escape
+        && !popup_open
+        && !crate::text_field::typing(ctx)
+        && let Some(rec) = craft::ui::runtime::focus::focused_rec(ctx)
+    {
+        ctx.memory_mut(|m| m.surrender_focus(rec.stop.root));
+        ctx.request_repaint();
+        escape_spent = crate::panels::scroll_focus::focus_by_keys(ctx);
+    }
     // The same for the clipboard events the runtime routed to the window as edit commands.
     let mut window_edits: Vec<egui::Event> = clips;
     craft::ui::runtime::keys::with_window_intents(ctx, false, |w| {
@@ -718,8 +757,7 @@ fn pressed_commands(
         }
         !window_edits.is_empty()
     });
-    let popup_open = popup_open(app, ctx);
-    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open))
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent))
 }
 
 /// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's
@@ -739,13 +777,15 @@ fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
 
 /// The keys of `i` as commands: the commands to fire, the aliases to run and whether an unmodified H was pressed
 /// (see [`pressed_commands`]). `window_edits` are the clipboard events the window took as edit commands and
-/// `window_escape` an Escape it took as Cancel.
+/// `window_escape` an Escape it took as Cancel, and `escape_spent` an Escape that only let go of a control the keyboard
+/// had focused: no Escape binding runs for it.
 fn pressed_in(
     app: &LightcraftApp,
     i: &egui::InputState,
     window_edits: &[egui::Event],
     window_escape: bool,
     popup_open: bool,
+    escape_spent: bool,
 ) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
     let mut fire: Vec<String> = Vec::new();
     // shortcuts the native menu bar handles (it consumes those key presses itself)
@@ -776,7 +816,7 @@ fn pressed_in(
             if let Some(sc) = binding(keymap, b.id, b.default)
                 && let Some((m, k)) = parse(sc)
                 && !native(sc)
-                && !(k == Key::Escape && popup_open)
+                && !(k == Key::Escape && (popup_open || escape_spent))
                 && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
                 && let Some(id) = grid_key_command(keymap, grid, app.ui.view == crate::state::ViewMode::Map, app.ui.fullscreen, b.id, (m, k))
             {
@@ -793,7 +833,7 @@ fn pressed_in(
         }
         for (sc, id, params) in ALIASES {
             if let Some((m, k)) = parse(sc).filter(|_| !native(sc))
-                && !(k == Key::Escape && popup_open)
+                && !(k == Key::Escape && (popup_open || escape_spent))
                 && !(k == Key::Space && space_repeat)
                 && !taken.contains(&(m, k))
                 && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))

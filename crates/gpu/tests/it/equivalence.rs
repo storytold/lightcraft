@@ -1819,7 +1819,7 @@ fn soft_proofs_match() {
 }
 
 /// Spot removal on the device: Clone, Heal and Remove (automatic source, scored on the device),
-/// brushed strokes, overlapping spots (each reads what the earlier ones left), feather 0 and
+/// brushed strokes, overlapping spots (each reads the image as it was before any spot), feather 0 and
 /// spots cut by the image edge and sources past it; on process V13 by the device kernels, on V14 (the
 /// pinned heal) by each spot's box read back, healed on the CPU and written back.
 #[test]

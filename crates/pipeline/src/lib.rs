@@ -7,7 +7,7 @@
 //! Stage order (see `docs/pipeline.md`):
 //! 1. geometry — user orientation, lens corrections (distortion, CA, vignetting), perspective, crop +
 //!    straighten, flips; one resample at output resolution; then defringe
-//! 2. scene-linear — white balance, exposure, dehaze, local tone (highlights/shadows), texture,
+//! 2. scene-linear — Convert Negative (a film scan to a positive, [`negative`]), white balance, exposure, dehaze, local tone (highlights/shadows), texture,
 //!    clarity, local adjustments (masks)
 //! 3. tone map — contrast / whites / blacks filmic curve on luminance, highlight desaturation
 //! 4. colour — colour mixer, Point Color, vibrance, saturation, local hue, B&W, colour grading (OkLCh)
@@ -48,6 +48,7 @@ pub mod local_tone;
 pub mod lut;
 pub mod mask_space;
 pub mod masks;
+pub mod negative;
 pub mod nrc_joint;
 pub mod optics;
 pub mod output;
@@ -567,8 +568,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     // a window must not choose a spot's source from the pixels it happens to hold: fix them
     // from a fixed-size render of the whole frame first
     if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
+        let proxy = spots::SourceProxy::new(src, info, &settings);
         let picked: Vec<Option<lightcraft_geom::Point>> =
-            settings.spots.iter().map(|sp| sp.source_offset.or_else(|| spots::pick_source(src, info, &settings, sp, None))).collect();
+            settings.spots.iter().map(|sp| sp.source_offset.or_else(|| proxy.as_ref()?.pick(sp, None))).collect();
         for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
             sp.source_offset = o;
         }
@@ -628,7 +630,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     };
     let geo = hash_of((format!("{frame:?}"), w, h));
     let (wb_t, wb_tint) = local::effective_wb(info, s);
-    let eyes = redeye::resolve(src, &s.red_eye, s.orientation, &frame, w, h, px_per_long);
+    let eyes = redeye::resolve(src, s, &frame, w, h, px_per_long);
     let d = &s.detail;
     let signed_nr = info.raw
         && s.process.process() >= lightcraft_develop::Process::V19
@@ -647,6 +649,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         format!("{:?}", s.optics),
         // and the local tone mapping
         local_tone::enabled(info, s),
+        // and Convert Negative
+        negative::enabled(s).then(|| format!("{:?}", s.negative)),
         src_long,
         // and the lens blur (after noise reduction, but a draft must not reuse planes without it)
         lens_blur::key(s, masks::max_masks(&frame, w, h)),
@@ -724,6 +728,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                 frame_context: None,
                 ..*p
             };
+            negative::apply_in(&mut img, s, Some(&tile.frame));
             local_tone::apply(&mut img, info, &tile);
             local::white_balance_for_nr(&mut img, info, s, p.signed_nr);
             local::apply_luminance_nr(&mut img, lum, local::nr_contrast_weight(s));
@@ -774,6 +779,7 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 frame_context: None,
                 ..*p
             };
+            negative::apply_in(&mut img, s, Some(&tile.frame));
             local_tone::apply(&mut img, info, &tile);
             local::white_balance_for_nr(&mut img, info, s, true);
             img
@@ -789,17 +795,26 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
     Some(c).filter(|c| c.is_finite() && *c > 0.0)
 }
 
-/// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal).
+/// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal, Convert Negative).
 pub fn lin_needs_cpu(s: &DevelopSettings, info: &SourceInfo) -> bool {
     let o = &s.optics;
     let defringe = s.section_enabled("optics") && (o.defringe_purple_amount > 0.0 || o.defringe_green_amount > 0.0);
-    defringe || !s.spots.is_empty() || local_tone::enabled(info, s)
+    defringe || !s.spots.is_empty() || lin_needs_cpu_stage(info, s)
+}
+
+/// Whether a GPU render runs the whole scene-linear stage through [`lin_cpu`]: the camera's local
+/// tone mapping and Convert Negative are CPU-only and come before the white balance, so the
+/// stages after them cannot be split between the two.
+pub fn lin_needs_cpu_stage(info: &SourceInfo, s: &DevelopSettings) -> bool {
+    local_tone::enabled(info, s) || negative::enabled(s)
 }
 
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
 /// scene-linear stage, in place. `black`: [`black_noise`] of the source for this plan.
 pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<f32>) {
     let s = &*p.settings;
+    // (the negative becomes a positive before anything edits it)
+    negative::apply_in(img, s, Some(&p.frame));
     // (before the white balance: the gain's input is the as-shot development, as in the file)
     local_tone::apply(img, info, p);
     local::white_balance_for_nr(img, info, s, p.signed_nr);
@@ -824,6 +839,7 @@ pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &
     let plan = plan(src, info, &rendition, req);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
+    negative::apply_in(&mut img, &plan.settings, Some(&plan.frame));
     local_tone::apply(&mut img, info, &plan);
     local::white_balance(&mut img, info, &plan.settings);
     (img, plan.frame)

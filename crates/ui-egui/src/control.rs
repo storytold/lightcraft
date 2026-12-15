@@ -148,7 +148,10 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "hoverPreview": app.hover_preview.as_ref().map(|h| h.label.clone()),
         "status": app.ui.status,
         "copied": app.copied,
-        "notices": app.notices,
+        "notices": app.notices.iter().map(|n| &n.text).collect::<Vec<_>>(),
+        // the heading (English key) of the notice on screen, the first in the queue unless a quit prompt
+        // or the previous library's low-disk notice keeps it off screen
+        "noticeHeading": crate::panels::notices::shown_notice(app).map(|n| n.heading),
         "quitPrompt": app.quit_prompt.as_ref().map(crate::QuitPrompt::text),
         // how hard the background face scan may work right now, and why it is judged so (see `panels::faces::scan_pace`)
         "faceScan": {"pace": app.caches.faces_pace, "focused": app.caches.faces_in_front, "pending": app.caches.faces_pending, "indexed": app.caches.faces_indexed},
@@ -465,6 +468,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     }
                     u.collapsed_sidebar.clear();
                     u.toast = app.ui.toast.clone();
+                    u.kept_wb_toast = app.ui.kept_wb_toast.clone();
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;
@@ -481,6 +485,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_photo = app.ui.crop_pan_photo;
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
+                    // the Map view's state that isn't saved (a copied position, Show Map approvals)
+                    u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
                     app.ui = u;
@@ -619,6 +625,19 @@ pub fn default_export_dir() -> String {
         .unwrap_or_default()
 }
 
+/// The selection in export order, used for both immediate and deferred exports.
+pub(crate) fn export_selection(app: &mut LightcraftApp) -> Vec<lightcraft_catalog::PhotoId> {
+    if app.session.selection.ids.is_empty() {
+        return app.session.active().into_iter().collect();
+    }
+    // Batch order (and `{seq}`) follows the grid order.
+    let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
+    let mut ids: Vec<_> = app.session.visible().iter().copied().filter(|id| sel.contains(id)).collect();
+    let shown: std::collections::HashSet<_> = ids.iter().copied().collect();
+    ids.extend(app.session.selection.ids.iter().filter(|id| !shown.contains(id)));
+    ids
+}
+
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
@@ -635,15 +654,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             .iter()
             .map(|v| v.as_u64().map(lightcraft_catalog::PhotoId).ok_or("app.export: `ids` must be photo ids (whole numbers)"))
             .collect::<Result<_, _>>()?,
-        None if !app.session.selection.ids.is_empty() => {
-            // Batch order (and `{seq}`) follows the grid order.
-            let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
-            let mut v: Vec<_> = app.session.visible().iter().copied().filter(|id| sel.contains(id)).collect();
-            let shown: std::collections::HashSet<_> = v.iter().copied().collect();
-            v.extend(app.session.selection.ids.iter().filter(|id| !shown.contains(id)));
-            v
-        }
-        None => app.session.active().into_iter().collect(),
+        None => export_selection(app),
     };
     if ids.is_empty() {
         return Err("no photo selected".into());
@@ -672,7 +683,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // `{album}` in the subfolder that comes out empty: in the result, and in what the background export says when
     // it ends (the Export dialog, Export with Previous, Export with Preset)
-    let warning = lightcraft_engine::export::subfolder_album_warning(&app.session, &opts, Some(&to), ids.len());
+    let warning = lightcraft_engine::export::subfolder_album_warning_for(&app.session, &opts, &to, &ids);
     let mut out = if background {
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
         crate::export_task::start(app, items, opts, to, after, warning.clone())?
@@ -1066,7 +1077,7 @@ mod completion_clipboard_tests {
         let ctx = egui::Context::default();
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
         let own = super::ClipboardFacts { barrier: None, focused: true };
-        app.notices.push("newer prompt".into());
+        app.notices.push(crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "newer prompt"));
         let params = serde_json::json!({"action": "paste"});
         assert!(super::gesture_events(&mut app, &ctx, "ui.clipboard", &params).is_err(), "legacy caller uses current barrier");
         assert!(super::gesture_events_at(&mut app, &ctx, "ui.clipboard", &params, own, super::PasteDispatch::OwnOutput(true)).is_ok());

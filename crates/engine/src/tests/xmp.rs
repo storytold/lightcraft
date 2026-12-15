@@ -1764,8 +1764,11 @@ fn convert_to_dng_is_verified_and_atomic() {
             file_name: "shot.dng".into(),
             source: lightcraft_catalog::Source::File { path: path.clone() },
             format: Some("NEF".into()),
+            kind: None,
         })
         .unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let copy_id = PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
     let names = || {
         let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
@@ -1788,6 +1791,10 @@ fn convert_to_dng_is_verified_and_atomic() {
     assert_eq!(std::fs::read(&raw).unwrap(), bytes, "the raw is untouched");
     let back = lightcraft_raw::decode(&std::fs::read(&out).unwrap()).unwrap();
     assert_eq!(back.data, lightcraft_raw::decode(&bytes).unwrap().data);
+    let converted_size = std::fs::metadata(&out).unwrap().len();
+    assert_eq!(s.catalog.photo(id).unwrap().file_size, converted_size);
+    assert_eq!(s.catalog.photo(copy_id).unwrap().file_size, converted_size, "virtual copies share the converted file");
+    assert_eq!(s.catalog.photo(copy_id).unwrap().source, lightcraft_catalog::Source::File { path: out.clone() });
     assert_eq!(s.catalog.photo(id).unwrap().source, lightcraft_catalog::Source::File { path: out });
     assert_eq!(names(), ["shot-2.dng", "shot.dng"], "no temp file left");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1811,6 +1818,7 @@ fn converting_again_reuses_the_dng_already_written() {
                 file_name: name.into(),
                 source: lightcraft_catalog::Source::File { path: path.to_string_lossy().to_string() },
                 format: Some("NEF".into()),
+                kind: None,
             })
             .unwrap();
     };
@@ -1867,6 +1875,7 @@ fn converting_reuse_respects_deleted_holders_duplicates_and_later_candidates() {
                 file_name: name.into(),
                 source: lightcraft_catalog::Source::File { path: path.to_string_lossy().to_string() },
                 format: Some("NEF".into()),
+                kind: None,
             })
             .unwrap();
     };
@@ -1912,6 +1921,7 @@ fn converting_does_not_reuse_a_dng_with_other_raw_data() {
             file_name: "shot.nef".into(),
             source: lightcraft_catalog::Source::File { path: raw.to_string_lossy().to_string() },
             format: Some("NEF".into()),
+            kind: None,
         })
         .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -1934,6 +1944,7 @@ fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
             file_name: "shot.nef".into(),
             source: lightcraft_catalog::Source::File { path: raw.to_string_lossy().to_string() },
             format: Some("NEF".into()),
+            kind: None,
         })
         .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -1990,6 +2001,7 @@ fn converting_skips_a_dng_another_photo_uses_under_another_name() {
             file_name: "alias.dng".into(),
             source: lightcraft_catalog::Source::File { path: alias.to_string_lossy().to_string() },
             format: Some("DNG".into()),
+            kind: None,
         })
         .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
