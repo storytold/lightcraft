@@ -266,12 +266,13 @@ impl CurveStage {
         self.apply_with(d, &linear_to_srgb, &srgb_to_linear)
     }
 
-    /// [`Self::apply`] for a preview: the sRGB transfer both ways through interpolated tables
-    /// ([`crate::finish::encode_srgb`], [`crate::finish::decode_srgb`]), as the preview's light ops encode, instead of
-    /// `powf` (#5472).
+    /// [`Self::apply`] for a preview: decoding from sRGB through an interpolated table ([`crate::finish::decode_srgb`])
+    /// instead of `powf` (#5472). Encoding stays exact: the curves are looked up on the encoded value, so a steep curve
+    /// would multiply the encoding table's error (about 2e-5 near black), while decoding comes after them and its table
+    /// is within 1e-7.
     pub fn apply_preview(&self, d: [f32; 3]) -> [f32; 3] {
-        let (enc, dec) = (crate::finish::srgb_lut(), crate::finish::srgb_decode_lut());
-        self.apply_with(d, &|v| crate::finish::encode_srgb(enc, v), &|v| crate::finish::decode_srgb(dec, v))
+        let dec = crate::finish::srgb_decode_lut();
+        self.apply_with(d, &linear_to_srgb, &|v| crate::finish::decode_srgb(dec, v))
     }
 
     /// [`Self::apply`] with the sRGB transfer `encode` (linear to encoded) and `decode` (encoded to linear), both on [0, 1].
@@ -615,8 +616,9 @@ mod tests {
         assert!(none < full, "{none} {full}");
     }
 
-    /// The preview's tables give what the exact transfer gives, within a 10-bit step of the encoded output, with Whites,
-    /// a parametric curve, a point curve, a channel curve and Refine Saturation all set (#5472).
+    /// The preview's decoding table gives what the exact transfer gives, within a 10-bit step of the encoded output,
+    /// with Whites, a parametric curve, a point curve, a channel curve and Refine Saturation all set, and on a steep
+    /// shadow ramp (#5472).
     #[test]
     fn the_preview_matches_the_exact_stage_within_a_10_bit_step() {
         let mut s = with_whites(-40.0);
@@ -625,17 +627,27 @@ mod tests {
         s.curve.master = vec![Point { x: 0.0, y: 0.0 }, Point { x: 0.25, y: 0.2 }, Point { x: 0.75, y: 0.8 }, Point { x: 1.0, y: 1.0 }];
         s.curve.red = vec![Point { x: 0.0, y: 0.0 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 1.0 }];
         s.curve.refine_saturation = 50.0;
-        let stage = CurveStage::new(&s).expect("curves set");
+        // and a master curve with a steep ramp in the shadows (slope about 500, review on #5824)
+        let mut steep = v18();
+        steep.curve.master = vec![Point { x: 0.0, y: 0.0 }, Point { x: 0.041, y: 0.0 }, Point { x: 0.043, y: 1.0 }, Point { x: 1.0, y: 1.0 }];
+        let ramp: Vec<f32> = (0..=200).map(|i| srgb_to_linear(0.040 + 0.004 * i as f32 / 200.0)).collect();
         let steps = [0.0, 0.002, 0.01, 0.05, 0.18, 0.4, 0.7, 1.0, 1.3];
-        let mut worst = 0f32;
+        let mut grid = Vec::new();
         for r in steps {
             for g in steps {
                 for b in steps {
-                    let (exact, preview) = (stage.apply([r, g, b]), stage.apply_preview([r, g, b]));
-                    for k in 0..3 {
-                        let d = (linear_to_srgb(exact[k].max(0.0)) - linear_to_srgb(preview[k].max(0.0))).abs();
-                        worst = worst.max(d);
-                    }
+                    grid.push([r, g, b]);
+                }
+            }
+        }
+        let cases =
+            [(CurveStage::new(&s).expect("curves set"), grid), (CurveStage::new(&steep).expect("a curve"), ramp.iter().map(|&v| [v; 3]).collect())];
+        let mut worst = 0f32;
+        for (stage, colours) in &cases {
+            for &c in colours {
+                let (exact, preview) = (stage.apply(c), stage.apply_preview(c));
+                for k in 0..3 {
+                    worst = worst.max((linear_to_srgb(exact[k].max(0.0)) - linear_to_srgb(preview[k].max(0.0))).abs());
                 }
             }
         }
