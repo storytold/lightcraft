@@ -511,18 +511,24 @@ pub const EXPOSURE_KNEE: f32 = 0.5;
 /// an extended Reinhard shoulder, `knee + (1 − knee)·z·(1 + z / z_w²) / (1 + z)` for `z = (y − knee) / (1 − knee)` and
 /// `z_w = (gain − knee) / (1 − knee)`: slope 1 at the knee (no kink), the source's white (`m = 1`) on white, every
 /// brighter tone still brighter and spread over the highlights (no flat white), and the identity as the gain
-/// approaches 1. The curve rises on past white, so a channel white balance lifted above 1 keeps its order (a local
-/// darkening after it brings the tones back apart), and a tiny gain renders like none. The pixel is scaled by
-/// `f(y) / m`, keeping its hue and saturation.
+/// approaches 1. A pixel already above white (a channel a warm white balance lifted past 1) keeps that excess and sees
+/// it grow with the gain, `1 + (m − 1)·gain`, as a plain Exposure's would: its order is kept (a local darkening
+/// after it brings the tones back apart), and raising Exposure never darkens a pixel. A tiny gain renders like
+/// none. The pixel is scaled by `f / m`, keeping its hue and saturation.
 pub fn expose(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
     let m = c[0].max(c[1]).max(c[2]);
     let y = m * gain;
     if knee <= 0.0 || gain <= 1.0 || y <= knee || m <= 0.0 {
         return c.map(|v| v * gain);
     }
-    let zw = (gain - knee) / (1.0 - knee);
-    let z = (y - knee) / (1.0 - knee);
-    let f = knee + (1.0 - knee) * z * (1.0 + z / (zw * zw)) / (1.0 + z);
+    let f = if m >= 1.0 {
+        // (the shoulder puts white on white whatever the gain, so what is past it only grows)
+        1.0 + (m - 1.0) * gain
+    } else {
+        let zw = (gain - knee) / (1.0 - knee);
+        let z = (y - knee) / (1.0 - knee);
+        knee + (1.0 - knee) * z * (1.0 + z / (zw * zw)) / (1.0 + z)
+    };
     let scale = f / m;
     c.map(|v| v * scale)
 }
@@ -1182,6 +1188,21 @@ mod tests {
     use super::*;
     use lightcraft_develop::Process;
 
+    /// Raising Exposure never darkens a pixel: below white, at white and above it (a channel a warm white balance
+    /// lifted past 1), at every gain.
+    #[test]
+    fn raising_exposure_never_darkens_a_pixel() {
+        for m in [0.05f32, 0.3, 0.5, 0.7, 0.9, 0.99, 1.0, 1.01, 1.3, 2.0, 4.0] {
+            let mut last = m;
+            for step in 1..=60 {
+                let gain = 1.0 + step as f32 * 0.25;
+                let y = expose([m, m * 0.5, 0.0], gain, EXPOSURE_KNEE)[0];
+                assert!(y >= last - 1e-5, "{m} at gain {gain}: {y} after {last}");
+                last = y;
+            }
+        }
+    }
+
     #[test]
     fn exposure_compresses_towards_white_instead_of_clipping() {
         let (gain, knee) = (2f32, EXPOSURE_KNEE);
@@ -1288,6 +1309,7 @@ mod tests {
                 image_size: (64, 8),
                 px_per_long: 64.0,
                 air_pre: 0.0,
+                hs_range: None,
                 space: OutputSpace::Srgb,
                 draft: false,
             })

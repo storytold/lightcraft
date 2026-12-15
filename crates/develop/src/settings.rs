@@ -137,7 +137,8 @@ pub enum Process {
     V19,
     /// V19, with Exposure on a display-referred source (a JPEG, PNG or TIFF) compressing towards white instead of
     /// clipping: past half of white a brightening gain follows a shoulder that keeps every lighter tone lighter and
-    /// keeps rising past white (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
+    /// puts white on white, and what is already above white grows with the gain, so raising Exposure never darkens
+    /// a pixel (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
     /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process here (pull requests #5557 and #5563 claim
     /// them): a saved 20 or 21 renders as V19.
     V22,

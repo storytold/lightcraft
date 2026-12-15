@@ -845,6 +845,10 @@ fn expose(c: vec3<f32>, gain: f32, knee: f32) -> vec3<f32> {
     if (knee <= 0.0 || gain <= 1.0 || y <= knee || m <= 0.0) {
         return c * gain;
     }
+    // past the source's white the excess grows with the gain, so raising Exposure never darkens a pixel
+    if (m >= 1.0) {
+        return c * ((1.0 + (m - 1.0) * gain) / m);
+    }
     let zw = (gain - knee) / (1.0 - knee);
     let z = (y - knee) / (1.0 - knee);
     let f = knee + (1.0 - knee) * z * (1.0 + z / (zw * zw)) / (1.0 + z);
