@@ -86,6 +86,20 @@ fn a_drag_ended_by_done_toasts_what_it_kept() {
     assert!(toast.contains("Auto white balance kept on 1 photo"), "{toast}");
 }
 
+/// A drag ended by converting a negative says what the commit kept.
+#[test]
+fn a_drag_ended_by_convert_negative_toasts_what_it_kept() {
+    let mut h = Headless::new(LightcraftApp::new(unreadable_with_preset(), Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.step();
+    h.app.run("develop.beginInteraction", json!({"label": "Convert"})).unwrap();
+    h.app.run("develop.merge", json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    h.app.ui.toast = None;
+    h.app.ui.kept_wb_toast = None;
+    let _ = h.app.run("photo.convertNegative", json!({}));
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Auto white balance kept on 1 photo"), "{toast}");
+}
+
 /// A later toast carries the warning while it shows, without moving its expiry: once it has expired, other toasts
 /// don't bring it back.
 #[test]

@@ -31,6 +31,25 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
     app.end_drag();
 }
 
+/// What a command that needs a file (or folder) dialog says on a host that has none, such as the
+/// browser build (#3655), instead of doing nothing; a dialog that was cancelled stays quiet.
+const NO_FILE_DIALOG: &str = "no file dialog on this platform; supply path";
+
+/// Ask for a folder for command `id` (its answer arrives as `key`): the folder chosen now, `None`
+/// when the dialog answers later or was cancelled, and an error naming `key` on a host with no
+/// folder dialog.
+fn ask_folder(app: &mut LightcraftApp, id: &str, p: &Value, key: &'static str, title: &str) -> Result<Option<String>, String> {
+    // a folder dialog that opened and was cancelled answers an empty list: quiet, even after the background one failed
+    match crate::pick::ask(app, id, p, key, PickRequest::folder(crate::i18n::tr(title)), |s| {
+        s.pick_folder.as_mut().map(|f| f().into_iter().collect())
+    }) {
+        Picked::Now(v) => Ok(v.into_iter().next()),
+        Picked::Failed(e) => Err(format!("the folder dialog couldn't open: {e}")),
+        Picked::Unavailable => Err(format!("no folder dialog on this platform; supply {key}")),
+        Picked::Later => Ok(None),
+    }
+}
+
 /// `view.colorMixer`: the Color Mixer's tab, Adjust mode, HSL group and Color-mode band, each
 /// optional; the Edit panel opens on it. Returns the layout now shown.
 fn color_mixer_layout(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
@@ -827,7 +846,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                             None => return Some(Ok(Value::Null)),
                         },
                         Picked::Later => return Some(Ok(Value::Null)),
-                        Picked::Unavailable => return Some(Err("no file dialog on this platform; supply path".into())),
+                        Picked::Unavailable | Picked::Failed(_) => return Some(Err("no file dialog on this platform; supply path".into())),
                     }
                 }
             };
@@ -1348,6 +1367,37 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             panel(app, ctx, RightPanel::RedEye, "Red Eye");
             Ok(Value::Null)
         }
+        "panel.negative" => {
+            panel(app, ctx, RightPanel::Negative, "Convert Negative");
+            Ok(Value::Null)
+        }
+        "photo.convertNegative" => {
+            let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
+            // (a targeted-adjustment drag in progress is finished first: its release would never be
+            // seen once its tool is put away, and the conversion's edits would join its undo step)
+            if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
+                app.gesture = None;
+            }
+            app.end_drag();
+            // switched on and shown (its section's eye is on), and measured when it has no
+            // measurement yet (a pasted or old conversion)
+            let ready =
+                app.session.develop_of(id).is_some_and(|d| d.negative.enabled && d.section_enabled("negative") && d.negative.measured.is_some());
+            if !ready && let Err(e) = app.run("develop.negative", json!({})) {
+                return Some(Err(e));
+            }
+            app.ui.right = RightPanel::Negative;
+            app.ui.view = ViewMode::Detail;
+            // (full-screen preview and a slideshow show only the photo: the panel would not appear)
+            if app.ui.slideshow.is_some() {
+                crate::panels::slideshow::end(app);
+            }
+            app.ui.fullscreen = false;
+            if !app.ui.tool.starts_with("neg") {
+                app.ui.tool.clear();
+            }
+            Ok(json!({"converted": true}))
+        }
         "panel.info" => {
             panel(app, ctx, RightPanel::Info, "Info");
             Ok(Value::Null)
@@ -1399,7 +1449,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "tool.done" => {
             // Return commits a tool panel (crop, remove, red eye, masking): back to the panel before it
             use RightPanel::*;
-            if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+            if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking | Negative) {
                 if app.ui.right == Crop {
                     app.apply_crop_preview();
                 }
@@ -1412,6 +1462,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.colorMixer" => color_mixer_layout(app, p),
         "panel.close" => {
+            crate::panels::negative::put_selector_away(app);
             app.ui.right = RightPanel::None;
             app.ui.presets = false;
             Ok(Value::Null)
@@ -1430,6 +1481,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 return Err(format!("{s}: no such Edit section"));
             }
             let sec = &s["section.".len()..];
+            crate::panels::negative::put_selector_away(app);
             if app.ui.right != RightPanel::Edit {
                 app.ui.right = RightPanel::Edit;
             }
@@ -1552,6 +1604,28 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.right = RightPanel::Edit;
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = "mixerPicker".into();
+                }
+                "negBase" | "negGray" => {
+                    // (only a photo that converts in Advanced has the row: a pick elsewhere would switch its conversion on)
+                    if !crate::panels::negative::selectors_available(app) {
+                        return Some(Err(format!(
+                            "tool.{tool}: the active photo's Convert Negative conversion must be on, shown and in Advanced (photo.convertNegative, then develop.negative with advanced)"
+                        )));
+                    }
+                    // (a targeted-adjustment drag in progress is finished first, as for Convert Negative:
+                    // the pick would preview inside it and Done would commit both as one step)
+                    if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
+                        app.gesture = None;
+                    }
+                    app.end_drag();
+                    app.ui.right = RightPanel::Negative;
+                    app.ui.view = ViewMode::Detail;
+                    // (full-screen preview and a slideshow show only the photo, as for Convert Negative)
+                    if app.ui.slideshow.is_some() {
+                        crate::panels::slideshow::end(app);
+                    }
+                    app.ui.fullscreen = false;
+                    app.ui.tool = tool.into();
                 }
                 other => return Some(Err(format!("unknown tool `{other}`"))),
             }
@@ -1685,7 +1759,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
                     Picked::Now(paths) => paths,
                     Picked::Later => return Some(Ok(Value::Null)),
-                    Picked::Unavailable => return Some(Err("no save dialog on this platform; supply path".into())),
+                    Picked::Unavailable | Picked::Failed(_) => return Some(Err("no save dialog on this platform; supply path".into())),
                 };
                 let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
                 params["path"] = json!(path);
@@ -1702,7 +1776,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
                     Picked::Now(paths) => paths,
                     Picked::Later => return Some(Ok(Value::Null)),
-                    Picked::Unavailable => return Some(Err("no save dialog on this platform; supply path".into())),
+                    Picked::Unavailable | Picked::Failed(_) => return Some(Err("no save dialog on this platform; supply path".into())),
                 };
                 let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
                 params["path"] = json!(path);
@@ -1714,23 +1788,66 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
     Some(r)
 }
 
+fn previous_export_folder(prev: &Value) -> Option<&str> {
+    use lightcraft_engine::export::{DestinationMode, ExportOptions};
+
+    // Only a native export to a specific folder needs the saved path to still exist.
+    if cfg!(target_arch = "wasm32") || ExportOptions::from_json(prev).destination_mode != DestinationMode::SpecificFolder {
+        return None;
+    }
+    prev.get("dir").and_then(Value::as_str).map(str::trim).filter(|dir| !dir.is_empty())
+}
+
+fn check_export_folder(dir: &str) -> Result<bool, String> {
+    export_folder_is_missing(std::fs::metadata(dir).map(|metadata| metadata.is_dir())).map_err(|err| format!("{dir}: {err}"))
+}
+
+fn export_folder_is_missing(directory: std::io::Result<bool>) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    match directory {
+        Ok(true) => Ok(false),
+        Ok(false) => Err(ErrorKind::NotADirectory.into()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod export_folder_tests {
+    use super::export_folder_is_missing;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn only_a_missing_export_folder_requires_replacement() {
+        assert!(export_folder_is_missing(Err(ErrorKind::NotFound.into())).unwrap());
+        assert!(!export_folder_is_missing(Ok(true)).unwrap());
+        assert_eq!(export_folder_is_missing(Ok(false)).unwrap_err().kind(), ErrorKind::NotADirectory);
+
+        let err = export_folder_is_missing(Err(Error::new(ErrorKind::PermissionDenied, "permission to inspect the folder was denied"))).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "permission to inspect the folder was denied");
+    }
+}
+
+fn open_export_dialog(app: &mut LightcraftApp, prev: &Value, dir: String, photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>) {
+    // Stored settings: a depth the format lacks (saved before #1952) opens at the format's own.
+    let mut opts = lightcraft_engine::export::ExportOptions::from_json(&lightcraft_engine::export::ExportOptions::known_keys_only(prev));
+    // The dialog has no rights field, so a previous automation override must stay out of it.
+    opts.rights = None;
+    // No previous export: 2048 px long edge. A previous full-size export keeps full size.
+    let full_size = opts.resize.is_none() && lightcraft_engine::export::ExportOptions::has_size_param(prev);
+    let resize = opts.resize.unwrap_or_default();
+    let limit_kb = prev.get("limitKb").and_then(Value::as_u64).unwrap_or(0) as u32;
+    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb, dir, photos });
+}
+
 /// Part 10 of 12 of the UI commands; `None` means the id is not one of this part's.
 fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "dialog.export" => {
             let prev = app.session.last_export.clone().unwrap_or_default();
-            let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
             let dir = prev.get("dir").and_then(Value::as_str).map(str::to_string).unwrap_or_else(crate::control::default_export_dir);
-            // stored settings: a depth the format lacks (saved before #1952) opens at the format's own
-            let mut opts = lightcraft_engine::export::ExportOptions::from_json(&lightcraft_engine::export::ExportOptions::known_keys_only(&prev));
-            // the dialog has no rights field: a rights override of the previous export (set through
-            // automation) would be hidden here and silently written into unrelated exports. A preset
-            // chosen in the dialog still brings its own, and Export with Previous repeats it.
-            opts.rights = None;
-            // no previous export: 2048 px long edge; a previous full-size export: full size
-            let full_size = opts.resize.is_none() && lightcraft_engine::export::ExportOptions::has_size_param(&prev);
-            let resize = opts.resize.unwrap_or_default();
-            app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb: u("limitKb", 0) as u32, dir });
+            open_export_dialog(app, &prev, dir, None);
             Ok(Value::Null)
         }
         "merge.hdrLast" => crate::merge::start_last(app, "merge.hdr"),
@@ -1803,7 +1920,7 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                     let req = PickRequest::files(None, crate::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS);
                     match crate::pick::ask(app, id, p, "paths", req, |s| s.pick_files.as_mut().map(|f| f())) {
                         Picked::Now(paths) => paths,
-                        Picked::Later | Picked::Unavailable => return Some(Ok(Value::Null)),
+                        Picked::Later | Picked::Unavailable | Picked::Failed(_) => return Some(Ok(Value::Null)),
                     }
                 }
             };
@@ -1815,6 +1932,10 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             import_into_album(app, p, r)
         }
         "file.importLightroom" => {
+            // the browser build can't import a catalog at all, path or not: say that, not "no dialog"
+            if cfg!(target_arch = "wasm32") {
+                return Some(Err(crate::lightroom_import::UNSUPPORTED_IN_BROWSER.into()));
+            }
             // where the catalog goes (#2672): checked before a file dialog opens
             let req = match crate::lightroom_destination::Request::parse(p) {
                 Ok(req) => req,
@@ -1836,10 +1957,13 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                         crate::i18n::tr("Lightroom Classic Catalog"),
                         &["lrcat", "zip"],
                     );
-                    // (the dialog's answer comes back under `paths`: a list)
-                    match crate::pick::ask(app, id, p, "paths", req, |s| s.pick_lightroom_catalog.as_mut().and_then(|f| f()).map(|x| vec![x])) {
+                    // (the dialog's answer comes back under `paths`: a list; a catalog dialog that opened and
+                    // was cancelled answers an empty list, so it stays quiet even after the background one failed)
+                    match crate::pick::ask(app, id, p, "paths", req, |s| s.pick_lightroom_catalog.as_mut().map(|f| f().into_iter().collect())) {
                         Picked::Now(v) => v,
-                        Picked::Later | Picked::Unavailable => Vec::new(),
+                        Picked::Failed(e) => return Some(Err(format!("the file dialog couldn't open: {e}"))),
+                        Picked::Unavailable => return Some(Err(NO_FILE_DIALOG.into())),
+                        Picked::Later => Vec::new(),
                     }
                 }
             };
@@ -1911,11 +2035,9 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             // a folder (searched recursively) into the import review
             let path = match p.get("path").and_then(Value::as_str) {
                 Some(x) => Some(x.to_string()),
-                None => match crate::pick::ask(app, id, p, "path", PickRequest::folder(crate::i18n::tr("Import from Folder…")), |s| {
-                    s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])
-                }) {
-                    Picked::Now(v) => v.into_iter().next(),
-                    Picked::Later | Picked::Unavailable => None,
+                None => match ask_folder(app, id, p, "path", "Import from Folder…") {
+                    Ok(path) => path,
+                    Err(e) => return Some(Err(e)),
                 },
             };
             match path {
@@ -1951,7 +2073,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                     match crate::pick::ask(app, id, p, "path", req, |s| s.save_preset_file.as_mut().map(|f| f(&name).into_iter().collect())) {
                         Picked::Now(v) => v.into_iter().next(),
                         Picked::Later => return Some(Ok(Value::Null)),
-                        Picked::Unavailable => return Some(Err("no file dialog on this platform".into())),
+                        Picked::Unavailable | Picked::Failed(_) => return Some(Err("no file dialog on this platform".into())),
                     }
                 }
             };
@@ -1988,12 +2110,76 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             crate::links::open(app, url)
         }
         "app.exportPrevious" => match app.session.last_export.clone() {
-            Some(prev) => export_and_warn(app, ctx, &lightcraft_engine::export::ExportOptions::known_keys_only(&prev)),
+            Some(prev) => export_previous(app, ctx, prev),
             None => Err("nothing exported yet — use Export…".into()),
         },
         _ => return None,
     };
     Some(r)
+}
+
+fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value) -> Result<Value, String> {
+    let params = lightcraft_engine::export::ExportOptions::known_keys_only(&previous);
+    let Some(dir) = previous_export_folder(&previous).map(str::to_owned) else { return export_and_warn(app, ctx, &params) };
+    let library = app.session.library_generation();
+    let photos = crate::control::export_selection(app);
+    if photos.is_empty() {
+        return Err("no photo selected".into());
+    }
+    if app.headless_host {
+        return finish_export_previous(app, ctx, &previous, params, check_export_folder(&dir)?, Some((library, photos)));
+    }
+
+    const TASK: &str = "Checking previous export folder";
+    if app.tasks.is_running(TASK) {
+        return Err(crate::i18n::tr("The previous export folder is already being checked. Try again when the check finishes.").to_string());
+    }
+    crate::tasks::spawn(
+        app,
+        TASK,
+        Some("export"),
+        move || check_export_folder(&dir),
+        move |app, ctx, checked| {
+            if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
+                app.toast_error(
+                    ctx,
+                    crate::i18n::tr(
+                        "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
+                    ),
+                );
+                return;
+            }
+            if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos)))) {
+                app.toast_error(ctx, err);
+            }
+        },
+    )?;
+    Ok(json!({"background": true}))
+}
+
+fn finish_export_previous(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    previous: &Value,
+    mut params: Value,
+    missing: bool,
+    photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>,
+) -> Result<Value, String> {
+    if missing {
+        if app.ui.dialog.is_some() {
+            return Err(crate::i18n::tr(
+                "The previous export folder is no longer available. Close the open dialog and choose Export with Previous again.",
+            )
+            .to_string());
+        }
+        open_export_dialog(app, previous, String::new(), photos);
+        app.toast_error(ctx, crate::i18n::tr("The previous export folder is no longer available. Choose another folder."));
+        return Ok(json!({"dialog": "export"}));
+    }
+    if let Some((_, photos)) = photos {
+        params["ids"] = json!(photos.iter().map(|id| id.0).collect::<Vec<_>>());
+    }
+    export_and_warn(app, ctx, &params)
 }
 
 /// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,
@@ -2335,7 +2521,7 @@ fn photo_locate_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Str
             let req = PickRequest::file(crate::i18n::tr("Locate Missing File…"), crate::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS);
             match crate::pick::ask(app, "photo.locate", p, "path", req, |s| s.pick_files.as_mut().map(|f| f())) {
                 Picked::Now(v) => v.into_iter().next(),
-                Picked::Later | Picked::Unavailable => None,
+                Picked::Later | Picked::Unavailable | Picked::Failed(_) => None,
             }
         }
     };
@@ -2353,12 +2539,7 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
     let title = if within.is_some() { "Locate Missing Files…" } else { "Find Missing Photos…" };
     let folder = match p.get("folder").and_then(Value::as_str) {
         Some(f) => Some(f.to_string()),
-        None => match crate::pick::ask(app, id, p, "folder", PickRequest::folder(crate::i18n::tr(title)), |s| {
-            s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])
-        }) {
-            Picked::Now(v) => v.into_iter().next(),
-            Picked::Later | Picked::Unavailable => None,
-        },
+        None => ask_folder(app, id, p, "folder", title)?,
     };
     let Some(folder) = folder else { return Ok(Value::Null) };
     // the search (checking every photo's file, walking the folder) runs on a worker thread;
@@ -2402,7 +2583,9 @@ fn photo_tag_from_tracklog_command(app: &mut LightcraftApp, _ctx: &egui::Context
             let req = PickRequest::file(crate::i18n::tr("Auto-Tag from Tracklog"), crate::i18n::tr("GPS Track Log"), &["gpx"]);
             match crate::pick::ask(app, id, p, "path", req, |s| s.pick_tracklog.as_mut().map(|f| f())) {
                 Picked::Now(v) => v.into_iter().next(),
-                Picked::Later | Picked::Unavailable => None,
+                Picked::Failed(e) => return Err(format!("the file dialog couldn't open: {e}")),
+                Picked::Unavailable => return Err(NO_FILE_DIALOG.into()),
+                Picked::Later => None,
             }
         }
     };
@@ -2457,7 +2640,7 @@ fn paths_or_pick(
         None => match crate::pick::ask(app, id, p, "paths", request, now) {
             Picked::Now(paths) => paths,
             Picked::Later => return Err(Ok(Value::Null)),
-            Picked::Unavailable => return Err(Err("no file dialog on this platform".into())),
+            Picked::Unavailable | Picked::Failed(_) => return Err(Err("no file dialog on this platform".into())),
         },
     };
     if paths.is_empty() {
@@ -2705,7 +2888,7 @@ fn file_import_keywords_command(app: &mut LightcraftApp, ctx: &egui::Context, id
                     None => return Ok(Value::Null),
                 },
                 Picked::Later => return Ok(Value::Null),
-                Picked::Unavailable => return Err("no file dialog on this platform".into()),
+                Picked::Unavailable | Picked::Failed(_) => return Err("no file dialog on this platform".into()),
             }
         }
     };
@@ -2737,7 +2920,7 @@ fn file_export_keywords_command(app: &mut LightcraftApp, ctx: &egui::Context, id
                     None => return Ok(Value::Null),
                 },
                 Picked::Later => return Ok(Value::Null),
-                Picked::Unavailable => return Err("no file dialog on this platform".into()),
+                Picked::Unavailable | Picked::Failed(_) => return Err("no file dialog on this platform".into()),
             }
         }
     };
@@ -2785,7 +2968,7 @@ fn file_export_mask_effects_command(app: &mut LightcraftApp, ctx: &egui::Context
             match crate::pick::ask(app, id, p, "path", req, |s| s.save_preset_file.as_mut().map(|f| f(&name).into_iter().collect())) {
                 Picked::Now(v) => v.into_iter().next(),
                 Picked::Later => return Ok(Value::Null),
-                Picked::Unavailable => return Err("no file dialog on this platform".into()),
+                Picked::Unavailable | Picked::Failed(_) => return Err("no file dialog on this platform".into()),
             }
         }
     };
@@ -2855,7 +3038,7 @@ fn file_export_curve_presets_command(app: &mut LightcraftApp, ctx: &egui::Contex
             }) {
                 Picked::Now(v) => v.into_iter().next(),
                 Picked::Later => return Ok(Value::Null),
-                Picked::Unavailable => return Err("no file dialog on this platform".into()),
+                Picked::Unavailable | Picked::Failed(_) => return Err("no file dialog on this platform".into()),
             }
         }
     };
