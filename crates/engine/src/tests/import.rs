@@ -5889,3 +5889,91 @@ fn reload_repairs_old_source_classification_without_replacing_edits() {
         assert_eq!(s.catalog.photo(id).unwrap(), &repaired);
     }
 }
+
+/// An Auto white balance stores the numbers worked out on the photo's own pixels. A preset on Auto
+/// carries the temperature and tint of the photo it was saved from; importing with it, or through the
+/// import defaults, gives the photo its own Auto, as `develop.wb` does, not the preset's numbers.
+#[test]
+fn import_with_an_auto_white_balance_preset_works_out_the_photos_own_auto() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    use lightcraft_develop::{Preset, WbMode};
+    let src = temp_dir("auto-wb-preset");
+    write_png(&src.join("one.png"), 40);
+    write_png(&src.join("two.png"), 200);
+    let preset = Preset {
+        id: "user.0.auto-foreign".into(),
+        name: "Auto foreign".into(),
+        group: "User Presets".into(),
+        settings: json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
+        favorite: false,
+        builtin: false,
+    };
+    let foreign = (3000.0, 40.0);
+    let stored = |s: &Session, name: &str| {
+        let p = s.catalog.photos().find(|p| p.file_name == name).unwrap();
+        (p.id, p.develop.wb)
+    };
+    let mut s = Session::new().with_fs();
+    s.presets.push(preset.clone());
+
+    // import with the preset
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let opts = ImportOptions { preset: Some(preset.clone()), ..Default::default() };
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let prepared = job.prepare(&[src.join("one.png").to_string_lossy().into_owned()], &cancel);
+    commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let (one, imported) = stored(&s, "one.png");
+    assert_eq!(imported.mode, WbMode::Auto);
+
+    // the same photo given its Auto by develop.wb
+    s.execute("library.select", &json!({"ids": [one.0], "active": one.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let own = stored(&s, "one.png").1;
+    println!("foreign {foreign:?}, imported ({}, {}), develop.wb auto ({}, {})", imported.temp, imported.tint, own.temp, own.tint);
+    assert!((own.temp, own.tint) != foreign, "the test photo's own Auto must differ from the preset's numbers");
+    assert_eq!((imported.temp, imported.tint), (own.temp, own.tint), "import with the preset keeps the preset's numbers instead of the photo's Auto");
+
+    // import defaults
+    s.presets.push(Preset { id: "user.1.default".into(), ..preset.clone() });
+    s.import_defaults.other_preset = Some("user.1.default".into());
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    let prepared = job.prepare(&[src.join("two.png").to_string_lossy().into_owned()], &cancel);
+    commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let (two, by_default) = stored(&s, "two.png");
+    s.execute("library.select", &json!({"ids": [two.0], "active": two.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let own = stored(&s, "two.png").1;
+    println!("defaults ({}, {}), develop.wb auto ({}, {})", by_default.temp, by_default.tint, own.temp, own.tint);
+    assert_eq!((by_default.temp, by_default.tint), (own.temp, own.tint), "import defaults keep the preset's numbers instead of the photo's Auto");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// `preset.apply` of an Auto preset on a photo (the reference for what an import should give).
+#[test]
+fn preset_apply_of_an_auto_white_balance_preset_on_an_imported_photo() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("auto-wb-apply");
+    write_png(&src.join("one.png"), 40);
+    let mut s = Session::new().with_fs();
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.0.auto-foreign".into(),
+        name: "Auto foreign".into(),
+        group: "User Presets".into(),
+        settings: json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
+        favorite: false,
+        builtin: false,
+    });
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    let prepared = job.prepare(&[src.join("one.png").to_string_lossy().into_owned()], &cancel);
+    commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    s.execute("preset.apply", &json!({"id": "user.0.auto-foreign"})).unwrap();
+    let wb = s.develop_of(id).unwrap().wb;
+    println!("preset.apply: ({}, {}) mode {:?}", wb.temp, wb.tint, wb.mode);
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let own = s.develop_of(id).unwrap().wb;
+    assert_eq!((wb.temp, wb.tint), (own.temp, own.tint), "preset.apply: {:?}, develop.wb auto: {:?}", (wb.temp, wb.tint), (own.temp, own.tint));
+    let _ = std::fs::remove_dir_all(src);
+}
