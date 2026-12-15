@@ -257,7 +257,7 @@ fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
     let needs = settings
         .get("negative")
         .and_then(Value::as_object)
-        .is_some_and(|n| n.get("measured").is_some_and(Value::is_object) && !n.contains_key("measure_border"));
+        .is_some_and(|n| n.get("measured").is_some_and(crate::settings::is_complete_measurement) && !n.contains_key("measure_border"));
     if !needs {
         return std::borrow::Cow::Borrowed(settings);
     }
@@ -321,7 +321,7 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
     // it states one, and a base without a measurement names none, so the photo keeps its own.
     if patch.contains_key("measured") {
         let side = if t >= 0.5 { Some(patch) } else { base };
-        let measured = side.and_then(|o| o.get("measured")).is_some_and(Value::is_object);
+        let measured = side.and_then(|o| o.get("measured")).is_some_and(crate::settings::is_complete_measurement);
         let stated = side.and_then(|o| o.get("measure_border")).filter(|v| v.is_number()).cloned();
         // a base states its border also without a measurement: that border is nobody's, the photo's stays
         let border = if t >= 0.5 { stated } else { stated.filter(|_| measured) };
@@ -1076,10 +1076,13 @@ mod tests {
         }
         // a cleared measurement keeps the photo's border, below half amount, above it and at 100 %
         current.negative.measure_border = 0.30;
-        let clear = Preset { settings: json!({"negative": {"measured": null}}), ..p.clone() };
-        for t in [0.25, 0.75, 1.0] {
-            let out = clear.apply_on(&current, &DevelopSettings::default(), t);
-            assert_eq!(out.negative.measure_border, 0.30, "cleared measurement keeps the border at {t}");
+        // (an empty measurement object, which reads as no measurement, clears it too)
+        for cleared in [json!(null), json!({})] {
+            let clear = Preset { settings: json!({"negative": {"measured": cleared}}), ..p.clone() };
+            for t in [0.25, 0.75, 1.0] {
+                let out = clear.apply_on(&current, &DevelopSettings::default(), t);
+                assert_eq!(out.negative.measure_border, 0.30, "cleared measurement {cleared} keeps the border at {t}");
+            }
         }
         // below half amount the original's measurement comes back with the border it was made with
         let mut original = DevelopSettings::default();
