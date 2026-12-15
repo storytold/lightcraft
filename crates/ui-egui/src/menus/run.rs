@@ -2457,11 +2457,17 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
         Ok(v) => {
             let n = v["found"].as_array().map_or(0, Vec::len);
             let left = v["missing"].as_u64().unwrap_or(0);
-            let unsure = v["ambiguous"].as_array().map_or(0, Vec::len);
-            let unsure = if unsure > 0 {
+            let unsure_list = v["ambiguous"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let unsure = unsure_list.len();
+            // several look-alikes each (a folder's search), or a file that may be the photo but nothing confirms it
+            // (another drive's)
+            let look_alikes = unsure_list.iter().all(|a| a["candidates"].as_array().is_some_and(|c| c.len() > 1));
+            let unsure = if unsure == 0 {
+                String::new()
+            } else if look_alikes {
                 crate::i18n::tr_format!(" ({unsure} with several look-alike files: use Locate)", unsure = unsure)
             } else {
-                String::new()
+                crate::i18n::tr_format!(" ({unsure} not confirmed: check with Locate)", unsure = unsure)
             };
             app.toast(
                 ctx,

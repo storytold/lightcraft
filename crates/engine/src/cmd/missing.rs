@@ -738,14 +738,14 @@ pub struct DriveIo<'a> {
 /// has its photos on a copy of the drive, finds them without walking any folder. A file found there is another
 /// photo, and skipped, when
 /// 1. its size isn't the one on record (when there is one);
-/// 2. the time it was taken, read from its first [`CAPTURE_PREFIX`] bytes, isn't the one on record, to the second
-///    (when both are known);
-/// 3. with `verify_hash`, its content hash isn't the one on record (when the library knows one; the whole file is
+/// 2. with `verify_hash`, its content hash isn't the one on record (when the library knows one; the whole file is
 ///    read).
 ///
 /// What remains is taken only on positive evidence that it is this photo: the content hash confirmed, or a size
-/// on record and a capture time known on both sides that both match. A file without that evidence (no size or
-/// capture time to compare, no hash) is reported in `ambiguous` for the user to confirm, never relinked by itself.
+/// on record and a capture time known on both sides that both match (the time it was taken, read from its first
+/// [`CAPTURE_PREFIX`] bytes, to the second). A file without that evidence (no size or capture time to compare, a
+/// capture time that differs, no hash) is reported in `ambiguous` for the user to confirm, never relinked by
+/// itself; a confirmed hash wins over a capture time edited since.
 /// Found on several drives, a file whose hash confirms it everywhere is taken from the first; otherwise the photo
 /// is ambiguous too.
 ///
@@ -807,18 +807,16 @@ pub fn plan_other_drives_with(
             if size_known && (io.size)(&file) != Some(c.size) {
                 continue;
             }
-            // 2. a capture time known on both sides must match, to the second
-            let time_matches = match (&want_time, (io.captured)(&file).as_deref().and_then(capture_key)) {
-                (Some(want), Some(got)) if &got != want => continue,
-                (Some(_), Some(_)) => true,
-                _ => false,
-            };
-            // 3. the content hash on record, when asked for and known, must match
+            // 2. the content hash on record, when asked for and known, must match: it decides even when the capture
+            //    times differ (one edited since)
             let hashed = match hash {
                 Some(h) if (io.hash)(&file).as_deref() != Some(h) => continue,
                 Some(_) => true,
                 None => false,
             };
+            // 3. otherwise a size and a capture time known on both sides must match, to the second; a file of
+            //    another time isn't taken, but left for the user to confirm
+            let time_matches = matches!((&want_time, (io.captured)(&file).as_deref().and_then(capture_key)), (Some(want), Some(got)) if &got == want);
             hits.push(Hit { file, proven: hashed || (size_known && time_matches), hashed });
         }
         let pick = match hits.as_slice() {
@@ -1117,8 +1115,9 @@ mod drive_tests {
     }
 
     #[test]
-    fn another_photo_at_the_same_path_is_left_alone() {
-        // the same name, folder and size, but taken at another time, or with another content
+    fn another_photo_at_the_same_path_is_never_relinked() {
+        // the same name, folder and size, but taken at another time (left for the user to confirm), or with
+        // another content, or another size (skipped)
         let disk = Disk(HashMap::from([
             (r"E:\Import\DSC00001.ARW".to_string(), (100, Some("2019:01:01 09:00:00"), "other")),
             (r"E:\Import\DSC00002.ARW".to_string(), (100, Some("2020:05:01 10:00:02"), "other")),
@@ -1132,9 +1131,23 @@ mod drive_tests {
         let plan = disk.plan(&lost, &[r"E:\"], true);
         assert!(plan.found.is_empty(), "{:?}", plan.found);
         assert_eq!(plan.missing, 3);
+        assert_eq!(plan.ambiguous.iter().map(|a| a.id.0).collect::<Vec<_>>(), [1], "another time: not sure");
         // with the full check off, the hash isn't read: only the size and the time decide
         let plan = disk.plan(&lost, &[r"E:\"], false);
         assert_eq!(plan.found.iter().map(|f| f.id.0).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn a_photo_whose_capture_time_was_edited_is_found_by_its_content() {
+        let disk = Disk(HashMap::from([(r"E:\Import\a.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h1"))]));
+        // the library's capture time was corrected (a camera clock an hour off) after the import
+        let lost = [photo(1, r"D:\Import\a.ARW", 100, Some("2020:05:01 11:00:00"), Some("h1"))];
+        let plan = disk.plan(&lost, &[r"E:\"], true);
+        assert_eq!(plan.found.iter().map(|f| f.id.0).collect::<Vec<_>>(), [1], "{plan:?}");
+        // without the hash, another time is only a guess: for the user to confirm
+        let plan = disk.plan(&lost, &[r"E:\"], false);
+        assert!(plan.found.is_empty());
+        assert_eq!(plan.ambiguous.iter().map(|a| a.id.0).collect::<Vec<_>>(), [1]);
     }
 
     #[test]
