@@ -51,7 +51,8 @@ fn existing_dng_names(path: &str) -> Vec<PathBuf> {
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Convert a copied raw on an import worker and keep the verified file handle for cleanup and backup.
+/// Convert a copied raw on an import worker and keep the verified file handle, which later
+/// identifies the output when the raw copy is cleaned up and when the catalog reconciles it.
 pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,

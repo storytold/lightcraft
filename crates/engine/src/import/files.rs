@@ -681,6 +681,7 @@ mod prepared_tests {
             input_hash: None,
             copy: None,
             generated_dng: false,
+            raw_left: None,
             sidecar: None,
             placed: None,
             backup: None,

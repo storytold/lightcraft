@@ -49,7 +49,8 @@ pub struct ImportJob {
     local_files: HashMap<String, (u64, String)>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
     pub(super) by_hash: HashMap<String, Option<PhotoId>>,
-    /// Paths of deleted duplicates, captured before the worker starts.
+    /// The deleted photos a Restore import can bring back, with the path and content each had.
+    /// Filled by [`ImportJob::look_up_library`], on the thread that prepares the files.
     restore_sources: HashMap<PhotoId, RestoreSource>,
     pub(super) probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
@@ -190,12 +191,19 @@ impl CopyOutput {
         let Some(stamp) = copy_path_stamp(path) else { return false };
         #[cfg(unix)]
         {
-            Some(stamp) == self.stamp
-                && expected.is_none_or(|hash| {
-                    self.verified_hash.as_deref() == Some(hash)
-                        || crate::read_file::open_for_read(path)
-                            .is_ok_and(|file| verified_bytes(&file, stamp, hash) && copy_path_stamp(path) == Some(stamp))
-                })
+            let unchanged = Some(stamp) == self.stamp;
+            // A change time moved by a chmod, an extended attribute or a sync tool makes no other file:
+            // the same inode is still ours when its bytes are the verified ones.
+            let same_file = self.stamp.is_some_and(|old| (old.identity.0, old.identity.1) == (stamp.identity.0, stamp.identity.1));
+            match expected {
+                None => unchanged,
+                Some(hash) => {
+                    same_file
+                        && ((unchanged && self.verified_hash.as_deref() == Some(hash))
+                            || crate::read_file::open_for_read(path)
+                                .is_ok_and(|file| verified_bytes(&file, stamp, hash) && copy_path_stamp(path) == Some(stamp)))
+                }
+            }
         }
         #[cfg(windows)]
         {
@@ -269,10 +277,13 @@ pub(super) struct ReadyFile {
     pub(super) path: String,
     pub(super) stored: String,
     pub(super) info: ProbeInfo,
-    /// Copy as DNG's original input identity, only for this job's duplicate lookup.
+    /// Copy as DNG's original input identity: an alias for this job's duplicate lookup, and in
+    /// Fresh mode it also picks the trashed photos of the input raw that the import replaces.
     pub(super) input_hash: Option<String>,
     pub(super) copy: Option<CopyOutput>,
     pub(super) generated_dng: bool,
+    /// Copy as DNG: the copied raw that stays beside the DNG, with why (the report keeps it).
+    pub(super) raw_left: Option<Kept>,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
@@ -320,7 +331,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, input_hash, copy, generated_dng, sidecar, placed, backup } = *ready;
+            let ReadyFile { path, stored, info, input_hash, copy, generated_dng, raw_left, sidecar, placed, backup } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.iter().chain(&input_hash).find_map(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -343,7 +354,18 @@ impl Prepared {
                     })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, input_hash, copy, generated_dng, sidecar, placed, backup })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile {
+                    path,
+                    stored,
+                    info,
+                    input_hash,
+                    copy,
+                    generated_dng,
+                    raw_left,
+                    sidecar,
+                    placed,
+                    backup,
+                })));
             }
         }
         self.items = items;
@@ -590,8 +612,10 @@ impl ImportJob {
                 if p.deleted
                     && self.opts.on_deleted == OnDeleted::Restore
                     && let Source::File { path } = &p.source
+                    && let Some(hash) = crate::cmd::missing::stored_hash(p)
                 {
-                    self.restore_sources.insert(p.id, RestoreSource { path: path.clone(), hash: h.clone(), format: p.format.clone() });
+                    // (the file's own hash: a Duplicate's stored hash carries a `:dup<id>` suffix its file doesn't)
+                    self.restore_sources.insert(p.id, RestoreSource { path: path.clone(), hash: hash.to_owned(), format: p.format.clone() });
                 }
             }
         }
@@ -772,8 +796,15 @@ impl ImportJob {
             }
             // same bytes as a library photo: skipped below, once its capture time is known (and,
             // when the import makes a record of it, once it is read as a file import reads it)
-            let duplicate_of =
-                info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| self.by_hash.get(h).map(|existing| (h.clone(), *existing)));
+            // (a deleted photo's own file that still holds its bytes is that photo's, even when another
+            // photo has the same content: a Duplicate's file has its original's hash)
+            let own_deleted = self.by_path.get(&path).filter(|_| !opts.local).and_then(|(id, _, _)| {
+                self.restore_sources.get(id).filter(|source| info.content_hash.as_deref() == Some(source.hash.as_str())).map(|_| *id)
+            });
+            let duplicate_of = info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| match own_deleted {
+                Some(id) => Some((h.clone(), Some(id))),
+                None => self.by_hash.get(h).map(|existing| (h.clone(), *existing)),
+            });
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
             // file is now (size, dimensions, content) as it joins the library
             if duplicate_of.is_none()
@@ -892,6 +923,7 @@ impl ImportJob {
                 input_hash: None,
                 copy: None,
                 generated_dng: false,
+                raw_left: None,
                 sidecar,
                 placed: None,
                 backup,
