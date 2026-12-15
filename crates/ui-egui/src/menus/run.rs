@@ -1367,6 +1367,37 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             panel(app, ctx, RightPanel::RedEye, "Red Eye");
             Ok(Value::Null)
         }
+        "panel.negative" => {
+            panel(app, ctx, RightPanel::Negative, "Convert Negative");
+            Ok(Value::Null)
+        }
+        "photo.convertNegative" => {
+            let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
+            // (a targeted-adjustment drag in progress is finished first: its release would never be
+            // seen once its tool is put away, and the conversion's edits would join its undo step)
+            if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
+                app.gesture = None;
+            }
+            app.end_drag();
+            // switched on and shown (its section's eye is on), and measured when it has no
+            // measurement yet (a pasted or old conversion)
+            let ready =
+                app.session.develop_of(id).is_some_and(|d| d.negative.enabled && d.section_enabled("negative") && d.negative.measured.is_some());
+            if !ready && let Err(e) = app.run("develop.negative", json!({})) {
+                return Some(Err(e));
+            }
+            app.ui.right = RightPanel::Negative;
+            app.ui.view = ViewMode::Detail;
+            // (full-screen preview and a slideshow show only the photo: the panel would not appear)
+            if app.ui.slideshow.is_some() {
+                crate::panels::slideshow::end(app);
+            }
+            app.ui.fullscreen = false;
+            if !app.ui.tool.starts_with("neg") {
+                app.ui.tool.clear();
+            }
+            Ok(json!({"converted": true}))
+        }
         "panel.info" => {
             panel(app, ctx, RightPanel::Info, "Info");
             Ok(Value::Null)
@@ -1418,7 +1449,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "tool.done" => {
             // Return commits a tool panel (crop, remove, red eye, masking): back to the panel before it
             use RightPanel::*;
-            if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+            if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking | Negative) {
                 if app.ui.right == Crop {
                     app.apply_crop_preview();
                 }
@@ -1431,6 +1462,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.colorMixer" => color_mixer_layout(app, p),
         "panel.close" => {
+            crate::panels::negative::put_selector_away(app);
             app.ui.right = RightPanel::None;
             app.ui.presets = false;
             Ok(Value::Null)
@@ -1449,6 +1481,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 return Err(format!("{s}: no such Edit section"));
             }
             let sec = &s["section.".len()..];
+            crate::panels::negative::put_selector_away(app);
             if app.ui.right != RightPanel::Edit {
                 app.ui.right = RightPanel::Edit;
             }
@@ -1571,6 +1604,28 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.right = RightPanel::Edit;
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = "mixerPicker".into();
+                }
+                "negBase" | "negGray" => {
+                    // (only a photo that converts in Advanced has the row: a pick elsewhere would switch its conversion on)
+                    if !crate::panels::negative::selectors_available(app) {
+                        return Some(Err(format!(
+                            "tool.{tool}: the active photo's Convert Negative conversion must be on, shown and in Advanced (photo.convertNegative, then develop.negative with advanced)"
+                        )));
+                    }
+                    // (a targeted-adjustment drag in progress is finished first, as for Convert Negative:
+                    // the pick would preview inside it and Done would commit both as one step)
+                    if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
+                        app.gesture = None;
+                    }
+                    app.end_drag();
+                    app.ui.right = RightPanel::Negative;
+                    app.ui.view = ViewMode::Detail;
+                    // (full-screen preview and a slideshow show only the photo, as for Convert Negative)
+                    if app.ui.slideshow.is_some() {
+                        crate::panels::slideshow::end(app);
+                    }
+                    app.ui.fullscreen = false;
+                    app.ui.tool = tool.into();
                 }
                 other => return Some(Err(format!("unknown tool `{other}`"))),
             }

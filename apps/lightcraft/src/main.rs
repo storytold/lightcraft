@@ -59,6 +59,7 @@ mod window_gpu;
 
 use lightcraft_engine::Session;
 use lightcraft_ui_egui::panels::library_problem::{Launch, LibraryProblem};
+use lightcraft_ui_egui::panels::notices::{self as notices, Notice};
 use lightcraft_ui_egui::{LightcraftApp, Services, UiState};
 
 mod gpu_crash;
@@ -607,12 +608,16 @@ fn main() -> eframe::Result {
     // (issue #136) — before anything can create it
     let gpu_crash = gpu_crash_check(in_memory);
     let gpu_lost = if gpu_crash.is_none() { gpu_lost_check_at(gpu_lost_marker_path().as_deref(), in_memory) } else { None };
-    // started again after the window's GPU device was lost
+    // started again after the window's GPU device was lost (read once into process state before
+    // anything can spawn; spawned children strip these one-shot markers via `window_gpu::strip_relaunch_env`)
+    let relaunch_env = window_gpu::init_relaunch_env();
     let restart_notice = gpu_lost_restart_check();
     let gpu_crash = gpu_crash.or(gpu_lost);
     let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
-    // a failed start never saves the switched-off preference: its renderer retry keeps the GPU off itself
-    let gpu_off_unsaved = gpu_crash.is_some();
+    // `cpu_only` for a renderer retry: the GPU is off for a crash or loss marker removed above, or
+    // because the relaunch that started this process set `LIGHTCRAFT_GPU=0` (children no longer
+    // inherit it, so the retry has to set it again)
+    let gpu_off_unsaved = gpu_crash.is_some() || relaunch_env.relaunch_set_gpu_off;
     lightcraft_engine::gpu::set_enabled(gpu_on);
     // the window's renderer: probed (Windows) and with a fallback chain, so a driver that can't
     // build egui's pipeline never kills the start-up
@@ -709,22 +714,23 @@ fn main() -> eframe::Result {
                 app.alt_asks_for_library = matches!(launch, Launch::Open { alt_asks: true, .. });
                 lightcraft_ui_egui::i18n::set_language(app.ui.language);
                 app.integrated_titlebar = cfg!(target_os = "macos");
-                app.notices.extend(prefs_warning);
+                app.notices.extend(prefs_warning.map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)));
                 app.notices.extend(launch_notices);
-                app.notices.extend(window_notice);
-                app.notices.extend(restart_notice);
+                app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
+                app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.gpu_notice = true;
                 app.disk_space_notice = true;
                 if session_broken {
-                    app.notices.push(
-                        "LightCraft Nightly could not record this session's exit, so an unexpected close will not be reported next time.".to_string(),
-                    );
+                    app.notices.push(Notice::new(
+                        notices::CRASH_REPORTING_UNAVAILABLE,
+                        "LightCraft Nightly could not record this session's exit, so an unexpected close will not be reported next time.",
+                    ));
                 }
                 if previous_nightly_unclean {
-                    app.notices.push(
-                        "LightCraft Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved."
-                            .to_string(),
-                    );
+                    app.notices.push(Notice::new(
+                        notices::CLOSED_UNEXPECTEDLY,
+                        "LightCraft Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved.",
+                    ));
                     notice_shown_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 // an empty library opens where Import is offered (a grid, with the sidebar); before
@@ -761,7 +767,7 @@ fn main() -> eframe::Result {
                 // after the snapshot above, so the writer saves the switched-off preference
                 if let Some(notice) = gpu_crash {
                     app.ui.settings.gpu = false;
-                    app.notices.push(notice);
+                    app.notices.push(Notice::new(notices::GRAPHICS_PROBLEM, notice));
                 }
                 if let Some(port) = control_port {
                     let rx = control_server::start(port, cc.egui_ctx.clone());
@@ -836,7 +842,7 @@ fn main() -> eframe::Result {
             // choosing a library afterwards would import nothing. Without a marker on disk
             // (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told to use the CPU itself.
             let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
-            let too_soon = lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), started_at.elapsed());
+            let too_soon = lost_again_too_soon(relaunch_env.after_gpu_lost, started_at.elapsed());
             if window_lost.is_some() && too_soon {
                 log::warn!("window: the GPU was lost again right after a restart; not restarting");
             }

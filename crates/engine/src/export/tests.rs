@@ -2037,6 +2037,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         height: 1,
         sidecars: vec![("xmp", bytes.to_vec())],
         gpu_fallback: None,
+        location_removed: None,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2064,7 +2065,15 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
 #[test]
 fn the_conflict_policy_still_applies_to_files_already_on_disk() {
     let guard = crate::originals::OriginalGuard::default();
-    let exported = || Exported { file_name: "a.jpg".into(), bytes: b"new".to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+    let exported = || Exported {
+        file_name: "a.jpg".into(),
+        bytes: b"new".to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: Vec::new(),
+        gpu_fallback: None,
+        location_removed: None,
+    };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
         let to = Destination { dir: "out".into(), exact: None };
@@ -2102,7 +2111,15 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
     let same_file = |a: &str, b: &str| same(a, b) && exists(a);
     let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file }, false);
     for (i, (name, bytes)) in batch.iter().enumerate() {
-        let e = Exported { file_name: name.to_string(), bytes: bytes.to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+        let e = Exported {
+            file_name: name.to_string(),
+            bytes: bytes.to_vec(),
+            width: 1,
+            height: 1,
+            sidecars: Vec::new(),
+            gpu_fallback: None,
+            location_removed: None,
+        };
         placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
     }
     let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
@@ -2227,7 +2244,15 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
         let mut write = crate::export::write_file;
         let mut placer = Placer::new(&o, &to, &mut write, Disk::native(), false);
         for (i, (name, bytes)) in [(first, b"one"), (second, b"two")].into_iter().enumerate() {
-            let e = Exported { file_name: name.into(), bytes: bytes.to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+            let e = Exported {
+                file_name: name.into(),
+                bytes: bytes.to_vec(),
+                width: 1,
+                height: 1,
+                sidecars: Vec::new(),
+                gpu_fallback: None,
+                location_removed: None,
+            };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
         }
         assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);

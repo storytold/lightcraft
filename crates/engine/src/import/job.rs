@@ -1429,6 +1429,7 @@ impl Session {
             minimum_embedded_edge,
             small: Some(Box::new(small)),
             cache_only: None,
+            tone_reference: None,
         })
     }
 

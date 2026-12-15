@@ -199,8 +199,9 @@ pub struct LightcraftApp {
     pub text_focus: bool,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
-    /// Warnings to show one at a time (damaged settings files…, issue #103).
-    pub notices: Vec<String>,
+    /// Warnings to show one at a time, each under its own heading (damaged settings files, an
+    /// upgraded library…, issues #103 and #5658).
+    pub notices: Vec<panels::notices::Notice>,
     pub(crate) updates_rt: updates_ui::Runtime,
     /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
