@@ -78,24 +78,43 @@ pub fn validate_url(s: &str) -> std::result::Result<&str, &'static str> {
     Ok(url)
 }
 
-/// An unbracketed host: no WHATWG forbidden host code points (C0 controls, space, `<`, `>`, `^`, `|`, `%` outside a
-/// valid escape, DEL, ...) and every `%` followed by two hex digits.
+/// WHATWG forbidden domain code points (forbidden host code points plus C0 controls, `%`, and DEL).
+const fn is_forbidden_host_byte(b: u8) -> bool {
+    matches!(b, 0..=0x20 | 0x7f | b'#' | b'%' | b'/' | b':' | b'<' | b'>' | b'?' | b'@' | b'[' | b'\\' | b']' | b'^' | b'|')
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// An unbracketed host: every `%` must be a valid `%XX` escape, and neither raw nor percent-decoded
+/// bytes may be WHATWG forbidden domain code points.
 fn is_valid_reg_name(host: &str) -> bool {
     let b = host.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        match b[i] {
-            b'%' => {
-                if !b.get(i + 1..i + 3).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
-                    return false;
-                }
-                i += 3;
-                continue;
-            }
-            0..=0x20 | 0x7f | b'<' | b'>' | b'^' | b'|' => return false,
-            _ => {}
+        let byte = if b[i] == b'%' {
+            let Some(&[hi, lo]) = b.get(i + 1..i + 3) else {
+                return false;
+            };
+            let (Some(hi), Some(lo)) = (hex_val(hi), hex_val(lo)) else {
+                return false;
+            };
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let raw = b[i];
+            i += 1;
+            raw
+        };
+        if is_forbidden_host_byte(byte) {
+            return false;
         }
-        i += 1;
     }
     true
 }
@@ -325,6 +344,7 @@ mod tests {
         assert_eq!(validate_url("https://[::1]:8080/rights"), Ok("https://[::1]:8080/rights"));
         assert_eq!(validate_url("https://[2001:db8::1]/rights"), Ok("https://[2001:db8::1]/rights"));
         assert_eq!(validate_url("https://ex%41mple.com/rights"), Ok("https://ex%41mple.com/rights"));
+        assert_eq!(validate_url("https://sub%2d1%2eex%41mple.com/rights"), Ok("https://sub%2d1%2eex%41mple.com/rights"));
         assert_eq!(validate_url("https://sub-1.example.co.uk:443/rights"), Ok("https://sub-1.example.co.uk:443/rights"));
         let prefix = "https://example.com/";
         let exact = format!("{prefix}{}", "a".repeat(MAX_URL_BYTES - prefix.len()));
@@ -372,8 +392,18 @@ mod tests {
             "https://exa>mple.com",
             "https://exa|mple.com",
             "https://exa^mple.com",
+            "https://exa%3Cmple.com/rights",
+            "https://exa%3cmple.com/rights",
+            "https://exa%20mple.com/rights",
+            "https://exa%2Fmple.com/rights",
+            "https://exa%40mple.com/rights",
+            "https://exa%00mple.com/rights",
+            "https://exa%7Fmple.com/rights",
+            "https://exa%25mple.com/rights",
+            "https://exa%G1mple.com/rights",
             "https://exa%zzmple.com",
             "https://example.com%4",
+            "https://example.com%",
             "https://exa\u{7f}mple.com",
             too_long.as_str(),
         ] {
