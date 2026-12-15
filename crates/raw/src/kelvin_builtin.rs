@@ -49,16 +49,17 @@ const BUILTINS: &[Builtin] = &[
             (8000.0, 2.183_593_8, 1.062_5),
         ],
     },
-    // Nikon Z fc: the same five preset temperatures read at 5000 K for the daylight-range preset.
+    // Nikon Z fc: its recorded 5000 K shot is (1.86328125, 1.49609375) for (R/G, B/G); the other points are the
+    // Z5_2 points scaled by the per-channel ratio of that shot to the Z5_2 5210 K point.
     Builtin {
         make: "NIKON",
         model: "Z fc",
         points: [
-            (3000.0, 1.138_671_9, 2.083_984_4),
-            (5000.0, 1.726_562_5, 1.335_937_5),
-            (5500.0, 1.771_484_4, 1.281_25),
-            (5990.0, 1.839_843_8, 1.212_890_6),
-            (8000.0, 2.097_656_3, 1.089_843_8),
+            (3000.0, 1.228_838_2, 2.333_818_8),
+            (5000.0, 1.863_281_25, 1.496_093_75),
+            (5500.0, 1.911_760_3, 1.434_850_1),
+            (5990.0, 1.985_532_7, 1.358_295_6),
+            (8000.0, 2.263_760_3, 1.220_497_5),
         ],
     },
 ];
@@ -140,11 +141,18 @@ mod tests {
     fn z_fc_builtin_covers_and_reads_5000k_shot() {
         assert!(covers(Some("NIKON CORPORATION"), "NIKON Z fc") && covers(None, "Z fc"));
         let p = find(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap();
-        // the preset shot at the 5000 K the camera wrote for it
-        let &(k, r, blue) =
-            find_builtin(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap().points.iter().find(|&&(k, _, _)| k == 5000.0).expect("a 5000 K point");
-        let (t, tint) = p.temp_tint([r, 1.0, blue]).unwrap();
-        assert!((1e6 / t - 1e6 / k as f64).abs() < 10.0 && tint.abs() < 5.0, "{t} {tint}");
+        // the recorded Z fc shot at the 5000 K the camera wrote for it
+        let (t, tint) = p.temp_tint([1.863_281_25, 1.0, 1.496_093_75]).unwrap();
+        assert!((1e6 / t - 1e6 / 5000.0).abs() < 10.0 && tint.abs() < 5.0, "{t} {tint}");
+    }
+
+    #[test]
+    fn z_fc_builtin_covers_and_reads_5000k_shot_review_regression_1() {
+        assert!(covers(Some("NIKON CORPORATION"), "NIKON Z fc") && covers(None, "Z fc"));
+        let p = find(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap();
+        // the recorded Z fc shot at the 5000 K the camera wrote for it
+        let (t, tint) = p.temp_tint([1.863_281_25, 1.0, 1.496_093_75]).unwrap();
+        assert!((1e6 / t - 1e6 / 5000.0).abs() < 10.0 && tint.abs() < 5.0, "{t} {tint}");
     }
 
     #[test]
