@@ -50,6 +50,11 @@ mod reduce_motion;
 mod screen_profile;
 #[cfg(windows)]
 mod win_screen_profile;
+// plain arithmetic: only macOS calls it, and its tests build and run on every platform
+#[cfg(any(target_os = "macos", test))]
+mod traffic_layout;
+#[cfg(target_os = "macos")]
+mod traffic_lights;
 mod window_gpu;
 
 use lightcraft_engine::Session;
@@ -255,6 +260,16 @@ impl eframe::App for App {
             std::process::exit(0);
         }
         self.0.logic(ctx);
+        // AppKit lays the traffic lights out for its own 28 pt title bar and resets that on resize,
+        // full screen and appearance changes: keep them centred on our taller top bar, at the
+        // height it was drawn at last frame (egui points; AppKit's are `zoom_factor` times as many).
+        // No bar drawn (the full-screen photo preview): AppKit's own layout, so the strip where a
+        // drag moves the window stays 28 pt tall.
+        #[cfg(target_os = "macos")]
+        if self.0.integrated_titlebar {
+            let bar = self.0.widgets.iter().find(|(id, _)| id == lightcraft_ui_egui::panels::topbar::TITLEBAR_REGION);
+            traffic_lights::centre_on_bar(bar.map(|(_, bar)| bar.height() * ctx.zoom_factor()));
+        }
         self.1.tick(&mut self.0, ctx);
     }
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
@@ -592,12 +607,16 @@ fn main() -> eframe::Result {
     // (issue #136) — before anything can create it
     let gpu_crash = gpu_crash_check(in_memory);
     let gpu_lost = if gpu_crash.is_none() { gpu_lost_check_at(gpu_lost_marker_path().as_deref(), in_memory) } else { None };
-    // started again after the window's GPU device was lost
+    // started again after the window's GPU device was lost (read once into process state before
+    // anything can spawn; spawned children strip these one-shot markers via `window_gpu::strip_relaunch_env`)
+    let relaunch_env = window_gpu::init_relaunch_env();
     let restart_notice = gpu_lost_restart_check();
     let gpu_crash = gpu_crash.or(gpu_lost);
     let gpu_on = prefs.as_ref().is_none_or(|u| u.settings.gpu) && gpu_crash.is_none();
-    // a failed start never saves the switched-off preference: its renderer retry keeps the GPU off itself
-    let gpu_off_unsaved = gpu_crash.is_some();
+    // `cpu_only` for a renderer retry: the GPU is off for a crash or loss marker removed above, or
+    // because the relaunch that started this process set `LIGHTCRAFT_GPU=0` (children no longer
+    // inherit it, so the retry has to set it again)
+    let gpu_off_unsaved = gpu_crash.is_some() || relaunch_env.relaunch_set_gpu_off;
     lightcraft_engine::gpu::set_enabled(gpu_on);
     // the window's renderer: probed (Windows) and with a fallback chain, so a driver that can't
     // build egui's pipeline never kills the start-up
@@ -793,12 +812,14 @@ fn main() -> eframe::Result {
         // window's renderer after the graphics driver reset the GPU (issue #1337: egui-wgpu panics
         // on the lost device). Not a failed start: no other renderer is tried, and the message
         // says what happened. The panic names a lost device when the window's own device was
-        // lost, which the compute pipeline may never have seen.
+        // lost, which the compute pipeline may never have seen. When the compute pipeline runs on
+        // the window's device and saw it lost, any panic counts (issue #5566: egui-wgpu's
+        // "Failed to create staging buffer" names no loss).
         let mut window_lost = None;
         let stopped = match started {
             Ok(r) => r,
             Err(payload) => {
-                window_lost = lost_device_panic(payload.as_ref());
+                window_lost = lost_device_panic(payload.as_ref(), lightcraft_engine::gpu::window_device_lost());
                 Err(eframe::Error::AppCreation("its window stopped drawing (the renderer panicked)".into()))
             }
         };
@@ -819,7 +840,7 @@ fn main() -> eframe::Result {
             // choosing a library afterwards would import nothing. Without a marker on disk
             // (`LIGHTCRAFT_NO_PREFS`, a failed write) the restart is told to use the CPU itself.
             let files_held = LAUNCH_FILES_HELD.load(std::sync::atomic::Ordering::Relaxed);
-            let too_soon = lost_again_too_soon(window_gpu::relaunched_after_gpu_lost(), started_at.elapsed());
+            let too_soon = lost_again_too_soon(relaunch_env.after_gpu_lost, started_at.elapsed());
             if window_lost.is_some() && too_soon {
                 log::warn!("window: the GPU was lost again right after a restart; not restarting");
             }

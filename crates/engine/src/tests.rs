@@ -48,6 +48,7 @@ mod mask_effects;
 mod mask_geometry;
 mod merge;
 mod move_to_share;
+mod negative;
 #[cfg(unix)]
 mod opened_folder;
 mod organize;
@@ -76,6 +77,37 @@ mod vectorscope;
 mod view_follow;
 mod waveform;
 pub(super) mod xmp;
+
+pub(crate) struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lc-{tag}-{}-{serial}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("could not create test directory {}: {e}", dir.display()),
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn demo() -> Session {
     Session::with_demo()
@@ -1474,6 +1506,34 @@ fn before_is_the_import_state_and_can_be_set_copied_and_swapped() {
     assert_ne!(k1, k2);
 }
 
+/// A preset made or updated from a photo that is not a negative leaves a negative converted;
+/// Sync states the whole conversion, so it switches it off.
+#[test]
+fn presets_from_a_plain_photo_keep_a_negative_converted() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let (negative, plain) = (ids[0], ids[1]);
+    let converts = |s: &Session| s.develop_of(negative).unwrap().negative.enabled;
+    s.execute("library.select", &json!({"ids": [negative], "active": negative})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    let from_negative = s.execute("preset.create", &json!({"name": "Film"})).unwrap()["id"].as_str().unwrap().to_string();
+
+    s.execute("library.select", &json!({"ids": [plain], "active": plain})).unwrap();
+    let from_plain = s.execute("preset.create", &json!({"name": "Plain"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("preset.apply", &json!({"id": from_plain, "ids": [negative]})).unwrap();
+    assert!(converts(&s), "a preset made from a plain photo");
+
+    for update in [json!({"id": from_negative}), json!({"id": from_negative, "groups": ["negative", "light"]})] {
+        s.execute("preset.update", &update).unwrap();
+        s.execute("preset.apply", &json!({"id": from_negative, "ids": [negative]})).unwrap();
+        assert!(converts(&s), "a preset updated from a plain photo: {update}");
+    }
+
+    s.execute("library.select", &json!({"ids": [plain, negative], "active": plain})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert!(!converts(&s), "sync");
+}
+
 #[test]
 fn presets_versions_history_and_select_by() {
     let mut s = demo();
@@ -2165,6 +2225,31 @@ fn auto_sync_carries_the_whole_channel_mixer() {
     s.execute("develop.mixerSwapRB", &json!({})).unwrap();
     let active = s.develop_of(a).unwrap().channel_mixer;
     assert_eq!(s.develop_of(b).unwrap().channel_mixer, active);
+}
+
+/// Auto Sync carries a negative's measurement whole: the delta between two measurements is
+/// leaf-wise, and a merge takes a partial one as the whole measurement.
+#[test]
+fn auto_sync_carries_the_whole_negative_measurement() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::NegativeMeasurement;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let (a, b) = (PhotoId(ids[0]), PhotoId(ids[1]));
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+
+    let m1 = NegativeMeasurement { base: [0.6, 0.5, 0.4], black: [0.5; 3], white: [0.1; 3], balance: [1.0; 3] };
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true, "measured": m1}}})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().negative.measured, Some(m1));
+
+    // only the balance changes on the active photo
+    let m2 = NegativeMeasurement { balance: [1.2, 1.0, 0.9], ..m1 };
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": m2}}})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().negative.measured, Some(m2));
+
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": null}}})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().negative.measured, None);
 }
 
 #[test]
