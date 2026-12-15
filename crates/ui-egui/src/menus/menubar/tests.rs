@@ -926,7 +926,10 @@ fn native_menu_commands_respect_the_blocking_window_policy() {
 
     // A quit/settings notice owns input in the same way.
     h.app.library_problem = None;
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     assert_eq!(native_command_policy(&h.app, "app.settings"), NativeCommand::Blocked);
     assert_eq!(run_native_command(&mut h.app, "app.settings", Value::Null), NativeCommand::Blocked);
     assert!(h.app.ui.dialog.is_none(), "Settings must not open behind a notice");
