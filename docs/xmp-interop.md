@@ -483,7 +483,9 @@ the id. A copy is never written through an id.
 `crs:CameraModelRestriction` names the camera a profile is made for: the profile is then offered (`profiles.menu`, the
 app's profile dropdown and browser, their Favorites and Recent too — the favourite itself is kept) only while the photo
 is from that camera (the catalog's camera name, case and spacing ignored; a restriction without the maker is the
-photo's model exactly, after the maker the photo records: `S1` is not the `Testmaker Mini S1`), or from a camera that isn't
+photo's model exactly, after the maker the photo records: `S1` is not the `Testmaker Mini S1`; for a photo added before
+the maker was recorded, which words are the maker's isn't known and is never guessed, so the restriction is the end of
+the name: `Nikon Z 8` is the `NIKON CORPORATION NIKON Z 8`), or from a camera that isn't
 recorded: a camera that isn't known is not another camera, so a photo without one (an offline catalog record, a file
 whose metadata names no camera) keeps, renders and is offered the profile rather than losing it. A request that names it
 for one photo from another camera (`develop.profile`, Apply Settings JSON `develop.merge`) is refused with a message

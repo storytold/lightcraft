@@ -386,6 +386,53 @@ fn a_content_duplicate_raw_starts_from_its_camera_defaults() {
     assert_eq!((new.develop.wb.temp, new.develop.wb.tint), (5200.0, 4.0), "the file's as-shot white balance");
     assert!(new.develop.optics.lens_profile, "the file's embedded lens corrections are on");
 }
+/// A content duplicate whose file wasn't read takes the camera's and the lens's maker with the camera and lens from the
+/// photo with the same bytes: the camera rule of a profile made for one camera reads which words of the camera are the
+/// maker's from it ("NIKON CORPORATION NIKON Z 8" is the Z 8 of the maker "NIKON CORPORATION"). Before, the new record
+/// had the camera without its maker.
+#[test]
+fn an_offline_content_duplicate_keeps_the_camera_and_lens_makers() {
+    let mut s = crate::Session::new();
+    let other = library_photo(&mut s, "/elsewhere/a.NEF", |p| {
+        p.meta.camera = "NIKON CORPORATION NIKON Z 8".into();
+        p.meta.make = "NIKON CORPORATION".into();
+        p.meta.lens = "NIKKOR Z 50mm f/1.8 S".into();
+        p.meta.lens_make = "Nikon".into();
+    });
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    let files = crate::import::ImportReport {
+        duplicates: vec![crate::import::Duplicate {
+            path: "/missing/test.ARW".into(),
+            existing: Some(other.0),
+            reason: "content",
+            existing_deleted: false,
+            file: None,
+        }],
+        ..Default::default()
+    };
+    let undo0 = s.undo.len();
+    let r = apply_prepared(
+        &mut s,
+        data,
+        ApplyPrepared {
+            update_existing: false,
+            files,
+            index: &mut ImportIndex::default(),
+            archive_path: None,
+            missing_sources: &HashSet::new(),
+            undo0,
+        },
+    )
+    .unwrap()
+    .report;
+    let new = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert_ne!(new.id, other);
+    assert_eq!(new.meta.camera, "NIKON CORPORATION NIKON Z 8", "{r}");
+    assert_eq!(new.meta.make, "NIKON CORPORATION", "the camera's maker comes with the camera");
+    assert_eq!(new.meta.lens_make, "Nikon", "the lens's maker comes with the lens");
+    assert_eq!(new.meta.camera_name().as_deref(), Some("Nikon Z 8"));
+}
 /// A content duplicate takes whether its raw carries a gain table map from its own file's probe, not
 /// from the photo with the same bytes, which may have been imported before the flag was recorded: its
 /// defaults then turn the camera local tone mapping on.

@@ -2639,3 +2639,31 @@ fn a_profile_name_from_a_file_name_holds_only_xml_characters() {
     assert_eq!(crate::profile_refs::look_ref(&d.properties).unwrap()["name"], "badname");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// A photo added before the catalog kept the camera's maker (`make` is "") from a camera whose maker has several words
+/// ("NIKON CORPORATION NIKON Z 8") is offered and takes a profile made for its model ("Nikon Z 8"), and a render job
+/// for it keeps the profile: the maker is never guessed from the camera name. Taking its first word for the maker
+/// left "corporation nikon z 8" for the model, and the profile was refused.
+#[test]
+fn a_photo_without_its_maker_recorded_takes_its_cameras_profile() {
+    let src = temp_dir("unrecordedmaker");
+    let mut s = Session::with_demo();
+    let mut p = (**s.catalog.photos().next().unwrap()).clone();
+    p.id = s.catalog.alloc_photo_id();
+    p.meta.camera = "NIKON CORPORATION NIKON Z 8".into();
+    p.meta.make = String::new();
+    let photo = p.id;
+    s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "z8.xmp", &made_for("Z8 Only", "Z8 Pack", "Nikon Z 8"))]})).unwrap();
+    let id = the_profile(&s).id;
+    assert!(s.profile_fits_photo(&id, photo));
+    let ph = s.catalog.photo(photo).unwrap().clone();
+    assert!(crate::presets::profile_fits(&s.lut_profiles, &id, crate::presets::photo_camera(&ph.meta)));
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    assert!(s.execute("profiles.menu", &json!({})).unwrap().to_string().contains(&id), "offered");
+    s.execute("develop.profile", &json!({"id": id, "amount": 100})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap().profile.id, id);
+    let ph = s.catalog.photo(photo).unwrap().clone();
+    assert_ne!(s.media.camera_profile_salt(&ph, &id), 0, "a render job keeps it");
+    let _ = std::fs::remove_dir_all(&src);
+}
