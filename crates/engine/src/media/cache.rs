@@ -428,6 +428,13 @@ impl MediaCache {
         self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
     }
 
+    /// Whether `a` was decoded as photo `p` is: with the camera profile `p` names and the lens chosen by hand for it (a
+    /// raw's Remove Hot Pixels, which moves a single photosite, is not asked).
+    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo) -> bool {
+        let wanted = self.camera_profile_of(p);
+        a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str()) && a.fits_lens(chosen_lens(p).as_deref())
+    }
+
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.
     /// A source decoded from a smart preview only stands in while the original is offline: its
     /// camera profile is also none, so a profile match would keep the proxy after the drive returns.

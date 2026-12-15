@@ -69,6 +69,8 @@ pub struct ImportJob {
     /// ones read so far: the step before they are handled.
     pub read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// How the files that may end on a preset's Auto white balance are read ([`super::auto_read`]).
+    auto_reader: super::auto_read::AutoReader,
 }
 
 /// The outcome of [`ImportJob::prepare`] for one batch, in file order.
@@ -110,9 +112,22 @@ pub(super) struct ReadyFile {
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
     pub(super) backup: Option<Result<String, String>>,
+    /// The file's thumbnail source, read for the Auto white balance of a preset ([`super::auto_read`]); `None` when
+    /// no preset of the import names Auto, or the file did not decode.
+    pub(super) auto_read: Option<super::auto_read::AutoRead>,
 }
 
 impl Prepared {
+    /// Forget the thumbnail sources read for Auto white balance, as when no file decoded.
+    #[cfg(test)]
+    pub(crate) fn forget_auto_reads(&mut self) {
+        for it in &mut self.items {
+            if let PreparedItem::Ready(r) = it {
+                r.auto_read = None;
+            }
+        }
+    }
+
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
     /// Move (their sources were never touched). Copies stay, like copies of a failed commit.
     pub fn rollback(&self) {
@@ -153,7 +168,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, backup } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, backup, auto_read } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -175,7 +190,7 @@ impl Prepared {
                     })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, auto_read })));
             }
         }
         self.items = items;
@@ -251,6 +266,7 @@ impl ImportJob {
             return Err(crate::cmd::bad("library.import", e));
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
+        let auto_reader = super::auto_read::AutoReader::new(s, &opts);
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
@@ -274,6 +290,7 @@ impl ImportJob {
             done: Default::default(),
             read_total: Default::default(),
             read_done: Default::default(),
+            auto_reader,
         })
     }
 
@@ -662,9 +679,21 @@ impl ImportJob {
                 .backup_root
                 .as_ref()
                 .map(|_| Err("already inside the destination or the library: added where it is, so no backup copy was made".into()));
-            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed: None, backup }))));
+            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile {
+                path,
+                stored,
+                info,
+                sidecar,
+                placed: None,
+                backup,
+                auto_read: None,
+            }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
+        // (the slow part of Auto white balance for the preset's photos: here, not in the commit on the session's thread)
+        if !cancel.load(Relaxed) {
+            self.auto_reader.read(&mut out.items);
+        }
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
         out

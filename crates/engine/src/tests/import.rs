@@ -6057,28 +6057,132 @@ fn merge_of_an_auto_white_balance_gives_the_photo_its_own_auto() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Importing with a preset on Auto stores the preset's numbers only until the photo is read: here they are replaced at
-/// the commit, and a photo whose pixels do not load keeps them.
+/// The Auto white balance of a preset is worked out from pixels the import's worker read, so the commit decodes
+/// nothing: the file may be gone by then. Without a read (a file that did not decode) the preset's numbers stay.
 #[test]
-fn import_with_an_auto_white_balance_preset_keeps_the_numbers_of_a_photo_that_does_not_load() {
+fn the_import_commit_reads_no_pixels_for_an_auto_white_balance() {
     use crate::import::{ImportJob, ImportOptions, commit_prepared};
-    let src = temp_dir("auto-wb-unreadable");
-    write_png(&src.join("one.png"), 40);
-    let preset = lightcraft_develop::Preset {
+    let src = temp_dir("auto-wb-commit-reads-nothing");
+    for (name, v) in [("gone.png", 40), ("unread.png", 200)] {
+        write_png(&src.join(name), v);
+    }
+    let preset = auto_foreign_preset();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let prepare = |s: &mut Session, name: &str| {
+        let mut job = ImportJob::new(s, ImportOptions { preset: Some(preset.clone()), ..Default::default() }).unwrap();
+        let prepared = job.prepare(&[src.join(name).to_string_lossy().into_owned()], &cancel);
+        (job, prepared)
+    };
+    let mut s = Session::new().with_fs();
+    let (job, prepared) = prepare(&mut s, "gone.png");
+    std::fs::remove_file(src.join("gone.png")).unwrap();
+    commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let wb = s.catalog.photos().next().unwrap().develop.wb;
+    assert_eq!(wb.mode, lightcraft_develop::WbMode::Auto);
+    assert_ne!((wb.temp, wb.tint), (3000.0, 40.0), "the photo's own Auto, from the pixels read before the commit");
+
+    let mut s = Session::new().with_fs();
+    let (job, mut prepared) = prepare(&mut s, "unread.png");
+    prepared.forget_auto_reads();
+    commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let wb = s.catalog.photos().next().unwrap().develop.wb;
+    assert_eq!((wb.mode, wb.temp, wb.tint), (lightcraft_develop::WbMode::Auto, 3000.0, 40.0));
+    let _ = std::fs::remove_dir_all(src);
+}
+
+fn auto_foreign_preset() -> lightcraft_develop::Preset {
+    lightcraft_develop::Preset {
         id: "user.0.auto-foreign".into(),
         name: "Auto foreign".into(),
         group: "User Presets".into(),
         settings: json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
         favorite: false,
         builtin: false,
+    }
+}
+
+/// Import `name` from `dir` with `opts` (in a session that has the Auto preset), and the photo it made.
+fn import_with_opts(
+    s: &mut Session,
+    dir: &std::path::Path,
+    name: &str,
+    opts: crate::import::ImportOptions,
+) -> std::sync::Arc<lightcraft_catalog::Photo> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut job = crate::import::ImportJob::new(s, opts).unwrap();
+    let prepared = job.prepare(&[dir.join(name).to_string_lossy().into_owned()], &cancel);
+    crate::import::commit_prepared(s, &job.opts, job.now(), prepared).unwrap();
+    s.catalog.photos().find(|p| p.file_name == name).unwrap().clone()
+}
+
+/// A sidecar's own Auto white balance (its numbers are the photo's) is not replaced by a computed one, whether the
+/// Auto before it came from a default preset or the import's preset names no white balance.
+#[test]
+fn a_sidecars_own_auto_white_balance_survives_an_import_with_presets() {
+    use crate::import::ImportOptions;
+    use lightcraft_develop::{DevelopSettings, WbMode, WbScale, WhiteBalance};
+    let src = temp_dir("auto-wb-sidecar-own");
+    let sidecar = DevelopSettings { wb: WhiteBalance { mode: WbMode::Auto, temp: 4800.0, tint: 12.0, scale: WbScale::Kelvin }, ..Default::default() };
+    let xmp = lightcraft_meta::write_xmp_lc(
+        &lightcraft_meta::Metadata { rating: Some(3), ..Default::default() },
+        &[("settings", serde_json::to_string(&sidecar).unwrap().as_str())],
+    );
+    let neutral = lightcraft_develop::Preset {
+        id: "user.1.warm".into(),
+        name: "Warm".into(),
+        settings: json!({"light": {"exposure": 0.5}}),
+        ..auto_foreign_preset()
+    };
+    for (name, by_default) in [("default.png", true), ("explicit.png", false)] {
+        write_png(&src.join(name), 40);
+        std::fs::write(src.join(name.replace(".png", ".xmp")), &xmp).unwrap();
+        let mut s = Session::new().with_fs();
+        s.presets.extend([auto_foreign_preset(), neutral.clone()]);
+        let opts = if by_default {
+            s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+            ImportOptions::default()
+        } else {
+            ImportOptions { preset: Some(neutral.clone()), ..Default::default() }
+        };
+        let p = import_with_opts(&mut s, &src, name, opts);
+        assert_eq!((p.develop.wb.mode, p.develop.wb.temp, p.develop.wb.tint), (WbMode::Auto, 4800.0, 12.0), "{name}: the sidecar's numbers");
+    }
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// Each Auto look a preset brought is worked out on its own settings: the import look of a default preset on Auto is
+/// not left on the preset's numbers when the import's own preset gives another Auto.
+#[test]
+fn the_import_look_of_a_default_auto_preset_gets_the_photos_own_auto() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-import-look");
+    write_png(&src.join("one.png"), 40);
+    let other = lightcraft_develop::Preset {
+        id: "user.1.auto-other".into(),
+        name: "Auto other".into(),
+        settings: json!({"wb": {"mode": "auto", "temp": 2500.0, "tint": -10.0, "scale": "kelvin"}}),
+        ..auto_foreign_preset()
     };
     let mut s = Session::new().with_fs();
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset), ..Default::default() }).unwrap();
-    let prepared = job.prepare(&[src.join("one.png").to_string_lossy().into_owned()], &cancel);
-    std::fs::remove_file(src.join("one.png")).unwrap();
-    commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
-    let wb = s.catalog.photos().next().unwrap().develop.wb;
-    assert_eq!((wb.mode, wb.temp, wb.tint), (lightcraft_develop::WbMode::Auto, 3000.0, 40.0));
+    s.presets.extend([auto_foreign_preset(), other.clone()]);
+    s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+    let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(other), ..Default::default() });
+    let look = p.import_look.as_ref().expect("the default preset's look").wb;
+    assert_eq!(look.mode, lightcraft_develop::WbMode::Auto);
+    assert_ne!((look.temp, look.tint), (3000.0, 40.0), "the default preset's numbers");
+    assert_eq!((look.temp, look.tint), (p.develop.wb.temp, p.develop.wb.tint), "the photo's own Auto, as its settings have it");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// A photo browsed in Local with an Auto preset is untouched: the browse baseline is taken after its Auto is worked out.
+#[test]
+fn a_local_import_with_an_auto_white_balance_preset_leaves_the_photo_untouched() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-local");
+    write_png(&src.join("one.png"), 40);
+    let mut s = Session::new().with_fs();
+    let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(auto_foreign_preset()), local: true, ..Default::default() });
+    assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (3000.0, 40.0), "the Auto was worked out");
+    assert!(p.untouched_local());
     let _ = std::fs::remove_dir_all(src);
 }

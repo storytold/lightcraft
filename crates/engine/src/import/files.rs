@@ -681,6 +681,7 @@ mod prepared_tests {
             sidecar: None,
             placed: None,
             backup: None,
+            auto_read: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
