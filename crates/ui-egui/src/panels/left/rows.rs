@@ -104,15 +104,43 @@ pub(super) fn tree_inside_at(ctx: &egui::Context, key: egui::Id, above: Option<S
     newest(ctx.data(|d| d.get_temp(inside_key(key))), above)
 }
 
+/// Touch the egui temp entries that hold `keys`' open/inside state (and the monotonic saying
+/// counter) so cached tree flattens do not let egui evict them after a frame without reads.
+pub(super) fn keep_tree_open_alive(ui: &egui::Ui, keys: &[egui::Id]) {
+    ui.data(|d| {
+        let _ = d.get_temp::<u64>(egui::Id::unique("tree-said"));
+        for &key in keys {
+            let _ = d.get_temp::<Said>(key);
+            let _ = d.get_temp::<Said>(inside_key(key));
+        }
+    });
+}
+
 /// Open or close the tree row `key` from now on.
 pub(super) fn set_tree_open(ui: &egui::Ui, key: egui::Id, open: bool) {
+    bump_open_epoch(ui);
     say(ui, key, open, false);
 }
 
 /// Open or close the tree row `key` from now on, and with it every row inside it when `with_inside` (the All-click a
 /// disclosure triangle takes with Option (Alt) held): each row inside checks it as it is drawn ([`tree_inside`]).
 pub(super) fn set_tree_open_with(ui: &egui::Ui, key: egui::Id, open: bool, with_inside: bool) {
+    bump_open_epoch(ui);
     say(ui, key, open, with_inside);
+}
+
+/// Bumped whenever a tree row's open state changes, so a memo of a flattened tree can tell.
+fn bump_open_epoch(ui: &egui::Ui) {
+    let k = egui::Id::unique("side-open-epoch");
+    ui.data_mut(|d| {
+        let e = d.get_temp::<u64>(k).unwrap_or(0);
+        d.insert_temp(k, e + 1);
+    });
+}
+
+/// The current open-state epoch (see [`bump_open_epoch`]).
+pub(super) fn open_epoch(ui: &egui::Ui) -> u64 {
+    ui.data(|d| d.get_temp::<u64>(egui::Id::unique("side-open-epoch")).unwrap_or(0))
 }
 
 /// The row (its widget id, lower-case) the sidebar is asked to scroll to this frame
@@ -827,7 +855,11 @@ fn built_rows(ui: &egui::Ui, rows: Vec<SideRow>, salt: &str, want: Option<&Strin
     let shown: Vec<SideRow> = rows[built.clone()].to_vec();
     let (left, width) = (ui.cursor().left(), ui.available_width());
     for (at, row) in rows.iter().enumerate().filter(|(at, row)| !built.contains(at) && row.register) {
-        register(ui, format!("source:{}", row.id), Rect::from_min_size(pos2(left, top + at as f32 * height), vec2(width, height)));
+        crate::widgets::register_geometry(
+            ui.ctx(),
+            format!("source:{}", row.id),
+            Rect::from_min_size(pos2(left, top + at as f32 * height), vec2(width, height)),
+        );
     }
     (shown, above, below)
 }

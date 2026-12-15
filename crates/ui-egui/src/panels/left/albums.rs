@@ -13,7 +13,26 @@ const LEVEL: f32 = 16.0;
 /// Albums: the tree of albums and the folders they are sorted into. `reveal`: an album just made,
 /// whose folders open down to it.
 pub(super) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Option<u64>) {
-    let kids: AlbumKids = app.session.catalog.album_children_by_parent().into_iter().map(|(k, v)| (k, v.into_iter().cloned().collect())).collect();
+    // the album hierarchy changes only with the catalog, not every frame. One slot keyed by the
+    // library generation and catalog revision, retaining the Arc so the slot never grows and a
+    // library switch with a matching revision cannot serve the wrong library's albums.
+    let kids_key = egui::Id::NULL.with(("album-kids",));
+    let kids: std::sync::Arc<AlbumKids> = match ui.data(|d| d.get_temp::<(u64, u64, std::sync::Arc<AlbumKids>)>(kids_key)) {
+        Some((g, r, arc)) if g == app.session.library_generation() && r == app.session.catalog.revision => arc,
+        _ => {
+            let k = std::sync::Arc::new(
+                app
+                    .session
+                    .catalog
+                    .album_children_by_parent()
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into_iter().cloned().collect()))
+                    .collect::<AlbumKids>(),
+            );
+            ui.data_mut(|d| d.insert_temp(kids_key, (app.session.library_generation(), app.session.catalog.revision, std::sync::Arc::clone(&k))));
+            k
+        }
+    };
     let cat = &app.session.catalog;
     let mut open_to = Vec::new();
     let mut cur = reveal.map(AlbumId).and_then(|id| cat.album(id)).and_then(|a| a.parent);

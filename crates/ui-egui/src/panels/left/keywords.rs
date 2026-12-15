@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use super::albums::refuse_photos;
 use super::dates::browse_all_photos;
 use super::rows::{
-    MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open_with, side_list, tree_inside, tree_open,
+    MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, keep_tree_open_alive, rule, set_tree_open_with, side_list, tree_inside,
+    tree_open,
 };
 use super::{KeywordNode, LightcraftApp, json};
 
@@ -19,13 +20,26 @@ fn open_key(path: &str) -> egui::Id {
 }
 
 /// The rows of `nodes` and, for the open ones, of the keywords inside them; `paths` maps each
-/// row's key back to its keyword.
-fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<SideRow>, paths: &mut HashMap<String, String>, above: Option<Said>) {
+/// row's key back to its keyword, and `open_keys` records every parent row's open-state key so
+/// cache hits can keep their egui temp entries alive.
+fn flatten(
+    ui: &egui::Ui,
+    nodes: &[KeywordNode],
+    depth: usize,
+    rows: &mut Vec<SideRow>,
+    paths: &mut HashMap<String, String>,
+    open_keys: &mut Vec<egui::Id>,
+    above: Option<Said>,
+) {
     for n in nodes {
         let id = row_id(&n.path);
         let has_children = !n.children.is_empty();
-        let open = has_children && tree_open(ui, open_key(&n.path), false, above);
-        let inside = if has_children { tree_inside(ui, open_key(&n.path), above) } else { None };
+        let key = open_key(&n.path);
+        if has_children {
+            open_keys.push(key);
+        }
+        let open = has_children && tree_open(ui, key, false, above);
+        let inside = if has_children { tree_inside(ui, key, above) } else { None };
         let tip = keyword_tip(&n.path, has_children);
         let mut row = SideRow::new(id.clone(), "pin", n.name.clone()).count(Some(n.count)).depth(depth).tip(tip);
         if has_children {
@@ -34,7 +48,7 @@ fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<Si
         paths.insert(id, n.path.clone());
         rows.push(row);
         if open && depth < MAX_DEPTH {
-            flatten(ui, &n.children, depth + 1, rows, paths, inside);
+            flatten(ui, &n.children, depth + 1, rows, paths, open_keys, inside);
         }
     }
 }
@@ -42,11 +56,35 @@ fn flatten(ui: &egui::Ui, nodes: &[KeywordNode], depth: usize, rows: &mut Vec<Si
 /// "Keywords": the library's keyword tree with photo counts (`a|b|c` keywords nest). A click
 /// filters the grid by the keyword (children included), the triangle opens a level, and the
 /// context menu renames, merges or deletes the keyword across the library.
-pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[KeywordNode]) {
+pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, tree: &std::sync::Arc<Vec<KeywordNode>>) {
     let chosen = app.session.filter.keyword.clone();
-    let mut rows = Vec::new();
-    let mut paths = HashMap::new();
-    flatten(ui, nodes, 0, &mut rows, &mut paths, None);
+    // the flattened rows change only when the tree or an open level changes, not every frame. One
+    // slot keyed by the tree pointer, retaining the Arc so a freed tree's address cannot be reused
+    // (ABA) and the slot never grows without bound.
+    let epoch = super::rows::open_epoch(ui);
+    let mkey = egui::Id::NULL.with(("kw-flatten",));
+    type Flat =
+        (u64, std::sync::Arc<Vec<KeywordNode>>, std::sync::Arc<Vec<SideRow>>, std::sync::Arc<HashMap<String, String>>, std::sync::Arc<Vec<egui::Id>>);
+    let (rows, paths) = match ui.data(|d| d.get_temp::<Flat>(mkey)) {
+        Some((e, arc, rows, paths, open_keys)) if e == epoch && std::sync::Arc::ptr_eq(&arc, tree) => {
+            keep_tree_open_alive(ui, &open_keys);
+            (rows, paths)
+        }
+        _ => {
+            let mut rows = Vec::new();
+            let mut paths = HashMap::new();
+            let mut open_keys = Vec::new();
+            flatten(ui, tree, 0, &mut rows, &mut paths, &mut open_keys, None);
+            let rows = std::sync::Arc::new(rows);
+            let paths = std::sync::Arc::new(paths);
+            let open_keys = std::sync::Arc::new(open_keys);
+            ui.data_mut(|d| {
+                d.insert_temp(mkey, (epoch, std::sync::Arc::clone(tree), std::sync::Arc::clone(&rows), std::sync::Arc::clone(&paths), open_keys))
+            });
+            (rows, paths)
+        }
+    };
+    let rows: Vec<SideRow> = rows.as_ref().clone();
     // the chosen keyword's row, however its path is cased
     let selected = rows
         .iter()

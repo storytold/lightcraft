@@ -208,8 +208,7 @@ impl Outcome for ControlOutput {
     }
 }
 
-pub(super) fn show(ui: &mut Ui, widget: &str, rect: Rect, face: Face, label: String, enabled: bool) -> ControlOutput {
-    let t = Tokens::get(ui.ctx());
+pub(super) fn show(ui: &mut Ui, widget: &str, rect: Rect, face: Face, label: String, enabled: bool, t: Tokens) -> ControlOutput {
     let control = KeywordControl { common: Common::new(), accent: t.accent, face, tokens: t, opacity: ui.opacity() };
     let shown = control.label(label).id(egui::Id::unique(widget)).enabled(enabled && ui.is_enabled()).show_at(ui, rect);
     if !super::measuring(ui) {

@@ -161,6 +161,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     built.sort_unstable();
     built.dedup();
     let mut next = Held { focus: None, menu: None, focused: focused_rec(ui.ctx()).map(|rec| rec.stop.id) };
+    let (default_parent, shortcuts) = app.caches.keyword_marks(&app.session.catalog);
+    let list = List {
+        selection: &selection,
+        ticks: &ticks,
+        can_fold: filter.trim().is_empty(),
+        last: &held,
+        default_parent: default_parent.as_deref(),
+        shortcuts: &*shortcuts,
+    };
     let mut after = 0;
     for i in built {
         let Some(r) = rows.get(i).and_then(|&s| flat.row(s)) else { continue };
@@ -168,7 +177,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.add_space((i - after) as f32 * pitch);
         }
         let place = SetPosition::new(i).of(rows.len());
-        let list = List { selection: &selection, ticks: &ticks, can_fold: filter.trim().is_empty(), last: &held };
         row(app, ui, &r, place, &list, &mut next);
         after = i + 1;
     }
@@ -201,6 +209,10 @@ struct List<'a> {
     can_fold: bool,
     /// What kept rows built last pass.
     last: &'a Held,
+    /// Library-wide default parent (`Put New Keywords Inside This Keyword`), if set.
+    default_parent: Option<&'a str>,
+    /// Cleaned, lowercased paths of keywords in the keyword shortcut (`⇧K`).
+    shortcuts: &'a std::collections::HashSet<String>,
 }
 
 impl Held {
@@ -246,9 +258,16 @@ fn live_filter(ui: &mut egui::Ui, filter: &mut String, width: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
     let label = crate::i18n::tr("Filter Keywords");
     let enabled = ui.is_enabled();
-    let (shown, record) = craft::ui::runtime::inspect::record(ui, field.with("inspect"), |ui| {
-        TextField::new(label, Bind::bound(filter)).id(field).enabled(enabled).placeholder(label).limit(None).submits().show_at(ui, rect)
-    });
+    // the inspect record only matters while the field can show its context menu: under the pointer or
+    // focused (a right-click focuses the field, so the menu stays recorded once the pointer leaves)
+    let menuable = ui.rect_contains_pointer(rect) || ui.memory(|m| m.has_focus(field));
+    let (shown, record) = if menuable {
+        craft::ui::runtime::inspect::record(ui, field.with("inspect"), |ui| {
+            TextField::new(label, Bind::bound(filter)).id(field).enabled(enabled).placeholder(label).limit(None).submits().show_at(ui, rect)
+        })
+    } else {
+        (TextField::new(label, Bind::bound(filter)).id(field).enabled(enabled).placeholder(label).limit(None).submits().show_at(ui, rect), None)
+    };
     if measuring(ui) {
         return;
     }
@@ -413,13 +432,13 @@ pub(crate) fn put_inside_label(parent: &str) -> String {
 /// `can_fold`: the triangle opens and closes the level (not while a filter opens it).
 /// `place`: its place in the list, which screen readers say. `next`: what keeps rows built next pass.
 fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, list: &List, next: &mut Held) {
-    let List { selection, ticks, can_fold, last } = *list;
+    let List { selection, ticks, can_fold, last, default_parent, shortcuts } = *list;
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let picked = app.ui.keyword_list_selected.as_deref().is_some_and(|k| same(k, r.path));
     let visible_path = spoken_path(r.path);
     let place = place.level(r.depth + 1);
-    let resp = controls::show(ui, &format!("keywordRow:{}", r.path), rect, Face::Row { selected: picked, place }, visible_path.clone(), true);
+    let resp = controls::show(ui, &format!("keywordRow:{}", r.path), rect, Face::Row { selected: picked, place }, visible_path.clone(), true, t);
     if measuring(ui) {
         return;
     }
@@ -444,7 +463,9 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
     if resp.cancelled && app.ui.dragging_keyword.as_deref().is_some_and(|path| same(path, r.path)) {
         app.ui.dragging_keyword = None;
     }
-    drop_target(app, ui, rect, r.path);
+    if app.ui.dragging_keyword.is_some() || app.ui.dragging_photos.is_some() {
+        drop_target(app, ui, rect, r.path);
+    }
     let inner = Rect::from_min_max(rect.min + vec2(16.0, 0.0), rect.max - vec2(16.0, 0.0));
     let x = inner.left() + 4.0 + r.depth as f32 * INDENT;
     let cy = rect.center().y;
@@ -459,6 +480,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
             Face::Disclosure { open: r.open, can_fold },
             super::left::disclosure_name(r.open, r.name),
             true,
+            t,
         );
         note(&tr);
         if tr.clicked() && can_fold {
@@ -484,6 +506,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
         Face::Check { state, inside: !inside.is_empty(), on },
         format!("{} {}", crate::i18n::tr("Keyword"), visible_path),
         on,
+        t,
     );
     note(&tb);
     if state == Tick::No && !inside.is_empty() {
@@ -493,7 +516,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
     // Keep published visual geometry separate from the larger real tick hit area.
     // register_response uses the visual rect for automation and the actual owner's hit.
     // (with nothing selected it does nothing, and says nothing)
-    let tb = if on {
+    let tb = if on && tb.hovered() {
         let does = crate::i18n::tr(match state {
             Tick::All => "Remove from Selected Photos",
             _ => "Add to Selected Photos",
@@ -513,7 +536,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
     // the count, then the arrow left of it (shown on hover)
     let count = ui.painter().layout_no_wrap(r.count.to_string(), t.font(12.0), t.text_dim);
     let count_rect = Rect::from_min_size(pos2(inner.right() - 6.0 - count.size().x, cy - count.size().y / 2.0), count.size());
-    register(ui, format!("keywordCount:{}", r.path), count_rect);
+    crate::widgets::register_geometry(ui.ctx(), format!("keywordCount:{}", r.path), count_rect);
     ui.painter().galley(count_rect.min, count, t.text_dim);
     let arrow = Rect::from_center_size(pos2(count_rect.left() - 12.0, cy), vec2(16.0, 16.0));
     let ar = controls::show(
@@ -523,28 +546,36 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
         Face::Arrow { revealed: resp.hovered() },
         crate::i18n::tr("Show photos").to_owned(),
         true,
+        t,
     );
     note(&ar);
-    if ar.on_hover_text(crate::i18n::tr("Show Photos with Keyword")).clicked() {
+    let ar = if ar.hovered() { ar.on_hover_text(crate::i18n::tr("Show Photos with Keyword")) } else { ar };
+    if ar.clicked() {
         super::left::browse_all_photos(app, true);
         let _ = app.run("library.filter", json!({"keyword": r.path}));
     }
     // the name, cut short before the arrow, leaving room for the dot and the + that follow it
-    let is_default = app.session.catalog.default_keyword_parent().as_deref().is_some_and(|k| same(k, r.path));
-    let in_shortcut = app.session.catalog.keyword_info(r.path).is_some_and(|i| i.keyword_shortcut);
+    let is_default = default_parent.is_some_and(|k| same(k, r.path));
+    let in_shortcut = !shortcuts.is_empty() && shortcuts.contains(&lightcraft_catalog::keywords::clean(r.path).to_lowercase());
     let font = t.font(13.0);
-    let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text_label).size().x;
+    let color = if picked { t.text } else { t.text_label };
+    let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), color).size().x;
     let marks = if is_default { 10.0 } else { 0.0 } + if in_shortcut { 5.0 + measure("+") } else { 0.0 };
     let room = (arrow.left() - 4.0 - (x + 34.0) - marks).max(0.0);
     let flat = lightcraft_catalog::keywords::one_line(r.name);
-    let name = if measure(&flat) <= room { flat.to_string() } else { crate::widgets::elide_head(&flat, room, measure) };
-    let label = ui.painter().text(pos2(x + 34.0, cy), Align2::LEFT_CENTER, name, font.clone(), if picked { t.text } else { t.text_label });
+    // one shaping per row: lay the name out once and paint the galley, eliding only when it does not fit
+    let mut galley = ui.painter().layout_no_wrap(flat.to_string(), font.clone(), color);
+    if galley.size().x > room {
+        galley = ui.painter().layout_no_wrap(crate::widgets::elide_head(&flat, room, &measure), font.clone(), color);
+    }
+    let label = Rect::from_min_size(pos2(x + 34.0, cy - galley.size().y * 0.5), galley.size());
+    ui.painter().galley(label.min, galley, color);
     // where new keywords go (Put New Keywords Inside This Keyword): a dot after the name
     let mut after = label.right();
     if is_default {
         let dot = Rect::from_center_size(pos2(label.right() + 7.0, cy), vec2(6.0, 6.0));
         ui.painter().circle_filled(dot.center(), 3.0, t.accent);
-        register(ui, format!("keywordDefault:{}", r.path), dot);
+        crate::widgets::register_geometry(ui.ctx(), format!("keywordDefault:{}", r.path), dot);
         after = dot.right();
     }
     // part of the keyword shortcut (⇧K adds it): a + after the name
@@ -560,16 +591,18 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Row, place: SetPosition, 
                 .tooltip(crate::i18n::tr("Part of the keyword shortcut"))
                 .hover_only(),
         );
-        register(ui, format!("keywordShortcut:{}", r.path), plus);
+        crate::widgets::register_geometry(ui.ctx(), format!("keywordShortcut:{}", r.path), plus);
     }
-    let resp = resp.on_hover_text(hover_path(r.path));
+    let resp = if resp.hovered() { resp.on_hover_text(hover_path(r.path)) } else { resp };
     if resp.clicked() {
         app.ui.keyword_list_selected = Some(r.path.to_string());
     }
     if resp.double_clicked() {
         app.ui.dialog = Some(edit_dialog(app, r.path));
     }
-    if !crate::widgets::carrying(ui.ctx()) {
+    if !crate::widgets::carrying(ui.ctx())
+        && (resp.hovered() || resp.response.has_focus() || resp.secondary_clicked() || picked || last.menu.as_deref().is_some_and(|m| same(m, r.path)))
+    {
         Menu::context(r.path.to_string(), &resp.response).id_salt(("keyword-context", r.path)).show(ui, |ui, _| {
             // (its menu open, the row is built next pass too, out of view or not)
             next.menu = Some(r.path.to_string());
