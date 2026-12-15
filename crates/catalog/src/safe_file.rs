@@ -66,6 +66,8 @@ thread_local! {
     static SYNCS: Cell<u64> = const { Cell::new(0) };
     #[cfg(feature = "fault-injection")]
     static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
+    #[cfg(feature = "fault-injection")]
+    static FALLBACK_PUBLISHES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many file and folder syncs this module made **on the calling thread** (for tests: a
@@ -107,6 +109,15 @@ impl Drop for FaultGuard {
 #[doc(hidden)]
 pub fn without_hard_links() -> NoHardLinksGuard {
     NoHardLinksGuard { previous: NO_HARD_LINKS.with(|c| c.replace(true)), _same_thread: std::marker::PhantomData }
+}
+
+/// How many times [`publish_new`] gave a name by the exclusive-create + rename fallback **on the
+/// calling thread** (for tests: proves the fallback ran, not a hard link). Only with the
+/// `fault-injection` feature.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn fallback_publishes_on_this_thread() -> u64 {
+    FALLBACK_PUBLISHES.with(Cell::get)
 }
 
 /// Ends a [`without_hard_links`] when dropped, putting back what was set before (so nested guards
@@ -297,14 +308,22 @@ pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u
 }
 
 /// Give the complete temp file `tmp` (in the same folder) the name `path`, unless that is taken
-/// (`AlreadyExists`): a hard link, or where the volume has none, [`publish_new_by_rename`]. After
-/// a hard link `tmp` is a second name of the file; after the fallback it is gone.
+/// (`AlreadyExists`): a hard link, or, when the hard link fails for any other reason (no hard
+/// links on the volume, but also a permission error or too many links), [`publish_new_by_rename`].
+/// After a hard link `tmp` is a second name of the file; after the fallback it is gone. If the
+/// process dies during the fallback, `path` can be left as an empty file: a reader must not take
+/// an empty file for a complete one.
 pub fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
     match hard_link(tmp, path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        // no hard links on this volume (FAT/exFAT, some shares)
-        Err(_) => publish_new_by_rename(tmp, path, &|| {}),
+        // no hard links on this volume (FAT/exFAT, some shares), or any other hard-link failure
+        Err(_) => {
+            publish_new_by_rename(tmp, path, &|| {})?;
+            #[cfg(feature = "fault-injection")]
+            FALLBACK_PUBLISHES.with(|c| c.set(c.get() + 1));
+            Ok(())
+        }
     }
 }
 

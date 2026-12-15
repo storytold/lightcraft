@@ -2042,7 +2042,10 @@ fn imports_into_a_library_on_a_volume_without_hard_links() {
     let mut s = crate::Session::new();
     s.open_library(&library, false).unwrap();
     let _no_links = lightcraft_catalog::safe_file::without_hard_links();
+    let fallbacks = lightcraft_catalog::safe_file::fallback_publishes_on_this_thread;
+    let before = fallbacks();
     let report = import(&mut s, &source, false).unwrap();
+    assert!(fallbacks() > before, "the archive was published by the fallback, not a hard link");
     assert_eq!(report["imported"], 1);
     assert_eq!(report["warnings"], json!([]));
     let archive = Path::new(report["archive"].as_str().unwrap());

@@ -261,6 +261,12 @@ fn managed_files(directory: &Path) -> Result<Vec<Managed>, String> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
+        // An empty file is no archive (a complete one has a header): it is the name claimed by a
+        // publish without hard links that was interrupted before its rename. It is left alone (it
+        // may be another process's claim in progress), but never counts as saved, matched or kept.
+        if meta.len() == 0 {
+            continue;
+        }
         files.push(Managed { index, path: entry.path(), size: meta.len() });
     }
     Ok(files)
@@ -909,7 +915,10 @@ mod tests {
     fn publishes_on_a_volume_without_hard_links() {
         let path = tempdir();
         let _no_links = lightcraft_catalog::safe_file::without_hard_links();
+        let fallbacks = lightcraft_catalog::safe_file::fallback_publishes_on_this_thread;
+        let before = fallbacks();
         let first = store(&path, &rich_data()).unwrap().path;
+        assert!(fallbacks() > before, "the archive was published by the fallback, not a hard link");
         assert!(fs::read(&first).unwrap().starts_with(HEADER));
         // retention and dedup still work: a new archive gets the next name, the same data reuses it
         let second = store(&path, &data("other.lrcat".into())).unwrap().path;
@@ -918,6 +927,21 @@ mod tests {
         let mut names: Vec<_> = fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["lightroom-import-0.lca", "lightroom-import-1.lca"], "no temporary left behind");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A publish without hard links that died after claiming the name leaves an empty file there:
+    /// it is not an archive, so it is not reused, not kept in place of a real one, and not replaced.
+    #[test]
+    fn an_empty_file_left_by_an_interrupted_publish_is_not_an_archive() {
+        let path = tempdir();
+        let claimed = path.join("lightroom-import-0.lca");
+        File::create(&claimed).unwrap();
+        let stored = store(&path, &rich_data()).unwrap();
+        assert_ne!(stored.path, claimed, "the empty file is not taken for the archive");
+        assert!(fs::read(&stored.path).unwrap().starts_with(HEADER));
+        assert!(claimed.exists(), "a claim in progress is left alone");
+        assert!(managed_files(&path).unwrap().iter().all(|entry| entry.size > 0));
         fs::remove_dir_all(path).unwrap();
     }
 

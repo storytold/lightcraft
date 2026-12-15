@@ -178,11 +178,11 @@ pub struct LightroomArchiveFinalization {
 impl LightroomArchiveFinalization {
     pub fn finish(self) -> crate::Result<()> {
         let (Some(path), Some(bytes)) = (self.path, self.bytes) else { return Ok(()) };
-        if bytes.len() > MAX_INDEX_BYTES {
-            return Err(error("Lightroom import index exceeds 16 MiB"));
-        }
         let failed =
             |e: &dyn std::fmt::Display| crate::EngineError::Other(format!("could not write the Lightroom import index {}: {e}", path.display()));
+        if bytes.len() > MAX_INDEX_BYTES {
+            return Err(failed(&"it exceeds 16 MiB"));
+        }
         // the archive refuses a linked `Interop` folder; now that its failure no longer stops the
         // import, the index must refuse it too, or it would be written outside the library
         if let Some(dir) = path.parent() {
@@ -329,6 +329,11 @@ impl LightroomJob {
     pub fn prepare(&mut self, cancel: &AtomicBool) -> crate::Result<PreparedLightroom> {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
+        }
+        // A backup (.zip) is unpacked into this folder while it is read, so refuse a linked or
+        // unwritable one first, before anything is unpacked through it.
+        if let Some(dir) = self.archive_dir.as_deref() {
+            require_index_folder(dir).map_err(|e| crate::EngineError::Other(format!("cannot import into this library: {e}")))?;
         }
         // (reading stops with a message when `cancel` is set: the flag says it was cancelled)
         let mut data = lightroom_catalog::read_source(
