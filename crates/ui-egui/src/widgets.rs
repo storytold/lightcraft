@@ -1,5 +1,5 @@
 //! Lightroom-style widgets: sliders with gradient tracks and hollow thumbs, section headers,
-//! flyout rows, bordered buttons. Every interactive widget registers an automation id + rect
+//! flyout rows, filled buttons. Every interactive widget registers an automation id + rect
 //! ([`register`]) so the control channel can find and click it by name.
 
 use egui::{Align2, Color32, CornerRadius, Rect, Response, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -581,7 +581,7 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
     resp
 }
 
-/// A small bordered text button (Auto, B&W, HDR…) on the SDK interaction pipeline.
+/// A small filled text button (Auto, B&W, HDR…) on the SDK interaction pipeline.
 /// Its output keeps framework activation through tooltip chains; a menu it opens is a framework `Menu`
 /// opened by its response with `Trigger::Click`.
 pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {

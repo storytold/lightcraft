@@ -1,8 +1,9 @@
-//! Design tokens (colours, sizes, fonts). Values measured from black-box observation of the
-//! reference app's dark theme (see plan/lightroom/10-observed-ui.md); everything is our own code.
+//! Design tokens (colours, sizes, fonts). The surfaces are layered by design (canvas, field, panel,
+//! control, hover, pressed), each a clear step from the one below, and the tests in this file hold
+//! those relations; everything is our own code.
 //!
 //! Themes come in two families, picked by the Appearance Mode setting (Settings ▸ Interface):
-//! - dark: **Charcoal** (the default, the observed dark look) and **Midnight** (near black);
+//! - dark: **Charcoal** (the default dark look) and **Midnight** (near black);
 //! - light: **Silver** (light grey chrome) and **Paper** (near white).
 
 use std::sync::Arc;
@@ -182,7 +183,7 @@ impl Default for Tokens {
             ring_inner: Color32::from_rgb(0x00, 0x00, 0x00),
             ring_selected: Color32::from_rgb(0xc0, 0xc0, 0xc0),
             divider: Color32::from_rgb(0x2c, 0x2c, 0x2c),
-            inset: Color32::from_rgb(0x19, 0x19, 0x19),
+            inset: Color32::from_rgb(0x26, 0x26, 0x26),
             scope_plot: Color32::from_rgb(0x10, 0x12, 0x17),
             scope_grid: Color32::from_rgb(0x7a, 0x7e, 0x88),
             scope_red: Color32::from_rgb(255, 70, 56),
@@ -251,7 +252,7 @@ impl Tokens {
                 cell_selected: rgb(0x262626),
                 skeleton: rgb(0x1d1d1d),
                 divider: rgb(0x262626),
-                inset: rgb(0x121212),
+                inset: rgb(0x202020),
                 field: rgb(0x0e0e0e),
                 field_border: rgb(0x333333),
                 button: rgb(0x262626),
@@ -274,9 +275,9 @@ impl Tokens {
                 skeleton: rgb(0xa6a6a6),
                 divider: rgb(0xc4c4c4),
                 inset: rgb(0xdcdcdc),
-                field: rgb(0xf6f6f6),
+                field: rgb(0xf0f0f0),
                 field_border: rgb(0xb8b8b8),
-                button: rgb(0xf8f8f8),
+                button: rgb(0xffffff),
                 button_border: rgb(0xb0b0b0),
                 hover: rgb(0xd6d6d6),
                 pressed: rgb(0xbebebe),
@@ -774,7 +775,27 @@ mod tests {
                 assert!(lighter(t.chrome, t.canvas), "{kind:?}: chrome is not lighter than canvas");
                 assert!(lighter(t.field, t.chrome), "{kind:?}: field is not lighter than chrome");
                 let ratio = contrast(t.field_border, t.field);
-                assert!(ratio > 1.0, "{kind:?}: the field has no border: {ratio:.2}");
+                assert!(ratio >= 1.3, "{kind:?}: the field's border barely shows: {ratio:.2}");
+            }
+        }
+    }
+
+    /// #5667: the surfaces a control or a row is drawn on stay a visible step off their panel and
+    /// off the control, in every theme: a button on a scope card (the card is a field), the
+    /// selected cell (the Library's selected row in the dark themes), and, in the dark themes, the
+    /// inset (Library row hover, mask tiles, flyout rows).
+    #[test]
+    fn inset_and_card_surfaces_stay_visible_in_every_theme() {
+        const STEP: f32 = 1.1;
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            let on_card = contrast(t.button, t.field);
+            assert!(on_card >= STEP, "{kind:?}: a button on a scope card: {on_card:.2}");
+            let cell = contrast(t.cell_selected, t.chrome);
+            assert!(cell >= STEP, "{kind:?}: the selected cell off the panel: {cell:.2}");
+            if kind.is_dark() {
+                let inset = contrast(t.inset, t.chrome);
+                assert!(inset >= STEP, "{kind:?}: the inset off the panel: {inset:.2}");
             }
         }
     }
@@ -799,20 +820,27 @@ mod tests {
             assert_ne!(t.tool_active, t.pressed, "{kind:?}: the active tool looks pressed");
             assert!(spread(t.tool_active) >= 16, "{kind:?}: the active tool has no hue: {}", spread(t.tool_active));
             assert_eq!(spread(t.pressed), 0, "{kind:?}: the pressed fill is not grey");
-            let ratio = contrast(t.icon, t.tool_active);
-            assert!(ratio >= 3.0, "{kind:?}: icon on the active tool: {ratio:.2}");
+            // the active tool's glyph is painted in `pick`, not `icon`
+            let ratio = contrast(t.pick, t.tool_active);
+            assert!(ratio >= 3.0, "{kind:?}: the glyph on the active tool: {ratio:.2}");
         }
     }
 
-    /// #5667: icons and the keyboard focus ring reach 3:1 on a control at rest, hovered and
+    /// #5667: the tool strip's glyphs reach 3:1 as they are drawn (the icon on the bare panel at
+    /// rest, the brighter glyph on the translucent hover plate when hovered or pressed), and the
+    /// keyboard focus ring reaches 3:1 on the panel and on a control at rest, hovered and
     /// pressed, in every theme.
     #[test]
     fn icons_and_focus_rings_read_on_every_control_state() {
         for kind in ThemeKind::ALL {
             let t = Tokens::for_kind(kind);
-            for (what, surface) in [("button", t.button), ("hover", t.hover), ("pressed", t.pressed)] {
-                let icon = contrast(t.icon, surface);
-                assert!(icon >= 3.0, "{kind:?}: icon on {what}: {icon:.2}");
+            // the icon button's plate: clear at rest, the hover fill at 70 % over the panel when hovered or pressed
+            let plate = t.chrome.lerp_to_gamma(t.hover, 0.7);
+            let icon = contrast(t.icon, t.chrome);
+            assert!(icon >= 3.0, "{kind:?}: icon on the panel: {icon:.2}");
+            let hovered = contrast(t.text, plate);
+            assert!(hovered >= 3.0, "{kind:?}: hovered glyph on its plate: {hovered:.2}");
+            for (what, surface) in [("panel", t.chrome), ("button", t.button), ("hover", t.hover), ("pressed", t.pressed)] {
                 let ring = contrast(t.focus, surface);
                 assert!(ring >= 3.0, "{kind:?}: focus ring on {what}: {ring:.2}");
             }
