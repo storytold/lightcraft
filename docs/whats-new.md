@@ -6,6 +6,8 @@
 - Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
   to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
+- Crop to Frame in the Convert Negative panel finds the exposed frame of the scan inside the film holder, the film
+  border and the sprocket holes, crops to it (turned by up to 10°) and measures the scan again in the same step.
 
 ## 0.23.0 (2026-12-13)
 

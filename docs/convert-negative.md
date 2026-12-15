@@ -35,7 +35,15 @@ saved in a preset and undone, and previews and exports convert with the same num
      between black and white; fewer render mid-tones brighter, as lab scans do).
    Switching back to Simple ignores the advanced settings without forgetting them. Measure is the
    exception: the stored measurement, made with the chosen Measure, still applies in Simple.
-4. **Measure Again** after cropping to the frame (or when the first measurement took in the holder).
+4. **Crop to Frame** finds the exposed frame of the scan, the picture inside the film holder (near black),
+   the film border (the base, uniform and the brightest film area) and the sprocket holes (brighter still), and
+   crops to it, turned by up to 10° (the crop's straighten angle), inset 1 % of the shorter side so no border line
+   remains. It reads the oriented scan whatever the current crop is, uses the picked film base if there is one
+   (else the base the scan shows), and with the conversion on it measures the scan again inside the new crop in
+   the same undo step (off, it only crops). When there is no clear frame (a flat scan, no distinct edges, a
+   picture that fills the scan, or a frame under 30 % of the scan's area) it says so and changes nothing.
+   Crop by hand instead, or adjust the result with the crop tool, when the edges are faint.
+   **Measure Again** after cropping by hand (or when the first measurement took in the holder).
    **Done** (or Return) goes back to the panel the Convert Negative panel replaced when Photo ▸
    Convert Negative opened it (the Edit panel when none is known). Everything else in the Edit panel then
    edits the positive.
@@ -81,6 +89,12 @@ The measurement and the selectors read the preview-size copy of the scan. The me
 crop as the render shows it: a straighten angle is applied, so the measured area is the turned crop.
 Lens and perspective corrections are not.
 
+Crop to Frame is `lightcraft_film::find_frame` ([`crates/film/src/frame.rs`](../crates/film/src/frame.rs)), a pure
+function of the scan's pixels (film is a layer 1 crate). It reduces the scan to about 320 cells on the long side,
+sorts them into holder, film base or light, and picture, keeps the largest connected picture area, picks the angle
+within ±10° that makes its row and column profiles sharpest, and takes the longest run of rows and columns in which
+most cells are picture.
+
 The film presets are starting points built from the stocks' published characteristics; the film names
 are their makers' trademarks and only say which stock a recipe takes after.
 
@@ -91,6 +105,7 @@ are their makers' trademarks and only say which stock a recipe takes after.
 | `photo.convertNegative` | Photo ▸ Convert Negative: switches the conversion on (measuring it if it has no measurement) and opens the panel. No photo selected: an error. |
 | `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). |
 | `develop.negativePick` | `{x, y, target?}`: the film base (`target: "base"`, the default) or the gray point (`"gray"`) from the scan at a normalized point (outside 0 … 1: the nearest edge). Switches the conversion on and to Advanced, and measures it first if it has no measurement. |
+| `crop.toFilmFrame` | Crop to Frame: `{margin?}` (0 … 10 % of the shorter side, default 1) finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. Returns `rect` (normalized in the straightened frame), `angle` (degrees) and `measured`. No clear frame: an error, nothing changes. |
 | `develop.set` | The sliders above, by id. |
 
 `develop.negative` parameters (each optional; an unknown name or a wrong type is an error, and then
