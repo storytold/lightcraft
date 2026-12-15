@@ -181,6 +181,11 @@ out as `Custom` values first, because a number merged into such a mode would oth
 reads it (the panel would show 5800 while the photo stayed at as shot); a partial that names a `mode` itself stays
 authoritative. Partials naming both fields mean the same as before.
 
+In Compare, `compare.topBottom` switches between side by side and top and bottom.
+Pass `{"on": true}` to place the Select above the Candidate or `{"on": false}` to put it on
+the left. Omit `on` to toggle. The result reports `on`. The two photos keep their roles,
+active selection, zoom and pan. The layout preference is saved with the UI.
+
 Image navigation is also available directly as the UI command `view.navigate`, with
 `{zoom?: "fit" | "fill" | {"percent": number}, pan?: [x, y]}`. Percentage zoom accepts fractional
 values greater than 0 and at most 1600; pan is the normalized image centre, with coordinates from 0 to 1.
