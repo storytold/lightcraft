@@ -322,6 +322,15 @@ impl FindSnapshot {
     pub fn retain(&mut self, keep: impl FnMut(&FindCandidate) -> bool) {
         self.photos.retain(keep);
     }
+
+    /// The photos (for the Missing Photos window, which checks paths it is given rather than searching).
+    pub fn photos(&self) -> &[FindCandidate] {
+        &self.photos
+    }
+
+    pub fn into_photos(self) -> Vec<FindCandidate> {
+        self.photos
+    }
 }
 
 /// Every in-scope photo, for [`plan_find_missing`]: the missing ones are looked for, and no
@@ -345,6 +354,8 @@ pub enum MatchBy {
     Name,
     /// Renamed: same content hash (and size, when the library knows it).
     Content,
+    /// The path the person gave in the Missing Photos window ([`check_relinks`]).
+    Chosen,
 }
 
 impl MatchBy {
@@ -352,6 +363,7 @@ impl MatchBy {
         match self {
             MatchBy::Name => "name",
             MatchBy::Content => "content",
+            MatchBy::Chosen => "chosen",
         }
     }
 }
@@ -427,7 +439,11 @@ impl FindPlan {
         let found = list("found")
             .iter()
             .filter_map(|f| {
-                let by = if f.get("by").and_then(Value::as_str) == Some("content") { MatchBy::Content } else { MatchBy::Name };
+                let by = match f.get("by").and_then(Value::as_str) {
+                    Some("content") => MatchBy::Content,
+                    Some("chosen") => MatchBy::Chosen,
+                    _ => MatchBy::Name,
+                };
                 Some(FoundFile {
                     id: PhotoId(f.get("id")?.as_u64()?),
                     from: str_param(f, "from")?.to_string(),
@@ -607,7 +623,8 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
             // folder invalidate catalog-wide tallies but leave these claims intact.
             && s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)).is_none_or(|ids| !ids.is_empty())
     });
-    let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
+    // (in any spelling: on Windows `c:/photos/B.JPG` is another photo's `C:\Photos\b.jpg`)
+    let mut in_use: HashSet<String> = candidates(&s.catalog).iter().map(|c| path_key(c)).collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
     for f in plan.found {
@@ -618,11 +635,11 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         // same path. The worker verified that previous value only.
         let still_verified =
             || f.verified && f.verified_hash.as_deref().is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| stored_hash(photo)) == Some(hash));
-        if (stale && !still_verified()) || in_use.contains(&f.to) {
+        if (stale && !still_verified()) || in_use.contains(&path_key(&f.to)) {
             missing = missing.saturating_add(1);
             continue;
         }
-        in_use.insert(f.to.clone());
+        in_use.insert(path_key(&f.to));
         found.push(f);
     }
     let planned = plan.ambiguous.len();
@@ -663,6 +680,216 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
     commit_find(s, plan)
 }
 
+/// Whether `path` starts with a Windows drive (`D:\`, `d:/`).
+fn windows_drive(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+}
+
+/// Whether `path` is written the Windows way (a drive, or a share `\\server\…`): there `\` and `/` both separate
+/// folders and letter case doesn't tell files apart. Anywhere else `\` is part of a name and case matters.
+pub fn windows_path(path: &str) -> bool {
+    windows_drive(path) || path.starts_with(r"\\")
+}
+
+/// The key two spellings of one file share: a Windows path (`E:/Photos/a.ARW`, `e:\photos\a.arw`) in one case
+/// with `\`; any other path as it is.
+pub fn path_key(path: &str) -> String {
+    if windows_path(path) { path.replace('/', "\\").to_lowercase() } else { path.to_string() }
+}
+
+/// Whether `c` separates folders in a path written the Windows way (`windows`: `\` and `/`) or any other way (`/`
+/// only: elsewhere a `\` is part of a name).
+pub fn is_separator(c: char, windows: bool) -> bool {
+    c == '/' || (windows && c == '\\')
+}
+
+/// `path` with its beginning `from` replaced by `to` (the Missing Photos window's Replace), or `None` when it
+/// doesn't begin with `from`. `from` is matched at a folder boundary (`D:\Photos` doesn't match
+/// `D:\Photos 2020\a.jpg`); the root `/` is a folder too. A Windows path ([`windows_path`]) matches in any letter
+/// case, beyond ASCII too (`d:\été` matches `D:\Été`), and with either separator, and what follows takes the
+/// separator `to` uses, so `D:\Photos` → `/media/john/Photos` gives a path this computer can open. Any other path
+/// matches exactly, and only its `/` separate folders: a `\` in a macOS or Linux file name stays part of the name.
+pub fn replace_prefix(path: &str, from: &str, to: &str) -> Option<String> {
+    let win = windows_path(path);
+    let is_sep = |c: char| is_separator(c, win);
+    if from.is_empty() {
+        return None;
+    }
+    // a folder's trailing separator is left out; only separators is the root, which every absolute path begins with
+    let folder = from.trim_end_matches(is_sep);
+    let end = if folder.is_empty() {
+        if !path.starts_with(is_sep) {
+            return None;
+        }
+        0
+    } else {
+        prefix_end(path, folder, win)?
+    };
+    let rest = &path[end..];
+    if !(rest.is_empty() || rest.starts_with(is_sep)) {
+        return None;
+    }
+    let to = to.trim_end_matches(['\\', '/']);
+    let sep = if windows_path(to) || (to.contains('\\') && !to.contains('/')) { '\\' } else { '/' };
+    let rest: String = rest.chars().map(|c| if is_sep(c) { sep } else { c }).collect();
+    Some(format!("{to}{rest}"))
+}
+
+/// Where in `path` its beginning `prefix` ends, compared character by character: on a Windows path (`windows`) in
+/// any letter case and with either separator, elsewhere exactly; `None` when `path` doesn't begin with it. The
+/// position is `path`'s own, so what follows is cut from `path` as it is written, whatever the case.
+fn prefix_end(path: &str, prefix: &str, windows: bool) -> Option<usize> {
+    let mut chars = path.char_indices();
+    for p in prefix.chars() {
+        let (_, c) = chars.next()?;
+        let same = c == p || (windows && ((is_separator(c, true) && is_separator(p, true)) || c.to_lowercase().eq(p.to_lowercase())));
+        if !same {
+            return None;
+        }
+    }
+    Some(chars.next().map_or(path.len(), |(i, _)| i))
+}
+
+/// How a path proposed for a missing photo compares with what the library recorded ([`check_relinks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelinkStatus {
+    /// A file is there, of the size on record (or the library knows no size): it can be relinked.
+    Found,
+    /// No file there.
+    Absent,
+    /// A file of another size than the library recorded: not the file it knew (relinked only on request).
+    OtherSize,
+    /// The file is already another photo's original.
+    InUse,
+    /// The photo's own file is back where the library expects it: nothing to relink.
+    NotMissing,
+}
+
+impl RelinkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RelinkStatus::Found => "found",
+            RelinkStatus::Absent => "absent",
+            RelinkStatus::OtherSize => "otherSize",
+            RelinkStatus::InUse => "inUse",
+            RelinkStatus::NotMissing => "notMissing",
+        }
+    }
+}
+
+/// A missing photo with the path proposed for it and what is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelinkCheck {
+    pub id: PhotoId,
+    pub from: String,
+    pub to: String,
+    pub status: RelinkStatus,
+}
+
+/// What [`check_relinks`] asks of the disk (a pretend disk in tests).
+pub struct RelinkIo<'a> {
+    pub is_file: &'a dyn Fn(&str) -> bool,
+    pub size: &'a dyn Fn(&str) -> Option<u64>,
+}
+
+/// The disk as it is.
+pub fn real_relink_io() -> RelinkIo<'static> {
+    RelinkIo { is_file: &|f| Path::new(f).is_file(), size: &|f| std::fs::metadata(f).ok().map(|m| m.len()) }
+}
+
+/// The Missing Photos window's check: for each proposed `(photo, path)`, whether that path holds the photo's file
+/// as far as the library can tell (its size), is another photo's original (in any spelling, [`path_key`]), or
+/// holds nothing. Photos unknown to
+/// `candidates` are left out. Touches only the disk, so the app runs it on a worker thread; relinking what is
+/// chosen is `library.findMissing {found: [{id, from, to, by: "chosen"}]}`, one undo step.
+pub fn check_relinks(candidates: &[FindCandidate], proposed: &[(PhotoId, String)], io: &RelinkIo<'_>) -> Vec<RelinkCheck> {
+    let by_id: HashMap<PhotoId, &FindCandidate> = candidates.iter().map(|c| (c.id, c)).collect();
+    let in_use: HashSet<String> = candidates.iter().map(|c| path_key(&c.path)).collect();
+    proposed
+        .iter()
+        .filter_map(|(id, to)| {
+            let c = by_id.get(id)?;
+            let status = if (io.is_file)(&c.path) {
+                RelinkStatus::NotMissing
+            } else if in_use.contains(&path_key(to)) {
+                RelinkStatus::InUse
+            } else if !(io.is_file)(to) {
+                RelinkStatus::Absent
+            } else if c.size > 0 && (io.size)(to) != Some(c.size) {
+                RelinkStatus::OtherSize
+            } else {
+                RelinkStatus::Found
+            };
+            Some(RelinkCheck { id: c.id, from: c.path.clone(), to: to.clone(), status })
+        })
+        .collect()
+}
+
+/// What a `library.checkRelinks` request asks to check: given paths, or every missing photo's path with its
+/// beginning replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelinkRequest {
+    /// `{relinks: [{id, to}]}`
+    Given(Vec<(PhotoId, String)>),
+    /// `{from, to}`: [`replace_prefix`] on every missing photo's path.
+    Replace { from: String, to: String },
+}
+
+impl RelinkRequest {
+    /// The request in `p`, or why it isn't one.
+    pub fn parse(p: &Value) -> Result<RelinkRequest> {
+        const C: &str = "library.checkRelinks";
+        match (p.get("relinks"), str_param(p, "from"), str_param(p, "to")) {
+            (Some(list), None, None) => list
+                .as_array()
+                .ok_or_else(|| bad(C, "`relinks` must be a list of {id, to}"))?
+                .iter()
+                .map(|r| match (r.get("id").and_then(Value::as_u64), str_param(r, "to")) {
+                    (Some(id), Some(to)) => Ok((PhotoId(id), to.to_string())),
+                    _ => Err(bad(C, "each relink is {id, to}")),
+                })
+                .collect::<Result<_>>()
+                .map(RelinkRequest::Given),
+            (None, Some(from), Some(to)) => Ok(RelinkRequest::Replace { from: from.to_string(), to: to.to_string() }),
+            _ => Err(bad(C, "give {from, to} or {relinks: [{id, to}]}")),
+        }
+    }
+
+    /// The paths proposed and what is at each ([`check_relinks`]). Touches only the disk (the `{from, to}` form
+    /// first looks at every photo's file, to take the missing ones): the desktop app runs it on a worker thread.
+    pub fn check(&self, candidates: &[FindCandidate], io: &RelinkIo<'_>) -> Vec<RelinkCheck> {
+        let replaced: Vec<(PhotoId, String)>;
+        let proposed = match self {
+            RelinkRequest::Given(list) => list.as_slice(),
+            RelinkRequest::Replace { from, to } => {
+                replaced = candidates
+                    .iter()
+                    .filter(|c| !(io.is_file)(&c.path))
+                    .filter_map(|c| replace_prefix(&c.path, from, to).map(|new| (c.id, new)))
+                    .collect();
+                replaced.as_slice()
+            }
+        };
+        check_relinks(candidates, proposed, io)
+    }
+}
+
+/// `library.checkRelinks`'s answer: `[{id, from, to, status}]`.
+pub fn relink_checks_json(checks: &[RelinkCheck]) -> Value {
+    Value::Array(checks.iter().map(|r| json!({"id": r.id.0, "from": r.from, "to": r.to, "status": r.status.as_str()})).collect())
+}
+
+/// `library.checkRelinks {from?, to?, relinks?: [{id, to}]}`: [`check_relinks`] for the given paths, or for every
+/// missing photo whose path begins with `from`, with that beginning replaced by `to` ([`replace_prefix`]). Here it
+/// looks at the files on the session's thread; the desktop app answers the request from its control channel on a
+/// worker thread instead.
+fn check_relinks_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let request = RelinkRequest::parse(p)?;
+    let snapshot = find_candidates(s);
+    Ok(relink_checks_json(&request.check(snapshot.photos(), &real_relink_io())))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "library.missing", "Missing Photos", [], None, "{} → [{id, path}] — photos whose original file isn't where the library expects it (every file is looked at: on a network share that takes minutes, so the desktop app, asked over its control channel, checks on a worker thread, with a row in the activity stack that can stop it, and answers when it is done)", always, |s, _| {
@@ -686,5 +913,101 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             find_missing
         ),
+        cmd!(
+            query "library.checkRelinks",
+            "Check Missing Photos' New Paths",
+            [],
+            None,
+            "{from, to} — every missing photo whose path begins with `from`, with that beginning replaced by `to` (a Windows path in any case and with either separator; what follows takes `to`'s separator), or {relinks: [{id, to}]} — the given paths → [{id, from, to, status: found|absent|otherSize|inUse|notMissing}]; relink the found ones with library.findMissing {found: [{id, from, to, by: \"chosen\"}]} (one undo step). Looks at the files: the desktop app, asked over its control channel, checks on a worker thread and answers when it is done",
+            always,
+            check_relinks_cmd
+        ),
     ]
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn a_beginning_is_replaced_at_a_folder_boundary() {
+        // another drive letter, in any case and with either separator
+        assert_eq!(replace_prefix(r"D:\Photos\2020\a.ARW", r"d:/photos", r"E:\Photos").as_deref(), Some(r"E:\Photos\2020\a.ARW"));
+        assert_eq!(replace_prefix(r"D:\Photos\a.ARW", r"D:\", r"E:\").as_deref(), Some(r"E:\Photos\a.ARW"));
+        // a Windows library opened on Linux: what follows takes the new separator
+        assert_eq!(replace_prefix(r"D:\Photos\2020\a.ARW", r"D:\Photos", "/media/john/Photos").as_deref(), Some("/media/john/Photos/2020/a.ARW"));
+        assert_eq!(replace_prefix("/Volumes/Disk/a.jpg", "/Volumes/Disk/", "/media/john/Disk/").as_deref(), Some("/media/john/Disk/a.jpg"));
+        // not at a folder boundary, another case off Windows, or nothing to replace: no proposal
+        assert_eq!(replace_prefix(r"D:\Photos 2020\a.jpg", r"D:\Photos", r"E:\Photos"), None);
+        assert_eq!(replace_prefix("/media/john/photos/a.jpg", "/media/john/Photos", "/mnt/Photos"), None);
+        assert_eq!(replace_prefix("/a/b.jpg", "", "/c"), None);
+        assert_eq!(replace_prefix(r"C:\a.jpg", r"D:\", r"E:\"), None);
+        // a Windows share, in any case
+        assert_eq!(replace_prefix(r"\\nas\Photos\a.jpg", r"\\NAS\photos", r"E:\Photos").as_deref(), Some(r"E:\Photos\a.jpg"));
+        // off Windows a `\` is part of a file name: it stays one, and doesn't end a folder
+        assert_eq!(replace_prefix(r"/old/a\b.jpg", "/old", "/new").as_deref(), Some(r"/new/a\b.jpg"));
+        assert_eq!(replace_prefix(r"/old\x/a.jpg", "/old", "/new"), None);
+        // the root is a folder: every path moves under the new one
+        assert_eq!(replace_prefix("/old/a.jpg", "/", "/mnt/disk").as_deref(), Some("/mnt/disk/old/a.jpg"));
+        assert_eq!(replace_prefix(r"D:\Photos\a.jpg", "/", "/mnt/disk"), None);
+        // a Windows folder in another case beyond ASCII; what follows keeps its own spelling
+        assert_eq!(replace_prefix(r"D:\Été\Ölands\a.jpg", r"d:\été", r"E:\Été").as_deref(), Some(r"E:\Été\Ölands\a.jpg"));
+        assert_eq!(replace_prefix("/Été/a.jpg", "/été", "/new"), None, "exact off Windows");
+    }
+
+    #[test]
+    fn another_photos_windows_original_in_another_spelling_is_in_use() {
+        let photo = |id, path: &str| FindCandidate { id: PhotoId(id), path: path.to_string(), size: 100, hash: None };
+        let photos = [photo(1, r"D:\Photos\a.jpg"), photo(2, r"E:\Photos\b.jpg"), photo(3, "/old/c.jpg"), photo(4, "/new/C.jpg")];
+        let io = RelinkIo { is_file: &|f| !f.starts_with(r"D:") && f != "/old/c.jpg", size: &|_| Some(100) };
+        let proposed = [(PhotoId(1), "e:/photos/B.JPG".to_string()), (PhotoId(3), "/new/c.jpg".to_string())];
+        let status: Vec<RelinkStatus> = check_relinks(&photos, &proposed, &io).iter().map(|c| c.status).collect();
+        // on Windows the same file; elsewhere `c.jpg` and `C.jpg` are two
+        assert_eq!(status, [RelinkStatus::InUse, RelinkStatus::Found]);
+    }
+
+    #[test]
+    fn each_proposed_path_says_what_is_there() {
+        let photo = |id, path: &str, size| FindCandidate { id: PhotoId(id), path: path.to_string(), size, hash: None };
+        let photos = [
+            photo(1, "/old/a.jpg", 100),
+            photo(2, "/old/b.jpg", 100),
+            photo(3, "/old/c.jpg", 100),
+            photo(4, "/old/d.jpg", 100),
+            photo(5, "/old/e.jpg", 0),
+            photo(6, "/back/f.jpg", 100),
+            photo(7, "/new/taken.jpg", 100),
+        ];
+        let disk: HashMap<&str, u64> =
+            HashMap::from([("/new/a.jpg", 100), ("/new/b.jpg", 101), ("/new/e.jpg", 5), ("/back/f.jpg", 100), ("/new/taken.jpg", 100)]);
+        let io = RelinkIo { is_file: &|f| disk.contains_key(f), size: &|f| disk.get(f).copied() };
+        let proposed: Vec<(PhotoId, String)> = [
+            (1, "/new/a.jpg"),
+            (2, "/new/b.jpg"),
+            (3, "/new/c.jpg"),
+            (4, "/new/taken.jpg"),
+            (5, "/new/e.jpg"),
+            (6, "/new/f.jpg"),
+            (99, "/new/x.jpg"),
+        ]
+        .iter()
+        .map(|(id, to)| (PhotoId(*id), to.to_string()))
+        .collect();
+        let got: Vec<(u64, RelinkStatus)> = check_relinks(&photos, &proposed, &io).iter().map(|r| (r.id.0, r.status)).collect();
+        assert_eq!(
+            got,
+            [
+                (1, RelinkStatus::Found),
+                (2, RelinkStatus::OtherSize),
+                (3, RelinkStatus::Absent),
+                (4, RelinkStatus::InUse),
+                // no size on record: any size will do
+                (5, RelinkStatus::Found),
+                (6, RelinkStatus::NotMissing),
+            ],
+            "a photo the library doesn't have is left out"
+        );
+    }
 }

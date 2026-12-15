@@ -378,6 +378,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
+            if id == "library.checkRelinks" {
+                // looks at the files proposed (and, for {from, to}, at every photo's): on a worker thread, answered
+                // when it is done
+                let started = crate::missing_photos::check_for_control(app, &params, req.reply.clone());
+                ctx.request_repaint();
+                return started;
+            }
             if id == "library.findSimilar" {
                 // reads every photo: on a worker thread, answered when it is done
                 let started = crate::find_similar::ask(app, &params, req.reply.clone());

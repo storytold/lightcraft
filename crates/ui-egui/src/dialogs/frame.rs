@@ -217,4 +217,5 @@ pub(super) fn only_shows(dlg: &Dialog) -> bool {
             | Dialog::ViewOptions
             | Dialog::MergeResult { .. }
     ) || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
+        || matches!(dlg, Dialog::MissingPhotos { rows: Some(rows), .. } if rows.is_empty())
 }
