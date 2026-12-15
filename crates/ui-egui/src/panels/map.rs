@@ -79,9 +79,13 @@ pub struct Points {
     /// Photos of the list without a valid position.
     pub without: usize,
     /// Each saved location's photos among [`Points::points`] (by location id), and the saved
-    /// locations' revision they were found for: found again only when the points (a new
-    /// [`Points`]) or the locations change, not every frame.
+    /// locations' membership revision (`membership_revision()`: what the locations and folders
+    /// hold, which opening, closing or renaming a folder leaves alone) they were found for: found
+    /// again only when the points (a new [`Points`]) or what the locations hold change, not every frame.
     inside: Option<(u64, std::collections::HashMap<u64, Vec<u64>>)>,
+    /// Each location folder's photos among [`Points::points`] (every location inside it, at any
+    /// depth, each photo once), found with [`Points::inside`] for the same revision.
+    folder_inside: std::collections::HashMap<u64, Vec<u64>>,
 }
 
 /// The current list's points (recomputed only when the list changed).
@@ -99,9 +103,11 @@ fn refresh_points(app: &mut LightcraftApp) {
         }
     }
     // the same photos at the same places (a rating or a label changed the list): what each saved
-    // location holds is still right, so it isn't counted again
-    let inside = if points == app.map_points.points { app.map_points.inside.take() } else { None };
-    app.map_points = Points { generation: Some(generation), points, without, inside };
+    // location and folder holds is still right, so it isn't counted again
+    let same = points == app.map_points.points;
+    let inside = if same { app.map_points.inside.take() } else { None };
+    let folder_inside = if same { std::mem::take(&mut app.map_points.folder_inside) } else { Default::default() };
+    app.map_points = Points { generation: Some(generation), points, without, inside, folder_inside };
 }
 
 /// The area the map shows now (`None` before it was first drawn): the whole world's width when the
@@ -356,12 +362,25 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
                 .iter()
                 .any(|id| app.session.catalog.photo(*id).is_some_and(|ph| lightcraft_engine::map::from_gps(ph.meta.gps).is_some()));
             let m = &app.ui.map;
-            let q = if placed {
+            let mut q = if placed {
                 json!({"name": name, "fromSelection": true})
             } else {
                 json!({"name": name, "lat": m.center_lat, "lon": m.center_lon, "radius": 1000.0})
             };
-            app.run("map.location.add", q).inspect(|v| app.ui.map.active_location = v["id"].as_u64())
+            // into the folder picked in the list, as the list's + does
+            let folder = m.active_folder.filter(|f| app.session.map.locations.folder(*f).is_some());
+            if let Some(f) = folder {
+                q["folder"] = json!(f);
+            }
+            let made = app.run("map.location.add", q);
+            if let Ok(v) = &made {
+                app.ui.map.active_location = v["id"].as_u64();
+                let folder = v["folder"].as_u64();
+                if let Err(e) = locations::reveal(app, folder) {
+                    return Some(Err(e));
+                }
+            }
+            made
         }
         // {on?}: without it, toggles (H in the Map view, the toolbar's Hide Pins)
         "map.showPins" => {
@@ -1663,6 +1682,8 @@ mod tests {
     struct FakeTiles {
         urls: std::sync::Mutex<Vec<String>>,
         png: Vec<u8>,
+        /// While set, requests wait, so a draw can't see a tile that arrives during it.
+        hold: std::sync::atomic::AtomicBool,
     }
 
     impl lightcraft_engine::map::Transport for FakeTiles {
@@ -1671,8 +1692,11 @@ mod tests {
             url: &str,
             _headers: &[(&'static str, String)],
             _max: usize,
-            _cancel: &std::sync::atomic::AtomicBool,
+            cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<lightcraft_engine::map::HttpResponse, lightcraft_engine::map::TransportError> {
+            while self.hold.load(std::sync::atomic::Ordering::Acquire) && !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             self.urls.lock().unwrap().push(url.to_string());
             Ok(lightcraft_engine::map::HttpResponse { status: 200, headers: vec![], body: self.png.clone() })
         }
@@ -1682,7 +1706,7 @@ mod tests {
         use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, encode_png};
         let data: Vec<u8> = (0..256 * 256).flat_map(|_| [10u8, 120, 200, 255]).collect();
         let png = encode_png(&EncodeImage::new(256, 256, 4, Samples::U8(&data)), &EncodeMeta::default()).unwrap();
-        std::sync::Arc::new(FakeTiles { urls: std::sync::Mutex::new(Vec::new()), png })
+        std::sync::Arc::new(FakeTiles { urls: std::sync::Mutex::new(Vec::new()), png, hold: std::sync::atomic::AtomicBool::new(false) })
     }
 
     /// A session whose map uses `id` (a custom source, so tests don't share textures) served by
@@ -1728,13 +1752,19 @@ mod tests {
         let fake = fake_tiles();
         let mut session = session_with_fake_tiles("ui-parent", fake.clone());
         let center = LatLon::new(48.8566, 2.3522).unwrap();
+        // the transport is held during each draw that expects nothing loaded yet, so a tile can't
+        // arrive mid-draw (the draw hands its tiles to the service before looking them up)
+        fake.hold.store(true, std::sync::atomic::Ordering::Release);
         let first = draw_once(&mut session, center, 10.0);
+        fake.hold.store(false, std::sync::atomic::Ordering::Release);
         assert!(first.missing > 0 && first.tiles == 0, "{first:?}");
         wait_idle(&session);
         let loaded = draw_once(&mut session, center, 10.0);
         assert!(loaded.tiles > 0 && loaded.missing == 0, "{loaded:?}");
         // two zooms in: none of those tiles is loaded yet, but their zoom-10 ancestors are
+        fake.hold.store(true, std::sync::atomic::Ordering::Release);
         let deeper = draw_once(&mut session, center, 12.0);
+        fake.hold.store(false, std::sync::atomic::Ordering::Release);
         assert!(deeper.from_parent > 0 && deeper.tiles == 0, "{deeper:?}");
         assert!(fake.urls.lock().unwrap().iter().all(|u| u.starts_with("https://tiles.test/")));
     }

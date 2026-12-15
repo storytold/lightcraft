@@ -76,6 +76,9 @@ pub struct ImportJob {
 #[derive(Debug, Default)]
 pub struct Prepared {
     pub scanned: usize,
+    /// A Cancel left files of the batch undone (they have no item): the batch is not the whole of
+    /// what was asked. A Cancel that came after the last file was prepared leaves this `false`.
+    pub cut_short: bool,
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
@@ -416,16 +419,15 @@ fn import_sidecar(
     skip_sidecar: bool,
 ) -> Option<crate::sidecar::SidecarData> {
     let raw = info.kind == MediaKind::Raw;
-    let has_embedded_xmp = raw || matches!(info.format.to_ascii_uppercase().as_str(), "JPEG" | "JPG" | "TIFF" | "TIF" | "PNG" | "WEBP");
     let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
     info.reframe_regions(frame);
     let sidecar = if skip_sidecar {
         None
     } else {
-        let mut embedded =
-            info.xmp.as_deref().filter(|_| has_embedded_xmp).and_then(|x| {
-                crate::sidecar::parse_sidecar_with(x, target, frame).inspect_err(|e| log::warn!("import {path}: embedded XMP: {e}")).ok()
-            });
+        let mut embedded = info
+            .xmp
+            .as_deref()
+            .and_then(|x| crate::sidecar::parse_sidecar_with(x, target, frame).inspect_err(|e| log::warn!("import {path}: embedded XMP: {e}")).ok());
         // Rendered files already have their embedded adjustments baked into the pixels.
         if !raw && let Some(sc) = &mut embedded {
             sc.develop = None;
@@ -738,6 +740,7 @@ impl ImportJob {
         let mut plan = Plan::default();
         for (path, info) in todo.into_iter().zip(probed) {
             if cancel.load(Relaxed) {
+                out.cut_short = true;
                 break;
             }
             let mut info = match info {
@@ -763,6 +766,7 @@ impl ImportJob {
             {
                 self.run_plan(&mut plan, &mut out, cancel);
                 if cancel.load(Relaxed) {
+                    out.cut_short = true;
                     break;
                 }
             }
@@ -843,6 +847,7 @@ impl ImportJob {
                     if plan.pending_families.contains(&family) {
                         self.run_plan(&mut plan, &mut out, cancel);
                         if cancel.load(Relaxed) {
+                            out.cut_short = true;
                             break;
                         }
                     }
@@ -893,6 +898,8 @@ impl ImportJob {
             }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
+        // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
+        // have been set after the last one was)
         // Input hashes are aliases only while this batch can resolve them to a verified
         // output. A later batch may have to generate that output again to restore it.
         let outputs: std::collections::HashSet<_> = out
@@ -981,7 +988,10 @@ impl ImportJob {
                 Slot::Item(it) => it,
                 Slot::Transfer => match done.next().flatten() {
                     Some(it) => it,
-                    None => continue,
+                    None => {
+                        out.cut_short = true;
+                        continue;
+                    }
                 },
             };
             if let PreparedItem::Ready(r) = &item {
@@ -1064,6 +1074,7 @@ impl Session {
             minimum_embedded_edge,
             small: Some(Box::new(small)),
             cache_only: None,
+            tone_reference: None,
         })
     }
 

@@ -571,6 +571,17 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
     ops
 }
 
+/// A change to a metadata field the decode of the file may read (what the cached decode of a photo was made with).
+pub(crate) fn decoded_metadata_changed(old: &lightcraft_catalog::Meta, new: &lightcraft_catalog::Meta) -> bool {
+    old.camera != new.camera
+        || old.make != new.make
+        || old.lens != new.lens
+        || old.lens_make != new.lens_make
+        || old.shutter != new.shutter
+        || old.exposure_time != new.exposure_time
+        || old.focal_mm != new.focal_mm
+}
+
 /// A change to any metadata field a pending file probe could write back.
 pub(crate) fn render_metadata_changed(old: &lightcraft_catalog::Meta, new: &lightcraft_catalog::Meta) -> bool {
     old.camera != new.camera

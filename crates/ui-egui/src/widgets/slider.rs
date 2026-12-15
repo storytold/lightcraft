@@ -173,10 +173,15 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
     let spec = row.spec;
     let name = crate::i18n::tr(row.label.unwrap_or(spec.label)).to_owned();
     let id = ui.scope_id().with(("lc-slider", spec.id, row.salt));
-    // A scrub of the value moves it as far as the same drag on the thumb: the range over the track's value span
-    // (as the last pass laid it out; before that, the row's width less its margins and a thumb).
+    // A scrub of the value moves it as far as the same drag on the thumb where the press starts: the track's slope
+    // at the value over the track's value span (as the last pass laid it out; before that, the row's width less its
+    // margins and a thumb). The rate is held while a button is down, so it stays the same for the whole drag: one
+    // that followed the scrubbed value would feed back on itself on a track that is not linear.
     let span = ui.data(|data| data.get_temp::<f32>(id.with("span"))).unwrap_or(ui.available_width() - 46.0 - 14.0).max(1.0);
-    let scrub_rate = (spec.max - spec.min) / f64::from(span);
+    let held = ui.input(|input| input.pointer.any_down()).then(|| ui.data(|data| data.get_temp::<f64>(id.with("scrub-slope")))).flatten();
+    let slope = held.unwrap_or_else(|| track_slope(spec, row.value));
+    ui.data_mut(|data| data.insert_temp(id.with("scrub-slope"), slope));
+    let scrub_rate = slope / f64::from(span);
     let mut sent = Vec::new();
     let props = RowProps {
         spec: *spec,
@@ -528,6 +533,16 @@ fn hint(ui: &Ui, owner: egui::Id, area: Rect, text: Option<&str>) {
     let pressed = ui.input(|input| input.pointer.any_down());
     let tip = text.map(|text| craft::ui::contract::Tooltip::from(text.to_owned()));
     craft::ui::contract::tooltip::at_pointer(ui, owner, tip.as_ref(), at, pressed);
+}
+
+/// How far the value moves over a whole track at the thumb's pace around `value`: the range on a linear track. On
+/// the Kelvin temperature it is the track's slope there (100 K per 1 % of the track in the even left half, more and
+/// more in the logarithmic right half), not the whole 2000–50000 K range, which made a scrub near daylight about
+/// five times coarser than the thumb.
+fn track_slope(spec: &ControlSpec, value: f64) -> f64 {
+    let at = spec.position(value);
+    let (low, high) = ((at - 0.01).max(0.0), (at + 0.01).min(1.0));
+    (spec.value_at(high) - spec.value_at(low)) / (high - low)
 }
 
 /// Lightroom's Kelvin track: 2000–7000 K over the left half, logarithmic up to 50000 K ([`ControlSpec::position`]).

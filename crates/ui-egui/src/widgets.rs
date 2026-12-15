@@ -657,6 +657,12 @@ pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: 
     icon_button::show(ui, id, icon, size, active, enabled, tooltip)
 }
 
+/// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
+/// is a person's own text (a folder called "Trips (2019)" is not "Trips" with a hint "2019").
+pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, name: &str) -> IconButtonOutput {
+    icon_button::show_with_name(ui, id, icon, size, active, enabled, name)
+}
+
 /// A borderless dropdown button: `text` followed by a painted chevron (no font glyph needed).
 pub fn dropdown(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32) -> HitAreaOutput {
     dropdown_within(ui, id, text, font, color, f32::INFINITY)

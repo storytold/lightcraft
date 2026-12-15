@@ -51,6 +51,19 @@ pub struct MapUi {
     /// The location whose Delete… asks for confirmation. Not saved.
     #[serde(skip)]
     pub confirm_delete: Option<u64>,
+    /// The location folder picked in the list: new locations and folders go into it. Not saved.
+    #[serde(skip)]
+    pub active_folder: Option<u64>,
+    /// The location folder being renamed in the list, and the name typed so far. Not saved.
+    #[serde(skip)]
+    pub renaming_folder: Option<(u64, String)>,
+    /// The location folder whose Delete… asks for confirmation. Not saved.
+    #[serde(skip)]
+    pub confirm_delete_folder: Option<u64>,
+    /// What the list last did to a row that may not be on screen afterwards (a move into a closed
+    /// folder), shown and announced until the next thing it does. Not saved.
+    #[serde(skip)]
+    pub said: Option<String>,
     /// Photos in a private location whose Info panel map was asked for (Show Map): the photo, the
     /// location's id and its centre (bits), so another location, or another place under a reused id,
     /// asks again. Cleared when another library is opened. Not saved.
@@ -77,6 +90,10 @@ impl MapUi {
         self.location_drag = None;
         self.renaming = None;
         self.confirm_delete = None;
+        self.active_folder = None;
+        self.renaming_folder = None;
+        self.confirm_delete_folder = None;
+        self.said = None;
         self.private_shown.clear();
         self.private_view_shown.clear();
     }
@@ -108,6 +125,10 @@ impl Default for MapUi {
             location_drag: None,
             renaming: None,
             confirm_delete: None,
+            active_folder: None,
+            renaming_folder: None,
+            confirm_delete_folder: None,
+            said: None,
             private_shown: Vec::new(),
             private_view_shown: Vec::new(),
         }

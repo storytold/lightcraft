@@ -83,6 +83,7 @@ impl DevelopSettings {
                 for k in ["base", "gray", "measured"] {
                     n.entry(k).or_insert(Value::Null);
                 }
+                n.entry("measure_neutral").or_insert(Value::Bool(self.negative.measure_neutral));
             }
             o.insert("negative".into(), n);
         }

@@ -43,6 +43,19 @@ pub(super) fn watermark_preview(
     let t = Tokens::get(ui.ctx());
     let Some(&id) = app.session.selected().first() else { return };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let (base_id, shown_id) = (egui::Id::unique("export-wm-preview-base"), egui::Id::unique("export-wm-preview-shown"));
+    // The measuring pass starts no render and draws nothing, but takes the room the real pass will: the picture
+    // last shown, at this width, or a line of text while none has come. Without it the rows under the preview
+    // ran past the end of the dialog's scroll (#5663).
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        let width = ui.available_width();
+        let height = match ui.ctx().data(|d| d.get_temp::<Shown>(shown_id)) {
+            Some((.., tex)) => tex.size_vec2().y * width / tex.size_vec2().x.max(1.0),
+            None => ui.text_style_height(&egui::TextStyle::Body),
+        };
+        ui.allocate_space(egui::vec2(width, height));
+        return;
+    }
     let (out_w, out_h) = lightcraft_engine::export::output_size(&photo, &lightcraft_engine::export::ExportOptions { resize, ..Default::default() });
     let export_short = out_w.min(out_h);
     // pixels across the dialog, in steps so a scroll bar or a point of layout doesn't re-render
@@ -52,7 +65,6 @@ pub(super) fn watermark_preview(
     (id, app.session.catalog.revision, px).hash(&mut h);
     let key = h.finish();
     let ctx = ui.ctx().clone();
-    let (base_id, shown_id) = (egui::Id::unique("export-wm-preview-base"), egui::Id::unique("export-wm-preview-shown"));
     let base = match ctx.data(|d| d.get_temp::<(u64, Base)>(base_id)) {
         Some((k, base)) if k == key => base,
         _ => {

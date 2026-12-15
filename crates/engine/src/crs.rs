@@ -52,7 +52,14 @@ impl Target {
     }
     /// The target for a photo in the catalog.
     pub fn for_photo(p: &lightcraft_catalog::Photo) -> Target {
-        Target::for_file(p.kind, &p.format, p.preview_only.is_some(), &p.meta.camera)
+        // (the photo's own scale: a stored override of what its camera implies counts)
+        if !p.develops_raw() {
+            Target::Rendered
+        } else if p.relative_wb() {
+            Target::RawRelative
+        } else {
+            Target::RawAbsolute
+        }
     }
 }
 
