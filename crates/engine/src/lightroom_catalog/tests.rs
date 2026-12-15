@@ -38,6 +38,8 @@ fn sample() -> CatalogImport {
         collection_content: Vec::new(),
         warnings: Vec::new(),
         skipped: Vec::new(),
+        images: 2,
+        not_supported: BTreeMap::new(),
     }
 }
 /// A crafted `.lrcat` that names a program as a photo's original gets no record for it, so
@@ -123,12 +125,17 @@ fn assert_only_the_sample_imported(s: &crate::Session, r: &Value, with_copy: boo
 }
 
 /// A refused photo whose id reads as 0 (a malformed catalog) refuses only itself: `masterImage`
-/// is 0 for every master, so every master was skipped with it and got no catalog record.
+/// is 0 for every master, so every master was skipped with it and got no catalog record (and was
+/// counted as refused).
 #[test]
 fn a_refused_photo_with_id_zero_refuses_only_itself() {
     let (s, r) = import_with_refused(false, 0);
     assert_only_the_sample_imported(&s, &r, false);
-    assert!(r["missing"].as_array().is_some_and(|m| m.contains(&json!("//server/share/far.ARW"))), "the refused photo is listed as missing: {r}");
+    assert_eq!((r["added"].as_u64(), r["pathRefused"].as_u64()), (Some(1), Some(1)), "only the refused photo is counted as refused: {r}");
+    assert!(
+        r["missing"].as_array().is_some_and(|m| !m.contains(&json!("//server/share/far.ARW"))),
+        "the refused photo has no record, so it isn't missing: {r}"
+    );
 }
 
 /// The same with a virtual copy: its master was skipped, so the copy failed the import with
@@ -715,6 +722,79 @@ fn a_reimport_counts_each_trashed_match_once() {
     assert_eq!(r["imported"], 0, "{r}");
     assert!(ids.iter().all(|id| s.catalog.photo(*id).unwrap().deleted));
 }
+
+/// The report says where each of the catalog's images went, one count per outcome, and the counts
+/// add up to the catalog's images (virtual copies included), so a large import that adds fewer
+/// photos than the catalog has explains the rest (#2589, #1584).
+#[test]
+fn the_report_accounts_for_every_catalog_image_once() {
+    let mut s = crate::Session::new();
+    library_photo(&mut s, "/library/kept.ARW", |_| {});
+    library_photo(&mut s, "/library/trashed.ARW", |p| p.deleted = true);
+    let mut data = sample();
+    let master = data.photos[1].clone();
+    let photo = |id: i64, path: &str, master_image: i64| {
+        let mut p = master.clone();
+        p.source_id = id;
+        p.uuid = format!("image-{id}");
+        p.path = path.into();
+        p.image = row(json!({"id_local": id, "masterImage": master_image, "fileFormat": "ARW"}));
+        p
+    };
+    let mut far = photo(7, "//server/share/far.ARW", 0);
+    far.original = Original::Refused("it is on another computer".into());
+    data.photos.extend([
+        photo(3, "/library/kept.ARW", 0),
+        photo(4, "/library/trashed.ARW", 0),
+        // a file type LightCraft doesn't read (an MP4 the catalog doesn't list as a video) and its
+        // virtual copy
+        photo(5, "/Videos/clip.MP4", 0),
+        photo(6, "/Videos/clip.MP4", 5),
+        far,
+    ]);
+    data.skipped.push(SkippedImage { image: 8, reason: SkipReason::MissingFile });
+    data.images = 8;
+    // one index across both imports, as a library on disk keeps it
+    let mut index = ImportIndex::default();
+    let missing_sources: HashSet<_> = data.photos.iter().filter(|p| !p.original_is_file()).map(|p| key(&p.path)).collect();
+    let mut import = |s: &mut crate::Session| {
+        let undo0 = s.undo.len();
+        let context = ApplyPrepared {
+            update_existing: false,
+            files: Default::default(),
+            index: &mut index,
+            archive_path: None,
+            missing_sources: &missing_sources,
+            undo0,
+        };
+        apply_prepared(s, data.clone(), context).unwrap().report
+    };
+    let r = import(&mut s);
+    let counts = ["added", "alreadyInLibrary", "inRecentlyDeleted", "notSupported", "pathRefused", "incomplete"].map(|k| r[k].as_u64().unwrap());
+    assert_eq!(counts, [2, 1, 1, 2, 1, 1], "the offline master and its copy are added: {r}");
+    assert_eq!(r["inCatalog"], 8, "{r}");
+    assert_eq!(counts.iter().sum::<u64>(), 8, "{r}");
+    assert_eq!(r["notSupportedTypes"], json!({"mp4": 2}), "{r}");
+    assert_eq!(r["imported"], r["added"], "{r}");
+    let missing = r["missing"].to_string();
+    assert!(!missing.contains("far.ARW"), "a refused path has no record to relink, so it isn't missing: {missing}");
+    assert!(!r["warnings"].to_string().contains("accounts for"), "{r}");
+    // Imported again, the photos it added are already in the library.
+    let again = import(&mut s);
+    let counts = ["added", "alreadyInLibrary", "inRecentlyDeleted"].map(|k| again[k].as_u64().unwrap());
+    assert_eq!(counts, [0, 3, 1], "{again}");
+}
+
+/// Counts that don't add up to the catalog's images say so instead of passing silently.
+#[test]
+fn a_report_that_does_not_add_up_says_by_how_much() {
+    let mut data = sample();
+    data.images = 5;
+    let r = apply(&mut crate::Session::new(), data, false).unwrap();
+    let warnings = r["warnings"].to_string();
+    assert!(warnings.contains("the catalog has 5 images, but this report accounts for 2 (a difference of 3)"), "{warnings}");
+}
+
 /// The import report's warnings about `album`.
 fn warnings_naming(r: &Value, album: &str) -> Vec<String> {
     r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.starts_with(&format!("{album}:"))).map(String::from).collect()
@@ -2426,6 +2506,9 @@ fn probed_original_is_counted_once_and_reimport_adds_nothing() {
         let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
         let completion = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap();
         assert_eq!(completion.report["imported"], expected);
+        // the record the file import made is added; the second time it is already in the library
+        let outcome = (completion.report["added"].as_u64(), completion.report["alreadyInLibrary"].as_u64());
+        assert_eq!(outcome, (Some(expected), Some(1 - expected)), "{}", completion.report);
         assert_eq!(completion.report["missing"], json!([]));
         assert_eq!(completion.report["failed"], json!([]));
         assert_eq!(s.catalog.len(), 1);
@@ -2469,8 +2552,17 @@ fn originals_on_other_computers_are_never_looked_at_or_added() {
         std::fs::write(&source, native_catalog(&photo_tables((root, "")))).unwrap();
         let catalog = read(&source).unwrap();
         assert!(matches!(catalog.photos[0].original, Original::Refused(_)), "{root}: {:?}", catalog.photos[0]);
-        assert!(catalog.warnings.iter().any(|w| w.contains("not opened")), "{root}: {:?}", catalog.warnings);
+        // counted as `pathRefused`, not as missing (#2589)
+        assert!(
+            catalog.warnings.iter().any(|w| w.contains("not opened") && w.ends_with("its photos are not imported")),
+            "{root}: {:?}",
+            catalog.warnings
+        );
+        assert!(!catalog.warnings.iter().any(|w| w.contains("missing")), "{root}: {:?}", catalog.warnings);
         let mut s = crate::Session::new();
+        // inspecting the catalog doesn't list it as missing either
+        let inspected = s.execute("library.inspectLightroom", &json!({"path": source})).unwrap();
+        assert_eq!(inspected["missing"], json!([]), "{root}: {inspected}");
         let probes = Arc::new(AtomicUsize::new(0));
         let calls = probes.clone();
         s.media.file_probe = Some(Arc::new(move |_| {
@@ -2479,14 +2571,19 @@ fn originals_on_other_computers_are_never_looked_at_or_added() {
         }));
         let report = import(&mut s, &source, false).unwrap();
         assert_eq!(probes.load(Ordering::Relaxed), 0, "{root}");
-        assert_eq!(report["missing"].as_array().map(Vec::len), Some(1), "{root}: {report}");
+        // no record, so nothing for Find Missing Photos: counted on its own
+        assert_eq!(report["missing"], json!([]), "{root}: {report}");
+        assert_eq!((report["pathRefused"].as_u64(), report["inCatalog"].as_u64()), (Some(1), Some(1)), "{root}: {report}");
         assert!(s.catalog.is_empty(), "{root}");
     }
     // An absolute folder path would replace the root.
     let mut tables = photo_tables((dir.to_str().unwrap(), ""));
     tables[1].2[2] = SqlValue::Text(format!("{}/Photos/", dir.display()));
     std::fs::write(&source, native_catalog(&tables)).unwrap();
-    assert!(matches!(read(&source).unwrap().photos[0].original, Original::Refused(_)));
+    let catalog = read(&source).unwrap();
+    assert!(matches!(catalog.photos[0].original, Original::Refused(_)));
+    assert!(catalog.warnings.iter().any(|w| w.ends_with("it and its virtual copies are not imported")), "{:?}", catalog.warnings);
+    assert!(!catalog.warnings.iter().any(|w| w.contains("missing")), "{:?}", catalog.warnings);
     // A root beside the catalog is followed.
     std::fs::write(&source, native_catalog(&photo_tables((dir.to_str().unwrap(), "")))).unwrap();
     let catalog = read(&source).unwrap();

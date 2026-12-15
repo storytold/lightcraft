@@ -1,5 +1,16 @@
 # What's new in LightCraft
 
+## Unreleased
+
+### A Lightroom catalog import says where every photo went
+- When a catalog import finishes, the message counts the catalog's photos (virtual copies included) and how many
+  were added, and also how many were already in the library, are in Recently Deleted, aren't a file type LightCraft
+  reads, have paths it doesn't open, or have incomplete catalog records, when there are any. The result window gives
+  each of these its own line, and the lines add up to the catalog's photos. Before, it gave only the photos added, so
+  an import of a large catalog seemed to lose photos, and re-importing one already in the library seemed to do
+  nothing. Photos on another computer or a device are no longer reported as missing originals for Find Missing
+  Photos, which had no record to relink them to.
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
