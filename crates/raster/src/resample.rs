@@ -84,6 +84,11 @@ pub fn weights(src: usize, dst: usize, filter: Filter) -> Vec<(usize, Vec<f32>)>
 /// Pixel types that can be resampled (linear combination).
 pub trait Pixel: Copy + Default + Send + Sync {
     /// Number of scalar `f32` channels exposed via [`Self::channel`] and [`Self::set_channel`].
+    ///
+    /// A type that overrides [`Self::is_finite`] must also set this to its channel count and
+    /// implement `channel` and `set_channel` to match: the box blur recovers from a non-finite
+    /// value by replaying channels `0..CHANNELS`, so with the default `0` nothing is replayed and
+    /// a non-finite lane keeps the fast pass's result.
     const CHANNELS: usize = 0;
     fn zero() -> Self;
     fn madd(self, o: Self, w: f32) -> Self;
