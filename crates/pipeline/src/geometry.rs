@@ -357,33 +357,14 @@ impl Frame {
     /// [`Frame::sample`] of each of `windows` of this frame at its `full_w × full_h` output size: the
     /// same pixels, with the source oriented and prefiltered once for all of them rather than per window.
     pub fn sample_windows(&self, src: &Rgb32f, full_w: usize, full_h: usize, windows: &[crate::PixelWindow]) -> Vec<Rgb32f> {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
-        let plans: Vec<(Frame, SamplePlan)> = windows
-            .iter()
-            .map(|t| {
-                let frame = if (t.w, t.h) == (full_w, full_h) { self.clone() } else { self.window(full_w, full_h, *t) };
-                let plan = frame.sample_plan(src.width, src.height, t.w, t.h);
-                (frame, plan)
-            })
-            .collect();
-        let mut bases: Vec<((usize, usize), Rgb32f)> = Vec::new();
-        for dims in plans.iter().filter_map(|p| p.1.prefilter) {
-            if !bases.iter().any(|b| b.0 == dims) {
-                bases.push((dims, resize(o, dims.0, dims.1, self.downscale)));
-            }
-        }
-        plans
-            .into_iter()
-            .zip(windows)
-            .map(|((frame, plan), t)| {
-                let base = match plan.prefilter.and_then(|dims| bases.iter().find(|b| b.0 == dims)) {
-                    Some(b) => std::borrow::Cow::Borrowed(&b.1),
-                    None => std::borrow::Cow::Borrowed(o),
-                };
-                frame.sample_base(base, plan, t.w, t.h)
-            })
-            .collect()
+        self.window_sampler(src).sample(full_w, full_h, windows)
+    }
+
+    /// The source of [`Frame::sample_windows`], oriented once and kept for several batches of windows.
+    pub fn window_sampler<'a>(&'a self, src: &'a Rgb32f) -> WindowSampler<'a> {
+        let oriented =
+            if self.orient == Orientation::Normal { std::borrow::Cow::Borrowed(src) } else { std::borrow::Cow::Owned(src.oriented(self.orient)) };
+        WindowSampler { frame: self, src_size: (src.width, src.height), oriented, bases: Vec::new() }
     }
 
     /// Where [`Frame::sample`] into a `w × h` output reads each plane of an output pixel from, in pixels of
@@ -429,6 +410,47 @@ impl Frame {
             let q = back.apply(p);
             Point::new(q.x / self.ow, q.y / self.oh)
         })
+    }
+}
+
+/// A source prepared for sampling windows of one frame ([`Frame::window_sampler`]): oriented once, with
+/// the prefiltered copies it has needed so far, so batch after batch of windows reuses them.
+pub struct WindowSampler<'a> {
+    frame: &'a Frame,
+    src_size: (usize, usize),
+    oriented: std::borrow::Cow<'a, Rgb32f>,
+    bases: Vec<((usize, usize), Rgb32f)>,
+}
+
+impl WindowSampler<'_> {
+    /// [`Frame::sample`] of each of `windows` of the frame at its `full_w × full_h` output size.
+    pub fn sample(&mut self, full_w: usize, full_h: usize, windows: &[crate::PixelWindow]) -> Vec<Rgb32f> {
+        let (frame, (src_w, src_h)) = (self.frame, self.src_size);
+        let plans: Vec<(Frame, SamplePlan)> = windows
+            .iter()
+            .map(|t| {
+                let f = if (t.w, t.h) == (full_w, full_h) { frame.clone() } else { frame.window(full_w, full_h, *t) };
+                let plan = f.sample_plan(src_w, src_h, t.w, t.h);
+                (f, plan)
+            })
+            .collect();
+        for dims in plans.iter().filter_map(|p| p.1.prefilter) {
+            if !self.bases.iter().any(|b| b.0 == dims) {
+                self.bases.push((dims, resize(&self.oriented, dims.0, dims.1, frame.downscale)));
+            }
+        }
+        let (o, bases) = (&*self.oriented, &self.bases);
+        plans
+            .into_iter()
+            .zip(windows)
+            .map(|((f, plan), t)| {
+                let base = match plan.prefilter.and_then(|dims| bases.iter().find(|b| b.0 == dims)) {
+                    Some(b) => std::borrow::Cow::Borrowed(&b.1),
+                    None => std::borrow::Cow::Borrowed(o),
+                };
+                f.sample_base(base, plan, t.w, t.h)
+            })
+            .collect()
     }
 }
 

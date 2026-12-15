@@ -830,7 +830,7 @@ pub fn render(
                 colour_noise = lightcraft_pipeline::colour_noise(src, info, &plan).map(|n| (plan.noise_key, n));
             }
             let (_, black) = *black_noise.get_or_insert_with(|| (plan.noise_key, lightcraft_pipeline::black_noise(src, info, &plan)));
-            Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black))
+            Arc::new(linear(&mut cx, src, &sampled, info, &plan, &mut host, (colour_noise.as_ref().map(|c| &c.1), black)))
         }
     };
     lap("wb/nr", &mut t, &mut cx);
@@ -1093,16 +1093,16 @@ fn unwritten(data: &[[u8; 4]]) -> usize {
     data.chunks(4096).filter(|c| c.iter().fold(255u8, |a, p| a & p[3]) != 255).map(|c| c.iter().filter(|p| p[3] != 255).count()).sum()
 }
 
-/// The white-balanced, retouched, denoised image (`colour_noise`: see `denoise`; `black`: see
-/// `lightcraft_pipeline::black_noise`).
+/// The white-balanced, retouched, denoised image, with Glow from `src`. `noise`: the colour noise
+/// (see `denoise`) and the noise at black (see `lightcraft_pipeline::black_noise`).
 fn linear(
     cx: &mut Cx<'_>,
+    src: &Rgb32f,
     sampled: &Buf,
     info: &SourceInfo,
     plan: &Plan<'_>,
     host: &mut Host,
-    colour_noise: Option<&JointNoise>,
-    black: Option<f32>,
+    (colour_noise, black): (Option<&JointNoise>, Option<f32>),
 ) -> Buf {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
@@ -1144,12 +1144,13 @@ fn linear(
     } else {
         img
     };
-    if !lightcraft_pipeline::lens_blur::renders(s, lightcraft_pipeline::masks::max_masks(&plan.frame, w, h)) {
+    if !lightcraft_pipeline::lens_blur::renders(s, lightcraft_pipeline::masks::max_masks(&plan.frame, w, h)) && !lightcraft_pipeline::glow::active(s) {
         return img;
     }
-    // Lens Blur (global or a mask's): on the CPU, like the CPU renderer's (`lens_blur::apply`)
+    // Lens Blur (global or a mask's) and Glow have no kernels: both run on the CPU, as in the CPU renderer
     let mut host_img = cx.read_rgb(&img, w, h);
     lightcraft_pipeline::lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
+    lightcraft_pipeline::apply_glow(&mut host_img, src, info, plan);
     cx.gpu.upload(rgb_words(&host_img))
 }
 

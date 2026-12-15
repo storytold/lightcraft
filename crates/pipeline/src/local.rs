@@ -389,12 +389,24 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, masks, px_per_long }
 }
 
-/// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
-pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> f32 {
+/// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide)
+/// with the whole frame's Glow light (`glow`, [`crate::glow_field`]).
+pub(crate) fn frame_airlight(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    frame: &Frame,
+    proxy_w: usize,
+    proxy_h: usize,
+    glow: Option<&crate::glow::Field>,
+) -> f32 {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     // (the positive of a negative, as the render it stands in for sees it)
     crate::negative::apply_in(&mut img, s, Some(frame));
     white_balance(&mut img, info, s);
+    if let Some(f) = glow {
+        f.add_to(&mut img, (0, 0), (proxy_w, proxy_h));
+    }
     let sigma = (0.02 * frame.px_per_long(proxy_w)).max(1.0) as f32;
     airlight(&gaussian(&img.map(dark_of), sigma))
 }
@@ -403,13 +415,25 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
 /// (log luminance blurred by [`crate::proraw::LR_CONTEXT_SIGMA`] of the long edge, as the base plane
 /// of a whole render), estimated on a small render of it (`proxy_w` × `proxy_h`): its σ spans far
 /// more than a zoomed window holds, so a windowed render reads it from here ([`context_window`]).
-pub(crate) fn frame_context(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> Plane {
+/// `glow`: the whole frame's Glow light ([`crate::glow_field`]).
+pub(crate) fn frame_context(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    frame: &Frame,
+    proxy_w: usize,
+    proxy_h: usize,
+    glow: Option<&crate::glow::Field>,
+) -> Plane {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     // (the positive of a negative, as the render it stands in for sees it)
     crate::negative::apply_in(&mut img, s, Some(frame));
     // (with the camera's local tone mapping, as the whole render's source has it)
     crate::local_tone::apply_in(&mut img, info, s, frame);
     white_balance(&mut img, info, s);
+    if let Some(f) = glow {
+        f.add_to(&mut img, (0, 0), (proxy_w, proxy_h));
+    }
     let sigma = (crate::proraw::LR_CONTEXT_SIGMA as f64 * frame.px_per_long(proxy_w)).max(1.0) as f32;
     gaussian(&img.map(log_lum), sigma)
 }
@@ -482,9 +506,9 @@ mod tests {
         });
         let mut s = DevelopSettings::default();
         let frame = crate::frame_for(&scan, &info, &s, true);
-        let plain = frame_airlight(&scan, &info, &s, &frame, 48, 32);
+        let plain = frame_airlight(&scan, &info, &s, &frame, 48, 32, None);
         s.negative.enabled = true;
-        let converted = frame_airlight(&scan, &info, &s, &frame, 48, 32);
+        let converted = frame_airlight(&scan, &info, &s, &frame, 48, 32, None);
         let mut positive = frame.sample(&scan, 48, 32);
         crate::negative::apply_in(&mut positive, &s, Some(&frame));
         white_balance(&mut positive, &info, &s);
@@ -504,9 +528,9 @@ mod tests {
         });
         let mut s = DevelopSettings::default();
         let frame = crate::frame_for(&scan, &info, &s, true);
-        let plain = frame_context(&scan, &info, &s, &frame, 48, 32);
+        let plain = frame_context(&scan, &info, &s, &frame, 48, 32, None);
         s.negative.enabled = true;
-        let converted = frame_context(&scan, &info, &s, &frame, 48, 32);
+        let converted = frame_context(&scan, &info, &s, &frame, 48, 32, None);
         let mut positive = frame.sample(&scan, 48, 32);
         crate::negative::apply_in(&mut positive, &s, Some(&frame));
         white_balance(&mut positive, &info, &s);
