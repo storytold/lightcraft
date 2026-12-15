@@ -410,6 +410,8 @@ pub(crate) struct BatchMoveError {
     pub stuck: Vec<(String, String)>,
     /// Sidecars still separated from the path where their photo ended up, in either direction.
     pub pending_sidecars: Vec<SidecarMove>,
+    /// Every file did go back: the failure is another one (the library could not follow them).
+    pub files_back: bool,
 }
 
 /// [`move_all_shared`] with every file [`StemShare::Alone`].
@@ -446,7 +448,7 @@ pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], share
                 pending_sidecars.append(&mut e.pending_sidecars);
             }
         }
-        return Err(BatchMoveError { message, stuck, pending_sidecars });
+        return Err(BatchMoveError { message, stuck, pending_sidecars, files_back: false });
     }
     Ok(())
 }
@@ -472,7 +474,9 @@ pub(crate) fn repair_inverse_names(op: &mut Op) {
 /// `rest`, what is left of a rollback that failed part-way, once the files were moved back (`moved_back`, the result of
 /// [`move_all_shared`] on the moves back): the `SetFile`s of a photo whose file did go back become `Relink`s, the same
 /// change to the catalog that moves no file; those of a photo whose file stayed where it went keep moving it. A photo is
-/// judged by the path its last `SetFile` points to, as `Session::file_moves` plans its move.
+/// judged by the path its last `SetFile` points to, as `Session::file_moves` plans its move. The result is a `Batch` of
+/// `corrections` (the ops that undo the path corrections already made, which must run first) followed by the rewritten
+/// rest; with no corrections it is the rewritten rest alone.
 pub(crate) fn rest_after_move_back(rest: Op, moved_back: &std::result::Result<(), BatchMoveError>, mut corrections: Vec<Op>) -> Op {
     fn targets<'a>(op: &'a Op, out: &mut HashMap<PhotoId, &'a str>) {
         match op {

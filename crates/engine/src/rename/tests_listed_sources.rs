@@ -38,6 +38,9 @@ impl MoveFs for Counting {
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         RealFs.rename_no_replace(a, b)
     }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        RealFs.respell(a, b)
+    }
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         RealFs.copy_no_replace(a, b)
     }

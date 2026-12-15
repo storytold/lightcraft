@@ -77,7 +77,6 @@ impl FakeFs {
             if self.ci { folded_path(&f) == folded_path(&p) } else { f == p }
         })
     }
-    /// The listing: (exact path, contents), sorted.
     fn rename_entry(&self, a: &Path, b: &Path, respell: bool) -> std::io::Result<()> {
         let nth = self.renames.get();
         self.renames.set(nth + 1);
@@ -91,6 +90,7 @@ impl FakeFs {
         self.files.borrow_mut()[i].0 = Self::norm(b);
         Ok(())
     }
+    /// The listing: (exact path, contents), sorted.
     pub fn listing(&self) -> Vec<(String, String)> {
         let mut v: Vec<_> = self.files.borrow().iter().map(|(p, c)| (p.replace('\\', "/"), String::from_utf8_lossy(c).to_string())).collect();
         v.sort();
@@ -1146,6 +1146,12 @@ impl MoveFs for Refuse {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected failure"));
         }
         RealFs.rename_no_replace(a, b)
+    }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        if self.renames.iter().any(|p| p == a) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected failure"));
+        }
+        RealFs.respell(a, b)
     }
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         RealFs.copy_no_replace(a, b)

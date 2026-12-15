@@ -14,8 +14,8 @@
 //!   suffix — no file is ever overwritten. Whether an existing target is the photo itself (a
 //!   change of letter case on a case-insensitive volume) is decided by file identity, not by
 //!   comparing names, so on a case-sensitive volume `img_1.jpg` next to `IMG_1.JPG` is a collision
-//!   (issue #95); moves never replace a file even if one appears after the check (hard link +
-//!   unlink where the volume supports it);
+//!   (issue #95); moves never replace a file even if one appears after the check (an exclusive
+//!   rename on Linux and macOS, else hard link + unlink where the volume supports it);
 //! - the moves happen before the catalog changes; if one fails, the ones already done are moved
 //!   back and nothing is committed;
 //! - the catalog op ([`Op::SetFile`]) is undoable: undo/redo move the files back and forth (see

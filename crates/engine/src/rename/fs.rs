@@ -24,10 +24,9 @@ pub(crate) trait MoveFs {
     fn same_file(&self, a: &Path, b: &Path) -> bool;
     /// Rename `a` to `b`, failing (never replacing) when `b` exists.
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()>;
-    /// Rename a single directory entry in place, changing only its case.
-    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
-        self.rename_no_replace(a, b)
-    }
+    /// Rename a single directory entry in place, changing only its case (`b` is `a` itself under
+    /// another spelling, so it exists: [`Self::rename_no_replace`] would refuse).
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()>;
     /// Copy `a` to a new file `b` (an independent copy, never a link), failing when `b` exists.
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()>;
     fn remove_file(&self, p: &Path) -> std::io::Result<()>;
@@ -129,7 +128,7 @@ impl MoveFs for RealFs {
 
     fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         // A hard link or a symlink to the same inode is a distinct entry.
-        if !is_respelling(self, a, b) || (self.listed(a) && self.listed(b)) {
+        if !is_respelling(self, a, b) || (!one_entry(a, b) && both_listed(self, a, b)) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, b.display().to_string()));
         }
         std::fs::rename(a, b)
@@ -452,6 +451,42 @@ pub(super) fn is_respelling(fs: &dyn MoveFs, from: &Path, to: &Path) -> bool {
 /// Windows accepts both separators; spelling differences must not hide file identity.
 pub(super) fn folded_path(path: &str) -> String {
     if cfg!(windows) { path.replace('\\', "/").to_lowercase() } else { path.to_lowercase() }
+}
+
+/// `a` and `b` can only be one directory entry: on unix, a plain file (no link) with a single hard
+/// link. No listing is needed to tell it from two entries, so a folder that can't be listed (or a
+/// large one) costs nothing.
+#[cfg(unix)]
+fn one_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let plain = |p: &Path| std::fs::symlink_metadata(p).ok().filter(|m| m.is_file());
+    matches!((plain(a), plain(b)), (Some(ma), Some(_)) if ma.nlink() == 1)
+}
+
+#[cfg(not(unix))]
+fn one_entry(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+/// The folder lists entries spelled exactly like `a` and like `b`: two entries, not one respelled.
+/// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly.
+fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
+    let (Some(dir), Some(name_a), Some(name_b)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
+    if b.parent() != Some(dir) {
+        return fs.listed(a) && fs.listed(b);
+    }
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let Ok(entries) = std::fs::read_dir(dir) else { return true };
+    let (mut listed_a, mut listed_b) = (false, false);
+    for e in entries.flatten() {
+        let name = e.file_name();
+        listed_a |= name == name_a;
+        listed_b |= name == name_b;
+        if listed_a && listed_b {
+            return true;
+        }
+    }
+    false
 }
 
 /// A temporary hop could strand an original or XMP under an untracked
