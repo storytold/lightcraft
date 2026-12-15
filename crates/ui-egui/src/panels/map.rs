@@ -571,7 +571,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     follow_view_area(app, ui, &mut map_ui, center, zoom);
 
     // Tiles (the service is asked for the view plus one ring), unless the view is centred inside a private
-    // saved location nobody asked to see: then none are fetched, as for the Info panel's map
+    // saved location nobody asked to see, or the saved locations are incomplete: then none are fetched, as
+    // for the Info panel's map
     let private_gate = private_view_gate(app, center, &map_ui);
     if private_gate.is_some() {
         painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
@@ -680,10 +681,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.map_drawn.drop = drop;
 
     map_notes(app, ui, canvas_rect, &map_ui);
-    if let Some((key, name)) = private_gate
-        && private_view_note(ui, canvas_rect, &name)
-    {
-        map_ui.private_view_shown.push(key);
+    if let Some(gate) = private_gate {
+        private_view_note(ui, canvas_rect, gate, &mut map_ui);
     }
 
     // 5. Top Location Filter Bar & Breadcrumb
@@ -961,8 +960,10 @@ fn follow_view_area(app: &LightcraftApp, ui: &egui::Ui, map_ui: &mut crate::stat
 /// The private saved location the Map view is centred inside, when it wasn't asked to show it (Show Map): its
 /// approval key (its id and centre, so another place under a reused id asks again) and its name. While there is
 /// one the view fetches no tiles, so a place the person marked private isn't sent to a tile server unasked, as
-/// for the Info panel's map. Panning the view out of the location, or approving it, ends it.
-fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapUi) -> Option<((u64, u64, u64), String)> {
+/// for the Info panel's map. Panning the view out of the location, or approving it, ends it. Else, while the
+/// saved locations are incomplete ([`incomplete_note`]), the same with no key: the approval is
+/// `incomplete_shown`. Returns the key and what to say.
+fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapUi) -> Option<(Option<(u64, u64, u64)>, String)> {
     let at = Some((center.lat, center.lon));
     app.session
         .map
@@ -972,14 +973,33 @@ fn private_view_gate(app: &LightcraftApp, center: LatLon, m: &crate::state::MapU
         .filter(|l| l.private && l.contains(at))
         .map(|l| ((l.id, l.lat.to_bits(), l.lon.to_bits()), l.name.clone()))
         .find(|(key, _)| !m.private_view_shown.contains(key))
+        .map(|(key, name)| (Some(key), crate::i18n::tr_format!("In private location “{name}”", name = name)))
+        .or_else(|| incomplete_note(app, m).map(|note| (None, note)))
 }
 
-/// What the Map view says in place of its tiles while it is centred inside a private location, with Show Map.
-/// True when Show Map was clicked.
-fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, name: &str) -> bool {
+/// While the saved locations are incomplete (entries of locations.json were left out, or it couldn't be
+/// read), one left out may have been private, so no map fetches tiles until Show Map, as exports then leave
+/// out every photo's location. What the maps say instead; `None` once complete or asked (`incomplete_shown`).
+pub(crate) fn incomplete_note(app: &LightcraftApp, m: &crate::state::MapUi) -> Option<String> {
+    if !app.session.map.locations.is_incomplete() || m.incomplete_shown {
+        return None;
+    }
+    // a file that couldn't be read can't be kept as it is (map.locations.confirm refuses): reopening reads it
+    let note = if app.session.locations_writable().is_err() {
+        crate::i18n::tr("Saved locations couldn't be read, so a private location may be here. Make locations.json readable, then reopen the library.")
+    } else {
+        crate::i18n::tr(
+            "Some saved locations couldn't be read, so a private location may be here. Check the saved locations, then choose Keep This List.",
+        )
+    };
+    Some(note.to_string())
+}
+
+/// What the Map view says in place of its tiles while [`private_view_gate`] holds them back, with Show Map.
+/// Show Map records the approval in `m`.
+fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, (key, text): (Option<(u64, u64, u64)>, String), m: &mut crate::state::MapUi) {
     let t = Tokens::get(ui.ctx());
-    let text = crate::i18n::tr_format!("In private location “{name}”", name = name);
-    let galley = ui.painter().layout(text.to_string(), FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+    let galley = ui.painter().layout(text, FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
     let button_h = 24.0;
     let size = vec2(galley.size().x.max(120.0) + 24.0, galley.size().y + button_h + 30.0);
     let card = Rect::from_center_size(canvas_rect.center(), size);
@@ -991,7 +1011,12 @@ fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, name: &str) -> bool {
     crate::widgets::register(ui, "map:privateNote", card);
     let below = Rect::from_min_max(pos2(card.left(), label_bottom + 6.0), card.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(below));
-    child.vertical_centered(|ui| crate::widgets::text_button(ui, "showPrivateMapView", crate::i18n::tr("Show Map"), false).clicked()).inner
+    if child.vertical_centered(|ui| crate::widgets::text_button(ui, "showPrivateMapView", crate::i18n::tr("Show Map"), false).clicked()).inner {
+        match key {
+            Some(key) => m.private_view_shown.push(key),
+            None => m.incomplete_shown = true,
+        }
+    }
 }
 
 fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &crate::state::MapUi) {

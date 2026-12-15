@@ -166,6 +166,10 @@ Earth's surface, so a circle across ±180° or around a pole holds what it shoul
   location, or Show Map, ends that (asked once per location until another library is opened). Pins and
   circles are your own data and are still drawn. A wide view whose centre is outside the location can still
   include it; use the offline map style (Settings › Map) to keep the Map view off the network.
+  While the saved locations are incomplete (see below: entries were left out, or `locations.json` couldn't be
+  read), a location left out may have been private, so neither map fetches tiles anywhere until you click Show
+  Map: the Map view and the Info panel say why in place of the map (Keep This List, or reopening the library once
+  the file is readable, ends that). One Show Map covers both maps until another library is opened.
 - **Where they are kept.** In `locations.json` in the library folder, written atomically on every change, outside
   the catalog's journal: they are not undo steps. The file is hostile input: one that doesn't parse is kept aside
   as `locations.json.corrupt-<time>` with a warning and the library opens without locations; entries that aren't

@@ -93,6 +93,11 @@ pub struct MapUi {
     /// library is opened. Not saved.
     #[serde(skip)]
     pub private_view_shown: Vec<(u64, u64, u64)>,
+    /// The maps were asked to show tiles (Show Map) while the saved locations are incomplete (one
+    /// left out may have been private): one approval for the Map view and the Info panel. Cleared
+    /// when another library is opened. Not saved.
+    #[serde(skip)]
+    pub incomplete_shown: bool,
 }
 
 impl MapUi {
@@ -115,6 +120,7 @@ impl MapUi {
         self.said = None;
         self.private_shown.clear();
         self.private_view_shown.clear();
+        self.incomplete_shown = false;
     }
 }
 
@@ -155,6 +161,7 @@ impl Default for MapUi {
             said: None,
             private_shown: Vec::new(),
             private_view_shown: Vec::new(),
+            incomplete_shown: false,
         }
     }
 }

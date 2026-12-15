@@ -570,3 +570,102 @@ fn keep_this_list_is_offered_only_when_it_can_work() {
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A library whose locations.json lost an entry (the list is marked incomplete), with one photo in
+/// Paris, tiles from `tiles` (a source of its own), in a window tall enough for the Info panel's map.
+fn incomplete_with_tiles(tag: &str, tiles: std::sync::Arc<super::map_info::FakeTiles>) -> (Headless, std::path::PathBuf, u64) {
+    use lightcraft_engine::map::{TileService, TileSource};
+    let dir = std::env::temp_dir().join(format!("lc-ui-map-incomplete-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("photos")).unwrap();
+    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500}]}"#)
+        .unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 64, height: 48, data: vec![[90, 120, 160, 255]; 64 * 48] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    let photo = dir.join("photos").join("flat.png");
+    std::fs::write(&photo, png).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(&dir, true).unwrap();
+    assert!(session.map.locations.is_incomplete());
+    // the open's warning would cover the window (what is clicked here is the maps)
+    assert!(!session.take_library_warnings().is_empty());
+    let id = session.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap();
+    session.execute("photo.setGps", &json!({"ids": [id], "lat": 48.8584, "lon": 2.2945})).unwrap();
+    let template = format!("https://{tag}.tiles.test/{{z}}/{{x}}/{{y}}.png");
+    session.execute("map.tileSource", &json!({"id": tag, "urlTemplate": template, "attribution": "© Test tiles", "maxZoom": 19})).unwrap();
+    let source = TileSource::custom(Some(tag), &template, Some("© Test tiles"), Some(19)).unwrap();
+    session.map.set_service(TileService::with_transport(source, None, Some(tiles)).with_activity(Some(session.activity.clone())));
+    let h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1400.0, 1800.0], 1.0);
+    (h, dir, id)
+}
+
+/// Draw frames until the fake server was asked for a tile.
+fn wait_for_tiles(h: &mut Headless, tiles: &super::map_info::FakeTiles) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while tiles.urls.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < end, "no tile was ever asked for");
+        frames(h, 2);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A location left out of locations.json may have been private: while the list is incomplete the Map
+/// view fetches no tiles, wherever it is centred, until Show Map.
+#[test]
+fn an_incomplete_list_keeps_the_map_view_from_fetching_tiles_until_asked() {
+    let tiles = super::map_info::fake();
+    let (mut h, dir, _) = incomplete_with_tiles("view", tiles.clone());
+    h.app.run("view.map", json!({})).unwrap();
+    h.app.run("map.setView", json!({"lat": 51.5, "lon": -0.12, "zoom": 12})).unwrap();
+    frames(&mut h, 4);
+    assert!(widget(&h, "map:privateNote").is_some(), "the view says why it shows no map");
+    frames(&mut h, 4);
+    assert!(tiles.urls.lock().unwrap().is_empty(), "no tile is asked for before Show Map");
+    let show = widget(&h, "button:showPrivateMapView").expect("Show Map").center();
+    click(&mut h, show, egui::PointerButton::Primary);
+    wait_for_tiles(&mut h, &tiles);
+    assert!(widget(&h, "map:privateNote").is_none(), "shown when asked");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Info panel's map asks the same while the list is incomplete.
+#[test]
+fn an_incomplete_list_keeps_the_info_panel_map_from_fetching_tiles_until_asked() {
+    let tiles = super::map_info::fake();
+    let (mut h, dir, id) = incomplete_with_tiles("info", tiles.clone());
+    h.app.run("library.select", json!({"ids": [id]})).unwrap();
+    h.app.run("panel.info", json!({})).unwrap();
+    frames(&mut h, 6);
+    assert!(widget(&h, "info:miniMap").is_none(), "no map while the list is incomplete");
+    assert!(tiles.urls.lock().unwrap().is_empty(), "no tile is asked for before Show Map");
+    let show = widget(&h, "button:showPrivateMap").expect("Show Map").center();
+    click(&mut h, show, egui::PointerButton::Primary);
+    wait_for_tiles(&mut h, &tiles);
+    assert!(widget(&h, "info:miniMap").is_some(), "shown when asked");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Keep This List ends the question: the list is complete again, so the maps fetch tiles unasked.
+#[test]
+fn keep_this_list_lets_the_maps_fetch_tiles_again() {
+    let tiles = super::map_info::fake();
+    let (mut h, dir, id) = incomplete_with_tiles("kept", tiles.clone());
+    h.app.run("library.select", json!({"ids": [id]})).unwrap();
+    h.app.run("view.map", json!({})).unwrap();
+    h.app.run("map.setView", json!({"lat": 51.5, "lon": -0.12, "zoom": 12})).unwrap();
+    frames(&mut h, 4);
+    assert!(widget(&h, "map:privateNote").is_some(), "asks while the list is incomplete");
+    let keep = widget(&h, "map:locations:confirm").expect("Keep This List").center();
+    click(&mut h, keep, egui::PointerButton::Primary);
+    assert!(!h.app.session.map.locations.is_incomplete());
+    wait_for_tiles(&mut h, &tiles);
+    assert!(widget(&h, "map:privateNote").is_none(), "the list is complete: nothing to ask");
+    h.app.run("view.photoGrid", json!({})).unwrap();
+    h.app.run("panel.info", json!({})).unwrap();
+    frames(&mut h, 6);
+    assert!(widget(&h, "info:miniMap").is_some() && widget(&h, "button:showPrivateMap").is_none(), "the Info panel doesn't ask either");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
