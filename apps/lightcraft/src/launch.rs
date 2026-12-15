@@ -76,7 +76,7 @@ pub(crate) fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, 
                 log::warn!("one library at a time: not opening {dir} given at launch");
                 notices.push(Notice::new(
                     heading::LIBRARY_NOT_OPENED,
-                    format!("{dir} was not opened: LightCraft opens one library at a time. Open it with File ▸ Open Library…"),
+                    format!("{dir} was not opened: LightCraft opens one library at a time. Open it with File → Open Library…"),
                 ));
             }
             Some(LaunchPath::Import(p)) => files.push(p),
