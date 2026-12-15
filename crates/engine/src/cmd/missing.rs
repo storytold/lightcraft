@@ -238,6 +238,16 @@ mod tests {
         assert_eq!(file_hash("/dev/zero"), None, "a device never ends");
     }
 
+    /// Whether the disk under `dir` keeps two spellings of one name apart (Linux does; APFS doesn't).
+    /// Leaves no file behind.
+    fn keeps_spellings_apart(dir: &Path) -> bool {
+        let probe = dir.join("Scho\u{308}nau-probe");
+        let _ = std::fs::write(&probe, b"");
+        let apart = !dir.join("Sch\u{f6}nau-probe").exists();
+        let _ = std::fs::remove_file(&probe);
+        apart
+    }
+
     /// A Lightroom catalog that passed through macOS spells `ö` decomposed (`o` and U+0308); the
     /// file on a Linux disk is named with the composed `ö`. Locate must still find it by name.
     #[test]
@@ -272,9 +282,12 @@ mod tests {
         let dir = Scratch(std::env::temp_dir().join(format!("lc-find-nfc-in-use-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         std::fs::create_dir_all(dir.0.join("found")).unwrap();
-        // one file under both spellings, as a disk that composes names lists it: a hard link
+        // one file under both spellings: a disk that composes names (APFS) gives that already, and
+        // elsewhere a hard link does
         std::fs::write(dir.0.join("found").join("Scho\u{308}nau.DNG"), b"raw").unwrap();
-        std::fs::hard_link(dir.0.join("found").join("Scho\u{308}nau.DNG"), dir.0.join("found").join("Sch\u{f6}nau.DNG")).unwrap();
+        if !dir.0.join("found").join("Sch\u{f6}nau.DNG").exists() {
+            std::fs::hard_link(dir.0.join("found").join("Scho\u{308}nau.DNG"), dir.0.join("found").join("Sch\u{f6}nau.DNG")).unwrap();
+        }
         let present = FindCandidate {
             id: PhotoId(1),
             path: dir.0.join("found").join("Scho\u{308}nau.DNG").to_string_lossy().into_owned(),
@@ -294,6 +307,10 @@ mod tests {
         let dir = Scratch(std::env::temp_dir().join(format!("lc-find-nfc-own-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         std::fs::create_dir_all(dir.0.join("found")).unwrap();
+        if !keeps_spellings_apart(&dir.0.join("found")) {
+            lightcraft_testkit::skip!(System, "the temporary folder's disk takes both spellings of a name for one file");
+            return;
+        }
         std::fs::write(dir.0.join("found").join("Sch\u{f6}nau.DNG"), b"raw").unwrap();
         let lost = FindCandidate {
             id: PhotoId(1),
@@ -313,6 +330,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir.0);
         std::fs::create_dir_all(dir.0.join("both")).unwrap();
         std::fs::create_dir_all(dir.0.join("one")).unwrap();
+        if !keeps_spellings_apart(&dir.0.join("both")) {
+            lightcraft_testkit::skip!(System, "the temporary folder's disk takes both spellings of a name for one file");
+            return;
+        }
         std::fs::write(dir.0.join("both").join("Scho\u{308}nau.DNG"), b"raw").unwrap();
         std::fs::write(dir.0.join("both").join("Sch\u{f6}nau.DNG"), b"raw").unwrap();
         std::fs::write(dir.0.join("one").join("Sch\u{f6}nau.DNG"), b"raw").unwrap();
@@ -742,6 +763,17 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     // exact paths: the search already left out files that are a present photo's under another
     // spelling, and the session thread never reads the disk
     let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
+    // if photos changed since the search, one may now use a found file under another spelling of
+    // its path ([`same_file`], which this thread can't ask): such a match is left for a new search
+    let mut alike: HashMap<String, Vec<String>> = HashMap::new();
+    if stale {
+        for p in &in_use {
+            alike.entry(crate::text::compose(p)).or_default().push(p.clone());
+        }
+    }
+    let taken_alike = |alike: &HashMap<String, Vec<String>>, f: &FoundFile| {
+        stale && alike.get(&crate::text::compose(&f.to)).is_some_and(|ps| ps.iter().any(|p| *p != f.from && *p != f.to))
+    };
     let mut found = Vec::new();
     let mut missing = plan.missing;
     for f in plan.found {
@@ -752,11 +784,14 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         // same path. The worker verified that previous value only.
         let still_verified =
             || f.verified && f.verified_hash.as_deref().is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| stored_hash(photo)) == Some(hash));
-        if (stale && !still_verified()) || in_use.contains(&f.to) {
+        if (stale && !still_verified()) || in_use.contains(&f.to) || taken_alike(&alike, &f) {
             missing = missing.saturating_add(1);
             continue;
         }
         in_use.insert(f.to.clone());
+        if stale {
+            alike.entry(crate::text::compose(&f.to)).or_default().push(f.to.clone());
+        }
         found.push(f);
     }
     let planned = plan.ambiguous.len();

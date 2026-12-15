@@ -1031,12 +1031,21 @@ fn find_missing_matches_renamed_file_by_content_without_size() {
 /// Two files whose names differ only in how an accent is spelled (composed `ö`, or `o` and a
 /// combining mark) are two files where the disk keeps both spellings apart: each one's content
 /// photo is relinked to it.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn find_missing_relinks_two_files_whose_names_compose_alike() {
     use lightcraft_catalog::{Op, Photo, Source};
     let dir = temp_dir("missing-compose-alike");
     std::fs::create_dir_all(dir.join("found")).unwrap();
+    // (Linux keeps the two spellings apart; APFS takes them for one file)
+    let probe = dir.join("found").join("Scho\u{308}nau-probe");
+    let _ = std::fs::write(&probe, b"");
+    let apart = !dir.join("found").join("Sch\u{f6}nau-probe").exists();
+    let _ = std::fs::remove_file(&probe);
+    if !apart {
+        lightcraft_testkit::skip!(System, "the temporary folder's disk takes both spellings of a name for one file");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let mut s = Session::new();
     for (name, content) in [("Scho\u{308}nau.png", &b"decomposed"[..]), ("Sch\u{f6}nau.png", &b"composed"[..])] {
         std::fs::write(dir.join("found").join(name), content).unwrap();
@@ -1057,6 +1066,44 @@ fn find_missing_relinks_two_files_whose_names_compose_alike() {
     let r = s.execute("library.findMissing", &json!({"folder": dir.join("found").to_string_lossy()})).unwrap();
     assert_eq!(r["found"].as_array().map(Vec::len), Some(2), "{r}");
     assert_eq!(r["missing"], 0, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A photo relinked, while the search ran, to the other spelling of the file the search found for
+/// another photo may own that very file: the found match is left for a new search.
+#[cfg(unix)]
+#[test]
+fn find_missing_leaves_a_file_another_photo_took_meanwhile_under_another_spelling() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = temp_dir("missing-alias-meanwhile");
+    let folder = dir.join("found");
+    std::fs::create_dir_all(&folder).unwrap();
+    let bytes = b"one file, two spellings";
+    let (composed, decomposed) = (folder.join("Sch\u{f6}nau.png"), folder.join("Scho\u{308}nau.png"));
+    std::fs::write(&composed, bytes).unwrap();
+    // one file under both spellings: APFS gives that already, elsewhere a hard link does
+    if !decomposed.exists() {
+        std::fs::hard_link(&composed, &decomposed).unwrap();
+    }
+    let mut s = Session::new();
+    let mut add = |name: &str, hash: Option<String>| {
+        let id = s.catalog.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: dir.join("gone").join(name).to_string_lossy().into_owned() }, name, "PNG", 48, 32, CLOCK);
+        p.content_hash = hash;
+        p.file_size = bytes.len() as u64;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let a = add("Sch\u{f6}nau.png", Some(lightcraft_preview::hash_bytes(bytes).to_string()));
+    // (no hash and another name: the search finds no file for it)
+    let b = add("other.png", None);
+    let plan = plan_find_missing(&find_candidates(&s), &folder.to_string_lossy()).unwrap();
+    assert_eq!(plan.found.iter().map(|f| f.id).collect::<Vec<_>>(), vec![a], "{plan:?}");
+    let alias = if plan.found[0].to.ends_with("Sch\u{f6}nau.png") { &decomposed } else { &composed };
+    s.execute("photo.relink", &json!({"id": b.0, "path": alias})).unwrap();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"], json!([]), "{result}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
