@@ -45,7 +45,10 @@ fn section_param(p: &Value, c: &str) -> Result<Section> {
 fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     match p.get("groups") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| bad(c, format!("invalid `groups`: {e}"))),
+        // (the old single Convert Negative group names both of the groups that replaced it)
+        Some(v) => serde_json::from_value::<Vec<SettingsGroup>>(v.clone())
+            .map(|g| Some(SettingsGroup::expanded(&g)))
+            .map_err(|e| bad(c, format!("invalid `groups`: {e}"))),
     }
 }
 

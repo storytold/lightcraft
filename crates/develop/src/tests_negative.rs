@@ -81,7 +81,7 @@ fn the_sanitized_ranges_are_the_controls_ranges() {
 
 #[test]
 fn copying_the_group_carries_the_measurement_to_the_rest_of_a_roll() {
-    let copied = extract_groups(&on(), &[SettingsGroup::Negative]);
+    let copied = extract_groups(&on(), &[SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement]);
     let n = &copied["negative"];
     assert_eq!(n["preset"], json!("Portra 400"));
     for k in ["base", "gray", "measured"] {
@@ -106,13 +106,13 @@ fn resetting_the_section_switches_the_whole_conversion_off() {
 #[test]
 fn a_copy_states_the_conversion_even_when_it_is_off_or_has_no_picks() {
     // from a photo that is not a negative: the destination's conversion goes off
-    let off = extract_groups(&DevelopSettings::default(), &[SettingsGroup::Negative]);
+    let off = extract_groups(&DevelopSettings::default(), &[SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement]);
     assert_eq!(on().merged(&off).unwrap().negative, Negative::default());
     // from a conversion without picks: the destination's picks go
     let mut plain = on();
     plain.negative.base = None;
     plain.negative.gray = None;
-    let copied = extract_groups(&plain, &[SettingsGroup::Negative]);
+    let copied = extract_groups(&plain, &[SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement]);
     let pasted = on().merged(&copied).unwrap().negative;
     assert_eq!((pasted.base, pasted.gray), (None, None));
     assert_eq!(pasted.measured, plain.negative.measured);
@@ -178,10 +178,10 @@ fn an_untrusted_measure_balance_is_a_choice_or_the_default() {
 fn copying_the_group_carries_the_measure_balance_both_ways() {
     let mut scene = on();
     scene.negative.measure_neutral = false;
-    let copied = extract_groups(&scene, &[SettingsGroup::Negative]);
+    let copied = extract_groups(&scene, &[SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement]);
     assert!(!on().merged(&copied).unwrap().negative.measure_neutral);
     // and a neutral source puts a scene destination back to neutral
-    let copied = extract_groups(&on(), &[SettingsGroup::Negative]);
+    let copied = extract_groups(&on(), &[SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement]);
     assert!(scene.merged(&copied).unwrap().negative.measure_neutral);
 }
 
@@ -224,4 +224,33 @@ fn an_untrusted_measure_border_is_fitted_to_its_range() {
     assert_eq!(read(json!(-1.0)).unwrap(), 0.0);
     assert!(read(json!("x")).is_err());
     assert_eq!(Negative { measure_border: f64::NAN, ..Negative::default() }.sanitized().measure_border, 0.08);
+}
+
+#[test]
+fn the_conversion_and_the_measurement_are_two_groups() {
+    let (conversion, measurement) = (SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement);
+    let keys = |g| -> Vec<String> { extract_groups(&on(), &[g])["negative"].as_object().unwrap().keys().cloned().collect() };
+    let (c, m) = (keys(conversion), keys(measurement));
+    assert!(c.iter().all(|k| !m.contains(k)), "no key in both: {c:?} {m:?}");
+    assert!(c.contains(&"preset".to_string()) && c.contains(&"base".to_string()), "{c:?}");
+    assert!(m.contains(&"measured".to_string()) && m.contains(&"measure_neutral".to_string()) && m.contains(&"measure_border".to_string()), "{m:?}");
+    assert!(!c.contains(&"measured".to_string()));
+    // together they are what the one group was
+    assert_eq!(extract_groups(&on(), &[conversion, measurement]), extract_groups(&on(), &[SettingsGroup::Negative]));
+    // pasting the conversion keeps the photo's own measurement
+    let mut target = DevelopSettings::default();
+    target.negative.measured = Some(NegativeMeasurement { base: [0.5; 3], black: [0.2; 3], white: [0.8; 3], balance: [1.0; 3] });
+    target.negative.measure_border = 0.2;
+    let pasted = target.merged(&extract_groups(&on(), &[conversion])).unwrap().negative;
+    assert_eq!((pasted.measured, pasted.measure_border), (target.negative.measured, 0.2));
+    assert_eq!(pasted.preset, "Portra 400");
+}
+
+#[test]
+fn the_old_group_name_means_both_new_ones() {
+    let old: Vec<SettingsGroup> = serde_json::from_value(json!(["negative", "light"])).unwrap();
+    assert_eq!(SettingsGroup::expanded(&old), [SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement, SettingsGroup::Light]);
+    assert!(!SettingsGroup::ALL.contains(&SettingsGroup::Negative));
+    assert!(SettingsGroup::default_copy().contains(&SettingsGroup::ConvertNegative));
+    assert!(SettingsGroup::default_copy().contains(&SettingsGroup::NegativeMeasurement));
 }
