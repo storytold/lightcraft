@@ -300,6 +300,10 @@ impl LightcraftApp {
     /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
     /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
     pub(crate) fn end_drag(&mut self) {
+        // (with none open the command would do nothing but add an entry to the command journal)
+        if self.session.interaction.is_none() {
+            return;
+        }
         let _ = self.run_command("develop.endInteraction", serde_json::json!({}));
     }
 
@@ -412,8 +416,8 @@ impl LightcraftApp {
                 _ => None,
             };
             if let Some(message) = completed {
-                let now = self.tick_now();
-                self.ui.toast = Some((message, now + TOAST_SECONDS, None));
+                let until = self.tick_now() + TOAST_SECONDS;
+                self.set_toast_before_warning(message, until, true);
             }
         }
         // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
@@ -655,14 +659,22 @@ impl LightcraftApp {
 
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
+        let until = self.tick_now() + secs;
+        self.set_toast_before_warning(text.into(), until, true);
+    }
+
+    /// Shows `text` until `until`, before the warning that a command's photo could not be read while it shows (a toast
+    /// set meanwhile doesn't replace it). The warning keeps the expiry it was given, so later toasts can't keep an old
+    /// read failure announced: with `end_with_warning` the combined toast ends when the warning does, if that is
+    /// sooner; an error the user has to read keeps its own time.
+    fn set_toast_before_warning(&mut self, mut text: String, mut until: f64, end_with_warning: bool) {
         let t = self.tick_now();
-        let mut text = text.into();
-        let until = t + secs;
-        // the warning that a command's photo could not be read stays while it shows: this toast comes before it. The
-        // warning keeps the expiry it was given, so later toasts can't keep an old read failure announced
-        if let Some((warning, _)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
+        if let Some((warning, w_until)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
             let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
             text = format!("{text}{sep}{warning}");
+            if end_with_warning {
+                until = until.min(*w_until);
+            }
         }
         self.ui.toast = Some((text, until, None));
     }
@@ -798,8 +810,8 @@ impl LightcraftApp {
 
     /// A toast for an error the user has to read and act on (stays 6 s).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
-        let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + 6.0, None));
+        let until = self.tick_now() + 6.0;
+        self.set_toast_before_warning(text.into(), until, false);
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is
