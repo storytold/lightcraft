@@ -108,7 +108,9 @@ fn memory_len(len: u64) -> io::Result<usize> {
 /// the two can still abort below; the check catches the size that can never fit, not a race. The compiler may drop an
 /// allocation nothing uses and take it as having succeeded, which would skip the check. `black_box` asks it to keep the
 /// reservation, but it is only a hint: no compiler promises to honour it, so the abort this guards against can return.
-/// A build that drops it makes `a_zeroed_buffer_memory_cannot_hold_is_an_error_not_an_abort` abort.
+/// On a 64-bit target, a build that drops it makes `a_zeroed_buffer_memory_cannot_hold_is_an_error_not_an_abort` fail
+/// (the `vec!` below panics on that length). On a 32-bit target that length is refused before the reservation, so the
+/// test can't tell.
 pub(crate) fn zeroed(len: u64) -> io::Result<Vec<u8>> {
     drop(std::hint::black_box(buffer_for(len)?));
     Ok(vec![0u8; memory_len(len)?])
