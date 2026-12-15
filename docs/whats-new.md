@@ -17,6 +17,13 @@
   This is rendering process 18: new photos (and Reset) get it, photos you already edited keep their look until you
   choose Photo ▸ Update to Current Process. See [Whites and the tone curves](curve-stage.md).
 
+### Folders sits right under Albums
+- The sidebar now lists Albums, Folders, Local, By Date and Keywords: the folders your photos were imported from come
+  right after Albums, ahead of Local, which stays the way to browse any folder on this computer. A sidebar still in
+  the previous usual order is moved once, the first time this version opens it, keeping what you hid or folded; one
+  you arranged yourself is left as it is, and a Folders you drag back below Local stays there. Reset Sidebar Sections
+  gives the new order.
+
 ### Zoom to 1600 %
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
   menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
@@ -156,6 +163,9 @@
   (issue #4713). Renaming a photo to a name whose shared sidecar another photo in the library comes first for (a raw
   of that name, or else the file whose name sorts first) keeps its edits under its own `<file>.xmp` name rather than
   in that photo's sidecar.
+
+### macOS: the traffic lights are centred on the top bar
+- The red, yellow and green window buttons now sit in the middle of the top bar's height, in line with its buttons and search field. Before, they kept macOS's own title-bar position and sat about 4 points higher. They stay centred when the window is resized, leaves full screen or changes appearance.
 
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
@@ -501,6 +511,11 @@
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
 
+### A synchronize canceled at the very end says it finished
+- Canceling Synchronize Folder when it had already handed over its last piece of work still showed "Stopped · Imported N",
+  although every photo had come in. "Stopped" now appears only when something was left undone; a Cancel that
+  arrives too late to stop anything shows the normal result.
+
 ### No point added on top of another on the point curve
 - Clicking the point curve's graph level with a point, but away from it, added a second point at the same spot in the
   input range, and the curve fell off a cliff between the two. A drag already kept a point at least 1 % of the graph
@@ -584,6 +599,13 @@
 - In Survey (N) and Compare (C), ↑ and ↓ now step through the photos on screen, as → and ← do. Before, they ran the
   grid's Photo Below and Photo Above, which selected a single photo, so the survey shrank to that one photo
   (issue #3640).
+
+### The web version no longer offers a Lightroom catalog import it can't do
+- In LightCraft in the browser, File ▸ Import Lightroom Catalog… did nothing when chosen: the browser build can't read a
+  Lightroom catalog and has no dialog to pick one. The item is now greyed out there, as Import from Folder… already
+  is without a folder dialog (the empty library already left the button out). Run any other way (a key you gave it,
+  the command palette, an agent) without a path, it and the folder and tracklog imports and Find Missing Photos… say
+  there is no file or folder dialog instead of doing nothing (issue #3655). The desktop app is unchanged.
 
 ### Lightroom catalogs with a print inside a collection import their collections
 - Lightroom Classic can keep a saved print, book, slideshow or web gallery inside a plain collection, but a

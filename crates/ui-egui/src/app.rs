@@ -296,6 +296,13 @@ impl LightcraftApp {
         }
     }
 
+    /// Finish the drag in progress (a panel or tool that is left ends it first). It goes through the command, so an
+    /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
+    /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
+    pub(crate) fn end_drag(&mut self) {
+        let _ = self.run_command("develop.endInteraction", serde_json::json!({}));
+    }
+
     /// Run a UI or engine command by id. The single entry point for every frontend path.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_typed(id, params).map_err(|e| e.message)
@@ -408,6 +415,15 @@ impl LightcraftApp {
                 let now = self.tick_now();
                 self.ui.toast = Some((message, now + TOAST_SECONDS, None));
             }
+        }
+        // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
+        let kept = r.as_ref().ok().and_then(|v| v.get("autoWbKept")).and_then(Value::as_array).map_or(0, Vec::len);
+        if kept > 0 {
+            let message =
+                i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.kept_wb_toast = Some((message.clone(), until));
+            self.ui.toast = Some((message, until, None));
         }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
@@ -640,7 +656,15 @@ impl LightcraftApp {
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + secs, None));
+        let mut text = text.into();
+        let until = t + secs;
+        // the warning that a command's photo could not be read stays while it shows: this toast comes before it. The
+        // warning keeps the expiry it was given, so later toasts can't keep an old read failure announced
+        if let Some((warning, _)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
+            let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
+            text = format!("{text}{sep}{warning}");
+        }
+        self.ui.toast = Some((text, until, None));
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).

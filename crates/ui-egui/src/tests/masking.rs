@@ -1478,9 +1478,10 @@ fn local_folder_listed_twice_opens_and_closes_each_row() {
     let _ = std::fs::remove_dir_all(&base);
     let inner = base.join("Inner");
     std::fs::create_dir_all(inner.join("Sub")).unwrap();
-    let mut h = detail("panel.edit");
+    // no built-in places (Home, Pictures…): a machine with many pushed the rows clicked below off the sidebar
+    let services = Services { png: None, local_places: Some(vec![]), ..Default::default() };
+    let mut h = detail_with_app(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit");
     exec(&mut h, "view.leftPanel", json!({"show": true}));
-    h.hide_home_above(&base);
     let (base_s, inner_s) = (base.to_string_lossy().to_string(), inner.to_string_lossy().to_string());
     let sub = inner.join("Sub").to_string_lossy().to_string();
     exec(&mut h, "local.addRoot", json!({"path": base_s}));

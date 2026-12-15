@@ -246,7 +246,7 @@ impl Caches {
                 if p.flag == lightcraft_catalog::Flag::Pick {
                     c.picks += 1;
                 }
-            } else if p.deleted && !p.local {
+            } else if p.deleted {
                 c.deleted += 1;
             }
         }
@@ -509,13 +509,28 @@ impl Caches {
 
 #[cfg(test)]
 mod cache_tests {
-    use lightcraft_catalog::{Album, AlbumId, Catalog, Filter, Op, Photo, PhotoId, RuleSet, Source};
+    use lightcraft_catalog::{Album, AlbumId, Catalog, Filter, Op, Photo, PhotoId, RuleSet, Sort, Source};
 
     fn photo(id: u64, captured: &str, rating: u8) -> Op {
         let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &format!("p{id}.jpg"), "JPEG", 60, 40, "2026-01-01T00:00:00");
         p.captured = Some(captured.into());
         p.rating = rating;
         Op::AddPhoto { photo: Box::new(p) }
+    }
+
+    /// The sidebar's Recently Deleted badge counts what the view lists, deleted Local photos included (#5584).
+    #[test]
+    fn the_recently_deleted_count_is_what_the_view_lists() {
+        let mut cat = Catalog::default();
+        for (id, local, deleted) in [(1, false, true), (2, true, true), (3, true, false), (4, false, false)] {
+            let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &format!("p{id}.jpg"), "JPEG", 60, 40, "2026-01-01T00:00:00");
+            p.local = local;
+            p.deleted = deleted;
+            cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let listed = cat.query(&Filter { deleted: true, ..Default::default() }, &Sort::default()).len();
+        assert!(listed > 0, "the view lists deleted photos");
+        assert_eq!(super::Caches::default().counts(&cat).deleted, listed);
     }
 
     fn smart(id: u64, rules: serde_json::Value) -> Op {
