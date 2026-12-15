@@ -379,6 +379,48 @@ fn update_existing_keeps_an_untouched_photos_own_process() {
     assert!(copy.edited.is_none());
     assert_eq!(copy.develop.process, older);
 }
+/// The file import look `updateExisting` gives an untouched photo on an older process is the one its own import gave
+/// it: the default preset's look when it has one, else its camera defaults (a raw's as-shot white balance), in either
+/// case on its own process; its new untouched virtual copy gets the same.
+#[test]
+fn update_existing_gives_an_untouched_photo_its_import_look_or_camera_defaults_in_its_own_process() {
+    let older = lightcraft_develop::ProcessVersion::V1;
+    assert_ne!(older, lightcraft_develop::ProcessVersion::LATEST);
+    let plain = lightcraft_develop::DevelopSettings::default();
+    let mut look = plain.clone();
+    look.light.exposure = 0.7;
+    let look = Arc::new(look);
+    let with_look: Box<dyn Fn(&mut Photo)> = Box::new(|p| p.import_look = Some(look.clone()));
+    let as_shot: Box<dyn Fn(&mut Photo)> = Box::new(|p| p.as_shot_wb = Some((5000.0, 10.0)));
+    for (case, setup) in [("import look", with_look), ("camera defaults", as_shot)] {
+        let mut s = crate::Session::new();
+        let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+            setup(p);
+            let mut edited = (*p.develop).clone();
+            edited.process = older;
+            edited.light.exposure = 2.0;
+            p.develop = Arc::new(edited);
+            p.edited = Some("before".into());
+        });
+        let mut data = sample();
+        data.photos.iter_mut().for_each(|p| p.untouched = true);
+        let r = apply(&mut s, data, true).unwrap();
+        assert_eq!(r["mapping"]["1"], id.0, "{case}: the catalog photo is the library's");
+        let master = s.catalog.photo(id).unwrap();
+        let expected = if master.import_look.is_some() {
+            lightcraft_develop::DevelopSettings { process: older, ..(*look).clone() }
+        } else {
+            master.camera_defaults()
+        };
+        assert_eq!(expected.process, older, "{case}");
+        assert_ne!(expected, plain, "{case}: the photo's import look is not the plain defaults");
+        assert!(master.edited.is_none(), "{case}");
+        assert_eq!(*master.develop, expected, "{case}");
+        let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+        assert!(copy.edited.is_none(), "{case}");
+        assert_eq!(*copy.develop, expected, "{case}: the copy has its master's import look");
+    }
+}
 /// A library photo at `path`, already committed.
 fn library_photo(s: &mut crate::Session, path: &str, edit: impl FnOnce(&mut Photo)) -> PhotoId {
     let id = s.catalog.alloc_photo_id();

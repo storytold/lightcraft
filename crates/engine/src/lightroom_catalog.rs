@@ -1399,6 +1399,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // Normal import counts probed originals; catalog import also adds offline records,
     // distinct originals with identical bytes, and virtual copies.
     let mut imported = files.imported.len();
+    // The originals this run just added, with their file's settings and XMP sidecar: `updateExisting` doesn't reset them.
+    let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = 0;
@@ -1535,8 +1537,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if keep_develop {
             preserved += 1;
         }
-        if existing_id.is_some() && update_existing && src.untouched {
-            // the catalog's settings replace the photo's, and an untouched photo's are a file import's
+        if existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched {
+            // the catalog's settings replace the photo's, and an untouched photo's are a file import's (one
+            // this run just added already has them, its XMP sidecar's settings included)
             p.develop = file_import_look(&p);
             p.edited = None;
         }
