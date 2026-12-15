@@ -376,7 +376,8 @@ A third-party creative profile is an XMP file with `crs:PresetType="Look"`. Both
 (single files, folders and `.zip` packs, which mix presets and profiles) make it an imported profile, never a preset:
 its name (`crs:Name`), group (`crs:Group`, else `crs:Cluster`, else the folder), `UUID` and `SupportsAmount` are kept
 with its develop settings (mapped like a preset's), which apply on top of the photo's sliders in proportion to the
-profile's Amount (0–200 %; a profile without `SupportsAmount` applies fully), like the built-in looks: sliders move by
+profile's Amount (0–200 %; only a profile with `SupportsAmount="False"` applies fully, whatever the Amount: one
+that doesn't state it scales with it), like the built-in looks: sliders move by
 the profile's difference from their defaults, a black-and-white profile turns the photo black and white, and its point
 curves apply when the photo has none of its own, and its post-crop vignette keeps its style (the default style too,
 when the file states it). White balance, crop,
@@ -395,15 +396,18 @@ batch) could be either: a file is left out (`[file, "not imported: …"]`), and 
 neither file (each is added). The files a batch takes for one profile are decided together: the version kept (the
 last one read) takes the profile's UUID and replaces the profile of the library its files replace; when they replace
 two (one by its UUID, another by its name) it replaces the one with its UUID, and when neither has it, none of them
-is imported (`[file, "not imported: …"]`). The library a batch leaves (which profiles it holds, their ids, names and
-UUIDs) is therefore the same in any order of its files, no two of its profiles share a UUID, and no profile with a
-UUID is lost to a namesake. Importing the files one at a time can give other profiles, as each file then meets the
+is imported (`[file, "not imported: …"]`). Which profiles the library a batch leaves holds (by their UUIDs), and which
+profile of the library each replaces, is therefore the same in any order of its files, no two of its profiles share a
+UUID, and no profile with a UUID is lost to a namesake. Which version is kept does follow the order (the last one
+read), and with it the profile's name and group, and the id of a profile the batch adds (minted from them). Importing the files one at a time can give other profiles, as each file then meets the
 library the files before it left: a profile of the library without a UUID that two files with different UUIDs both
 match by name and group is replaced by the first one imported (a batch replaces it with neither), and a file without
 a UUID imported before the version that renames its profile to its name is added on its own (a batch takes it for
 that profile).
 Every file read has one row: each file a later one stands in for is listed in `skipped` (`profile.import`) or
-`lookProfilesSkipped` (`preset.import`) as `[file, "replaced by <file>"]`. A dry run reports (and resolves the pack's presets against) the profile as it would be,
+`lookProfilesSkipped` (`preset.import`) as `[file, "replaced by <file>"]`; when that file then can't be imported
+(its copy can't be written), nothing replaced it, and the row says `[file, "not imported: the file that replaces it
+(<file>) couldn't be imported"]`. A dry run reports (and resolves the pack's presets against) the profile as it would be,
 changing nothing. The declared type wins: a file typed `Look` is a profile even when it also carries top-level
 `crs:Local…` fields (it never becomes a mask effect), and a file typed anything but `Local` is never a local
 adjustment preset. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
@@ -434,7 +438,8 @@ edit, in the same undo step, since refusing would hold back the rest of the edit
 whether the carried profile fits the photo, made in one place for all of them; the command's result (and the import's
 report, a catalog import's too) counts those photos as `keptOwnProfile` and the app says so, in one wording: in a toast,
 the file import's summary, or the catalog import's result window. A photo from another camera that names
-it anyway (settings written by an earlier version) renders without it; the import row and `profiles.list` carry
+it anyway (settings written by an earlier version, or a profile imported again made for another camera, which an edit
+leaves as it is) renders without it; the import row and `profiles.list` carry
 `cameraModel` and the row's note says so. `crs:SupportsHighDynamicRange="False"` marks a profile made for standard
 dynamic range: in an HDR render it shapes the range up to SDR white and never clips the headroom above it away (its
 settings are slider offsets, which work in HDR as in SDR; a darkening post-crop vignette darkens the part up to SDR

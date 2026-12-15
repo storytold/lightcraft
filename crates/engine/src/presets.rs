@@ -855,7 +855,8 @@ pub fn kept_own_profile(own: &Profile, asked: &Profile, fitted: &Profile) -> boo
 /// The camera rule where settings are written for a photo from `camera` whose profile group is `own`: `next` keeps
 /// `own` when the profile it names is an imported one made for another camera ([`profile_fits`]) and isn't the photo's
 /// own. Returns whether it did ([`kept_own_profile`]). [`crate::sidecar::merge_into`] and [`Session::develop_op`] (the
-/// commit of every edit) apply it, so no edit can leave a photo naming a profile it renders without.
+/// commit of every edit) apply it, so no edit puts a profile on a photo that renders without it (a photo whose own profile
+/// stopped fitting, imported again for another camera, keeps it: an edit doesn't take the photo's choice away).
 pub fn fit_profile(luts: &[crate::cmd::lut_profiles::LutProfile], camera: &str, own: &Profile, next: &mut DevelopSettings) -> bool {
     if next.profile.id == own.id || profile_fits(luts, &next.profile.id, camera) {
         return false;

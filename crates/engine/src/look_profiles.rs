@@ -236,7 +236,8 @@ pub struct Added {
     /// The files a later file of the batch stands in for (`[file, "replaced by <file>"]`): the same profile, or the
     /// same profile of the library, which the last file read replaces; and the files without a UUID that two profiles
     /// with different UUIDs share a name and group with, or whose profile's versions replace different profiles of the
-    /// library and none has its UUID (`[file, "not imported: …"]`). With [`Self::rows`] and
+    /// library and none has its UUID, or whose replacing file then couldn't be added (`[file, "not imported: …"]`). With
+    /// [`Self::rows`] and
     /// [`Self::failed`], every file read has one row.
     pub skipped: Vec<Value>,
 }
@@ -319,7 +320,11 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&st
 /// (only which version is kept follows the order), and no two profiles share a UUID. ([`add`] leaves out a file
 /// without a UUID that is the namesake of two, so which groups form never depends on the order the files are read
 /// in.)
-fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (Vec<(LookFile, Option<usize>)>, Vec<Value>) {
+///
+/// Each `skipped` row comes with the place in the kept list of the file that replaces it (`None` for a `not imported`
+/// row), so [`add`] can say so when that file then fails.
+#[allow(clippy::type_complexity)]
+fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (Vec<(LookFile, Option<usize>)>, Vec<(Value, Option<usize>)>) {
     let n = looks.len();
     // union-find over the files; each group's UUIDs (more than one only through a library profile they all replace)
     let mut parent: Vec<usize> = (0..n).collect();
@@ -397,6 +402,8 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
     let keeper: Vec<usize> = roots.iter().enumerate().map(|(i, r)| last.get(*r).copied().unwrap_or(i)).collect();
     let names: Vec<String> = keeper.iter().map(|k| looks.get(*k).map(|l| l.0.file.clone()).unwrap_or_default()).collect();
     let (mut kept, mut skipped) = (Vec::new(), Vec::new());
+    // the files kept, by their place in `looks` (in order): where each keeper lands in `kept`
+    let kept_at: Vec<usize> = (0..n).filter(|i| keeper.get(*i) == Some(i)).collect();
     let group_uuid: Vec<Option<String>> =
         roots.iter().map(|r| uuids.get(*r).filter(|u| u.len() == 1).and_then(|u| u.first()).map(|u| (*u).to_string())).collect();
     // each group's target: the one profile of the library its files replace, else the one of them with its UUID
@@ -428,14 +435,17 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
             Ok(t) => t,
             Err(t) => {
                 let named: Vec<String> = t.iter().filter_map(|k| lib.get(*k)).map(|p| format!("{} / {}", p.group, p.name)).collect();
-                skipped.push(json!([
-                    l.0.file,
-                    format!(
-                        "not imported: the versions of its profile replace {} different profiles of the library ({})",
-                        named.len(),
-                        named.join(", ")
-                    )
-                ]));
+                skipped.push((
+                    json!([
+                        l.0.file,
+                        format!(
+                            "not imported: the versions of its profile replace {} different profiles of the library ({})",
+                            named.len(),
+                            named.join(", ")
+                        )
+                    ]),
+                    None,
+                ));
                 continue;
             }
         };
@@ -448,7 +458,8 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
             l.1 = target;
             kept.push(l);
         } else {
-            skipped.push(json!([l.0.file, format!("replaced by {by}")]));
+            let at = keeper.get(i).and_then(|k| kept_at.binary_search(k).ok());
+            skipped.push((json!([l.0.file, format!("replaced by {by}")]), at));
         }
     }
     (kept, skipped)
@@ -539,11 +550,12 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
     out.skipped.extend(left_out);
     // two files that replace the same profile keep the last, as two versions of one profile in a batch do: one
     // replacement, and the earlier file's row says which file replaced it
-    let (looks, skipped) = last_of_each(looks_with_target, &s.lut_profiles);
-    out.skipped.extend(skipped);
+    let (looks, replaced) = last_of_each(looks_with_target, &s.lut_profiles);
+    // the kept files that couldn't be added (their place in `looks`): the files they replace aren't either
+    let mut kept_failed: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut changed = false;
     let mut provisional_ids = std::collections::HashSet::new();
-    for (l, target) in looks {
+    for (at, (l, target)) in looks.into_iter().enumerate() {
         let before = target.and_then(|i| s.lut_profiles.get(i)).cloned();
         let (mut p, existing) = match &before {
             Some(old) => {
@@ -567,6 +579,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                     &mut next,
                 ) else {
                     out.failed.push(json!([l.file, "no free profile id is left for it"]));
+                    kept_failed.insert(at);
                     continue;
                 };
                 (LutProfile { id, name: l.name.clone(), group: l.group.clone(), file: String::new(), look: Some(l.info.clone()) }, false)
@@ -582,6 +595,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                         taken.remove(&p.id);
                     }
                     out.failed.push(json!([l.file, e]));
+                    kept_failed.insert(at);
                     continue;
                 }
             }
@@ -604,6 +618,18 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         match target.and_then(|i| s.lut_profiles.get_mut(i)) {
             Some(slot) => *slot = p,
             None => s.lut_profiles.push(p),
+        }
+    }
+    // a file replaced by one that then failed (its copy couldn't be written, the Profiles folder couldn't be made) was
+    // not replaced by anything: nothing of its profile was imported, and its row says so
+    for (row, by) in replaced {
+        match by.filter(|at| kept_failed.contains(at)) {
+            Some(_) => {
+                let file = row.get(0).cloned().unwrap_or(Value::Null);
+                let by = row.get(1).and_then(Value::as_str).and_then(|r| r.strip_prefix("replaced by ")).unwrap_or_default().to_string();
+                out.skipped.push(json!([file, format!("not imported: the file that replaces it ({by}) couldn't be imported")]));
+            }
+            None => out.skipped.push(row),
         }
     }
     if changed {
