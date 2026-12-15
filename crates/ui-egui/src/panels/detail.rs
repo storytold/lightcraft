@@ -1361,7 +1361,9 @@ fn prefetch_slot(at: usize) -> Slot {
 /// culling a folder or browsing the library.
 pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
     match app.ui.right {
-        RightPanel::Edit | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye => lightcraft_engine::prep::Mode::Develop,
+        RightPanel::Edit | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye | RightPanel::Negative => {
+            lightcraft_engine::prep::Mode::Develop
+        }
         _ => lightcraft_engine::prep::Mode::of(&app.session),
     }
 }
@@ -1542,7 +1544,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
         return;
     }
     let cursor = match app.ui.tool.as_str() {
-        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" => egui::CursorIcon::Crosshair,
+        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "negBase" | "negGray" => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {
             if resp.dragged() {
@@ -1627,6 +1629,29 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
             if !pick_again {
                 app.ui.tool.clear();
             }
+        }
+        return;
+    }
+    if let Some(target) = match app.ui.tool.as_str() {
+        "negBase" => Some("base"),
+        "negGray" => Some("gray"),
+        _ => None,
+    } {
+        // (the selector belongs to the Convert Negative panel's Advanced rows: anywhere else a click would
+        // switch the shown photo's conversion on)
+        if app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app) {
+            app.ui.tool.clear();
+            return;
+        }
+        if resp.clicked()
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            // (a point of the scan itself, before a lens or perspective warp moved it)
+            let n = map.for_mask(true).norm(q);
+            if let Err(e) = app.run("develop.negativePick", json!({"x": n.x, "y": n.y, "target": target})) {
+                app.toast(ui.ctx(), e);
+            }
+            app.ui.tool.clear();
         }
         return;
     }

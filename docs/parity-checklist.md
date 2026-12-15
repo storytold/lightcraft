@@ -55,12 +55,12 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | V. Preferences (PREF) | 6 | 2 | 2 | 2 | 1/1 (100%) | 4/5 (80%) |
 | W. Cloud & AI infrastructure (CLOUD / AI) | 1 | 0 | 1 | 2 | — | — |
 | X. Cross-cutting behaviours (BEHAV) | 22 | 8 | 1 | 1 | 7/8 (88%) | 7/10 (70%) |
-| Y. Menus | 87 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
+| Y. Menus | 88 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 425 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
+| **Total** | 427 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 550 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.4% of 183.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 552 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.8% of 185.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -577,6 +577,7 @@ visible menu bar yet: the menu model is only exposed through the control channel
 | MENU-PHOTO-ENHANCE | Enhance… | P2 | ⬜ | | |
 | MENU-PHOTO-AUTO | Auto settings | P0 | ✅ | `cmd:develop.auto` | |
 | MENU-PHOTO-BW | Convert to B&W | P0 | ✅ | `cmd:develop.treatment` | |
+| LR-EDIT-CONVERT-NEGATIVE | Convert Negative | P2 | ✅ | `cmd:photo.convertNegative`, `cmd:panel.negative`, `cmd:develop.negative`, `cmd:develop.negativePick`, `cmd:tool.negBase`, `cmd:tool.negGray`, `ctl:negative.*`, `crates/film/src/lib.rs`, `crates/pipeline/src/negative.rs`, `docs/convert-negative.md` | beyond Lightroom: a scanned film negative as a positive, non-destructively; the scan measured once inside the crop; Simple (film preset + six sliders) and Advanced (film base and gray point picked from the photo, how the measurement balances colour, tone, colour, white balance, tone sliders) panel; copy / sync carries it across a roll |
 | MENU-PHOTO-RESET | Reset edits / crop | P0 | ✅ | `cmd:develop.reset`, `cmd:crop.reset` | |
 | MENU-PHOTO-UPDATEAI | Update AI settings | P2 | ⬜ | | |
 | MENU-PHOTO-RENAME | Rename N photos… | P1 | ✅ | `cmd:dialog.rename` | live “Rename N Photos…” label |
@@ -867,6 +868,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 | 2026-11-09 | patch | LR-EDIT-CHANNEL-MIXER: the mixer is its own copy / sync / preset group (was carried by Color Mixer); Auto Sync sends the whole mixer, not only the coefficients that changed; a recipe that resets the mixer is stored; a spot the picker refuses leaves it armed. Status and feature counts unchanged. |
 | 2026-11-07 | minor | LR-EDIT-CHANNEL-MIXER new (✅, P2): an RGB channel mixer row (#2158), with a Neutral picker and Swap Red and Blue on the row |
 | 2026-11-07 | patch | LRC-PERF-PREP: opening and stepping the loupe in a big library no longer freezes the window: the filmstrip, the look-ahead and the prefetch share the visible list instead of copying and searching it every frame, a view is hashed once per change, and the background preparation plans its photos a slice per frame (status unchanged) |
+| 2026-11-12 | minor | LR-EDIT-CONVERT-NEGATIVE (new row, ✅): Photo ▸ Convert Negative, the film-negative conversion with its Simple / Advanced panel and the film base / gray point selectors |
 | 2026-11-07 | correction | Compressed ORF sensor support withdrawn pending provenance review; embedded preview fallback remains. Coverage regenerated without the removed decoder: 557 verified, 665 unverified, 187 preview-only, 37 unsupported; 94% use-weighted coverage. |
 | 2026-11-23 | minor | LR-BEHAV-RENDER-FIDELITY, LR-EDIT-LIGHT-SHADOWS, LR-EDIT-EFFECTS-TEXTURE, LR-EDIT-COLOR-GRADING, LRC-DEV-PROCESS: process V13 eases global Shadows off at large amounts, negative Texture and the Global grading wheel act less, fitted to Lightroom exports of real edits (#523); statuses and counts unchanged |
 | 2026-11-24 | minor | LR-REM-HEAL, LR-REM-CLONE, LRC-DEV-PROCESS: process V14 pins Heal and Remove spots to the photo on the spot's edge (membrane fill of the log ratio), matches the source's grain to its surroundings and reads every spot's source at whole pixels; statuses and counts unchanged |
