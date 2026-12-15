@@ -46,9 +46,24 @@ fn errors() {
     // Unknown tools and failing commands are tool errors, not protocol errors.
     let r = rpc(&mut s, 3, "tools/call", json!({"name": "nope", "arguments": {}}));
     assert_eq!(r["result"]["isError"], true);
-    let r = rpc(&mut s, 4, "tools/call", json!({"name": "run_command", "arguments": {"command": "no.such"}}));
+    let r = rpc(&mut s, 4, "tools/call", json!({"name": "command_run", "arguments": {"id": "no.such"}}));
     assert_eq!(r["result"]["isError"], true);
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("unknown command"));
+}
+
+/// The older helper names are not listed but still work, with their old argument names.
+#[test]
+fn unlisted_aliases_stay_callable() {
+    let mut s = server();
+    let call = |s: &mut Server, id: u64, name: &str, args: Value| rpc(s, id, "tools/call", json!({"name": name, "arguments": args}));
+    let r = call(&mut s, 1, "run_command", json!({"command": "catalog.stats"}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = call(&mut s, 2, "list_commands", json!({"enabled_only": true}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = call(&mut s, 3, "run_command", json!({"command": "catalog.stats", "bogus": 1}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = call(&mut s, 4, "run_command", json!({"command": "catalog.stats", "id": "catalog.stats"}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
 }
 
 #[test]
@@ -57,8 +72,12 @@ fn tools_list_has_helpers_and_every_command() {
     let r = rpc(&mut s, 1, "tools/list", json!({}));
     let tools = r["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for n in ["list_commands", "run_command", "import", "set_develop", "render_photo", "export"] {
+    for n in ["command_list", "command_run", "import", "set_develop", "render_photo", "export"] {
         assert!(names.contains(&n), "{n}");
+    }
+    // The older names stay callable but are not listed.
+    for n in ["list_commands", "run_command", "inspect_ui"] {
+        assert!(!names.contains(&n), "{n}");
     }
     // Headless: no UI tools.
     assert!(!names.contains(&"screenshot"));
@@ -470,9 +489,11 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
         let mut s = server().with_command_tools(!compact);
         let list = rpc(&mut s, 1, "tools/list", json!({}));
         let tools = list["result"]["tools"].as_array().unwrap();
-        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "list_commands", "run_command", "render_photo"]
-        {
+        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "render_photo"] {
             assert!(tools.iter().any(|t| t["name"] == name), "missing {name}");
+        }
+        for name in ["list_commands", "run_command", "inspect_ui"] {
+            assert!(!tools.iter().any(|t| t["name"] == name), "{name} is listed");
         }
         for t in tools {
             assert!(!t["title"].as_str().unwrap().is_empty());
@@ -480,7 +501,7 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
                 assert!(t["annotations"][hint].is_boolean(), "{t}");
             }
         }
-        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "query_photos", "run_command"] {
+        for name in ["command_list", "command_run", "command_batch", "doc_inspect", "render_preview", "query_photos"] {
             let r = rpc(&mut s, 2, "tools/call", json!({"name":name,"arguments":{"misspelled":true}}));
             assert_eq!(r["error"]["code"], -32602, "{r}");
             assert!(r["error"]["message"].as_str().unwrap().contains("misspelled"), "{r}");
@@ -550,7 +571,7 @@ fn escaped_tool_panic_is_an_error_and_session_survives() {
         }
     }
     let mut s = Server::new(Box::new(Faulty { inner: Headless::demo(), fail: true }));
-    let params = json!({"name":"run_command","arguments":{"command":"catalog.stats"}});
+    let params = json!({"name":"command_run","arguments":{"id":"catalog.stats"}});
     let r = rpc(&mut s, 1, "tools/call", params.clone());
     assert_eq!(r["result"]["isError"], true, "{r}");
     assert!(r.to_string().contains("synthetic backend panic"));
@@ -665,6 +686,66 @@ fn render_and_screenshot_pngs_go_through_a_private_folder() {
         assert!(!dir.exists(), "{} was left behind", dir.display());
         assert!(!folders.contains(&dir), "{} was used twice", dir.display());
         folders.push(dir);
+    }
+}
+
+/// A relative save `path` is made absolute in this process before the desktop checks it, so the check
+/// and the write name the same file whatever the two processes' working directories are (#4157, #5189).
+#[test]
+fn a_relative_save_path_is_checked_and_written_as_the_same_absolute_path() {
+    struct Rec(Vec<(String, Value)>);
+    impl Backend for Rec {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.0.push((method.into(), params.clone()));
+            match method {
+                "engine.execute" => Ok(json!({})),
+                "ui.render" | "ui.screenshot" => {
+                    let path = std::path::PathBuf::from(params["path"].as_str().ok_or("no path")?);
+                    crate::write_image(&path, &lightcraft_raster::Rgba8::new(1, 1), 92)?;
+                    Ok(json!({"width": 1, "height": 1}))
+                }
+                _ => Err(format!("unexpected {method}")),
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "rec".into()
+        }
+    }
+    /// Removes the folder the test made in the working directory, even when an assertion fails.
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    for (tool, id) in [("render_photo", Some(1)), ("screenshot", None)] {
+        let dir = format!("lightcraft-mcp-save-test-{}-{tool}", std::process::id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone().into());
+        let rel = format!("{dir}/x.png");
+        let mut args = json!({"path": rel});
+        if let Some(id) = id {
+            args["id"] = json!(id);
+        }
+        let mut b = Rec(Vec::new());
+        let r = call_tool(&mut b, tool, &args);
+        assert!(!r.is_error, "{tool}: {r:?}");
+        let checked =
+            b.0.iter()
+                .find(|(m, p)| m == "engine.execute" && p["command"] == "export.checkTarget")
+                .unwrap_or_else(|| panic!("{tool}: the target was checked"));
+        let checked = checked.1["params"]["path"].as_str().unwrap();
+        assert!(std::path::Path::new(checked).is_absolute(), "{tool}: {checked}");
+        assert_eq!(r.structured.as_ref().and_then(|s| s["path"].as_str()), Some(checked), "{tool}: {r:?}");
+        assert!(std::path::Path::new(checked).is_file(), "{tool}: nothing written at {checked}");
+        assert_eq!(
+            std::path::Path::new(checked),
+            std::path::absolute(&rel).unwrap(),
+            "{tool}: not resolved against this process's working directory"
+        );
     }
 }
 
@@ -800,30 +881,82 @@ fn resource_templates_read_any_photo_without_changing_the_selection() {
     }
 }
 
-/// Every top-level key of `schema.required` is in `value`, and each present key has the declared JSON type.
+/// Check the subset used by our output schemas: type (including unions), properties, required,
+/// and items. Extra keys are allowed, and a node without a type can hold any JSON value.
 fn conforms(schema: &Value, value: &Value) -> Result<(), String> {
-    let obj = value.as_object().ok_or("structuredContent is not an object")?;
-    for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        if !obj.contains_key(key) {
-            return Err(format!("missing required `{key}`"));
+    fn matches_type(ty: &str, value: &Value) -> bool {
+        match ty {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            other => panic!("unchecked output schema type {other}"),
         }
     }
-    for (key, prop) in schema["properties"].as_object().into_iter().flatten() {
-        let (Some(v), Some(ty)) = (obj.get(key), prop["type"].as_str()) else { continue };
-        let ok = match ty {
-            "object" => v.is_object(),
-            "array" => v.is_array(),
-            "string" => v.is_string(),
-            "boolean" => v.is_boolean(),
-            "integer" => v.is_i64() || v.is_u64(),
-            "number" => v.is_number(),
-            other => return Err(format!("unchecked type {other}")),
-        };
-        if !ok {
-            return Err(format!("`{key}` is not a {ty}: {v}"));
+
+    fn check(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+        if let Some(ty) = schema.get("type") {
+            let matches = match ty {
+                Value::String(ty) => matches_type(ty, value),
+                Value::Array(types) => types.iter().any(|ty| matches_type(ty.as_str().expect("type union member is a string"), value)),
+                _ => panic!("invalid output schema type at {path}: {ty}"),
+            };
+            if !matches {
+                return Err(format!("{path}: expected {ty}, got {value}"));
+            }
         }
+        if let Some(obj) = value.as_object() {
+            if let Some(required) = schema["required"].as_array() {
+                for key in required {
+                    let key = key.as_str().expect("required key is a string");
+                    if !obj.contains_key(key) {
+                        return Err(format!("{path}.{key}: missing required key"));
+                    }
+                }
+            }
+            if let Some(properties) = schema["properties"].as_object() {
+                for (key, prop) in properties {
+                    if let Some(value) = obj.get(key) {
+                        check(prop, value, &format!("{path}.{key}"))?;
+                    }
+                }
+            }
+        }
+        if let (Some(items), Some(values)) = (schema.get("items"), value.as_array()) {
+            for (i, value) in values.iter().enumerate() {
+                check(items, value, &format!("{path}[{i}]"))?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    if !value.is_object() {
+        return Err("structuredContent is not an object".into());
+    }
+    check(schema, value, "structuredContent")
+}
+
+/// The `set_develop` output contract checks each control, not just the array that contains them.
+#[test]
+fn set_develop_output_schema_checks_each_control() {
+    let mut s = server();
+    let list = rpc(&mut s, 1, "tools/list", json!({}));
+    let tool = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "set_develop").unwrap();
+    let schema = tool.get("outputSchema").expect("set_develop advertises an output schema");
+    let valid = json!({"ok": true, "controls": [{"id": "light.exposure", "value": 0.5}, {"id": "light.exposure", "value": null, "extra": true}]});
+    assert_eq!(conforms(schema, &valid), Ok(()));
+    for (control, field) in [
+        (json!({"id": 7, "value": 0.5}), "id"),
+        (json!({"id": "light.exposure", "value": "bad"}), "value"),
+        (json!({"id": "light.exposure"}), "value"),
+    ] {
+        let invalid = json!({"ok": true, "controls": [valid["controls"][0].clone(), control]});
+        let error = conforms(schema, &invalid).expect_err("an invalid nested control passes the output contract check");
+        assert!(error.starts_with(&format!("structuredContent.controls[1].{field}:")), "{error}");
+    }
 }
 
 /// A tool that declares `outputSchema` returns `structuredContent` that conforms to it.

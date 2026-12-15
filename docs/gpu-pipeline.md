@@ -145,8 +145,16 @@ pipeline inside wgpu error scopes, so a driver that cannot compile egui's shader
 incorrect. (0x80070057)" in `egui_pipeline`) is logged and skipped instead of killing the app; no pop-up
 unless that renderer was forced (#1624). The renderer
 that worked is remembered in the settings folder (`window-renderer`); a start that dies before the window is up
-leaves `window-init.marker`, and the next start (relaunched automatically, at most 4 times) tries that
-renderer last. `LIGHTCRAFT_GPU_BACKEND=dx12 | vulkan | gl | glow` (or `WGPU_BACKEND`) forces one; DX12 stays
+leaves the renderer's name in `window-init.marker` (emptied once the window is up), and the next start
+(relaunched automatically, at most 4 times) tries that renderer last. Where the file system supports locks, the
+starting copy holds an
+operating-system lock on the marker until its window is up, so a second copy started on the same settings folder
+while the first is still starting leaves the first's marker alone and does not read it as a failed start (no
+"could not start with its … renderer last time" notice, and Windows does not remember a weaker renderer because
+of it). That second copy writes no marker while the first holds it, so if its own start dies it is not relaunched.
+A crash or kill releases the lock, so a marker with no live owner (also one an older version left) still counts as
+a failed start; a copy that hangs inside the driver without dying keeps the lock until it is ended.
+`LIGHTCRAFT_GPU_BACKEND=dx12 | vulkan | gl | glow` (or `WGPU_BACKEND`) forces one; DX12 stays
 first because a broken Vulkan driver can crash the process uncatchably (#136). Compute keeps its own
 device and falls back to the CPU as before.
 
@@ -165,13 +173,19 @@ rendering; `set VK_LOADER_DRIVERS_DISABLE=*igvk64*` (Vulkan loader) hides a spec
 from every program started with it. Help ▸ System Info and `app.gpu` show the adapter and backend in
 use (e.g. `Intel(R) UHD Graphics 630 (Dx12)`).
 
-**LightCraft stops during an export or a render; the log says "device lost" (Windows, issue #1337).**
+**LightCraft restarts during an export or a render; the log says "device lost" (Windows DX12 issue #1337; Linux/Vulkan issue #5566).**
 When the graphics driver resets the GPU (the Windows watchdog, a driver hang: DXGI `0x887A0005`, "GPU
-device instance has been suspended"), renders fall back to the CPU, but the window's renderer (egui-wgpu)
-panics on the lost device and LightCraft stops. It says so ("LightCraft stopped unexpectedly", not "could
-not open its window") and records it in `gpu-lost.marker` in the settings folder: the next start turns
-*Use the GPU for rendering* off and says why once. Turn it back on in Settings ▸ Performance after a
-driver update.
+device instance has been suspended"; on Linux/Vulkan a driver reset), the window's renderer (egui-wgpu)
+panics on the lost device. LightCraft treats that panic as a GPU loss when its message says the device
+was lost (`Err` value `Lost`, "device lost"), or, whatever the message ("Failed to create staging
+buffer" on Linux), when renders share the window's device and wgpu has already reported that device
+lost. Any other renderer panic, such as a staging-buffer panic with `LIGHTCRAFT_GPU_WINDOW=0` or before
+wgpu reports the loss, ends in the "LightCraft stopped" dialog. On a loss LightCraft records it in
+`gpu-lost.marker` in the settings folder and restarts once with *Use the GPU for rendering* off, so
+photos render on the CPU, and the restarted window says why. A second loss within 2 minutes of that
+restart, or launch files still waiting for the library chooser, end in the "LightCraft stopped"
+dialog instead, and the next start renders on the CPU; a `--memory` session also stops, but records
+nothing. Turn the GPU back on in Settings ▸ Performance after a driver update.
 
 **Window never appears, "not responding" (Windows, NVIDIA; issue #374).** With *Shader Cache Size*
 set to **Disabled** in NVIDIA Control Panel (Manage 3D settings → Global Settings), NVIDIA's driver
@@ -242,7 +256,7 @@ walks the drive.
   `Histogram::of_srgb8`, so it is exact).
 - Soft proofing against an output space (`RenderRequest::proof`, with its destination and display gamut
   warnings) runs in `finish`; a proof against an output-device profile (its 3D table) renders on the CPU.
-- Per-stage hybrid: the camera's local tone mapping (ProRAW gain tables, off by default) runs the
+- Per-stage hybrid: the camera's local tone mapping (ProRAW gain tables, a per-photo option) runs the
   scene-linear stage on the CPU and uploads; heuristic mask shapes (Sky, Subject, Background, …) and brushes of more
   than 4096 dabs are evaluated on the CPU and uploaded; sources over the buffer limit are resampled
   on the CPU.

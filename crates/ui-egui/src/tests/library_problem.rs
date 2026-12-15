@@ -27,7 +27,10 @@ fn a_notice_prompt_hides_the_library_problem_window_and_takes_its_keys() {
     h.step();
     h.step();
     assert!(has(&h, "button:libraryRetry"), "the library problem window is shown without a prompt");
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(has(&h, "button:noticeOk"), "the settings notice is laid out");
@@ -54,7 +57,10 @@ fn a_notice_prompt_over_the_launch_list_takes_escape_without_quitting_it() {
     h.step();
     assert!(has(&h, "button:libraryOpen"), "the launch list is shown without a prompt");
     let selected = h.app.library_problem.as_ref().and_then(|p| p.chooser.as_ref()).map(|c| c.selected);
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(has(&h, "button:noticeOk"), "the settings notice is laid out");
@@ -534,7 +540,10 @@ fn a_notice_dismissal_shields_the_library_windows_first_return_frame() {
     h.step();
     h.step();
     assert!(has(&h, "button:libraryRetry"), "the error window is settled");
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(has(&h, "button:noticeOk") && !has(&h, "button:libraryRetry"), "the notice hides the settling window");
@@ -575,7 +584,10 @@ fn a_library_window_created_under_a_notice_shields_the_first_frame_after_dismiss
     h.settle(T);
     let photo = select_first_photo(&mut h);
     let before = rating(&h, photo);
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(has(&h, "button:noticeOk"));
@@ -869,7 +881,7 @@ fn waiting_files_wait_for_a_running_import_instead_of_being_dropped() {
     // file to a new import (once the first one ends) leaves that import unlisted until its own
     // first tick, and quitting right then still asks
     let t0 = std::time::Instant::now();
-    while !h.app.waiting_import.files.is_empty() && t0.elapsed() < T {
+    while !h.app.waiting_import.files.is_empty() && t0.elapsed() < crate::headless::test_wait(T) {
         let ctx = h.view.ctx.clone();
         h.app.logic(&ctx);
         std::thread::sleep(Duration::from_millis(2));
@@ -878,7 +890,7 @@ fn waiting_files_wait_for_a_running_import_instead_of_being_dropped() {
     assert!(h.app.import.as_ref().is_some_and(|t| !t.listed()), "not listed before its first tick");
     assert!(!crate::panels::notices::may_close(&mut h.app), "quitting asks about the import just handed over");
     h.app.quit_prompt = None;
-    while !(h.app.import.is_none() && h.app.session.catalog.len() == 101) && t0.elapsed() < T {
+    while !(h.app.import.is_none() && h.app.session.catalog.len() == 101) && t0.elapsed() < crate::headless::test_wait(T) {
         let ctx = h.view.ctx.clone();
         h.app.logic(&ctx);
         std::thread::sleep(Duration::from_millis(2));

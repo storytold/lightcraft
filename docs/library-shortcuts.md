@@ -76,7 +76,7 @@ Flag cycling and raise/lower use each photo's own flag, so a mixed selection ste
 `Home` and `End` make the first or last photo of the view the active, selected one. `Shift` + `←` /
 `→` add the previous or next photo of the view to the selection and make the added photo active; the
 key never removes a photo from the selection, and at either end of the view it does nothing. These
-four keys work in Photo Grid and Square Grid only. They wait in Detail, Compare and Survey, in the
+four keys work in Photo Grid and Square Grid only. In both grids, `Page Up` and `Page Down` scroll one page while keeping the active photo and selection. They wait in Detail, Compare and Survey, in the
 full-screen preview (which covers the grid), while a text field or a dialog has the keyboard, and
 when you gave the same key to a command in Help → Keyboard Shortcuts, where they are listed under
 Fixed keys.

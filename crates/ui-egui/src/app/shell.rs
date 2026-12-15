@@ -51,10 +51,9 @@ pub(super) fn prepare(app: &LightcraftApp, ctx: &egui::Context) {
     root.tab_toggles_chrome = false;
     let mut input = FrameInput::new(root).commands(crate::shortcuts::framework_commands(&app.ui.settings.keymap));
     // The framework's own words (menus, tooltips, dialog titles, table headers) in LightCraft's language, for the
-    // whole window; English keeps the framework's own.
-    if let Some(host) = crate::i18n::framework_host(app.ui.language) {
-        input = input.host(host);
-    }
+    // whole window; English keeps the framework's own, with a host that names the app.
+    let host = crate::i18n::framework_host(app.ui.language).unwrap_or_else(crate::i18n::english_host);
+    input = input.host(host);
     set_input(ctx, input);
 }
 
