@@ -687,10 +687,9 @@ fn read(
             let d = lightcraft_meta::parse_xmp(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
             let props = &d.properties;
             if crate::look_profiles::is_look(props) {
-                // (a profile larger than the library can read back is this file's failure: a zip's other entries are
-                // still read)
-                crate::look_profiles::check_size(bytes.len())?;
-                profiles.push(crate::look_profiles::from_props(props, &d.values, &stem, group, text.trim_start_matches('\u{feff}')));
+                // (a profile whose copy is larger than the library can read back is this file's failure: a zip's other
+                // entries are still read)
+                profiles.push(crate::look_profiles::from_props(props, &d.values, &stem, group, text.trim_start_matches('\u{feff}'))?);
                 return Ok(Vec::new());
             }
             let name = props.get("crs:Name").and_then(|v| v.first()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or(stem);

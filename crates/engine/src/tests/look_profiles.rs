@@ -2616,6 +2616,37 @@ fn a_zips_profile_too_large_to_reopen_is_refused_on_its_own() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A zip's profile whose file is within the limit but holds invalid UTF-8, so its text (each bad byte replaced by
+/// U+FFFD, three bytes) and the copy written from it are over it, is that entry's failure in both import commands, and
+/// the zip's other profile is still imported. Before, the file's own length was checked, its longer copy was written,
+/// and the library couldn't reopen it.
+#[test]
+fn a_zips_profile_whose_text_outgrows_the_limit_is_refused_on_its_own() {
+    const MAX: usize = 64 << 20;
+    let src = temp_dir("lossyzipped");
+    let small = look_xmp("Small Lossy", Some("Lossy Zip Pack"), "5A12", SETTINGS, None);
+    // (the bad bytes sit in a comment; spaces bring the file to just under the limit)
+    let mut huge = look_xmp("Lossy Zipped", Some("Lossy Zip Pack"), "B167", SETTINGS, None).into_bytes();
+    huge.extend_from_slice(b"\n<!-- ");
+    huge.resize(huge.len() + MAX / 3 + 64, 0xff);
+    huge.extend_from_slice(b" -->\n");
+    huge.resize(MAX - 16, b' ');
+    assert!(huge.len() <= MAX && String::from_utf8_lossy(&huge).len() > MAX);
+    let zip = src.join("lossy-pack.zip");
+    std::fs::write(&zip, crate::preset_import::tests::zip(&[("small.xmp", small.as_bytes()), ("lossy.xmp", &huge)], true)).unwrap();
+    drop(huge);
+    let zip = zip.to_string_lossy().to_string();
+    for cmd in ["profile.import", "preset.import"] {
+        let mut s = Session::with_demo();
+        let r = s.execute(cmd, &json!({"paths": [zip]})).unwrap();
+        let failed = r["failed"].to_string();
+        assert!(failed.contains("lossy") && failed.contains("too large"), "{cmd}: {r}");
+        let names: Vec<&str> = s.lut_profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Small Lossy"], "{cmd}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A profile named after its file (no `crs:Name`) whose file name has a character XML can't hold (U+0001) is imported
 /// without it, so the sidecar of a photo using it, which names it, stays XML. Before, the name kept the character and
 /// the sidecar's `crs:Look` carried it: a packet no XML reader accepts.

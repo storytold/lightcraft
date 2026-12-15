@@ -53,8 +53,12 @@ pub fn is_look(props: &Props) -> bool {
 }
 
 /// The profile in `props` (a Look XMP's properties): `stem` names it when the file doesn't, `group`
-/// (its folder) groups it when the file names no group or cluster.
-pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, group: Option<String>, text: &str) -> LookFile {
+/// (its folder) groups it when the file names no group or cluster. `text` (the file's text) is the library's copy:
+/// one longer than the library reads back is refused here ([`check_size`]), so no import keeps a copy it would lose.
+pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, group: Option<String>, text: &str) -> Result<LookFile, String> {
+    // (the text measured is the one written, and read back within the limit when the library opens: a file with
+    // invalid UTF-8 grows when each bad byte becomes U+FFFD, so the file's own length isn't what is kept)
+    check_size(text.len())?;
     // (the name, group and UUID are written into the photos' sidecars as XML: characters XML can't hold, which a file
     // name may have, are dropped here, so no sidecar of a photo using the profile is unreadable)
     let name = xml_text(first(props, "crs:Name").unwrap_or(stem)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Profile".into());
@@ -104,7 +108,7 @@ pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, 
     let sdr_only = first(props, "crs:SupportsHighDynamicRange").is_some_and(|v| v.eq_ignore_ascii_case("false"));
     let curve_assumed = table.as_ref().is_some_and(lightcraft_pipeline::color_table::ColorTable::curve_assumed);
     let info = LookInfo { uuid, supports_amount, settings, color_table, table_error, curve_assumed, camera_model, sdr_only };
-    LookFile { file: stem.to_string(), name, group, info, text: text.to_string(), table, unmapped }
+    Ok(LookFile { file: stem.to_string(), name, group, info, text: text.to_string(), table, unmapped })
 }
 
 /// `s` without the characters XML 1.0 can't hold (control characters other than tab, line feed and carriage return;
@@ -171,9 +175,9 @@ fn label(key: &str) -> String {
     out
 }
 
-/// Whether a profile file of `len` bytes is one the library can keep: its copy is read back, when the library opens,
-/// within [`MAX_XMP_BYTES`], so a larger one (a zip's entry is unpacked within a larger limit) is refused as its file's
-/// failure rather than imported and then lost.
+/// Whether a profile whose copy (its text, as written) is `len` bytes is one the library can keep: the copy is read
+/// back, when the library opens, within [`MAX_XMP_BYTES`], so a larger one (a zip's entry is unpacked within a larger
+/// limit; invalid UTF-8 grows when replaced) is refused as its file's failure rather than imported and then lost.
 pub(crate) fn check_size(len: usize) -> Result<(), String> {
     if len as u64 > MAX_XMP_BYTES {
         return Err(format!("too large for a profile file (more than {} MB)", MAX_XMP_BYTES >> 20));
@@ -182,7 +186,7 @@ pub(crate) fn check_size(len: usize) -> Result<(), String> {
 }
 
 /// The profile in XMP file `name` (`bytes`); `Ok(None)` when it is an XMP file of another kind (a
-/// preset). A profile larger than the library can read back is an error ([`check_size`]).
+/// preset). A profile whose copy is larger than the library can read back is an error ([`check_size`]).
 pub fn read_xmp(name: &str, bytes: &[u8], group: Option<String>) -> Result<Option<LookFile>, String> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.trim_start_matches('\u{feff}');
@@ -190,9 +194,8 @@ pub fn read_xmp(name: &str, bytes: &[u8], group: Option<String>) -> Result<Optio
     if !is_look(&d.properties) {
         return Ok(None);
     }
-    check_size(bytes.len())?;
     let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Profile".into());
-    Ok(Some(from_props(&d.properties, &d.values, &stem, group, text)))
+    from_props(&d.properties, &d.values, &stem, group, text).map(Some)
 }
 
 fn is_xmp(p: &Path) -> bool {
