@@ -131,7 +131,10 @@ impl MoveFs for RealFs {
         if !is_respelling(self, a, b) || (!one_entry(a, b) && both_listed(self, a, b)) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, b.display().to_string()));
         }
-        std::fs::rename(a, b)
+        std::fs::rename(a, b)?;
+        // Some hosts (Linux on a FAT or exFAT volume) answer "done" and keep the old spelling when
+        // both names are one entry. Then the folder still lists `a`, not `b`: change it in two steps.
+        if self.listed(b) { Ok(()) } else { respell_through_temp(self, a, b) }
     }
 
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
@@ -489,6 +492,30 @@ fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
     false
 }
 
+/// Changes `a` to `b` (one entry under two spellings) by way of a free temporary name beside it,
+/// so each step is a real rename. When the second step fails, the file is put back under `a`; if
+/// that fails too, the error names where the file is.
+fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
+    let name = a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let temp = (0..1000u32)
+        .map(|k| a.with_file_name(format!(".{name}.lc-respell-{}-{k}", std::process::id())))
+        .find(|p| !fs.exists(p))
+        .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", a.display())))?;
+    fs.rename_no_replace(a, &temp)?;
+    match fs.rename_no_replace(&temp, b) {
+        Ok(()) => Ok(()),
+        Err(e) => match fs.rename_no_replace(&temp, a) {
+            Ok(()) => Err(e),
+            Err(back) => Err(std::io::Error::other(format!(
+                "could not rename {} to {} ({e}); it is left at {} ({back})",
+                a.display(),
+                b.display(),
+                temp.display()
+            ))),
+        },
+    }
+}
+
 /// A temporary hop could strand an original or XMP under an untracked
 /// third name after a second failure. Use one host rename for a respelling.
 pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
@@ -497,7 +524,7 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 
 #[cfg(all(test, unix))]
 mod open_regular_tests {
-    use super::{MoveFs, RealFs, open_regular, same_contents};
+    use super::{MoveFs, RealFs, open_regular, respell_through_temp, same_contents};
 
     #[test]
     fn packet_refuses_fifo_without_a_writer() -> std::io::Result<()> {
@@ -584,5 +611,39 @@ mod open_regular_tests {
         std::fs::rename(&link, &file).unwrap();
         assert!(open_regular(&file, &checked).is_err(), "the link's target must not be opened");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_new_spelling_reaches_the_folder_and_no_temporary_name_stays() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-temp-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("IMG_1.JPG"), dir.join("img_1.jpg"));
+        std::fs::write(&a, b"photo")?;
+        let done = respell_through_temp(&RealFs, &a, &b);
+        let mut names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        let kept = std::fs::read(&b);
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        assert_eq!(names, ["img_1.jpg"]);
+        assert_eq!(kept?, b"photo");
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_second_step_puts_the_file_back() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-back-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("IMG_1.JPG"), dir.join("taken.jpg"));
+        std::fs::write(&a, b"photo")?;
+        std::fs::write(&b, b"other")?;
+        let done = respell_through_temp(&RealFs, &a, &b);
+        let names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let kept = std::fs::read(&a);
+        std::fs::remove_dir_all(&dir)?;
+        assert!(done.is_err());
+        assert_eq!(names.len(), 2);
+        assert_eq!(kept?, b"photo");
+        Ok(())
     }
 }
