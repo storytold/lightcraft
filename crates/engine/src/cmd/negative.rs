@@ -649,7 +649,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter(|(id, _)| used.contains(id))
                     .filter_map(|(id, d)| {
                         let mut next = (**d).clone();
-                        next.negative.measured = Some(m.clone());
+                        next.negative.measured = Some(m);
                         next.negative.measure_neutral = neutral;
                         (next != **d).then(|| s.develop_op(*id, next, "Measure Roll")).flatten()
                     })

@@ -92,7 +92,8 @@ impl SettingsGroup {
     pub fn expanded(groups: &[SettingsGroup]) -> Vec<SettingsGroup> {
         let mut out: Vec<SettingsGroup> = Vec::with_capacity(groups.len() + 1);
         for g in groups {
-            let parts: &[SettingsGroup] = if *g == SettingsGroup::Negative { &[SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement] } else { &[*g] };
+            let parts: &[SettingsGroup] =
+                if *g == SettingsGroup::Negative { &[SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement] } else { &[*g] };
             for p in parts {
                 if !out.contains(p) {
                     out.push(*p);
@@ -187,8 +188,11 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     }
     let (conversion, measurement) = (groups.contains(&SettingsGroup::ConvertNegative), groups.contains(&SettingsGroup::NegativeMeasurement));
     if let Some(Value::Object(n)) = full.get("negative").filter(|_| conversion || measurement) {
-        let part: Map<String, Value> =
-            n.iter().filter(|(k, _)| if MEASUREMENT_KEYS.contains(&k.as_str()) { measurement } else { conversion }).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let part: Map<String, Value> = n
+            .iter()
+            .filter(|(k, _)| if MEASUREMENT_KEYS.contains(&k.as_str()) { measurement } else { conversion })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         if !part.is_empty() {
             out.insert("negative".to_string(), Value::Object(part));
         }
