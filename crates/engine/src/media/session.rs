@@ -50,15 +50,19 @@ impl crate::Session {
     }
 
     /// A historical edit may need a different denoised source than the one indexed for the live edit.
-    fn snapshot_source(&mut self, p: &Photo, settings: &Arc<DevelopSettings>, level: SourceLevel) -> (SourceRef, u64) {
+    ///
+    /// `temporary`: the render is a preview of settings the photo may never get (a preset hovered, a thumbnail of a
+    /// preset or profile). A picture that differs from the photo's by Remove Hot Pixels alone is then only used when
+    /// it is already made: such settings are common, and making it would run the whole model inside the render.
+    fn snapshot_source(&mut self, p: &Photo, settings: &Arc<DevelopSettings>, level: SourceLevel, temporary: bool) -> (SourceRef, u64) {
         let mut q = p.clone();
         q.develop = settings.clone();
         // (another model, or Remove Hot Pixels switched the other way, has a denoised picture of its own: #5650)
-        if settings.denoise_amount() > 0.0
-            && (settings.enhance.denoise_model != p.develop.enhance.denoise_model || settings.removes_hot_pixels() != p.develop.removes_hot_pixels())
-        {
+        let other_model = settings.enhance.denoise_model != p.develop.enhance.denoise_model;
+        if settings.denoise_amount() > 0.0 && (other_model || settings.removes_hot_pixels() != p.develop.removes_hot_pixels()) {
             self.denoise_refresh_active(false);
-            let wanted = self.denoise_for_settings(&q, settings, self.denoise_auto()).ok().flatten();
+            let make_missing = self.denoise_auto() && (other_model || !temporary);
+            let wanted = self.denoise_for_settings(&q, settings, make_missing).ok().flatten();
             let salt = wanted.as_ref().map_or(0, |(s, _)| Hasher128::new().str(&s.key).finish().0 as u64 | 1);
             let mut source = self.media.source_ref_uncached(&q, level);
             if let SourceRef::File { denoise, .. } = &mut source {
@@ -88,7 +92,7 @@ impl crate::Session {
         });
         // the Before side develops with the Before settings' camera profile (or none), not the edit's
         let (source, denoise_salt) = if before {
-            self.snapshot_source(&p, &settings, level)
+            self.snapshot_source(&p, &settings, level, false)
         } else {
             (self.media.source_ref(&p, level), self.media.denoise_salt(id, &settings))
         };
@@ -190,7 +194,7 @@ impl crate::Session {
         // the source as these settings develop it: another camera profile (or none) decodes anew
         let mut p = (**self.catalog.photo(id)?).clone();
         job.settings = Arc::new(settings.clone());
-        let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level);
+        let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level, true);
         job.source = source;
         p.develop = job.settings.clone();
         job.ai_defringe = self.aidefringe_for_render(&p, settings, false).ok().flatten();
@@ -263,7 +267,7 @@ impl crate::Session {
         let edge = edge.clamp(16, SourceLevel::Thumb.max_edge());
         let level = SourceLevel::Thumb;
         let settings = Arc::new(settings.clone());
-        let (source, denoise_salt) = self.snapshot_source(&p, &settings, level);
+        let (source, denoise_salt) = self.snapshot_source(&p, &settings, level, true);
         p.develop = settings.clone();
         // with AI Defringe's correction when these settings use it and it is made
         let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();

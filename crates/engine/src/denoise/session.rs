@@ -86,11 +86,7 @@ impl Session {
         self.denoise.registry = models;
         if changed {
             self.denoise.failed.clear();
-            if let Some(r) = &self.denoise.running
-                && self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_none_or(|(_, key)| key != r.key)
-            {
-                r.progress.cancel_now();
-            }
+            self.denoise_cancel_outdated();
             self.denoise_reindex();
             self.denoise.generation += 1;
         }
@@ -140,20 +136,43 @@ impl Session {
     /// made again and a job making one under its old name stops (#5650). The index is made here, not at the next pump:
     /// a render asked for before that pump would still get the picture made with the old limit.
     pub(crate) fn denoise_hot_pixel_limit_changed(&mut self) {
-        if let Some(r) = &self.denoise.running
-            && self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_none_or(|(_, key)| key != r.key)
-        {
-            r.progress.cancel_now();
-        }
+        let stopped = self.denoise_cancel_outdated();
         self.denoise_reindex();
+        if let Some(id) = stopped {
+            // (the index leaves the photo being made to its job, and that job is stopped)
+            self.denoise_check_photo(id);
+            self.denoise_enqueue(&[id], true, false);
+        }
     }
 
-    pub(crate) fn denoise_photo_changed(&mut self, id: PhotoId) {
-        self.denoise_cancel(Some(id), false);
+    /// Stop the running job when the picture it makes is not its photo's any more (the photo's key changed under
+    /// it). Returns that photo.
+    fn denoise_cancel_outdated(&self) -> Option<PhotoId> {
+        let r = self.denoise.running.as_ref()?;
+        if self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_some_and(|(_, key)| key == r.key) {
+            return None;
+        }
+        r.progress.cancel_now();
+        Some(r.photo)
+    }
+
+    /// Photo `id` has another denoised picture now. With another model (`model_changed`) it leaves the queue. After a
+    /// change of Remove Hot Pixels alone it keeps its place there, and the photo that was being made is made again
+    /// first: a picture that was asked for is still made, under its new name.
+    pub(crate) fn denoise_photo_changed(&mut self, id: PhotoId, model_changed: bool) {
+        let restart = if model_changed {
+            self.denoise_cancel(Some(id), false);
+            false
+        } else {
+            self.denoise_cancel_outdated() == Some(id)
+        };
         self.media.denoise.remove(id);
         self.media.forget(id);
         self.denoise.failed.remove(&id);
         self.denoise_check_photo(id);
+        if restart {
+            self.denoise_enqueue(&[id], true, false);
+        }
         self.denoise.generation += 1;
     }
 
@@ -417,6 +436,8 @@ impl Session {
         let Some(outcome) = r.outcome.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
         let Some(r) = self.denoise.running.take() else { return };
         if self.catalog.photo(r.photo).and_then(|p| self.denoise_spec(p)).is_none_or(|(_, key)| key != r.key) {
+            // the index left this photo to its job: a picture it already has under its key of now is found here
+            self.denoise_check_photo(r.photo);
             self.denoise.generation += 1;
             return;
         }

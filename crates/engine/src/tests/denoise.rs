@@ -583,8 +583,6 @@ fn the_denoised_picture_leaves_out_the_hot_pixels_remove_hot_pixels_replaces() {
     let with_box = x.s.media.denoise.spec(id).unwrap().key.clone();
     x.s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": false}}})).unwrap();
     assert!(x.s.media.denoise.spec(id).is_none_or(|s| s.key != with_box), "the picture made with Remove Hot Pixels still stands in");
-    // (counted before and after, not in all: the hot pixel limit is process-wide, and a test that changes it for a
-    // moment can leave this photo one more picture made with the box on)
     let products = x.dir.join("library").join("denoise");
     let pictures = || std::fs::read_dir(&products).unwrap().flatten().count();
     let before = pictures();
@@ -597,6 +595,66 @@ fn the_denoised_picture_leaves_out_the_hot_pixels_remove_hot_pixels_replaces() {
     assert!(kept > 0.1, "the hot photosite shows in the denoised picture made without Remove Hot Pixels: {kept}");
     assert!(removed * 5.0 < kept, "Remove Hot Pixels on: {removed}, off: {kept}");
     let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+#[test]
+fn a_photo_asked_for_is_still_made_after_remove_hot_pixels_changes() {
+    use std::sync::{Mutex, mpsc};
+    let timeout = denoise_ready_timeout();
+    let mut x = setup("hot-pixels-queue", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 80.0);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let remove_hot_pixels = |s: &mut Session, on: bool| s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": on}}})).unwrap();
+    // waiting for its turn: it keeps its place
+    x.s.execute("denoise.queue", &json!({"ids": [id.0]})).unwrap();
+    remove_hot_pixels(&mut x.s, false);
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(matches!(x.s.denoise_photo_state(id), PhotoState::Queued { .. }), "{:?}", x.s.denoise_photo_state(id));
+    // being made (the job waits in the loader until it is released): the job stops and the photo is made again
+    *x.s.denoise.active.as_ref().unwrap().model.lock().unwrap() = None;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let runs = x.runs.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        entered_tx.send(()).map_err(|e| e.to_string())?;
+        release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
+        Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
+    });
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    entered_rx.recv_timeout(timeout).unwrap();
+    let (_, without_box) = x.s.denoise_running_product().unwrap();
+    remove_hot_pixels(&mut x.s, true);
+    // (the stopped job's load, and the one of the job that follows if the model is loaded again)
+    release_tx.send(()).unwrap();
+    release_tx.send(()).unwrap();
+    pump_until_ready(&mut x.s, 1);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    assert_ne!(x.s.media.denoise.spec(id).unwrap().key, without_box, "the picture is the one made with Remove Hot Pixels on");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn a_hovered_preset_that_switches_remove_hot_pixels_does_not_run_the_model() {
+    let mut x = setup("hot-pixels-hover", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    assert!(x.s.denoise_auto());
+    let denoised = x.s.render_now(id, 160, 160).unwrap().image;
+    let mut preset = (*x.s.develop_of(id).unwrap()).clone();
+    preset.detail.nr_outliers = !preset.detail.nr_outliers;
+    let runs = x.runs.load(Ordering::Relaxed);
+    let hover = x.s.preview_job(id, 160, 160, true, &preset).unwrap().run();
+    let thumbnail = x.s.variant_job(id, &preset, 160).unwrap().run();
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs, "a temporary preview ran the denoiser");
+    // (the stand-in model halves every colour: the picture made for the other setting does not stand in)
+    assert!(mean(&hover.rendered.unwrap().image) > mean(&denoised) * 1.1, "the hover used the photo's own denoised picture");
+    assert!(mean(&thumbnail.rendered.unwrap().image) > mean(&denoised) * 1.1, "the thumbnail used the photo's own denoised picture");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]

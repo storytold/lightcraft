@@ -926,13 +926,13 @@ impl Session {
                     }
                 }
                 // (Remove Hot Pixels changes which denoised picture the photo has: #5650)
-                Op::SetDevelop { id, settings, .. }
-                    if self.catalog.photo(*id).is_some_and(|p| {
-                        p.develop.enhance.denoise_model != settings.enhance.denoise_model
-                            || p.develop.removes_hot_pixels() != settings.removes_hot_pixels()
-                    }) =>
-                {
-                    denoise_changed.push(*id);
+                Op::SetDevelop { id, settings, .. } => {
+                    if let Some(p) = self.catalog.photo(*id) {
+                        let model_changed = p.develop.enhance.denoise_model != settings.enhance.denoise_model;
+                        if model_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels() {
+                            denoise_changed.push((*id, model_changed));
+                        }
+                    }
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } => invalidated.push((*id, true)),
                 // Removing or restoring a photo does not change its file. Pending reads re-check
@@ -961,8 +961,8 @@ impl Session {
         for id in detector_regions_changed {
             *self.detector_region_edits.entry(id).or_default() += 1;
         }
-        for id in denoise_changed {
-            self.denoise_photo_changed(id);
+        for (id, model_changed) in denoise_changed {
+            self.denoise_photo_changed(id, model_changed);
         }
         for (id, source_changed) in invalidated {
             if source_changed && invalidate_reads {
