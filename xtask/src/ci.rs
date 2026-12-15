@@ -201,6 +201,9 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let command = std::iter::once("cargo xtask ci").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
     // held until ci returns: one run at a time per machine (ci_lock.rs)
     let _slot = ci_lock::acquire(&root, &command)?;
+    if let Some(warning) = crate::warm::seed_drift(&root) {
+        eprintln!("{warning}");
+    }
     let plan = if quick {
         let (base, files) = ci_quick::changed_files(&root, base)?;
         let plan = ci_quick::plan(&files, &ci_quick::packages(&root, &metadata()?), base);
@@ -419,6 +422,10 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     }
     if print_md {
         println!("\n{md}");
+    }
+    // The seed may have changed while tests were running; inspect it again.
+    if let Some(warning) = crate::warm::seed_drift(&root) {
+        eprintln!("\n{warning}");
     }
     match failure {
         Some((name, _)) => Err(format!("ci failed at `{name}`")),
