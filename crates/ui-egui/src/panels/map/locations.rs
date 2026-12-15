@@ -169,17 +169,15 @@ enum Ask {
 /// Edit Radius…'s units: (unit, menu label, key) and metres per unit in [`metres_per`].
 const UNITS: [(&str, &str, &str); 4] = [("m", "m", "m"), ("km", "km", "km"), ("ft", "ft", "ft"), ("mi", "mi", "mi")];
 
-/// "1,500" or "12,000": a comma with exactly three digits after it, which may be a thousands
-/// separator as well as a decimal comma ("0,500" is only a decimal).
-fn thousands_like(typed: &str) -> bool {
-    typed
-        .rsplit_once(',')
-        .is_some_and(|(whole, part)| part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()) && !whole.is_empty() && whole != "0")
-}
-
 /// The saved unit, or km when it isn't one of [`UNITS`].
 fn unit_of(saved: &str) -> &'static str {
     UNITS.iter().map(|u| u.0).find(|u| *u == saved).unwrap_or("km")
+}
+
+/// Whether a comma in `typed` could be a thousands separator as well as a decimal comma: it is followed by
+/// exactly three digits ("1,500").
+fn comma_is_ambiguous(typed: &str) -> bool {
+    typed.split(',').skip(1).any(|tail| tail.len() == 3 && tail.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn metres_per(unit: &str) -> f64 {
@@ -257,7 +255,8 @@ pub(crate) fn rows_focus_id() -> egui::Id {
 /// it is an open folder.
 struct NavRow {
     focus: egui::Id,
-    rect: egui::Rect,
+    /// Where it is drawn, so the list scrolls to it when a key moves the focus there.
+    rect: Rect,
     row: Moving,
     parent: Option<u64>,
     open: bool,
@@ -294,11 +293,10 @@ impl Tree<'_> {
     /// (not egui's move to the next widget) and the one pressed is acted on once the list is drawn.
     fn nav_row(&self, ui: &egui::Ui, resp: &egui::Response, row: Moving, parent: Option<u64>, open: bool) {
         self.nav.borrow_mut().push(NavRow { focus: resp.id, rect: resp.rect, row, parent, open });
-        // a rename or Edit Radius just closed by key: the row it was for takes the keyboard back
+        // an editor on this row just closed: the keyboard comes back to the row
         if ui.data(|d| d.get_temp::<Moving>(refocus_key())) == Some(row) {
             ui.data_mut(|d| d.remove::<Moving>(refocus_key()));
-            ui.memory_mut(|m| m.request_focus(resp.id));
-            resp.scroll_to_me(None);
+            resp.request_focus();
         }
         if !resp.has_focus() {
             return;
@@ -309,9 +307,8 @@ impl Tree<'_> {
         ui.painter().rect_stroke(resp.rect, 3.0, Stroke::new(1.5, self.t.accent), egui::StrokeKind::Inside);
         // the app's shortcuts leave this row its keys ([`row_has_focus`])
         ui.data_mut(|d| d.insert_temp(row_focus_key(), resp.id));
-        // its menu open (Shift+F10, the Menu key): the arrows move the focus into the menu, not along the tree
+        // its menu is open (Shift+F10): the arrows are the menu's
         if egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(resp)) {
-            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter::default()));
             return;
         }
         ui.memory_mut(|m| {
@@ -342,12 +339,16 @@ impl Tree<'_> {
             })
             .collect();
         ui.data_mut(|d| d.insert_temp(rows_focus_id(), named));
+        // a row that wasn't drawn (inside a closed folder, or gone) can't take the focus back
+        if ui.data(|d| d.get_temp::<Moving>(refocus_key())).is_some_and(|p| !rows.iter().any(|r| r.row == p)) {
+            ui.data_mut(|d| d.remove::<Moving>(refocus_key()));
+        }
         let Some((row, key)) = self.key.take() else { return };
         let Some((i, this)) = rows.iter().enumerate().find(|(_, r)| r.row == row) else { return };
-        // (scrolled to here: focus a row takes this way isn't counted as gained on the next pass)
         let focus = |j: Option<usize>| {
             if let Some(r) = j.and_then(|j| rows.get(j)) {
                 ui.memory_mut(|m| m.request_focus(r.focus));
+                // (the row was drawn already, so it is scrolled to now: the next pass wouldn't see it gain the focus)
                 ui.scroll_to_rect(r.rect, None);
             }
         };
@@ -407,7 +408,7 @@ impl Tree<'_> {
             if let Some((id, text)) = m.renaming_folder.as_mut()
                 && *id == f.id
             {
-                if let Some(done) = rename_field(ui, "field:folderName", text, Moving::Folder(f.id)) {
+                if let Some(done) = rename_field(ui, "field:folderName", text) {
                     *ask = Some(Ask::Folder(f.id, "rename", done.map_or(Value::Null, |n| json!(n))));
                 }
                 return;
@@ -435,13 +436,14 @@ impl Tree<'_> {
             });
             self.count(ui, count);
         });
-        // a row dropped on a folder goes into it (a folder into one it holds: the model refuses; let go on
-        // its own row: a short drag, nothing to do)
+        // a row dropped on a folder goes into it (a folder into itself: nothing, as a small drag that
+        // ends on its own row; a folder into one it holds: the model refuses)
+        let own = Moving::Folder(f.id);
         if let Some(p) = row.response.dnd_release_payload::<Moving>() {
-            if *p != Moving::Folder(f.id) {
+            if *p != own {
                 *ask = Some(Ask::Move(*p, Some(f.id)));
             }
-        } else if row.response.dnd_hover_payload::<Moving>().is_some() {
+        } else if row.response.dnd_hover_payload::<Moving>().is_some_and(|p| *p != own) {
             ui.painter().rect_stroke(row.response.rect, 3.0, Stroke::new(1.5, self.t.pick), egui::StrokeKind::Inside);
         }
         // Delete… asks first
@@ -479,7 +481,7 @@ impl Tree<'_> {
             if let Some((id, text)) = m.renaming.as_mut()
                 && *id == l.id
             {
-                if let Some(done) = rename_field(ui, "field:locationName", text, Moving::Location(l.id)) {
+                if let Some(done) = rename_field(ui, "field:locationName", text) {
                     *ask = Some(Ask::Location(l.id, "rename", done.map_or(Value::Null, |n| json!(n))));
                 }
                 return;
@@ -556,12 +558,12 @@ impl Tree<'_> {
         {
             let unit = unit_of(&m.radius_unit);
             let mut done = None;
+            // untouched, the draft follows the radius (the map's handle or a command may change it meanwhile)
+            if !m.radius_typed {
+                text = radius_text(l.radius, unit);
+            }
             ui.horizontal(|ui| {
                 ui.add_space(24.0 + INDENT * depth as f32);
-                // untouched, the draft follows the radius (moved on the map, or by a command, while open)
-                if !m.radius_typed {
-                    text = radius_text(l.radius, unit);
-                }
                 let before = text.clone();
                 let begin = ui.data_mut(|d| d.remove_temp::<bool>(radius_begin_key())).unwrap_or(false);
                 let r = crate::text_field::TextField::singleline("field:locationRadius", &mut text)
@@ -572,15 +574,9 @@ impl Tree<'_> {
                     .show(ui);
                 // (the text compared: the framework field doesn't mark its response changed)
                 m.radius_typed |= text != before;
-                // (Esc on the text unedited: the field reports no ending, so it is taken here, as the search field does)
-                let field = crate::text_field::id("field:locationRadius");
                 if r.ending == Some(crate::text_field::Ending::Return) {
                     done = Some(true);
-                } else if r.cancelled()
-                    || r.ending.is_none() && crate::shortcuts::take_focused_cancel(ui.ctx(), |rec| rec.stop.id == field || rec.stop.root == field)
-                {
-                    crate::text_field::blur(ui.ctx(), "field:locationRadius");
-                    ui.data_mut(|d| d.insert_temp(refocus_key(), Moving::Location(l.id)));
+                } else if escaped(ui.ctx(), &r, "field:locationRadius") {
                     done = Some(false);
                 }
                 if let Some(u) = crate::widgets::menu_dropdown(ui, "map:radiusUnit", "Unit", "", &UNITS, unit) {
@@ -606,7 +602,10 @@ impl Tree<'_> {
                     m.editing_radius = Some((id, text.clone()));
                     *ask = Some(Ask::Location(l.id, "setRadius", json!(text)));
                 }
-                Some(false) => m.editing_radius = None,
+                Some(false) => {
+                    m.editing_radius = None;
+                    give_back_focus(ui.ctx(), Moving::Location(l.id), true);
+                }
                 None => m.editing_radius = Some((id, text)),
             }
         }
@@ -646,6 +645,35 @@ impl Tree<'_> {
     }
 }
 
+/// The row an editor (rename, Edit Radius…) just closed on: it takes the keyboard back when it is drawn.
+fn refocus_key() -> egui::Id {
+    egui::Id::unique("map-location-refocus")
+}
+
+/// Set by a rename field that ended with Return or Esc: the row takes the keyboard back once the
+/// rename is done ([`give_back_focus`]; a click or Tab away leaves the focus where it went).
+fn ended_by_key() -> egui::Id {
+    egui::Id::unique("map-location-ended-by-key")
+}
+
+/// `row` takes the keyboard back when it is next drawn: after an editor on it closed, when the editor was ended
+/// by a key (`by_key`: the rename flag [`ended_by_key`] set, which this takes).
+fn give_back_focus(ctx: &egui::Context, row: Moving, by_key: bool) {
+    let flagged = ctx.data_mut(|d| d.remove_temp::<bool>(ended_by_key())).unwrap_or(false);
+    if by_key || flagged {
+        ctx.data_mut(|d| d.insert_temp(refocus_key(), row));
+    }
+}
+
+/// Esc in the field `widget`: also when its text was left as it was, which the field reports as no ending
+/// (the runtime holds the Esc for the focused stop, as for the search field).
+fn escaped(ctx: &egui::Context, r: &crate::text_field::TextFieldResponse, widget: &str) -> bool {
+    r.cancelled() || {
+        let field = crate::text_field::id(widget);
+        crate::shortcuts::take_focused_cancel(ctx, |rec| rec.stop.id == field || rec.stop.root == field)
+    }
+}
+
 fn row_focus_key() -> egui::Id {
     egui::Id::unique("map-location-row-focused")
 }
@@ -663,74 +691,65 @@ fn radius_begin_key() -> egui::Id {
 }
 
 /// A row's right-click menu, which the Menu key or Shift+F10 also opens while the row has the
-/// focus: then under the row (a context menu opens at the pointer, and a key press has none).
+/// focus: then under the row (a context menu opens at the pointer, and a key press has none), its
+/// first entry has the keyboard (the arrows move in the menu, not in the tree), and the row has it
+/// back when the menu closes.
 fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
-    let by_key = egui::Popup::default_response_id(resp).with("by-key");
+    let popup_id = egui::Popup::default_response_id(resp);
+    let (by_key, entered, was_open) = (popup_id.with("by-key"), popup_id.with("entered"), popup_id.with("was-open"));
     let pressed = resp.has_focus()
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Menu) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
     if pressed {
-        ui.data_mut(|d| d.insert_temp(by_key, true));
+        ui.data_mut(|d| {
+            d.insert_temp(by_key, true);
+            d.remove::<bool>(entered);
+        });
     } else if resp.secondary_clicked() {
         ui.data_mut(|d| d.remove::<bool>(by_key));
     }
+    let keyed = ui.data(|d| d.get_temp::<bool>(by_key)).unwrap_or(false);
     let mut popup = egui::Popup::context_menu(resp);
-    if ui.data(|d| d.get_temp::<bool>(by_key)).unwrap_or(false) {
+    if keyed {
         popup = popup.at_position(resp.rect.left_bottom());
     }
     if pressed {
         popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
     }
-    popup.show(add);
+    popup.show(|ui| {
+        let first = ui.next_auto_id();
+        add(ui);
+        if keyed && !ui.data(|d| d.get_temp::<bool>(entered)).unwrap_or(false) {
+            ui.data_mut(|d| d.insert_temp(entered, true));
+            ui.memory_mut(|m| m.request_focus(first));
+        }
+    });
+    let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let was = ui.data(|d| d.get_temp::<bool>(was_open)).unwrap_or(false);
+    // closed after a key opened it (an entry chosen, Esc): the row has the keyboard back, unless a click went elsewhere
+    if was && !open && keyed && !ui.input(|i| i.pointer.any_pressed()) {
+        resp.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(was_open, open));
 }
 
-/// The row that takes the keyboard back once its rename or Edit Radius closes by key (egui temp data).
-fn refocus_key() -> egui::Id {
-    egui::Id::unique("map-location-row-refocus")
-}
-
-/// An inline rename field (`widget`: each kind of row has its own) for `row`: `Some(Some(name))` when
-/// committed, `Some(None)` when cancelled or left. Closed by Return or Esc, the row takes the keyboard back.
-fn rename_field(ui: &mut egui::Ui, widget: &str, text: &mut String, row: Moving) -> Option<Option<String>> {
-    let had_focus = crate::text_field::focused(ui.ctx(), widget);
+/// An inline rename field `widget` (a location's and a folder's have their own ids, as both can be on
+/// screen): `Some(Some(name))` when committed, `Some(None)` when cancelled or left.
+fn rename_field(ui: &mut egui::Ui, widget: &str, text: &mut String) -> Option<Option<String>> {
     let r = crate::text_field::TextField::singleline(widget, text).width(120.0).show(ui);
     if !r.editing {
         crate::text_field::focus(ui.ctx(), widget);
     }
-    // Return or Esc on the text unedited: the field reports no ending (taken here, as the search field does)
-    let field = crate::text_field::id(widget);
-    let unedited_return = r.ending.is_none() && had_focus && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let unedited_escape = r.ending.is_none()
-        && !unedited_return
-        && crate::shortcuts::take_focused_cancel(ui.ctx(), |rec| rec.stop.id == field || rec.stop.root == field);
-    let by_key =
-        unedited_return || unedited_escape || matches!(r.ending, Some(crate::text_field::Ending::Return | crate::text_field::Ending::Escape));
-    if by_key {
-        crate::text_field::blur(ui.ctx(), widget);
-        ui.data_mut(|d| d.insert_temp(refocus_key(), row));
+    let escaped = escaped(ui.ctx(), &r, widget);
+    // Return or Esc: the row gets the keyboard back (Tab or a click elsewhere took it on)
+    if escaped || r.ending == Some(crate::text_field::Ending::Return) {
+        ui.data_mut(|d| d.insert_temp(ended_by_key(), true));
     }
     if r.committed() {
         Some(Some(text.clone()))
-    } else if by_key || r.cancelled() || !r.editing && !r.response.has_focus() && r.ending.is_some() {
+    } else if escaped || !r.editing && !r.response.has_focus() && r.ending.is_some() {
         Some(None)
     } else {
         None
-    }
-}
-
-/// Keep what an open rename (a location's, a folder's) holds, as leaving its field does, before
-/// another opens: two rename fields are never open at once.
-fn finish_renames(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi) {
-    if let Some((id, name)) = m.renaming.take()
-        && app.session.map.locations.get(id).is_some_and(|l| l.name != name)
-        && let Err(e) = app.run("map.location.update", json!({"id": id, "name": name}))
-    {
-        app.toast(ctx, e);
-    }
-    if let Some((id, name)) = m.renaming_folder.take()
-        && app.session.map.locations.folder(id).is_some_and(|f| f.name != name)
-        && let Err(e) = app.run("map.folder.update", json!({"id": id, "name": name}))
-    {
-        app.toast(ctx, e);
     }
 }
 
@@ -764,20 +783,8 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     } else if header.response.dnd_hover_payload::<Moving>().is_some() {
         ui.painter().rect_stroke(header.response.rect, 3.0, Stroke::new(1.5, t.pick), egui::StrokeKind::Inside);
     }
-    // locations.json couldn't be read: exports stay protected, and only reopening the library helps
-    if app.session.locations_writable().is_err() {
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(crate::i18n::tr(
-                    "The saved locations couldn't be read, so exports leave out every photo's location. Reopen the library once the file can be read.",
-                ))
-                .small()
-                .color(t.text),
-            );
-        });
-    } else if app.session.map.locations.is_incomplete() {
-        // entries were lost from locations.json: every export leaves location out until the list is checked
+    // entries were lost from locations.json: every export leaves location out until the list is checked
+    if app.session.map.locations.is_incomplete() {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
             ui.label(
@@ -883,11 +890,12 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
     if let Some(f) = m.active_folder.filter(|f| app.session.map.locations.folder(*f).is_some()) {
         p["folder"] = json!(f);
     }
-    finish_renames(app, ctx, m);
     match app.run("map.location.add", p) {
         Ok(v) => {
             reveal(app, ctx, v["folder"].as_u64());
             m.active_location = v["id"].as_u64();
+            // one name at a time: a folder's open field is left
+            m.renaming_folder = None;
             m.renaming = m.active_location.map(|id| (id, name));
         }
         Err(e) => app.toast(ctx, e),
@@ -914,11 +922,12 @@ fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, paren
     let n = app.session.map.locations.folders().len() + 1;
     let name = crate::i18n::tr_format!("Folder {n}", n = n);
     let parent = parent.filter(|f| app.session.map.locations.folder(*f).is_some());
-    finish_renames(app, ctx, m);
     match app.run("map.folder.add", json!({"name": name, "parent": parent})) {
         Ok(v) => {
             reveal(app, ctx, parent);
             m.active_folder = v["id"].as_u64();
+            // one name at a time: a location's open field is left
+            m.renaming = None;
             m.renaming_folder = m.active_folder.map(|id| (id, name));
         }
         Err(e) => app.toast(ctx, e),
@@ -928,26 +937,27 @@ fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, paren
 /// What a folder row, its menu or the confirmation asked for.
 fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u64, what: &str, v: Value) {
     let r = match what {
-        // a second click unpicks it (new rows go to the top level again)
+        // a second click lets the folder go: new locations and folders then land at the top level again
         "pick" => {
-            m.active_folder = (m.active_folder != Some(id)).then_some(id);
+            m.active_folder = if m.active_folder == Some(id) { None } else { Some(id) };
             Ok(Value::Null)
         }
         "open" => app.run("map.folder.update", json!({"id": id, "open": v})),
         "select" | "deselect" => select_inside(app, "map.folder.photos", id, what == "select"),
         "rename" if v.is_null() => {
-            // its own field left: it closes; asked for this folder (the menu, F2) while another rename is
-            // open: that one keeps what was typed, and this one opens
-            if m.renaming_folder.as_ref().is_some_and(|(r, _)| *r == id) {
-                m.renaming_folder = None;
-            } else {
-                finish_renames(app, ctx, m);
-                m.renaming_folder = app.session.map.locations.folder(id).map(|f| (id, f.name.clone()));
-            }
+            // asked from the menu or F2, or (when this folder is being renamed) the field left: start / stop.
+            // Another row's open field is dropped for it (one name at a time, and its text isn't kept)
+            m.renaming_folder = match m.renaming_folder.take() {
+                Some((open, _)) if open == id => None,
+                _ => app.session.map.locations.folder(id).map(|f| (id, f.name.clone())),
+            };
+            m.renaming = None;
+            give_back_focus(ctx, Moving::Folder(id), false);
             Ok(Value::Null)
         }
         "rename" => {
             m.renaming_folder = None;
+            give_back_focus(ctx, Moving::Folder(id), false);
             app.run("map.folder.update", json!({"id": id, "name": v}))
         }
         "delete" => {
@@ -1001,22 +1011,27 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
                 m.fitted = true;
             }
             m.active_location = Some(id);
+            // a location at the top level was picked: new ones go there too, not into the folder picked before
+            if app.session.map.locations.get(id).is_some_and(|l| l.folder.is_none()) {
+                m.active_folder = None;
+            }
             Ok(Value::Null)
         }
         "select" | "deselect" => select_inside(app, "map.location.photos", id, what == "select"),
         "rename" if v.is_null() => {
-            // its own field left: it closes; asked for this location (the menu, F2) while another rename is
-            // open: that one keeps what was typed, and this one opens
-            if m.renaming.as_ref().is_some_and(|(r, _)| *r == id) {
-                m.renaming = None;
-            } else {
-                finish_renames(app, ctx, m);
-                m.renaming = app.session.map.locations.get(id).map(|l| (id, l.name.clone()));
-            }
+            // asked from the menu or F2, or (when this location is being renamed) the field left: start / stop.
+            // Another row's open field is dropped for it (one name at a time, and its text isn't kept)
+            m.renaming = match m.renaming.take() {
+                Some((open, _)) if open == id => None,
+                _ => app.session.map.locations.get(id).map(|l| (id, l.name.clone())),
+            };
+            m.renaming_folder = None;
+            give_back_focus(ctx, Moving::Location(id), false);
             Ok(Value::Null)
         }
         "rename" => {
             m.renaming = None;
+            give_back_focus(ctx, Moving::Location(id), false);
             app.run("map.location.update", json!({"id": id, "name": v}))
         }
         "radius" => {
@@ -1030,32 +1045,33 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
         // refuses what is out of range, and the editor stays open to correct it
         "setRadius" => {
             let raw = v.as_str().unwrap_or_default().trim();
-            let typed = raw.replace(',', ".");
             let unit = unit_of(&m.radius_unit);
-            // unedited: the radius is kept as it is now (its shown decimals may have rounded it, and it
-            // may have changed since the editor opened); a number typed is read in the unit picked
-            if !m.radius_typed {
+            let typed = raw.replace(',', ".");
+            if !m.radius_typed && app.session.map.locations.get(id).is_some() {
+                // nothing typed: the radius is kept as it is, whatever the text says (its shown decimals may
+                // have rounded it, and it may have changed since the editor opened); a number typed is read
+                // in the unit picked, even one that matches the rounded display
                 m.editing_radius = None;
-                ctx.data_mut(|d| d.insert_temp(refocus_key(), Moving::Location(id)));
-                return;
-            }
-            match typed.parse::<f64>().ok().filter(|r| r.is_finite()) {
-                // "1,500": a thousands separator or a decimal comma? Not guessed (a private location's
-                // circle would shrink a thousandfold)
-                _ if thousands_like(raw) => {
-                    Err(crate::i18n::tr("Type the radius without a thousands separator (1500, or 1.5 for a decimal)").to_string())
-                }
-                None => Err(crate::i18n::tr("The radius is a number").to_string()),
-                Some(r) => {
-                    let metres = r * metres_per(unit);
-                    // a value too large for the metres overflows to infinity: refused here, not sent as null
-                    if metres.is_finite() {
-                        app.run("map.location.update", json!({"id": id, "radius": metres})).inspect(|_| {
-                            m.editing_radius = None;
-                            ctx.data_mut(|d| d.insert_temp(refocus_key(), Moving::Location(id)));
-                        })
-                    } else {
-                        Err(crate::i18n::tr("The radius is out of range").to_string())
+                give_back_focus(ctx, Moving::Location(id), true);
+                Ok(Value::Null)
+            } else if comma_is_ambiguous(raw) {
+                // "1,500" could be 1.5 or 1500: refused, not guessed (a private location's circle would
+                // shrink a thousandfold)
+                Err(crate::i18n::tr("Write the radius with a decimal point and no thousands separator").to_string())
+            } else {
+                match typed.parse::<f64>().ok().filter(|r| r.is_finite()) {
+                    None => Err(crate::i18n::tr("The radius is a number").to_string()),
+                    Some(r) => {
+                        let metres = r * metres_per(unit);
+                        // a value too large for the metres overflows to infinity: refused here, not sent as null
+                        if metres.is_finite() {
+                            app.run("map.location.update", json!({"id": id, "radius": metres})).inspect(|_| {
+                                m.editing_radius = None;
+                                give_back_focus(ctx, Moving::Location(id), true);
+                            })
+                        } else {
+                            Err(crate::i18n::tr("The radius is out of range").to_string())
+                        }
                     }
                 }
             }
@@ -1124,6 +1140,77 @@ mod tests {
         assert!(all.contains(&1) && all.contains(&2));
         let some = folders_all_selected(&locations, &folders, &held, &HashSet::from([7, 8]));
         assert!(!some.contains(&1) && !some.contains(&2));
+    }
+
+    /// A saved location, two folders' worth of rows and a context to run `act` on.
+    fn app_with_rows() -> (LightcraftApp, egui::Context, u64, u64, u64) {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let mut add = |name: &str| {
+            app.run("map.location.add", json!({"name": name, "lat": 10.0, "lon": 10.0, "radius": 1500})).unwrap()["id"].as_u64().unwrap()
+        };
+        let (a, b) = (add("Aaa"), add("Bbb"));
+        let folder = app.run("map.folder.add", json!({"name": "Europe"})).unwrap()["id"].as_u64().unwrap();
+        (app, egui::Context::default(), a, b, folder)
+    }
+
+    fn act_on(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u64, what: &str, v: Value) {
+        let (mut center, mut zoom) = (LatLon { lat: 0.0, lon: 0.0 }, 5.0);
+        act(app, ctx, m, (&mut center, &mut zoom), id, what, v);
+    }
+
+    /// Given a location being renamed, When Rename… is asked for another row, Then that row's field opens
+    /// (the first one's text is dropped); asked again for the same row it closes; and a folder's rename and a
+    /// location's are never open together.
+    #[test]
+    fn a_rename_asked_for_another_row_opens_it_and_only_one_field_is_open() {
+        let (mut app, ctx, a, b, folder) = app_with_rows();
+        let mut m = MapUi::default();
+        act_on(&mut app, &ctx, &mut m, a, "rename", Value::Null);
+        m.renaming.as_mut().unwrap().1 = "typed".into();
+        act_on(&mut app, &ctx, &mut m, b, "rename", Value::Null);
+        assert_eq!(m.renaming.as_ref().map(|r| r.0), Some(b), "the other row's field opened");
+        act_on(&mut app, &ctx, &mut m, b, "rename", Value::Null);
+        assert!(m.renaming.is_none(), "asked again for the same row: closed");
+        act_on(&mut app, &ctx, &mut m, a, "rename", Value::Null);
+        act_folder(&mut app, &ctx, &mut m, folder, "rename", Value::Null);
+        assert!(m.renaming.is_none() && m.renaming_folder.is_some(), "a folder's rename took the location's place");
+        act_on(&mut app, &ctx, &mut m, a, "rename", Value::Null);
+        assert!(m.renaming.is_some() && m.renaming_folder.is_none(), "and the other way round");
+    }
+
+    /// Given Edit Radius… open and nothing typed, When the radius changed meanwhile and Apply is pressed, Then the
+    /// new radius stays; a number typed that could be read two ways ("1,500") is refused.
+    #[test]
+    fn edit_radius_unedited_keeps_a_radius_changed_meanwhile_and_refuses_an_ambiguous_comma() {
+        let (mut app, ctx, a, _, _) = app_with_rows();
+        let mut m = MapUi::default();
+        let radius = |app: &LightcraftApp| app.session.map.locations.get(a).unwrap().radius;
+        act_on(&mut app, &ctx, &mut m, a, "radius", Value::Null);
+        app.run("map.location.update", json!({"id": a, "radius": 3000})).unwrap();
+        act_on(&mut app, &ctx, &mut m, a, "setRadius", json!("1.5"));
+        assert_eq!(radius(&app), 3000.0, "the draft wasn't typed: the radius as it is now");
+        assert!(m.editing_radius.is_none(), "closed");
+        act_on(&mut app, &ctx, &mut m, a, "radius", Value::Null);
+        m.radius_typed = true;
+        act_on(&mut app, &ctx, &mut m, a, "setRadius", json!("1,500"));
+        assert_eq!(radius(&app), 3000.0, "1,500 km isn't guessed");
+        assert!(m.editing_radius.is_some(), "the editor stays open to correct it");
+        act_on(&mut app, &ctx, &mut m, a, "setRadius", json!("1,5"));
+        assert_eq!(radius(&app), 1500.0, "a decimal comma is read as a point");
+    }
+
+    /// Given a folder picked, When it is clicked again, Then it is let go; picking a top-level location lets go too.
+    #[test]
+    fn a_picked_folder_can_be_unpicked() {
+        let (mut app, ctx, a, _, folder) = app_with_rows();
+        let mut m = MapUi::default();
+        act_folder(&mut app, &ctx, &mut m, folder, "pick", Value::Null);
+        assert_eq!(m.active_folder, Some(folder));
+        act_folder(&mut app, &ctx, &mut m, folder, "pick", Value::Null);
+        assert_eq!(m.active_folder, None, "a second click");
+        act_folder(&mut app, &ctx, &mut m, folder, "pick", Value::Null);
+        act_on(&mut app, &ctx, &mut m, a, "goto", Value::Null);
+        assert_eq!(m.active_folder, None, "a location at the top level was picked");
     }
 
     /// A screen reader tells the rows' checkboxes apart by the folder or location they select.

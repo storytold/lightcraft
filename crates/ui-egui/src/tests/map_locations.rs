@@ -657,8 +657,8 @@ fn photos_let_go_over_a_scrolled_out_location_row_are_not_placed() {
 }
 
 /// Given location A being renamed (text typed), When Rename… is chosen on location B, Then B's
-/// rename opens and A keeps what was typed; choosing a folder's Rename… then closes B's the same way:
-/// one rename field at a time, each kind with its own field.
+/// rename opens and A's is left as a field left is (its name unchanged); choosing a folder's Rename…
+/// then closes B's the same way: one rename field at a time, each kind with its own field.
 #[test]
 fn rename_on_another_row_keeps_the_open_one_and_opens_the_new_one() {
     let (mut h, _) = demo([1200.0, 1000.0]);
@@ -675,7 +675,7 @@ fn rename_on_another_row_keeps_the_open_one_and_opens_the_new_one() {
     let item = at(&h, "map:location:menu:rename");
     click(&mut h, item, egui::PointerButton::Primary);
     assert_eq!(h.app.ui.map.renaming.as_ref().map(|(id, _)| *id), Some(b), "B's rename opened");
-    assert_eq!(location(&mut h, a)["name"], "Typed", "A kept what was typed");
+    assert_eq!(location(&mut h, a)["name"], "Aaa", "A's rename was left: its name is unchanged");
     let row = at(&h, &format!("map:folder:{trips}"));
     click(&mut h, row, egui::PointerButton::Secondary);
     let item = at(&h, "map:folder:menu:rename");

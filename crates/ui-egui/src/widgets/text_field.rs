@@ -31,7 +31,8 @@ pub struct TextFieldResponse {
     pub ending: Option<Ending>,
     /// An edit is under way: the field has the focus.
     pub editing: bool,
-    /// Tab (or Shift+Tab) moved the focus out of the field this pass (an [`Ending::Away`]).
+    /// Set on the frame the focus left the field by Tab or Shift+Tab (its [`Ending::Away`]), as the
+    /// field itself saw it, so the caller needn't read the key from the frame's input.
     pub left_by_tab: bool,
 }
 
@@ -272,6 +273,7 @@ impl<'a> TextField<'a> {
             }
         });
         register_field(ui, widget, &shown.response, record.as_deref());
+        let left_by_tab = real && shown.left_by_tab.is_some();
         let committed = shown.events.iter().any(|event| matches!(event, craft::behavior::EditEvent::Commit { .. }));
         let ending = if !real {
             None
@@ -296,7 +298,6 @@ impl<'a> TextField<'a> {
         if real {
             ui.data_mut(|d| d.insert_temp(id.with("memo"), Memo { editing, pass }));
         }
-        let left_by_tab = real && shown.left_by_tab.is_some();
         TextFieldResponse { response: shown.response, ending, editing, left_by_tab }
     }
 }

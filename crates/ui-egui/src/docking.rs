@@ -900,10 +900,6 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
             crate::state::ViewMode::Map => crate::panels::map::show(app, ui),
         });
     }
-    // the Map view's hover card goes with the view (`map.state` doesn't report it, and it doesn't come back)
-    if app.ui.view != crate::state::ViewMode::Map {
-        app.ui.map.hover_card = None;
-    }
     // no map drawn for two frames: the tile service stops fetching (only what is in view)
     crate::panels::map::tiles::end_frame(&app.session, ui.ctx());
 
