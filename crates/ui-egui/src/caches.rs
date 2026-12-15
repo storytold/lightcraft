@@ -71,6 +71,10 @@ const READS_META: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRE
 const READS_KEYWORDS: lightcraft_catalog::Aspects =
     lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::KEYWORDS).with(lightcraft_catalog::Aspects::KEYWORD_LIST);
 
+/// The filter bar's pickers: the cameras and lenses photos carry (metadata besides their keywords), and the keywords
+/// with the keyword list's own.
+const READS_FILTER_VALUES: lightcraft_catalog::Aspects = READS_META.with(READS_KEYWORDS);
+
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
 const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
@@ -292,7 +296,7 @@ impl Caches {
     /// Cameras, lenses and keywords in the library (filter bar pickers).
     pub fn filter_values(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<FilterValues> {
         match &mut self.filter_values {
-            Some((r, v)) if still_right(cat, *r, READS_KEYWORDS) => {
+            Some((r, v)) if still_right(cat, *r, READS_FILTER_VALUES) => {
                 *r = cat.revision;
                 v.clone()
             }
@@ -692,6 +696,26 @@ mod cache_tests {
         cat.apply(Op::SetKeyword { path: "Italy".into(), info: Some(Default::default()) }).unwrap();
         assert_eq!(c.keyword_chips(&cat, &selection)[0].path, "Rome", "spelled as the keyword list spells it");
         assert!(c.completions(&cat, &[], "Italy").create.is_none(), "a listed keyword is not offered to be created");
+    }
+
+    /// The filter bar's camera and lens pickers read photo metadata besides the keywords: a metadata edit that
+    /// leaves the keywords as they were (`Aspects::META` without `Aspects::KEYWORDS`) still changes them.
+    #[test]
+    fn metadata_edits_that_keep_the_keywords_redo_the_filter_values() {
+        let mut cat = Catalog::default();
+        let mut c = super::Caches::default();
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "p1.jpg", "JPEG", 60, 40, "2026-01-01T00:00:00");
+        p.meta.keywords = vec!["rome".into()];
+        p.meta.camera = "Old Camera".into();
+        let meta = p.meta.clone();
+        cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert!(c.filter_values(&cat).cameras.contains(&"Old Camera".to_string()));
+        let renamed = lightcraft_catalog::Meta { camera: "New Camera".into(), lens: "New Lens".into(), ..meta };
+        cat.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(renamed) }).unwrap();
+        let values = c.filter_values(&cat);
+        assert!(values.cameras.contains(&"New Camera".to_string()), "{:?}", values.cameras);
+        assert!(!values.cameras.contains(&"Old Camera".to_string()), "{:?}", values.cameras);
+        assert!(values.lenses.contains(&"New Lens".to_string()), "{:?}", values.lenses);
     }
 
     /// Smart-album counts: unchanged frames reuse them; metadata and rule changes and (for
