@@ -425,7 +425,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     }
                 }
                 if let Some(preset) = &opts.preset {
-                    let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, &p.meta.camera);
+                    let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
                     let (d, preset_kept) =
                         crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
                     kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, preset_kept);

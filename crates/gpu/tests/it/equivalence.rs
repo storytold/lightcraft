@@ -1689,16 +1689,34 @@ fn hdr_float_render_matches() {
     }
     // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
     // headroom above it (`VIG_KEEP`), in each style
-    let mut sdr_only = raw.clone();
-    let plain = lightcraft_pipeline::profiles::Look::new(&DevelopSettings::default(), true);
-    let reg = lightcraft_pipeline::imported::Registration { look: Some(plain), sdr_only: true, ..Default::default() };
-    sdr_only.profiles.set("lut:gpu-test-sdr-only", reg);
+    // (a look that changes the photo, at Amount 100: an empty one, or one at 0 %, isn't in the render at all, and being
+    // made for SDR only then keeps nothing)
+    let mut look_settings = DevelopSettings::default();
+    look_settings.light.contrast = 30.0;
+    let look = lightcraft_pipeline::profiles::Look::new(&look_settings, true);
+    let (mut sdr_only, mut not_sdr_only) = (raw.clone(), raw.clone());
+    let reg = |sdr_only: bool| lightcraft_pipeline::imported::Registration { look: Some(look.clone()), sdr_only, ..Default::default() };
+    sdr_only.profiles.set("lut:gpu-test-sdr-only", reg(true));
+    not_sdr_only.profiles.set("lut:gpu-test-sdr-only", reg(false));
     for style in [VignetteStyle::HighlightPriority, VignetteStyle::PaintOverlay, VignetteStyle::ColorPriority] {
         let mut s = hdr(Process::LATEST);
         s.profile.id = "lut:gpu-test-sdr-only".into();
+        s.profile.amount = 100.0;
         s.vignette.amount = -60.0;
         s.vignette.style = style;
         s.vignette.highlights = 50.0;
+        // the headroom kept (`VIG_KEEP`) shows on the CPU first: a bright vignetted pixel differs from the same look
+        // without the flag, so the comparison below covers that branch
+        let float = |info: &SourceInfo| {
+            let r = render(&src, info, &s, &RenderRequest { depth: lightcraft_pipeline::OutputDepth::F32Hdr, ..req });
+            match r.deep.map(|d| d.samples) {
+                Some(lightcraft_pipeline::DeepSamples::F32(v)) => v,
+                _ => panic!("float samples"),
+            }
+        };
+        let (kept, plain) = (float(&sdr_only), float(&not_sdr_only));
+        let bright_differs = kept.iter().zip(&plain).any(|(a, b)| a.max(*b) > 1.0 && (a - b).abs() > 1e-3);
+        assert!(bright_differs, "{style:?}: being made for SDR only keeps the vignetted headroom");
         check_hdr(&format!("HDR SDR-only vignette {style:?}"), &src, &sdr_only, &s, &req, true);
     }
     // Apple ProRAW: Lightroom's chain with the highlights lifted past white

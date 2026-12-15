@@ -52,3 +52,27 @@ fn an_updated_profile_is_not_already_imported() {
     assert_ne!(told[0], same[0], "a new version is said apart: {told:?}");
     assert!(told[0].contains("Updated 1 profile"), "{told:?}");
 }
+
+/// One row per profile across both halves of Import Presets: a later version from the preset half (`updated`) is the
+/// one said, as imported when the profile half imported it new; an unchanged duplicate is said once; a profile only the
+/// preset half brings is added. Before, every profile the profile half had announced was dropped from the preset
+/// half's rows, so a later version's camera restriction was never said.
+#[test]
+fn a_later_version_from_the_preset_half_is_the_one_said() {
+    let mut rows = vec![json!({"id": "lut:a"}), json!({"id": "lut:b", "existing": true})];
+    super::merge_profile_rows(
+        &mut rows,
+        &[
+            json!({"id": "lut:a", "existing": true, "updated": true, "cameraModel": "Test Cam X1"}),
+            json!({"id": "lut:b", "existing": true}),
+            json!({"id": "lut:c"}),
+        ],
+    );
+    assert_eq!(rows, [json!({"id": "lut:a", "cameraModel": "Test Cam X1"}), json!({"id": "lut:b", "existing": true}), json!({"id": "lut:c"})]);
+    // a profile the import so far found already imported, then changed by the later file: updated
+    let mut rows = vec![json!({"id": "lut:a", "existing": true})];
+    super::merge_profile_rows(&mut rows, &[json!({"id": "lut:a", "existing": true, "updated": true})]);
+    assert_eq!(rows, [json!({"id": "lut:a", "existing": true, "updated": true})]);
+    let told = parts(&rows).join(" | ");
+    assert!(told.contains("Updated 1 profile") && !told.contains("already"), "{told}");
+}

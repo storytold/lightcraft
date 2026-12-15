@@ -219,3 +219,30 @@ fn a_profile_file_left_out_is_said() {
     assert!(t.contains("1 failed"), "{t}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Import Presets with a pack's zip and a newer file of one of its profiles (the same UUID, now made for one camera):
+/// the zip goes to both halves, the file to the preset half alone, whose batch keeps the newer version. The toast says
+/// the profile once, with what the newer version says (its camera). Before, the preset half's row was dropped as
+/// already announced by the profile half, and the camera restriction was never said.
+#[test]
+fn a_newer_file_of_a_zipped_profile_is_said_once_with_its_notes() {
+    let dir = temp_dir("newerfile");
+    let zip = dir.join("pack.zip");
+    std::fs::write(&zip, zip_of("Pack/versioned.xmp", &look_file("Versioned", "CCCC0003"))).unwrap();
+    let newer = dir.join("versioned.xmp");
+    std::fs::write(
+        &newer,
+        look_file("Versioned", "CCCC0003").replace(r#"crs:HasSettings"#, r#"crs:CameraModelRestriction="Test Cam X1" crs:HasSettings"#),
+    )
+    .unwrap();
+    let mut h = app();
+    let r = import(&mut h, &[&zip, &newer]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("Imported 1 profile"), "{t}");
+    assert!(t.contains("Test Cam X1"), "the newer version's camera is said: {t}");
+    assert_eq!(t.matches("profile").count(), 1, "one sentence for the profile: {t}");
+    let p = h.app.session.lut_profiles.iter().find(|p| p.name == "Versioned").unwrap();
+    assert_eq!(p.camera_model(), Some("Test Cam X1"), "the newer version is the one kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}

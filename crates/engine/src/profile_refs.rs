@@ -91,18 +91,23 @@ fn other_app_builtin(name: &str) -> bool {
 }
 
 /// Resolve `look` (a `profile.look` value) against the imported profiles: the profile with its
-/// UUID first (a same-named profile of another pack doesn't take its place), then by name, the
-/// group breaking ties.
+/// UUID first (a same-named profile of another pack doesn't take its place, and a renamed one is
+/// still found), then by name, the group breaking ties, among the profiles that don't have
+/// another UUID than the reference names (by name only where one of the two has none).
 pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
     let name = norm(look.get("name").and_then(Value::as_str).unwrap_or_default());
     let group = look.get("group").and_then(Value::as_str).map(norm);
-    if let Some(uuid) = look.get("uuid").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty())
+    let uuid = look.get("uuid").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty());
+    if let Some(uuid) = uuid
         && let Some(p) = luts.iter().find(|p| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && l.uuid.eq_ignore_ascii_case(uuid)))
     {
         return Resolved::Imported(p.id.clone());
     }
     if !name.is_empty() {
-        let same_name: Vec<&LutProfile> = luts.iter().filter(|p| norm(&p.name) == name).collect();
+        // by name only where one side has no UUID: a profile with another UUID is another profile, whatever its name
+        let other_uuid =
+            |p: &LutProfile| uuid.is_some_and(|u| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && !l.uuid.eq_ignore_ascii_case(u)));
+        let same_name: Vec<&LutProfile> = luts.iter().filter(|p| norm(&p.name) == name && !other_uuid(p)).collect();
         let pick = same_name.iter().find(|p| group.as_deref() == Some(norm(&p.group).as_str())).or(same_name.first());
         if let Some(p) = pick {
             return Resolved::Imported(p.id.clone());
@@ -214,6 +219,29 @@ mod tests {
         assert_eq!(s["profile"]["amount"], json!(100.0));
         assert_eq!(report(&s["profile"]["look"], &r, &[fixed]).as_deref(), Some("Profile “Fixed” (its colour table isn't supported yet)"));
         assert_eq!(report(&s["profile"]["look"], &Resolved::Imported("lut:a".into()), &luts), None, "a .cube profile has nothing to say");
+    }
+
+    /// A reference naming UUID A never binds by name and group to a profile with another UUID B (another profile that
+    /// happens to share its name): it isn't imported. The UUID still wins over a rename, and name and group still
+    /// decide where one side has no UUID. Before, the name fallback took B and applying the preset selected it.
+    #[test]
+    fn a_reference_never_binds_by_name_to_a_profile_with_another_uuid() {
+        let luts = [look_profile("lut:b", "mb1 profile", "Pack A", "bbbb")];
+        let other = json!({"name": "mb1 profile", "group": "Pack A", "uuid": "AAAA", "amount": 100.0});
+        assert_eq!(resolve(&other, &luts), Resolved::NotImported);
+        let mut s = json!({"profile": {"look": other}});
+        assert_eq!(apply(&mut s, &luts).map(|r| r.0), Some(Resolved::NotImported));
+        assert!(s["profile"].get("id").is_none(), "{s}");
+        // its own UUID, after a rename
+        let renamed = json!({"name": "an old name", "group": "Old Pack", "uuid": "BBBB"});
+        assert_eq!(resolve(&renamed, &luts), Resolved::Imported("lut:b".into()));
+        // no UUID on one side: by name and group
+        assert_eq!(resolve(&json!({"name": "mb1 profile", "group": "Pack A"}), &luts), Resolved::Imported("lut:b".into()));
+        let plain = [look_profile("lut:p", "mb1 profile", "Pack A", "")];
+        assert_eq!(resolve(&other, &plain), Resolved::Imported("lut:p".into()));
+        // among namesakes, the one with another UUID is passed over for one without
+        let both = [look_profile("lut:b", "mb1 profile", "Pack A", "bbbb"), look_profile("lut:p", "mb1 profile", "Pack B", "")];
+        assert_eq!(resolve(&other, &both), Resolved::Imported("lut:p".into()));
     }
 
     #[test]

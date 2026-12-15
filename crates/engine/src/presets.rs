@@ -6,6 +6,7 @@ use std::path::Path;
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{DevelopSettings, Preset, Profile};
+use lightcraft_pipeline::imported::PhotoCamera;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -264,7 +265,7 @@ impl Session {
         // the photo's source is read only for a preset that needs it (one white balance number):
         // the panel asks for every visible row on every frame
         let info = if crate::cmd::wb_partial_names_one_field(&preset.settings) { self.source_info(id) } else { Default::default() };
-        let fits = |profile: &str| profile_fits(&self.lut_profiles, profile, &photo.meta.camera);
+        let fits = |profile: &str| profile_fits(&self.lut_profiles, profile, photo_camera(&photo.meta));
         Some(apply_preset_to_photo(preset, &current, original.as_ref(), amount, &info, &fits))
     }
 
@@ -679,7 +680,7 @@ impl Session {
     /// ([`Self::offered_profiles`], [`Self::offered_shortcuts`]), `develop.profile` and the edits that carry a profile
     /// to other photos (Auto Sync, Sync and Paste Settings, [`Self::carried_onto`]) go by.
     pub fn profile_fits_photo(&self, id: &str, photo: lightcraft_catalog::PhotoId) -> bool {
-        let camera = self.catalog.photo(photo).map(|p| p.meta.camera.as_str()).unwrap_or_default();
+        let camera = self.catalog.photo(photo).map(|p| photo_camera(&p.meta)).unwrap_or_default();
         profile_fits(&self.lut_profiles, id, camera)
     }
 
@@ -697,7 +698,7 @@ impl Session {
         current: &DevelopSettings,
         partial: &Value,
     ) -> DevelopSettings {
-        let camera = self.catalog.photo(photo).map(|p| p.meta.camera.as_str()).unwrap_or_default();
+        let camera = self.catalog.photo(photo).map(|p| photo_camera(&p.meta)).unwrap_or_default();
         let asked = lightcraft_develop::apply_partial(current, partial, 1.0);
         if !profile_left_out(partial, source, &|id| profile_fits(&self.lut_profiles, id, camera)) {
             return asked;
@@ -849,7 +850,9 @@ pub fn apply_preset_to_photo(
 /// `fitted` the group it has after. Counted only when the edit would have changed the profile and the photo ends with
 /// its own. The one rule every `keptOwnProfile` report goes by (commands, sidecar reads, file and catalogue imports).
 pub fn kept_own_profile(own: &Profile, asked: &Profile, fitted: &Profile) -> bool {
-    asked != own && fitted == own
+    // (the profile and its Amount: the raw's own local tone mapping is carried whatever the profile)
+    let choice = |p: &Profile| (p.id.clone(), p.amount);
+    choice(asked) != choice(own) && choice(fitted) == choice(own)
 }
 
 /// The camera rule where settings are written for a photo from `camera` whose profile group is `own`: `next` keeps
@@ -857,11 +860,18 @@ pub fn kept_own_profile(own: &Profile, asked: &Profile, fitted: &Profile) -> boo
 /// own. Returns whether it did ([`kept_own_profile`]). [`crate::sidecar::merge_into`] and [`Session::develop_op`] (the
 /// commit of every edit) apply it, so no edit puts a profile on a photo that renders without it (a photo whose own profile
 /// stopped fitting, imported again for another camera, keeps it: an edit doesn't take the photo's choice away).
-pub fn fit_profile(luts: &[crate::cmd::lut_profiles::LutProfile], camera: &str, own: &Profile, next: &mut DevelopSettings) -> bool {
+pub fn fit_profile<'a>(
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    camera: impl Into<PhotoCamera<'a>>,
+    own: &Profile,
+    next: &mut DevelopSettings,
+) -> bool {
     if next.profile.id == own.id || profile_fits(luts, &next.profile.id, camera) {
         return false;
     }
     let asked = std::mem::replace(&mut next.profile, own.clone());
+    // (the profile and its Amount stay the photo's own; the raw's own local tone mapping is the edit's)
+    next.profile.camera_local_tone = asked.camera_local_tone;
     kept_own_profile(own, &asked, &next.profile)
 }
 
@@ -878,15 +888,29 @@ pub fn still_kept(kept: bool, before: &Profile, after: &Profile, step_kept: bool
 /// [`Session::carried_onto`] and [`apply_preset_to_photo`] go by: what decides is the profile carried, not whether
 /// the target's own profile id would change, so an Amount carried alone never moves a profile the photo kept.
 pub fn profile_left_out(partial: &Value, source: Option<&str>, fits: &dyn Fn(&str) -> bool) -> bool {
-    let Some(group) = partial.get("profile") else { return false };
+    // (a profile group that carries neither the profile nor its Amount, the raw's own local tone mapping alone, carries
+    // nothing the camera rule is about)
+    let Some(group) = partial.get("profile").filter(|g| PROFILE_CHOICE.iter().any(|k| g.get(k).is_some())) else { return false };
     group.get("id").and_then(Value::as_str).or(source).is_some_and(|id| !fits(id))
 }
 
-/// `partial` without its profile group.
+/// What of a profile group names the profile and its strength: what the camera rule leaves out ([`without_profile`]).
+const PROFILE_CHOICE: [&str; 3] = ["id", "amount", "look"];
+
+/// `partial` without the profile it carries: its profile group's choice of profile and Amount ([`PROFILE_CHOICE`]).
+/// The rest of the group (the raw's own local tone mapping, `camera_local_tone`) is not the profile's and is carried
+/// as it is; a group left with nothing is dropped.
 fn without_profile(partial: &Value) -> Value {
     let mut out = partial.clone();
     if let Some(o) = out.as_object_mut() {
-        o.remove("profile");
+        if let Some(g) = o.get_mut("profile").and_then(Value::as_object_mut) {
+            for k in PROFILE_CHOICE {
+                g.remove(k);
+            }
+        }
+        if o.get("profile").is_some_and(|g| g.as_object().is_none_or(serde_json::Map::is_empty)) {
+            o.remove("profile");
+        }
     }
     out
 }
@@ -894,8 +918,14 @@ fn without_profile(partial: &Value) -> Value {
 /// Whether profile `id` can go on a photo from camera `camera`, among the imported profiles `luts`: every profile but
 /// an imported one made for another camera ([`crate::cmd::lut_profiles::LutProfile::fits_camera`]). The one rule
 /// [`Session::profile_fits_photo`] and [`apply_preset_to_photo`]'s callers go by.
-pub fn profile_fits(luts: &[crate::cmd::lut_profiles::LutProfile], id: &str, camera: &str) -> bool {
+pub fn profile_fits<'a>(luts: &[crate::cmd::lut_profiles::LutProfile], id: &str, camera: impl Into<PhotoCamera<'a>>) -> bool {
+    let camera = camera.into();
     luts.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(camera))
+}
+
+/// The camera of a photo whose metadata is `m`, as the camera rule compares it ([`PhotoCamera`]: its maker and model).
+pub fn photo_camera(m: &lightcraft_catalog::Meta) -> PhotoCamera<'_> {
+    PhotoCamera::new(&m.make, &m.camera)
 }
 
 #[cfg(test)]

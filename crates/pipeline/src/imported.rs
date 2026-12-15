@@ -104,9 +104,37 @@ impl ImportedProfile {
         (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0) || self.look.as_ref().is_some_and(|l| l.applies_at(amount))
     }
 
-    /// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use it.
-    pub fn fits_camera(&self, camera: &str) -> bool {
+    /// Whether a photo from camera `camera` (its maker and model, as the catalog has them) may use it.
+    pub fn fits_camera<'a>(&self, camera: impl Into<PhotoCamera<'a>>) -> bool {
+        let camera = camera.into();
         self.camera.as_deref().is_none_or(|want| camera_matches(want, camera))
+    }
+}
+
+/// A photo's camera as the catalog has it: `camera` (maker and model together) and `make` (the maker alone, Exif
+/// `Make`; empty when not recorded: then the first word of `camera` is taken for it, as the catalog does for photos
+/// added before it was kept). A plain `&str` is a camera without its maker recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhotoCamera<'a> {
+    pub make: &'a str,
+    pub camera: &'a str,
+}
+
+impl<'a> PhotoCamera<'a> {
+    pub fn new(make: &'a str, camera: &'a str) -> PhotoCamera<'a> {
+        PhotoCamera { make, camera }
+    }
+}
+
+impl<'a> From<&'a str> for PhotoCamera<'a> {
+    fn from(camera: &'a str) -> PhotoCamera<'a> {
+        PhotoCamera { make: "", camera }
+    }
+}
+
+impl<'a> From<&'a String> for PhotoCamera<'a> {
+    fn from(camera: &'a String) -> PhotoCamera<'a> {
+        PhotoCamera { make: "", camera }
     }
 }
 
@@ -115,20 +143,28 @@ fn norm_camera(s: &str) -> String {
     s.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ")
 }
 
-/// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use a profile made for the
+/// Whether a photo from camera `camera` (its maker and model, as the catalog has them) may use a profile made for the
 /// camera `want` names (a profile's `crs:CameraModelRestriction`: a model, with or without its maker): it is that
-/// camera (case, spacing and the maker on one side only don't count), or the photo's camera isn't recorded. The rule
-/// is that a profile made for another camera never applies, and a camera that isn't known is not another camera: a
-/// photo without one (an offline catalogue record, a file whose metadata has no camera) keeps and renders the
-/// profile it names, and is offered it, rather than losing it.
-pub fn camera_matches(want: &str, camera: &str) -> bool {
-    let (want, camera) = (norm_camera(want), norm_camera(camera));
+/// camera (case, spacing and the maker on one side only don't count), or the photo's camera isn't recorded. A
+/// restriction without the maker is the photo's model exactly, never the end of it ("S1" is not the "Testmaker Mini
+/// S1": its model is "Mini S1"); the maker is the photo's recorded one ([`PhotoCamera::make`]). The rule is that a
+/// profile made for another camera never applies, and a camera that isn't known is not another camera: a photo
+/// without one (an offline catalogue record, a file whose metadata has no camera) keeps and renders the profile it
+/// names, and is offered it, rather than losing it.
+pub fn camera_matches<'a>(want: &str, camera: impl Into<PhotoCamera<'a>>) -> bool {
+    let photo = camera.into();
+    let (want, camera, make) = (norm_camera(want), norm_camera(photo.camera), norm_camera(photo.make));
     if want.is_empty() || camera.is_empty() {
         return true;
     }
+    // the photo's model: its camera without the maker (the recorded one, else the first word)
+    let model = match camera.strip_prefix(&make).and_then(|m| m.strip_prefix(' ')).filter(|_| !make.is_empty()) {
+        Some(m) => m,
+        None => camera.split_once(' ').map_or(camera.as_str(), |(_, m)| m),
+    };
     // (a catalog name without the maker matches a restriction with it only when it names more than a bare
     // model number: "Synthetic S1" is "Testmaker Synthetic S1", "S1" isn't)
-    !camera.is_empty() && (camera == want || camera.ends_with(&format!(" {want}")) || (camera.contains(' ') && want.ends_with(&format!(" {camera}"))))
+    camera == want || model == want || (camera.contains(' ') && want.ends_with(&format!(" {camera}")))
 }
 
 /// A session's imported profiles by id: what a render can resolve a profile id to. Cloning it is a
@@ -198,7 +234,8 @@ impl ImportedProfiles {
     /// Just profile `id`, when a photo from camera `camera` can use it (empty otherwise): the snapshot of a render job
     /// whose settings can't change and name `id` (a profile browser's variant tile). Looked up, never a pass over the
     /// whole catalogue, so a browser of many tiles over many profiles costs one lookup per tile.
-    pub fn for_profile(&self, id: &str, camera: &str) -> ImportedProfiles {
+    pub fn for_profile<'a>(&self, id: &str, camera: impl Into<PhotoCamera<'a>>) -> ImportedProfiles {
+        let camera = camera.into();
         match self.map.get(id).filter(|p| p.fits_camera(camera)) {
             Some(p) => {
                 let restricted = usize::from(p.camera.is_some());
@@ -210,7 +247,8 @@ impl ImportedProfiles {
 
     /// The profiles a photo from camera `camera` can use: those made for another camera are left
     /// out (a render job's snapshot for that photo).
-    pub fn for_camera(&self, camera: &str) -> ImportedProfiles {
+    pub fn for_camera<'a>(&self, camera: impl Into<PhotoCamera<'a>>) -> ImportedProfiles {
+        let camera = camera.into();
         if self.restricted == 0 || self.map.values().all(|p| p.fits_camera(camera)) {
             return self.clone();
         }
@@ -221,7 +259,8 @@ impl ImportedProfiles {
 
     /// [`Self::fingerprint`] of profile `id` for a photo from camera `camera` (`0` when it is made
     /// for another camera): what [`Self::for_camera`]'s snapshot gives.
-    pub fn fingerprint_for(&self, id: &str, camera: &str) -> u64 {
+    pub fn fingerprint_for<'a>(&self, id: &str, camera: impl Into<PhotoCamera<'a>>) -> u64 {
+        let camera = camera.into();
         self.get(id).filter(|p| p.fits_camera(camera)).map_or(0, |p| p.fingerprint)
     }
 
@@ -404,5 +443,32 @@ mod tests {
         let mut d = ImportedProfiles::default();
         d.set(id, reg(Some("  ")));
         assert_eq!(d, c, "a blank restriction is none");
+    }
+
+    /// A restriction without the maker is the photo's model exactly, never the end of it: "S1" is not the "Testmaker
+    /// Mini S1" (its model is "Mini S1"). The maker is the photo's recorded one (a maker of two words too), else the
+    /// first word of its camera; a restriction with the maker, a catalog name without it and a camera not recorded
+    /// match as before. Before, "S1" matched any camera whose name ended in it.
+    #[test]
+    fn a_model_restriction_is_the_photos_model_exactly() {
+        let mini = PhotoCamera::new("Testmaker", "Testmaker Mini S1");
+        assert!(!camera_matches("S1", mini), "another camera's model ends in it");
+        assert!(!camera_matches("S1", "Testmaker Mini S1"), "the maker not recorded: the first word is");
+        assert!(camera_matches("Mini S1", mini));
+        assert!(camera_matches("mini  s1", mini), "case and spacing don't count");
+        assert!(camera_matches("Testmaker Mini S1", mini));
+        assert!(camera_matches("S1", PhotoCamera::new("Testmaker", "Testmaker S1")));
+        assert!(camera_matches("Synthetic S1", PhotoCamera::new("Testmaker", "Testmaker Synthetic S1")));
+        assert!(camera_matches("IQ4", PhotoCamera::new("Phase One", "Phase One IQ4")), "a maker of two words");
+        assert!(!camera_matches("One IQ4", PhotoCamera::new("Phase One", "Phase One IQ4")));
+        assert!(camera_matches("Testmaker Synthetic S1", "Synthetic S1"), "a restriction naming the maker, a catalog without it");
+        assert!(camera_matches("S1", PhotoCamera::new("", "")), "a camera not recorded");
+        // the catalogue's snapshot for a photo goes by the same rule
+        let id = "lut:test-model-exact";
+        let mut c = ImportedProfiles::default();
+        c.set(id, Registration { look: Some(look(10.0)), camera: Some("S1".into()), ..Default::default() });
+        assert!(c.for_camera(mini).get(id).is_none());
+        assert_eq!(c.fingerprint_for(id, mini), 0);
+        assert!(c.for_camera(PhotoCamera::new("Testmaker", "Testmaker S1")).get(id).is_some());
     }
 }

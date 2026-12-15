@@ -2658,6 +2658,44 @@ struct ImportNews {
     /// The profile half's `not imported` rows (among `problems`): the preset half reading the same zip or folder
     /// reports them again, and they are said once.
     refused: Vec<String>,
+    /// The profiles imported (one row per profile id, both halves': [`merge_profile_rows`]), said once both halves have
+    /// run ([`say_profiles`]).
+    profile_rows: Vec<Value>,
+    /// Where in `parts` what is said of them goes: where the profile half, which runs first, left off.
+    profile_at: Option<usize>,
+}
+
+/// Merge the preset half's profile rows (`later`) into those of the import so far (`rows`): one row per profile id. A
+/// profile already said is said again only when the later file changed it (`updated`): that version is the one said
+/// (its camera, its colour table), as imported when the import so far imported it new. An unchanged duplicate (a zip
+/// handed to both halves) is said once.
+fn merge_profile_rows(rows: &mut Vec<Value>, later: &[Value]) {
+    for r in later {
+        let at = r["id"].as_str().and_then(|id| rows.iter().position(|x| x["id"].as_str() == Some(id)));
+        match at.and_then(|i| rows.get_mut(i)) {
+            Some(slot) if r["updated"] == true => {
+                let mut merged = r.clone();
+                if slot["existing"] != true
+                    && let Some(o) = merged.as_object_mut()
+                {
+                    o.remove("existing");
+                    o.remove("updated");
+                }
+                *slot = merged;
+            }
+            Some(_) => {}
+            None => rows.push(r.clone()),
+        }
+    }
+}
+
+/// Say what the import did with its profiles ([`ImportNews::profile_rows`]), once.
+fn say_profiles(news: &mut ImportNews) {
+    let rows = std::mem::take(&mut news.profile_rows);
+    let mut said = ImportNews::default();
+    profile_news(&rows, &mut said);
+    let at = news.profile_at.take().unwrap_or(news.parts.len()).min(news.parts.len());
+    news.parts.splice(at..at, said.parts);
 }
 
 /// `name: reason` for each row of a `skipped` list (`profile.import`'s, `preset.import`'s `lookProfilesSkipped`) whose
@@ -2754,7 +2792,9 @@ pub(crate) fn profile_row_note(r: &Value) -> Option<String> {
 fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut ImportNews) -> Value {
     match app.session.execute("profile.import", &json!({"paths": lut_paths})) {
         Ok(v) => {
-            profile_news(v["imported"].as_array().map_or(&[], Vec::as_slice), news);
+            // (said once the preset half has run: it may bring a later version of one of them)
+            news.profile_at = Some(news.parts.len());
+            merge_profile_rows(&mut news.profile_rows, v["imported"].as_array().map_or(&[], Vec::as_slice));
             news.problems.extend(failed_files(&v));
             // a file left out (`not imported`) is not imported: said with the failures, never passed over
             news.refused = refused_files(&v["skipped"]).collect();
@@ -2806,10 +2846,11 @@ fn presets_sentence(v: &Value, profile_news: bool) -> Option<String> {
     Some(msg + &not_carried_over(v))
 }
 
-/// Import the preset files; adds to what `news` reports.
-/// (`announced`: the ids of profiles this import already reported, from the profile half: not reported twice.)
-fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], announced: &[&str], news: &mut ImportNews) -> Result<Value, String> {
+/// Import the preset files; adds to what `news` reports, and says what the import did with its profiles (both
+/// halves', one row per profile).
+fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: &mut ImportNews) -> Result<Value, String> {
     if preset_paths.is_empty() {
+        say_profiles(news);
         return Ok(json!({"imported": [], "failed": [], "skipped": 0}));
     }
     let r = app.session.execute("preset.import", &json!({"paths": preset_paths})).map_err(|e| e.to_string());
@@ -2819,10 +2860,10 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], announ
             news.parts.push(crate::panels::mask_effects::import_toast(v));
         }
         // profiles read from XMP among the files (a zip handed to both halves has them reported by the profile half:
-        // only those are left out; a profile file imported again on its own is reported as already imported)
-        let looks = v["lookProfiles"].as_array().map_or(&[][..], Vec::as_slice);
-        let fresh: Vec<Value> = looks.iter().filter(|r| !r["id"].as_str().is_some_and(|id| announced.contains(&id))).cloned().collect();
-        profile_news(&fresh, news);
+        // said once, unless a later file of this half changed one; a profile file imported again on its own is
+        // reported as already imported)
+        merge_profile_rows(&mut news.profile_rows, v["lookProfiles"].as_array().map_or(&[][..], Vec::as_slice));
+        say_profiles(news);
         // its profile files left out, but those the profile half already said (one row each per half)
         for refused in refused_files(&v["lookProfilesSkipped"]) {
             match news.refused.iter().position(|r| *r == refused) {
@@ -2837,6 +2878,8 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], announ
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
             app.ui.presets = true;
         }
+    } else {
+        say_profiles(news);
     }
     r
 }
@@ -2886,8 +2929,7 @@ fn file_import_presets_command(app: &mut LightcraftApp, ctx: &egui::Context, id:
             !l.ends_with(".cube") && !l.ends_with(".dcp")
         })
         .collect();
-    let announced: Vec<&str> = profiles["imported"].as_array().into_iter().flatten().filter_map(|r| r["id"].as_str()).collect();
-    let r = import_preset_files(app, &preset_paths, &announced, &mut news);
+    let r = import_preset_files(app, &preset_paths, &mut news);
     toast_import_news(app, ctx, &news);
     r.map(|mut v| {
         if !lut_paths.is_empty()

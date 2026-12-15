@@ -86,7 +86,7 @@ impl ColorTable {
 
 impl LookInfo {
     /// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use it.
-    pub fn fits_camera(&self, camera: &str) -> bool {
+    pub fn fits_camera<'a>(&self, camera: impl Into<lightcraft_pipeline::imported::PhotoCamera<'a>>) -> bool {
         lightcraft_pipeline::imported::camera_matches(&self.camera_model, camera)
     }
 }
@@ -98,7 +98,8 @@ impl LutProfile {
     }
 
     /// Whether a photo from camera `camera` may use it (any photo, unless it is made for one camera).
-    pub fn fits_camera(&self, camera: &str) -> bool {
+    pub fn fits_camera<'a>(&self, camera: impl Into<lightcraft_pipeline::imported::PhotoCamera<'a>>) -> bool {
+        let camera = camera.into();
         self.look.as_ref().is_none_or(|l| l.fits_camera(camera))
     }
 

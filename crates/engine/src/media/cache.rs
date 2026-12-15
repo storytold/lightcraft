@@ -413,14 +413,14 @@ impl MediaCache {
     /// [`Self::with_profiles`] for a render of photo `p`: without the profiles made for another camera than its own
     /// (`crs:CameraModelRestriction`).
     pub fn with_profiles_for(&self, p: &Photo, info: SourceInfo) -> SourceInfo {
-        SourceInfo { profiles: self.imported_profiles.for_camera(&p.meta.camera), ..info }
+        SourceInfo { profiles: self.imported_profiles.for_camera(crate::presets::photo_camera(&p.meta)), ..info }
     }
 
     /// [`Self::with_profiles_for`] for a job whose settings are fixed and name profile `id` (a variant tile of the
     /// profile and preset browsers): only that profile is in its snapshot, looked up, so a browser of many tiles
     /// never builds the photo's whole catalogue per tile.
     pub fn with_profile_for(&self, p: &Photo, id: &str, info: SourceInfo) -> SourceInfo {
-        SourceInfo { profiles: self.imported_profiles.for_profile(id, &p.meta.camera), ..info }
+        SourceInfo { profiles: self.imported_profiles.for_profile(id, crate::presets::photo_camera(&p.meta)), ..info }
     }
 
     /// The imported camera profile photo `p` develops with, when its profile setting names one this library has: what a
@@ -448,7 +448,7 @@ impl MediaCache {
     /// profiles ([`Self::with_profiles_for`]), so its key and its pixels come from the same content.
     pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u64 {
         if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
-            return self.imported_profiles.fingerprint_for(profile_id, &p.meta.camera);
+            return self.imported_profiles.fingerprint_for(profile_id, crate::presets::photo_camera(&p.meta));
         }
         self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
     }

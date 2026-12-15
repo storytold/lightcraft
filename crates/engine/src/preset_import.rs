@@ -533,6 +533,15 @@ pub fn group_from_dir(dir: &str) -> Option<String> {
     dir.split(['/', '\\']).rev().find(|p| !p.is_empty() && !generic(p) && !bundle(p)).map(str::to_string)
 }
 
+/// The group a file found in imported folder `top` goes to when it names none: [`group_from_dir`] of the path from
+/// `top` (inclusive) to the file's folder. Both import commands group a folder's files by it, so a profile file without
+/// a group of its own lands in the same group (and is the same profile) whichever one reads it.
+pub fn folder_group(top: &Path, file: &Path) -> Option<String> {
+    let base = top.parent().unwrap_or(Path::new(""));
+    let rel = file.parent().and_then(|d| d.strip_prefix(base).ok())?;
+    group_from_dir(&rel.to_string_lossy())
+}
+
 pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: String, group: Option<String>, from_photo: bool) -> Option<Imported> {
     let (mut settings, mut unmapped) = crate::crs::to_partial_report(props, Some(values), crate::crs::Target::Any, crate::crs_masks::DEFAULT_ASPECT);
     if from_photo && let Some(o) = settings.as_object_mut() {
@@ -570,12 +579,15 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
 
 /// Read the presets in file `name` (`bytes`); `group` names the group when the file doesn't
 /// (its folder). Zip bundles are read recursively. A profile written as XMP
-/// (`crs:PresetType="Look"`) is not a preset: see [`read_presets_and_profiles`]. A zip entry that
-/// can't be read fails the whole read here; [`read_presets_and_profiles`] gives it on its own.
+/// (`crs:PresetType="Look"`) is not a preset: see [`read_presets_and_profiles`]. A zip's entries that
+/// can't be read are passed over when others give presets (an archive none of whose entries can be
+/// read is an error with each one's reason); [`read_presets_and_profiles`] names them one by one.
 pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<Vec<Imported>, String> {
     let read = read_presets_and_profiles(name, bytes, group);
     let presets = read.presets?;
-    if let Some((entry, e)) = read.entry_errors.first() {
+    if presets.is_empty()
+        && let Some((entry, e)) = read.entry_errors.first()
+    {
         return Err(format!("{entry}: {e}"));
     }
     if presets.is_empty() && !read.profiles.is_empty() {
@@ -675,6 +687,9 @@ fn read(
             let d = lightcraft_meta::parse_xmp(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
             let props = &d.properties;
             if crate::look_profiles::is_look(props) {
+                // (a profile larger than the library can read back is this file's failure: a zip's other entries are
+                // still read)
+                crate::look_profiles::check_size(bytes.len())?;
                 profiles.push(crate::look_profiles::from_props(props, &d.values, &stem, group, text.trim_start_matches('\u{feff}')));
                 return Ok(Vec::new());
             }
@@ -980,6 +995,20 @@ text]], z = ZSTR "loc" }"#,
         }
         assert!(read_presets("empty.zip", &zip(&[("a.txt", b"x")], true), None).is_err());
         assert!(read_presets("bad.zip", b"not a zip", None).is_err());
+    }
+
+    /// A zip's good presets are read when another of its entries is malformed, as `read_presets` always gave them;
+    /// only an archive with nothing readable is an error. Before, the first malformed entry failed the whole read.
+    #[test]
+    fn a_zips_good_presets_are_read_past_a_malformed_entry() {
+        let z = zip(&[("Pack/Film/Warm Fade.lrtemplate", TEMPLATE.as_bytes()), ("Pack/Film/Broken.lrtemplate", b"not a template")], true);
+        let v = read_presets("pack.zip", &z, None).unwrap();
+        let names: Vec<_> = v.iter().map(|i| i.preset.name.as_str()).collect();
+        assert_eq!(names, ["Warm Fade"]);
+        // (the entry is still named by the read that reports entries)
+        assert_eq!(read_presets_and_profiles("pack.zip", &z, None).entry_errors.len(), 1);
+        let only_broken = zip(&[("Pack/Broken.lrtemplate", b"not a template")], true);
+        assert!(read_presets("broken.zip", &only_broken, None).unwrap_err().contains("Broken.lrtemplate"));
     }
 
     #[test]
