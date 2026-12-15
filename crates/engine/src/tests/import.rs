@@ -1028,6 +1028,38 @@ fn find_missing_matches_renamed_file_by_content_without_size() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two files whose names differ only in how an accent is spelled (composed `ö`, or `o` and a
+/// combining mark) are two files where the disk keeps both spellings apart: each one's content
+/// photo is relinked to it.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn find_missing_relinks_two_files_whose_names_compose_alike() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = temp_dir("missing-compose-alike");
+    std::fs::create_dir_all(dir.join("found")).unwrap();
+    let mut s = Session::new();
+    for (name, content) in [("Scho\u{308}nau.png", &b"decomposed"[..]), ("Sch\u{f6}nau.png", &b"composed"[..])] {
+        std::fs::write(dir.join("found").join(name), content).unwrap();
+        let id = s.catalog.alloc_photo_id();
+        let mut p = Photo::new(
+            id,
+            Source::File { path: dir.join("gone").join(name).to_string_lossy().into_owned() },
+            name,
+            "PNG",
+            48,
+            32,
+            "2026-01-01T10:00:00",
+        );
+        p.file_size = content.len() as u64;
+        p.content_hash = Some(lightcraft_preview::hash_bytes(content).to_string());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let r = s.execute("library.findMissing", &json!({"folder": dir.join("found").to_string_lossy()})).unwrap();
+    assert_eq!(r["found"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(r["missing"], 0, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #104: the app plans Find Missing on a worker thread (no session) and relinks the plan
 /// afterwards; that gives exactly what the synchronous command gives — renamed files by content,
 /// impostors and look-alikes skipped (`ambiguous`).

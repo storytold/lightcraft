@@ -266,15 +266,15 @@ mod tests {
 
     /// A file that a photo uses under the other spelling of its name (macOS lists a decomposed name
     /// composed) is that photo's, and a lost photo whose name composes alike does not take it.
+    #[cfg(unix)]
     #[test]
     fn a_file_in_use_under_another_spelling_is_not_taken() {
         let dir = Scratch(std::env::temp_dir().join(format!("lc-find-nfc-in-use-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         std::fs::create_dir_all(dir.0.join("found")).unwrap();
-        // the decomposed file stands for the present photo's own file; the composed one is what a
-        // disk that composes names would list for it
+        // one file under both spellings, as a disk that composes names lists it: a hard link
         std::fs::write(dir.0.join("found").join("Scho\u{308}nau.DNG"), b"raw").unwrap();
-        std::fs::write(dir.0.join("found").join("Sch\u{f6}nau.DNG"), b"raw").unwrap();
+        std::fs::hard_link(dir.0.join("found").join("Scho\u{308}nau.DNG"), dir.0.join("found").join("Sch\u{f6}nau.DNG")).unwrap();
         let present = FindCandidate {
             id: PhotoId(1),
             path: dir.0.join("found").join("Scho\u{308}nau.DNG").to_string_lossy().into_owned(),
@@ -285,6 +285,24 @@ mod tests {
         let plan =
             plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![present, lost] }, dir.0.join("found").to_str().unwrap()).unwrap();
         assert!(plan.found.is_empty(), "{plan:?}");
+    }
+
+    /// A missing photo's recorded path holds no file: the file beside it whose name is the other
+    /// spelling of the same name is found for it.
+    #[test]
+    fn a_missing_path_does_not_hold_its_other_spelling() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-find-nfc-own-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(dir.0.join("found")).unwrap();
+        std::fs::write(dir.0.join("found").join("Sch\u{f6}nau.DNG"), b"raw").unwrap();
+        let lost = FindCandidate {
+            id: PhotoId(1),
+            path: dir.0.join("found").join("Scho\u{308}nau.DNG").to_string_lossy().into_owned(),
+            size: 0,
+            hash: None,
+        };
+        let plan = plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![lost] }, dir.0.join("found").to_str().unwrap()).unwrap();
+        assert_eq!(plan.found.iter().map(|f| f.id).collect::<Vec<_>>(), vec![PhotoId(1)], "{plan:?}");
     }
 
     /// When the name matches only once composed, a file spelled as the photo's name wins: among
@@ -528,10 +546,23 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or_default()
 }
 
-/// A path as Find Missing compares it with the paths photos already use: composed, so a file a
-/// photo uses under one spelling of its name is not taken for another photo under the other.
-fn use_key(path: &str) -> String {
-    crate::text::compose(path)
+/// Whether two paths that compose alike ([`crate::text::compose`]) are one file: the same device
+/// and inode. A disk that composes names (macOS) lists a file a photo records decomposed under the
+/// composed name, and both are that one file; on Linux the two spellings can be two files. Windows
+/// keeps the spellings apart too, so there only the exact path is one file.
+fn same_file(a: &str, b: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        a == b
+    }
 }
 
 /// Of the files that match a photo by [`name_key`], the one whose name is spelled as the photo's
@@ -576,10 +607,19 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     if lost.is_empty() {
         return Ok(plan);
     }
-    let in_use: HashSet<String> = candidates.iter().map(|c| use_key(&c.path)).collect();
+    let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
+    // a present photo's file under another spelling of its path is that photo's too ([`same_file`]);
+    // a missing photo's recorded path names no file, so it holds none
+    let lost_ids: HashSet<PhotoId> = lost.iter().map(|c| c.id).collect();
+    let mut present_alike: HashMap<String, Vec<&str>> = HashMap::new();
+    for c in candidates.iter().filter(|c| !lost_ids.contains(&c.id)) {
+        present_alike.entry(crate::text::compose(&c.path)).or_default().push(&c.path);
+    }
+    let taken =
+        |f: &str| in_use.contains(f) || present_alike.get(&crate::text::compose(f)).is_some_and(|ps| ps.iter().any(|p| *p != f && same_file(p, f)));
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    let files: Vec<String> = crate::import::expand(&[folder.to_string()], None).into_iter().filter(|f| !in_use.contains(&use_key(f))).collect();
+    let files: Vec<String> = crate::import::expand(&[folder.to_string()], None).into_iter().filter(|f| !taken(f)).collect();
     for f in &files {
         let name = name_key(f);
         if !name.is_empty() {
@@ -699,7 +739,9 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
             // folder invalidate catalog-wide tallies but leave these claims intact.
             && s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)).is_none_or(|ids| !ids.is_empty())
     });
-    let mut in_use: HashSet<String> = candidates(&s.catalog).iter().map(|p| use_key(p)).collect();
+    // exact paths: the search already left out files that are a present photo's under another
+    // spelling, and the session thread never reads the disk
+    let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
     for f in plan.found {
@@ -710,11 +752,11 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         // same path. The worker verified that previous value only.
         let still_verified =
             || f.verified && f.verified_hash.as_deref().is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| stored_hash(photo)) == Some(hash));
-        if (stale && !still_verified()) || in_use.contains(&use_key(&f.to)) {
+        if (stale && !still_verified()) || in_use.contains(&f.to) {
             missing = missing.saturating_add(1);
             continue;
         }
-        in_use.insert(use_key(&f.to));
+        in_use.insert(f.to.clone());
         found.push(f);
     }
     let planned = plan.ambiguous.len();
