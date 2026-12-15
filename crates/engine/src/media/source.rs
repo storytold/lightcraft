@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 94: a camera look whose matrix tinted grey keeps grey neutral (#5230).
 /// 93: a camera look is fitted and rendered without the file's baseline exposure on top (Fujifilm RAF skies stay neutral).
 /// 92: a conditional-median tone fallback pooled over more than half a stop is refused (#3618).
 /// 91: bundled Nikon D780, D750 and D90 camera profiles (#2093).
@@ -12,7 +13,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 93;
+pub const RENDER_CACHE_VERSION: u64 = 94;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -105,6 +106,10 @@ pub struct RawDecode<'a> {
     pub dcp: Option<&'a DcpProfile>,
     /// Replace a raw's single outlier photosites first ([`DevelopSettings`] `detail.nr_outliers`).
     pub outliers: bool,
+    /// The profile chosen by hand for the photo ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which the
+    /// render applies: the camera look is fitted with it, as with a profile the decode looks up itself, unless the file
+    /// has its own correction (what its camera JPEG shows).
+    pub lens: Option<&'a lightcraft_develop::EmbeddedLens>,
 }
 
 /// Decodes a file into a linear Rec.2020 image no larger than `max_edge` (set by the app), as the third argument says.
@@ -173,6 +178,9 @@ pub struct DecodedSource {
     pub camera_profile: Option<String>,
     /// Decoded with a raw's single outlier photosites replaced (`detail.nr_outliers`).
     pub outliers: bool,
+    /// The profile chosen by hand the raw was decoded with ([`RawDecode::lens`]): its camera look was fitted with it, so
+    /// a cached source decoded with another one (or none) doesn't stand in for it.
+    pub lens: Option<lightcraft_develop::EmbeddedLens>,
     /// These pixels came from the photo's smart preview (an offline original), not from its file.
     /// A refresh must never rebuild a proxy from itself: that would stamp its older look as current.
     pub from_proxy: bool,
@@ -183,7 +191,24 @@ pub struct DecodedSource {
 
 impl DecodedSource {
     pub fn new(image: Arc<Rgb32f>, info: Option<SourceInfo>) -> Self {
-        DecodedSource { image, info, camera_tone: None, denoised: None, camera_profile: None, outliers: false, from_proxy: false, reduced: false }
+        DecodedSource {
+            image,
+            info,
+            camera_tone: None,
+            denoised: None,
+            camera_profile: None,
+            outliers: false,
+            lens: None,
+            from_proxy: false,
+            reduced: false,
+        }
+    }
+
+    /// Whether this source can stand for one decoded with the chosen profile `lens` ([`RawDecode::lens`]): a raw decode
+    /// must match it; anything without a camera look fitted from the file (a rendered file, a smart preview, a demo
+    /// scene) has nothing the profile would change.
+    pub fn fits_lens(&self, lens: Option<&lightcraft_develop::EmbeddedLens>) -> bool {
+        self.lens.as_ref() == lens || self.from_proxy || !self.info.as_ref().is_some_and(|i| i.raw)
     }
 
     /// Whether this source can stand for one decoded with `outliers`: a raw decode must match it; anything without a
@@ -220,11 +245,20 @@ impl DecodedSource {
         mixed
     }
 
-    /// Cache cost: the picture, its segmentation mattes, its denoised twin and room for the lazy mix.
+    /// Cache cost: pixels, decoder tables, mattes, denoised twin and room for its lazy mix.
     pub fn bytes(&self) -> usize {
         let mattes = self.info.as_ref().and_then(|i| i.mattes.as_ref()).map_or(0, |m| m.bytes());
-        let mattes = mattes + self.info.as_ref().and_then(|i| i.local_tone.as_ref()).map_or(0, |t| t.map.gains.len() * 4);
-        self.image.data.len() * 12 + 64 + std::mem::size_of::<SourceInfo>() + mattes + self.denoised.as_ref().map_or(0, |t| t.bytes())
+        let local = self.info.as_ref().and_then(|i| i.local_tone.as_ref()).map_or(0, |t| t.map.gains.capacity().saturating_mul(4));
+        let color = self.info.as_ref().and_then(|i| i.camera_color.as_ref()).map_or(0, |c| c.bytes());
+        self.image
+            .data
+            .len()
+            .saturating_mul(12)
+            .saturating_add(64 + std::mem::size_of::<SourceInfo>())
+            .saturating_add(mattes)
+            .saturating_add(local)
+            .saturating_add(color)
+            .saturating_add(self.denoised.as_ref().map_or(0, |t| t.bytes()))
     }
 
     /// What to render these pixels against: the decoder's facts, else `header` (the catalog's)
@@ -245,7 +279,8 @@ impl DecodedSource {
 
 /// The lens profile a render uses: the file's own correction as decoded (`decoded`, it is part of the file), else the
 /// catalog's database profile (`catalog`, [`lightcraft_catalog::Photo::embedded_lens`]). A file correction the
-/// catalog still holds but the decode no longer finds (the original was replaced) is not restored. A database profile
+/// catalog still holds but the decode no longer finds (the original was replaced) is not restored, and a profile chosen
+/// by hand ([`lightcraft_develop::LensSource::Chosen`]) is used over the file's own. A database profile
 /// is never taken from the decode, so a cached render, a fresh decode and the Optics panel all use the one profile the photo holds, and a
 /// change to it (a database update looked up again, `cmd::lens_refresh`) changes the render keys
 /// ([`super::quick::lens_key`]).
@@ -253,9 +288,12 @@ pub(crate) fn pinned_lens(
     decoded: Option<lightcraft_develop::EmbeddedLens>,
     catalog: Option<lightcraft_develop::EmbeddedLens>,
 ) -> Option<lightcraft_develop::EmbeddedLens> {
-    match decoded {
-        Some(l) if l.source == lightcraft_develop::LensSource::File => Some(l),
-        _ => catalog.filter(|c| c.source == lightcraft_develop::LensSource::Database),
+    use lightcraft_develop::LensSource;
+    match (decoded, catalog) {
+        // a profile the user chose wins over the file's own correction (issue #1049)
+        (_, Some(c)) if c.source == LensSource::Chosen => Some(c),
+        (Some(l), _) if l.source == LensSource::File => Some(l),
+        (_, catalog) => catalog.filter(|c| c.source == LensSource::Database),
     }
 }
 
@@ -286,6 +324,8 @@ pub enum SourceRef {
         camera_profile: Option<(String, Arc<DcpProfile>)>,
         /// Replace a raw's single outlier photosites before developing it (`detail.nr_outliers`).
         outliers: bool,
+        /// The profile chosen by hand for the photo ([`RawDecode::lens`]).
+        lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
         /// A thumbnail's loader, used instead of `loader` (see [`ReducedLoader`]); `None` for every other job.
         reduced: Option<ReducedLoader>,
     },
@@ -313,19 +353,22 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, reduced } => {
-                let with = RawDecode { dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()), outliers: *outliers };
+            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, lens, reduced } => {
+                let with = RawDecode { dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()), outliers: *outliers, lens: lens.as_deref() };
+                let made_lens = lens.as_deref().copied();
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
                 let plain = || match (reduced, loader) {
                     (Some(l), _) => l(path, *max_edge, with).map(|(image, info, reduced)| DecodedSource {
                         reduced,
                         camera_profile: made_with.clone(),
                         outliers: *outliers,
+                        lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
                     }),
                     (None, Some(l)) => l(path, *max_edge, with).map(|(image, info)| DecodedSource {
                         camera_profile: made_with.clone(),
                         outliers: *outliers,
+                        lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
                     }),
                     (None, None) => Err(format!("no decoder available for {path}")),
@@ -352,6 +395,7 @@ impl SourceRef {
                                     denoised: twin.map(|t| Arc::new(Twin { product_key: spec.key.clone(), ..Twin::new(Arc::new(t)) })),
                                     camera_profile: made_with.clone(),
                                     outliers: *outliers,
+                                    lens: made_lens,
                                     from_proxy: false,
                                     reduced: false,
                                 })
@@ -394,6 +438,9 @@ pub struct ProbeInfo {
     /// metadata would otherwise all land under "Unknown Date").
     pub file_modified: Option<String>,
     pub meta: lightcraft_catalog::Meta,
+    /// The 35 mm equivalent focal length the file's Exif records (the library doesn't keep it): a full-frame body
+    /// shooting a crop says so this way. A lens profile chosen by hand is read for that crop (issue #1049).
+    pub focal_length_35mm: Option<f64>,
     pub as_shot_wb: Option<(f64, f64)>,
     /// Hash of the file's bytes (hex), for duplicate detection. When it is a 32-digit
     /// [`lightcraft_preview::hash_bytes`] of the whole file (as the native probe computes it),
@@ -404,7 +451,8 @@ pub struct ProbeInfo {
     /// An Apple ProRAW carrying its local tone map (`ProfileGainTableMap`): its import turns Camera
     /// local tone mapping on.
     pub proraw_local_tone: bool,
-    /// The file's embedded XMP packet (raw/DNG files), for develop settings stored inside the file.
+    /// The file's embedded XMP packet, or one made from its Exif rating, for any format: its rating, label and
+    /// keywords, and a raw's develop settings stored inside the file.
     pub xmp: Option<String>,
     /// The file's Exif orientation, when it states one: how its stored pixels turn upright (`width` and `height` are
     /// the upright size).

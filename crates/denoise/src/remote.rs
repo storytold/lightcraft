@@ -147,6 +147,15 @@ impl Default for ServerOptions {
     }
 }
 
+/// How long the server waits after a failed accept. Accepting can keep failing, for example while the process has no
+/// file descriptors left, and retrying at once would keep a core busy until it recovers.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The connections `incoming` accepts, calling `wait` after each failed accept.
+fn accepted<T>(incoming: impl Iterator<Item = std::io::Result<T>>, mut wait: impl FnMut()) -> impl Iterator<Item = T> {
+    incoming.filter_map(move |conn| conn.map_err(|_| wait()).ok())
+}
+
 /// Serve `model` (tiles of `tile` cells, run by `run` on `device`) until the listener fails. `log` gets one line per event.
 pub fn serve(
     listener: TcpListener,
@@ -165,8 +174,7 @@ pub fn serve(
     }
     let active = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new((model, device));
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
+    for stream in accepted(listener.incoming(), || std::thread::sleep(ACCEPT_RETRY)) {
         let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
         if active.load(Ordering::SeqCst) >= opts.max_connections.max(1) {
             let mut s = stream;
@@ -573,5 +581,17 @@ mod tests {
         assert_eq!(Remote::new("tcp://100.1.2.3/", TOKEN, "a", T).address(), "100.1.2.3:7990");
         assert_eq!(Remote::new("box:8000", TOKEN, "a", T).address(), "box:8000");
         assert_eq!(Remote::new("[::1]", TOKEN, "a", T).address(), "[::1]:7990");
+    }
+
+    /// A failed accept is followed by a wait before the next one, so a listener that keeps failing does not spin, and
+    /// the connections around the failures still come through.
+    #[test]
+    fn a_failed_accept_waits_before_the_next() {
+        let failed = || Err(std::io::Error::other("no file descriptors left"));
+        let incoming = vec![failed(), Ok(1), failed(), failed(), Ok(2)];
+        let mut waits = 0;
+        let connections: Vec<i32> = accepted(incoming.into_iter(), || waits += 1).collect();
+        assert_eq!(connections, [1, 2]);
+        assert_eq!(waits, 3, "one wait per failed accept");
     }
 }

@@ -173,7 +173,7 @@ fn presets_conflicts_and_subfolders() {
             written.push(p.to_string());
             Ok(())
         };
-        let files = export_batch(s, ids, o, &to, &mut write, &|p| existing.contains(&p.to_string())).unwrap();
+        let files = export_batch(s, ids, o, &to, &mut write, crate::export::Disk::with_exists(&|p| existing.contains(&p.to_string()))).unwrap();
         (files, written)
     };
     let o = ExportOptions::from_json(&json!({"format": "png", "width": 32, "subfolder": "Sub", "naming": "LC01347"}));
@@ -187,6 +187,38 @@ fn presets_conflicts_and_subfolders() {
     assert!(written.is_empty());
     let (_, written) = batch(&mut s, &ids[..1], &ExportOptions { conflict: crate::export::Conflict::Overwrite, ..o });
     assert_eq!(written, ["out/Sub/LC01347.png"]);
+}
+
+#[test]
+fn export_subfolder_tokens_are_expanded_per_photo() {
+    use crate::export::{Destination, export_batch};
+    use lightcraft_catalog::Op;
+
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    for (&id, captured) in ids.iter().zip(["2025-12-31T12:00:00", "2026-01-01T12:00:00"]) {
+        s.catalog.apply(Op::SetCaptured { id, captured: Some(captured.into()) }).unwrap();
+    }
+    let o = ExportOptions::from_params(&json!({
+        "format": "png", "width": 32, "naming": "photo", "startNumber": 7,
+        "subfolder": "{date:%Y}/{date:%Y-%m-%d}-{seq:02}"
+    }))
+    .unwrap();
+    let to = Destination { dir: "out".into(), exact: None };
+    let mut written = Vec::new();
+    export_batch(
+        &mut s,
+        &ids,
+        &o,
+        &to,
+        &mut |path, _| {
+            written.push(path.to_string());
+            Ok(())
+        },
+        crate::export::Disk::with_exists(&|_| false),
+    )
+    .unwrap();
+    assert_eq!(written, ["out/2025/2025-12-31-07/photo.png", "out/2026/2026-01-01-08/photo.png"]);
 }
 
 /// Each of the four named delivery-target built-ins: listed as built-in, expanded to the settings the
@@ -262,7 +294,7 @@ fn a_subfolder_never_leaves_the_destination_folder() {
             written.push(p.to_string());
             Ok(())
         };
-        export_batch(s, &[id], &o, &to, &mut write, &|_| false).unwrap();
+        export_batch(s, &[id], &o, &to, &mut write, crate::export::Disk::with_exists(&|_| false)).unwrap();
         written
     };
     for (sub, want) in [
@@ -381,7 +413,7 @@ fn export_batch_subfolder_expansion_in_and_outside_album_view() {
         written.push(p.to_string());
         Ok(())
     };
-    export_batch(&mut s, &[id], &opts, &to, &mut write, &|_| false).unwrap();
+    export_batch(&mut s, &[id], &opts, &to, &mut write, crate::export::Disk::with_exists(&|_| false)).unwrap();
     assert_eq!(written.len(), 1);
     assert!(written[0].starts_with("out/Holiday_ Spain/"), "actual: {}", written[0]);
     assert!(!written[0].contains("{date}"), "date not expanded: {}", written[0]);
@@ -394,7 +426,7 @@ fn export_batch_subfolder_expansion_in_and_outside_album_view() {
         written_multi.push(p.to_string());
         Ok(())
     };
-    export_batch(&mut s, &[id, id], &opts, &to, &mut write_multi, &|_| false).unwrap();
+    export_batch(&mut s, &[id, id], &opts, &to, &mut write_multi, crate::export::Disk::with_exists(&|_| false)).unwrap();
     assert_eq!(written_multi.len(), 2);
     // Both items must have identical subfolder paths
     let sub0 = written_multi[0].strip_prefix("out/Holiday_ Spain/").unwrap_or("");
@@ -415,7 +447,7 @@ fn export_batch_subfolder_expansion_in_and_outside_album_view() {
         written_outside.push(p.to_string());
         Ok(())
     };
-    export_batch(&mut s, &[id], &opts, &to, &mut write_outside, &|_| false).unwrap();
+    export_batch(&mut s, &[id], &opts, &to, &mut write_outside, crate::export::Disk::with_exists(&|_| false)).unwrap();
     assert_eq!(written_outside.len(), 1);
     assert!(!written_outside[0].contains("Holiday"), "outside album view should not use album name: {}", written_outside[0]);
     assert!(!written_outside[0].contains("//"), "clean_subfolder prevents double slashes: {}", written_outside[0]);
@@ -439,7 +471,7 @@ fn prepared_exports_run_on_another_thread() {
             Ok(())
         };
         // cancel after the first photo
-        crate::export::run_batch(items, &o, &to, &mut write, &|_| false, false, &mut |done, name| {
+        crate::export::run_batch(items, &o, &to, &mut write, crate::export::Disk::with_exists(&|_| false), false, &mut |done, name| {
             seen2.lock().unwrap().push((done, name.to_string()));
             done < 1
         })
@@ -644,7 +676,7 @@ fn disk_batch(
     o: &ExportOptions,
     to: &crate::export::Destination,
 ) -> Result<Vec<serde_json::Value>, String> {
-    crate::export::export_batch(s, &[id], o, to, &mut crate::export::write_file, &|p| std::path::Path::new(p).exists())
+    crate::export::export_batch(s, &[id], o, to, &mut crate::export::write_file, crate::export::Disk::native())
 }
 
 /// Issue #93: exporting into the photo's own folder as `{name}` with "Overwrite" replaced the
@@ -1021,7 +1053,7 @@ fn remove_location_original_place_refusal_writes_no_files() {
         std::fs::write(path, bytes).map_err(|error| error.to_string())
     };
     let exists = |path: &str| std::path::Path::new(path).exists();
-    let result = run_batch(items, &options, &destination, &mut write, &exists, true, &mut |_, _| true);
+    let result = run_batch(items, &options, &destination, &mut write, crate::export::Disk::with_exists(&exists), true, &mut |_, _| true);
 
     let error = result.unwrap_err();
     assert!(error.contains("place names"), "{error}");
@@ -1809,7 +1841,8 @@ fn same_folder_as_original_exports_next_to_each_photo() {
     let to = Destination { dir: dir.join("unused").to_string_lossy().to_string(), exact: None };
     let o = ExportOptions { destination_mode: DestinationMode::SameAsOriginal, subfolder: "Exports".into(), ..Default::default() };
     let exists = |p: &str| std::path::Path::new(p).exists();
-    let files = crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &exists).unwrap();
+    let files =
+        crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, crate::export::Disk::with_exists(&exists)).unwrap();
     let written: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
     // `export` joins the subfolder and name with `/` (`join_path`), on Windows too.
     let mut want = vec![format!("{}/Exports/IMG_1.jpg", a.to_string_lossy()), format!("{}/Exports/IMG_1.jpg", b.to_string_lossy())];
@@ -1819,14 +1852,17 @@ fn same_folder_as_original_exports_next_to_each_photo() {
     assert_eq!(got, want);
     assert!(!dir.join("unused").exists(), "nothing written to the specific folder");
     // again: each folder's own collision gets the next free name
-    let files = crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, &exists).unwrap();
+    let files =
+        crate::export::export_batch(&mut s, &ids, &o, &to, &mut crate::export::write_file, crate::export::Disk::with_exists(&exists)).unwrap();
     assert!(files.iter().all(|f| f["path"].as_str().unwrap().ends_with("Exports/IMG_1-2.jpg")), "{files:?}");
     // no subfolder: next to the original, which is never written over
     let beside = ExportOptions { subfolder: String::new(), conflict: Conflict::Overwrite, ..o.clone() };
-    let err = crate::export::export_batch(&mut s, &ids, &beside, &to, &mut crate::export::write_file, &exists).unwrap_err();
+    let err = crate::export::export_batch(&mut s, &ids, &beside, &to, &mut crate::export::write_file, crate::export::Disk::with_exists(&exists))
+        .unwrap_err();
     assert!(err.contains("original of IMG_1.jpg"), "{err}");
     let unique = ExportOptions { conflict: Conflict::Unique, ..beside };
-    let files = crate::export::export_batch(&mut s, &ids, &unique, &to, &mut crate::export::write_file, &exists).unwrap();
+    let files =
+        crate::export::export_batch(&mut s, &ids, &unique, &to, &mut crate::export::write_file, crate::export::Disk::with_exists(&exists)).unwrap();
     assert!(files.iter().all(|f| f["path"].as_str().unwrap().ends_with("IMG_1-2.jpg")), "{files:?}");
     for (d, bytes) in &originals {
         assert_eq!(&std::fs::read(d.join("IMG_1.jpg")).unwrap(), bytes, "the original is untouched");
@@ -1852,11 +1888,11 @@ fn same_folder_as_original_refuses_photos_without_a_folder() {
             written.push(p.to_string());
             Ok(())
         };
-        let err = crate::export::export_batch(&mut s, &ids, &o, &to, &mut write, &|_| false).unwrap_err();
+        let err = crate::export::export_batch(&mut s, &ids, &o, &to, &mut write, crate::export::Disk::with_exists(&|_| false)).unwrap_err();
         assert!(err.contains("no folder on disk"), "{err}");
         // without stopping: one error per photo, nothing written
         let items = crate::export::prepare_batch(&mut s, &ids, &o).unwrap();
-        crate::export::run_batch(items, &o, &to, &mut write, &|_| false, false, &mut |_, _| true).unwrap()
+        crate::export::run_batch(items, &o, &to, &mut write, crate::export::Disk::with_exists(&|_| false), false, &mut |_, _| true).unwrap()
     };
     assert_eq!(files.len(), 2);
     for (f, id) in files.iter().zip(&ids) {
@@ -1871,7 +1907,7 @@ fn same_folder_as_original_refuses_photos_without_a_folder() {
     let gone = dir.to_string_lossy().to_string();
     let exists = |p: &str| p != gone && !p.starts_with(&format!("{gone}/"));
     let mut write = |p: &str, _: &[u8]| -> Result<(), String> { Err(format!("wrote {p}")) };
-    let files = crate::export::run_batch(items, &o, &to, &mut write, &exists, false, &mut |_, _| true).unwrap();
+    let files = crate::export::run_batch(items, &o, &to, &mut write, crate::export::Disk::with_exists(&exists), false, &mut |_, _| true).unwrap();
     let e = files[0]["error"].as_str().unwrap();
     assert!(e.contains("folder is missing") && e.contains(&gone), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1943,75 +1979,26 @@ fn a_user_preset_naming_a_built_in_is_renamed_when_the_library_opens() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// The mark left by a dropped entry is said on every open, not only the one that dropped it, until
+/// the list is kept (`map.locations.confirm`; exports: `keeping_the_saved_locations_list_lets_exports_keep_locations_again`).
 #[test]
-fn a_damaged_locations_file_takes_the_location_out_of_exports() {
-    // the saved locations are unknown while locations.json is damaged, so no photo keeps its GPS
-    let dir = temp_dir("export-damaged-locations");
-    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "Ho"#).unwrap();
-    let raw = dir.join("Raw.dng");
-    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
-    let mut s = Session::new().with_fs();
-    s.open_library(&dir, true).unwrap();
-    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
-    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
-    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35], "city": "Paris"})).unwrap();
-    let opts = ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false}));
-    let e = export_photo(&mut s, rid, &opts, 1).unwrap();
-    let m = lightcraft_meta::extract(&e.bytes);
-    assert!(m.gps.is_none() && m.city.is_none(), "{m:?}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_location_dropped_from_locations_json_keeps_exports_protected_after_reopen() {
-    // the entry with no name is left out when the library opens and the file is written without
-    // it; the photo's GPS stays out of exports on that open and on every later one
-    let dir = temp_dir("export-dropped-location-reopen");
+fn the_incomplete_mark_is_said_on_every_open_until_the_list_is_kept() {
+    let dir = temp_dir("export-locations-said-on-open");
     let file = br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500, "private": true}]}"#;
     std::fs::write(dir.join("locations.json"), file).unwrap();
-    let raw = dir.join("Raw.dng");
-    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
-    let opts = ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false}));
-    for _ in 0..2 {
-        let mut s = Session::new().with_fs();
-        s.open_library(&dir, true).unwrap();
-        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
-        let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
-        s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35], "city": "Paris"})).unwrap();
-        let e = export_photo(&mut s, rid, &opts, 1).unwrap();
-        let m = lightcraft_meta::extract(&e.bytes);
-        assert!(m.gps.is_none() && m.city.is_none(), "{m:?}");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn marking_the_saved_locations_complete_gives_exports_their_location_back() {
-    // the mark left by a dropped entry is said on every open and cleared by map.locations.markComplete
-    let dir = temp_dir("export-locations-mark-complete");
-    let file = br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500, "private": true}]}"#;
-    std::fs::write(dir.join("locations.json"), file).unwrap();
-    let raw = dir.join("Raw.dng");
-    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
-    let opts = ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false}));
     let said = |s: &mut Session| {
         s.open_library(&dir, true).unwrap();
-        s.take_library_warnings().iter().any(|w| w.contains("Mark Complete"))
+        s.take_library_warnings().iter().any(|w| w.contains("Keep This List"))
     };
     // (assigned, not shadowed: the earlier session lets go of the library's lock first)
     let mut s = Session::new().with_fs();
     assert!(said(&mut s));
     s = Session::new().with_fs();
     assert!(said(&mut s), "the mark is said again after reopening");
-    assert_eq!(s.execute("map.locations", &json!({})).unwrap()["incomplete"], json!(true));
-    s.execute("map.locations.markComplete", &json!({})).unwrap();
+    s.execute("map.locations.confirm", &json!({})).unwrap();
     s = Session::new().with_fs();
     assert!(!said(&mut s));
-    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
-    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
-    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35]})).unwrap();
-    let m = lightcraft_meta::extract(&export_photo(&mut s, rid, &opts, 1).unwrap().bytes);
-    assert!(m.gps.is_some(), "{m:?}");
+    drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2030,6 +2017,33 @@ fn album_warning_wording_differs_when_other_subfolder_parts_remain() {
     assert!(only.contains("export folder"));
     assert!(!mixed.contains("export folder"));
     assert_eq!(warn("{album}/2024").unwrap(), mixed);
+}
+
+#[test]
+fn album_warning_tracks_each_photos_subfolder() {
+    use crate::export::{SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER, subfolder_album_warning};
+    let mut s = Session::with_demo();
+    let ids = s.visible()[..2].to_vec();
+    for (&id, title) in ids.iter().zip(["", "Proofs"]) {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.title = title.into();
+        s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let warn =
+        |s: &Session, subfolder: &str| subfolder_album_warning(s, &ExportOptions { subfolder: subfolder.into(), ..Default::default() }, None, 0);
+    s.selection.ids = vec![ids[0]];
+    for template in ["{ALBUM}", "{ Album }", "{ album }/{title}"] {
+        assert_eq!(warn(&s, template).as_deref(), Some(SUBFOLDER_NO_ALBUM_TO_FOLDER), "{template}");
+    }
+    assert_eq!(warn(&s, "{album:unused}"), None);
+    s.selection.ids = vec![ids[1]];
+    assert_eq!(warn(&s, "{album}/{title}").as_deref(), Some(SUBFOLDER_NO_ALBUM_PART));
+    let o = ExportOptions { subfolder: "{album}/{title}".into(), ..Default::default() };
+    let to = crate::export::Destination { dir: "out".into(), exact: None };
+    let requested = crate::export::subfolder_album_warning_for(&s, &o, &to, &ids[..1]);
+    assert_eq!(requested.as_deref(), Some(SUBFOLDER_NO_ALBUM_TO_FOLDER));
+    s.selection.ids = ids;
+    assert_eq!(warn(&s, "{album}/{title}").as_deref(), Some(SUBFOLDER_NO_ALBUM_PART));
 }
 
 /// One photo to an exact file path ignores the subfolder, so the `{album}` warning would be noise; a folder export
@@ -2082,4 +2096,193 @@ fn album_warning_names_the_destination_the_mode_writes_to() {
     assert!(chosen.contains("export folder"), "{chosen}");
     assert!(!own.contains("export folder") && own.contains("original"), "{own}");
     assert_eq!(warn("deliveries/{album}", DestinationMode::SpecificFolder), warn("deliveries/{album}", DestinationMode::SameAsOriginal));
+}
+
+#[test]
+fn a_damaged_locations_file_takes_the_location_out_of_exports() {
+    // the saved locations are unknown while locations.json is damaged, so no photo keeps its GPS
+    let dir = temp_dir("export-damaged-locations");
+    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "Ho"#).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35], "city": "Paris"})).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false}));
+    let e = export_photo(&mut s, rid, &opts, 1).unwrap();
+    let m = lightcraft_meta::extract(&e.bytes);
+    assert!(m.gps.is_none() && m.city.is_none(), "{m:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A locations.json that was read whole but couldn't be set aside (the copy's name is taken by a
+/// folder) is never overwritten, yet it lost no location: exports keep the photos' locations.
+#[test]
+fn a_locations_file_read_whole_but_not_copied_leaves_exports_alone() {
+    let dir = temp_dir("export-uncopied-locations");
+    // only a folder link is broken: repaired, so the file is set aside, which fails below
+    let file = br#"{"version": 2, "folders": [{"id": 1, "name": "A", "parent": 9}], "locations": [{"id": 1, "name": "Home", "lat": 48.85, "lon": 2.35, "radius": 500}]}"#;
+    std::fs::write(dir.join("locations.json"), file).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for secs in now.saturating_sub(5)..now + 60 {
+        std::fs::create_dir_all(dir.join(format!("locations.json.corrupt-{secs}"))).unwrap();
+    }
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    assert!(s.locations_writable().is_err(), "the file is not written this session");
+    assert_eq!(s.execute("map.locations", &json!({})).unwrap()["incomplete"], false, "no location was lost");
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [10.0, 20.0], "city": "Paris"})).unwrap();
+    let e = export_photo(&mut s, rid, &ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false})), 1).unwrap();
+    let m = lightcraft_meta::extract(&e.bytes);
+    assert!(m.gps.is_some() && e.location_removed.is_none(), "{m:?}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rendered export says why it lost its location when the saved locations may be missing entries.
+#[test]
+fn a_rendered_export_says_why_the_saved_locations_took_its_location_out() {
+    let dir = temp_dir("export-rendered-unknown-locations");
+    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "Ho"#).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35]})).unwrap();
+    let jpeg = ExportOptions::from_json(&json!({"format": "jpeg", "removeLocation": false}));
+    let e = export_photo(&mut s, rid, &jpeg, 1).unwrap();
+    assert!(e.location_removed.as_deref().is_some_and(|w| w.contains("saved locations")), "{:?}", e.location_removed);
+    // a photo without a position loses nothing, so says nothing
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": null})).unwrap();
+    let e = export_photo(&mut s, rid, &jpeg, 1).unwrap();
+    assert!(e.location_removed.is_none());
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While the saved locations are unknown, a photo without a position is inside none of them: its
+/// place names stay, and its original isn't sent down the stricter remove-location path.
+#[test]
+fn a_photo_without_a_position_keeps_its_location_while_saved_locations_are_unknown() {
+    let dir = temp_dir("export-unknown-locations-no-gps");
+    std::fs::write(dir.join("locations.json"), br#"{"version": 1, "locations": [{"id": 1, "name": "Ho"#).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "city": "Paris"})).unwrap();
+    let e = export_photo(&mut s, rid, &ExportOptions::from_json(&json!({"format": "original", "removeLocation": false})), 1).unwrap();
+    let side = lightcraft_meta::parse_xmp(std::str::from_utf8(&e.sidecars[0].1).unwrap()).unwrap().metadata;
+    assert!(side.city.is_some(), "{side:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After entries were left out of locations.json, keeping the list (`map.locations.confirm`) ends
+/// the protection, also after a reopen; before that, a refused original says why.
+#[test]
+fn keeping_the_saved_locations_list_lets_exports_keep_locations_again() {
+    let dir = temp_dir("export-confirm-locations");
+    let file = br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500, "private": true}]}"#;
+    std::fs::write(dir.join("locations.json"), file).unwrap();
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 10.0, longitude: 20.0, altitude: None }), ..Default::default() };
+    let raw = dir.join("Geo.dng");
+    std::fs::write(&raw, synthetic_dng_with(Some(&lightcraft_meta::write_xmp(&gps, None)), Default::default())).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+    let open = || {
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, true).unwrap();
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let rid = s.catalog.photos().find(|p| p.file_name == "Geo.dng").unwrap().id;
+        s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [10.0, 20.0]})).unwrap();
+        (s, rid)
+    };
+    let (mut s, rid) = open();
+    assert_eq!(s.execute("map.locations", &json!({})).unwrap()["incomplete"], true);
+    let err = export_photo(&mut s, rid, &opts, 1).err().unwrap();
+    assert!(err.contains("saved locations"), "says why the location is removed: {err}");
+    s.execute("map.locations.confirm", &json!({})).unwrap();
+    assert_eq!(s.execute("map.locations", &json!({})).unwrap()["incomplete"], false);
+    assert!(export_photo(&mut s, rid, &opts, 1).is_ok());
+    drop(s);
+    let (mut s, rid) = open();
+    assert!(export_photo(&mut s, rid, &opts, 1).is_ok(), "kept after a reopen");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A locations.json that couldn't be read can't be kept as it is (map.locations.confirm refuses
+/// it): a refused original says to make the file readable and reopen, not to keep the list.
+#[test]
+fn an_original_refused_for_an_unreadable_locations_file_says_to_reopen() {
+    let dir = temp_dir("export-unreadable-locations");
+    // a folder where the file should be: reading fails
+    std::fs::create_dir_all(dir.join("locations.json")).unwrap();
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 10.0, longitude: 20.0, altitude: None }), ..Default::default() };
+    let raw = dir.join("Geo.dng");
+    std::fs::write(&raw, synthetic_dng_with(Some(&lightcraft_meta::write_xmp(&gps, None)), Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let rid = s.catalog.photos().find(|p| p.file_name == "Geo.dng").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [10.0, 20.0]})).unwrap();
+    assert!(s.execute("map.locations.confirm", &json!({})).is_err(), "the list can't be kept");
+    let opts = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+    let err = export_photo(&mut s, rid, &opts, 1).err().unwrap();
+    assert!(err.contains("reopen the library") && !err.contains("Keep This List"), "{err}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_original_with_malformed_xmp_refused_for_unreadable_locations_says_to_reopen() {
+    let dir = temp_dir("export-unreadable-locations-xmp");
+    std::fs::create_dir_all(dir.join("locations.json")).unwrap();
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let encoded = lightcraft_codecs::EncodeMeta { xmp: Some("<x:xmpmeta><broken"), ..Default::default() };
+    let bytes = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &encoded).unwrap();
+    let path = dir.join("Broken.jpg");
+    std::fs::write(&path, bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, true).unwrap();
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "Broken.jpg").unwrap().id;
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [10.0, 20.0]})).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+    let err = export_photo(&mut s, id, &opts, 1).err().unwrap();
+    assert!(err.contains("malformed embedded XMP") && err.contains("reopen the library"), "{err}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_location_dropped_from_locations_json_keeps_exports_protected_after_reopen() {
+    // the entry with no name is left out when the library opens and the file is written without
+    // it; the photo's GPS stays out of exports on that open and on every later one
+    let dir = temp_dir("export-dropped-location-reopen");
+    let file = br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500, "private": true}]}"#;
+    std::fs::write(dir.join("locations.json"), file).unwrap();
+    let raw = dir.join("Raw.dng");
+    std::fs::write(&raw, synthetic_dng_with(None, Default::default())).unwrap();
+    let opts = ExportOptions::from_json(&json!({"format": "dng", "removeLocation": false}));
+    for _ in 0..2 {
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, true).unwrap();
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let rid = s.catalog.photos().find(|p| p.file_name == "Raw.dng").unwrap().id;
+        s.execute("photo.setMeta", &json!({"ids": [rid.0], "gps": [48.85, 2.35], "city": "Paris"})).unwrap();
+        let e = export_photo(&mut s, rid, &opts, 1).unwrap();
+        let m = lightcraft_meta::extract(&e.bytes);
+        assert!(m.gps.is_none() && m.city.is_none(), "{m:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

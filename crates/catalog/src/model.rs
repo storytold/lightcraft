@@ -467,7 +467,7 @@ impl Analysis {
 /// file's white balance is edited relative to its as-shot look or in Kelvin depends on the camera:
 /// [`relative_wb_camera`].
 pub fn relative_wb_format(format: &str) -> bool {
-    ["ARW", "NEF", "NRW", "RW2", "RWL", "RAW", "RAF", "CR3", "CR2", "PEF", "SRW", "ORF", "ERF", "MRW", "CRW"]
+    ["ARW", "SR2", "NEF", "NRW", "RW2", "RWL", "RAW", "RAF", "CR3", "CR2", "PEF", "SRW", "ORF", "ERF", "MRW", "CRW"]
         .iter()
         .any(|f| format.eq_ignore_ascii_case(f))
 }
@@ -620,6 +620,9 @@ impl Photo {
         let wb = if relative { Some((6500.0, 0.0)) } else { self.as_shot_wb };
         let mut d = match wb {
             Some((t, tint)) => DevelopSettings::for_raw(t, tint),
+            // (a raw edited in Kelvin whose as-shot white hasn't been read from its file yet, e.g. one imported before
+            // its camera was known: still a raw's sharpening, colour noise reduction and Remove Hot Pixels)
+            None if self.develops_raw() => DevelopSettings::for_raw(6500.0, 0.0),
             None => DevelopSettings::default(),
         };
         if self.develops_raw() && !relative {
@@ -699,21 +702,27 @@ impl Photo {
             _ => None,
         }
     }
+    /// Whether the photo's settings are `defaults` ([`DevelopSettings::matches_default_look`]), As Shot counting as
+    /// As Shot whatever numbers it stores: it reads the source's current white, and stored numbers can predate a
+    /// decoder update or be on the relative scale of a raw imported before its camera was edited in Kelvin (issue
+    /// #730).
+    pub fn develop_matches(&self, mut defaults: DevelopSettings) -> bool {
+        if self.develop.wb.mode == WbMode::AsShot && defaults.wb.mode == WbMode::AsShot {
+            defaults.wb = self.develop.wb;
+        }
+        self.develop.matches_default_look(defaults)
+    }
     /// Edited by the user: settings differ from what import gave the photo, As Shot's stored numbers aside.
     /// Without an import look, Remove Hot Pixels is set aside too: such a photo doesn't record which default it had.
     pub fn is_edited(&self) -> bool {
         let mut defaults = self.import_defaults();
-        // As Shot reads the source's current WB; stored numbers can predate a decoder update.
-        if self.develop.wb.mode == WbMode::AsShot && defaults.wb.mode == WbMode::AsShot {
-            defaults.wb = self.develop.wb;
-        }
         // Remove Hot Pixels is on for raws imported since the box exists and off for older ones
         // (#4255). A photo without an import look doesn't record which it had, so neither is an edit;
         // an import look records the box, so a change to it is one.
         if self.import_look.is_none() {
             defaults.detail.nr_outliers = self.develop.detail.nr_outliers;
         }
-        !self.develop.matches_default_look(defaults) && !self.develop.is_unedited()
+        !self.develop_matches(defaults) && !self.develop.is_unedited()
     }
     /// Capture time if known, else import time (sort key).
     pub fn date(&self) -> &str {
@@ -912,6 +921,7 @@ mod edited_tests {
     fn supported_raws_use_relative_white_balance() {
         for (name, format, relative) in [
             ("a.arw", "ARW", true),
+            ("a.sr2", "sR2", true),
             ("a.nef", "NEF", true),
             ("a.nrw", "nrw", true),
             ("a.rw2", "RW2", true),
@@ -929,7 +939,7 @@ mod edited_tests {
         ] {
             let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, name, format, 10, 10, "2026-10-01T00:00:00");
             p.kind = MediaKind::Raw;
-            p.meta.camera = "Pentax K-1".into();
+            p.meta.camera = "Acme X-1".into();
             p.as_shot_wb = Some((5200.0, 4.0));
             assert_eq!(p.relative_wb(), relative, "{format}");
             assert_eq!(p.fitted_look(), relative, "{format}");
@@ -959,13 +969,18 @@ mod edited_tests {
             ("Canon Canon EOS 5D Mark III", "CR2", false),
             ("Canon Canon EOS R6m2", "CR3", false),
             ("Canon Canon EOS R6 Mark II", "CR3", false),
-            ("Canon Canon EOS R7", "CR3", true),
+            ("Canon Canon EOS R7", "CR3", false),
+            ("Canon Canon EOS 20D", "CR2", true),
+            ("Panasonic DMC-GX85", "RW2", false),
+            ("LEICA CAMERA AG D-LUX 7", "RWL", false),
+            ("RICOH PENTAX K-3 Mark III", "PEF", false),
+            ("SONY DSC-R1", "SR2", true),
             ("FUJIFILM X-T4", "RAF", false),
             ("ILCE-7M3", "ARW", false),
-            ("SONY ILCE-7M2", "ARW", true),
+            ("SONY ILCE-7M2", "ARW", false),
             ("SONY ILCA-99M2", "ARW", false),
             ("SONY SLT-A33", "ARW", false),
-            ("SONY ILCE-1", "ARW", true),
+            ("SONY ILCE-1", "ARW", false),
             ("", "ARW", true),
             ("SONY ILCE-7M3", "DNG", false),
             ("NIKON CORPORATION NIKON Z5_2", "NEF", false),
@@ -976,11 +991,7 @@ mod edited_tests {
             p.as_shot_wb = Some((4986.0, -2.0));
             assert_eq!(p.relative_wb(), relative, "{camera} {format}");
             assert_eq!(relative_wb_camera(format, camera), relative, "{camera} {format}");
-            assert_eq!(
-                p.fitted_look(),
-                format == "ARW" || format == "NEF" || format == "CR2" || format == "CR3" || format == "RAF",
-                "{camera} {format}"
-            );
+            assert_eq!(p.fitted_look(), ["ARW", "SR2", "NEF", "CR2", "CR3", "RAF", "RW2", "RWL", "PEF"].contains(&format), "{camera} {format}");
             let wb = p.camera_defaults().wb;
             assert_eq!((wb.temp, wb.tint), if relative { (6500.0, 0.0) } else { (4986.0, -2.0) }, "{camera} {format}");
             assert_eq!(wb.scale, if relative { WbScale::Legacy } else { WbScale::Kelvin }, "{camera} {format}");
@@ -992,6 +1003,31 @@ mod edited_tests {
             assert_eq!(p.camera_defaults().wb.mode, WbMode::AsShot);
             assert!(!p.is_edited());
         }
+    }
+
+    /// A raw whose camera is edited in Kelvin but whose as-shot white hasn't been read from its file yet (one imported
+    /// before its camera was known) still starts from a raw's defaults: sharpening, colour noise reduction and Remove
+    /// Hot Pixels, as import gave it. A raw shown from its embedded preview and a rendered photo don't.
+    #[test]
+    fn a_raw_whose_as_shot_white_is_not_read_yet_keeps_a_raws_defaults() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "IMG_1370.CR3", "CR3", 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        p.meta.camera = "Canon Canon EOS R8".into();
+        assert!(!p.relative_wb(), "the R8 is edited in Kelvin");
+        assert_eq!(p.as_shot_wb, None);
+        let raw = DevelopSettings::for_raw(6500.0, 0.0);
+        let d = p.camera_defaults();
+        assert_eq!(d.detail, raw.detail, "a raw's sharpening, noise reduction and Remove Hot Pixels");
+        assert_eq!((d.wb.mode, d.wb.scale), (WbMode::AsShot, WbScale::Kelvin));
+        // imported while the camera was not known yet, on the relative scale: not an edit
+        p.develop = Arc::new(raw);
+        assert!(!p.is_edited());
+        // a raw shown from its embedded preview develops nothing from raw data: no raw defaults
+        p.preview_only = Some("not decodable yet".into());
+        assert_eq!(p.camera_defaults(), DevelopSettings::default());
+        // nor does a rendered photo
+        let jpeg = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "a.jpg", "JPEG", 10, 10, "2026-10-01T00:00:00");
+        assert_eq!(jpeg.camera_defaults(), DevelopSettings::default());
     }
 }
 
