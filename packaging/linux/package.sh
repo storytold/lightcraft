@@ -108,10 +108,11 @@ has() {
   case " $FORMATS " in *" $format "*) return 0 ;; *) return 1 ;; esac
 }
 
-# ---- the Nightly FHS layout (the plain tar and the deb/rpm share it) -----------------------------
+# ---- the Nightly FHS layout (used by deb/rpm) ---------------------------------------------------
 # The real binaries move to usr/lib/lightcraft-nightly and usr/bin holds launchers: the GUI starts
 # through its launch profile, the headless CLI takes the same profile through its two host
-# variables. One layout, so an unpacked tar, a .deb and a .rpm all behave the same.
+# variables. The plain tar keeps the canonical $STAGE tree for CI's nightly smoke test, Arch
+# side-by-side fixture, and Flatpak/OCI staging.
 stage_nightly() {
   local stage="$WORK/nightly-root" icon
   export NFPM_NAME="lightcraft-nightly"
@@ -154,9 +155,8 @@ NIGHTLY_STAGE=""
 
 # ---- .tar.gz ------------------------------------------------------------------------------------
 if has tar; then
-  TAR_SRC="${NIGHTLY_STAGE:-$STAGE}"
   mkdir -p "$WORK/tar"
-  cp -R "$TAR_SRC/usr" "$WORK/tar/$BASENAME"
+  cp -R "$STAGE/usr" "$WORK/tar/$BASENAME"
   tar -C "$WORK/tar" -czf "$DIST/$BASENAME.tar.gz" "$BASENAME"
   echo "wrote $DIST/$BASENAME.tar.gz"
 fi

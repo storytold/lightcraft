@@ -4,7 +4,7 @@
 //! (no lens corrections, Upright, Transform, crop or flips), so changing those leaves the AI
 //! selections as they are.
 
-use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape, RedEye, Spot};
 use lightcraft_geom::Point;
 use serde_json::json;
 
@@ -50,6 +50,103 @@ fn rotating_the_photo_turns_its_masks_with_it() {
     s.execute("photo.rotateLeft", &json!({})).unwrap();
     let (c, a) = centre(&active_dev(&s));
     assert!((c.x - p.x).abs() < 1e-9 && (c.y - p.y).abs() < 1e-9 && a == 20.0, "{c:?} {a}");
+}
+
+#[test]
+fn rotating_the_photo_turns_its_spots_and_red_eyes_with_it() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.spots = vec![Spot { points: vec![Point::new(0.2, 0.3)], source_offset: Some(Point::new(0.1, 0.0)), ..Default::default() }];
+    d.red_eye = vec![RedEye { center: Point::new(0.2, 0.3), rx: 0.03, ry: 0.01, catchlight: Some(Point::new(0.5, 0.0)), ..Default::default() }];
+    s.set_develop(id, d, "Spots").unwrap();
+    let near = |p: Point, x: f64, y: f64| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9;
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let d = active_dev(&s);
+    // a quarter turn clockwise: (x, y) → (1 − y, x); offsets turn as vectors
+    let (spot, eye) = (&d.spots[0], &d.red_eye[0]);
+    assert!(near(spot.points[0], 0.7, 0.2), "{:?}", spot.points);
+    assert!(near(spot.source_offset.unwrap(), 0.0, 0.1), "{:?}", spot.source_offset);
+    assert!(near(eye.center, 0.7, 0.2), "{:?}", eye.center);
+    assert!(eye.rx < eye.ry, "radii swap with the axes: {} {}", eye.rx, eye.ry);
+    assert!(near(eye.catchlight.unwrap(), 0.0, 0.5), "{:?}", eye.catchlight);
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let d = active_dev(&s);
+    let (spot, eye) = (&d.spots[0], &d.red_eye[0]);
+    assert!(near(spot.points[0], 0.2, 0.3) && near(spot.source_offset.unwrap(), 0.1, 0.0));
+    assert!(near(eye.center, 0.2, 0.3) && near(eye.catchlight.unwrap(), 0.5, 0.0));
+    assert!((eye.rx - 0.03).abs() < 1e-9 && (eye.ry - 0.01).abs() < 1e-9);
+}
+
+#[test]
+fn a_spot_stays_on_its_content_when_a_transformed_photo_turns() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.geometry.vertical = 30.0;
+    let p = Point::new(0.3, 0.4);
+    let offset = Point::new(0.05, 0.0);
+    let q = Point::new(p.x + offset.x, p.y + offset.y);
+    d.spots = vec![Spot { points: vec![p], source_offset: Some(offset), ..Default::default() }];
+    d.red_eye = vec![RedEye { center: p, rx: 0.03, ry: 0.01, ..Default::default() }];
+    // masks at the spot and at its source place, which set_develop puts on the photo
+    let (mut at_spot, mut at_source) = (radial_at(p), radial_at(q));
+    at_source.id = 2;
+    at_spot.on_photo = false;
+    at_source.on_photo = false;
+    d.masks = vec![at_spot, at_source];
+    s.set_develop(id, d, "Spots").unwrap();
+    let d = active_dev(&s);
+    let norm_of = |s: &Session, d: &DevelopSettings, i: usize| match &d.masks[i].components[0].shape {
+        MaskShape::Radial { center, .. } => s.mask_frame(id, d).unwrap().for_mask(true).mask_to_norm(*center),
+        other => panic!("{other:?}"),
+    };
+    let near = |a: Point, b: Point| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
+    assert!(near(norm_of(&s, &d, 0), p) && near(norm_of(&s, &d, 1), q), "masks start at the spot and its source");
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let d = active_dev(&s);
+    let (spot, eye) = (&d.spots[0], &d.red_eye[0]);
+    let moved = spot.points[0];
+    assert!(near(moved, norm_of(&s, &d, 0)), "{moved:?} vs {:?}", norm_of(&s, &d, 0));
+    assert!(near(eye.center, norm_of(&s, &d, 0)), "{:?} vs {:?}", eye.center, norm_of(&s, &d, 0));
+    let source = Point::new(moved.x + spot.source_offset.unwrap().x, moved.y + spot.source_offset.unwrap().y);
+    assert!(near(source, norm_of(&s, &d, 1)), "{source:?} vs {:?}", norm_of(&s, &d, 1));
+    // not the plain quarter turn (1 − y, x), so the warp is in play
+    assert!((moved.x - (1.0 - p.y)).hypot(moved.y - p.x) > 1e-3, "{moved:?}");
+}
+
+#[test]
+fn turning_twice_inside_an_interaction_brings_spots_back() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.spots = vec![Spot { points: vec![Point::new(0.2, 0.3)], ..Default::default() }];
+    d.red_eye = vec![RedEye { center: Point::new(0.2, 0.3), rx: 0.03, ry: 0.01, ..Default::default() }];
+    s.set_develop(id, d, "Spots").unwrap();
+    s.begin_interaction("Drag").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    s.end_interaction().unwrap();
+    let d = active_dev(&s);
+    let (spot, eye) = (&d.spots[0], &d.red_eye[0]);
+    let near = |p: Point| (p.x - 0.2).abs() < 1e-9 && (p.y - 0.3).abs() < 1e-9;
+    assert!(near(spot.points[0]) && near(eye.center), "{:?} {:?}", spot.points, eye.center);
+    assert!((eye.rx - 0.03).abs() < 1e-9 && (eye.ry - 0.01).abs() < 1e-9);
+}
+
+#[test]
+fn a_pet_eye_catchlight_turns_on_screen_through_a_flip() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.crop.flip_h = true;
+    let c = Point::new(-0.35, -0.35);
+    d.red_eye = vec![RedEye { center: Point::new(0.2, 0.3), pet: true, catchlight: Some(c), ..Default::default() }];
+    s.set_develop(id, d, "Pet eye").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    // mirrored on screen, the photo turns the other way there: up-left becomes down-left
+    let got = active_dev(&s).red_eye[0].catchlight.unwrap();
+    assert!((got.x - c.x).abs() < 1e-9 && (got.y + c.y).abs() < 1e-9, "{got:?}");
 }
 
 #[test]

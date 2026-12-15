@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+use web_time::Instant;
 
 /// Format version of the profile files.
 const VERSION: u32 = 1;
@@ -33,6 +35,9 @@ pub const BUNDLED: &[(&str, &str)] = &[
     ("ILCE-7M4", include_str!("../../../assets/camera-profiles/ILCE-7M4.json")),
     ("ILCE-7RM5", include_str!("../../../assets/camera-profiles/ILCE-7RM5.json")),
     ("NIKON D5300", include_str!("../../../assets/camera-profiles/NIKON_D5300.json")),
+    ("NIKON D750", include_str!("../../../assets/camera-profiles/NIKON_D750.json")),
+    ("NIKON D780", include_str!("../../../assets/camera-profiles/NIKON_D780.json")),
+    ("NIKON D90", include_str!("../../../assets/camera-profiles/NIKON_D90.json")),
     ("NIKON Z 6_2", include_str!("../../../assets/camera-profiles/NIKON_Z_6_2.json")),
     ("NIKON Z 8", include_str!("../../../assets/camera-profiles/NIKON_Z_8.json")),
     ("X-H2S", include_str!("../../../assets/camera-profiles/X-H2S.json")),
@@ -72,9 +77,12 @@ impl CameraProfile {
         Mat3(self.matrix)
     }
 
-    /// Whether the data is usable (bounded matrix, table shape matching its data).
+    /// Whether the data is usable (bounded matrix that a fit would keep, table shape matching its
+    /// data). A profile saved before the fit refused implausible matrices (#3973) may hold one.
     fn valid(&self) -> bool {
-        let matrix = self.matrix.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0) && Mat3(self.matrix).inverse().is_some();
+        let matrix = self.matrix.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0)
+            && Mat3(self.matrix).inverse().is_some()
+            && crate::camera_preview::plausible_matrix(&Mat3(self.matrix));
         let table = self.hue_sat.as_ref().is_none_or(|t| {
             let dims = (1..=4096).contains(&t.hue_divisions) && (2..=4096).contains(&t.sat_divisions) && (1..=4096).contains(&t.val_divisions);
             let len = t.hue_divisions.checked_mul(t.sat_divisions).and_then(|n| n.checked_mul(t.val_divisions));
@@ -170,6 +178,22 @@ pub fn save(profile: &CameraProfile, dir: &Path) -> Result<PathBuf, String> {
     // a fresh temp file renamed over the profile: never a fixed `.tmp` name, which a planted link
     // would have written through
     lightcraft_catalog::safe_file::write_atomic(&path, &json).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Drop any cached lookup for this model: an earlier miss must not hide the profile just saved.
+    // Other spellings of the model map to the same file (`Foo Bar` and `Foo_Bar`), so drop those too.
+    // Lock order is cache, then CACHE_KEY, as in cache_key(). Both are held while the key is refreshed,
+    // so a concurrent lookup or render cannot pair the new profile with the old key.
+    let mut cache_guard = cache().lock().unwrap_or_else(PoisonError::into_inner);
+    cache_guard.retain(|key, _| normalize_for_local_match(&key.1) != normalize_for_local_match(&profile.model));
+    let mut key_guard = key_lock().lock().unwrap_or_else(PoisonError::into_inner);
+    // The global key always describes dir(), not the directory this save wrote to.
+    let global = crate::camera_profiles::dir();
+    let fresh = cache_key_for(global.as_deref());
+    // If the global key changed (e.g. an external tool added another profile), clear all cached
+    // lookups so they are refreshed on next access.
+    if key_guard.as_ref().map(|s| s.key) != Some(fresh) {
+        cache_guard.clear();
+    }
+    *key_guard = Some(KeyState { key: fresh, dir: global, scanned: Instant::now() });
     Ok(path)
 }
 
@@ -205,6 +229,9 @@ fn get_from(model: &str, directory: Option<&Path>) -> Option<Arc<CameraProfile>>
     // instead of falling back to the bundled profile.
     let model = canonical_model(model);
     let key = (directory.map(Path::to_path_buf), model.to_owned());
+
+    // Refresh the cache key to detect external profile additions/removals before consulting the cache.
+    cache_key_at(directory, Instant::now());
     let mut cache = cache().lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(hit) = cache.get(&key) {
         return hit.clone();
@@ -223,7 +250,7 @@ fn get_from(model: &str, directory: Option<&Path>) -> Option<Arc<CameraProfile>>
             let mut ranked: Vec<(u8, PathBuf)> = Vec::new();
             for e in &entries {
                 let path = e.path();
-                if !path.extension().is_some_and(|x| x == "json") || !path.is_file() {
+                if path.extension().is_none_or(|x| x != "json") || !path.is_file() {
                     continue;
                 }
                 let rank = if path.file_stem().is_some_and(|s| normalize_for_local_match(&s.to_string_lossy()) == needle) { 1 } else { 2 };
@@ -243,11 +270,74 @@ fn get_from(model: &str, directory: Option<&Path>) -> Option<Arc<CameraProfile>>
     profile
 }
 
-/// Changes when the profiles folder's contents change (per process): part of the render cache
-/// keys, so thumbnails rendered before a profile existed are not reused after.
+/// How often the profiles folder is scanned again for [`cache_key`].
+const RESCAN_EVERY: Duration = Duration::from_secs(1);
+
+/// The render cache key last computed: the folder it describes, the key and when it was scanned.
+struct KeyState {
+    key: u64,
+    dir: Option<PathBuf>,
+    scanned: Instant,
+}
+
+static CACHE_KEY: OnceLock<Mutex<Option<KeyState>>> = OnceLock::new();
+
+fn key_lock() -> &'static Mutex<Option<KeyState>> {
+    CACHE_KEY.get_or_init(Default::default)
+}
+
+/// Identity of the camera profiles and of the currently loaded lens database: part of the render
+/// cache keys, so thumbnails rendered before a profile existed or before a lens reload are not reused
+/// after. The profiles folder is scanned at most once per [`RESCAN_EVERY`], so a grid of thumbnails
+/// does not rescan it per photo. A lens reload changes only the lens part of the key.
 pub fn cache_key() -> u64 {
+    cache_key_with_lens(cache_key_at(dir().as_deref(), Instant::now()), crate::lens_profiles::cache_key())
+}
+
+/// [`cache_key`] for `directory` as of `now`.
+fn cache_key_at(directory: Option<&Path>, now: Instant) -> u64 {
+    // Fast path: check if we can reuse the cached key without taking both locks.
+    if let Some(state) = key_lock().lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        && state.dir.as_deref() == directory
+        && now.saturating_duration_since(state.scanned) < RESCAN_EVERY
+    {
+        return state.key;
+    }
+    // Lock order is cache, then CACHE_KEY, as in save(). The scan runs under both locks, so a save()
+    // cannot land between the scan and the publishing of its result.
+    let mut cache_guard = cache().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = key_lock().lock().unwrap_or_else(PoisonError::into_inner);
+    // Re-check under the locks: another caller may have refreshed the key while we waited.
+    if let Some(state) = guard.as_ref()
+        && state.dir.as_deref() == directory
+        && now.saturating_duration_since(state.scanned) < RESCAN_EVERY
+    {
+        return state.key;
+    }
+    let fresh = cache_key_for(directory);
+    if guard.as_ref().map(|s| s.key) != Some(fresh) {
+        // The profile set changed outside save(): drop cached lookups (including
+        // misses) so a profile added externally is found, not hidden by an old miss.
+        cache_guard.clear();
+    }
+    *guard = Some(KeyState { key: fresh, dir: directory.map(Path::to_path_buf), scanned: now });
+    fresh
+}
+
+/// Digest of the built-in profiles, computed once per process.
+fn bundled_key() -> u64 {
     static KEY: OnceLock<u64> = OnceLock::new();
-    *KEY.get_or_init(|| cache_key_for(dir().as_deref()))
+    *KEY.get_or_init(|| {
+        let mut h = lightcraft_preview::Hasher128::new();
+        for (model, json) in BUNDLED {
+            h.str(model).str(json);
+        }
+        h.finish().0 as u64
+    })
+}
+
+fn cache_key_with_lens(profile_key: u64, lens_key: u64) -> u64 {
+    lightcraft_preview::Hasher128::new().str("camera-profiles-with-lens-v2").u64(profile_key).u64(lens_key).finish().0 as u64
 }
 
 fn cache_key_for(directory: Option<&Path>) -> u64 {
@@ -268,9 +358,7 @@ fn cache_key_for(directory: Option<&Path>) -> u64 {
     for (name, len, modified) in &files {
         h.str(name).u64(*len).u64(modified.as_secs()).u64(u64::from(modified.subsec_nanos()));
     }
-    for (model, json) in BUNDLED {
-        h.str(model).str(json);
-    }
+    h.u64(bundled_key());
     h.finish().0 as u64
 }
 
@@ -310,16 +398,17 @@ fn thinned<T>(items: Vec<T>) -> impl Iterator<Item = T> {
 impl Pool {
     /// Add one raw file's colour pairs and tone samples. A photo too dark or colourless for colour pairs still gives
     /// its tone samples (the shadows the pooled curve needs) without counting toward the profile's photos. `Ok(None)`
-    /// when the file can't contribute (not an ARW, NEF or RAF without colour matrices, no usable or a black-and-white
+    /// when the file can't contribute (not a supported RAW without colour matrices, no usable or a black-and-white
     /// camera JPEG).
     pub fn add(&mut self, bytes: &[u8]) -> Result<Option<Added>, String> {
         let mut raw = lightcraft_raw::decode(bytes).map_err(|e| e.to_string())?;
         // colour only: geometric lens corrections would stop the sensor proxy from binning (the pairs still follow
         // the warp the camera applied to its JPEG)
+        let correction = crate::camera_preview::correspondence_correction(&raw, bytes);
         let lens = crate::camera_preview::lens_geometry(&raw.opcodes.list3);
         raw.opcodes.list3.retain(|op| !op.is_lens_correction());
         let Some(model) = raw.metadata.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) else { return Ok(None) };
-        let Some(samples) = crate::camera_preview::profile_samples(&raw, bytes, lens.as_ref()) else { return Ok(None) };
+        let Some(samples) = crate::camera_preview::profile_samples(&raw, bytes, lens.as_ref(), correction.as_ref()) else { return Ok(None) };
         let entry = self.models.entry(model.to_owned()).or_default();
         let colour = !samples.colour.is_empty();
         if colour {
@@ -376,6 +465,74 @@ mod tests {
     }
 
     #[test]
+    fn public_cache_key_includes_the_configured_lens_database() {
+        const CHILD: &str = "LIGHTCRAFT_TEST_CAMERA_CACHE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("lc-camera-key-wiring-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("lens.xml"),
+                r#"<lensdatabase><lens><maker>Test</maker><model>18mm</model><mount>T</mount><cropfactor>1.5</cropfactor>
+                <calibration><distortion model="poly3" focal="18" k1="-0.03" /></calibration></lens></lensdatabase>"#,
+            )
+            .unwrap();
+            // The loaded snapshots and configured camera-profile folder belong to the child only.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "camera_profiles::tests::public_cache_key_includes_the_configured_lens_database", "--nocapture"])
+                .env(CHILD, "1")
+                .env(crate::lens_profiles::ENV, &dir)
+                .env("LIGHTCRAFT_CONFIG_DIR", &dir)
+                .env("LIGHTCRAFT_CAMERA_PROFILES", &dir)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        assert!(crate::lens_profiles::database().is_some(), "fixture database was loaded by the public loader");
+        let lens_key = crate::lens_profiles::cache_key();
+        assert_ne!(lens_key, 0);
+        let directory = dir().unwrap();
+        let profile = profile();
+        save(&profile, &directory).unwrap();
+        assert_eq!(get(&profile.model).as_deref(), Some(&profile));
+        let profile_key = cache_key_for(Some(&directory));
+        let first = cache_key();
+        assert_eq!(first, cache_key_with_lens(profile_key, lens_key));
+        assert_ne!(first, cache_key_with_lens(profile_key, 0), "public camera key must forward the loaded lens key");
+        // The culling path now reuses rendered views before decoding. Their identity
+        // must follow the same loaded lens snapshot as camera fitting and thumbnails.
+        let mut session = crate::Session::with_demo();
+        let id = session.active().unwrap();
+        let view = session.loupe_job(id, 64, 64, true).unwrap();
+        let (views, view_key) = view.view_cache.as_ref().unwrap();
+        views.put_memory(*view_key, std::sync::Arc::new(lightcraft_raster::Rgba8::from_fn(64, 64, |_, _| [7, 19, 31, 255])));
+        assert!(session.loupe_job(id, 64, 64, true).unwrap().cached_view().is_some());
+
+        let file = directory.join("lens.xml");
+        let xml = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, xml.replace("-0.03", "-0.05")).unwrap();
+        assert_eq!(cache_key(), first, "unreloaded files do not change the loaded database");
+        crate::lens_profiles::replaced();
+        assert_ne!(cache_key(), first, "camera keys follow runtime lens replacements too");
+        let new_lens_key = crate::lens_profiles::cache_key();
+        assert_eq!(cache_key(), cache_key_with_lens(profile_key, new_lens_key));
+        assert!(session.loupe_job(id, 64, 64, true).unwrap().cached_view().is_none(), "a view from the old snapshot is not reused");
+        std::fs::write(&file, xml).unwrap();
+        crate::lens_profiles::reload();
+        assert_eq!(cache_key(), first, "restored semantic data restores the camera key");
+        assert!(session.loupe_job(id, 64, 64, true).unwrap().cached_view().is_some(), "restoring the snapshot restores its view identity");
+
+        // A saved profile applies at once: the lookup returns it and the camera key changes.
+        let mut replacement = profile.clone();
+        replacement.samples *= 100;
+        save(&replacement, &directory).unwrap();
+        assert_ne!(cache_key_for(Some(&directory)), profile_key, "the saved profile changes the camera profile fingerprint");
+        assert_eq!(get(&profile.model).as_deref(), Some(&replacement), "a saved profile replaces the loaded one");
+        assert_ne!(cache_key(), first, "a saved profile changes the camera render key");
+    }
+
+    #[test]
     fn profiles_round_trip_and_reject_bad_files() {
         let dir = std::env::temp_dir().join(format!("lc-camera-profiles-{}", std::process::id()));
         let path = save(&profile(), &dir).unwrap();
@@ -400,6 +557,10 @@ mod tests {
         let mut p = profile();
         p.version = 99;
         assert!(bad(p), "unknown version");
+        let mut p = profile();
+        // #3973's refused fit: blue led by red and blue together, an orange turns magenta
+        p.matrix[2] = [2.97, -4.50, 2.57];
+        assert!(bad(p), "a matrix the fit would refuse");
         // a pooled tone curve round-trips; a broken one (knots going backwards) is a damaged file
         let toned = profile().with_tone(lightcraft_pipeline::tone::default_raw_camera_tone());
         let path = save(&toned, &dir).unwrap();
@@ -472,6 +633,13 @@ mod tests {
     }
 
     #[test]
+    fn lens_database_identity_invalidates_camera_render_cache() {
+        assert_ne!(cache_key_with_lens(1234, 0), cache_key_with_lens(1234, 123));
+        assert_ne!(cache_key_with_lens(1234, 123), cache_key_with_lens(1234, 456));
+        assert_eq!(cache_key_with_lens(1234, 123), cache_key_with_lens(1234, 123));
+    }
+
+    #[test]
     fn same_second_profile_replacement_changes_render_cache_key() {
         let dir = std::env::temp_dir().join(format!("lc-camera-profile-cache-{}", std::process::id()));
         let mut first = profile();
@@ -501,6 +669,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         assert_ne!(before_key, after_key, "a changed profile must not reuse the previous render cache");
+    }
+
+    #[test]
+    fn saved_profile_is_found_after_earlier_miss() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        let model = format!("TESTMISS-{}-{stamp}", std::process::id());
+        let isolated = std::env::temp_dir().join(format!("lc-camera-profile-miss-{}-{stamp}", std::process::id()));
+        let mut saved = profile();
+        saved.model = model.clone();
+
+        // A lookup before anything is saved caches the miss.
+        assert!(get_from(&model, Some(&isolated)).is_none(), "no profile saved yet");
+
+        // Saving replaces the on-disk file that the lookup reads.
+        let saved_path = save(&saved, &isolated).unwrap();
+
+        assert_eq!(get_from(&model, Some(&isolated)).as_deref(), Some(&saved), "a profile saved after the first lookup must be returned");
+        let _ = std::fs::remove_file(saved_path);
+        let _ = std::fs::remove_dir_all(&isolated);
+    }
+
+    #[test]
+    fn saved_profile_is_found_after_earlier_miss_review_regression_1() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        let alias = format!("TESTALIAS {} {stamp}", std::process::id());
+        let saved_model = alias.replace(' ', "_");
+        assert_eq!(file_name(&alias), file_name(&saved_model));
+        cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((None, alias.clone()), None);
+        let dir = std::env::temp_dir().join(format!("lc-camera-profile-alias-{}-{stamp}", std::process::id()));
+        let mut saved = profile();
+        saved.model = saved_model;
+        save(&saved, &dir).unwrap();
+        let still_cached = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&(None, alias.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!still_cached, "saving a profile must invalidate the cached miss for {alias:?}, which maps to the same file");
     }
 
     #[test]
@@ -625,5 +828,21 @@ mod tests {
         assert_eq!(files, Some(2), "local profile selection must not depend on filesystem iteration order");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_profile_addition_changes_cache_key() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        let profiles_dir = std::env::temp_dir().join(format!("lc-camera-profile-external-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&profiles_dir).unwrap();
+        let now = Instant::now();
+        let before = cache_key_at(Some(&profiles_dir), now);
+        let mut external = profile();
+        external.model = format!("TESTEXT-{}-{stamp}", std::process::id());
+        let path = profiles_dir.join(file_name(&external.model));
+        std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+        let after = cache_key_at(Some(&profiles_dir), now + RESCAN_EVERY);
+        let _ = std::fs::remove_dir_all(&profiles_dir);
+        assert_ne!(before, after, "a profile added outside save() must change the render cache key");
     }
 }

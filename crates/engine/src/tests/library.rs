@@ -520,13 +520,13 @@ fn scale_100k_library_queries() {
     m("undo", &mut || {
         s.execute("edit.undo", &serde_json::json!({})).unwrap();
     });
-    // a 20k-photo album shown in its own order (capture-date sort, no filter)
+    // a 20k-photo album sorted by capture date (no filter)
     let big = s.execute("album.create", &serde_json::json!({"name": "Big"})).unwrap()["id"].as_u64().unwrap();
     let ids: Vec<u64> = (0..n).rev().step_by(5).map(|i| i + 1).collect();
     m("add 20k to an album", &mut || {
         s.execute("album.addPhotos", &serde_json::json!({"id": big, "ids": ids})).unwrap();
     });
-    m("album of 20k (album order)", &mut || {
+    m("album of 20k (capture-date sort)", &mut || {
         s.execute("library.source", &serde_json::json!({"kind": "album", "id": big})).unwrap();
         let _ = s.visible_cloned();
     });
@@ -915,4 +915,30 @@ fn the_hold_of_the_view_is_kept_with_the_library_and_holds_nothing_over_from_ano
     assert!(!s.visible_cloned().contains(&id));
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4411: a regular album sorted by Capture Date lists its photos by capture date, as All Photos does,
+/// not in the order they were added to the album; descending is the reverse of ascending.
+#[test]
+fn an_album_sorted_by_capture_date_follows_capture_dates_not_the_order_added() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(4).map(|p| p.id).collect();
+    for (i, id) in ids.iter().enumerate() {
+        let captured = Some(format!("2020-0{}-01T10:00:00", i + 1));
+        s.catalog.apply(lightcraft_catalog::Op::SetCaptured { id: *id, captured }).unwrap();
+    }
+    // added neither oldest first nor newest first
+    let added = [ids[2], ids[0], ids[3], ids[1]];
+    let album = s.execute("album.create", &json!({"name": "Mixed"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": added.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+
+    for ascending in [false, true] {
+        s.execute("library.sort", &json!({"key": "captureDate", "ascending": ascending})).unwrap();
+        s.execute("library.source", &json!({"kind": "all"})).unwrap();
+        let expected: Vec<_> = s.visible_cloned().into_iter().filter(|id| added.contains(id)).collect();
+        s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        let shown = s.visible_cloned();
+        assert_eq!(shown, expected, "ascending={ascending}: the album follows the capture dates, as All Photos does");
+        assert_ne!(shown, added, "ascending={ascending}: not the order they were added");
+    }
 }

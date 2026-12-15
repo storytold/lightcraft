@@ -1,0 +1,1088 @@
+//! Convert Negative through the command layer: switching it on measures the scan, the preset and
+//! choices are validated, the sliders are ordinary develop controls, the picker stores the film
+//! base and the gray point, and copy / paste carries the conversion to the rest of a roll.
+
+use serde_json::json;
+
+use crate::Session;
+
+fn negative(s: &Session) -> lightcraft_develop::Negative {
+    s.develop_of(s.active().unwrap()).unwrap().negative.clone()
+}
+
+#[test]
+fn switching_on_measures_and_settings_follow() {
+    let mut s = Session::with_demo();
+    assert!(!negative(&s).enabled);
+    let r = s.execute("develop.negative", &json!({})).unwrap();
+    assert_eq!(r["enabled"], true, "{r}");
+    assert_eq!(r["presetName"], "Standard");
+    let n = negative(&s);
+    let m = n.measured.expect("measured when switched on");
+    assert!((0..3).all(|ch| m.white[ch] < m.black[ch]), "{m:?}");
+    // a preset by any spelling, the advanced choices by name ("" = the preset's)
+    s.execute("develop.negative", &json!({"preset": "portra400", "advanced": true, "tone": "cinematic", "look": "", "wb": "warm"})).unwrap();
+    let n = negative(&s);
+    assert_eq!((n.preset.as_str(), n.advanced, n.tone.as_str(), n.wb.as_str()), ("Portra 400", true, "cinematic", "warm"));
+    assert_eq!(n.measured, Some(m), "not measured again unless asked");
+    // the sliders are develop controls
+    s.execute("develop.set", &json!({"control": "negative.exposure", "value": 9})).unwrap();
+    assert_eq!(negative(&s).exposure, 5.0, "clamped by its spec");
+    // off keeps everything, so on again is the same conversion
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    assert!(!negative(&s).enabled && negative(&s).measured == Some(m));
+    // one undo step per change
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(negative(&s).enabled);
+}
+
+#[test]
+fn bad_arguments_are_errors() {
+    let mut s = Session::with_demo();
+    for p in [
+        json!({"preset": "Kodachrome 25"}),
+        json!({"preset": 3}),
+        json!({"tone": "spicy"}),
+        json!({"look": 1}),
+        json!({"border": 90}),
+        json!({"border": "x"}),
+    ] {
+        assert!(s.execute("develop.negative", &p).is_err(), "{p}");
+    }
+    for p in [json!({}), json!({"x": 0.5}), json!({"x": 0.5, "y": 0.5, "target": "sky"})] {
+        assert!(s.execute("develop.negativePick", &p).is_err(), "{p}");
+    }
+    assert!(!negative(&s).enabled, "nothing changed");
+}
+
+#[test]
+fn the_picker_stores_the_base_and_the_gray_point() {
+    let mut s = Session::with_demo();
+    let r = s.execute("develop.negativePick", &json!({"x": 0.01, "y": 0.01})).unwrap();
+    assert_eq!((r["enabled"].as_bool(), r["advanced"].as_bool()), (Some(true), Some(true)), "{r}");
+    let n = negative(&s);
+    let base = n.base.expect("a base");
+    assert!(base.iter().all(|v| (0.0..=1.0).contains(v)), "{base:?}");
+    assert!(n.measured.is_some());
+    s.execute("develop.negativePick", &json!({"x": 2.0, "y": -1.0, "target": "gray"})).unwrap();
+    assert!(negative(&s).gray.is_some(), "points outside the photo clamp to its edge");
+    s.execute("develop.negative", &json!({"clearBase": true, "clearGray": true})).unwrap();
+    let n = negative(&s);
+    assert!(n.base.is_none() && n.gray.is_none());
+}
+
+/// A pick on the far edge reads the same neighborhood as a pick inside the last pixel row or column.
+#[test]
+fn a_pick_on_the_far_edge_reads_the_last_pixel() {
+    use crate::media::SourceLevel;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let (w, h) = (48usize, 32usize);
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32, (i / w) as f32);
+        *px = [0.1 + 0.8 * x / w as f32, 0.1 + 0.8 * y / h as f32, 0.5];
+    }
+    let img = std::sync::Arc::new(img);
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    s.media.insert_with_info(id, SourceLevel::Preview, img, info);
+    let base = |s: &mut Session, x: f64, y: f64| {
+        s.execute("develop.negativePick", &json!({"x": x, "y": y})).unwrap();
+        negative(s).base.unwrap()
+    };
+    let inside_x = 1.0 - 0.25 / w as f64;
+    let inside_y = 1.0 - 0.25 / h as f64;
+    assert_eq!(base(&mut s, 1.0, 0.5), base(&mut s, inside_x, 0.5), "right edge");
+    assert_eq!(base(&mut s, 0.5, 1.0), base(&mut s, 0.5, inside_y), "bottom edge");
+}
+
+#[test]
+fn copy_and_paste_carries_the_conversion_to_another_frame() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    let first = negative(&s);
+    s.execute("develop.copy", &json!({"groups": ["negative"]})).unwrap();
+    let ids: Vec<u64> = s.visible_cloned().iter().map(|p| p.0).collect();
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    assert!(!negative(&s).enabled);
+    s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(negative(&s), first, "the roll converts with the first frame's measurement");
+}
+
+#[test]
+fn booleans_must_be_booleans_and_atomic_on_error() {
+    let mut s = Session::with_demo();
+    for p in [json!({"on": "false"}), json!({"advanced": 1}), json!({"measure": "yes"}), json!({"clearBase": 0}), json!({"clearGray": "x"})] {
+        assert!(s.execute("develop.negative", &p).is_err(), "{p}");
+    }
+    // a valid preset next to an invalid tone changes nothing
+    assert!(s.execute("develop.negative", &json!({"preset": "Gold 200", "tone": "spicy"})).is_err());
+    assert_eq!(negative(&s), lightcraft_develop::Negative::default());
+    for p in [json!({"target": 123}), json!({"x": 0.5, "y": 0.5, "target": 7})] {
+        assert!(s.execute("develop.negativePick", &p).is_err(), "{p}");
+    }
+    assert_eq!(negative(&s), lightcraft_develop::Negative::default());
+}
+
+#[test]
+fn off_changes_the_choices_and_can_still_measure() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({"on": false, "preset": "Gold 200"})).unwrap();
+    let n = negative(&s);
+    assert!(!n.enabled && n.measured.is_none());
+    assert_eq!(n.preset, "Gold 200");
+    let r = s.execute("develop.negative", &json!({"on": false, "measure": true, "border": 20})).unwrap();
+    assert!(!negative(&s).enabled && negative(&s).measured.is_some());
+    assert_eq!(r["border"], json!(20.0));
+}
+
+#[test]
+fn the_border_is_validated_and_changes_the_measurement() {
+    let mut s = Session::with_demo();
+    for b in [json!(-1), json!(46), json!("8")] {
+        assert!(s.execute("develop.negative", &json!({"border": b})).is_err(), "{b}");
+    }
+    s.execute("develop.negative", &json!({"border": 0})).unwrap();
+    let none = negative(&s).measured.unwrap();
+    s.execute("develop.negative", &json!({"measure": true, "border": 40})).unwrap();
+    let wide = negative(&s).measured.unwrap();
+    assert_ne!(none, wide, "a different border measures a different area");
+    s.execute("develop.negative", &json!({"measure": true, "border": 45})).unwrap();
+}
+
+#[test]
+fn the_measurement_is_taken_inside_the_crop_and_orientation() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let whole = negative(&s).measured.unwrap();
+    s.execute("crop.set", &json!({"rect": [0.5, 0.5, 1.0, 1.0]})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let cropped = negative(&s).measured.unwrap();
+    assert_ne!(whole, cropped, "the measurement follows the crop");
+    assert!(cropped.base.iter().chain(&cropped.black).chain(&cropped.white).all(|v| v.is_finite()));
+}
+
+#[test]
+fn a_second_pick_keeps_the_measurement_and_each_pick_is_one_undo_step() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negativePick", &json!({"x": 0.01, "y": 0.01})).unwrap();
+    let m = negative(&s).measured;
+    s.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5, "target": "gray"})).unwrap();
+    assert_eq!(negative(&s).measured, m);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(negative(&s).gray.is_none() && negative(&s).base.is_some());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!negative(&s).enabled);
+}
+
+#[test]
+fn without_a_photo_the_commands_fail_and_change_nothing() {
+    let mut s = Session::new();
+    assert!(s.execute("develop.negative", &json!({})).is_err());
+    assert!(s.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).is_err());
+}
+
+#[test]
+fn the_default_copy_carries_the_conversion_and_its_measurement() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negativePick", &json!({"x": 0.01, "y": 0.01})).unwrap();
+    s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    s.execute("develop.copy", &json!({})).unwrap();
+    let ids: Vec<u64> = s.visible_cloned().iter().map(|p| p.0).collect();
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let n = negative(&s);
+    assert!(n.enabled && n.preset == "Gold 200");
+    assert!(n.base.is_some() && n.measured.is_some(), "the roll converts with the first frame's measurement: {n:?}");
+}
+
+/// The automatic adjustments read the positive: a converted negative gives other answers than the
+/// same pixels left as they are.
+#[test]
+fn the_auto_commands_read_the_positive() {
+    let run = |on: bool| {
+        let mut s = Session::with_demo();
+        if on {
+            s.execute("develop.negative", &json!({})).unwrap();
+        }
+        let wb = s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        let pick = s.execute("develop.wbPick", &json!({"x": 0.5, "y": 0.5})).unwrap();
+        s.execute("develop.autoBwMix", &json!({})).unwrap();
+        let bw = s.develop_of(s.active().unwrap()).unwrap().bw_mix;
+        s.execute("develop.auto", &json!({})).unwrap();
+        let d = s.develop_of(s.active().unwrap()).unwrap();
+        (wb, pick, format!("{bw:?}"), format!("{:?}", d.light))
+    };
+    let (raw, positive) = (run(false), run(true));
+    assert_ne!(raw.0, positive.0, "auto white balance");
+    assert_ne!(raw.1, positive.1, "white balance selector");
+    assert_ne!(raw.2, positive.2, "auto B&W mix");
+    assert_ne!(raw.3, positive.3, "auto");
+}
+
+/// The Channel Mixer Neutral picker reads the positive: the same spot gives another mixer on a
+/// converted negative than on the scan left as it is.
+#[test]
+fn the_mixer_neutral_pick_reads_the_positive() {
+    let run = |on: bool| {
+        let mut s = Session::with_demo();
+        // a scan with a color cast, so its positive and the scan differ in more than brightness
+        let id = s.active().unwrap();
+        super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 0.0, false, 1.3);
+        if on {
+            s.execute("develop.negative", &json!({})).unwrap();
+        }
+        s.execute("develop.mixerNeutralPick", &json!({"x": 0.5, "y": 0.5})).unwrap()["mixer"].clone()
+    };
+    assert_ne!(run(false), run(true));
+}
+
+/// Auto Sync's Auto white balance is worked out on each photo's positive: a negative beside it gets
+/// what `develop.wb` Auto gives it alone.
+#[test]
+fn auto_sync_white_balance_reads_each_photos_positive() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, _]) = three_raws();
+    let wb = |s: &Session| {
+        let d = s.develop_of(b).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    // what Auto gives the converted negative on its own
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let alone = wb(&s);
+    s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+    assert_ne!(wb(&s), alone);
+    // the same photo reached through the active photo's switch to Auto
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert_eq!(wb(&s), alone);
+}
+
+/// A recipe that resets a Convert Negative slider to its default is a recipe, as for any slider
+/// (the conversion is left out of stored settings at its defaults).
+#[test]
+fn a_recipe_can_reset_a_negative_slider() {
+    let mut s = Session::with_demo();
+    let r = s.execute("preset.saveRecipe", &json!({"name": "Neg reset", "recipe": [{"id": "negative.exposure", "value": 0}]}));
+    let id = r.expect("saved")["id"].as_str().unwrap().to_string();
+    let p = s.presets.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(p.settings, json!({"negative": {"exposure": 0.0}}));
+}
+
+#[test]
+fn switching_on_turns_the_section_eye_back_on() {
+    let mut s = Session::with_demo();
+    let eye = |s: &Session| s.develop_of(s.active().unwrap()).unwrap().section_enabled("negative");
+    s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": false})).unwrap();
+    assert!(!eye(&s));
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    assert!(!eye(&s), "off leaves the section as it is");
+    s.execute("develop.negative", &json!({})).unwrap();
+    assert!(eye(&s) && negative(&s).enabled);
+    s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": false})).unwrap();
+    s.execute("develop.negativePick", &json!({"x": 0.01, "y": 0.01})).unwrap();
+    assert!(eye(&s), "a pick switches the conversion on and shows it");
+}
+
+/// An edit that switches the conversion off and Auto on reads each photo's own (unconverted)
+/// pixels, as Auto alone does with the conversion off.
+#[test]
+fn auto_sync_white_balance_follows_a_conversion_switched_off() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, _]) = three_raws();
+    let wb = |s: &Session| {
+        let d = s.develop_of(b).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    // what Auto gives the photo with the conversion off
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let alone = wb(&s);
+    // the same photo converted, with As Shot
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+    assert_ne!(wb(&s), alone);
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": false}, "wb": {"mode": "auto"}}})).unwrap();
+    assert!(!s.develop_of(b).unwrap().negative.enabled);
+    assert_eq!(wb(&s), alone);
+}
+
+/// Switching the conversion on hands the other frames the active photo's measurement, though it
+/// didn't change; an active photo without one leaves them their own.
+#[test]
+fn auto_sync_switching_on_carries_the_active_measurement() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, c]) = three_raws();
+    let of = |s: &Session, id: lightcraft_catalog::PhotoId| s.develop_of(id).unwrap().negative.clone();
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let own = of(&s, b).measured;
+    assert!(own.is_some());
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    assert!(of(&s, b).enabled);
+    assert_eq!(of(&s, b).measured, own, "the active photo has none to send");
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    let active = of(&s, a).measured;
+    assert!(active.is_some());
+    s.execute("library.select", &json!({"ids": [a.0, b.0, c.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    for id in [b, c] {
+        assert!(of(&s, id).enabled, "photo {}", id.0);
+        assert_eq!(of(&s, id).measured, active, "photo {}", id.0);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!of(&s, c).enabled);
+}
+
+/// The section eye is a way to switch the conversion on: the targets get the active photo's
+/// measurement then too, though no `negative` leaf changed.
+#[test]
+fn auto_sync_section_eye_on_carries_the_active_measurement() {
+    use super::autosync_wb::three_raws;
+    let (mut s, [a, b, _]) = three_raws();
+    let of = |s: &Session, id: lightcraft_catalog::PhotoId| s.develop_of(id).unwrap().negative.clone();
+    // each photo alone: converting, measured on its own scan, the section eye off
+    for (id, border) in [(a, 5.0), (b, 20.0)] {
+        s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        s.execute("develop.negative", &json!({"border": border})).unwrap();
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": false})).unwrap();
+    }
+    let active = of(&s, a).measured;
+    assert!(active.is_some() && of(&s, b).measured != active);
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    assert!(lightcraft_pipeline::negative::enabled(&s.develop_of(b).unwrap()));
+    assert_eq!(of(&s, b).measured, active);
+}
+
+/// An Auto white balance is worked out again when the conversion commands change the positive, in
+/// the same undo step.
+#[test]
+fn auto_white_balance_follows_the_conversion() {
+    let mut s = Session::with_demo();
+    let wb = |s: &Session| {
+        let d = s.develop_of(s.active().unwrap()).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    // As Shot stays as it is
+    s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
+    let as_shot = wb(&s);
+    s.execute("develop.negative", &json!({})).unwrap();
+    assert_eq!(wb(&s), as_shot);
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let scan = wb(&s);
+    s.execute("develop.negative", &json!({})).unwrap();
+    let converted = wb(&s);
+    assert_ne!(converted, scan);
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert_eq!(wb(&s), converted);
+    // the repeated Auto, then the conversion with its white balance
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(wb(&s), scan);
+    assert!(!negative(&s).enabled);
+    s.execute("develop.negativePick", &json!({"x": 0.01, "y": 0.01})).unwrap();
+    let picked = wb(&s);
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert_eq!(wb(&s), picked);
+}
+
+/// The photos Auto Sync carries an Auto white balance to get it worked out again on their own
+/// positive when the conversion goes on.
+#[test]
+fn auto_sync_auto_white_balance_follows_the_conversion() {
+    use super::autosync_wb::{close, raw_as_shot, three_raws};
+    let (mut s, [a, b, _]) = three_raws();
+    // a cast on the active photo too, so its own Auto moves with the conversion
+    raw_as_shot(&mut s, a, 5200.0, 4.0, false, 1.2);
+    let wb = |s: &Session| {
+        let d = s.develop_of(b).unwrap();
+        (d.wb.temp, d.wb.tint)
+    };
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let synced = wb(&s);
+    s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert!(close(wb(&s), synced), "{:?}, synced {synced:?}", wb(&s));
+}
+
+/// Turning the section eye on changes B's positive (A's measurement goes to B), so B's Auto white
+/// balance is worked out again, though A's white balance is the same; an As Shot one stays.
+#[test]
+fn auto_sync_auto_white_balance_follows_the_section_eye() {
+    use super::autosync_wb::{close, three_raws};
+    for auto in [true, false] {
+        let (mut s, [a, b, _]) = three_raws();
+        let wb = |s: &Session| {
+            let d = s.develop_of(b).unwrap();
+            (d.wb.temp, d.wb.tint)
+        };
+        // A converting with its section eye off, B converting with another measurement
+        for (id, border) in [(b, 20.0), (a, 5.0)] {
+            s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+            s.execute("develop.negative", &json!({"border": border})).unwrap();
+        }
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": false})).unwrap();
+        s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+        s.execute("develop.wb", &json!({"mode": if auto { "auto" } else { "asShot" }})).unwrap();
+        let before = wb(&s);
+        s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": true})).unwrap();
+        assert_eq!(s.develop_of(b).unwrap().negative.measured, s.develop_of(a).unwrap().negative.measured);
+        let synced = wb(&s);
+        if auto {
+            s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+            s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+            assert!(close(synced, wb(&s)), "{synced:?} vs alone {:?}", wb(&s));
+            assert!(!close(synced, before), "the conversion changed the Auto result");
+        } else {
+            assert_eq!(synced, before);
+        }
+    }
+}
+
+#[test]
+fn a_stated_border_measures_again() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({"border": 0})).unwrap();
+    let none = negative(&s).measured;
+    assert!(none.is_some());
+    let r = s.execute("develop.negative", &json!({"border": 40})).unwrap();
+    assert_ne!(negative(&s).measured, none);
+    assert_eq!(r["border"], json!(40.0));
+    s.execute("develop.negative", &json!({"on": false, "border": 0})).unwrap();
+    assert!(!negative(&s).enabled);
+    assert_eq!(negative(&s).measured, none);
+    assert!(s.execute("develop.negative", &json!({"measure": false, "border": 10})).is_err());
+    assert_eq!(negative(&s).measured, none);
+}
+
+/// An Auto white balance is worked out again by every edit that changes the conversion, whatever
+/// command makes it, and the refreshed value is in the edit's own undo step.
+mod auto_wb_follows {
+    use serde_json::json;
+
+    use super::super::autosync_wb::{close, raw_as_shot};
+    use crate::Session;
+
+    fn wb(s: &Session) -> (f64, f64) {
+        let d = s.develop_of(s.active().unwrap()).unwrap();
+        (d.wb.temp, d.wb.tint)
+    }
+
+    /// A photo with a colour cast on a decoded raw source, converted, white balance As Shot.
+    fn converted() -> Session {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.negative", &json!({})).unwrap();
+        s
+    }
+
+    /// The conversion switched off and the white balance `mode`.
+    fn scan(mut s: Session, mode: &str) -> Session {
+        s.execute("develop.negative", &json!({"on": false})).unwrap();
+        s.execute("develop.wb", &json!({"mode": mode})).unwrap();
+        s
+    }
+
+    /// A scan (white balance `mode`) with a conversion kept in a preset and on the clipboard.
+    fn scan_with_saved_look(mode: &str) -> Session {
+        let mut s = converted();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": -40})).unwrap();
+        s.execute("preset.create", &json!({"name": "Cold roll", "groups": ["negative"]})).unwrap();
+        s.execute("develop.copy", &json!({"groups": ["negative"]})).unwrap();
+        scan(s, mode)
+    }
+
+    /// A photo on Auto whose file is missing: nothing to decode, so a refresh that tries to read it fails.
+    pub(super) fn unreadable_auto() -> (Session, lightcraft_catalog::PhotoId) {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let p = Photo::new(
+            id,
+            Source::File { path: "/lightcraft-no-such-dir/IMG_001.jpg".into() },
+            "IMG_001.jpg",
+            "JPEG",
+            600,
+            400,
+            "2026-01-01T00:00:00",
+        );
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.wb.mode = lightcraft_develop::WbMode::Auto;
+        d.wb.temp = 5500.0;
+        d.wb.tint = 3.0;
+        s.catalog.apply(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        (s, id)
+    }
+
+    /// In Simple the Advanced-only choices don't reach the positive: changing one doesn't work Auto out again (the
+    /// photo is unreadable, so a refresh attempt would be named); in Advanced it does.
+    #[test]
+    fn an_advanced_only_choice_in_simple_leaves_auto_alone() {
+        let (mut s, _) = unreadable_auto();
+        let merge = |s: &mut Session, n: serde_json::Value| s.execute("develop.merge", &json!({"settings": {"negative": n}})).unwrap();
+        assert!(merge(&mut s, json!({"enabled": true, "advanced": false})).get("autoWbKept").is_some(), "switching it on converts");
+        let r = merge(&mut s, json!({"tone": "cinematic", "base": [0.5, 0.4, 0.3], "range": 5.0}));
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        let r = merge(&mut s, json!({"advanced": true}));
+        assert!(r.get("autoWbKept").is_some(), "Advanced applies them: {r}");
+        let r = merge(&mut s, json!({"tone": "linear"}));
+        assert!(r.get("autoWbKept").is_some(), "{r}");
+    }
+
+    /// The Advanced flag alone gives the same positive, so toggling only it doesn't work Auto out again.
+    #[test]
+    fn toggling_only_the_advanced_flag_leaves_auto_alone() {
+        let (mut s, id) = unreadable_auto();
+        let before = s.develop_of(id).unwrap().wb;
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+        for advanced in [true, false] {
+            let r = s.execute("develop.merge", &json!({"settings": {"negative": {"advanced": advanced}}})).unwrap();
+            assert!(r.get("autoWbKept").is_none(), "{advanced}: {r}");
+            assert_eq!(s.develop_of(id).unwrap().wb, before);
+        }
+    }
+
+    /// When the pixels don't load, the edit commits with the white balance the photo had (as the result says),
+    /// not the Auto values the edit brought (History steps included).
+    #[test]
+    fn a_failed_refresh_commits_the_white_balance_it_kept() {
+        let (mut s, id) = unreadable_auto();
+        let before = s.develop_of(id).unwrap().wb;
+        let r = s
+            .execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+        let d = s.develop_of(id).unwrap();
+        assert!(d.negative.enabled);
+        assert_eq!(d.wb, before);
+        assert!(s.catalog.photo(id).unwrap().history.iter().all(|h| h.settings.wb == before), "the History steps carry it too");
+    }
+
+    /// A photo on Custom that is asked for Auto while its pixels don't load keeps its Custom white balance.
+    #[test]
+    fn a_failed_refresh_keeps_a_custom_white_balance() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let before = s.develop_of(id).unwrap().wb;
+        assert_eq!(before.mode, lightcraft_develop::WbMode::Custom);
+        let r = s
+            .execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb, before);
+        assert!(s.catalog.photo(id).unwrap().history.iter().all(|h| h.settings.wb.temp != 7000.0), "no History step carries the refused Auto");
+    }
+
+    /// Runs `change`: the stored white balance is then what Auto gives on the new positive, it
+    /// moved, and one undo gives the previous one back.
+    fn follows(mut s: Session, change: impl FnOnce(&mut Session)) {
+        let before = wb(&s);
+        let undo = s.undo.len();
+        change(&mut s);
+        let stored = wb(&s);
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        assert!(!close(stored, before), "{stored:?} moved from {before:?}");
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        assert!(close(stored, wb(&s)), "stored {stored:?}, Auto now {:?}", wb(&s));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(wb(&s), before);
+    }
+
+    /// Runs `change` on a photo on As Shot: its white balance stays.
+    fn stays(mut s: Session, change: impl FnOnce(&mut Session)) {
+        let before = s.develop_of(s.active().unwrap()).unwrap().wb;
+        change(&mut s);
+        assert_eq!(s.develop_of(s.active().unwrap()).unwrap().wb, before);
+    }
+
+    fn section(s: &mut Session, on: bool) {
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": on})).unwrap();
+    }
+
+    #[test]
+    fn the_section_eye() {
+        let eye_off = |mode: &str| {
+            let mut s = converted();
+            section(&mut s, false);
+            s.execute("develop.wb", &json!({"mode": mode})).unwrap();
+            s
+        };
+        let eye_on = |mode: &str| {
+            let mut s = converted();
+            s.execute("develop.wb", &json!({"mode": mode})).unwrap();
+            s
+        };
+        follows(eye_off("auto"), |s| section(s, true));
+        follows(eye_on("auto"), |s| section(s, false));
+        stays(eye_off("asShot"), |s| section(s, true));
+        stays(eye_on("asShot"), |s| section(s, false));
+    }
+
+    #[test]
+    fn a_conversion_slider() {
+        let change = |s: &mut Session| {
+            s.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+        };
+        follows(
+            {
+                let mut s = converted();
+                s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+                s
+            },
+            change,
+        );
+        stays(converted(), change);
+    }
+
+    #[test]
+    fn a_merge_with_a_conversion() {
+        let change = |s: &mut Session| {
+            s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+        };
+        follows(scan(converted(), "auto"), change);
+        stays(scan(converted(), "asShot"), change);
+    }
+
+    /// A merge's label says nothing about its white balance: one that starts like a restore's still works Auto out again.
+    #[test]
+    fn a_merge_labelled_like_a_restore() {
+        let merge = |label: Option<&str>| {
+            let mut s = scan(converted(), "auto");
+            let mut args = json!({"settings": {"negative": {"enabled": true}}});
+            if let Some(label) = label {
+                args["label"] = json!(label);
+            }
+            s.execute("develop.merge", &args).unwrap();
+            wb(&s)
+        };
+        let default = merge(None);
+        assert_eq!(merge(Some("Restore film look")), default);
+        assert_eq!(merge(Some("History: film look")), default);
+    }
+
+    #[test]
+    fn a_preset_with_a_conversion() {
+        let change = |s: &mut Session| {
+            let id = s.presets.iter().find(|p| p.name == "Cold roll").unwrap().id.clone();
+            s.execute("preset.apply", &json!({"id": id})).unwrap();
+        };
+        follows(scan_with_saved_look("auto"), change);
+        stays(scan_with_saved_look("asShot"), change);
+    }
+
+    /// The preset panel's thumbnail and hover preview show the settings applying the preset commits, Auto white
+    /// balance included; a preset that converts alike is not worked out and nothing is remembered for it.
+    #[test]
+    fn the_preset_preview_is_the_applied_preset() {
+        let mut s = scan_with_saved_look("auto");
+        let id = s.active().unwrap();
+        let preset = s.presets.iter().find(|p| p.name == "Cold roll").unwrap().clone();
+        let before = s.develop_of(id).unwrap();
+        let shown = s.preset_applied(id, &preset, 1.0).unwrap();
+        assert!(!close((shown.wb.temp, shown.wb.tint), (before.wb.temp, before.wb.tint)), "the preview has the Auto of its positive");
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap(), shown);
+        assert_eq!(s.auto_wb_memo.len(), 1, "worked out once");
+        s.execute("preset.apply", &json!({"id": preset.id})).unwrap();
+        assert_eq!(*s.develop_of(id).unwrap(), shown);
+        // a preset that names nothing of the conversion
+        s.auto_wb_memo.clear();
+        let mut light = preset.clone();
+        light.settings = json!({"light": {"exposure": 1.0}});
+        s.preset_applied(id, &light, 1.0).unwrap();
+        assert!(s.auto_wb_memo.is_empty());
+    }
+
+    /// The remembered previews are dropped when the catalog changes without a commit of the photo (a source re-read
+    /// forgets decoded media through a system op): the preview works Auto out on the pixels now there.
+    #[test]
+    fn a_preview_is_worked_out_again_after_a_source_change() {
+        let mut s = scan_with_saved_look("auto");
+        let id = s.active().unwrap();
+        let preset = s.presets.iter().find(|p| p.name == "Cold roll").unwrap().clone();
+        let shown = s.preset_applied(id, &preset, 1.0).unwrap();
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 0.7);
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap(), shown, "remembered while nothing changed");
+        s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some((5200.0, 4.0)) }).unwrap();
+        let again = s.preset_applied(id, &preset, 1.0).unwrap();
+        assert!(!close((again.wb.temp, again.wb.tint), (shown.wb.temp, shown.wb.tint)), "{:?} vs {:?}", again.wb, shown.wb);
+    }
+
+    /// A preview of a photo whose pixels don't load keeps its white balance and is tried once, until the catalog changes.
+    #[test]
+    fn a_failed_preview_is_tried_once() {
+        let (mut s, id) = unreadable_auto();
+        let mut preset = s.presets[0].clone();
+        preset.settings = json!({"negative": {"enabled": true}});
+        let before = s.develop_of(id).unwrap().wb;
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before);
+        assert_eq!(s.auto_wb_memo.len(), 1, "the failure is remembered");
+        // the pixels become readable: the remembered answer stands until something changes
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before);
+        s.apply_system(lightcraft_catalog::Op::SetAsShotWb { id, wb: Some((5200.0, 4.0)) }).unwrap();
+        assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before, "tried again after a change");
+    }
+
+    /// A failed preview is tried again once it is old enough: a file that comes back without a catalog change shows
+    /// its Auto after a few seconds.
+    #[test]
+    fn a_failed_preview_is_tried_again_when_it_is_old() {
+        let (mut s, id) = unreadable_auto();
+        let mut preset = s.presets[0].clone();
+        preset.settings = json!({"negative": {"enabled": true}});
+        let before = s.develop_of(id).unwrap().wb;
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before);
+        // a catalog change would drop the memo: only the age may bring the retry
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before, "not again at once");
+        let old = web_time::Instant::now().checked_sub(crate::presets::AUTO_WB_RETRY * 2).expect("an instant in the past");
+        s.auto_wb_memo[0].3 = Some(old);
+        assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().wb, before, "tried again when old");
+        assert!(s.auto_wb_memo.iter().all(|m| m.3.is_none()), "the new answer is a success");
+    }
+
+    #[test]
+    fn a_paste() {
+        let change = |s: &mut Session| {
+            s.execute("develop.paste", &json!({})).unwrap();
+        };
+        follows(scan_with_saved_look("auto"), change);
+        stays(scan_with_saved_look("asShot"), change);
+    }
+
+    #[test]
+    fn an_unrelated_edit_leaves_it() {
+        for convert in [false, true] {
+            let mut s = converted();
+            if !convert {
+                s = scan(s, "auto");
+            } else {
+                s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+            }
+            let before = wb(&s);
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+            assert_eq!(wb(&s), before);
+        }
+    }
+
+    #[test]
+    fn a_slider_drag_ends_in_one_step_with_the_white_balance() {
+        let mut s = converted();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        let before = wb(&s);
+        let undo = s.undo.len();
+        s.begin_interaction("Temp").unwrap();
+        for v in [10.0, 25.0, 40.0] {
+            s.execute("develop.set", &json!({"control": "negative.temp", "value": v})).unwrap();
+            // the preview already shows the Auto white balance of the positive it draws
+            let shown = wb(&s);
+            assert!(!close(shown, before), "{shown:?} vs {before:?}");
+        }
+        s.end_interaction().unwrap();
+        assert_eq!(s.undo.len(), undo + 1);
+        let stored = wb(&s);
+        assert!(!close(stored, before));
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        assert!(close(stored, wb(&s)));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(wb(&s), before);
+    }
+
+    /// A version restored during a drag is its own step with its stored Auto white balance, not a preview the
+    /// drag's end works Auto out over.
+    #[test]
+    fn a_version_restored_during_a_drag_keeps_its_white_balance() {
+        let mut s = converted();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+        s.execute("version.create", &json!({"name": "Cold"})).unwrap();
+        // the version stores an Auto the photo's pixels would not give
+        let id = s.active().unwrap();
+        let mut versions = s.catalog.photo(id).unwrap().versions.clone();
+        let mut stored = (*versions[0].settings).clone();
+        (stored.wb.temp, stored.wb.tint) = (4321.0, 7.0);
+        versions[0].settings = std::sync::Arc::new(stored);
+        s.commit("Edit Version", lightcraft_catalog::Op::SetVersions { id, versions }).unwrap();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": -30})).unwrap();
+        s.begin_interaction("Temp").unwrap();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 10})).unwrap();
+        s.execute("version.restore", &json!({"index": 0})).unwrap();
+        s.end_interaction().unwrap();
+        let d = s.develop_of(id).unwrap();
+        assert_eq!(d.negative.temp, 40.0);
+        assert_eq!((d.wb.temp, d.wb.tint), (4321.0, 7.0));
+    }
+
+    #[test]
+    fn a_drag_back_to_the_start_restores_its_white_balance() {
+        let mut s = converted();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        let before = wb(&s);
+        let undo = s.undo.len();
+        s.begin_interaction("Temp").unwrap();
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+        let away = wb(&s);
+        assert!(!close(away, before), "{away:?} vs {before:?}");
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 0})).unwrap();
+        assert!(close(wb(&s), before), "preview back at the start: {:?} vs {before:?}", wb(&s));
+        s.end_interaction().unwrap();
+        assert!(close(wb(&s), before), "committed {:?} vs {before:?}", wb(&s));
+        assert!(s.undo.len() <= undo + 1);
+    }
+
+    /// Dragging a conversion slider on an Auto photo leaves the other selected photos' white balance
+    /// modes alone (as a typed value does), and the dragged photo ends where a typed value puts it.
+    #[test]
+    fn a_drag_with_auto_sync_leaves_the_other_photos_white_balance_mode() {
+        use super::super::autosync_wb::three_raws;
+        let setup = |b_mode: &str| {
+            let (mut s, [a, b, _]) = three_raws();
+            raw_as_shot(&mut s, a, 5200.0, 4.0, false, 1.2);
+            s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+            s.execute("develop.negative", &json!({})).unwrap();
+            s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+            if b_mode == "custom" {
+                s.execute("develop.wb", &json!({"mode": "custom", "temp": 4000.0, "tint": 0.0})).unwrap();
+            } else {
+                s.execute("develop.wb", &json!({"mode": b_mode})).unwrap();
+            }
+            s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+            (s, a, b)
+        };
+        for b_mode in ["custom", "asShot"] {
+            let (mut direct, a, b) = setup(b_mode);
+            direct.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+            let (mut dragged, _, _) = setup(b_mode);
+            let b_before = dragged.develop_of(b).unwrap().wb;
+            dragged.execute("develop.beginInteraction", &json!({"label": "Temp"})).unwrap();
+            for v in [10.0, 25.0, 40.0] {
+                dragged.execute("develop.set", &json!({"control": "negative.temp", "value": v})).unwrap();
+            }
+            dragged.execute("develop.endInteraction", &json!({})).unwrap();
+            let (db, kb) = (dragged.develop_of(b).unwrap(), direct.develop_of(b).unwrap());
+            assert_eq!(db.wb, b_before, "{b_mode}: B keeps its white balance");
+            assert_eq!(db.wb, kb.wb, "{b_mode}: B as after a typed value");
+            assert_eq!(dragged.develop_of(a).unwrap().wb, direct.develop_of(a).unwrap().wb, "{b_mode}: A as after a typed value");
+        }
+    }
+
+    /// The History step an edit pushes holds the settings the edit left, white balance included, so
+    /// going back to it reproduces the edit.
+    #[test]
+    fn the_history_step_holds_the_refreshed_white_balance() {
+        let mut s = scan(converted(), "auto");
+        let id = s.active().unwrap();
+        let scan_wb = wb(&s);
+        s.execute("develop.negative", &json!({})).unwrap();
+        let after = wb(&s);
+        assert!(!close(after, scan_wb), "{after:?} vs {scan_wb:?}");
+        let photo = s.catalog.photo(id).unwrap();
+        let last = photo.history.len() - 1;
+        let step = photo.history[last].settings.clone();
+        assert_eq!(*step, *s.develop_of(id).unwrap());
+        s.execute("history.restore", &json!({"index": last - 1})).unwrap();
+        assert!(close(wb(&s), scan_wb));
+        s.execute("history.restore", &json!({"index": last})).unwrap();
+        assert!(close(wb(&s), after), "restored {:?} vs {after:?}", wb(&s));
+    }
+
+    /// A drag whose previews could not read the photo still asks for what its edits asked: at the end the pixels load
+    /// and the Auto white balance is worked out, as the same merge does outside a drag.
+    #[test]
+    fn a_drag_that_could_not_read_works_auto_out_at_its_end() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        let r = s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        let d = s.develop_of(id).unwrap();
+        assert!(d.negative.enabled);
+        assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!(d.wb, custom);
+        assert_ne!((d.wb.temp, d.wb.tint), (7000.0, 20.0), "worked out on the pixels, not taken from the edit");
+    }
+
+    /// A History step restored during the drag brings its own white balance, which the end keeps: the Auto request
+    /// no preview worked out was replaced by that commit.
+    #[test]
+    fn a_history_step_restored_in_a_drag_keeps_its_white_balance() {
+        let (mut s, id) = unreadable_auto();
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.wb.temp = 6100.0;
+        d.wb.tint = 9.0;
+        let auto = d.wb;
+        let settings = std::sync::Arc::new(d);
+        let step = lightcraft_catalog::HistoryStep { label: "Auto step".into(), settings: settings.clone() };
+        let ops = vec![
+            lightcraft_catalog::Op::SetDevelop { id, settings, label: "Auto step".into(), edited: None },
+            lightcraft_catalog::Op::PushHistory { id, step },
+        ];
+        s.commit_keeping_wb("Auto step", lightcraft_catalog::Op::Batch { ops }).unwrap();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let step = s.catalog.photo(id).unwrap().history.iter().position(|h| h.settings.wb == auto).expect("a step with the Auto white balance");
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        s.execute("history.restore", &json!({"index": step})).unwrap();
+        let undo = s.undo.len();
+        let r = s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb, auto, "the restored step's white balance");
+        assert_eq!(s.undo.len(), undo, "the end adds no step");
+    }
+
+    /// An edit that names the white balance already shown still asks for it: restoring the drag's start white balance
+    /// in a later step replaces the Auto an earlier step asked for, so the end adds no step.
+    #[test]
+    fn a_drag_keeps_the_white_balance_restored_explicitly_to_the_one_shown() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        let undo = s.undo.len();
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        let wb = serde_json::to_value(custom).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": false}, "wb": wb}})).unwrap();
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        assert!(!d.negative.enabled);
+        assert_eq!(d.wb, custom);
+        assert_eq!(s.undo.len(), undo, "no step for a drag that came back");
+    }
+
+    /// A merge whose `wb` holds no white balance field changes none, so it doesn't replace the Auto the drag asked for
+    /// with the Custom the preview shows.
+    #[test]
+    fn an_empty_wb_object_in_a_merge_does_not_name_a_white_balance() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": false}, "wb": {}}})).unwrap();
+        super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Auto, "the drag still asks for Auto");
+        assert_ne!(d.wb, custom);
+    }
+
+    /// An Auto request no preview worked out is worked out at the end although the conversion is the start's again.
+    fn unresolved_auto_drag(
+        readable_at_the_end: bool,
+    ) -> (Session, lightcraft_catalog::PhotoId, lightcraft_develop::WhiteBalance, serde_json::Value) {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto", "temp": 7000.0, "tint": 20.0}}}))
+            .unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": false}, "wb": {}}})).unwrap();
+        if readable_at_the_end {
+            super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        }
+        let r = s.execute("develop.endInteraction", &json!({})).unwrap();
+        (s, id, custom, r)
+    }
+
+    #[test]
+    fn an_unresolved_auto_is_not_committed_unworked_when_the_photo_stays_unreadable() {
+        let (s, id, custom, r) = unresolved_auto_drag(false);
+        assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the start white balance stays");
+    }
+
+    #[test]
+    fn an_unresolved_auto_is_worked_out_at_the_end_when_the_photo_reads() {
+        let (s, id, custom, r) = unresolved_auto_drag(true);
+        assert!(r.get("autoWbKept").is_none(), "{r}");
+        let d = s.develop_of(id).unwrap();
+        assert!(!d.negative.enabled);
+        assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!(d.wb, custom);
+        assert_ne!((d.wb.temp, d.wb.tint), (7000.0, 20.0), "worked out on the pixels, not taken from the edit");
+    }
+
+    /// A preview that fell back to the Custom white balance tries the pending Auto request again when it can read
+    /// the photo, though the edit carries the Custom one shown.
+    #[test]
+    fn a_preview_tries_the_pending_auto_again_once_the_photo_reads() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 10})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "still unreadable: the shown one stays");
+        super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
+        let shown = s.develop_of(id).unwrap().wb;
+        assert_eq!(shown.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!(shown, custom, "worked out from the pixels now available");
+    }
+
+    /// When the pixels still don't load at the end, the commit keeps the start's white balance and says so.
+    #[test]
+    fn a_drag_that_cannot_read_at_its_end_keeps_the_start_white_balance() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
+        let r = s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(r["autoWbKept"], json!([id.0]), "{r}");
+        assert_eq!(s.develop_of(id).unwrap().wb, custom);
+    }
+
+    /// A stored Auto that differs from Auto on the photo's pixels survives a drag that returns to its start, and
+    /// the other photos Auto Sync carries it to are not set to Auto.
+    #[test]
+    fn a_drag_back_to_the_start_keeps_a_stored_auto_that_the_pixels_do_not_give() {
+        use super::super::autosync_wb::three_raws;
+        let (mut s, [a, b, _]) = three_raws();
+        s.execute("develop.negative", &json!({})).unwrap();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4000.0, "tint": 0.0})).unwrap();
+        s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+        let mut d = (*s.develop_of(a).unwrap()).clone();
+        (d.wb.temp, d.wb.tint) = (4321.0, 7.0);
+        s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id: a, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
+        let (a_before, b_before, undo) = (s.develop_of(a).unwrap().wb, s.develop_of(b).unwrap().wb, s.undo.len());
+        s.execute("develop.beginInteraction", &json!({"label": "Temp"})).unwrap();
+        for v in [40.0, 0.0] {
+            s.execute("develop.set", &json!({"control": "negative.temp", "value": v})).unwrap();
+        }
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(s.develop_of(a).unwrap().wb, a_before);
+        assert_eq!(s.develop_of(b).unwrap().wb, b_before);
+        assert_eq!(s.undo.len(), undo, "no step for a drag that came back");
+    }
+}

@@ -3,13 +3,15 @@
 //! that can be cancelled. The tasks come from the engine's registry ([`lightcraft_engine::activity`]); ✕ runs
 //! `activity.cancel` like any other frontend would.
 
+use craft::ui::buttons::{IconButton, Link};
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::primitives::IconSpec;
 use egui::{Align, Layout, Margin, RichText, Sense, Stroke, pos2, vec2};
 use lightcraft_engine::activity::{TaskInfo, Unit};
 use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::i18n::{tr, tr_format};
-use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -27,6 +29,10 @@ const CROSS: f32 = 16.0;
 /// Height of the grip strip at the top of the stack (points): a drag there always moves the stack, also when the
 /// task list overflows and a drag over its rows scrolls it (touch screens).
 const HANDLE_H: f32 = 10.0;
+
+fn measuring(ui: &egui::Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
+}
 
 /// "3 of 25", "12 of 340 MB", "40 %"; empty while the amount of work isn't known.
 pub fn count_text(t: &TaskInfo) -> String {
@@ -61,7 +67,10 @@ fn detail_line(t: &TaskInfo) -> String {
 
 /// Draw the stack (called every frame, after the panels and dialogs).
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
-    // (a task waiting in line has nothing to show yet and no progress to draw: agents see it in `activity.list`)
+    if craft::ui::runtime::measure::active(ctx) {
+        return;
+    }
+    // Waiting tasks have no visible progress yet; automation still sees them in activity.list.
     let all: Vec<TaskInfo> = app.session.activity.list().into_iter().filter(|t| !t.waiting).collect();
     if all.is_empty() {
         app.activity_expanded = false;
@@ -115,7 +124,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                         if i > 0 {
                             ui.add_space(6.0);
                         }
-                        let (clicked, hovered) = row(ui, &t, task, inner);
+                        let (clicked, hovered) = row_with_hover(ui, &t, task, inner);
                         if clicked {
                             cancel = Some(task.id);
                         }
@@ -125,10 +134,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 if has_footer {
                     ui.add_space(4.0);
                     let text = if hidden > 0 { tr_format!("+{n} more", n = hidden) } else { tr("Show less").to_string() };
-                    let r = ui.add(egui::Label::new(RichText::new(text).font(t.font(11.0)).color(t.accent)).sense(Sense::click()));
-                    register(ui, "activity:more", r.rect);
-                    toggle = r.clicked();
-                    interactive_hovered |= r.hovered();
+                    let (clicked, hovered) = more_control_with_hover(ui, &t, &text);
+                    toggle = clicked;
+                    interactive_hovered |= hovered;
                 }
                 interactive_hovered
             });
@@ -157,7 +165,7 @@ pub(crate) fn cancel(app: &mut LightcraftApp, id: u64) {
 }
 
 /// One task: name and ✕, the bar, the detail line. Returns `(cancel_clicked, cross_hovered)`.
-fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> (bool, bool) {
+fn row_with_hover(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> (bool, bool) {
     let mut clicked = false;
     let mut cross_hovered = false;
     let r = ui.vertical(|ui| {
@@ -171,12 +179,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> (bool, boo
                 ui.add(egui::Label::new(RichText::new(tr(&task.label)).font(t.font(12.5)).color(t.text)).truncate());
             });
             if cross {
-                let (rect, resp) = ui.allocate_exact_size(vec2(CROSS, CROSS), Sense::click());
-                crate::widgets::announce(&resp, crate::i18n::tr("Cancel"));
-                paint(ui.painter(), rect.shrink(2.0), Icon::Close, if resp.hovered() { t.text } else { t.icon });
-                register(ui, format!("activity:cancel:{}", task.id), rect);
-                cross_hovered = resp.hovered();
-                clicked = resp.on_hover_text(tr("Cancel")).clicked();
+                (clicked, cross_hovered) = cancel_control(ui, task.id);
             }
         });
         bar(ui, task, width);
@@ -185,8 +188,55 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> (bool, boo
             ui.add(egui::Label::new(RichText::new(line).font(t.font(11.0)).color(t.text_dim)).truncate());
         }
     });
-    register(ui, format!("activity:row:{}", task.id), r.response.rect);
+    if !measuring(ui) {
+        register(ui, format!("activity:row:{}", task.id), r.response.rect);
+    }
     (clicked, cross_hovered)
+}
+
+/// Per-task ids, not labels, identify both the sensed SDK control and the cancel command.
+fn cancel_control(ui: &mut egui::Ui, task_id: u64) -> (bool, bool) {
+    let widget = format!("activity:cancel:{task_id}");
+    let measuring = measuring(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(CROSS, CROSS), Sense::hover());
+    let shown = IconButton::new(IconSpec::svg(craft::behavior::IconId::new("close")))
+        .label(tr("Cancel"))
+        .tooltip(tr("Cancel"))
+        .id(egui::Id::unique(("activity-cancel", task_id)))
+        .enabled(ui.is_enabled() && !measuring)
+        .show_at(ui, rect);
+    if !measuring {
+        crate::widgets::register_response(widget, rect, &shown.response);
+    }
+    (!measuring && shown.clicked(), !measuring && shown.response.hovered())
+}
+
+/// Keep the compact label-sized target; the SDK Link adds natural Tab/Space/Enter activation.
+fn more_control_with_hover(ui: &mut egui::Ui, t: &Tokens, text: &str) -> (bool, bool) {
+    let measuring = measuring(ui);
+    // show_at does not allocate: reserve the same text-sized row as the native label,
+    // rather than importing a push button's larger padded minimum into the activity stack.
+    let size = ui.painter().layout_no_wrap(text.to_owned(), t.font(11.0), t.accent).size();
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let shown = Link::new(text.to_owned())
+        .role(craft::theme::TypeRole::Caption)
+        .id(egui::Id::unique("activity-more"))
+        .enabled(ui.is_enabled() && !measuring)
+        .show_at(ui, rect);
+    if !measuring {
+        crate::widgets::register_response("activity:more", rect, &shown.response);
+    }
+    (!measuring && shown.clicked(), !measuring && shown.response.hovered())
+}
+
+#[cfg(test)]
+fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> bool {
+    row_with_hover(ui, t, task, width).0
+}
+
+#[cfg(test)]
+fn more_control(ui: &mut egui::Ui, t: &Tokens, text: &str) -> bool {
+    more_control_with_hover(ui, t, text).0
 }
 
 /// The progress bar, named after its task for screen readers; while the amount of work isn't
@@ -197,3 +247,7 @@ pub(crate) fn bar(ui: &mut egui::Ui, task: &TaskInfo, width: f32) -> egui::Respo
     crate::widgets::screen_reader_name(ui.ctx(), response.id, tr(&task.label));
     response
 }
+
+#[cfg(test)]
+#[path = "activity_controls_port_tests.rs"]
+mod activity_controls_port_tests;

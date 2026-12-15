@@ -11,9 +11,9 @@ permissions: {}
 
 jobs:
   dispatch:
-    # SOURCE PREPARATION: literal off until immutable shared tooling and policy qualification.
+    # Transport guard only; the protected signer-branch validator enforces full admission.
     if: >-
-      false && github.repository == 'storytold/lightcraft' &&
+      github.repository == 'storytold/lightcraft' &&
       github.event_name == 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 5

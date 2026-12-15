@@ -1,8 +1,8 @@
 use super::fs::{MoveFs, RealFs, folded_path};
-use super::moves::{BatchMoveError, move_all, rest_after_move_back, set_file_ops_to};
+use super::moves::{BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_shared, rest_after_move_back, set_file_ops_to, share_key};
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
-use super::{CatalogError, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, Source};
+use super::{CatalogError, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source};
 
 /// The photos among `ids` a rename handles, in order: photos sharing one file (virtual copies)
 /// rename once. No file-system calls.
@@ -213,14 +213,21 @@ impl Session {
                 _ => None,
             })
             .collect();
-        if let Err(e) = move_all(fs, &moves) {
-            return Err(EngineError::Other(self.follow_stuck(&op, e, true).0));
+        let shares = self.stem_shares(fs, &moves);
+        let steps = self.commits();
+        if let Err(e) = move_all_shared(fs, &moves, &shares) {
+            let message = self.follow_stuck(&op, e, true).0;
+            self.keep_stem_shares(steps, shares);
+            return Err(EngineError::Other(message));
         }
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
         {
             let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-            let moved_back = move_all(fs, &back);
+            let moved_back = move_all_shared(fs, &back, &shares);
+            // (a step left by a partly applied batch finishes its rollback on undo: the moves it makes follow these
+            // decisions; a step that was not committed is not there to take them)
+            self.keep_stem_shares(steps, shares);
             if matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }))
                 && let Some(rest) = self.undo.last().map(|step| step.op.clone())
             {
@@ -244,7 +251,19 @@ impl Session {
             }
             return Err(err);
         }
+        self.keep_stem_shares(steps, shares);
         Ok(n)
+    }
+
+    /// Keep `shares` with the undo step committed since `steps` commits, if one was, so its undo
+    /// and redo move each stem sidecar as these moves did: the library at the destination can
+    /// rank the stem differently (another file there ranks first), and must not decide it again.
+    fn keep_stem_shares(&mut self, steps: u64, shares: StemShares) {
+        if self.commits() != steps
+            && let Some(entry) = self.undo.last_mut()
+        {
+            entry.stem_shares = shares;
+        }
     }
 
     /// After a failed batch of moves for `op`: point the photos whose files stayed moved at
@@ -297,6 +316,65 @@ impl Session {
         (msg, inverses)
     }
 
+    /// How each file `moves` takes from the library stands to the stem sidecar of its stem
+    /// ([`StemShare`]), worked out while the library still has the files at their old paths.
+    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> StemShares {
+        if moves.is_empty() {
+            return StemShares::new();
+        }
+        let from: HashSet<&str> = moves.iter().map(|(a, _)| a.as_str()).collect();
+        let moving: Vec<&std::sync::Arc<Photo>> = self
+            .catalog
+            .photos()
+            .filter(|p| p.copy_of.is_none() && matches!(&p.source, Source::File { path } if from.contains(path.as_str())))
+            .collect();
+        let ids: Vec<PhotoId> = moving.iter().map(|p| p.id).collect();
+        let owners = crate::sidecar::StemOwners::among(&self.catalog, &ids);
+        let mut by_path: HashMap<&str, StemShare> = HashMap::new();
+        let mut kinds: HashMap<&str, lightcraft_catalog::MediaKind> = HashMap::new();
+        for p in moving {
+            let Source::File { path } = &p.source else { continue };
+            kinds.entry(path.as_str()).or_insert(p.kind);
+            let share = match owners.owns_shared(p) {
+                None => StemShare::Alone,
+                Some(true) => StemShare::Owner,
+                Some(false) => StemShare::Sibling,
+            };
+            // Two records of one file (virtual copies) rank as two files of the stem: the file
+            // owns the stem sidecar when either of them does.
+            let entry = by_path.entry(path.as_str()).or_insert(share);
+            if share == StemShare::Owner {
+                *entry = StemShare::Owner;
+            }
+        }
+        // In a library that names stem sidecars after the stem, a file that owns one or has no catalogued file of
+        // its stem, and moves to a name whose stem another catalogued file will own (one that ranks first there: a
+        // raw, or a file whose name sorts first), takes its packet under its own file's name instead: the stem
+        // sidecar there is that file's (the library as it is now stands for the library after the move, but for
+        // the files that move).
+        let arriving: Vec<(&str, lightcraft_catalog::MediaKind)> =
+            moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
+        let at_destination = (self.xmp.naming == SidecarNaming::Stem)
+            .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
+        let mut shares = StemShares::new();
+        for (a, b) in moves {
+            let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
+            if matches!(share, StemShare::Owner | StemShare::Alone)
+                && !crate::sidecar::same_stem(a, b)
+                && at_destination.as_ref().is_some_and(|stems| !stems.owns(b))
+            {
+                // (with no stem packet to carry along there is nothing to demote, and nothing for undo to promote)
+                share = match (has_stem_packet(fs, a), share) {
+                    (false, _) => StemShare::Sibling,
+                    (true, StemShare::Owner) => StemShare::Demoted,
+                    (true, _) => StemShare::DemotedAlone,
+                };
+            }
+            shares.insert(share_key(a, b), share);
+        }
+        shares
+    }
+
     /// Physical moves to the final `SetFile` destination of each photo. A merged history
     /// batch can rename the same photo repeatedly; intermediate catalog paths need no file.
     pub(crate) fn file_moves(&self, op: &Op) -> Vec<(String, String)> {
@@ -323,4 +401,27 @@ impl Session {
             })
             .collect()
     }
+}
+
+/// The file path each photo ends at after `op` (nested batches included: the last `SetFile` of a
+/// photo), in the order photos first appear: what [`Session::file_moves`] moves them to.
+pub(crate) fn file_sources(op: &Op) -> Vec<(PhotoId, String)> {
+    let mut pending = vec![op];
+    let mut order = Vec::new();
+    let mut last: HashMap<PhotoId, &Source> = HashMap::new();
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::Batch { ops } => pending.extend(ops.iter().rev()),
+            // (the insert runs for every `SetFile`: the last one stays)
+            Op::SetFile { id, source, .. } if last.insert(*id, source).is_none() => order.push(*id),
+            _ => {}
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|id| match last.get(&id) {
+            Some(Source::File { path }) => Some((id, path.clone())),
+            _ => None,
+        })
+        .collect()
 }
