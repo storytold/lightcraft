@@ -10,7 +10,7 @@ saved in a preset and undone, and previews and exports convert with the same num
 1. Select the scan and choose **Photo ▸ Convert Negative**. The conversion goes on and the **Convert
    Negative** panel opens. Switching it on measures the scan once: the film base (the unexposed film,
    orange on colour negative film), each channel's black and white point, and a balance that makes the
-   scene average grey (unless **Measure** in Advanced is set to Scene Color). The measurement looks inside the crop, 8 % in from each edge, so the film holder
+   scene average grey (unless **Measure** in Advanced is set to Scene Color). The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo), so the film holder
    and the sprocket holes stay out of it.
 2. **Simple** shows the film preset (Standard, Portra 160 / 400, Ektar 100, Gold 200, ColorPlus 200,
    UltraMax 400, Superia 400, C200, Pro 400H, CineStill 800, Monochrome) and six sliders: Exposure,
@@ -106,7 +106,7 @@ nothing changes):
 | `wb` | string | unchanged | `as_is`, `warm`, `cool`, `tungsten_film`; `""` = As Shot |
 | `balance` | string | unchanged (`neutral`) | `neutral`: the measurement brings the channel medians together, a grey scene average. `scene`: the scene keeps its own colour. A change measures the scan again in the same edit (also while off); Measure Again and switching on use the stored choice. The result states it as `balance` |
 | `measure` | bool | `false`, or `true` when `border` is stated | Measure the scan again (also while off). `false` together with `border` is an error |
-| `border` | number | 8 | % of each edge the measurement leaves out, 0 … 45. Stating it measures the scan again |
+| `border` | number | the photo's (8 until one is stated) | % of each edge the measurement leaves out, 0 … 45. Stating it measures the scan again and the photo keeps it: a change of `balance`, `measure` and switching on later measure with it. The result's `border` is the one used |
 | `clearBase`, `clearGray` | bool | `false` | Forget the picked film base or gray point |
 
 Switching on measures the scan when it has no measurement yet; one that already has a measurement keeps it.
