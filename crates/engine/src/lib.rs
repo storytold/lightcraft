@@ -1280,7 +1280,7 @@ impl Session {
         // per photo: its path before each step that sets it, in order
         let mut paths: HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
         for (i, step) in steps.iter().enumerate() {
-            for (id, before) in rename::file_sources(&step.op) {
+            for (id, before, _) in rename::file_sources(&step.op) {
                 paths.entry(id).or_default().push((i, before));
             }
         }
@@ -1578,8 +1578,11 @@ impl Session {
             return Err(EngineError::Other(format!("can't move the files back: {message}")));
         }
         match self.apply_catalog(op.clone()) {
-            Ok(inv) => {
+            Ok(mut inv) => {
                 self.remember_committed_develop(op);
+                if !moves.is_empty() {
+                    rename::repair_inverse_names(&mut inv);
+                }
                 match folder {
                     Some(f) if f.on_disk => cmd::browse::follow_folder(self, &f.from, &f.to),
                     Some(f) => relocate::follow_located(self, &f.from, &f.to),
@@ -1602,20 +1605,29 @@ impl Session {
                     self.remember_committed_develop(remaining);
                     self.pending_log.push(entry.op.clone());
                 }
-                let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-                let moved_back = rename::move_all_shared(fs, &back, &shares);
+                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, &moves, &shares, rename::file_sources(op), false);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
                     EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining }) => EngineError::Catalog(CatalogError::PartlyApplied {
                         cause,
-                        remaining: Box::new(rename::rest_after_move_back(*remaining, &moved_back)),
+                        remaining: Box::new(rename::rest_after_move_back(*remaining, &moved_back, corrections)),
                     }),
-                    e => e,
+                    // A rejected history op cannot be retried to undo its
+                    // own corrections. Give those changes to the opposite stack.
+                    EngineError::Catalog(cause) if !corrections.is_empty() => EngineError::Catalog(CatalogError::PartlyApplied {
+                        cause: Box::new(cause),
+                        remaining: Box::new(Op::Batch { ops: corrections }),
+                    }),
+                    e => {
+                        corrections.append(&mut entry.retry_inverse);
+                        entry.retry_inverse = corrections;
+                        e
+                    }
                 };
                 if let Err(mut be) = moved_back {
                     entry.retry_sidecars.append(&mut be.pending_sidecars);
-                    let moved = format!("the files could not all be moved back: {}", be.message);
+                    let moved = if be.files_back { be.message } else { format!("the files could not all be moved back: {}", be.message) };
                     return Err(match e {
                         // (what is left of the rollback must reach the undo and redo stacks all the same)
                         EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining }) => EngineError::Catalog(CatalogError::PartlyApplied {
