@@ -697,6 +697,8 @@ fn merged_innermost(workspace: &Workspace, front: Option<Panel>) -> Option<Works
                 let moving: Vec<Panel> = inner.groups.iter().flat_map(|group| group.panels.iter().copied()).collect();
                 let shown = front.filter(|panel| moving.contains(panel)).or_else(|| group.active_panel().copied()).unwrap_or(target);
                 let mut merged = workspace.clone();
+                // only what is drawn merges, never the saved layout: a lock must not keep the docks over the photo
+                merged.locked = false;
                 for panel in moving {
                     apply(&mut merged, Action::move_beside(panel, target, DockPlacement::tab(None))).ok()?;
                 }
@@ -937,12 +939,16 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
 
     let rendered = workspace;
     let mut workspace = current(app);
-    let _ = sync(&mut workspace, app);
+    let synced = sync(&mut workspace, app);
     let stale = workspace.locked != rendered.locked || workspace.layout() != rendered.layout() || workspace.hidden() != rendered.hidden();
     if stale {
         cancel_gestures(ui.ctx());
     }
     publish_visibility(app, &workspace);
+    if let Err(error) = synced {
+        // A panel body changed a visibility flag a locked workspace refuses: the layout stands.
+        app.ui.toast = Some((crate::i18n::tr_format!("Panel move was not applied: {error}", error = error), app.tick_now() + 8.0, None));
+    }
     app.ui.docking = Some(workspace);
     if stale {
         remember_rendered(ui.ctx(), app);

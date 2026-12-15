@@ -7,6 +7,10 @@
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
   to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
 
+### Close or group panels from their tool icons
+- Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
+  Click the icon to reopen its panel at its saved place.
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
@@ -35,11 +39,6 @@
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
   menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
   (issue #2652).
-
-### Close or group panels from their tool icons
-- Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
-  Click the icon to reopen its panel at its saved place. In a locked workspace you can still open
-  panels and change tabs or tools. Closing and grouping require an unlocked workspace.
 
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's

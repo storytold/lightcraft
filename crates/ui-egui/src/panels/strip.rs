@@ -156,7 +156,7 @@ fn top_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_photo: 
         let presets = icon_button(ui, "presets", Icon::Presets, sz, app.ui.presets, has_photo || app.ui.presets, "Presets (Shift+P)");
         panel_menu(app, ui, &presets, Panel::Presets);
         if presets.clicked() {
-            let _ = app.run("panel.presets", json!({}));
+            run_panel(app, ui, "panel.presets");
         }
         for (id, icon, panel, tip) in [
             ("edit", Icon::Sliders, RightPanel::Edit, "Edit (E)"),
@@ -169,7 +169,7 @@ fn top_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_photo: 
             let response = icon_button(ui, id, icon, sz, on, has_photo || on, tip);
             panel_menu(app, ui, &response, Panel::Tools);
             if response.clicked() {
-                let _ = app.run(&format!("panel.{id}"), json!({}));
+                run_panel(app, ui, &format!("panel.{id}"));
             }
             if id == "edit" {
                 separator(ui, t);
@@ -187,12 +187,12 @@ fn top_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_photo: 
         );
         panel_menu(app, ui, &response, Panel::Tools);
         if response.clicked() {
-            let _ = app.run("panel.versions", json!({}));
+            run_panel(app, ui, "panel.versions");
         }
         let response = icon_button(ui, "activity", Icon::Activity, sz, app.ui.right == RightPanel::Activity, true, "History & Activity (Y)");
         panel_menu(app, ui, &response, Panel::Tools);
         if response.clicked() {
-            let _ = app.run("panel.activity", json!({}));
+            run_panel(app, ui, "panel.activity");
         }
         if icon_button(ui, "more", Icon::More, sz, false, true, "More").clicked() {
             app.ui.dialog = Some(crate::state::Dialog::About);
@@ -216,15 +216,22 @@ fn bottom_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_phot
         );
         panel_menu(app, ui, &response, Panel::Tools);
         if response.clicked() {
-            let _ = app.run("panel.keywords", json!({}));
+            run_panel(app, ui, "panel.keywords");
         }
         let response =
             icon_button(ui, "info", Icon::Info, sz, app.ui.right == RightPanel::Info, has_photo || app.ui.right == RightPanel::Info, "Info (I)");
         panel_menu(app, ui, &response, Panel::Tools);
         if response.clicked() {
-            let _ = app.run("panel.info", json!({}));
+            run_panel(app, ui, "panel.info");
         }
     });
+}
+
+/// A click on a strip icon: its panel command, whose refusal (a locked workspace keeps its panels) is said in a toast.
+fn run_panel(app: &mut LightcraftApp, ui: &egui::Ui, command: &str) {
+    if let Err(error) = app.run(command, json!({})) {
+        app.toast_error(ui.ctx(), error);
+    }
 }
 
 /// The fixed tool rail remains reachable when a panel is an icon, a background tab or floating.

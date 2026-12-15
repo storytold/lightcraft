@@ -462,7 +462,9 @@ single **Tools** panel, not separate dockable panels. Their context menus all ac
 panel. Closing Tools leaves Presets open, and closing Presets leaves Tools open.
 Click the **Presets** icon to reopen Presets; click **Edit** or the desired tool icon to reopen Tools
 in that mode, at its recorded place. The existing panel shortcuts also reopen them. Photo tools
-need a selected photo; History & Activity remains available without one.
+need a selected photo; History & Activity remains available without one. An icon that is disabled
+cannot be clicked or right-clicked, so with no photo selected only History & Activity and the
+tool that is open offer the menu, and a closed Presets cannot be reopened from its icon (use Shift+P).
 
 With both panels open, right-click an Edit/Crop/other tool icon and choose **Move to group → Presets**
 to share one tab group. The Presets icon offers the reverse destination, **Tools**. Dragging a panel

@@ -429,6 +429,25 @@ fn primary_click_harness(mode: RightPanel, selected: bool, locked: bool) -> Harn
 }
 
 #[test]
+fn hide_commands_refuse_in_a_locked_workspace_and_keep_the_tool_mode() {
+    let mut h = primary_click_harness(RightPanel::Crop, true, true);
+    let before = h.state().ui.docking.clone();
+    let filmstrip = h.state().ui.filmstrip;
+    for command in ["view.rightPanel", "view.leftPanel", "view.allPanels"] {
+        assert!(h.state_mut().run(command, json!({})).is_err(), "{command} must say it did not close the panels");
+        h.run_steps(3);
+        assert_eq!(h.state().ui.right, RightPanel::Crop, "{command}");
+        assert!(h.state().ui.presets && h.state().ui.left_panel, "{command}");
+        assert_eq!(h.state().ui.filmstrip, filmstrip, "{command}");
+        assert_eq!(h.state().ui.docking, before, "{command}");
+        assert!(
+            h.state().ui.right_hidden == RightPanel::None && h.state().ui.hidden_panels.is_none(),
+            "{command} remembered a hide that never happened"
+        );
+    }
+}
+
+#[test]
 fn tool_rail_primary_click_presets_preserves_a_locked_workspace() {
     for selected in [false, true] {
         for locked in [true, false] {
@@ -442,7 +461,11 @@ fn tool_rail_primary_click_presets_preserves_a_locked_workspace() {
             assert_eq!(h.state().ui.right, RightPanel::Edit);
             if locked {
                 assert_eq!(h.state().ui.docking, before, "a refused close must not reset the saved arrangement or unlock it");
-                assert!(h.state().ui.toast.is_none(), "no layout-recovery error");
+                assert_eq!(
+                    h.state().ui.toast.as_ref().map(|toast| toast.0.as_str()),
+                    Some("Unlock the workspace to close panels"),
+                    "the refused close is said"
+                );
             }
         }
     }
@@ -481,7 +504,11 @@ fn tool_rail_primary_click_tools_preserves_a_locked_workspace() {
                 assert!(h.state().ui.presets);
                 if locked {
                     assert_eq!(h.state().ui.docking, before, "{mode:?}: preserve the arrangement and lock");
-                    assert!(h.state().ui.toast.is_none(), "{mode:?}: no layout-recovery error or false Off toast");
+                    assert_eq!(
+                        h.state().ui.toast.as_ref().map(|toast| toast.0.as_str()),
+                        Some("Unlock the workspace to close panels"),
+                        "{mode:?}: the refused close is said, with no layout-recovery error or false Off toast"
+                    );
                     assert_eq!(h.state().session.undo.len(), undo);
                     assert_eq!(serde_json::to_value(h.state().session.catalog.photos().map(|p| p.as_ref()).collect::<Vec<_>>()).unwrap(), photos);
                 }
