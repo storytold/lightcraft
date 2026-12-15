@@ -211,7 +211,19 @@ struct Label {
 /// big one doesn't take the big one's controls from a pointer on the big one.
 fn hot_box(ui: &egui::Ui, boxes: &[(lightcraft_geom::Rect, Rect)], dragged: Option<usize>, pointer: Option<Pos2>, clip: Rect) -> Option<usize> {
     let key = egui::Id::unique("region-hot");
-    let on_controls = |i: usize, h: Pos2| remove_button(boxes[i].1, clip).expand(2.0).contains(h) || handle_rects(boxes[i].1).any(|r| r.contains(h));
+    // (the × and the strip between it and the box, so a × beside the box can be reached across the gap)
+    let on_controls = |i: usize, h: Pos2| {
+        let rect = boxes[i].1;
+        let button = remove_button(rect, clip).expand(2.0);
+        let (left, right) = if button.center().x > rect.right() {
+            (rect.right().min(button.left()), button.right())
+        } else if button.center().x < rect.left() {
+            (button.left(), rect.left().max(button.right()))
+        } else {
+            (button.left(), button.right())
+        };
+        Rect::from_min_max(pos2(left, button.top()), pos2(right, button.bottom())).contains(h) || handle_rects(rect).any(|r| r.contains(h))
+    };
     let near = |i: usize, h: Pos2| boxes[i].1.expand(8.0).contains(h) || on_controls(i, h);
     let smallest = |of: &dyn Fn(usize) -> bool| (0..boxes.len()).filter(|&i| of(i)).min_by(|&a, &b| boxes[a].1.area().total_cmp(&boxes[b].1.area()));
     let shown: Option<usize> = ui.data(|d| d.get_temp(key));
@@ -1539,6 +1551,39 @@ mod region_drag_tests {
         });
         output.textures_delta.clear();
         assert_eq!(hot, [Some(0), Some(1)]);
+    }
+
+    /// A small box inside a bigger one keeps its controls while the pointer crosses the gap between it and its ×.
+    #[test]
+    fn a_small_face_box_keeps_its_controls_on_the_way_to_its_remove_button() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        for size in [40.0_f32, 48.0, 56.0, 64.0] {
+            for step in [2.0_f32, 5.0] {
+                for small_first in [false, true] {
+                    let big = (norm, Rect::from_min_max(pos2(20.0, 20.0), pos2(380.0, 380.0)));
+                    let small = (norm, Rect::from_min_size(pos2(100.0, 100.0), vec2(size, size)));
+                    let (boxes, small_i) = if small_first { ([small, big], 0) } else { ([big, small], 1) };
+                    let x = remove_button(small.1, clip).center();
+                    let ctx = egui::Context::default();
+                    let mut at = small.1.center();
+                    let mut last = None;
+                    loop {
+                        let pointer = at;
+                        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                            last = hot_box(ui, &boxes, None, Some(pointer), clip);
+                        });
+                        output.textures_delta.clear();
+                        assert_eq!(last, Some(small_i), "size {size}, step {step}, pointer {pointer:?}");
+                        if at.distance(x) < 0.5 {
+                            break;
+                        }
+                        let d = x - at;
+                        at += if d.length() <= step { d } else { d.normalized() * step };
+                    }
+                }
+            }
+        }
     }
 
     /// The "Add name" invitation of a nameless face under the pointer sits against it, however many nameless faces
