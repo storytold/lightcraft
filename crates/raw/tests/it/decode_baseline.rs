@@ -7,7 +7,8 @@
 //!   part of it, it checks the files present and records a skip for the rest. Other files in the corpus directories
 //!   are ignored.
 //! - Two tests need no corpus and run in CI. `decode_baseline_file_is_well_formed` checks the committed file: its
-//!   columns, one sorted row per pinned file and no others. `decode_baseline_matches_lockfile` compares the git
+//!   columns, one sorted row per pinned file and no others, each written from the bytes the manifest pins (its
+//!   `file_sha256` starts the manifest's SHA-256). `decode_baseline_matches_lockfile` compares the git
 //!   revisions the baseline was written with (its `# lock` lines) against `Cargo.lock`, so a craft-libs pin bump
 //!   fails until the baseline is regenerated.
 //!
@@ -39,6 +40,8 @@ const WORKSPACE_MANIFEST: &str = include_str!("../../../../Cargo.toml");
 const PACKAGE_MANIFEST: &str = include_str!("../../Cargo.toml");
 const RAW_SAMPLES_SOURCE: &str = include_str!("../../../../xtask/src/raw_samples.rs");
 const CORPUS_SOURCE: &str = include_str!("../../../../xtask/src/corpus.rs");
+/// How many hex digits of each file's SHA-256 the baseline's `file_sha256` column keeps.
+const FILE_SHA_DIGITS: usize = 16;
 const WRITE_ENV: &str = "LIGHTCRAFT_WRITE_DECODE_BASELINE";
 const REGENERATE: &str = "LIGHTCRAFT_WRITE_DECODE_BASELINE=1 cargo test -p lightcraft-raw --test it decode_baseline_matches_corpus";
 const COLUMNS: [&str; 34] = [
@@ -306,7 +309,7 @@ fn decoded_columns(mut raw: RawImage) -> Vec<String> {
 fn row(name: &str, pinned_sha256: &str, bytes: &[u8]) -> Vec<String> {
     let sha256 = Sha256::digest(bytes);
     assert_eq!(hex(&sha256, 64), pinned_sha256, "{name}: corpus file differs from its pinned SHA-256; run `cargo xtask corpus --download`");
-    let mut columns = vec![name.to_owned(), hex(&sha256, 16)];
+    let mut columns = vec![name.to_owned(), hex(&sha256, FILE_SHA_DIGITS)];
     match std::panic::catch_unwind(|| decode(bytes)) {
         Ok(Ok(raw)) => columns.extend(decoded_columns(raw)),
         Ok(Err(error)) => {
@@ -554,6 +557,19 @@ fn write_baseline(rows: &BTreeMap<String, Vec<String>>) {
     std::fs::write(baseline_path(), text).unwrap_or_else(|e| panic!("write {}: {e}", baseline_path().display()));
 }
 
+/// Files whose `file_sha256` in the baseline isn't the start of the SHA-256 the manifest pins: a baseline written
+/// from other bytes than the corpus now pins under the same name.
+fn stale_inputs(baseline: &BTreeMap<String, Vec<String>>, manifest: &[(String, String)]) -> Vec<String> {
+    manifest
+        .iter()
+        .filter_map(|(name, pinned)| {
+            let recorded = baseline.get(name)?.get(1)?;
+            (recorded.len() != FILE_SHA_DIGITS || !pinned.starts_with(recorded.as_str()))
+                .then(|| format!("{name}: baseline file_sha256 {recorded}, manifest pins {pinned}"))
+        })
+        .collect()
+}
+
 /// Every difference between the baseline and the decoded rows, one line each. Files the baseline has and the
 /// corpus run didn't decode are left out (absent files are reported as a skip).
 fn differences(baseline: &BTreeMap<String, Vec<String>>, decoded: &BTreeMap<String, Vec<String>>) -> Vec<String> {
@@ -653,6 +669,13 @@ fn decode_baseline_file_is_well_formed() {
         recorded, pinned,
         "docs/raw/decode-baseline.tsv lists other files than the corpus manifest pins (left: baseline, right: manifest); \
          after changing the manifest, download the corpus and regenerate:\n  {REGENERATE}"
+    );
+    let stale = stale_inputs(&rows, &manifest);
+    assert!(
+        stale.is_empty(),
+        "docs/raw/decode-baseline.tsv was written from other files than the corpus manifest pins now; download the corpus \
+         and regenerate:\n  {REGENERATE}\n  {}",
+        stale.join("\n  ")
     );
 }
 
@@ -836,6 +859,18 @@ fn differences_name_the_file_and_column_and_collapse_a_status_change() {
         ]
     );
     assert_eq!(per_column(&found), "iso 1, rows 1, status 1");
+}
+
+#[test]
+fn a_baseline_row_for_other_bytes_under_the_same_name_is_stale() {
+    let row = |name: &str, sha: &str| (name.to_owned(), vec![name.to_owned(), sha.to_owned()]);
+    let pinned = "0123456789abcdef".repeat(4);
+    let changed = format!("f{}", &pinned[1..]);
+    let baseline = BTreeMap::from([row("raw/a.dng", &pinned[..FILE_SHA_DIGITS]), row("raw/b.nef", &pinned[..FILE_SHA_DIGITS])]);
+    let manifest = [("raw/a.dng".to_owned(), pinned), ("raw/b.nef".to_owned(), changed)];
+    let stale = stale_inputs(&baseline, &manifest);
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert!(stale[0].starts_with("raw/b.nef: "), "{stale:?}");
 }
 
 #[test]
