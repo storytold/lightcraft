@@ -137,16 +137,17 @@ fn against(face: Rect, size: Vec2, clip: Rect, taken: &[Rect], edges: &[Rect], c
         };
         let base = Rect::from_min_size(min, size);
         let along_x = matches!(side, Side::Above | Side::Below);
-        // the slides: none, into view, and to just past each edge of what lies in the label's row (or column)
+        // the slides: none, into view, and to just past each edge of what lies in the label's row (or column), touching
+        // it included, as `free` counts a touching edge as in the way
         let mut by: Vec<f32> = if along_x {
             vec![0.0, clip.left() - base.left(), clip.right() - base.right()]
         } else {
             vec![0.0, clip.top() - base.top(), clip.bottom() - base.bottom()]
         };
         for o in taken.iter().chain(edges) {
-            if along_x && o.top() < base.bottom() && o.bottom() > base.top() {
+            if along_x && o.top() <= base.bottom() && o.bottom() >= base.top() {
                 by.extend([o.left() - 2.0 - base.right(), o.right() + 2.0 - base.left()]);
-            } else if !along_x && o.left() < base.right() && o.right() > base.left() {
+            } else if !along_x && o.left() <= base.right() && o.right() >= base.left() {
                 by.extend([o.top() - 2.0 - base.bottom(), o.bottom() + 2.0 - base.top()]);
             }
         }
@@ -164,19 +165,20 @@ fn against(face: Rect, size: Vec2, clip: Rect, taken: &[Rect], edges: &[Rect], c
 }
 
 /// The places away from `face`, for when none against it is free: from above it and from below it, each stepped up or
-/// down past the labels in the way (the cost then takes the nearest). With no free place in view, one in view over the
-/// others.
-fn away(face: Rect, size: Vec2, clip: Rect, taken: &[Rect], caret: f32) -> Vec<Spot> {
+/// down past the labels in the way, and past those and the `faces` (the cost then takes the nearest that covers no
+/// face). With no free place in view, one in view over the others.
+fn away(face: Rect, size: Vec2, clip: Rect, taken: &[Rect], faces: &[Rect], caret: f32) -> Vec<Spot> {
     let left = (face.center().x - size.x / 2.0).clamp(clip.left(), (clip.right() - size.x).max(clip.left()));
     let above = Rect::from_min_size(pos2(left, face.top() - caret - size.y), size);
     let below = Rect::from_min_size(pos2(left, face.bottom() + caret), size);
     let free = |l: &Rect| !taken.iter().any(|o| o.intersects(*l));
     // (moved into view first, so the labels in its way are the ones where it will be)
     let into_view = |l: Rect| l.translate(vec2(0.0, l.top().clamp(clip.top(), (clip.bottom() - size.y).max(clip.top())) - l.top()));
-    let shift = |start: Rect, down: bool| {
+    let with_faces: Vec<Rect> = taken.iter().chain(faces).copied().collect();
+    let shift = |start: Rect, down: bool, past: &[Rect]| {
         let mut label = into_view(start);
-        for _ in 0..taken.len() {
-            let hit = taken.iter().filter(|o| o.intersects(label));
+        for _ in 0..past.len() {
+            let hit = past.iter().filter(|o| o.intersects(label));
             let by = if down {
                 hit.map(|o| o.bottom()).reduce(f32::max).map(|b| b + 2.0 - label.top())
             } else {
@@ -190,17 +192,19 @@ fn away(face: Rect, size: Vec2, clip: Rect, taken: &[Rect], caret: f32) -> Vec<S
         label
     };
     let inside = |l: &Rect| l.top() >= clip.top() && l.bottom() <= clip.bottom();
-    let tries = [shift(above, false), shift(above, true), shift(below, true), shift(below, false)];
+    let tries = [taken, &with_faces]
+        .into_iter()
+        .flat_map(|past| [shift(above, false, past), shift(above, true, past), shift(below, true, past), shift(below, false, past)]);
     let spots: Vec<Spot> = tries.into_iter().filter(|l| inside(l) && free(l)).map(|rect| Spot { rect, side: None }).collect();
     let start = if above.top() >= clip.top() { above } else { below };
-    if spots.is_empty() { vec![Spot { rect: into_view(shift(start, true)), side: None }] } else { spots }
+    if spots.is_empty() { vec![Spot { rect: into_view(shift(start, true, taken)), side: None }] } else { spots }
 }
 
 /// The best place for the label of `size` of face `own` among `faces`, clear of `taken`, and what it costs.
 fn best(own: usize, size: Vec2, faces: &[Rect], clip: Rect, taken: &[Rect], caret: f32) -> (Spot, f32) {
     let face = faces[own];
     let mut spots = against(face, size, clip, taken, faces, caret);
-    spots.extend(away(face, size, clip, taken, caret));
+    spots.extend(away(face, size, clip, taken, faces, caret));
     let free = |l: &Rect| !taken.iter().any(|o| o.intersects(*l));
     spots
         .into_iter()
@@ -469,6 +473,30 @@ mod tests {
         ];
         let s = place_label(face, vec2(150.0, 30.0), CLIP, &taken, 5.0);
         assert!(s.side.is_none() && s.rect.top() > face.bottom(), "{s:?} is below the face, under the names there");
+    }
+
+    /// Something that only touches the row above a face edge-on (as `Rect::intersects` counts) is slid past like
+    /// anything else in the way, so the label stays above its face rather than going below it.
+    #[test]
+    fn a_label_slides_past_what_touches_its_row() {
+        let face = Rect::from_min_max(pos2(180.0, 100.0), pos2(220.0, 140.0));
+        // its bottom edge is on the top of the face, where the label's bottom would be
+        let touching = Rect::from_min_max(pos2(175.0, 95.0), pos2(195.0, 95.0 + 20.0));
+        let s = place_label(face, vec2(100.0, 28.0), CLIP, &[touching], 5.0);
+        assert_eq!(s.side, Some(Side::Above), "{s:?}");
+        assert!(!s.rect.intersects(touching) && s.meets(face, 5.0), "{s:?}");
+    }
+
+    /// A name that must go away from its face steps past a neighbour's face as well as past names, to the free row
+    /// beyond it, rather than covering that face.
+    #[test]
+    fn a_name_away_from_its_face_steps_past_other_faces() {
+        // two faces as wide as the view, one right under the other, so there is no room beside either
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let faces = [Rect::from_min_max(pos2(0.0, 10.0), pos2(400.0, 100.0)), Rect::from_min_max(pos2(0.0, 101.0), pos2(400.0, 150.0))];
+        let spots = arrange(&faces, &[(0, vec2(100.0, 28.0))], clip, &[], 5.0);
+        assert!(!faces.iter().any(|f| f.intersects(spots[0].rect)) && clip.contains_rect(spots[0].rect), "{spots:?}");
+        assert!(spots[0].leader(faces[0]).is_some(), "{spots:?}");
     }
 
     /// A name with no room against its face goes away from it, joined to it by a line from the label's edge to the
