@@ -255,6 +255,12 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             params["rename"] = json!(d.rename.trim());
             params["renameStart"] = json!(1);
         }
+        if d.needs_event() {
+            if d.event.trim().is_empty() {
+                return Err(crate::i18n::tr("Enter an event name for this import.").to_owned());
+            }
+            params["event"] = json!(d.event.trim());
+        }
         if d.dng && !d.move_files {
             params["dng"] = json!(true);
         }

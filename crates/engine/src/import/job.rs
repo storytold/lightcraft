@@ -610,11 +610,11 @@ impl ImportJob {
                             continue;
                         };
                         self.seq = seq.checked_add(1);
-                        Some(crate::rename::expand(template, &q, seq))
+                        Some(super::file_name(template, &q, seq, &opts.event))
                     } else {
                         None
                     };
-                    let folders = opts.organize.folders(&q);
+                    let folders = opts.organize.folders_with_event(&q, &opts.event);
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
                     let backup = self.backup_root.clone().map(|b| (root.to_path_buf(), b));
                     // the name this file gets depends on what a pending transfer of a like-named file

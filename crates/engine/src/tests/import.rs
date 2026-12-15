@@ -1694,6 +1694,43 @@ fn copy_with_a_folder_template() {
     }
 }
 
+#[test]
+fn import_event_is_literal_in_folder_and_file_names_and_lasts_one_import() {
+    let root = temp_dir("import-event");
+    let src = root.join("Card");
+    let dest = root.join("Archive");
+    let backup = root.join("Backup");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.clock = Box::new(|| CLOCK.to_string());
+    let mut args = json!({
+        "paths": [src.join("a.png")], "mode": "copy", "destination": dest, "backup": backup,
+        "organize": "{date:%Y}/[Music] {event} ({date:%m}_'{date:%y})", "rename": "{EVENT}-{seq:2}-{name}",
+        "event": "Spring show"
+    });
+    let report = s.execute("library.import", &args).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    for folder in [&dest, &backup] {
+        assert!(folder.join("2026/[Music] Spring show (01_'26)/Spring show-01-a.png").is_file(), "{report}");
+    }
+
+    args["paths"] = json!([src.join("b.png")]);
+    args["organize"] = json!("{event}");
+    args.as_object_mut().unwrap().remove("event");
+    assert!(s.execute("library.import", &args).is_err(), "a fresh import needs its own event");
+    assert_eq!(s.catalog.len(), 1);
+    args["event"] = json!("Set/..\\{name}");
+    let report = s.execute("library.import", &args).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    let photo = s.catalog.photos().find(|p| p.file_name.ends_with("-b.png")).unwrap();
+    let lightcraft_catalog::Source::File { path } = &photo.source else { panic!("expected a copied file") };
+    let file = Path::new(path);
+    assert_eq!(file.parent().and_then(Path::parent), Some(dest.as_path()), "the event cannot add path levels");
+    assert!(file.is_file() && photo.file_name.contains("{name}"), "braces in the event are literal");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Auto import: files in the watched folder are added once their size held between two scans,
 /// into the named album; non-photos are tried once; the selection stays put.
 #[test]

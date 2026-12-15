@@ -54,6 +54,15 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     {
         return Err(bad("library.import", e));
     }
+    let rename = str_param(p, "rename");
+    let event = str_param(p, "event").unwrap_or_default().trim();
+    if mode != crate::import::ImportMode::Add
+        && event.is_empty()
+        && (matches!(&organize, crate::import::Organize::Template(t) if crate::import::uses_event(t))
+            || rename.is_some_and(crate::import::uses_event))
+    {
+        return Err(bad("library.import", "the {event} tag needs an event name for this import"));
+    }
     let metadata_preset = str_param(p, "metadataPreset").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     if let Some(n) = &metadata_preset
         && !s.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(n))
@@ -91,7 +100,8 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         keywords,
         destination: str_param(p, "destination").map(str::to_string),
         organize,
-        rename: str_param(p, "rename").map(str::to_string),
+        event: event.to_string(),
+        rename: rename.map(str::to_string),
         rename_start,
         metadata_preset,
         convert_dng: bool_or(p, "dng", false),
