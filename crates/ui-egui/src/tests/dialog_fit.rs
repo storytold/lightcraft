@@ -74,6 +74,29 @@ fn export_dialog_fits_a_short_window_and_its_button_exports() {
     }
 }
 
+// Scenario: with a watermark, the Export dialog still scrolls down to its last row (#5663: the preview was left out
+// of the measured height, so the rows under it ran past the end of the scroll)
+#[test]
+fn export_dialog_with_a_watermark_scrolls_to_its_last_row() {
+    let mut h = export_dialog([1366.0, 690.0]);
+    if let Some(crate::state::Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+        opts.watermark = Some(lightcraft_engine::export::Watermark { text: "© LightCraft".into(), ..Default::default() });
+    }
+    let shown = h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "image:exportWatermarkPreview"));
+    assert!(shown, "the watermark preview is shown");
+    h.settle(T);
+    let dialog = rect(&h, "dialog:window");
+    h.request("ui.move", json!({"x": dialog.center().x, "y": dialog.center().y}), T);
+    for _ in 0..20 {
+        h.request("ui.scroll", json!({"dy": -2000.0}), T);
+        h.step();
+    }
+    h.settle(T);
+    let save = rect(&h, "button:exportSavePreset");
+    let footer = rect(&h, "button:dialogOk");
+    assert!(save.bottom() <= footer.top() && save.top() >= dialog.top(), "Save preset {save:?} is out of reach above the footer {footer:?}");
+}
+
 // Scenario: Cancel is on screen too, and closes the dialog
 #[test]
 fn export_dialog_cancel_is_on_screen_in_a_short_window() {
