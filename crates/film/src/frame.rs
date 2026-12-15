@@ -349,6 +349,10 @@ pub fn find_frame(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]
     if w < MIN_SIDE || h < MIN_SIDE || pixels.len() < w.saturating_mul(h) {
         return Err(NoFrame::TooSmall);
     }
+    // a margin that is not a number has no clamp: refuse it before it reaches the rectangle
+    if !margin.is_finite() {
+        return Err(NoFrame::Unclear);
+    }
     let cells = reduce(pixels, w, h);
     let (gw, gh) = (cells.w, cells.h);
     let tex = texture(&cells);
@@ -558,6 +562,16 @@ mod tests {
     }
 
     #[test]
+    fn a_margin_that_is_not_finite_is_refused() {
+        let scene = Scene::new([0.15, 0.22, 0.85, 0.78]);
+        let scan = render(&scene, 0.0, 400, 300, 3);
+        assert!(find_frame(&scan, 400, 300, None, 0.01).is_ok());
+        for m in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(find_frame(&scan, 400, 300, None, m).is_err(), "margin {m}");
+        }
+    }
+
+    #[test]
     fn a_larger_margin_gives_a_smaller_frame() {
         let scene = Scene::new([0.15, 0.22, 0.85, 0.78]);
         let scan = render(&scene, 0.0, 900, 600, 3);
@@ -600,6 +614,9 @@ mod tests {
             (vec![[1e30; 3]; n], w, h, Some([0.0; 3]), 100.0),
             ((0..n).map(|i| [noise(i as i64, 1, 1).abs(); 3]).collect(), w, h, None, 0.5),
             (vec![[0.5; 3]; 16 * 16], 16, 16, None, 0.0),
+            (vec![[0.5; 3]; n], w, h, Some(BASE), f32::NAN),
+            (vec![[0.5; 3]; n], w, h, Some(BASE), f32::INFINITY),
+            (vec![[0.5; 3]; n], w, h, Some(BASE), f32::NEG_INFINITY),
             (vec![[0.5; 3]; 4000], 4000, 1, None, 0.01),
         ];
         for (px, w, h, base, m) in cases {
