@@ -405,7 +405,9 @@ fn an_hdr_colour_inside_a_clipping_tables_space_keeps_its_headroom() {
             assert!((0..3).any(|c| e[c] as f32 > lut.domain_max[c] || (e[c] as f32) < lut.domain_min[c]), "{space:?} {lin:?}: outside the domain");
             let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), Some(&t.clip_space(&to_out)), knee(&lut)).map(f64::from);
             let want = direct(e);
-            assert!(close(got, want, 0.01), "{space:?} table {primaries}/{transfer}, out of its space {lin:?}: {got:?}, directly {want:?}");
+            // (on the table's cube, where the grid past SDR white and below 0 is coarser: the bound of the colours with
+            // negative components below)
+            assert!(close(got, want, 0.02), "{space:?} table {primaries}/{transfer}, out of its space {lin:?}: {got:?}, directly {want:?}");
         }
         // an sRGB red of 1.2 is inside these tables' spaces: it keeps headroom
         let red = crate::finish::lut_hdr(&lut, 1.0, [1.2, 0.4, 0.3], Some(&t.clip_space(&to_out)), knee(&lut));
