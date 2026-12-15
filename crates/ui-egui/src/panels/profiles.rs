@@ -400,11 +400,11 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
             }
             Menu::submenu_row(ui, crate::i18n::tr("Move to Group"), |ui, _| {
                 for g in &other_groups {
-                    if MenuItem::new(g.clone()).show(ui).ran {
-                        // (refused when the group already has a profile of that name)
-                        if let Err(e) = app.run("profile.moveImported", json!({"id": p_id, "group": g})) {
-                            app.toast_error(ui.ctx(), e);
-                        }
+                    // (a move is refused when the group already has a profile of that name)
+                    if MenuItem::new(g.clone()).show(ui).ran
+                        && let Err(e) = app.run("profile.moveImported", json!({"id": p_id, "group": g}))
+                    {
+                        app.toast_error(ui.ctx(), e);
                     }
                 }
                 if MenuItem::new(crate::i18n::tr("New Group…")).show(ui).ran {
@@ -421,10 +421,10 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
             });
         }
         craft::ui::display::Divider::horizontal().show(ui);
-        if MenuItem::new(crate::i18n::tr("Delete Profile")).show(ui).ran {
-            if let Err(e) = app.run("profile.deleteImported", json!({"id": p_id})) {
-                app.toast_error(ui.ctx(), e);
-            }
+        if MenuItem::new(crate::i18n::tr("Delete Profile")).show(ui).ran
+            && let Err(e) = app.run("profile.deleteImported", json!({"id": p_id}))
+        {
+            app.toast_error(ui.ctx(), e);
         }
     });
 }
