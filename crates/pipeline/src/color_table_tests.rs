@@ -286,7 +286,8 @@ fn a_cached_bake_doesnt_wait_for_another_being_computed() {
     assert!(t.bake(&[[1.0 - e, e, 0.0], [0.0, 1.0 - e, e], [e, 0.0, 1.0 - e]], 0.7, 1.0).is_some());
     let got = answered.lock().unwrap().take().expect("the bake computed");
     let got = got.expect("the made bake was served while the other was computed");
-    assert_eq!(got.data, made.data, "the bake made before");
+    // (the same bake, served from the cache: equal values alone would also pass for a bake computed again)
+    assert!(Arc::ptr_eq(&got, &made), "the bake made before, not one computed again");
 }
 
 /// Decoded tables and their bakes share one cache bounded by bytes: baking many tables in many output spaces never
@@ -391,12 +392,23 @@ fn an_hdr_colour_inside_a_clipping_tables_space_keeps_its_headroom() {
             enc(back.apply(r))
         };
         for e in [[1.2, 0.4, 0.3], [1.2, 0.0, 0.0], [1.1, 0.9, 0.2], [1.6, 1.6, 1.6], [0.5, 0.4, 0.3]] {
-            let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), true, knee(&lut)).map(f64::from);
+            let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), Some(&t.clip_space(&to_out)), knee(&lut)).map(f64::from);
             let want = direct(e);
             assert!(close(got, want, 0.01), "{space:?} table {primaries}/{transfer}, {e:?}: {got:?}, directly {want:?}");
         }
+        // a colour outside the table's space (a linear output red of 3: past what the table's space reaches in the
+        // output, so outside the bake's domain) is clipped where the table clips it, in its own space, never held to
+        // the bake's domain channel by channel in the output space first (which gave another colour: Rec. 2020
+        // green 0.115 for the 0.207 the table sees)
+        for lin in [[3.0, 0.0, 0.0], [0.0, 4.0, 0.2], [2.5, -0.3, 0.1]] {
+            let e = enc(lin);
+            assert!((0..3).any(|c| e[c] as f32 > lut.domain_max[c] || (e[c] as f32) < lut.domain_min[c]), "{space:?} {lin:?}: outside the domain");
+            let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), Some(&t.clip_space(&to_out)), knee(&lut)).map(f64::from);
+            let want = direct(e);
+            assert!(close(got, want, 0.01), "{space:?} table {primaries}/{transfer}, out of its space {lin:?}: {got:?}, directly {want:?}");
+        }
         // an sRGB red of 1.2 is inside these tables' spaces: it keeps headroom
-        let red = crate::finish::lut_hdr(&lut, 1.0, [1.2, 0.4, 0.3], true, knee(&lut));
+        let red = crate::finish::lut_hdr(&lut, 1.0, [1.2, 0.4, 0.3], Some(&t.clip_space(&to_out)), knee(&lut));
         assert!(red[0] > 1.05, "{space:?} table {primaries}/{transfer}: {red:?}");
     }
     // an SDR render (top 1) and a table in the output's own space bake over 0–1 as before
@@ -441,7 +453,7 @@ fn an_in_range_colour_renders_the_same_in_sdr_and_hdr() {
     for i in 0..512u32 {
         let e = [(i % 8) as f32 / 7.3 + 0.013, (i / 8 % 8) as f32 / 7.7 + 0.021, (i / 64) as f32 / 7.9 + 0.007].map(|v| v.min(1.0));
         let in_sdr = sdr.apply(e);
-        let in_hdr = crate::finish::lut_hdr(&hdr, 1.0, e, true, knee(&hdr));
+        let in_hdr = crate::finish::lut_hdr(&hdr, 1.0, e, Some(&t.clip_space(&to_out)), knee(&hdr));
         for c in 0..3 {
             worst = worst.max((in_sdr[c] - in_hdr[c]).abs());
         }
@@ -583,7 +595,7 @@ fn an_hdr_colour_with_negative_output_components_inside_a_clipping_tables_space_
                 continue;
             }
             checked += 1;
-            let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), true, knee(&lut)).map(f64::from);
+            let got = crate::finish::lut_hdr(&lut, 1.0, e.map(|v| v as f32), Some(&t.clip_space(&to_out)), knee(&lut)).map(f64::from);
             let want = direct(e);
             assert!(close(got, want, 0.02), "{space:?} table {primaries}/{transfer}, {e:?}: {got:?}, directly {want:?}");
         }
@@ -634,7 +646,8 @@ fn colours_above_white_render_as_closely_as_colours_below() {
                 below = below.max(worst(sdr.apply(e.map(|v| v as f32)), direct(e)));
                 let e: [f64; 3] = std::array::from_fn(|c| e[c] * f64::from(dom[c]));
                 if e.iter().any(|v| *v > 1.0) {
-                    above = above.max(worst(crate::finish::lut_hdr(&hdr, 1.0, e.map(|v| v as f32), true, knee(&hdr)), direct(e)));
+                    above =
+                        above.max(worst(crate::finish::lut_hdr(&hdr, 1.0, e.map(|v| v as f32), Some(&t.clip_space(&to_out)), knee(&hdr)), direct(e)));
                 }
             }
             eprintln!("{size} {primaries}/{transfer} {space:?} Amount {k}: {} points, below SDR white {below:.2e}, above {above:.2e}", hdr.size);

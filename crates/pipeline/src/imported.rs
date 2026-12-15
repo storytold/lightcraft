@@ -157,13 +157,31 @@ impl ImportedProfile {
     }
 
     /// Whether it changes a render at profile Amount `amount` (0–200 %): its `.cube` table at an Amount above 0, its
-    /// look where the Amount applies it ([`Look::applies_at`]), or its colour table at the fraction of it the table
-    /// applies at ([`crate::color_table::ColorTable::amount_fraction`]). At 0 % a profile with an Amount is not in the
-    /// render at all, so nothing of it (its being made for SDR only included) may change the photo.
+    /// look at the strength it applies at ([`Self::look_strength`]), or its colour table at the fraction of it the table
+    /// applies at ([`crate::color_table::ColorTable::amount_fraction`]). Where none of them applies, nothing of the
+    /// profile (its being made for SDR only included) may change the photo. At 0 % that is a profile with an Amount,
+    /// unless its colour table's Amount range starts above 0: such a table (and the look with it) applies at the
+    /// range's lower bound, at 0 % as at any Amount below it.
     pub fn applies_at(&self, amount: f64) -> bool {
         (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0)
-            || self.look.as_ref().is_some_and(|l| l.applies_at(amount))
+            || self.look_strength(amount) > 0.0
             || self.table.as_ref().is_some_and(|t| t.amount_fraction(amount) > 0.0)
+    }
+
+    /// The strength (0–2) its look applies at, at profile Amount `amount` (0–200 %): `0` when it has no look, or one
+    /// that changes nothing. A look without an Amount applies fully; one with an Amount applies at it, within its colour
+    /// table's Amount range when it has one ([`crate::color_table::ColorTable::amount_fraction`]). The one calculation
+    /// both what a render applies ([`crate::profiles::effective`]) and whether the profile changes it
+    /// ([`Self::applies_at`]) use, so the two never disagree.
+    pub fn look_strength(&self, amount: f64) -> f64 {
+        let Some(look) = self.look.as_ref().filter(|l| !l.is_empty()) else { return 0.0 };
+        let k = match &self.table {
+            // a profile with a colour table applies its look within the table's Amount range
+            Some(t) if look.supports_amount => t.amount_fraction(amount),
+            _ if look.supports_amount => (amount / 100.0).clamp(0.0, 2.0),
+            _ => 1.0,
+        };
+        if k.is_nan() || k <= 0.0 { 0.0 } else { k }
     }
 
     /// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use it.
@@ -550,5 +568,40 @@ mod tests {
         let mut d = ImportedProfiles::default();
         d.set(id, reg(Some("  ")));
         assert_eq!(d, c, "a blank restriction is none");
+    }
+
+    /// Whether a profile changes a render and what the render applies of its look come from one calculation: a look
+    /// whose colour table's Amount range is 0–0 applies nothing at any Amount, so the profile doesn't change the render
+    /// (and being made for SDR only keeps no headroom of the photo's vignette). Before, the check used the raw Amount
+    /// and said it applied.
+    #[test]
+    fn a_look_its_tables_range_applies_nothing_of_doesnt_change_the_render() {
+        let text = crate::color_table::decode::encode::table(5, |c| c, (0, 1, 0, 0.0, 2.0));
+        let mut table = crate::color_table::decode(&text).unwrap();
+        table.amount = [0.0, 0.0];
+        let id = "lut:test-look-range-none";
+        let mut c = ImportedProfiles::default();
+        c.set(id, Registration { look: Some(look(30.0)), table: Some(table), sdr_only: true, ..Default::default() });
+        let p = c.get(id).unwrap().clone();
+        let mut s = lightcraft_develop::DevelopSettings::default();
+        s.profile.id = id.into();
+        let info = crate::SourceInfo { profiles: c, ..Default::default() };
+        for amount in [0.0, 50.0, 100.0, 200.0] {
+            s.profile.amount = amount;
+            assert_eq!(p.look_strength(amount), 0.0, "{amount}");
+            assert!(!p.applies_at(amount), "nothing of it applies at {amount}");
+            assert_eq!(*crate::profiles::effective(&s, &info), s, "the render applies nothing at {amount}");
+        }
+        // with a range that applies it, both agree again
+        let mut table = crate::color_table::decode(&text).unwrap();
+        table.amount = [0.5, 1.5];
+        let mut c = ImportedProfiles::default();
+        c.set(id, Registration { look: Some(look(30.0)), table: Some(table), sdr_only: true, ..Default::default() });
+        let p = c.get(id).unwrap().clone();
+        let info = crate::SourceInfo { profiles: c, ..Default::default() };
+        s.profile.amount = 0.0;
+        assert_eq!(p.look_strength(0.0), 0.5);
+        assert!(p.applies_at(0.0));
+        assert_ne!(*crate::profiles::effective(&s, &info), s, "the range's lower bound applies at 0 %");
     }
 }

@@ -1783,6 +1783,22 @@ fn hdr_float_render_matches() {
         edit(&mut s);
         check_hdr(name, &src, &with_lut, &s, &req, over);
     }
+    // colours outside the Rec. 2020 table's space (bright, saturated: past what its space reaches in the sRGB output,
+    // so outside its bake's domain) are held to the table's space where the table clips them (`lut_hold`), as the CPU
+    // holds them (`ClipSpace::hold`), never to the bake's domain channel by channel first
+    let vivid = Arc::new(Rgb32f::from_fn(96, 64, |x, y| {
+        let k = 0.5 + 6.0 * x as f32 / 95.0;
+        match y / 16 {
+            0 => [k, 0.0, 0.0],
+            1 => [0.02, k, 0.05],
+            2 => [0.1 * k, 0.0, k],
+            _ => [k, 0.6 * k, 0.0],
+        }
+    }));
+    let mut s = hdr(Process::LATEST);
+    s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
+    s.profile.amount = 100.0;
+    check_hdr("HDR colours outside a clipping table's space", &vivid, &with_lut, &s, &req, true);
     // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
     // headroom above it (`VIG_KEEP`), in each style
     let mut sdr_only = raw.clone();

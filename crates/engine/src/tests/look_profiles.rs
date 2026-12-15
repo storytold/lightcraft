@@ -320,6 +320,30 @@ fn a_new_version_of_a_profile_is_reported_as_updated() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A new version that changes only its colour table (the same name, group, settings and flags) is `updated` in a dry
+/// run as in the import itself: both compare what the profile renders with, and the dry run publishes nothing. Before,
+/// the dry run compared only the profile's description and said `existing` alone.
+#[test]
+fn a_new_colour_table_alone_is_reported_as_updated_in_a_dry_run_too() {
+    let src = temp_dir("updatedtable");
+    let mut s = Session::with_demo();
+    let swap = lightcraft_pipeline::color_table::decode::encode::table(17, |c| [c[1], c[0], c[2]], (0, 1, 0, 0.0, 2.0));
+    let v1 = write(&src, "v1.xmp", &look_xmp("Tabled", Some("Table Version Pack"), "0DD6", SETTINGS, Some(&bw_table())));
+    let v2 = write(&src, "v2.xmp", &look_xmp("Tabled", Some("Table Version Pack"), "0DD6", SETTINGS, Some(&swap)));
+    s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    let id = s.lut_profiles.iter().find(|p| p.name == "Tabled").map(|p| p.id.clone()).unwrap();
+    let rendered = s.media.imported_profiles.fingerprint(&id);
+    let r = s.execute("preset.import", &json!({"paths": [v1], "dryRun": true})).unwrap();
+    assert!(r["lookProfiles"][0].get("updated").is_none(), "the same file again: {r}");
+    let r = s.execute("preset.import", &json!({"paths": [v2], "dryRun": true})).unwrap();
+    assert_eq!((r["lookProfiles"][0]["existing"].clone(), r["lookProfiles"][0]["updated"].clone()), (json!(true), json!(true)), "dry run: {r}");
+    assert_eq!(s.media.imported_profiles.fingerprint(&id), rendered, "a dry run publishes nothing");
+    let r = s.execute("preset.import", &json!({"paths": [v2]})).unwrap();
+    assert_eq!(r["lookProfiles"][0]["updated"], true, "the import: {r}");
+    assert_ne!(s.media.imported_profiles.fingerprint(&id), rendered);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// The profile's own settings are part of its look: they apply on top of the photo's sliders, in
 /// proportion to the Amount (0 % = none of them), and the sliders themselves don't move.
 #[test]
@@ -380,6 +404,10 @@ fn look_profiles_survive_a_restart() {
     // the list as the first version with profile XMP files saved it
     let look = s.lut_profiles.iter_mut().find_map(|p| p.look.as_mut()).unwrap();
     look.color_table = crate::cmd::lut_profiles::ColorTable::NotSupported;
+    // (saved: the reopen reads that list, not the one the import saved)
+    s.save_prefs().unwrap();
+    let prefs = std::fs::read_to_string(lib.join("prefs.json")).unwrap();
+    assert!(prefs.contains("\"notSupported\"") && !prefs.contains("\"supported\""), "the old list is the one saved");
     s.persist().unwrap();
     s.close_library().unwrap();
     drop(s);

@@ -252,6 +252,17 @@ impl LutProfile {
         lut: Option<lightcraft_pipeline::lut::Lut3d>,
         table: Option<lightcraft_pipeline::color_table::ColorTable>,
     ) {
+        catalogue.set(&self.id, self.registration(lut, table));
+    }
+
+    /// Everything it renders with ([`Self::publish`] makes it its entry in a catalogue): what an import compares
+    /// with the catalogue's entry, in a dry run as in the import itself, to say whether a file changes what the
+    /// profile renders with.
+    pub fn registration(
+        &self,
+        lut: Option<lightcraft_pipeline::lut::Lut3d>,
+        table: Option<lightcraft_pipeline::color_table::ColorTable>,
+    ) -> lightcraft_pipeline::imported::Registration {
         let look = self.look_settings();
         let (lut, table) = match &self.look {
             Some(info) => (
@@ -267,7 +278,7 @@ impl LutProfile {
         };
         let camera = self.camera_model().map(str::to_string);
         let sdr_only = self.look.as_ref().is_some_and(|l| l.sdr_only);
-        catalogue.set(&self.id, lightcraft_pipeline::imported::Registration { lut, look, table, camera, sdr_only });
+        lightcraft_pipeline::imported::Registration { lut, look, table, camera, sdr_only }
     }
 
     /// Whether `develop.profile` can put it on a photo: a LUT that is loaded in `catalogue`, or a

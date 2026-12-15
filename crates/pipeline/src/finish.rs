@@ -483,6 +483,12 @@ impl FinishParams {
     pub fn lut_clips(&self) -> bool {
         self.table.as_ref().is_some_and(|t| !t.sdr_only && t.table.gamut == crate::color_table::Gamut::Clip)
     }
+
+    /// For a colour table that clips ([`Self::lut_clips`]): the matrices an HDR render holds a colour to the table's
+    /// space with before the lookup ([`crate::color_table::ClipSpace::hold`]); `None` for any other LUT.
+    pub fn lut_clip_space(&self) -> Option<crate::color_table::ClipSpace> {
+        self.table.as_ref().filter(|_| self.lut_clips()).map(|t| t.table.clip_space(&self.to_out))
+    }
 }
 
 /// A profile's colour table as a render applies it.
@@ -709,7 +715,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     // (only a render to the output applies the LUT: curve samples and colour probes stop before it, so they never
     // decode or bake a profile's colour table they don't use)
     let p_lut = if stop == Stop::Output { fp.lut().cloned() } else { None };
-    let lut_clips = fp.lut_clips();
+    let lut_clip = fp.lut_clip_space();
     let lut_knees = p_lut.as_ref().map_or((0, 0), |(l, _)| {
         let (k0, k1) = crate::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
         (k0 as u32, k1 as u32)
@@ -887,7 +893,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             }
             e = add_grain(fp, &crystal_row, x, y, e, hdr);
             let e = match &p_lut {
-                Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clips, lut_knees),
+                Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
                 Some((l, k)) => {
                     let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
                     [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
@@ -902,16 +908,25 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
 
 /// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT
 /// or a table that extends its space sees SDR values and the part above SDR white is carried
-/// over. A colour table that clips to its space (`clips`) gives all there is: its bake covers its
-/// own space past SDR white and below 0 ([`crate::color_table::ColorTable::domain`],
-/// [`crate::color_table::ColorTable::domain_below`]), so the colour is held to that (never to the
-/// output's 0–1 first) and the table clips only what its space can't hold.
+/// over. A colour table that clips to its space (`clip`: the matrices to and from its space) gives all there is: its
+/// bake covers its own space past SDR white and below 0 ([`crate::color_table::ColorTable::domain`],
+/// [`crate::color_table::ColorTable::domain_below`]), so the colour is held to that space
+/// ([`crate::color_table::ClipSpace::hold`]: never to the output's 0–1, nor to the bake's domain channel by channel,
+/// first) and the table clips only what its space can't hold.
 ///
 /// `knees` are where the bake's grid reaches 0 and SDR white ([`crate::color_table::hdr_knees`] of `l`, worked out
 /// once per render).
-pub(crate) fn lut_hdr(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], clips: bool, knees: (u32, u32)) -> [f32; 3] {
-    let c: [f32; 3] =
-        if clips { std::array::from_fn(|i| e[i].clamp(l.domain_min[i], l.domain_max[i].max(l.domain_min[i]))) } else { e.map(|v| v.clamp(0.0, 1.0)) };
+pub(crate) fn lut_hdr(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], clip: Option<&crate::color_table::ClipSpace>, knees: (u32, u32)) -> [f32; 3] {
+    let clips = clip.is_some();
+    let c: [f32; 3] = match clip {
+        // (held to the table's space, which lies within the bake's domain; the domain still bounds a colour brighter
+        // than the render's peak)
+        Some(space) => {
+            let h = space.hold(e);
+            std::array::from_fn(|i| h[i].clamp(l.domain_min[i], l.domain_max[i].max(l.domain_min[i])))
+        }
+        None => e.map(|v| v.clamp(0.0, 1.0)),
+    };
     // (a bake past SDR white has the SDR bake's grid up to it and a coarser one above: the colour is placed on it)
     let at = if clips && crate::color_table::hdr_grid(&l.domain_min, &l.domain_max) {
         std::array::from_fn(|i| crate::color_table::hdr_axis(c[i], l.size as u32, knees, l.domain_min[i], l.domain_max[i]))

@@ -107,6 +107,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_KNEE", 1),
     ("LUT_MIN", 3),
     ("LUT_MAX", 3),
+    // a colour table that clips: linear output RGB to its linear RGB and back (`color_table::ClipSpace`)
+    ("LUT_INTO", 9),
+    ("LUT_BACK", 9),
     // soft proofing (matrix proofs; `ProofParams`): working → proof RGB, its luma, proof → output, warnings
     ("PROOF", 1),
     ("PROOF_M", 9),
@@ -459,6 +462,10 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.u("LUT_KNEE", k1 as u32);
         p.fs("LUT_MIN", &l.domain_min);
         p.fs("LUT_MAX", &l.domain_max);
+        if let Some(c) = fp.lut_clip_space() {
+            p.fs("LUT_INTO", c.into.as_flattened());
+            p.fs("LUT_BACK", c.back.as_flattened());
+        }
     }
     if let Some(pp) = fp.proof.as_ref().filter(|pp| pp.table.is_none()) {
         p.b("PROOF", true);

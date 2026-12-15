@@ -597,19 +597,19 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                 }
             }
         }
-        // what the profile is (its name, group, settings and flags) changed, or what it renders with
+        // what the profile is (its name, group, settings and flags) changed, or what it renders with (its colour table
+        // too, which its flags don't show): worked out the same way in a dry run, without publishing anything
         let described = before.as_ref().is_some_and(|b| (&b.name, &b.group, &b.look) != (&p.name, &p.group, &p.look));
+        let renders_otherwise = s.media.imported_profiles.fingerprint(&p.id) != p.registration(None, l.table.clone()).fingerprint();
         if dry {
-            out.rows.push(row(&p, existing, described, &l.unmapped));
+            out.rows.push(row(&p, existing, described || renders_otherwise, &l.unmapped));
             if !provisional_ids.insert(p.id.clone()) {
                 out.provisional.retain(|q| q.id != p.id);
             }
             out.provisional.push(p);
             continue;
         }
-        let rendered = s.media.imported_profiles.fingerprint(&p.id);
         p.publish(&mut s.media.imported_profiles, None, l.table);
-        let renders_otherwise = rendered != s.media.imported_profiles.fingerprint(&p.id);
         out.rows.push(row(&p, existing, described || renders_otherwise, &l.unmapped));
         changed = true;
         match target.and_then(|i| s.lut_profiles.get_mut(i)) {

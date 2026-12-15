@@ -187,18 +187,14 @@ pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a
             Cow::Owned(out)
         }
     };
-    let Some(look) = info.profiles.look(&s.profile.id).filter(|l| !l.is_empty()) else {
+    let Some(p) = info.profiles.get(&s.profile.id) else {
         return out;
     };
-    let k = match info.profiles.table(&s.profile.id) {
-        // a profile with a colour table applies its look within the table's Amount range
-        Some(t) if look.supports_amount => t.amount_fraction(s.profile.amount),
-        _ if look.supports_amount => (s.profile.amount / 100.0).clamp(0.0, 2.0),
-        _ => 1.0,
-    };
-    if k.is_nan() || k <= 0.0 {
+    // (the strength whether the profile changes a render is judged by too: [`crate::imported::ImportedProfile::applies_at`])
+    let k = p.look_strength(s.profile.amount);
+    let Some(look) = p.look.as_ref().filter(|_| k > 0.0) else {
         return out;
-    }
+    };
     let mut out = out.into_owned();
     look.apply(&mut out, k);
     Cow::Owned(out)

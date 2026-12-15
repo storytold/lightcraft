@@ -430,6 +430,45 @@ impl ColorTable {
     }
 }
 
+/// The matrices between the output's linear RGB and a colour table's ([`ColorTable::clip_space`]): what an HDR render
+/// holds a colour to the table's space with before a table that clips looks it up ([`Self::hold`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipSpace {
+    /// Linear output RGB to the table's linear RGB.
+    pub into: [[f32; 3]; 3],
+    /// The table's linear RGB to linear output RGB.
+    pub back: [[f32; 3]; 3],
+}
+
+impl ClipSpace {
+    /// Encoded output colour `e` (the sRGB curve, odd-symmetric) held to the table's space: taken to the table's linear
+    /// RGB, clamped to its cube (0 to the table's white: what the table clips its input to, [`Gamut::Clip`]) and taken
+    /// back. A colour the table's space holds comes back as it is; one outside it comes back as the colour the table
+    /// clips it to, which lies inside the bake's domain ([`ColorTable::domain_below`], [`ColorTable::domain`]: the
+    /// table's cube in the output). Clamping each output channel to that domain instead clips in the output space
+    /// first, and gives another colour (an sRGB red of 3, linear, keeps Rec. 2020 green 0.207 here, 0.115 that way).
+    /// The GPU does the same (`lut_hold` in `finish.wgsl`).
+    pub fn hold(&self, e: [f32; 3]) -> [f32; 3] {
+        let dec = |v: f32| lightcraft_color::transfer::srgb_to_linear(v.abs()).copysign(v);
+        let enc = |v: f32| lightcraft_color::transfer::linear_to_srgb(v.abs()).copysign(v);
+        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| std::array::from_fn::<f32, 3, _>(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]);
+        let t = mul(&self.into, e.map(dec)).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+        mul(&self.back, t).map(enc)
+    }
+}
+
+impl ColorTable {
+    /// The matrices between the linear output RGB `to_out` takes linear Rec. 2020 to and the table's linear RGB, as
+    /// its bake takes them ([`Self::bake`]).
+    pub fn clip_space(&self, to_out: &[[f32; 3]; 3]) -> ClipSpace {
+        let to_out = Mat3(to_out.map(|r| r.map(f64::from)));
+        let space = self.primaries.space();
+        let into = REC2020.to_space(&space).mul(&to_out.inverse().unwrap_or(Mat3::IDENTITY));
+        let back = to_out.mul(&space.to_space(&REC2020));
+        ClipSpace { into: into.0.map(|r| r.map(|v| v as f32)), back: back.0.map(|r| r.map(|v| v as f32)) }
+    }
+}
+
 /// Whether a bake over `lo`–`dom` ([`ColorTable::domain_below`], [`ColorTable::domain`]) reaches past SDR white or
 /// below 0: then its grid has up to three segments per axis, the SDR bake's points from 0 to SDR white and coarser ones
 /// below and above them ([`grid_value`], [`hdr_axis`]).
