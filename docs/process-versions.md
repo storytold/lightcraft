@@ -26,7 +26,39 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 | **V16** | V15 plus: a brush stroke's edge is feathered as one dab's is. Each stroke keeps its Flow build-up (every dab that reaches a pixel adds its flow, `masks::feather_dab`) apart from its edge (the highest falloff of those dabs), and covers their product up to Density (`masks::stroke_coverage`). V1 to V15 accumulate each dab's falloff times its flow, so the soft edges of dabs r/4 apart piled up: at Feather 100 and Flow 100 a straight stroke covered 0.90 halfway out from its centre line, where one dab covers 0.50; V16 covers 0.50. Below Flow 100 the centre now builds up by Flow per radius travelled whatever the Feather (a straight stroke's 44 % at Flow 25), where V15 also weakened a soft brush's centre (25 %). CPU (`masks::rasterize_brush`), GPU (a stroke-record word in the `shape` kernel's brush data) and the live stroke (`brush_live`, the masking and Lens Blur brushes) branch on `masks::stroke_feather`. Auto Mask strokes keep V15's accumulation (their edge follows the photo's edges, not the feather). Renders without brush strokes, or with Feather 0 or Auto Mask brushes only, are the same as V15's; a saved V1 to V15 photo keeps its strokes until Update to Current Process. |
 | **V17** | V16 plus: Apple ProRAW (Make `Apple` and a DNG `ProfileToneCurve`) renders its Light sliders through Lightroom Classic's fitted tone chain (`crates/pipeline/src/proraw.rs`, #613): base operator (BaselineExposure + Exposure), Highlights / Shadows on a Gaussian neighbourhood at 6.4 % of the long edge, Whites, Blacks, the 128-knot profile tone curve per channel (hue-preserving in linear ProPhoto), then Contrast adapting to the image's key. HDR keeps the chain through the midtones and lifts highlights past white (`camera_hdr_lift`). V1 to V16 keep the 32-knot camera curve on luminance; non-ProRAW photos and older offline smart previews without the curve render identically to V16. CPU and GPU share the stage tables and Highlights / Shadows curves. |
 | **V18** | V17 plus: Whites, the parametric curve and the point curves as Lightroom applies them ([curve-stage.md](curve-stage.md), `crates/pipeline/src/curve_stage.rs`), measured on Camera Raw renders of synthetic grey steps; the point curves keep LightCraft's spline shape, and what was measured is how Lightroom applies them. Whites leaves the tone map (Apple ProRAW keeps Whites in V17's chain, and the stage then applies only the curves) and, with the parametric curve at Lightroom's default splits, comes from LightCraft's model fitted to those measurements (Whites reaches into the midtones; the regions are broad and add; moved splits keep the analytic model of V1 to V17); the master curve acts hue-preserving on sRGB-encoded linear ProPhoto RGB (largest and smallest channel through the curve, the middle one in proportion in linear light), then the red, green and blue curves per channel, between the calibrated Contrast and Blacks and the colour stage. V1 to V17 keep Whites in the tone map (Apple ProRAW from V17: in its own chain) and their per-channel curves on the output. CPU (`finish::finish_with`) and GPU (`finish.wgsl::curve_stage`) share the curve tables built from the model. With Whites, the parametric curve and the point curves neutral the curve stage does not run. |
-| **V19** (the latest) | V18 plus signed RAW shadows through joint colour noise reduction (#840). White balance keeps negative samples so the filter can average both halves of the noise near black. Spot removal preserves the sign and pinned healing uses a generalized log scaled to the frame’s noise at the level where the signal equals its noise (without a measurement, the unsigned log of V1 to V18, clamped at black), and never goes below the darkest sample of the photo or source in the box. Luminance noise reduction takes its guide from the pixel clamped to black and leaves a pixel whose signed luminance is at or below zero unscaled (on nonnegative pixels it is V18's filter). CPU and GPU clamp after filtering, before lens blur. Without joint RAW colour noise reduction the clamp stays at white balance. |
+| **V19** | V18 plus signed RAW shadows through joint colour noise reduction (#840). White balance keeps negative samples so the filter can average both halves of the noise near black. Spot removal preserves the sign and pinned healing uses a generalized log scaled to the frame’s noise at the level where the signal equals its noise (without a measurement, the unsigned log of V1 to V18, clamped at black), and never goes below the darkest sample of the photo or source in the box. Luminance noise reduction takes its guide from the pixel clamped to black and leaves a pixel whose signed luminance is at or below zero unscaled (on nonnegative pixels it is V18's filter). CPU and GPU clamp after filtering, before lens blur. Without joint RAW colour noise reduction the clamp stays at white balance. |
+| **V20** (the latest) | V19 plus: the camera look's chroma is bounded along each colour ray, so no channel falls as scene brightness rises, after the gamut map into any destination containing sRGB (#3865). Details below. |
+
+### V20 — camera chroma along a colour ray
+
+V20 is V19 with a change to the camera look. It keeps V18's tone curve and the eight chroma scales stored with the look, and changes how
+the CPU and GPU read those scales, so it also works with an offline smart preview. V1 through V19 keep the original interpolation. The new
+reading applies only when a camera chroma correction is present; a curve of all ones takes the original path.
+
+On a fixed scene RGB ray, let `o` be display luminance, `P` the peak and `r = RGB/Y − 1`. The older operator returns `o + r q(o)` with
+`q(o) = o k(o)` for the linearly interpolated scale `k`. Where the embedded preview has little highlight data the fit shrinks
+independently towards one, so a sudden recovery of saturation can darken a channel below luminance, and a steep loss can darken one above
+it (#3865).
+
+**Guarantee:** after the final gamut map into any destination that contains sRGB, no channel falls as scene brightness rises along a ray
+(with a nondecreasing tone map, up to floating-point rounding).
+
+The bound is taken against linear sRGB, whatever the destination, so the same colour renders alike in every output space and on every
+display. With `s` the ray in linear sRGB, `R = 1/max(−s)` and `F = 1/max(s)`:
+
+- Rising: while the colour is inside sRGB's lower boundary (`k ≤ R`), `q' ≤ R`. Outside it, `k` does not rise.
+- Falling: while it is inside sRGB's top (`q/(P−o) ≤ F`), `q' ≥ −F`. Outside it, `q/(P−o)` does not fall.
+
+V20 takes the greatest `q` at or below the fit that satisfies both, then applies V19's highlight roll on the working channels. It adds no
+black floor and does not clip to the destination gamut: colours a destination cannot hold reach the gamut map out of range, so soft-proof
+warnings still see them. `finish::monotone_chroma` has the per-pixel search; rays whose limits allow the fit's steepest rise and fall
+skip it.
+
+Limits:
+
+- A display smaller than sRGB can still show a channel falling.
+- Later edits (curves, grading, colour tools) can reorder channels.
+- Wide-gamut outputs move further from V19 than their own gamut would require, since the bound follows sRGB.
 
 ## The rule
 
@@ -136,6 +168,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-13 | minor | V20 keeps camera chroma monotone per channel (#3865). V1 to V19 keep the earlier interpolation. |
 | 2026-12-11 | minor | V19 filters signed RAW shadow samples before clamping (#2598). V1 to V18 keep the earlier clamp. |
 | 2026-12-03 | minor | V18: Whites and the tone curves measured against Lightroom ([curve-stage.md](curve-stage.md)); V1 to V17 keep theirs |
 | 2026-12-03 | minor | V17: fitted Apple ProRAW tone chain (#613, #4196); V1 to V16 and non-ProRAW photos remain unchanged |
