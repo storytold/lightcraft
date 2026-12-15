@@ -178,7 +178,7 @@ fn a_narrow_window_with_three_panels_open_tabs_the_inner_one_instead_of_overlapp
     use craft::behavior::dock::DockEdge;
     let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "edit", "leftPanel": true}));
     h.app.run("panel.presets", json!({})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after panel.presets");
     let end_columns =
         |h: &Headless| columns(h.app.ui.docking.as_ref().unwrap(), DockEdge::End).into_iter().map(|(_, groups)| groups).collect::<Vec<_>>();
     let own_columns = vec![vec![vec![Panel::Tools]], vec![vec![Panel::Presets]]];
@@ -188,7 +188,7 @@ fn a_narrow_window_with_three_panels_open_tabs_the_inner_one_instead_of_overlapp
     assert!(column(&h, Panel::Presets).is_some_and(|presets| column(&h, Panel::Tools).is_some_and(|tools| apart(presets, tools))));
     for width in [1000.0, 900.0] {
         h.request("ui.resize", json!({"width": width, "height": 800.0}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after ui.resize");
         let photo = h.app.canvas_rect.expect("the photo area is drawn");
         assert!(photo.width() >= MIN_PHOTO_WIDTH - 1.0, "{width}: photo {photo:?}");
         let drawn: Vec<_> = [Panel::Library, Panel::Tools, Panel::Presets].into_iter().filter_map(|panel| column(&h, panel)).collect();
@@ -200,7 +200,7 @@ fn a_narrow_window_with_three_panels_open_tabs_the_inner_one_instead_of_overlapp
         assert_eq!(end_columns(&h), own_columns, "{width}: the saved layout is not changed");
     }
     h.request("ui.resize", json!({"width": 1400.0, "height": 900.0}), T);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.resize");
     let (tools, presets) = (column(&h, Panel::Tools), column(&h, Panel::Presets));
     assert!(tools.zip(presets).is_some_and(|(tools, presets)| apart(tools, presets)), "{tools:?} {presets:?}");
 }
@@ -3234,11 +3234,11 @@ fn empty_recently_deleted_asks_first() {
     exec(&mut h, "library.select", json!({"ids": ids}));
     exec(&mut h, "photo.delete", json!({"ids": ids}));
     exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
     let in_trash = |h: &Headless| photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted));
 
     crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.emptyRecentlyDeleted");
     let Some(crate::state::Dialog::EmptyRecentlyDeleted { ids: asked, .. }) = h.app.ui.dialog.clone() else {
         panic!("the menu item asks: {:?}", h.app.ui.dialog)
     };
@@ -3253,10 +3253,10 @@ fn empty_recently_deleted_asks_first() {
     assert!(in_trash(&h), "Cancel keeps the photos in Recently Deleted");
 
     crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.emptyRecentlyDeleted");
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.dialog.confirm");
     assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_none()), "confirming removes them from the library");
 }
 
@@ -3281,7 +3281,7 @@ fn empty_recently_deleted_can_save_paths_without_clipboard_access() {
     exec(&mut h, "library.select", json!({"ids": ids}));
     exec(&mut h, "photo.delete", json!({"ids": ids}));
     crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.emptyRecentlyDeleted");
     h.app.ui.toast = None;
     click(&mut h, "button:copyKeptPaths");
     assert!(h.app.ui.toast.is_none(), "only the host knows whether the copy succeeded");
@@ -3290,7 +3290,7 @@ fn empty_recently_deleted_can_save_paths_without_clipboard_access() {
     assert_eq!(confirm["ok"], false, "Empty must wait for the clipboard outcome");
     assert!(h.app.ui.dialog.is_some());
     reply.borrow_mut().take().unwrap()(false);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after the clipboard write fails");
     assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Save Path List")));
     click(&mut h, "button:saveKeptPaths");
     assert_eq!(&*saved.borrow(), b"/photos/a.jpg\n/photos/b.jpg");
@@ -3308,12 +3308,12 @@ fn empty_recently_deleted_removes_only_what_it_asked_about() {
     let photos = h.app.session.visible_cloned()[..3].to_vec();
     exec(&mut h, "photo.delete", json!({"ids": [photos[0].0, photos[1].0]}));
     exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.source");
 
     crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.emptyRecentlyDeleted");
     h.app.run("photo.delete", json!({"ids": [photos[2].0]})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.delete");
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], false, "{r}");
     assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted)), "all three stay in Recently Deleted");
@@ -3330,7 +3330,7 @@ fn empty_recently_deleted_rechecks_the_source_count() {
     exec(&mut h, "library.select", json!({"ids": [id.0]}));
     exec(&mut h, "photo.delete", json!({"ids": [id.0]}));
     crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.emptyRecentlyDeleted");
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::EmptyRecentlyDeleted { files: 1, .. })));
     let shows = |h: &Headless, text: &str| h.painted_text().iter().any(|t| t.contains(text));
     assert!(shows(&h, "No files will be deleted"));
@@ -3355,14 +3355,14 @@ fn empty_recently_deleted_left_open_while_another_library_opens_removes_nothing(
     session.open_library(dir.join("first"), true).unwrap();
     let services = Services { png: None, local_places: Some(Vec::new()), ..Default::default() };
     let mut h = Headless::new(LightcraftApp::new(session, services), [1400.0, 900.0], 1.0);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new session");
     let first = h.app.session.catalog.photos().next().expect("the library is seeded").id;
     exec(&mut h, "photo.delete", json!({"ids": [first.0]}));
 
     crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after library.emptyRecentlyDeleted");
     h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()})).unwrap();
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after app.openLibrary");
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], false, "{r}");
     assert!(r["error"].as_str().unwrap_or_default().contains("Another library"), "{r}");

@@ -3430,7 +3430,7 @@ fn another_new_mask_puts_down_a_picked_gradient() {
 fn a_drag_on_the_before_pane_draws_no_gradient() {
     let mut h = detail("panel.masking");
     h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.before_after");
     let (img, canvas) = (h.app.image_rect.expect("the After view"), h.app.canvas_rect.expect("the canvas"));
     // the Before view mirrors the After one about the canvas centre at Fit
     let shift = egui::vec2(img.left() + img.right() - 2.0 * canvas.center().x, 0.0);
@@ -3461,7 +3461,7 @@ fn a_drag_on_the_before_pane_draws_no_gradient() {
 #[test]
 fn a_gradient_picked_mid_stroke_waits_for_the_next_press() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new detail session");
     exec(&mut h, "tool.brush", json!({"new": true}));
     h.app.ui.brush_auto_mask = false;
     pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.7}, {"kind": "drag", "x": 0.25, "y": 0.7}]));
@@ -3476,7 +3476,7 @@ fn a_gradient_picked_mid_stroke_waits_for_the_next_press() {
         json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.4, "y": 0.4}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]),
     );
     assert_eq!(develop(&h).masks.len(), masks + 1, "the next drag draws it");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after pointer");
 }
 
 /// A gradient picked to draw a component (`op`) with no mask selected is refused at once, as `mask.addComponent`
@@ -3523,7 +3523,7 @@ fn a_component_gradient_is_put_down_when_another_mask_is_selected() {
 #[test]
 fn a_gradient_picked_mid_handle_drag_ends_the_drag_first() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new detail session");
     exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
     h.step();
     let shape = |h: &Headless| develop(h).masks[0].components[0].shape.clone();
@@ -3549,7 +3549,7 @@ fn a_gradient_picked_mid_handle_drag_ends_the_drag_first() {
     assert_eq!(shape(&h), moved, "and keeps the handle drag");
     exec(&mut h, "edit.undo", json!({}));
     assert_eq!(shape(&h), before, "the next undoes the handle drag");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after edit.undo");
 }
 
 /// A gradient asked for with a bad `op` while a Brush stroke is held is refused before anything changes: the stroke
@@ -3557,7 +3557,7 @@ fn a_gradient_picked_mid_handle_drag_ends_the_drag_first() {
 #[test]
 fn a_refused_gradient_leaves_a_held_brush_stroke_alone() {
     let mut h = detail("panel.masking");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "the new detail session");
     exec(&mut h, "tool.brush", json!({"new": true}));
     h.app.ui.brush_auto_mask = false;
     pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.7}, {"kind": "drag", "x": 0.25, "y": 0.7}]));
@@ -3567,7 +3567,7 @@ fn a_refused_gradient_leaves_a_held_brush_stroke_alone() {
     assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "the stroke goes on");
     assert_eq!(h.app.ui.tool, "brush");
     pointer(&mut h, json!([{"kind": "up", "x": 0.25, "y": 0.7}]));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after pointer");
 }
 
 /// A press held on the Linear tile or a menu's Linear Gradient row, longer than egui's own click allows, is still a

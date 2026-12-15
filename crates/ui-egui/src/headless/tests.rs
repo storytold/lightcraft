@@ -6049,7 +6049,7 @@ fn a_loupe_frame_does_not_copy_the_view_or_walk_all_of_it() {
     let active = vis[vis.len() / 2];
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [active.0], "active": active.0}}), t);
     h.request("ui.set", json!({"view": "detail", "filmstrip": true}), t);
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     for _ in 0..4 {
         h.step();
     }

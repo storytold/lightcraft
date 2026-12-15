@@ -57,7 +57,7 @@ fn the_rotation_pivots_on_the_box_centre() {
     // a box well left of and below the photo's centre, so the two pivots cannot agree
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.05, 0.3, 0.45, 0.7]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let img = h.app.image_rect.expect("the photo on screen");
     // the overlay's own corners, not `rect.center()` mapped as image coords (that is the photo's frame)
     let (cx, cy) = {
@@ -85,7 +85,7 @@ fn the_rotation_pivots_on_the_box_centre() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     // the straighten angle is the pointer's travel about the box centre, measured from where the
     // button went down, negated: the angle is the correction for the turn
     let want = press_deg - to_deg;
@@ -115,18 +115,19 @@ fn a_handle_stays_a_handle_however_far_the_pointer_moves_first() {
             T,
         );
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after ui.pointer");
         assert_eq!(angle(&h), before, "handle {i}: a handle drag must not turn the crop");
         h.request("ui.pointer", json!({"events": [{"kind": "up", "x": x, "y": y - 0.16}]}), T);
-        h.settle(SETTLE);
+        h.settled(SETTLE, "after ui.pointer");
     }
 }
 
 /// The crop drawn in from the photo's edges, so it can be rotated about without growing back.
+#[track_caller]
 fn inset_crop(h: &mut Headless) {
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.25, 0.25, 0.75, 0.75]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
 }
 
 fn img_xy(h: &Headless, p: egui::Pos2) -> (f64, f64) {
@@ -158,7 +159,7 @@ fn dragging_down_the_left_does_not_snap_to_minus_45() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let a = angle(&h);
     assert!(a > 0.0, "down the left turns the pointer counter-clockwise, so the angle is a positive correction, not the −45° stop ({a})");
 }
@@ -183,7 +184,7 @@ fn dragging_up_the_left_does_not_snap_to_plus_45() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let a = angle(&h);
     assert!(a < 0.0, "up the left turns the pointer clockwise, so the angle is a negative correction, not the +45° stop ({a})");
 }
@@ -214,7 +215,7 @@ fn sweeping_past_the_opposite_side_does_not_flip_the_crop_to_the_other_stop() {
     }
     let r = h.request("ui.pointer", json!({"events": events}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     let a = angle(&h);
     assert!(a < -44.0, "205° of clockwise travel is a clockwise turn all the way, so the straighten angle sits at the −45° stop, not +45° ({a})");
 }
@@ -266,7 +267,7 @@ fn the_crop_box_follows_the_pointer() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(has(&h, "cropAngleReadout"), "the drag is rotating at all");
     let turn = wrap((corner(&h, 1) - corner(&h, 0)).angle() - before.angle());
     assert!(
@@ -282,7 +283,7 @@ fn a_flipped_photo_still_turns_the_crop_the_way_the_pointer_does() {
     let mut h = crop_tool();
     let r = h.request("engine.execute", json!({"command": "photo.flipHorizontal"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after photo.flipHorizontal");
     let before = corner(&h, 1) - corner(&h, 0);
     let r = h.request(
         "ui.pointer",
@@ -294,7 +295,7 @@ fn a_flipped_photo_still_turns_the_crop_the_way_the_pointer_does() {
         T,
     );
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(has(&h, "cropAngleReadout"), "the drag is rotating at all; angle={}", angle(&h));
     let turn = wrap((corner(&h, 1) - corner(&h, 0)).angle() - before.angle());
     assert!(turn < -1.0, "a flipped photo must still turn with the pointer, not against it: it turned {turn:.2}°");
@@ -303,11 +304,12 @@ fn a_flipped_photo_still_turns_the_crop_the_way_the_pointer_does() {
 /// A crop drawn in from the photo's edges, then a drag of `widget` out and back to where it began.
 /// Every step of the drag measures against the crop drawn, so it comes home as it was; measured
 /// against the previous step's shrunken crop it would grow back to the whole photo.
+#[track_caller]
 fn drag_out_and_back_keeps_the_drawn_crop(widget: &str, out: impl Fn(egui::Rect) -> egui::Vec2, midway: impl FnOnce(&mut Headless)) {
     let mut h = crop_tool();
     let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.05, 0.05, 0.95, 0.95]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after crop.set");
     let width = |h: &Headless| {
         let id = h.app.session.active().expect("a photo");
         h.app.session.catalog.photo(id).expect("the photo").develop.crop.geometry.rect.width()
@@ -320,14 +322,14 @@ fn drag_out_and_back_keeps_the_drawn_crop(widget: &str, out: impl Fn(egui::Rect)
     let events: Vec<_> = [("down", 0.0), ("drag", 0.3), ("drag", 0.6), ("drag", 1.0)].iter().map(|(k, d)| ev(k, xy(&h, *d))).collect();
     let r = h.request("ui.pointer", json!({"events": events}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(angle(&h).abs() > 5.0, "{widget}: the drag turned the crop ({}°)", angle(&h));
     assert!(width(&h) < drawn - 1e-3, "{widget}: turned far, the crop shrinks to fit ({} of {drawn})", width(&h));
     midway(&mut h);
     let events: Vec<_> = [("drag", 0.6), ("drag", 0.3), ("drag", 0.0), ("up", 0.0)].iter().map(|(k, d)| ev(k, xy(&h, *d))).collect();
     let r = h.request("ui.pointer", json!({"events": events}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.pointer");
     assert!(angle(&h).abs() < 1.0, "{widget}: the drag came back ({}°)", angle(&h));
     let back = width(&h);
     assert!(back <= drawn + 1e-6 && back >= 0.95 * drawn, "{widget}: the drawn crop comes home, {back} of {drawn}");

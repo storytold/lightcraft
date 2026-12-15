@@ -13,6 +13,7 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 /// The demo library in Detail with the Edit panel on a selected photo.
+#[track_caller]
 fn edit_panel() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -21,7 +22,7 @@ fn edit_panel() -> Headless {
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after ui.set");
     h
 }
 
@@ -70,12 +71,12 @@ fn the_space_is_shared_and_asked_for_with_the_proof() {
 fn a_measurement_of_another_space_is_never_shown() {
     let mut h = edit_panel();
     run(&mut h, "view.vectorscope", json!({"show": true}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     let id = h.app.session.visible_cloned()[0];
     assert!(crate::panels::scopes::measured_now(&h.app, id), "measured in sRGB");
     h.app.ui.scope_space = OutputSpace::Rec2020;
     assert!(!crate::panels::scopes::measured_now(&h.app, id), "the sRGB measurement is not one of Rec. 2020");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after setting ui.scope_space");
     assert!(crate::panels::scopes::measured_now(&h.app, id), "measured again in the new space");
     assert!(h.app.renderer.scope_frame.as_ref().is_some_and(|f| f.space == OutputSpace::Rec2020));
 }
@@ -86,16 +87,16 @@ fn a_measurement_of_another_space_is_never_shown() {
 fn the_settings_menu_chooses_the_space() {
     let mut h = edit_panel();
     run(&mut h, "view.vectorscope", json!({"show": true}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     let r = h.request("ui.clickWidget", json!({"id": "button:vectorscopeSettings"}), T);
     assert_eq!(r["ok"], true, "the settings button is on screen: {r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking button:vectorscopeSettings");
     for space in crate::state::SCOPE_SPACES {
         assert!(widget(&h, &format!("vectorscopeSpace:{}", space.id())).is_some(), "a row for {space:?}");
     }
     let r = h.request("ui.clickWidget", json!({"id": "vectorscopeSpace:displayP3"}), T);
     assert_eq!(r["ok"], true, "the row is reachable: {r}");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after clicking vectorscopeSpace:displayP3");
     assert_eq!(h.app.ui.scope_space, OutputSpace::DisplayP3);
     let r = run(&mut h, "view.waveform", json!({"show": true}));
     assert_eq!(r["result"]["space"], "displayP3", "{r}");
@@ -142,7 +143,7 @@ fn the_space_rows_work_by_keyboard_and_report_which_is_checked() {
     let mut h = edit_panel();
     h.view.ctx.enable_accesskit();
     run(&mut h, "view.vectorscope", json!({"show": true}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     let button = hit_id(&h, "button:vectorscopeSettings");
     let mut seen = Vec::new();
     for _ in 0..120 {
@@ -156,7 +157,7 @@ fn the_space_rows_work_by_keyboard_and_report_which_is_checked() {
     assert!(!menu_open(&h));
     key(&mut h, "Enter");
     assert!(menu_open(&h), "Enter on the settings button opens the menu");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after key Enter");
     assert_eq!(reports_checked(&h, "sRGB"), Some(true), "sRGB is the checked space at first");
     assert_eq!(reports_checked(&h, "Display P3"), Some(false));
 
@@ -169,7 +170,7 @@ fn the_space_rows_work_by_keyboard_and_report_which_is_checked() {
     }
     assert_eq!(focused(&h), Some(row), "the arrow keys reach the Display P3 row");
     key(&mut h, "Enter");
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after key Enter");
     assert_eq!(h.app.ui.scope_space, OutputSpace::DisplayP3);
     assert!(menu_open(&h), "choosing a space keeps the menu open");
     assert_eq!(reports_checked(&h, "Display P3"), Some(true), "the chosen row reports checked");
@@ -190,12 +191,12 @@ fn a_failed_render_in_the_new_space_is_reported() {
     use crate::render::Slot;
     let mut h = edit_panel();
     run(&mut h, "view.vectorscope", json!({"show": true}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     let id = h.app.session.visible_cloned()[0];
     assert!(crate::panels::scopes::measured_now(&h.app, id), "measured in sRGB");
     h.app.renderer.set_offload(Box::new(RenderGate::failing(Rc::new(Cell::new(true)), |s| s == Slot::Scopes)));
     run(&mut h, "view.vectorscope", json!({"space": "displayP3"}));
-    h.settle(SETTLE);
+    h.settled(SETTLE, "after view.vectorscope");
     assert!(h.app.renderer.scope_frame.as_ref().is_some_and(|f| f.space == OutputSpace::Srgb), "only the sRGB frame is kept");
     assert!(!crate::panels::scopes::measured_now(&h.app, id), "its plot is not drawn against Display P3");
     let painted = h.painted_text();
