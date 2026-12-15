@@ -77,7 +77,10 @@ fn the_quit_prompt_and_a_settings_notice_are_modal_alert_dialogs() {
         assert_eq!((role, modal), (Role::AlertDialog, true), "{title:?} interrupts with a question: a modal alert dialog");
     }
     let mut h = harness();
-    h.state_mut().notices.push("Settings could not be saved.".into());
+    h.state_mut().notices.push(lightcraft_ui_egui::panels::notices::Notice::new(
+        lightcraft_ui_egui::panels::notices::SETTINGS_NOT_SAVED,
+        "Settings could not be saved.",
+    ));
     h.run_steps(6);
     let found = windows(&h);
     assert!(!found.is_empty(), "the notice is in the tree");

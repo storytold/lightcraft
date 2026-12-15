@@ -451,7 +451,9 @@ mod tests {
         session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
         let mut app = LightcraftApp::new(session, services);
         let ctx = egui::Context::default();
-        let dir = std::env::temp_dir().join(format!("lc-album-warning-{}", std::process::id()));
+        // Export with Previous only repeats an export whose folder exists; the writer is a fake, so nothing goes in it.
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().to_path_buf();
         let finish = |app: &mut LightcraftApp| {
             // a hang guard, not a speed check
             let deadline = Instant::now() + Duration::from_secs(300);
@@ -475,7 +477,11 @@ mod tests {
         assert_eq!(std::path::Path::new(&first).parent(), Some(dir.as_path()), "the export path is unchanged");
 
         // Export with Previous
-        app.run("app.exportPrevious", json!({})).unwrap();
+        let started = app.run("app.exportPrevious", json!({})).unwrap();
+        assert_eq!(started["background"], true, "{started}");
+        // the folder check runs on a worker; the export starts when it has answered
+        assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(20)), "the folder check did not finish");
+        assert!(app.export.is_some(), "the export started, not the replacement dialog");
         let (last, toast) = finish(&mut app);
         assert_eq!(last["warning"].as_str(), Some(warning.as_str()), "{last}");
         assert!(toast.contains(&warning), "{toast}");

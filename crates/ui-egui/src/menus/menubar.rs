@@ -268,6 +268,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "---",
             "develop.auto",
             "develop.treatment",
+            "photo.convertNegative",
             "develop.reset",
             "develop.matchExposure",
             "develop.updateProcess",
@@ -579,6 +580,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "panel.remove" => panel(RightPanel::Remove),
         "panel.masking" => panel(RightPanel::Masking),
         "panel.redeye" => panel(RightPanel::RedEye),
+        "panel.negative" => panel(RightPanel::Negative),
         "panel.versions" => panel(RightPanel::Versions),
         "panel.activity" => panel(RightPanel::Activity),
         "panel.info" => panel(RightPanel::Info),
@@ -997,7 +999,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 v.push(item("app.export", json!({"preset": p.name, "background": true}), p.name, None, sel, None));
             }
             v.push(MenuNode::Separator);
-            v.push(item("dialog.export", Value::Null, "Custom…", None, sel, None));
+            v.push(item("dialog.export", Value::Null, "Export Custom…", None, sel, None));
             v
         }
         "Add to Album" => {

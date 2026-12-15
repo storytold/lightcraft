@@ -677,7 +677,7 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut input = ctx.input(|i| i.clone());
     input.events = held;
     let popup_open = popup_open(app, ctx);
-    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open);
+    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
         let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
@@ -705,6 +705,20 @@ fn pressed_commands(
     let popup_owns_escape = craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
     let window_escape =
         !popup_owns_escape && craft::ui::runtime::keys::with_window_intents(ctx, false, |w| w.take(craft::ui::runtime::keys::Intent::Cancel));
+    let popup_open = popup_open(app, ctx);
+    // An Escape nothing took also lets go of a focused control that doesn't type, so the arrows go back to
+    // the photos (#5656). When the keyboard put the control in charge (Tab), that is all the Escape does and the next
+    // one runs Back; after a click on the control it still runs its command too.
+    let mut escape_spent = false;
+    if window_escape
+        && !popup_open
+        && !crate::text_field::typing(ctx)
+        && let Some(rec) = craft::ui::runtime::focus::focused_rec(ctx)
+    {
+        ctx.memory_mut(|m| m.surrender_focus(rec.stop.root));
+        ctx.request_repaint();
+        escape_spent = crate::panels::scroll_focus::focus_by_keys(ctx);
+    }
     // The same for the clipboard events the runtime routed to the window as edit commands.
     let mut window_edits: Vec<egui::Event> = clips;
     craft::ui::runtime::keys::with_window_intents(ctx, false, |w| {
@@ -718,8 +732,7 @@ fn pressed_commands(
         }
         !window_edits.is_empty()
     });
-    let popup_open = popup_open(app, ctx);
-    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open))
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent))
 }
 
 /// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's
@@ -739,13 +752,15 @@ fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
 
 /// The keys of `i` as commands: the commands to fire, the aliases to run and whether an unmodified H was pressed
 /// (see [`pressed_commands`]). `window_edits` are the clipboard events the window took as edit commands and
-/// `window_escape` an Escape it took as Cancel.
+/// `window_escape` an Escape it took as Cancel, and `escape_spent` an Escape that only let go of a control the keyboard
+/// had focused: no Escape binding runs for it.
 fn pressed_in(
     app: &LightcraftApp,
     i: &egui::InputState,
     window_edits: &[egui::Event],
     window_escape: bool,
     popup_open: bool,
+    escape_spent: bool,
 ) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
     let mut fire: Vec<String> = Vec::new();
     // shortcuts the native menu bar handles (it consumes those key presses itself)
@@ -776,7 +791,7 @@ fn pressed_in(
             if let Some(sc) = binding(keymap, b.id, b.default)
                 && let Some((m, k)) = parse(sc)
                 && !native(sc)
-                && !(k == Key::Escape && popup_open)
+                && !(k == Key::Escape && (popup_open || escape_spent))
                 && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
                 && let Some(id) = grid_key_command(keymap, grid, app.ui.view == crate::state::ViewMode::Map, app.ui.fullscreen, b.id, (m, k))
             {
@@ -793,7 +808,7 @@ fn pressed_in(
         }
         for (sc, id, params) in ALIASES {
             if let Some((m, k)) = parse(sc).filter(|_| !native(sc))
-                && !(k == Key::Escape && popup_open)
+                && !(k == Key::Escape && (popup_open || escape_spent))
                 && !(k == Key::Space && space_repeat)
                 && !taken.contains(&(m, k))
                 && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))

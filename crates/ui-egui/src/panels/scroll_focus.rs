@@ -29,10 +29,39 @@ fn note_navigation_keys(ctx: &egui::Context, raw: &egui::RawInput) {
         let pass = ctx.cumulative_pass_nr();
         ctx.data_mut(|d| d.insert_temp(navigation_key(), pass));
     }
+    // Tab and Shift+F6 (the framework's previous-pane move; plain F6 is the app's filmstrip toggle and moves no focus)
+    // put the focus on a control from anywhere; a pointer press puts it where it pressed (see `focus_by_keys`)
+    let pass = ctx.cumulative_pass_nr();
+    if raw.events.iter().any(|e| {
+        matches!(
+            e,
+            egui::Event::Key { key: Key::Tab, pressed: true, .. }
+                | egui::Event::Key { key: Key::F6, pressed: true, modifiers: egui::Modifiers { shift: true, .. }, .. }
+        )
+    }) {
+        ctx.data_mut(|d| d.insert_temp(tab_key(), pass));
+    }
+    if raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })) {
+        ctx.data_mut(|d| d.insert_temp(press_key(), pass));
+    }
 }
 
 fn navigation_key() -> egui::Id {
     egui::Id::unique("lc-focus-walk-key")
+}
+
+fn tab_key() -> egui::Id {
+    egui::Id::unique("lc-focus-tab-key")
+}
+
+fn press_key() -> egui::Id {
+    egui::Id::unique("lc-focus-pointer-press")
+}
+
+/// Whether a Tab (or Shift+F6) came in after the last pointer press: the keyboard, not a click, put the focus where it is.
+pub(crate) fn focus_by_keys(ctx: &egui::Context) -> bool {
+    let at = |id: egui::Id| ctx.data(|d| d.get_temp::<u64>(id));
+    at(tab_key()).is_some_and(|tab| at(press_key()).is_none_or(|press| tab > press))
 }
 
 /// Whether a key that walks the focus came in for this pass (or the one just before, which a reveal draws again).
