@@ -251,6 +251,31 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
     (simple.highlights, simple.shadows, simple.whites, simple.blacks, simple.fade, simple.glow, simple.range) =
         (d.highlights, d.shadows, d.whites, d.blacks, d.fade, d.glow, d.range);
     (simple.base, simple.gray) = (None, None);
+    (
+        simple.separation,
+        simple.highlight_hue,
+        simple.highlight_amount,
+        simple.highlight_reach,
+        simple.shadow_hue,
+        simple.shadow_amount,
+        simple.shadow_reach,
+        simple.mid_hue,
+        simple.mid_amount,
+        simple.highlight_rolloff,
+        simple.shadow_rolloff,
+    ) = (
+        d.separation,
+        d.highlight_hue,
+        d.highlight_amount,
+        d.highlight_reach,
+        d.shadow_hue,
+        d.shadow_amount,
+        d.shadow_reach,
+        d.mid_hue,
+        d.mid_amount,
+        d.highlight_rolloff,
+        d.shadow_rolloff,
+    );
     let advanced_only_at_defaults = lightcraft_develop::Negative { advanced: true, ..simple.clone() } == n;
     if !n.advanced || advanced_only_at_defaults {
         simple.advanced = false;

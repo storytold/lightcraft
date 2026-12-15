@@ -473,6 +473,62 @@ fn a_stated_border_measures_again() {
     assert_eq!(negative(&s).measured, none);
 }
 
+/// Stating the border (the panel's Border slider on release) measures again in one undo step, and
+/// undoing it brings back both the border and the measurement.
+#[test]
+fn the_border_slider_measures_again_in_one_undo_step() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let before = negative(&s);
+    assert_eq!(before.measure_border, 0.08);
+    s.execute("develop.negative", &json!({"border": 30})).unwrap();
+    let after = negative(&s);
+    assert_eq!(after.measure_border, 0.3);
+    assert_ne!(after.measured, before.measured);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(negative(&s), before);
+}
+
+/// The toning controls are develop controls, kept in range, and in Simple they change nothing the
+/// conversion reads (Auto white balance is not worked out again), in Advanced they do.
+#[test]
+fn the_toning_controls_are_develop_controls_that_only_advanced_reads() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({"advanced": false})).unwrap();
+    for (id, v, stored) in [
+        ("negative.separation", 99.0, 50.0),
+        ("negative.highlightHue", 400.0, 360.0),
+        ("negative.highlightAmount", 40.0, 40.0),
+        ("negative.highlightReach", 80.0, 80.0),
+        ("negative.shadowHue", 210.0, 210.0),
+        ("negative.shadowAmount", 30.0, 30.0),
+        ("negative.shadowReach", -5.0, 0.0),
+        ("negative.midHue", 90.0, 90.0),
+        ("negative.midAmount", 20.0, 20.0),
+        ("negative.highlightRolloff", 50.0, 50.0),
+        ("negative.shadowRolloff", 60.0, 60.0),
+    ] {
+        s.execute("develop.set", &json!({"control": id, "value": v})).unwrap();
+        let got = lightcraft_develop::controls::get(&s.develop_of(s.active().unwrap()).unwrap(), id);
+        assert_eq!(got, Some(stored), "{id}");
+    }
+    let simple = crate::cmd::converts_alike;
+    let d = s.develop_of(s.active().unwrap()).unwrap();
+    let mut plain = (*d).clone();
+    plain.negative = lightcraft_develop::Negative { advanced: false, ..lightcraft_develop::Negative::default() };
+    plain.negative.enabled = true;
+    plain.negative.measured = d.negative.measured;
+    let mut with = plain.clone();
+    with.negative = lightcraft_develop::Negative { advanced: false, ..d.negative.clone() };
+    assert!(simple(&plain, &with), "Simple ignores them");
+    with.negative.advanced = true;
+    assert!(!simple(&plain, &with), "Advanced reads them");
+    // at their defaults Advanced converts as Simple does
+    let mut defaults = plain.clone();
+    defaults.negative.advanced = true;
+    assert!(simple(&plain, &defaults));
+}
+
 /// An Auto white balance is worked out again by every edit that changes the conversion, whatever
 /// command makes it, and the refreshed value is in the edit's own undo step.
 mod auto_wb_follows {
