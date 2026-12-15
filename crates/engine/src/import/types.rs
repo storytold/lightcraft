@@ -52,6 +52,8 @@ pub struct ImportOptions {
     pub preset: Option<lightcraft_develop::Preset>,
     /// Added to every imported photo.
     pub keywords: Vec<String>,
+    /// Also add the immediate source folder's name to each new photo, even on copy or move.
+    pub keywords_from_folders: bool,
     /// Browsing a folder: photos come in as `local` (not in the library), and a file with the
     /// same content as one already known is still listed.
     pub local: bool,

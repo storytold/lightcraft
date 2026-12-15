@@ -211,6 +211,32 @@ fn sdk_import_confirmation_imports_selected_identity_exactly_once() {
 }
 
 #[test]
+fn import_folder_keyword_is_reachable_by_keyboard_and_applied_on_confirmation() {
+    use egui::accesskit::{Role, Toggled};
+    let mut r = Review::new([1600.0, 1500.0]);
+    r.h.view.ctx.enable_accesskit();
+    click(&mut r.h, "field:importKeywords");
+    ask(&mut r.h, "ui.key", json!({"key": "Tab"}));
+    let state = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().unwrap();
+        let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap();
+        assert_eq!(node.role(), Role::CheckBox);
+        assert!(node.label().is_some_and(|s| s.starts_with("Add source folder name")));
+        node.toggled()
+    };
+    assert_eq!(state(&r.h), Some(Toggled::False));
+    ask(&mut r.h, "ui.key", json!({"key": "Space"}));
+    assert_eq!(state(&r.h), Some(Toggled::True));
+    click(&mut r.h, "button:dialogOk");
+    assert!(r.h.step_until(T, |h| h.app.import.is_none()));
+    assert_eq!(r.h.app.session.catalog.len(), 2);
+    for photo in r.h.app.session.catalog.photos() {
+        assert_eq!(photo.meta.keywords, [r.dir.file_name().unwrap().to_str().unwrap()]);
+    }
+    r.unchanged_files();
+}
+
+#[test]
 fn sdk_import_measure_preserves_draft_registry_and_never_starts_preview_or_picker() {
     let count = Arc::new(AtomicUsize::new(0));
     let picked = count.clone();

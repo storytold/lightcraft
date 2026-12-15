@@ -3,6 +3,7 @@ use super::files::copy_into;
 use super::job::{Prepared, PreparedItem, ReadyFile};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
+use lightcraft_catalog::keywords;
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
 #[derive(Default)]
@@ -261,6 +262,25 @@ impl Session {
     }
 }
 
+/// A folder gives one keyword, even when its name contains the keyword hierarchy separator.
+/// Skip names lost in a path's conversion to text instead of recording a replacement character.
+fn source_folder_keyword(path: &Path) -> Option<String> {
+    let folder = path.parent()?.file_name()?.to_str()?;
+    let name = keywords::clean(&keywords::one_line(folder)).replace(keywords::SEP, " ");
+    (!name.is_empty() && !name.contains(char::REPLACEMENT_CHARACTER) && !name.contains(char::is_control) && keywords::valid_name(&name))
+        .then_some(name)
+}
+
+#[test]
+fn folder_keywords_cannot_create_extra_levels_or_invalid_names() {
+    let keyword = |file: &str| source_folder_keyword(Path::new(file));
+    assert_eq!(keyword("Card/ Studio | Pier\n2 /a.png").as_deref(), Some("Studio Pier 2"));
+    let lossy = String::from_utf8_lossy(b"Bad\xff/a.png");
+    for path in ["a.png", "/a.png", "../a.png", " | | /a.png", "Partial*/a.png", &lossy, "Bad\u{7}/a.png"] {
+        assert_eq!(keyword(path), None, "{path:?}");
+    }
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -410,10 +430,16 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
                 }
                 for k in &opts.keywords {
-                    let k = lightcraft_catalog::keywords::clean(k);
+                    let k = keywords::clean(k);
                     if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
                         p.meta.keywords.push(k);
                     }
+                }
+                if opts.keywords_from_folders
+                    && let Some(folder) = source_folder_keyword(Path::new(&path))
+                    && !p.meta.keywords.iter().any(|k| keywords::same(k, &folder))
+                {
+                    p.meta.keywords.push(folder);
                 }
                 if let Some(preset) = &opts.preset {
                     let d = std::sync::Arc::new(crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p)));
