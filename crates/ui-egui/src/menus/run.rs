@@ -1381,12 +1381,17 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.end_drag();
             // switched on and shown (its section's eye is on), and measured when it has no
             // measurement yet (a pasted or old conversion)
-            let ready =
-                app.session.develop_of(id).is_some_and(|d| d.negative.enabled && d.section_enabled("negative") && d.negative.measured.is_some());
+            let ready = |photo: lightcraft_catalog::PhotoId| {
+                app.session.develop_of(photo).is_some_and(|d| d.negative.enabled && d.section_enabled("negative") && d.negative.measured.is_some())
+            };
+            // (the selection is converted, each frame measured on its own scan: the ones that are ready are left as they are)
+            let selected = app.session.selected();
+            let todo: Vec<u64> = selected.iter().filter(|photo| !ready(**photo)).map(|photo| photo.0).collect();
             // (a scan that can't be measured is converted without a measurement: the reason goes on to the result)
             let mut not_measured = None;
-            if !ready {
-                match app.run("develop.negative", json!({})) {
+            if !todo.is_empty() || !ready(id) {
+                let params = if selected.len() > 1 { json!({"photos": todo}) } else { json!({}) };
+                match app.run("develop.negative", params) {
                     Ok(v) => not_measured = v.get("notMeasured").cloned(),
                     Err(e) => return Some(Err(e)),
                 }

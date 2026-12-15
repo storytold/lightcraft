@@ -436,6 +436,36 @@ impl LightcraftApp {
             let until = self.tick_now() + 6.0;
             self.ui.toast = Some((message, until, None));
         }
+        // several frames, some of which could not be measured (a conversion of a selection, a paste or a sync)
+        if matches!(id, "develop.negative" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
+            && let Some(count) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).map(Vec::len).filter(|n| *n > 0)
+        {
+            let message = i18n::tr_format!(
+                "{count} frame{} could not be measured, so the film preset's levels are used.",
+                i18n::plural_s(count),
+                count = count
+            );
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
+        if id == "develop.negativeRoll"
+            && let Some(v) = r.as_ref().ok()
+        {
+            let measured = v.get("measured").and_then(Value::as_array).map_or(0, Vec::len);
+            let skipped = v.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+            let message = if skipped == 0 {
+                i18n::tr_format!("Measured {count} frame{} as a roll.", i18n::plural_s(measured), count = measured)
+            } else {
+                i18n::tr_format!(
+                    "Measured {count} frame{} as a roll. {skipped} had no pixels to measure.",
+                    i18n::plural_s(measured),
+                    count = measured,
+                    skipped = skipped
+                )
+            };
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");

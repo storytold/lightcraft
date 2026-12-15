@@ -316,3 +316,60 @@ fn the_menu_entry_converts_a_flat_frame_and_toasts_that_it_was_not_measured() {
     let n = negative(&h);
     assert!(n.enabled && n.measured.is_none(), "{n:?}");
 }
+
+fn select(h: &mut Headless, n: usize) -> Vec<u64> {
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).take(n).collect();
+    assert_eq!(ids.len(), n);
+    h.app.run("library.select", json!({"ids": ids, "active": ids[0]})).unwrap();
+    ids
+}
+
+fn negative_of(h: &Headless, id: u64) -> lightcraft_develop::Negative {
+    h.app.session.develop_of(lightcraft_catalog::PhotoId(id)).unwrap().negative.clone()
+}
+
+/// The menu entry converts every selected photo, each measured, and the roll button is there only while several are selected.
+#[test]
+fn the_menu_entry_converts_the_selection_and_the_roll_button_needs_several_photos() {
+    let mut h = demo();
+    let ids = select(&mut h, 3);
+    let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for id in &ids {
+        let n = negative_of(&h, *id);
+        assert!(n.enabled && n.measured.is_some(), "{id}: {n:?}");
+    }
+    assert_eq!(h.app.ui.right, RightPanel::Negative);
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "button:negative-roll"), "the roll button shows with three photos selected");
+    // the button measures the three together
+    click(&mut h, "button:negative-roll");
+    let m = negative_of(&h, ids[0]).measured;
+    assert!(ids.iter().all(|id| negative_of(&h, *id).measured == m), "one measurement on every frame");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("as a roll"), "{toast}");
+    // one photo selected: no roll button
+    select(&mut h, 1);
+    h.settle(SETTLE);
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:negative-roll"), "no roll button for one photo");
+}
+
+/// Frames of a selection that can't be measured are counted in the toast, and still convert.
+#[test]
+fn the_menu_entry_toasts_how_many_selected_frames_were_not_measured() {
+    use lightcraft_engine::media::SourceLevel;
+    let mut h = demo();
+    let ids = select(&mut h, 3);
+    let flat = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(48, 32, |_, _| [0.8, 0.5, 0.3]));
+    for id in &ids[1..] {
+        h.app.session.media.insert(lightcraft_catalog::PhotoId(*id), SourceLevel::Thumb, flat.clone());
+        h.app.session.media.insert(lightcraft_catalog::PhotoId(*id), SourceLevel::Preview, flat.clone());
+    }
+    let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(ids.iter().all(|id| negative_of(&h, *id).enabled), "all three convert");
+    assert!(negative_of(&h, ids[0]).measured.is_some() && negative_of(&h, ids[1]).measured.is_none());
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("2 frames could not be measured"), "{toast}");
+}
