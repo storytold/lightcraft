@@ -240,10 +240,10 @@ fn adopt_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context)
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
-/// Whether the host is inside its logic or UI pass on this thread: `on_exit` must not start a
-/// nested pass there (the macOS menu quit calls it from `logic`), so it only drains there.
+// Whether the host is inside its logic or UI pass on this thread: `on_exit` must not start a
+// nested pass there (the macOS menu quit calls it from `logic`), so it only drains there.
 std::thread_local! {
-    static IN_HOST_PASS: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static IN_HOST_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl eframe::App for App {
