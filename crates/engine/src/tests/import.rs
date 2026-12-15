@@ -1018,6 +1018,32 @@ fn missing_photos_relink_by_replacing_the_folder_they_were_in() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Windows original in another spelling (`c:/photos/A.PNG` for `C:\Photos\a.png`) is the same file: relinking
+/// a second photo to it is refused, so two photos never share one original.
+#[test]
+fn a_relink_to_another_photos_original_in_another_spelling_is_refused() {
+    let dir = temp_dir("missing-spelling");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_png(&dir.join("a.png"), 1);
+    write_png(&dir.join("b.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let path_of = |s: &Session, name: &str| {
+        s.catalog.photos().filter(|p| p.in_library()).find_map(|p| p.library_file().filter(|f| f.ends_with(name)).map(|f| (json!(p.id.0), json!(f))))
+    };
+    let ((a, a_path), (b, b_path)) = (path_of(&s, "a.png").unwrap(), path_of(&s, "b.png").unwrap());
+    let relink = |s: &mut Session, id: &Value, from: &Value, to: &str| {
+        s.execute("library.findMissing", &json!({"found": [{"id": id, "from": from, "to": to, "by": "chosen"}]})).unwrap()
+    };
+    // a is relinked to a Windows path (the disk isn't read when relinking what was chosen) …
+    let done = relink(&mut s, &a, &a_path, r"C:\Photos\a.png");
+    assert_eq!(done["found"].as_array().map(Vec::len), Some(1), "{done}");
+    // … and that file, written another way, can't become b's too
+    let done = relink(&mut s, &b, &b_path, "c:/photos/A.PNG");
+    assert_eq!(done["found"].as_array().map(Vec::len), Some(0), "{done}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #105: Find Missing finds renamed files by content, prefers the content match over a
 /// same-name same-size impostor, and skips (reports) photos it can't tell apart.
 #[test]

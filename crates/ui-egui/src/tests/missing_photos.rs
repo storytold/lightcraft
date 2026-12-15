@@ -18,11 +18,28 @@ fn write_png(path: &Path, seed: u8) {
     std::fs::write(path, lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
 }
 
+/// A test's folder, removed when the test ends, also when it fails. Bound before the app (which holds the
+/// library in it open), so it is dropped after it.
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Root {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// A library of three photos in `<root>/Disk D/Photos`, whose disk then came back as `Disk E`; one photo
 /// didn't come back.
-fn moved_disk(tag: &str) -> (PathBuf, Headless) {
-    let root = std::env::temp_dir().join(format!("lc-ui-missing-photos-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+fn moved_disk(tag: &str) -> (Root, Headless) {
+    let root = Root(std::env::temp_dir().join(format!("lc-ui-missing-photos-{tag}-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*root);
     let old = root.join("Disk D").join("Photos");
     std::fs::create_dir_all(old.join("2020")).unwrap();
     for (n, seed) in [("2020/a.png", 1), ("2020/b.png", 2), ("c.png", 3)] {
@@ -89,7 +106,6 @@ fn a_moved_disk_is_relinked_by_replacing_the_beginning_of_the_paths() {
     assert_eq!(missing(&mut h), Some(1), "only the photo that didn't come back is still missing");
     h.app.session.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(missing(&mut h), Some(3), "one undo step");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A row's new path typed by hand is checked again (an edit drops the old answer and the tick), and the window
@@ -119,7 +135,6 @@ fn a_typed_path_is_checked_before_it_can_be_relinked() {
     h.step();
     let missing = h.app.session.execute("library.missing", &json!({})).unwrap();
     assert_eq!(missing.as_array().map(Vec::len), Some(2), "{missing}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// With nothing missing the window says so and only closes.
@@ -133,4 +148,70 @@ fn with_nothing_missing_the_window_says_so() {
     ok(&mut h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
     h.step();
     assert!(h.app.ui.dialog.is_none(), "its only button closes it");
+}
+
+/// Typed paths start checking …
+fn check_paths(h: &mut Headless, paths: &[(u64, PathBuf)]) {
+    if let Some(Dialog::MissingPhotos { rows: Some(rows), .. }) = h.app.ui.dialog.as_mut() {
+        for (id, path) in paths {
+            if let Some(r) = rows.iter_mut().find(|r| r.id == *id) {
+                (r.new_path, r.status, r.chosen) = (path.to_string_lossy().into_owned(), None, false);
+            }
+        }
+    }
+    h.step();
+    ok(h, "ui.clickWidget", json!({"id": "button:missingPhotosCheck"}));
+}
+
+/// A path that held nothing is looked at again by the next Check, with no need to type it again: the disk may
+/// have been plugged in meanwhile.
+#[test]
+fn a_path_not_there_is_checked_again_once_its_disk_is_back() {
+    let (root, mut h) = moved_disk("again");
+    crate::menus::run_ui_command(&mut h.app, "file.missingPhotos", &json!({})).unwrap().unwrap();
+    assert!(h.step_until(T, |h| rows(h).is_some()));
+    let c = rows(&h).unwrap_or_default().into_iter().find(|r| r.path.ends_with("c.png")).unwrap();
+    let there = root.join("Disk F").join("c.png");
+    let answered =
+        |h: &Headless| rows(h).is_some_and(|r| r.iter().any(|r| r.id == c.id && !matches!(r.status, None | Some(MissingStatus::Checking))));
+    check_paths(&mut h, &[(c.id, there.clone())]);
+    assert!(h.step_until(T, answered));
+    assert_eq!(status_of(&rows(&h).unwrap_or_default(), "c.png"), Some(MissingStatus::Absent));
+    // the disk is plugged in; Check again, the path as it was
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    write_png(&there, 3);
+    ok(&mut h, "ui.clickWidget", json!({"id": "button:missingPhotosCheck"}));
+    let found = |h: &Headless| rows(h).is_some_and(|r| status_of(&r, "c.png") == Some(MissingStatus::Found));
+    assert!(h.step_until(T, found), "{:?}", rows(&h));
+}
+
+/// A check that ends after another library was opened closes the window and says why, rather than leaving its
+/// rows checking forever or relinking the other library's photos.
+#[test]
+fn a_check_ending_in_another_library_closes_the_window() {
+    let (root, mut h) = moved_disk("other-library");
+    crate::menus::run_ui_command(&mut h.app, "file.missingPhotos", &json!({})).unwrap().unwrap();
+    assert!(h.step_until(T, |h| rows(h).is_some()));
+    let a = rows(&h).unwrap_or_default().into_iter().find(|r| r.path.ends_with("a.png")).unwrap();
+    check_paths(&mut h, &[(a.id, root.join("Disk E/Photos/2020/a.png"))]);
+    // (its answer comes on a later frame: by then another library is open)
+    h.app.session.close_library().unwrap();
+    h.app.session.open_library(root.join("Other"), false).unwrap();
+    assert!(h.step_until(T, |h| h.app.ui.dialog.is_none()), "the window stayed: {:?}", rows(&h));
+}
+
+/// Relink in a window whose library is no longer the one open is refused.
+#[test]
+fn relink_is_refused_once_another_library_is_open() {
+    let (root, mut h) = moved_disk("refused");
+    crate::menus::run_ui_command(&mut h.app, "file.missingPhotos", &json!({})).unwrap().unwrap();
+    assert!(h.step_until(T, |h| rows(h).is_some()));
+    let a = rows(&h).unwrap_or_default().into_iter().find(|r| r.path.ends_with("a.png")).unwrap();
+    check_paths(&mut h, &[(a.id, root.join("Disk E/Photos/2020/a.png"))]);
+    let found = |h: &Headless| rows(h).is_some_and(|r| status_of(&r, "a.png") == Some(MissingStatus::Found));
+    assert!(h.step_until(T, found));
+    let dlg = h.app.ui.dialog.clone().unwrap();
+    h.app.session.close_library().unwrap();
+    h.app.session.open_library(root.join("Other"), false).unwrap();
+    assert!(crate::missing_photos::confirm(&mut h.app, &dlg).is_err());
 }

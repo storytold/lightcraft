@@ -7,6 +7,7 @@
 //! Over the control channel the same is `library.missing`, `library.checkRelinks {from, to}` and
 //! `library.findMissing {found}`; `file.missingPhotos` opens the window.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use lightcraft_catalog::PhotoId;
@@ -27,17 +28,37 @@ pub fn open(app: &mut LightcraftApp) -> Result<Value, String> {
     if app.tasks.is_running(LIST) {
         return Err("Missing Photos is already looking for missing photos".into());
     }
-    app.ui.dialog = Some(Dialog::MissingPhotos { rows: None, from: String::new(), to: String::new() });
-    let candidates = find_candidates(&app.session.catalog);
     let library = app.session.library_generation();
+    app.ui.dialog = Some(Dialog::MissingPhotos { rows: None, from: String::new(), to: String::new(), library });
+    let candidates = find_candidates(&app.session).into_photos();
     let work = move || candidates.into_iter().filter(|c| !Path::new(&c.path).is_file()).collect::<Vec<_>>();
-    crate::tasks::spawn(app, LIST, Some("missingPhotos"), work, move |app, _ctx, missing| listed(app, library, &missing))?;
+    if let Err(e) = crate::tasks::spawn(app, LIST, Some("missingPhotos"), work, move |app, ctx, missing| listed(app, ctx, library, &missing)) {
+        app.ui.dialog = None;
+        return Err(e);
+    }
     Ok(json!({"open": true}))
 }
 
+/// What the window says, and does, once its rows are of a library that is no longer open.
+const LEFT_BEHIND: &str = "Another library was opened: open Missing Photos again to relink its photos";
+
+/// Whether `library`, which a listing or a check was for, is no longer the one open. Then the window, if it is
+/// still that library's, closes and says why: its rows would otherwise wait for an answer that never comes, and
+/// Relink would apply another library's paths.
+fn left_behind(app: &mut LightcraftApp, ctx: &egui::Context, library: u64) -> bool {
+    if app.session.library_generation() == library {
+        return false;
+    }
+    if matches!(app.ui.dialog, Some(Dialog::MissingPhotos { library: l, .. }) if l == library) {
+        app.ui.dialog = None;
+        app.toast_for(ctx, crate::i18n::tr(LEFT_BEHIND).to_string(), 6.0);
+    }
+    true
+}
+
 /// The missing photos found: the window's rows, and Replace's beginning suggested from them.
-fn listed(app: &mut LightcraftApp, library: u64, missing: &[FindCandidate]) {
-    if app.session.library_generation() != library {
+fn listed(app: &mut LightcraftApp, ctx: &egui::Context, library: u64, missing: &[FindCandidate]) {
+    if left_behind(app, ctx, library) {
         return;
     }
     let Some(Dialog::MissingPhotos { rows, from, .. }) = app.ui.dialog.as_mut() else { return };
@@ -73,7 +94,9 @@ pub fn common_folder<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
 /// Replace: the new path of every row that begins with the window's `from` becomes `to` and what follows; then
 /// they are checked.
 pub fn apply_replace(app: &mut LightcraftApp) -> Result<usize, String> {
-    let Some(Dialog::MissingPhotos { rows: Some(rows), from, to }) = app.ui.dialog.as_mut() else { return Err("Missing Photos isn't open".into()) };
+    let Some(Dialog::MissingPhotos { rows: Some(rows), from, to, .. }) = app.ui.dialog.as_mut() else {
+        return Err("Missing Photos isn't open".into());
+    };
     let (from, to) = (from.trim().to_string(), to.trim().to_string());
     if from.is_empty() || to.is_empty() {
         return Err("Say which beginning of the paths to replace, and with what".into());
@@ -92,42 +115,67 @@ pub fn apply_replace(app: &mut LightcraftApp) -> Result<usize, String> {
     Ok(changed)
 }
 
-/// Check every row whose new path isn't checked yet, on a worker thread.
+/// Whether Check has something to (re)check in `rows`: a new path given and not found yet (one that was not
+/// there is looked at again: its disk may be back), nor being checked.
+fn to_check(r: &MissingRow) -> bool {
+    !r.new_path.trim().is_empty() && !matches!(r.status, Some(MissingStatus::Checking | MissingStatus::Found))
+}
+
+/// Check, on a worker thread, every row with a new path that isn't found yet.
 pub fn check(app: &mut LightcraftApp) -> Result<(), String> {
     if app.tasks.is_running(CHECK) {
         return Err("Missing Photos is already checking".into());
     }
-    let Some(Dialog::MissingPhotos { rows: Some(rows), .. }) = app.ui.dialog.as_mut() else { return Err("Missing Photos isn't open".into()) };
+    let open = app.session.library_generation();
+    let Some(Dialog::MissingPhotos { rows: Some(rows), library, .. }) = app.ui.dialog.as_mut() else {
+        return Err("Missing Photos isn't open".into());
+    };
+    if *library != open {
+        return Err(LEFT_BEHIND.into());
+    }
+    let library = *library;
     let mut proposed = Vec::new();
-    for r in rows.iter_mut().filter(|r| r.status.is_none() && !r.new_path.trim().is_empty()) {
+    for r in rows.iter_mut().filter(|r| to_check(r)) {
         r.new_path = r.new_path.trim().to_string();
-        r.status = Some(MissingStatus::Checking);
+        (r.status, r.chosen) = (Some(MissingStatus::Checking), false);
         proposed.push((PhotoId(r.id), r.new_path.clone()));
     }
     if proposed.is_empty() {
         return Ok(());
     }
-    let candidates = find_candidates(&app.session.catalog);
-    let library = app.session.library_generation();
+    let candidates = find_candidates(&app.session).into_photos();
     let work = move || check_relinks(&candidates, &proposed, &real_relink_io());
-    crate::tasks::spawn(app, CHECK, None, work, move |app, ctx, checks| checked(app, ctx, library, &checks))
+    let spawned = crate::tasks::spawn(app, CHECK, None, work, move |app, ctx, checks| checked(app, ctx, library, &checks));
+    // no answer will come: the rows can be checked again
+    if spawned.is_err()
+        && let Some(Dialog::MissingPhotos { rows: Some(rows), .. }) = app.ui.dialog.as_mut()
+    {
+        for r in rows.iter_mut().filter(|r| r.status == Some(MissingStatus::Checking)) {
+            r.status = None;
+        }
+    }
+    spawned
 }
 
 /// A check's answers, onto the rows whose new path is still the one checked (an edit meanwhile waits for the
 /// next check); found ones are ticked.
 fn checked(app: &mut LightcraftApp, ctx: &egui::Context, library: u64, checks: &[RelinkCheck]) {
-    if app.session.library_generation() != library {
+    if left_behind(app, ctx, library) {
         return;
     }
     let Some(Dialog::MissingPhotos { rows: Some(rows), .. }) = app.ui.dialog.as_mut() else { return };
+    let at: HashMap<u64, usize> = rows.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
     for c in checks {
-        if let Some(r) = rows.iter_mut().find(|r| r.id == c.id.0 && r.new_path == c.to) {
+        if let Some(r) = at.get(&c.id.0).and_then(|&i| rows.get_mut(i))
+            && r.new_path == c.to
+        {
             r.status = Some(status(c.status));
             r.chosen = c.status == RelinkStatus::Found;
         }
     }
     // rows left checking had their photo removed meanwhile
-    for r in rows.iter_mut().filter(|r| r.status == Some(MissingStatus::Checking) && checks.iter().all(|c| c.id.0 != r.id)) {
+    let answered: HashSet<u64> = checks.iter().map(|c| c.id.0).collect();
+    for r in rows.iter_mut().filter(|r| r.status == Some(MissingStatus::Checking) && !answered.contains(&r.id)) {
         r.status = None;
     }
     let found = checks.iter().filter(|c| c.status == RelinkStatus::Found).count();
@@ -161,7 +209,10 @@ pub fn chosen(dlg: &Dialog) -> usize {
 /// Relink: the ticked rows, as one undo step (`library.findMissing` checks again that each photo is still missing
 /// and its new file isn't another photo's).
 pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
-    let Dialog::MissingPhotos { rows: Some(rows), .. } = dlg else { return Err("Missing Photos is still looking".into()) };
+    let Dialog::MissingPhotos { rows: Some(rows), library, .. } = dlg else { return Err("Missing Photos is still looking".into()) };
+    if *library != app.session.library_generation() {
+        return Err(LEFT_BEHIND.into());
+    }
     let found: Vec<Value> =
         rows.iter().filter(|r| r.chosen && can_relink(r)).map(|r| json!({"id": r.id, "from": r.path, "to": r.new_path, "by": "chosen"})).collect();
     if found.is_empty() {
@@ -206,7 +257,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     let mut replace = false;
     let mut recheck = false;
     {
-        let Dialog::MissingPhotos { rows, from, to } = dlg else { return };
+        let Dialog::MissingPhotos { rows, from, to, .. } = dlg else { return };
         let Some(rows) = rows else {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -299,7 +350,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let unchecked = rows.iter().any(|r| r.status.is_none() && !r.new_path.trim().is_empty());
+            let unchecked = rows.iter().any(to_check);
             recheck = ui.add_enabled_ui(unchecked, |ui| crate::widgets::text_button(ui, "missingPhotosCheck", tr("Check"), false)).inner.clicked();
             let ticked = rows.iter().filter(|r| r.chosen && can_relink(r)).count();
             ui.label(

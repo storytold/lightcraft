@@ -427,6 +427,10 @@ pub enum Dialog {
         from: String,
         /// … and what it becomes.
         to: String,
+        /// The library the rows are of ([`lightcraft_engine::Session::library_generation`]): once another is open,
+        /// nothing in the window is checked or relinked.
+        #[serde(default)]
+        library: u64,
     },
     About,
     Shortcuts,

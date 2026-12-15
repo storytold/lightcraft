@@ -81,7 +81,8 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     let opened = app.session.open_library(&dir, false).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;
     app.lightroom_results.clear();
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
+    // (and the Missing Photos window's rows are the library being left's)
+    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. } | crate::state::Dialog::MissingPhotos { .. })) {
         app.ui.dialog = None;
     }
     app.renderer.forget_all();
