@@ -3,7 +3,7 @@ use super::products::{Active, Progress};
 use super::settings::Settings;
 use super::{Arc, Downloads, HashMap, Mutex, PathBuf, PhotoId, Serialize, VecDeque};
 
-/// Most photos waiting in the queue.
+/// Most photos waiting in the queue (one more while the photo of a stopped job waits to be made again).
 pub(super) const MAX_QUEUE: usize = 5000;
 
 /// Most selected photos the automatic queue looks at in one pump.

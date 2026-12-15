@@ -141,7 +141,7 @@ impl Session {
         if let Some(id) = stopped {
             // (the index leaves the photo being made to its job, and that job is stopped)
             self.denoise_check_photo(id);
-            self.denoise_enqueue(&[id], true, false);
+            self.denoise_restart(id);
         }
     }
 
@@ -171,7 +171,7 @@ impl Session {
         self.denoise.failed.remove(&id);
         self.denoise_check_photo(id);
         if restart {
-            self.denoise_enqueue(&[id], true, false);
+            self.denoise_restart(id);
         }
         self.denoise.generation += 1;
     }
@@ -301,6 +301,17 @@ impl Session {
     /// Ask for photos' pictures to be made (the ones that are not made, queued or known to be impossible). With `retry`
     /// a photo that failed before is tried again. A photo that is not raw is skipped. Returns how many were queued.
     pub(crate) fn denoise_enqueue(&mut self, ids: &[PhotoId], front: bool, retry: bool) -> usize {
+        self.denoise_enqueue_within(ids, front, retry, MAX_QUEUE)
+    }
+
+    /// Put the photo whose job was stopped first in the queue again. It had left the queue to be made, so a full queue
+    /// does not turn it away: with it the queue is at most one photo over its limit, as only one job runs.
+    fn denoise_restart(&mut self, id: PhotoId) {
+        self.denoise_enqueue_within(&[id], true, false, MAX_QUEUE + 1);
+    }
+
+    /// [`Self::denoise_enqueue`] for a queue of at most `limit` photos.
+    fn denoise_enqueue_within(&mut self, ids: &[PhotoId], front: bool, retry: bool, limit: usize) -> usize {
         self.denoise_refresh_active(false);
         if self.denoise.active.is_none() || self.denoise_products_dir().is_none() {
             return 0;
@@ -308,7 +319,7 @@ impl Session {
         let mut added = 0;
         for id in ids {
             let Some(p) = self.catalog.photo(*id).cloned() else { continue };
-            if !eligible(&p) || self.denoise.queue.contains(id) || self.denoise.queue.len() >= MAX_QUEUE {
+            if !eligible(&p) || self.denoise.queue.contains(id) || self.denoise.queue.len() >= limit {
                 continue;
             }
             let Some((_, key)) = self.denoise_spec(&p) else { continue };
