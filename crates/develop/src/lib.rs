@@ -84,6 +84,7 @@ impl DevelopSettings {
                     n.entry(k).or_insert(Value::Null);
                 }
                 n.entry("measure_neutral").or_insert(Value::Bool(self.negative.measure_neutral));
+                n.entry("measure_border").or_insert(serde_json::json!(self.negative.measure_border));
             }
             o.insert("negative".into(), n);
         }
