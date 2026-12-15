@@ -1908,3 +1908,97 @@ fn which_namesakes_an_import_keeps_never_depends_on_the_order() {
     }
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// The profiles of `group` a library holds: id, name and UUID.
+fn library_of(s: &Session, group: &str) -> Vec<(String, String, String)> {
+    let mut v: Vec<(String, String, String)> = s
+        .lut_profiles
+        .iter()
+        .filter(|p| p.group == group)
+        .map(|p| (p.id.clone(), p.name.clone(), p.look.as_ref().map(|l| l.uuid.clone()).unwrap_or_default()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// A batch's profiles form groups (one profile each), and what a group is, its UUID and the profile of the library
+/// its kept version replaces, is the group's, never that of whichever file of it is kept last. Over every order of a
+/// batch, on a library that already holds profiles, the import leaves the same library (the same ids, names and
+/// UUIDs; a profile it adds is compared without its id, which follows the order), a dry run reports and resolves the same rows and profiles as the import, and no two profiles of the library
+/// share a UUID. Before, a library profile "Old Name" (UUID U) with a batch of its renamed version "New Name" (U) and
+/// a "New Name" without a UUID kept the file without one, which found no profile by its name: read in that order, the
+/// import added a second profile with U next to "Old Name", and in the other order it replaced "Old Name".
+#[test]
+fn what_a_batch_leaves_in_the_library_never_depends_on_the_order() {
+    let src = temp_dir("order-lib");
+    let group = "Order Lib Pack";
+    let file = |stem: &str, name: &str, uuid: &str| write(&src, &format!("{stem}.xmp"), &look_xmp(name, Some(group), uuid, SETTINGS, None));
+    // (the library's files, the batch's files, the UUIDs the library holds after it, in any order)
+    let scenarios: Vec<(Vec<String>, Vec<String>, Vec<&str>)> = vec![
+        // the review's case: the renamed version and its namesake without a UUID replace "Old Name"
+        (vec![file("old", "Old Name", "AAAA0001")], vec![file("v2", "New Name", "AAAA0001"), file("nou", "New Name", "")], vec!["aaaa0001"]),
+        // the versions replace two profiles of the library, one by its UUID: that one is replaced, the other kept
+        (
+            vec![file("n0", "N", ""), file("old2", "Old", "BBBB0001")],
+            vec![file("n-v2", "N", "BBBB0001"), file("n-nou", "N", "")],
+            vec!["", "bbbb0001"],
+        ),
+        // the versions replace two profiles of the library and neither has their UUID: none is imported
+        (
+            vec![file("a0", "A", ""), file("b0", "B", "")],
+            vec![file("x-a", "A", "CCCC0001"), file("x-b", "B", "CCCC0001"), file("x-nou", "A", "")],
+            vec!["", ""],
+        ),
+        // namesakes on an empty library: the one without a UUID joins neither
+        (vec![], vec![file("ch-a", "Chain", "C0FFEE11"), file("ch-b", "Chain", ""), file("ch-c", "Chain", "C0FFEE12")], vec!["c0ffee11", "c0ffee12"]),
+    ];
+    for (k, (library, batch, uuids)) in scenarios.iter().enumerate() {
+        let mut outcome: Option<Vec<(String, String, String)>> = None;
+        let mut orders: Vec<Vec<usize>> = vec![vec![]];
+        for n in 0..batch.len() {
+            orders = orders
+                .into_iter()
+                .flat_map(|o| {
+                    (0..=o.len()).map(move |at| {
+                        let mut o = o.clone();
+                        o.insert(at, n);
+                        o
+                    })
+                })
+                .collect();
+        }
+        for order in orders {
+            let paths: Vec<&String> = order.iter().map(|&i| &batch[i]).collect();
+            let mut s = Session::with_demo();
+            if !library.is_empty() {
+                s.execute("preset.import", &json!({"paths": library})).unwrap();
+            }
+            let before = library_of(&s, group);
+            let dry = s.execute("preset.import", &json!({"paths": paths, "dryRun": true})).unwrap();
+            assert_eq!(library_of(&s, group), before, "a dry run changes nothing (scenario {k}, {order:?})");
+            let r = s.execute("preset.import", &json!({"paths": paths})).unwrap();
+            assert_eq!(r["lookProfiles"], dry["lookProfiles"], "a dry run reports the import (scenario {k}, {order:?}): {r}");
+            assert_eq!(r["lookProfilesSkipped"], dry["lookProfilesSkipped"], "scenario {k}, {order:?}");
+            let rows = r["lookProfiles"].as_array().unwrap().len() + r["lookProfilesSkipped"].as_array().unwrap().len();
+            assert_eq!(rows, batch.len(), "one row per file (scenario {k}, {order:?}): {r}");
+            // (a profile the batch adds gets the next free id in the order it is read: only the library's ids are compared)
+            let mut after: Vec<(String, String, String)> = library_of(&s, group)
+                .into_iter()
+                .map(|(id, name, uuid)| (if before.iter().any(|b| b.0 == id) { id } else { "new".into() }, name, uuid))
+                .collect();
+            after.sort();
+            let mut held: Vec<&str> = after.iter().map(|p| p.2.as_str()).collect();
+            held.sort_unstable();
+            assert_eq!(held, *uuids, "the library's UUIDs (scenario {k}, {order:?}): {after:?}");
+            let mut with_uuid: Vec<&str> = held.iter().copied().filter(|u| !u.is_empty()).collect();
+            let all = with_uuid.len();
+            with_uuid.dedup();
+            assert_eq!(with_uuid.len(), all, "two profiles share a UUID (scenario {k}, {order:?}): {after:?}");
+            match &outcome {
+                None => outcome = Some(after),
+                Some(first) => assert_eq!(&after, first, "the library depends on the order (scenario {k}, {order:?})"),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
