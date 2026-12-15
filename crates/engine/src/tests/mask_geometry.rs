@@ -541,3 +541,43 @@ fn pasting_lens_blur_geometry_equal_to_the_targets_keeps_it_as_supplied() {
     assert_eq!(d.orientation, s.develop_of(a).unwrap().orientation);
     assert!(lens_blur_is_at(&d, p, false), "{:?}", d.lens_blur);
 }
+
+/// A Wide or Tall focus shape that was never moved (no area) turns with the photo by becoming the
+/// other one; a Round or Auto shape is the same either way, and a shape that came with a paste
+/// stays as supplied.
+#[test]
+fn an_unmoved_lens_blur_shape_follows_a_quarter_turn_and_a_pasted_shape_stays() {
+    use lightcraft_develop::FocusShape;
+    let (mut s, a, b) = two_photos_with_lens_blur();
+    let shape_of = |s: &Session, id| s.develop_of(id).unwrap().lens_blur.shape;
+    for (before, after) in [(FocusShape::Wide, FocusShape::Tall), (FocusShape::Tall, FocusShape::Wide), (FocusShape::Round, FocusShape::Round)] {
+        let mut d = (*s.develop_of(a).unwrap()).clone();
+        d.lens_blur.area = None;
+        d.lens_blur.shape = before;
+        s.set_develop(a, d, "Lens Blur").unwrap();
+        s.execute("photo.rotateRight", &json!({"ids": [a.0]})).unwrap();
+        assert_eq!(shape_of(&s, a), after);
+        s.execute("photo.rotateLeft", &json!({"ids": [a.0]})).unwrap();
+        assert_eq!(shape_of(&s, a), before);
+    }
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    d.lens_blur.shape = FocusShape::Auto;
+    s.set_develop(a, d, "Lens Blur").unwrap();
+    s.execute("photo.rotateRight", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(shape_of(&s, a), FocusShape::Auto);
+
+    // a Wide shape pasted with the Crop group onto a photo that is Wide too stays Wide
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    d.lens_blur.area = None;
+    d.lens_blur.shape = FocusShape::Wide;
+    s.set_develop(a, d, "Lens Blur").unwrap();
+    let mut d = (*s.develop_of(b).unwrap()).clone();
+    d.lens_blur.area = None;
+    d.lens_blur.shape = FocusShape::Wide;
+    s.set_develop(b, d, "Lens Blur").unwrap();
+    s.execute("develop.copy", &json!({"groups": ["crop", "lensBlur"]})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
+    let (da, db) = (s.develop_of(a).unwrap(), s.develop_of(b).unwrap());
+    assert_eq!(db.orientation, da.orientation);
+    assert_eq!(db.lens_blur.shape, FocusShape::Wide);
+}

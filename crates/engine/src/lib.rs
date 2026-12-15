@@ -169,6 +169,7 @@ pub(crate) struct BeforeStep {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LensBlurKeep {
     pub(crate) area: bool,
+    pub(crate) shape: bool,
     pub(crate) focus_strokes: bool,
     pub(crate) blur_strokes: bool,
 }
@@ -178,7 +179,7 @@ impl LensBlurKeep {
     pub(crate) fn of_partial(partial: &Value) -> Self {
         let lens_blur = partial.get("lens_blur");
         let has = |key: &str| lens_blur.is_some_and(|l| l.get(key).is_some());
-        Self { area: has("area"), focus_strokes: has("focus_strokes"), blur_strokes: has("blur_strokes") }
+        Self { area: has("area"), shape: has("shape"), focus_strokes: has("focus_strokes"), blur_strokes: has("blur_strokes") }
     }
 }
 
@@ -2035,6 +2036,20 @@ impl Session {
         {
             let kept_spot = |s: &lightcraft_develop::Spot| now.spots.contains(s);
             let kept_eye = |e: &lightcraft_develop::RedEye| now.red_eye.contains(e);
+            // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval
+            // turns with the photo by becoming the other one
+            if !keep.shape
+                && settings.lens_blur.shape == now.lens_blur.shape
+                && settings.lens_blur.area.is_none()
+                && now.lens_blur.area.is_none()
+                && !t.to_parts().1.is_multiple_of(2)
+            {
+                settings.lens_blur.shape = match settings.lens_blur.shape {
+                    lightcraft_develop::FocusShape::Wide => lightcraft_develop::FocusShape::Tall,
+                    lightcraft_develop::FocusShape::Tall => lightcraft_develop::FocusShape::Wide,
+                    other => other,
+                };
+            }
             let turn_area = !keep.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
             let turn_focus = !keep.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
             let turn_blur = !keep.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
