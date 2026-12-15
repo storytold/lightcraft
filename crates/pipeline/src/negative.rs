@@ -557,6 +557,7 @@ mod tests {
             gray: Some([f64::NAN, 0.0, 9.0]),
             measured: Some(NegativeMeasurement { base: [0.0; 3], black: [f64::NAN; 3], white: [1.0; 3], balance: [f64::INFINITY; 3] }),
             measure_neutral: true,
+            measure_border: f64::NAN,
         };
         apply(&mut img, &DevelopSettings { negative, ..DevelopSettings::default() });
         assert!(img.data.iter().flatten().all(|v| v.is_finite()), "{:?}", &img.data[..6]);
