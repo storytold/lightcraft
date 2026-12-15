@@ -101,6 +101,73 @@ pub struct MapUi {
 }
 
 impl MapUi {
+    /// `ui.set` rebuilds the window state from its saved form, which leaves the fields that aren't
+    /// saved at their defaults: take those from `old` (a copied position, Show Map approvals, a menu,
+    /// drag or rename in progress). Every field is named, so a new one has to be sorted in here.
+    pub fn keep_unsaved(&mut self, old: &MapUi) {
+        let MapUi {
+            center_lat: _,
+            center_lon: _,
+            zoom: _,
+            navigator_zoom: _,
+            filter: _,
+            show_filter_bar: _,
+            locked: _,
+            active_pin_photo: _,
+            tracklog_path: _,
+            tracklog_visible: _,
+            legend_open: _,
+            navigator_open: _,
+            show_pins: _,
+            recent_tracks: _,
+            fitted,
+            last_canvas,
+            pin_drag,
+            menu_for,
+            menu_at,
+            zoom_box,
+            zoom_rect,
+            copied_gps,
+            applied_area,
+            seen_area,
+            active_location,
+            location_drag,
+            renaming,
+            confirm_delete,
+            active_folder,
+            renaming_folder,
+            confirm_delete_folder,
+            said,
+            private_shown,
+            private_view_shown,
+            incomplete_shown,
+        } = old.clone();
+        *self = MapUi {
+            fitted,
+            last_canvas,
+            pin_drag,
+            menu_for,
+            menu_at,
+            zoom_box,
+            zoom_rect,
+            copied_gps,
+            applied_area,
+            seen_area,
+            active_location,
+            location_drag,
+            renaming,
+            confirm_delete,
+            active_folder,
+            renaming_folder,
+            confirm_delete_folder,
+            said,
+            private_shown,
+            private_view_shown,
+            incomplete_shown,
+            ..std::mem::take(self)
+        };
+    }
+
     /// Another library was opened: forget what names its photos or saved locations (ids are per
     /// library, so library B's location 3 must not inherit library A's Delete… confirmation), and
     /// fit the map to the new photos. The view itself (centre, zoom, style, panels) stays.

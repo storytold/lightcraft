@@ -675,3 +675,21 @@ fn paste_coordinates_is_offered_for_the_active_photo_alone() {
     h.app.session.selection.active = None;
     assert!(!crate::menus::ui_enabled(&h.app, "map.pasteCoordinates"), "nothing to paste on");
 }
+
+/// Given copied coordinates and a Show Map approval, When `ui.set` changes something else, Then
+/// both stay (they aren't saved, so rebuilding the state from its saved form must not drop them).
+#[test]
+fn ui_set_keeps_copied_coordinates_and_map_approvals() {
+    let (mut h, ids) = demo();
+    let untagged = *ids_all(&mut h).iter().find(|id| gps(&h, **id).is_none()).expect("an untagged photo");
+    h.app.run("map.copyCoordinates", json!({"id": ids[0]})).unwrap();
+    h.app.ui.map.incomplete_shown = true;
+    let r = h.request("ui.set", json!({}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"map": {"locked": true}}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.ui.map.locked, "the saved field changed");
+    assert!(h.app.ui.map.incomplete_shown, "the approval stays");
+    h.app.run("map.pasteCoordinates", json!({"ids": [untagged]})).unwrap();
+    assert_eq!(gps(&h, untagged), Some(PLACES[0]), "the copied position stays");
+}
