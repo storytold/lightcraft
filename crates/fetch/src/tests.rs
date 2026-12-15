@@ -315,6 +315,67 @@ fn a_server_sending_too_much_is_cut_off() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Serve response headers and the first body bytes, then wait for the test before finishing. A client
+/// that only checks its cap at EOF cannot pass: the connection remains open until after the call.
+fn serve_until_released(first: Vec<u8>, rest: Vec<u8>) -> (String, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (release, wait) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&first);
+            let _ = stream.flush();
+            if wait.recv().is_ok() {
+                let _ = stream.write_all(&rest);
+                let _ = stream.flush();
+            }
+        }
+    });
+    (base, release, handle)
+}
+
+/// A close-delimited answer announces no length either: bytes already past the cap are refused
+/// without waiting for the server to close the connection.
+#[test]
+fn a_close_delimited_body_over_the_limit_is_cut_off_before_eof() {
+    let (base, release, server) = serve_until_released(vec![b'x'; 1500], vec![b'x'; 1500]);
+    let dir = tmp("close-delimited-limit");
+    let f = FileSpec { name: "vocab.json", size: None, sha256: None, max: 1000 };
+    let (r, _) = run(&[f], &[base], &dir, &AtomicBool::new(false));
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("more than"), "{e}");
+    assert!(!dir.join("vocab.json").exists() && !part_path(&dir, "vocab.json").exists());
+    release.send(()).unwrap();
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A chunked answer announces no length: the size cap is enforced as its chunks arrive, for both
+/// an unpinned file's `max` and a pinned file's exact size, and no partial file is left behind.
+#[test]
+fn a_chunked_body_over_the_limit_is_cut_off() {
+    let srv = server();
+    let specs = [
+        FileSpec { name: "vocab.json", size: None, sha256: None, max: 1000 },
+        FileSpec { name: "model.bin", size: Some(1000), sha256: None, max: 1000 },
+    ];
+    for (i, f) in specs.iter().enumerate() {
+        let dir = tmp(&format!("chunked-limit-{i}"));
+        let e = run(std::slice::from_ref(f), &[format!("{}/chunked", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap_err().to_string();
+        assert!(e.contains("more than"), "{e}");
+        assert!(!dir.join(f.name).exists() && !part_path(&dir, f.name).exists(), "{} left behind", f.name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn a_stalled_server_times_out_and_the_next_mirror_finishes() {
     let srv = server();

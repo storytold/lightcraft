@@ -1,8 +1,10 @@
 //! Guard the production display surfaces without banning compatibility identifiers or notices.
 use std::path::{Path, PathBuf};
 
-const BANNED: &[&str] = &["Upright"];
-const ALLOWED: &[&str] = &[];
+const BANNED: &[&str] = &["Upright", "Import from Immich"];
+// Keyboard Shortcuts deliberately finds the renamed command by its former label; the keymap
+// regression proves this non-displayed alias never appears as a row label.
+const ALLOWED: &[&str] = &["Import from Immich…"];
 const ROOTS: &[&str] = &["src", "../engine/src/cmd"];
 
 fn is_word(c: char) -> bool {

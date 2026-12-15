@@ -390,7 +390,7 @@ fn install_nodes(nodes: &[MenuNode]) -> Vec<MenuNode> {
 }
 
 /// Native (muda) ids, one per menu row. muda ids must be unique, but the model may hold the same
-/// command and params twice (`dialog.export` is File ▸ Export… and Export with Preset ▸ Custom…;
+/// command and params twice (`dialog.export` is File ▸ Export… and Export with Preset ▸ Export Custom…;
 /// `dialog.newAlbum` is in File and in Photo ▸ Add to Album), so a repeated key gets an occurrence
 /// suffix. The first row keeps the plain [`MenuNode::key`]. Rows are numbered in model order, so
 /// the install and the per-frame sync, which both walk the model in that order, agree.

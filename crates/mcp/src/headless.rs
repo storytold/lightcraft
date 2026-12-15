@@ -30,13 +30,14 @@ impl Drop for Headless {
 impl Default for Headless {
     fn default() -> Self {
         // the lens database the desktop app downloaded, when it is there (a headless session never fetches it)
-        let session = Session::new()
+        let mut session = Session::new()
             .with_fs()
             .with_default_denoise_models()
             .with_default_map_cache()
             .with_system_clock()
             .with_default_face_models()
             .with_default_lens_database();
+        session.load_immich();
         Self::new(session.with_default_sam3_model().with_default_slide_templates())
     }
 }
@@ -48,8 +49,9 @@ impl Headless {
 
     /// A headless session with the procedurally generated demo library.
     pub fn demo() -> Self {
-        let session =
+        let mut session =
             Session::with_demo().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock().with_default_face_models();
+        session.load_immich();
         Self::new(session.with_default_sam3_model().with_default_slide_templates())
     }
 
@@ -151,6 +153,14 @@ impl Backend for Headless {
                 let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
                 if id == "app.export" {
                     return self.export(&params);
+                }
+                // This backend never polls the engine's background Immich job, so the worker
+                // would finish its downloads without ever committing them. The synchronous
+                // path is the one that can complete here.
+                if id == "immich.import" && params.get("background").and_then(Value::as_bool) == Some(true) {
+                    return Err(
+                        "`background: true` is not supported by the headless backend: omit `background` so the import runs to completion".into()
+                    );
                 }
                 self.session.execute(id, &params).map_err(|e| e.to_string())
             }
@@ -306,6 +316,18 @@ mod tests {
         const FIXED: &str = "2026-09-30T12:00:00";
         assert_ne!((Headless::default().session.clock)(), FIXED);
         assert_ne!((Headless::demo().session.clock)(), FIXED);
+    }
+
+    /// A background Immich import would never be polled to its catalog commit here, so it is
+    /// refused with the synchronous alternative instead of being abandoned mid-run.
+    #[test]
+    fn a_background_immich_import_is_refused_with_guidance() {
+        let mut h = Headless::new(Session::new());
+        let e = h.call("engine.execute", json!({"command": "immich.import", "params": {"ids": ["a1"], "background": true}})).unwrap_err();
+        assert!(e.contains("omit `background`"), "{e}");
+        // the ordinary synchronous contract is untouched
+        let e = h.call("engine.execute", json!({"command": "immich.import", "params": {"ids": ["a1"]}})).unwrap_err();
+        assert!(!e.contains("background"), "{e}");
     }
 
     /// `app.export` without `ids` exports the selection (as the desktop app does), else the active photo.
