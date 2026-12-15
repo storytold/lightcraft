@@ -153,6 +153,10 @@ pub(super) fn place_label(rect: Rect, size: egui::Vec2, clip: Rect, placed: &[Re
     let left = (rect.center().x - size.x / 2.0).clamp(clip.left(), (clip.right() - size.x).max(clip.left()));
     let above = Rect::from_min_size(pos2(left, rect.top() - caret - size.y), size);
     let below = Rect::from_min_size(pos2(left, rect.bottom() + caret), size);
+    // a box outside the view keeps its label above it, out of view too: it is not moved in, and takes no room
+    if !rect.intersects(clip) {
+        return (above, Some((rect.top() - 1.0, rect.top() - caret - 1.0)));
+    }
     let free = |l: &Rect| !placed.iter().any(|o| o.intersects(*l));
     let fits_above = above.top() >= clip.top();
     if fits_above && free(&above) {
@@ -264,7 +268,7 @@ fn layout_labels(
     let t = Tokens::get(p.ctx());
     // the labels, placed in the regions' order (so they don't move with the pointer), each clear of those before it
     // and of every box's × (so a click on a label or its ✓ never reaches another box's ×)
-    let mut placed: Vec<Rect> = boxes.iter().map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect();
+    let mut placed: Vec<Rect> = boxes.iter().filter(|(_, b)| b.intersects(clip)).map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect();
     let mut labels: Vec<Option<Label>> = regions
         .photo
         .meta
@@ -288,7 +292,9 @@ fn layout_labels(
                 return Some(Label { galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None });
             }
             let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0, clip, &placed, caret);
-            placed.push(rect);
+            if boxes[index].1.intersects(clip) {
+                placed.push(rect);
+            }
             Some(Label { galley, color, fill_alpha, invitation, rect, caret })
         })
         .collect();
@@ -297,7 +303,7 @@ fn layout_labels(
     for (index, label) in labels.iter_mut().enumerate() {
         if let Some(l) = label.as_mut().filter(|l| l.invitation) {
             (l.rect, l.caret) = place_label(boxes[index].1, l.galley.size() + pad * 2.0, clip, &placed, caret);
-            if invitation_shown(boxes[index].1, l.rect, pointer) {
+            if boxes[index].1.intersects(clip) && invitation_shown(boxes[index].1, l.rect, pointer) {
                 placed.push(l.rect);
             }
         }
@@ -1688,6 +1694,77 @@ mod region_drag_tests {
         let shown = labels_of(&[a, b], Some(pointer));
         assert_eq!(shown[0], label_a, "A's invitation is where it was");
         assert!(!shown[0].intersects(shown[1]), "{shown:?}");
+    }
+
+    /// The names of faces outside the view stay outside it, and take no room from the names in view, also when their
+    /// boxes overlap each other.
+    #[test]
+    fn names_of_faces_outside_the_view_are_not_pulled_into_it() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let labels_of = |screen: &[Rect]| -> Vec<Rect> {
+            let boxes: Vec<(lightcraft_geom::Rect, Rect)> = screen
+                .iter()
+                .map(|s| {
+                    let n = |v: f32| f64::from(v) / 400.0;
+                    (lightcraft_geom::Rect { x0: n(s.left()), y0: n(s.top()), x1: n(s.right()), y1: n(s.bottom()) }, *s)
+                })
+                .collect();
+            let mut photo = lightcraft_catalog::Photo::new(
+                lightcraft_catalog::PhotoId(1),
+                lightcraft_catalog::Source::Demo { scene: 0 },
+                "a.jpg",
+                "JPEG",
+                100,
+                100,
+                "2026-10-01T00:00:00",
+            );
+            photo.meta.regions = boxes
+                .iter()
+                .map(|(rect, _)| lightcraft_meta::Region {
+                    rect: *rect,
+                    kind: lightcraft_meta::RegionKind::Face,
+                    name: Some("Jane Doe".into()),
+                    description: None,
+                })
+                .collect();
+            let mut rects = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
+                let regions = RegionContext {
+                    photo: &photo,
+                    orient: lightcraft_geom::Orientation::Normal,
+                    hints: None,
+                    people: &[],
+                    setup: crate::panels::faces::Setup::Running,
+                    movable: true,
+                };
+                let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, None), canvas, (vec2(14.0, 7.0), 5.0));
+                rects = labels.iter().map(|l| l.as_ref().map_or(Rect::NOTHING, |l| l.rect)).collect();
+            });
+            output.textures_delta.clear();
+            rects
+        };
+        let seen = Rect::from_min_max(pos2(150.0, 300.0), pos2(190.0, 340.0));
+        let alone = labels_of(&[seen])[0];
+        let off = [
+            // two overlapping boxes straight below the view
+            Rect::from_min_max(pos2(150.0, 500.0), pos2(210.0, 560.0)),
+            Rect::from_min_max(pos2(170.0, 510.0), pos2(230.0, 570.0)),
+            // a row of them above and to the left, and another below and to the right
+            Rect::from_min_max(pos2(-300.0, -200.0), pos2(-250.0, -150.0)),
+            Rect::from_min_max(pos2(-280.0, -190.0), pos2(-230.0, -140.0)),
+            Rect::from_min_max(pos2(600.0, 500.0), pos2(650.0, 550.0)),
+            Rect::from_min_max(pos2(620.0, 510.0), pos2(670.0, 560.0)),
+        ];
+        let mut screen = off.to_vec();
+        screen.push(seen);
+        let labels = labels_of(&screen);
+        for (label, b) in labels.iter().zip(&screen).take(off.len()) {
+            assert!(!label.intersects(canvas), "the name of the face at {b:?} is out of view, at {label:?}");
+        }
+        assert_eq!(labels[off.len()], alone, "the names out of view take no room from the one in view");
     }
 
     /// A drag left over from another photo doesn't move a box of the one shown now, whether or not that photo has a
