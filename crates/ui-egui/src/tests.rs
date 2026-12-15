@@ -78,6 +78,8 @@ mod library_problem;
 mod lifecycle_037;
 mod lightroom_destination;
 mod lights_out;
+#[cfg(not(target_arch = "wasm32"))]
+mod live_frame;
 mod looping_albums;
 mod map_esri;
 mod map_filmstrip;

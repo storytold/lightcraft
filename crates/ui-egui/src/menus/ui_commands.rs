@@ -324,6 +324,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.rename", "Rename Photos…", Some("F2"), "Photo"),
     ("dialog.labelNames", "Edit Color Label Names…", None, ""),
     ("dialog.captureTime", "Edit Capture Time…", None, "Photo>Metadata"),
+    ("dialog.liveFrame", "Frame from Photo Movie…", None, "Photo>Metadata"),
     ("photo.tagFromTracklog", "Auto-Tag from Tracklog…", None, "Photo>Metadata"),
     // the active photo is a film negative: switch the conversion on and open its panel
     ("photo.convertNegative", "Convert Negative", None, "Photo"),

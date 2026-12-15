@@ -12,6 +12,7 @@ mod cull;
 mod export;
 mod frame;
 mod keyword_set;
+pub(crate) mod live_frame;
 mod rename;
 mod sam_model;
 mod save_effect;
@@ -842,6 +843,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::LightroomResult { .. } => "Lightroom Catalog Import",
         Dialog::LabelNames { .. } => "Edit Color Label Names",
         Dialog::CaptureTime { .. } => "Edit Capture Time",
+        Dialog::LiveFrame { .. } => "Frame from Photo Movie",
         Dialog::RenameKeyword { .. } => "Rename Keyword",
         Dialog::RenamePerson { .. } => "Rename Person",
         Dialog::KeywordTag { editing: None, .. } => "Create Keyword Tag",
@@ -994,6 +996,8 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenameKeyword { .. } => "Rename",
         Dialog::AutoStack { .. } => "Create Stacks",
         Dialog::CaptureTime { .. } => "Change Time",
+        Dialog::LiveFrame { info, .. } if live_frame::usable(info) => "Save as Photo",
+        Dialog::LiveFrame { .. } => "Close",
         Dialog::Cull { .. } => "Cull",
         Dialog::CopySettings { .. } => "Copy",
         Dialog::PasteSettings { .. } => "Paste",
@@ -2330,6 +2334,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::SmartRules { .. } => smart_rules_body(app, ui, t, close, dlg),
         Dialog::NewSmartAlbum { .. } => new_smart_album_body(app, ui, t, confirm, dlg),
         Dialog::CaptureTime { .. } => capture_time_body(app, ui, t, dlg),
+        Dialog::LiveFrame { photo, info, time } => live_frame::body(app, ui, *photo, info, time),
         Dialog::LabelNames { .. } => {
             *close |= label_names_body(app, ui, t, dlg);
         }

@@ -31,6 +31,7 @@ import and export formats. Ours come from `crates/codecs/src/sniff.rs`, `crates/
 | PQ / HLG HDR | ✅ | ✅ AVIF, JXL, TIFF | — | 🟡 PQ AVIF, PQ JPEG XL, float TIFF; no HLG | |
 | Contact sheet / print PDF | — | ✅ (Print module: PDF / JPEG / printer) | — | 🟡 paginated contact-sheet PDF (A4 / Letter, 150 dpi, sRGB) | `crates/engine/src/contact_sheet.rs` |
 | Video (MP4, MOV, AVCHD…) | ✅ playback, trim, edit | ✅ export | 🟡 catalogued (kind, duration) | ⬜ | see video gap |
+| Photo movie (the `.MOV` an iPhone writes beside a HEIC / JPEG) | ✅ plays, shows the key photo | — | 🟡 found beside the still, key-frame time read, any frame saved as a photo (needs ffmpeg); not imported as a library item, not carried by Copy / Move imports | ⬜ | `docs/photo-movies.md`, `crates/codecs/src/live.rs`, `crates/engine/src/live.rs` |
 
 ## Colour spaces and profiles
 

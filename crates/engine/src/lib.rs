@@ -60,6 +60,8 @@ pub mod lightroom_catalog;
 pub mod lightroom_folder;
 pub mod lightroom_job;
 mod lightroom_sqlite;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod live;
 pub mod locations;
 pub mod logging;
 pub mod map;
@@ -675,6 +677,10 @@ pub struct Session {
     /// (lightcraft-cli, a script) never ends in the middle of one.
     #[cfg(not(target_arch = "wasm32"))]
     pub apple_photos_background: bool,
+    /// Takes frames out of Live Photo movies ([`live`]); `None` runs ffmpeg when it is installed.
+    /// Tests put a fake here.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub live_frames: Option<live::FrameRunner>,
 }
 
 impl Default for Session {
@@ -818,6 +824,8 @@ impl Session {
             apple_photos_imports: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             apple_photos_background: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            live_frames: None,
         }
     }
 

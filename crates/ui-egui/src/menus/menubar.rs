@@ -388,6 +388,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "photo.readFocusPoints",
             "---",
             "dialog.captureTime",
+            "dialog.liveFrame",
             "photo.tagFromTracklog",
             "metadata.reverseGeocode",
             "metadata.downloadPlaceNames",

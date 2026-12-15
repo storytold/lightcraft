@@ -28,6 +28,8 @@ pub mod keywords;
 pub(crate) mod lens_choice;
 pub mod lens_refresh;
 pub mod library;
+#[cfg(not(target_arch = "wasm32"))]
+mod live;
 pub mod lut_profiles;
 pub mod manage;
 pub mod map;
@@ -203,6 +205,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
         v.extend(focus::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(live::specs());
         v.extend(activity::specs());
         v
     })

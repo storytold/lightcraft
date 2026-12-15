@@ -43,6 +43,8 @@ jxl = ["dep:craft-jxl"]
 # PhotoCraft); `cargo xtask ci` clippies and tests it (`--features heif`), releases don't ship it yet.
 heif = ["dep:craft-heif"]
 ## AVIF/AV1 encoding via craft-image-codecs / craft-video (pure Rust), plus the shared AVIF decoder. Native targets only; a no-op on wasm32.
+## Synthetic Live Photo movies (`live::testdata`) for other crates' tests.
+testdata = []
 avif = ["dep:craft-video", "dep:craft-image-codecs", "craft-image-codecs/avif-decode"]
 
 [dev-dependencies]
