@@ -151,6 +151,16 @@
 - Lens lookup stamps were introduced in catalog format 16 (`Photo.lens_checked`, `Op::SetLensChecked`).
   Builds that predate a catalog's format refuse to open it.
 
+### Reload and Locate keep a photo's file facts current
+- Reload from Disk and Locate Missing File now update what the catalog knows about a photo's file from the file
+  itself: whether it is a raw or a rendered image, its file type, its lens data and the As Shot white balance. A raw
+  replaced by a JPEG (or the other way round) no longer keeps the old type, and a photo whose camera was read wrongly
+  at import edits white balance on the right scale. Your edits survive, a lens profile you chose is kept, and
+  locating the same file at a new place keeps a camera or lens name you corrected. Undo restores the facts the photo
+  had before.
+- The catalog format is now version 18 (the file kind of a relink, the stored white balance scale). Once this version
+  has opened a library, older versions refuse it, as with every format change.
+
 ### Renaming one photo of a pair no longer gives it the other's metadata
 - When two photos in the library share a name apart from the extension (a raw and its JPEG, or `IMG_0001.jpg` and
   `IMG_0001.tif`), Rename Photos and Move to Folder now move the shared `IMG_0001.xmp` only with the photo it belongs
@@ -533,7 +543,7 @@
   selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
   across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
   restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 18, retaining chosen lens profiles, lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts;
+  Existing libraries upgrade to catalog format 19, retaining source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts;
   older builds cannot open an upgraded library.
 
 ## 2026-11-02

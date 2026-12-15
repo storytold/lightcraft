@@ -633,7 +633,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v17_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v18_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -643,9 +643,9 @@ fn upgrades_from_v15_through_v17_preserve_denoiser_choices_and_prior_ignored_fac
         "2":{"id":2,"source":{"type":"demo","scene":2},"file_name":"default.jpg","format":"JPEG","width":4,"height":3,"imported":"2026-01-01",
              "develop":{"enhance":{"denoise":40}}}
     },"albums":{},"next_photo":3,"next_album":1}"#;
-    // Formats 16 and 17 can have a lens lookup stamp alongside an earlier feature build's ignored region.
+    // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in [15, 16, 17] {
+    for version in [15, 16, 17, 18] {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -705,6 +705,36 @@ fn a_v17_chosen_lens_survives_upgrade_and_compaction() {
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!(reopened.photo(id).unwrap().embedded_lens.as_deref(), Some(&lens));
+}
+
+#[test]
+fn v18_source_facts_survive_upgrade_and_compaction() {
+    // Synthetic input in main's format-18 snapshot and journal layout.
+    let snapshot = br#"{"format":"lightcraft-catalog","version":18,"seq":0,"catalog":{"photos":{
+        "1":{"id":1,"source":{"type":"file","path":"/old.jpg"},"file_name":"old.jpg","format":"JPEG","width":4,"height":3,
+             "imported":"2026-01-01","develop":{}}
+    },"albums":{},"next_photo":2,"next_album":1}}"#;
+    let op = r#"{"op":"batch","ops":[
+        {"op":"relink","id":1,"file_name":"replacement.dng","source":{"type":"file","path":"/replacement.dng"},"format":"DNG","kind":"raw"},
+        {"op":"setSourceWb","id":1,"wb":[5400,5],"relative":false}
+    ]}"#;
+    let op = op.lines().map(str::trim).collect::<String>();
+    let crc = crc32fast::hash(op.as_bytes());
+    let store = MemStore::new();
+    store.set(SNAPSHOT, snapshot.to_vec());
+    store.set(LOG, format!("{{\"seq\":1,\"crc\":{crc},\"op\":{op}}}\n").into_bytes());
+    let (mut journal, catalog, report) = Journal::open(Box::new(store.clone())).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (Some(18), 1));
+    assert_eq!(snapshot_version(&store), u64::from(VERSION));
+    let id = PhotoId(1);
+    let photo = catalog.photo(id).unwrap();
+    assert_eq!(photo.kind, MediaKind::Raw);
+    assert_eq!(photo.as_shot_wb, Some((5400.0, 5.0)));
+    assert_eq!(photo.source_relative_wb, Some(false));
+    journal.snapshot(&catalog).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(reopened.photo(id), Some(photo));
 }
 
 #[test]
@@ -875,15 +905,156 @@ fn op_variants_are_versioned() {
             Op::SetAsShotWb { .. } => 7,
             Op::SetHistoryCursor { .. } => 8,
             Op::SetLensChecked { .. } => 16,
+            Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v18: `RegionKind::IgnoredFace` (v17: `EmbeddedLens.source = chosen`; v16: `Photo.lens_checked`;
-    /// v15: `Enhance.denoise_model`; v14: `Analysis.rank`; v13: Lens Blur; v12: `Catalog.grids` and
-    /// `SegMask.grid`; v11: `EmbeddedLens.source`; v10: `Mask.on_photo`; v9: `Photo.preview_checked`
-    /// and `Op::SetContent.preview_checked`).
-    const NEWEST_FIELDS: u32 = 18;
-    let newest = since(&Op::SetLensChecked { id: PhotoId(1), checked: String::new() });
+    /// v19: `RegionKind::IgnoredFace`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
+    /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
+    const NEWEST_FIELDS: u32 = 19;
+    let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+}
+
+#[test]
+fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/old.dng".into() }, "old.dng", "DNG", 4, 3, "");
+    p.kind = MediaKind::Raw;
+    Arc::make_mut(&mut p.develop).enhance.denoise = 25.0;
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let legacy: Op = serde_json::from_value(serde_json::json!({
+        "op": "relink", "id": id.0, "file_name": "moved.dng",
+        "source": {"type": "file", "path": "/moved.dng"}, "format": "DNG"
+    }))
+    .unwrap();
+    let record = encode_record(1, &legacy);
+    assert!(!record.contains("\"kind\""), "old path-only records omit classification");
+    let store = MemStore::new();
+    store.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":0,\"catalog\":{}}}\n", c.to_snapshot()).into_bytes());
+    store.set(LOG, format!("{record}\n").into_bytes());
+    let (mut journal, mut c, report) = Journal::open(Box::new(store.clone())).unwrap();
+    assert_eq!((report.replayed, report.upgraded_from), (1, Some(15)));
+    assert_eq!(snapshot_version(&store), u64::from(VERSION));
+    assert_eq!(c.photo(id).unwrap().file_name, "moved.dng");
+    assert_eq!(c.photo(id).unwrap().source, Source::File { path: "/moved.dng".into() });
+    let before = c.photo(id).unwrap().clone();
+    assert_eq!(before.kind, MediaKind::Raw);
+    assert!(before.develop.enhance.denoise_model.is_none(), "upgrading v15 must not pin the legacy v14 denoiser");
+    let updated = Op::Relink {
+        id,
+        file_name: "image.png".into(),
+        source: Source::File { path: "/image.png".into() },
+        format: Some("PNG".into()),
+        kind: Some(MediaKind::Image),
+    };
+    let inverse = c.apply(updated.clone()).unwrap();
+    assert_eq!((c.photo(id).unwrap().kind, c.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+    assert!(matches!(&inverse, Op::Relink { kind: Some(MediaKind::Raw), format: Some(format), .. } if format == "DNG"));
+    c.apply(inverse).unwrap();
+    assert_eq!(c.photo(id).unwrap(), &before);
+    c.apply(updated.clone()).unwrap();
+    journal.append(&[updated]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+#[test]
+fn format_17_chosen_lens_survives_the_source_facts_upgrade() {
+    use lightcraft_develop::{EmbeddedLens, LensSource};
+
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(17, &catalog, ""));
+    let chosen = Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() })) };
+    files.set(LOG, format!("{}\n", encode_record(3, &chosen)).into_bytes());
+
+    let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(17));
+    assert_eq!(reopened.photo(id).unwrap().embedded_lens.as_ref().map(|lens| lens.source), Some(LensSource::Chosen));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+}
+
+#[test]
+fn format_16_lens_stamps_survive_the_source_facts_upgrade() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(16, &catalog, ""));
+    let stamp = Op::SetLensChecked { id, checked: "1:old".into() };
+    files.set(LOG, format!("{}\n", encode_record(3, &stamp)).into_bytes());
+
+    let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(16));
+    assert_eq!(reopened.photo(id).unwrap().lens_checked, "1:old");
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+}
+
+#[test]
+fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":15,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    let id = catalog.photos().next().unwrap().id;
+    let op = Op::Batch {
+        ops: vec![Op::Relink {
+            id,
+            file_name: "raw.dng".into(),
+            source: Source::File { path: "/raw.dng".into() },
+            format: Some("DNG".into()),
+            kind: Some(MediaKind::Raw),
+        }],
+    };
+    let before = files.get(LOG);
+    assert!(journal.append(std::slice::from_ref(&op)).is_err());
+    assert_eq!(files.get(LOG), before);
+    assert!(journal.append(&[Op::SetRating { id, rating: 5 }]).is_ok(), "older operations remain writable");
+    drop(journal);
+
+    let (mut journal, mut base, _) = Journal::open(Box::new(files.clone())).unwrap();
+    base.apply(op.clone()).unwrap();
+    journal.append(&[op]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap(), base.photo(id).unwrap());
+}
+
+#[test]
+fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    let photo = catalog.photos().next().unwrap();
+    let mut meta = photo.meta.clone();
+    meta.regions.push(lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.4, y1: 0.6 },
+        kind: lightcraft_meta::RegionKind::IgnoredFace,
+        name: None,
+        description: None,
+    });
+    let batch = Op::Batch { ops: vec![Op::SetMeta { id: photo.id, meta: Box::new(meta) }] };
+    let before = files.get(LOG);
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&batch)));
+    assert!(journal.append(std::slice::from_ref(&batch)).is_err());
+    assert_eq!(files.get(LOG), before);
+    assert!(journal.append(&[Op::SetRating { id: photo.id, rating: 5 }]).is_ok());
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(report.upgraded_from, Some(18));
+    assert!(journal.append(&[batch]).is_ok());
 }
 
 // ---- an upgrade keeps what it replaces
