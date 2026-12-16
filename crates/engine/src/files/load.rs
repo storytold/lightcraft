@@ -292,6 +292,7 @@ fn load_bytes_now(
                 proraw,
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
+                native_size: None,
             },
             used_reduced,
         ));

@@ -267,6 +267,8 @@ pub struct Interaction {
     pub original: Arc<DevelopSettings>,
     /// The timestamp paired with the original settings, including an originally unedited photo.
     pub original_edited: Option<String>,
+    /// A committed edit to this photo needs XMP once its live preview is gone.
+    pub deferred_sidecar: bool,
     /// Whether an edit during the interaction changed the crop itself. If none did, the crop the
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
@@ -996,7 +998,7 @@ impl Session {
         }
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
-            if r.is_ok() && !skip && self.xmp.auto_write && self.interaction.is_none() && self.pending_log.len() > log_start {
+            if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
                 self.auto_write_sidecars_since(log_start);
             }
         }
@@ -1964,6 +1966,15 @@ impl Session {
             if o.contains_key("channel_mixer") {
                 o.insert("channel_mixer".into(), new_json["channel_mixer"].clone());
             }
+            // The crop rectangle is defined in the frame rotated by the straighten angle, so the two go
+            // over together: a rectangle alone would land in the wrong place on a photo whose angle
+            // differs, and Constrain Crop does not refit a carried rectangle. The aspect lock and the
+            // flips stay leaf-wise.
+            if let Some(c) = o.get_mut("crop").and_then(Value::as_object_mut)
+                && c.contains_key("geometry")
+            {
+                c.insert("geometry".into(), new_json["crop"]["geometry"].clone());
+            }
             // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
             // photo's whole measurement (null when it was cleared), never the leaves that changed.
             // Switching the conversion on sends it too, also through the section eye, where the
@@ -1973,14 +1984,16 @@ impl Session {
             let switched_on =
                 !lightcraft_pipeline::negative::enabled(old) && lightcraft_pipeline::negative::enabled(new) && new.negative.measured.is_some();
             let carries = switched_on
-                || o.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured") || n.contains_key("measure_neutral"));
+                || o.get("negative")
+                    .and_then(Value::as_object)
+                    .is_some_and(|n| n.contains_key("measured") || n.contains_key("measure_neutral") || n.contains_key("measure_border"));
             if carries {
                 let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
                 if let Some(n) = n.as_object_mut() {
                     // (no measurement before or after is no change to it: only the choice goes, and
                     // a target that has a measurement keeps its choice, see `auto_sync_ops`)
                     let unmeasured = old.negative.measured.is_none() && new.negative.measured.is_none();
-                    for k in ["measured", "measure_neutral"] {
+                    for k in ["measured", "measure_neutral", "measure_border"] {
                         if k == "measured" && unmeasured {
                             continue;
                         }
@@ -2023,6 +2036,7 @@ impl Session {
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
                     synced.negative.measure_neutral = d.negative.measure_neutral;
+                    synced.negative.measure_border = d.negative.measure_border;
                 }
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
@@ -2202,6 +2216,7 @@ impl Session {
             auto_unresolved: false,
             original,
             original_edited,
+            deferred_sidecar: false,
             crop_edited: false,
             superseded: None,
         });
@@ -2257,13 +2272,19 @@ impl Session {
             if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) || *cur != *start {
                 self.apply_silent(Op::SetDevelop { id: i.photo, settings: start, label: i.label, edited: start_edited })?;
             }
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
             return Ok(());
         }
         // Restore the start silently, then commit the final value as one step. A conversion that changed works its Auto
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
-        self.set_develop(i.photo, last, &i.label)
+        self.set_develop(i.photo, last, &i.label)?;
+        // Inside a command, its ordinary auto-write already covers this commit.
+        if self.depth == 0 {
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+        }
+        Ok(())
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
@@ -2275,6 +2296,7 @@ impl Session {
                 None => (i.original, i.original_edited),
             };
             self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
         }
         Ok(())
     }

@@ -207,6 +207,17 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
     s.merged(&patch).unwrap_or_else(|_| s.clone())
 }
 
+/// What applying a preset left out, for the caller that reports it once: applying itself stays
+/// quiet, because the presets panel composes every visible row on every frame. Only categories
+/// and counts, never the preset's values or the parser's text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresetFallbacks {
+    /// The preset's settings did not merge, so the photo kept its current settings.
+    pub merge_failed: bool,
+    /// Masks in the preset that did not parse and were skipped.
+    pub masks_skipped: usize,
+}
+
 /// `s` as the base an amount blends from: every group written out, also the ones serialization
 /// leaves out while at their defaults (HDR, and through [`DevelopSettings::to_json_for_merge`] an
 /// identity channel mixer), so their numbers blend from `s`'s values too.
@@ -228,11 +239,13 @@ const REPAIR_KEYS: [&str; 3] = ["masks", "spots", "red_eye"];
 /// and replaces the photo's value (issue #2159). Every setting the preset does not name keeps the
 /// photo's current value, edits included. Pixel repairs compose on the photo's own values, as they
 /// always have.
-fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings: &Value, amount: f64) -> DevelopSettings {
+/// When the settings do not merge, `current` is kept as it is, and the second value is `true`.
+fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings: &Value, amount: f64) -> (DevelopSettings, bool) {
     // At 100 % the preset's own values apply as they are, and `original` is not read. The presets
-    // panel calls this for every visible row on every frame, so the scaling base is built below only.
+    // panel calls this for every visible row on every frame, so the scaling base is built below only
+    // and nothing here logs.
     if (amount - 1.0).abs() < 1e-9 {
-        return current.merged(settings).unwrap_or_else(|_| current.clone());
+        return merged_or_keep(current, &with_measurement_border(settings));
     }
     let cur = current.to_json();
     let mut base = blend_base(original);
@@ -248,7 +261,33 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
         None => Value::Object(Map::new()),
     };
     // `merged` deep-merges: the named settings replace, everything else stays as `current` has it
-    current.merged(&composed).unwrap_or_else(|_| current.clone())
+    merged_or_keep(current, &composed)
+}
+
+/// `current` merged with `patch`, or `current` kept as it is (and `true`) when the patch does not
+/// merge. Quiet: the caller that applies on purpose reports it ([`PresetFallbacks`]).
+fn merged_or_keep(current: &DevelopSettings, patch: &Value) -> (DevelopSettings, bool) {
+    match current.merged(patch) {
+        Ok(out) => (out, false),
+        Err(_) => (current.clone(), true),
+    }
+}
+
+/// `settings` with the border its negative's measurement was made with: a measurement made at the default
+/// border leaves the border out of the JSON, and the photo's own border must not stay with another measurement.
+fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
+    let needs = settings
+        .get("negative")
+        .and_then(Value::as_object)
+        .is_some_and(|n| n.get("measured").is_some_and(crate::settings::is_complete_measurement) && !n.contains_key("measure_border"));
+    if !needs {
+        return std::borrow::Cow::Borrowed(settings);
+    }
+    let mut s = settings.clone();
+    if let Some(n) = s.get_mut("negative").and_then(Value::as_object_mut) {
+        n.insert("measure_border".to_string(), Value::from(crate::DEFAULT_MEASURE_BORDER));
+    }
+    std::borrow::Cow::Owned(s)
 }
 
 /// The leaves of `patch` that apply at `t` (below 100 %), each computed from the same place in
@@ -275,6 +314,10 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
         if other_scale && matches!(k.as_str(), "temp" | "tint" | "scale") {
             continue;
         }
+        // the border goes with the measurement, from the side that measurement comes from (below)
+        if k == "measure_border" && patch.contains_key("measured") {
+            continue;
+        }
         let bv = get(k);
         let v = match pv {
             Value::Number(_) if choice_changed && k == "amount" => {
@@ -292,6 +335,21 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
         };
         if let Some(v) = v {
             out.insert(k.clone(), v);
+        }
+    }
+    // The border a measurement was made with goes with it, from the side whose measurement is chosen
+    // (the preset's from half amount up, the base's below). A measurement made at the default border
+    // leaves the border out of its JSON. A preset that clears the measurement names a border only if
+    // it states one, and a base without a measurement names none, so the photo keeps its own.
+    if patch.contains_key("measured") {
+        let side = if t >= 0.5 { Some(patch) } else { base };
+        let measured = side.and_then(|o| o.get("measured")).is_some_and(crate::settings::is_complete_measurement);
+        let stated = side.and_then(|o| o.get("measure_border")).filter(|v| v.is_number()).cloned();
+        // a base states its border also without a measurement: that border is nobody's, the photo's stays
+        let border = if t >= 0.5 { stated } else { stated.filter(|_| measured) };
+        let border = border.or_else(|| measured.then(|| Value::from(crate::DEFAULT_MEASURE_BORDER)));
+        if let Some(border) = border {
+            out.insert("measure_border".to_string(), border);
         }
     }
     if other_scale {
@@ -405,28 +463,37 @@ impl Preset {
     /// masks are not added (a mask at no strength would only block applying the preset later); a
     /// NaN `amount` changes nothing.
     pub fn apply_on(&self, current: &DevelopSettings, original: &DevelopSettings, amount: f64) -> DevelopSettings {
+        self.apply_on_reporting(current, original, amount).0
+    }
+    /// [`Preset::apply_on`], also telling what fell back (settings that did not merge, masks that
+    /// did not parse), for an explicit apply to report once. Logs nothing itself.
+    pub fn apply_on_reporting(&self, current: &DevelopSettings, original: &DevelopSettings, amount: f64) -> (DevelopSettings, PresetFallbacks) {
+        let mut fallbacks = PresetFallbacks::default();
         if amount.is_nan() {
-            return current.clone();
+            return (current.clone(), fallbacks);
         }
         let amount = amount.max(0.0);
         let Some(masks) = self.settings.get("masks").and_then(Value::as_array).filter(|m| !m.is_empty()) else {
-            return compose_named(current, original, &self.settings, amount);
+            let (out, merge_failed) = compose_named(current, original, &self.settings, amount);
+            fallbacks.merge_failed = merge_failed;
+            return (out, fallbacks);
         };
         let mut rest = self.settings.clone();
         if let Some(o) = rest.as_object_mut() {
             o.remove("masks");
         }
-        let mut out = compose_named(current, original, &rest, amount);
+        let (mut out, merge_failed) = compose_named(current, original, &rest, amount);
+        fallbacks.merge_failed = merge_failed;
         if amount > 0.0 {
-            add_masks(&mut out, masks, amount);
+            fallbacks.masks_skipped = add_masks(&mut out, masks, amount);
         }
-        out
+        (out, fallbacks)
     }
 }
 
 /// The preset's masks, added to the photo's own (ones it already has are skipped), their effect
-/// scaled by the amount.
-fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) {
+/// scaled by the amount. Returns how many of the preset's masks did not parse and were skipped.
+fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
     // the masks by name, kept up to date: a preset of many masks compares each with its
     // namesakes only, not with every mask added before it
     let mut by_name: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
@@ -435,8 +502,12 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) {
     }
     let mut next_id = out.next_mask_id();
     let mut used: std::collections::HashSet<u32> = out.masks.iter().map(|q| q.id).collect();
+    let mut skipped = 0;
     for m in masks {
-        let Ok(mut m) = serde_json::from_value::<crate::Mask>(m.clone()) else { continue };
+        let Ok(mut m) = serde_json::from_value::<crate::Mask>(m.clone()) else {
+            skipped += 1;
+            continue;
+        };
         m.retain_interior_inversions();
         if by_name.get(&m.name).is_some_and(|ix| {
             ix.iter().any(|&i| {
@@ -456,6 +527,7 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) {
         by_name.entry(m.name.clone()).or_default().push(out.masks.len());
         out.masks.push(m);
     }
+    skipped
 }
 
 #[cfg(test)]
@@ -1059,6 +1131,59 @@ mod tests {
         };
         assert_eq!(p.apply_on(&current, &DevelopSettings::default(), 0.25).negative.measured, None);
         assert_eq!(p.apply_on(&current, &DevelopSettings::default(), 0.75).negative.measured, Some(m));
+    }
+
+    /// The border a measurement was made with goes with it: the photo's own at a low amount, the
+    /// preset's from half amount up, never a blend of the two.
+    #[test]
+    fn apply_on_takes_the_measurement_border_with_the_measurement() {
+        let m = crate::NegativeMeasurement { base: [0.6, 0.5, 0.4], black: [0.5; 3], white: [0.1; 3], balance: [1.0; 3] };
+        let mut current = DevelopSettings::default();
+        current.negative.measure_border = 0.08;
+        let p = Preset {
+            id: "p".into(),
+            name: "P".into(),
+            group: "G".into(),
+            settings: json!({"negative": {"enabled": true, "measured": m, "measure_border": 0.30}}),
+            favorite: false,
+            builtin: false,
+        };
+        for (t, border, measured) in [(0.0, 0.08, None), (0.25, 0.08, None), (0.75, 0.30, Some(m)), (1.0, 0.30, Some(m))] {
+            let out = p.apply_on(&current, &DevelopSettings::default(), t);
+            assert_eq!(out.negative.measure_border, border, "border at {t}");
+            assert_eq!(out.negative.measured, measured, "measurement at {t}");
+        }
+        // a preset measured at the default border leaves it out of its JSON: the photo's border doesn't stay with the
+        // preset's measurement
+        current.negative.measure_border = 0.30;
+        let p = Preset { settings: json!({"negative": {"enabled": true, "measured": m}}), ..p };
+        for (t, border, measured) in [(0.25, 0.30, None), (0.75, 0.08, Some(m)), (1.0, 0.08, Some(m))] {
+            let out = p.apply_on(&current, &DevelopSettings::default(), t);
+            assert_eq!(out.negative.measure_border, border, "default border at {t}");
+            assert_eq!(out.negative.measured, measured, "measurement at {t}");
+        }
+        // a cleared measurement keeps the photo's border, below half amount, above it and at 100 %
+        current.negative.measure_border = 0.30;
+        // (an empty measurement object, which reads as no measurement, clears it too)
+        for cleared in [json!(null), json!({})] {
+            let clear = Preset { settings: json!({"negative": {"measured": cleared}}), ..p.clone() };
+            for t in [0.25, 0.75, 1.0] {
+                let out = clear.apply_on(&current, &DevelopSettings::default(), t);
+                assert_eq!(out.negative.measure_border, 0.30, "cleared measurement {cleared} keeps the border at {t}");
+            }
+        }
+        // below half amount the original's measurement comes back with the border it was made with
+        let mut original = DevelopSettings::default();
+        original.negative.measured = Some(m);
+        original.negative.measure_border = 0.20;
+        let out = p.apply_on(&current, &original, 0.25);
+        assert_eq!((out.negative.measured, out.negative.measure_border), (Some(m), 0.20));
+        original.negative.measure_border = crate::DEFAULT_MEASURE_BORDER;
+        let out = p.apply_on(&current, &original, 0.25);
+        assert_eq!((out.negative.measured, out.negative.measure_border), (Some(m), crate::DEFAULT_MEASURE_BORDER));
+        let stated = Preset { settings: json!({"negative": {"measured": m, "measure_border": 0.30}}), ..p.clone() };
+        let out = stated.apply_on(&current, &original, 0.25);
+        assert_eq!(out.negative.measure_border, crate::DEFAULT_MEASURE_BORDER, "base measured at the default border");
     }
 
     /// Pixel repairs are the photo's own: a preset's are patched in, and one without them never

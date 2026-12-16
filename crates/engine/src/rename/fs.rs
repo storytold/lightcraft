@@ -280,6 +280,25 @@ pub(super) const LIST_FOLDER_AT: usize = 8;
 /// are probed one by one as before.
 const LIST_ENTRIES_AT_MOST: usize = crate::walk::MAX_ENTRIES;
 
+/// A move through a second path would update only one spelling's listing. Check both
+/// ends, even a destination no photo leaves. Keep only folders with one spelling.
+fn unaliased_folders(moves: &[(String, String)]) -> HashSet<&Path> {
+    let parents: HashSet<_> = moves.iter().flat_map(|(a, b)| [a, b]).filter_map(|p| Path::new(p).parent()).collect();
+    if parents.len() < 2 {
+        return parents;
+    }
+    let mut seen = HashMap::new();
+    for dir in parents {
+        let path = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let Some(id) = crate::relocate::file_id(path, None) else {
+            // An unidentified path could be an alias of any of the listed folders.
+            return HashSet::new();
+        };
+        seen.entry(id).and_modify(|path| *path = None).or_insert(Some(dir));
+    }
+    seen.into_values().flatten().collect()
+}
+
 /// `inner`, with the question "is this sidecar a file?" answered from one listing of each folder
 /// that many photos leave ([`LIST_FOLDER_AT`]) where the listing can vouch for a "no": the folder was
 /// listed whole, and its names are all ASCII (a file system may treat other names alike in other
@@ -299,6 +318,8 @@ impl<'a> ListedSources<'a> {
 
     /// As [`Self::new`], with at most `budget` directory entries listed over all folders.
     pub(super) fn with_budget(inner: &'a dyn MoveFs, moves: &[(String, String)], mut budget: usize) -> Self {
+        // No directory lookups for batches too small to use a listing.
+        let unaliased = std::cell::LazyCell::new(|| unaliased_folders(moves));
         let mut leaving: HashMap<&Path, usize> = HashMap::new();
         for (from, _) in moves {
             if let Some(dir) = Path::new(from).parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -307,7 +328,7 @@ impl<'a> ListedSources<'a> {
         }
         let mut folders = HashMap::new();
         for (dir, n) in leaving {
-            if n < LIST_FOLDER_AT {
+            if n < LIST_FOLDER_AT || !unaliased.contains(dir) {
                 continue;
             }
             let Some(names) = inner.list_dir(dir, budget) else { continue };

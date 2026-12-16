@@ -151,17 +151,20 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 // u64: the byte counts do not fit a 32-bit usize for large frames
 const MAX_ALPHA_BYTES: u64 = 2 << 30;
 
-pub(crate) fn cap_for(w: usize, h: usize) -> usize {
+fn cap_for(w: usize, h: usize) -> usize {
     let plane = (w as u64).saturating_mul(h as u64).saturating_mul(4).max(1);
     usize::try_from(MAX_ALPHA_BYTES / plane).unwrap_or(usize::MAX).max(1)
 }
 
-/// How many visible, nonempty masks to evaluate, in order, for this output.
-/// A zoom window shares its full output's limit, even when enlarged for blur reads.
-/// A separately fitted preview and export can have different output sizes and thus
-/// different limits (#5527). The rendered region must also fit the plane budget.
+/// How many visible, nonempty masks to evaluate, in order, for this output. The cap comes from
+/// the uncropped original source size (so a downscaled preview, a preview-level source, or a zoom
+/// window applies the same masks as a full-size export, #5527), and is tightened if an upscaled
+/// output or window would exceed the alpha-plane byte bound.
 pub fn max_masks(frame: &Frame, w: usize, h: usize) -> usize {
-    let full = frame.view.map_or(cap_for(w, h), |v| cap_for(v.full_w as usize, v.full_h as usize));
+    let (sw, sh) =
+        frame.native_size.filter(|&(nw, nh)| nw > 0 && nh > 0 && nw.max(nh) > frame.src_w.max(frame.src_h)).unwrap_or((frame.src_w, frame.src_h));
+    let source = cap_for(sw, sh);
+    let full = frame.view.map_or(source, |v| source.min(cap_for(v.full_w as usize, v.full_h as usize)));
     full.min(cap_for(w, h))
 }
 

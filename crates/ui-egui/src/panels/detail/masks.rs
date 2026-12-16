@@ -17,6 +17,9 @@ pub(super) enum RegionEdit {
     SetUp,
 }
 
+/// The side of a handle's square as drawn (its keyline outside it); the area that grabs it is wider.
+const HANDLE_SQUARE: f32 = 7.0;
+
 /// Handles of a box: (x, y) as fractions of its width and height, and the cursor they show.
 const REGION_HANDLES: [(f32, f32, egui::CursorIcon); 8] = [
     (0.0, 0.0, egui::CursorIcon::ResizeNwSe),
@@ -78,7 +81,7 @@ fn region_body_drag(
     }
     // (the release frame reports `dragged()` too, so the last position is taken before the stop)
     if body_resp.dragged() || body_resp.drag_ended() {
-        let pp = body_resp.interact_pointer_pos();
+        let pp = body_resp.drag_pos();
         let shown = ui.data(|d| d.get_temp::<(Point, lightcraft_geom::Rect)>(body_key));
         if let (Some(pp), Some((start, shown))) = (pp, shown) {
             let now = map.norm(pp);
@@ -212,7 +215,12 @@ struct Label {
 /// The box whose controls show: the one being dragged, else the one the pointer is in (the smallest, when boxes
 /// overlap), else the one it is near. The box whose controls show keeps them while the pointer is on one, even where
 /// it is also near another. A box the pointer is in wins over one it is only near, so a small box beside or inside a
-/// big one doesn't take the big one's controls from a pointer on the big one.
+/// big one doesn't take the big one's controls from a pointer on the big one. The one exception is a handle where it
+/// is drawn: a pointer on a handle's square (not the wider area that grabs it) gives that handle's box its controls,
+/// whichever box it lies in, so the outer half of a small box's handle can be reached from the big box around it, and
+/// a big box's corner that lies in a smaller box can be reached too (where squares overlap, the smaller box's wins).
+/// While a button is down the box keeps its controls wherever the pointer goes: a handle not drawn for a pass loses
+/// its press, and a quick pull leaves the box before the press has become a drag.
 fn hot_box(ui: &egui::Ui, boxes: &[(lightcraft_geom::Rect, Rect)], dragged: Option<usize>, pointer: Option<Pos2>, clip: Rect) -> Option<usize> {
     let key = egui::Id::unique("region-hot");
     // (the × and the strip between it and the box, so a × beside the box can be reached across the gap)
@@ -228,13 +236,19 @@ fn hot_box(ui: &egui::Ui, boxes: &[(lightcraft_geom::Rect, Rect)], dragged: Opti
         };
         Rect::from_min_max(pos2(left, button.top()), pos2(right, button.bottom())).contains(h) || handle_rects(rect).any(|r| r.contains(h))
     };
+    // a handle's square as drawn, its keyline included
+    let on_square = |i: usize, h: Pos2| {
+        handle_rects(boxes[i].1).any(|r| Rect::from_center_size(r.center(), vec2(HANDLE_SQUARE + 2.0, HANDLE_SQUARE + 2.0)).contains(h))
+    };
     let near = |i: usize, h: Pos2| boxes[i].1.expand(8.0).contains(h) || on_controls(i, h);
     let smallest = |of: &dyn Fn(usize) -> bool| (0..boxes.len()).filter(|&i| of(i)).min_by(|&a, &b| boxes[a].1.area().total_cmp(&boxes[b].1.area()));
     let shown: Option<usize> = ui.data(|d| d.get_temp(key));
-    let hot = dragged.or_else(|| {
+    let pressed = ui.input(|i| i.pointer.any_down());
+    let hot = dragged.or_else(|| shown.filter(|&i| pressed && i < boxes.len())).or_else(|| {
         let h = pointer?;
         shown
             .filter(|&i| i < boxes.len() && on_controls(i, h))
+            .or_else(|| smallest(&|i| on_square(i, h)))
             .or_else(|| smallest(&|i| boxes[i].1.contains(h)))
             .or_else(|| smallest(&|i| near(i, h)))
     });
@@ -366,11 +380,11 @@ pub(super) fn region_overlay(
                 if resp.hovered() || resp.dragged() {
                     ui.ctx().set_cursor_icon(*cursor);
                 }
-                let sq = Rect::from_center_size(c, vec2(7.0, 7.0));
+                let sq = Rect::from_center_size(c, vec2(HANDLE_SQUARE, HANDLE_SQUARE));
                 p.rect_filled(sq, 0.0, if resp.hovered() || resp.dragged() { Color32::from_rgb(120, 190, 255) } else { Color32::WHITE });
                 p.rect_stroke(sq, 0.0, Stroke::new(1.0, Color32::from_black_alpha(220)), StrokeKind::Outside);
                 if resp.dragged()
-                    && let Some(pp) = resp.interact_pointer_pos()
+                    && let Some(pp) = resp.drag_pos()
                 {
                     // move the dragged edge(s) to the pointer, never closer than 12 px to the opposite one
                     let mut n = rect;
@@ -1787,6 +1801,48 @@ mod region_drag_tests {
         assert_eq!(hot, [Some(0), Some(1)]);
     }
 
+    /// A small box inside a big one: coming from the big box, the pointer reaches the outer half of the small box's
+    /// corner handle, where the square is drawn, and the small box has the controls there.
+    #[test]
+    fn a_pointer_from_a_big_face_box_reaches_a_small_boxs_handle() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        let (big, small) = (Rect::from_min_max(pos2(80.0, 80.0), pos2(240.0, 240.0)), Rect::from_min_max(pos2(150.0, 150.0), pos2(166.0, 166.0)));
+        let boxes = [(norm, big), (norm, small)];
+        // on the big box, then just outside the small box's top-left corner, on that corner's square
+        let outside_corner = small.min - vec2(HANDLE_SQUARE / 2.0 - 1.0, HANDLE_SQUARE / 2.0 - 1.0);
+        assert!(big.contains(outside_corner) && !small.contains(outside_corner));
+        let mut hot = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            hot.push(hot_box(ui, &boxes, None, Some(pos2(120.0, 120.0)), clip));
+            hot.push(hot_box(ui, &boxes, None, Some(outside_corner), clip));
+        });
+        output.textures_delta.clear();
+        assert_eq!(hot, [Some(0), Some(1)]);
+    }
+
+    /// A small box over a big box's corner: on the small box, the small box has the controls; on the big box's corner
+    /// square there, the big box has them, and off it again the small box.
+    #[test]
+    fn a_big_face_boxs_corner_inside_a_small_box_can_be_reached() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        let (big, small) = (Rect::from_min_max(pos2(80.0, 80.0), pos2(240.0, 240.0)), Rect::from_min_max(pos2(220.0, 220.0), pos2(280.0, 280.0)));
+        let boxes = [(norm, big), (norm, small)];
+        let corner = big.max - vec2(1.0, 1.0);
+        assert!(small.contains(corner));
+        let mut hot = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            for at in [pos2(260.0, 260.0), corner, pos2(260.0, 260.0)] {
+                hot.push(hot_box(ui, &boxes, None, Some(at), clip));
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(hot, [Some(1), Some(0), Some(1)]);
+    }
+
     /// A small box inside a bigger one keeps its controls while the pointer crosses the gap between it and its ×.
     #[test]
     fn a_small_face_box_keeps_its_controls_on_the_way_to_its_remove_button() {
@@ -2009,6 +2065,41 @@ mod region_drag_tests {
             frame(&[]);
             assert!(ctx.data(|d| d.get_temp::<Drag>(egui::Id::unique("region-drag"))).is_none(), "the stale drag at {index} is dropped");
         }
+    }
+
+    /// egui drops its own drag when another button comes up (a stray secondary click) or the pointer is reported gone
+    /// for a moment, with the primary button still held: a dragged corner and a dragged body both follow the pointer to
+    /// where the drag is let go all the same. So does one nothing interrupts, whose first move already leaves the box.
+    #[test]
+    fn a_face_box_drag_goes_on_when_egui_drops_its_own() {
+        let button = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        let (primary, secondary) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+        let mut failed = Vec::new();
+        // the box is at 80..160 px on screen: its bottom-right corner, then its body
+        for start in [pos2(160.0, 160.0), pos2(120.0, 120.0)] {
+            let at = |by: f32| start + vec2(by, by);
+            let click = vec![button(at(20.0), secondary, true), button(at(20.0), secondary, false)];
+            for (what, interruption) in [("nothing", vec![]), ("secondary click", click), ("pointer gone", vec![egui::Event::PointerGone])] {
+                let (_, mut frame) = loupe(vec![lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 }]);
+                frame(&[egui::Event::PointerMoved(start)]);
+                frame(&[]);
+                frame(&[button(start, primary, true)]);
+                frame(&[egui::Event::PointerMoved(at(10.0))]);
+                frame(&[egui::Event::PointerMoved(at(20.0))]);
+                for event in interruption {
+                    frame(&[event]);
+                }
+                frame(&[egui::Event::PointerMoved(at(50.0))]);
+                frame(&[egui::Event::PointerMoved(at(80.0))]);
+                let edits = [frame(&[button(at(80.0), primary, false)]), frame(&[]), frame(&[])];
+                let moved = edits.into_iter().flatten().find_map(|e| if let RegionEdit::Resize(0, r) = e { Some(r) } else { None });
+                // 80 px on the 400 px photo
+                if !moved.is_some_and(|r| (r.x1 - 0.6).abs() < 0.02 && (r.y1 - 0.6).abs() < 0.02) {
+                    failed.push((what, start, moved));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     /// Dragging the body of a face box (not a handle) moves the whole box by the drag, keeps its

@@ -49,6 +49,101 @@ fn click(h: &mut Headless, id: &str) {
     assert_eq!(r["ok"], true, "{id}: {r}");
 }
 
+#[test]
+fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibility() {
+    // Use a file that fits at native size, so both renders start from the same decoded pixels.
+    let library = SyntheticLibrary::with_dimensions("mask-effects-eye", 1, [384, 256]);
+    let mut h = detail_with_app(library.app(), "panel.masking");
+    h.app.renderer.keep_pixels = true;
+    h.view.ctx.enable_accesskit();
+    let cmd = "view.maskEffects";
+    assert!(h.app.run(cmd, json!({})).is_err(), "empty list has no effect to hide");
+    exec(&mut h, "develop.set", json!({"values": {"light.exposure": 1.0}}));
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    let first = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.visible", json!({"id": first}));
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": -2}}));
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    let render = |h: &mut Headless| {
+        assert!(h.settle(SETTLE));
+        h.app.renderer.textures[&crate::render::Slot::Main].pixels.clone().unwrap()
+    };
+    let light = |image: &egui::ColorImage| image.pixels.iter().map(|p| u64::from(p.g())).sum::<u64>();
+    let edited = render(&mut h);
+    let before = develop(&h);
+    let undo = h.app.session.undo.len();
+    assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label() == Some("Show mask adjustments")));
+    click(&mut h, "icon:maskEffects");
+    assert!(light(&render(&mut h)) > light(&edited));
+    assert_eq!(develop(&h), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert!(h.app.run(cmd, json!({"show": "off"})).is_err());
+    assert!(h.app.mask_effects_hidden());
+    assert_eq!(exec(&mut h, cmd, json!({"show": true}))["show"], true);
+    let restored = render(&mut h);
+    assert_eq!(light(&restored), light(&edited));
+    assert!(restored == edited, "showing adjustments must restore every channel of every pixel");
+    assert_eq!(develop(&h), before);
+
+    exec(&mut h, "view.maskOverlayAll", json!({}));
+    exec(&mut h, cmd, json!({}));
+    assert!(matches!(crate::panels::detail::view_overlay(&h.app, &before), lightcraft_pipeline::Overlay::None));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": -1}}));
+    assert!(!h.app.mask_effects_hidden(), "a new edit must be visible");
+    assert!(h.app.ui.mask_overlay_all, "the preview keeps overlay preferences");
+}
+
+fn hidden_mask_preview() -> Headless {
+    let mut h = detail("panel.masking");
+    h.app.run("mask.add", json!({"kind":"linear"})).unwrap();
+    h.app.run("view.maskEffects", json!({"show":false})).unwrap();
+    assert!(h.app.mask_effects_hidden());
+    h
+}
+
+#[test]
+fn mask_effects_preview_ends_when_the_panel_reopens_between_frames() {
+    let mut h = hidden_mask_preview();
+    h.app.run("panel.close", json!({})).unwrap();
+    h.app.run("panel.masking", json!({})).unwrap();
+    assert_eq!(h.app.ui.right, RightPanel::Masking);
+    assert!(!h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_preview_ends_when_switching_photos_and_back_between_frames() {
+    let mut h = hidden_mask_preview();
+    let original = h.app.session.active().unwrap();
+    let other = h.app.session.visible_cloned().into_iter().find(|&id| id != original).unwrap();
+    for id in [other, original] {
+        h.app.run("library.select", json!({"ids":[id]})).unwrap();
+    }
+    assert!(!h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_preview_survives_an_unrelated_ui_change() {
+    let mut h = hidden_mask_preview();
+    let response = h.request("ui.set", json!({"histogram":false}), T);
+    assert_eq!(response["ok"], true, "{response}");
+    assert!(h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_eye_is_disabled_outside_detail() {
+    let mut h = detail("panel.masking");
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.compare", json!({})).unwrap();
+    h.app.run("mask.add", json!({"kind":"linear"})).unwrap();
+    h.settle(SETTLE);
+    assert!(!develop(&h).masks.is_empty());
+    assert!(h.app.run("view.maskEffects", json!({})).is_err());
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let (_, eye) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Show mask adjustments")).unwrap();
+    assert!(eye.is_disabled());
+}
+
 fn brush_at(h: &mut Headless, x: f64, y: f64) {
     pointer(h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "up", "x": x, "y": y}]));
 }
@@ -1798,6 +1893,67 @@ fn second_window_shows_the_active_photo() {
     exec(&mut h, "view.secondWindow", json!({}));
     assert!(!h.app.ui.second_window);
     h.settle(SETTLE);
+}
+
+#[test]
+fn second_window_previews_thumbnails_and_locks_a_reference_without_reselecting() {
+    let library = SyntheticLibrary::with_photos("second-follow", 12);
+    let mut h = Headless::new(library.app(), [1600.0, 960.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    exec(&mut h, "view.photoGrid", json!({}));
+    let ids = h.app.session.visible_cloned();
+    let active = ids[0];
+    exec(&mut h, "library.select", json!({"ids":[active]}));
+    exec(&mut h, "view.secondWindow", json!({"show":true}));
+    h.settle(SETTLE);
+    let click = |h: &mut Headless, mode: &str| {
+        let r = h.request("ui.clickWidget", json!({"id":format!("button:secondFollow-{mode}")}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    };
+    let shown = |h: &Headless| h.app.renderer.textures.get(&crate::render::Slot::Second).map(|t| t.photo);
+    let hover = |h: &mut Headless, prefix: &str| {
+        let (id, name) = ids
+            .iter()
+            .skip(1)
+            .rev()
+            .find_map(|&id| {
+                let name = format!("{prefix}:{}", id.0);
+                // The embedded viewport can cover a cell inside the main window.
+                let rect = crate::control::widget_rect(&h.app, &name)?;
+                let hit = crate::control::widget_hit(&h.app, &name);
+                crate::control::widget_target_visible(&h.view.ctx, hit, rect.center()).then_some((id, name))
+            })
+            .unwrap();
+        let r = h.request("ui.hoverWidget", json!({"id": name}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(h.app.session.active(), Some(active));
+        assert_eq!(shown(h), Some(id));
+        let state = h.request("ui.inspect", json!({}), T);
+        assert_eq!(state["result"]["secondWindow"]["id"], id.0);
+    };
+    click(&mut h, "live");
+    hover(&mut h, "thumb");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+    let r = h.request("ui.set", json!({"view":"detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    hover(&mut h, "film");
+    click(&mut h, "locked");
+    exec(&mut h, "library.select", json!({"ids":[ids[1]]}));
+    h.settle(SETTLE);
+    assert_eq!(shown(&h), Some(active));
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Image && n.label().is_some_and(|s| s.starts_with("Locked photo"))));
+    exec(&mut h, "view.secondWindow", json!({"mode":"locked","id":ids[2]}));
+    assert!(h.app.run("view.secondWindow", json!({"mode":"locked","id":0})).is_err());
+    h.settle(SETTLE);
+    assert_eq!(shown(&h), Some(ids[2]));
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    click(&mut h, "normal");
+    h.settle(SETTLE);
+    assert_eq!(shown(&h), Some(ids[1]));
 }
 
 /// Frame time of the photo grid on a 100k-photo library (ignored:
