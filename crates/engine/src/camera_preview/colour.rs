@@ -1,7 +1,7 @@
 use super::look_fit::{fit_dng_tone, fit_preview, look_proxies};
 use super::mono::{fit_dark_tone, monochrome_look};
 use super::proxy::LensGeometry;
-use super::tone::limit_elasticity;
+use super::tone::{ELASTICITY_BLACK, MAX_TONE_ELASTICITY, limit_elasticity};
 use super::{CameraLook, CameraTone, CameraTransform, ColorData, D50, D65, Mat3, ProfileLook, REC2020, RawFormat, RawImage, ToneCurve, Xy, bradford};
 use lightcraft_raw::profile::ToneCurveEval;
 
@@ -181,10 +181,70 @@ pub(crate) fn correspondence_correction(raw: &RawImage, bytes: &[u8]) -> Option<
 /// `look.tone` held to the same segment elasticity the fits use ([`limit_elasticity`]), chroma kept: a curve
 /// below that bound (a look assembled elsewhere, a pooled curve, a synthetic one) passes unchanged, since the
 /// bound is met. With no pairs to weigh a window that reaches either end against leaving that end free, the pinned
-/// window is kept; when it can't be brought under the bound the curve is kept as it is.
+/// window is kept; when that window cannot bring a segment under the bound, the segment is spread over a wider
+/// window between its unchanged ends ([`spread_steep_segments`]) instead of reaching the render as a step.
 fn smoothed_tone(tone: &CameraTone) -> CameraTone {
-    let Some(knots) = limit_elasticity(*tone.knots(), &[]) else { return *tone };
-    CameraTone::new(knots).and_then(|smoothed| smoothed.with_chroma(*tone.chroma())).unwrap_or(*tone)
+    let smoothed = limit_elasticity(*tone.knots(), &[]).and_then(CameraTone::new).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(*tone);
+    let steep = smoothed.knots().windows(2).any(|w| {
+        let du = f64::from(w[1][0]).ln() - f64::from(w[0][0]).ln();
+        du > 0.0 && (f64::from(w[1][1]) + ELASTICITY_BLACK).ln() - (f64::from(w[0][1]) + ELASTICITY_BLACK).ln() > MAX_TONE_ELASTICITY * du
+    });
+    if !steep {
+        return smoothed;
+    }
+    let spread = spread_steep_segments(*smoothed.knots());
+    CameraTone::new(spread).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(smoothed)
+}
+
+/// Spread each segment still steeper than [`MAX_TONE_ELASTICITY`] over a window widened until its average
+/// elasticity is under the bound, redistributing the window's log outputs evenly in log input between its
+/// unchanged ends. Monotonicity is kept: a window's ends do not move and its outputs rise between them.
+fn spread_steep_segments(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
+    let u: [f64; 32] = std::array::from_fn(|i| f64::from(knots[i][0]).ln());
+    let mut v: [f64; 32] = std::array::from_fn(|i| (f64::from(knots[i][1]) + ELASTICITY_BLACK).ln());
+    if u.iter().chain(v.iter()).any(|x| !x.is_finite()) {
+        return knots;
+    }
+    for _ in 0..32 {
+        let mut worst = None;
+        let mut worst_elasticity = MAX_TONE_ELASTICITY;
+        for i in 0..31 {
+            let du = u[i + 1] - u[i];
+            if du <= 0.0 {
+                continue;
+            }
+            let elasticity = (v[i + 1] - v[i]) / du;
+            if elasticity > worst_elasticity {
+                worst_elasticity = elasticity;
+                worst = Some(i);
+            }
+        }
+        let Some(i) = worst else { break };
+        let (mut lo, mut hi) = (i, i + 1);
+        while (v[hi] - v[lo]) / (u[hi] - u[lo]) > MAX_TONE_ELASTICITY && (lo > 0 || hi < 31) {
+            if lo > 0 {
+                lo = lo.saturating_sub(1);
+            }
+            if hi < 31 && (v[hi] - v[lo]) / (u[hi] - u[lo]) > MAX_TONE_ELASTICITY {
+                hi += 1;
+            }
+        }
+        let (ulo, uhi, vlo, vhi) = (u[lo], u[hi], v[lo], v[hi]);
+        if uhi <= ulo {
+            break;
+        }
+        for k in lo..=hi {
+            v[k] = vlo + (vhi - vlo) * (u[k] - ulo) / (uhi - ulo);
+        }
+    }
+    let mut out = knots;
+    let mut previous = 0.0f32;
+    for i in 0..32 {
+        let y = ((v[i].exp() - ELASTICITY_BLACK) as f32).max(previous).max(0.0);
+        out[i][1] = y;
+        previous = y;
+    }
+    out
 }
 
 /// `look` with [`smoothed_tone`] as its tone curve.
@@ -316,7 +376,7 @@ fn dng_tone_curve(tone: &CameraTone) -> Option<ToneCurve> {
         let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
         [x, tone.apply(x).min(0.9995)]
     });
-    let resampled = CameraTone::new(resampled).map(|t| smoothed_tone(&t)).unwrap_or(*tone);
+    let resampled = CameraTone::new(resampled).map(|t| smoothed_tone(&t)).unwrap_or_else(|| smoothed_tone(tone));
     let samples = (0..=N).map(|i| {
         let x = 2f32.powf(-12.0 + 12.0 * i as f32 / N as f32);
         [x, resampled.apply(x).min(1.0)]
