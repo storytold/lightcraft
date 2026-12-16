@@ -50,6 +50,32 @@ fn navigation_key() -> egui::Id {
     egui::Id::unique("lc-focus-walk-key")
 }
 
+/// A shortcut can move to a particular control from outside its panel, even from no focus at all.
+pub(crate) fn reveal_requested(ctx: &egui::Context, target: egui::Id) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(navigation_key().with("requested"), (target, pass));
+        d.insert_temp(tab_key(), pass);
+    });
+    ctx.request_repaint();
+}
+
+/// An arena slider has a real focus stop, but its egui response belongs to the whole dock.
+/// Use the track's unclipped bounds from this pass while its scroll area is still open.
+fn requested_track(ui: &egui::Ui, target: egui::Id) -> Option<egui::Rect> {
+    let ctx = ui.ctx();
+    let (id, pass) = ctx.data(|d| d.get_temp::<(egui::Id, u64)>(navigation_key().with("requested")))?;
+    if id != target || ctx.cumulative_pass_nr() > pass.saturating_add(3) {
+        return None;
+    }
+    let layer = ui.layer_id();
+    ctx.data_mut(|d| {
+        let reg = d.get_temp_mut_or_default::<crate::widgets::Registry>(egui::Id::unique("lc-registry"));
+        let (name, _) = reg.hits.iter().find(|(name, hit)| hit.id == id && hit.layer_id == layer && name.starts_with("slider:"))?;
+        reg.rects.iter().find(|(key, _)| key == name).map(|(_, rect)| *rect)
+    })
+}
+
 fn tab_key() -> egui::Id {
     egui::Id::unique("lc-focus-tab-key")
 }
@@ -84,7 +110,20 @@ pub(crate) fn reveal_focus(ui: &mut egui::Ui, key: egui::Id) {
     let before = ui.data_mut(|d| d.get_temp::<Option<(egui::Id, egui::Id, egui::Id)>>(key)).flatten();
     ui.data_mut(|d| d.insert_temp(key, now));
     let Some(rec) = focused else { return };
-    if now.map(|n| n.0) == before.map(|b| b.0) || !walked(&ctx) || ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
+    if ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
+        return;
+    }
+    if let Some(rect) = requested_track(ui, rec.stop.id)
+        && ui.min_rect().expand(1.0).contains_rect(rect)
+    {
+        ctx.data_mut(|d| d.remove::<(egui::Id, u64)>(navigation_key().with("requested")));
+        if !ui.clip_rect().contains_rect(rect) {
+            ui.scroll_to_rect(rect, None);
+            ctx.request_discard("the requested slider is outside the visible panel");
+        }
+        return;
+    }
+    if now.map(|n| n.0) == before.map(|b| b.0) || !walked(&ctx) {
         return;
     }
     // Only a walk inside this area is followed: the stop before was drawn here too. A focus that appears from nowhere
