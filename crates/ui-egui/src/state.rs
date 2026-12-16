@@ -699,6 +699,8 @@ pub struct UiState {
     /// Compare view: (select, candidate) photo ids.
     #[serde(skip)]
     pub compare: Option<(u64, u64)>,
+    /// Keep the Select above the Candidate across Compare sessions.
+    pub compare_top_bottom: bool,
     /// Reference view: the reference photo.
     #[serde(skip)]
     pub reference: Option<u64>,
@@ -1039,6 +1041,7 @@ impl Default for UiState {
             local_roots: Vec::new(),
             local_browse_root: None,
             compare: None,
+            compare_top_bottom: false,
             reference: None,
             toast: None,
             kept_wb_toast: None,

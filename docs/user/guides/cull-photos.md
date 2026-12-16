@@ -30,7 +30,9 @@ Rating, flag and label changes apply to every selected photo, and you can undo t
 
 ## Compare photos
 
-Choose **View** > **Compare** to see two photos side by side with synced zoom and pan, or **View** > **Survey** to see the selected photos tiled. The keys above then apply to the active photo only.
+Choose **View** > **Compare** to see two photos with synced zoom and pan. For wide photos, choose **View** > **Compare Options** > **Compare Top and Bottom** to place the Select above the Candidate. Choose it again to return to side by side. You can also switch layouts by right-clicking either photo.
+
+Choose **View** > **Survey** to see the selected photos tiled. In both views, the keys above apply to the active photo only.
 
 ## Good to know
 

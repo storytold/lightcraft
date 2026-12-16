@@ -817,6 +817,14 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"reference": id}))
         }
         "compare.swap" => crate::panels::compare::swap(app),
+        "compare.topBottom" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.compare_top_bottom);
+            if app.ui.compare_top_bottom != on {
+                app.ui.compare_top_bottom = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Compare Top and Bottom" } else { "Compare Side by Side" }));
+            }
+            json!({"on": on})
+        }),
         "compare.set" => {
             let Some(id) = p.get("id").and_then(Value::as_u64) else { return Some(Err("compare.set needs `id`".into())) };
             crate::panels::compare::set_photo(app, lightcraft_catalog::PhotoId(id), p.get("side").and_then(Value::as_str))
