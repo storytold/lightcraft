@@ -374,7 +374,7 @@ impl LightcraftApp {
                 i18n::tr_format!("Measured {count} frame{} as a roll.", i18n::plural_s(measured), count = measured)
             } else {
                 i18n::tr_format!(
-                    "Measured {count} frame{} as a roll. {skipped} had no pixels to measure.",
+                    "Measured {count} frame{} as a roll. {skipped} could not be measured.",
                     i18n::plural_s(measured),
                     count = measured,
                     skipped = skipped
