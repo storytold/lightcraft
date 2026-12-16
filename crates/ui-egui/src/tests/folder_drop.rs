@@ -318,8 +318,9 @@ fn virtual_copies_of_one_file_count_once() {
     assert_eq!(text.as_deref(), Some("Move 1 file to “home”"));
 }
 
-/// What the question asked after the photos `pick` chooses are dropped on `home` says it moves.
-fn question_over_home(tag: &str, extra_copies: usize, pick: impl Fn(&Headless) -> Vec<u64>) -> String {
+/// What the question asked after the photos `pick` chooses are dropped on `home` says it moves, and the toast
+/// once it is answered with Move.
+fn question_over_home(tag: &str, extra_copies: usize, pick: impl Fn(&Headless) -> Vec<u64>) -> (String, String) {
     use lightcraft_catalog::{Op, Photo, Source};
     let (root, trip, home) = folders(tag);
     let mut h = app(&[(trip.join("beach.png"), false), (home.join("garden.png"), false)]);
@@ -340,19 +341,24 @@ fn question_over_home(tag: &str, extra_copies: usize, pick: impl Fn(&Headless) -
     h.step();
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::MovePhotos { .. })), "{:?}", h.app.ui.dialog);
     let text = h.painted_text().into_iter().find(|t| t.starts_with("Move ") && t.ends_with('?')).unwrap_or_default();
+    click(&mut h, "button:dialogOk");
+    let told = toast(&h);
     let _ = std::fs::remove_dir_all(&root);
-    text
+    (text, told)
 }
 
 #[test]
 fn the_question_counts_virtual_copies_of_one_file_once_like_the_label() {
-    let text = question_over_home("q-copies", 1, |h| h.app.session.catalog.photos().filter(|p| p.file_name == "beach.png").map(|p| p.id.0).collect());
+    let (text, told) =
+        question_over_home("q-copies", 1, |h| h.app.session.catalog.photos().filter(|p| p.file_name == "beach.png").map(|p| p.id.0).collect());
     assert_eq!(text, "Move 1 file to “home”?");
+    // and the toast after it counts the same file once, not the master and its copy
+    assert!(told.starts_with("Moved 1 file to “home”."), "{told}");
 }
 
 #[test]
 fn the_question_leaves_out_a_photo_already_in_the_folder_like_the_label() {
-    let text = question_over_home("q-count", 0, |h| vec![id_of(h, "garden.png"), id_of(h, "beach.png")]);
+    let (text, _) = question_over_home("q-count", 0, |h| vec![id_of(h, "garden.png"), id_of(h, "beach.png")]);
     assert_eq!(text, "Move 1 file to “home”?");
 }
 
