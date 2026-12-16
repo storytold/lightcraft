@@ -39,6 +39,8 @@ pub use params::{
 };
 #[cfg(test)]
 use place::Placer;
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(crate) use place::fold_key;
 pub use place::{
     Disk, OriginalCheck, OriginalCopier, SharedOriginalCopier, clean_album_name, clean_subfolder, copy_original, expand_subfolder, write_file,
     write_file_durable, write_file_new,
@@ -47,6 +49,7 @@ pub use prepare::{
     AfterExport, Destination, DngCompression, Exported, PreparedExport, Ran, SUBFOLDER_ALBUM_NAME_EMPTY_PART, SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
     SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS, SUBFOLDER_ALBUM_WARNINGS, SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER,
     SUBFOLDER_NO_ALBUM_TO_ORIGINALS, export_batch, export_photo, output_size, prepare_batch, prepare_export, subfolder_album_warning,
+    subfolder_album_warning_for,
 };
 #[cfg(test)]
 use prepare::{render_weight, too_big_for_memory};
@@ -79,10 +82,10 @@ pub struct ExportOptions {
     pub start_number: u32,
     /// A specific folder for the whole batch, or each photo's own folder.
     pub destination_mode: DestinationMode,
-    /// Created inside the destination folder (empty = none). Supports `{album}`, `{date}`
-    /// (YYYYMMDD) and `{hour}` (HHMM, both in local time) variables, expanded during batch preparation
-    /// once per batch using the active album view (or empty outside an album view). Presets store
-    /// the raw template.
+    /// Relative folder template, stored as typed in presets. Rename tokens expand for each photo.
+    /// `{date:FORMAT}` uses its capture date (or import date). Bare `{date}` and `{hour}` use the
+    /// batch's local export time (YYYYMMDD and HHMM). `{album}` is empty outside an album view.
+    /// Empty levels are skipped and unknown tokens stay literal.
     pub subfolder: String,
     /// When a file of the same name exists in the destination folder.
     pub conflict: Conflict,

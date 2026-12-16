@@ -10,6 +10,112 @@ fn test_image() -> Rgba8 {
     img
 }
 
+#[test]
+fn export_subfolders_keep_literal_components_and_sanitize_expanded_values() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "Client/Proof".into();
+    let literal = ExportOptions::from_json(&json!({"subfolder": ".archive/{draft}"}));
+    assert_eq!(literal.subfolder_for(&photo, 1, None, None), ".archive/{draft}");
+
+    let mixed = ExportOptions::from_json(&json!({"subfolder": ".archive/{draft}/{TITLE}/{N:02}"}));
+    assert_eq!(mixed.subfolder_for(&photo, 7, None, None), ".archive/{draft}/Client-Proof/07");
+
+    let date = ExportOptions::from_json(&json!({"subfolder": "Exports/{date:%Y/%m}/{N:02}"}));
+    assert_eq!(date.subfolder_for(&photo, 7, None, None), "Exports/2026-01/07");
+
+    let braces = ExportOptions::from_json(&json!({"subfolder": "{date:%Y{Q}}/{DATE:%m{M}}"}));
+    assert_eq!(braces.subfolder_for(&photo, 1, None, None), "2026{Q}/01{M}");
+    let nested = ExportOptions::from_json(&json!({"subfolder": "{date:%Y{{Q}}}"}));
+    assert_eq!(nested.subfolder_for(&photo, 1, None, None), "2026{{Q}}");
+
+    let unclosed = ExportOptions::from_json(&json!({"subfolder": ".archive{draft/{date:%Y}"}));
+    assert_eq!(unclosed.subfolder_for(&photo, 1, None, None), ".archive{draft/2026");
+
+    let adjacent = ExportOptions::from_json(&json!({"subfolder": ".archive{draft{date:%Y}"}));
+    assert_eq!(adjacent.subfolder_for(&photo, 1, None, None), ".archive{draft2026");
+}
+
+#[test]
+fn export_subfolder_literal_text_keeps_its_folder_rules_beside_tokens() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "A:B".into();
+    let o = ExportOptions::from_json(&json!({"subfolder": "Client: {album}*/{title}"}));
+    assert_eq!(o.subfolder_for(&photo, 1, Some("Vacation"), None), "Client_ Vacation*/A-B");
+}
+
+#[test]
+fn export_subfolder_metadata_makes_portable_levels() {
+    let mut photo = crate::rename::sample_photo();
+    let o = ExportOptions::from_json(&json!({"subfolder": ".archive/{title}/Proofs"}));
+    for (title, expected) in
+        [("CON", "CON_"), ("con.notes", "con_.notes"), ("LPT¹", "LPT¹_"), (".hidden", "hidden"), (" Trip. ", "Trip"), ("...and then", "and then")]
+    {
+        photo.meta.title = title.into();
+        assert_eq!(o.subfolder_for(&photo, 1, None, None), format!(".archive/{expected}/Proofs"));
+    }
+    photo.meta.title = ".proofs".into();
+    let literal = ExportOptions::from_json(&json!({"subfolder": ".archive-{date:%Y}/{title}"}));
+    assert_eq!(literal.subfolder_for(&photo, 1, None, None), ".archive-2026/proofs");
+    photo.meta.title = "ON".into();
+    let combined = ExportOptions::from_json(&json!({"subfolder": "C{title}.notes"}));
+    assert_eq!(combined.subfolder_for(&photo, 1, None, None), "CON_.notes");
+    photo.meta.title = "..".into();
+    assert_eq!(o.subfolder_for(&photo, 1, None, None), ".archive/Proofs");
+}
+
+#[test]
+fn export_subfolder_limits_the_whole_level_at_a_character_boundary() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "é".repeat(100);
+    let o = ExportOptions::from_json(&json!({"subfolder": "AB{title}{title}/Next"}));
+    let folder = o.subfolder_for(&photo, 1, None, None);
+    let first = folder.strip_suffix("/Next").unwrap();
+    assert!(first.len() <= 255 && first.len() + 'é'.len_utf8() > 255);
+    assert!(format!("AB{0}{0}", photo.meta.title).starts_with(first));
+    photo.meta.title = format!("aux.{}", "a".repeat(300));
+    let device = ExportOptions::from_json(&json!({"subfolder": "{title}"})).subfolder_for(&photo, 1, None, None);
+    assert!(device.starts_with("aux_.") && device.len() <= 255);
+    photo.meta.title = format!("{}.next", "a".repeat(254));
+    let truncated = ExportOptions::from_json(&json!({"subfolder": "{title}/Next"})).subfolder_for(&photo, 1, None, None);
+    let first = truncated.strip_suffix("/Next").unwrap();
+    assert!(first.len() <= 255 && !first.ends_with('.'));
+}
+
+#[test]
+fn export_subfolder_distinguishes_export_clock_and_photo_date() {
+    let photo = crate::rename::sample_photo();
+    let now = chrono::NaiveDate::from_ymd_opt(2027, 12, 31).unwrap().and_hms_opt(23, 59, 59);
+    let o = ExportOptions::from_json(&json!({"subfolder": "{date}_{hour}/{date:%Y%m%d}"}));
+    assert_eq!(o.subfolder_for(&photo, 1, None, now), "20271231_2359/20260114");
+    let broken = ExportOptions::from_json(&json!({"subfolder": "{date:%Y/{title}"}));
+    assert_eq!(broken.subfolder_for(&photo, 1, None, now), "{date_%Y/Harbour");
+}
+
+#[test]
+fn export_subfolder_expansion_shares_one_byte_budget_across_levels() {
+    let mut photo = crate::rename::sample_photo();
+    let budget = craft_naming::MAX_EXPANDED_BYTES;
+    photo.meta.title = "é".repeat(60);
+    let level = photo.meta.title.repeat(2);
+    let repeats = budget / (level.len() + 1) + 2;
+    let options = ExportOptions::from_json(&json!({"subfolder": "start/".to_owned() + &"{title}{title}/".repeat(repeats) + "tail"}));
+    let folder = options.subfolder_for(&photo, 1, None, None);
+    assert!(folder.starts_with(&format!("start/{level}/")));
+    assert!(folder.len() <= budget && folder.len() + 'é'.len_utf8() >= budget);
+    assert!(folder.split('/').skip(1).all(|part| level.starts_with(part)));
+    assert!(!folder.contains("tail"));
+}
+
+#[test]
+fn export_subfolder_creator_token_uses_the_creator_override() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.creator = "Catalog Ann".into();
+    let plain = ExportOptions::from_json(&json!({"subfolder": "{creator}/{date:%Y}"}));
+    assert_eq!(plain.subfolder_for(&photo, 1, None, None), "Catalog Ann/2026");
+    let over = ExportOptions { rights: Some(Box::new(RightsOverride { creator: Some("Studio|X".into()), ..Default::default() })), ..plain };
+    assert_eq!(over.subfolder_for(&photo, 1, None, None), "Studio-X/2026");
+}
+
 /// Issue #1670: removing a redundant alpha channel preserves samples and metadata.
 #[test]
 fn opaque_eight_bit_exports_are_rgb() {
@@ -1931,6 +2037,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         height: 1,
         sidecars: vec![("xmp", bytes.to_vec())],
         gpu_fallback: None,
+        location_removed: None,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -1960,7 +2067,15 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
 #[test]
 fn the_conflict_policy_still_applies_to_files_already_on_disk() {
     let guard = crate::originals::OriginalGuard::default();
-    let exported = || Exported { file_name: "a.jpg".into(), bytes: b"new".to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+    let exported = || Exported {
+        file_name: "a.jpg".into(),
+        bytes: b"new".to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: Vec::new(),
+        gpu_fallback: None,
+        location_removed: None,
+    };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
         let to = Destination { dir: "out".into(), exact: None };
@@ -1998,7 +2113,15 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
     let same_file = |a: &str, b: &str| same(a, b) && exists(a);
     let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file }, false);
     for (i, (name, bytes)) in batch.iter().enumerate() {
-        let e = Exported { file_name: name.to_string(), bytes: bytes.to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+        let e = Exported {
+            file_name: name.to_string(),
+            bytes: bytes.to_vec(),
+            width: 1,
+            height: 1,
+            sidecars: Vec::new(),
+            gpu_fallback: None,
+            location_removed: None,
+        };
         placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
     }
     let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
@@ -2123,7 +2246,15 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
         let mut write = crate::export::write_file;
         let mut placer = Placer::new(&o, &to, &mut write, Disk::native(), false);
         for (i, (name, bytes)) in [(first, b"one"), (second, b"two")].into_iter().enumerate() {
-            let e = Exported { file_name: name.into(), bytes: bytes.to_vec(), width: 1, height: 1, sidecars: Vec::new(), gpu_fallback: None };
+            let e = Exported {
+                file_name: name.into(),
+                bytes: bytes.to_vec(),
+                width: 1,
+                height: 1,
+                sidecars: Vec::new(),
+                gpu_fallback: None,
+                location_removed: None,
+            };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
         }
         assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);

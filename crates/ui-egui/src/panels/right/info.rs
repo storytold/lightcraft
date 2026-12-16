@@ -171,20 +171,31 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             // inside a private saved location: no map (and so no tiles of the place fetched) until asked
             // (the approval is for this photo in this location: in another one it asks again, also in a
             // different place that reuses a deleted location's id)
-            let private = app.session.map.locations.private_at(gps).map(|l| ((l.id, l.lat.to_bits(), l.lon.to_bits()), l.name.clone()));
+            // (else, while the saved locations are incomplete, the same for any place: one left out may be private)
+            // (both at once: one Show Map approves both)
+            let private = app
+                .session
+                .map
+                .locations
+                .private_at(gps)
+                .map(|l| ((id.0, l.id, l.lat.to_bits(), l.lon.to_bits()), l.name.clone()))
+                .filter(|(key, _)| !app.ui.map.private_shown.contains(key))
+                .map(|(key, name)| (key, crate::i18n::tr_format!("In private location “{name}”", name = name)));
+            let ask = crate::panels::map::tile_gate(app, &app.ui.map, private);
             ui.add_space(6.0);
-            match private {
-                Some(((location, lat, lon), name)) if !app.ui.map.private_shown.contains(&(id.0, location, lat, lon)) => {
+            match ask {
+                Some((key, incomplete, note)) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(crate::i18n::tr_format!("In private location “{name}”", name = name)).size(11.0).color(t.text_dim),
-                        );
+                        ui.label(egui::RichText::new(note).size(11.0).color(t.text_dim));
                         if text_button(ui, "showPrivateMap", crate::i18n::tr("Show Map"), false).clicked() {
-                            app.ui.map.private_shown.push((id.0, location, lat, lon));
+                            if let Some(key) = key {
+                                app.ui.map.private_shown.push(key);
+                            }
+                            app.ui.map.incomplete_shown |= incomplete;
                         }
                     });
                 }
-                _ => crate::panels::map::mini_map(app, ui, id, pos, width),
+                None => crate::panels::map::mini_map(app, ui, id, pos, width),
             }
             ui.add_space(4.0);
         }

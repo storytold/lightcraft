@@ -145,3 +145,55 @@ fn a_partial_measurement_replaces_the_photos_whole() {
     assert_eq!((m.base, m.black, m.white, m.balance), ([0.6, 0.5, 0.4], [0.5, 0.4, 0.3], [0.0, 0.1, 0.2], [1.0; 3]));
     assert_eq!(merged(json!(null)), None);
 }
+
+#[test]
+fn the_default_measure_balance_is_not_written_and_a_scene_one_round_trips() {
+    // neutral is the default: a stored conversion keeps its JSON, and so its hash and caches
+    let neutral = on();
+    assert!(neutral.negative.measure_neutral);
+    assert!(neutral.to_json()["negative"].get("measure_neutral").is_none());
+    let mut scene = neutral.clone();
+    scene.negative.measure_neutral = false;
+    assert_eq!(scene.to_json()["negative"]["measure_neutral"], json!(false));
+    assert_ne!(scene.hash64(), neutral.hash64());
+    assert_eq!(DevelopSettings::from_json(&scene.to_json()).unwrap(), scene);
+    // a file that predates the choice reads as neutral
+    let old = DevelopSettings::from_json(&json!({"negative": {"enabled": true}})).unwrap();
+    assert!(old.negative.measure_neutral);
+}
+
+#[test]
+fn an_untrusted_measure_balance_is_a_choice_or_the_default() {
+    let read = |v: serde_json::Value| {
+        DevelopSettings::from_untrusted_json(&json!({"negative": {"enabled": true, "measure_neutral": v}})).map(|s| s.negative.measure_neutral)
+    };
+    assert!(!read(json!(false)).unwrap());
+    assert!(read(json!(true)).unwrap());
+    // not a boolean: the settings do not read, so nothing of them is trusted
+    assert!(read(json!("scene")).is_err());
+    assert!(!Negative { measure_neutral: false, ..Negative::default() }.sanitized().measure_neutral);
+}
+
+#[test]
+fn copying_the_group_carries_the_measure_balance_both_ways() {
+    let mut scene = on();
+    scene.negative.measure_neutral = false;
+    let copied = extract_groups(&scene, &[SettingsGroup::Negative]);
+    assert!(!on().merged(&copied).unwrap().negative.measure_neutral);
+    // and a neutral source puts a scene destination back to neutral
+    let copied = extract_groups(&on(), &[SettingsGroup::Negative]);
+    assert!(scene.merged(&copied).unwrap().negative.measure_neutral);
+}
+
+#[test]
+fn a_preset_takes_the_measure_balance_with_the_measurement() {
+    let mut scene = on();
+    scene.negative.measure_neutral = false;
+    let groups = SettingsGroup::default_copy();
+    let p = Preset::from_settings("p", "P", "User", &scene, &groups);
+    let hi = p.apply(&on(), 1.0).negative;
+    assert_eq!((hi.measure_neutral, hi.measured), (false, scene.negative.measured));
+    // below half amount the photo keeps both its own
+    let lo = p.apply(&on(), 0.25).negative;
+    assert_eq!((lo.measure_neutral, lo.measured), (true, on().negative.measured));
+}

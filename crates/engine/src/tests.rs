@@ -35,6 +35,7 @@ mod hold_view;
 mod ids_params;
 mod import;
 mod import_move;
+mod interaction;
 mod keyword_list;
 mod lens_choice;
 mod lens_refresh;
@@ -48,6 +49,7 @@ mod mask_effects;
 mod mask_geometry;
 mod merge;
 mod move_to_share;
+mod negative;
 #[cfg(unix)]
 mod opened_folder;
 mod organize;
@@ -76,6 +78,37 @@ mod vectorscope;
 mod view_follow;
 mod waveform;
 pub(super) mod xmp;
+
+pub(crate) struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lc-{tag}-{}-{serial}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("could not create test directory {}: {e}", dir.display()),
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn demo() -> Session {
     Session::with_demo()
@@ -383,6 +416,36 @@ fn deleting_explicit_targets_keeps_the_surviving_selection() {
     assert_eq!(s.selection, before, "deleting an unselected photo doesn't change selection");
     s.execute("photo.delete", &json!({"ids": [visible[9]]})).unwrap();
     assert_eq!(s.selection, Selection::single(visible[8]), "partial deletion retains a selected survivor");
+}
+
+#[test]
+fn photo_commands_accept_named_ids_without_a_selection() {
+    use lightcraft_catalog::Flag;
+
+    let mut s = demo();
+    let ids = s.visible_cloned();
+    let rated = ids[0];
+    let edited = ids[1];
+    let restored = ids[2];
+    let picked = ids[3];
+    let rotated = ids[4];
+    s.selection = Selection::default();
+
+    assert!(matches!(s.execute("photo.rate", &json!({"rating": 3})), Err(crate::EngineError::Disabled(..))));
+    s.execute("photo.rate", &json!({"ids": [rated.0], "rating": 3})).unwrap();
+    assert_eq!(s.catalog.photo(rated).unwrap().rating, 3);
+    s.execute("photo.setMeta", &json!({"ids": [edited.0], "title": "Named target"})).unwrap();
+    assert_eq!(s.catalog.photo(edited).unwrap().meta.title, "Named target");
+    s.execute("photo.pick", &json!({"ids": [picked.0]})).unwrap();
+    assert_eq!(s.catalog.photo(picked).unwrap().flag, Flag::Pick);
+    let orientation = s.develop_of(rotated).unwrap().orientation;
+    s.execute("photo.rotateLeft", &json!({"ids": [rotated.0]})).unwrap();
+    assert_ne!(s.develop_of(rotated).unwrap().orientation, orientation);
+
+    s.execute("photo.delete", &json!({"ids": [restored.0]})).unwrap();
+    s.selection = Selection::default();
+    s.execute("photo.restore", &json!({"ids": [restored.0]})).unwrap();
+    assert!(!s.catalog.photo(restored).unwrap().deleted);
 }
 
 #[test]

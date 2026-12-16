@@ -16,6 +16,10 @@ pub struct Exported {
     /// Set when the render was tried on the GPU and fell back to the CPU: why (see
     /// `docs/gpu-pipeline.md`). The file holds the CPU render either way.
     pub gpu_fallback: Option<String>,
+    /// Set when the location was taken out of this export only because the saved locations aren't
+    /// all known (which are private can't be told): why. A location removed by the options or by a
+    /// private location it is inside is not reported.
+    pub location_removed: Option<String>,
 }
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
@@ -50,8 +54,7 @@ pub struct PreparedExport {
     /// The folder of the photo's original on disk ([`DestinationMode::SameAsOriginal`]); `None`
     /// for a demo photo or one in the browser's storage.
     pub source_dir: Option<String>,
-    /// The already-expanded, cleaned subfolder path for this item. Resolved once per batch at
-    /// preparation time; no raw variable tokens are present.
+    /// Relative folder prepared for this photo. Unknown tokens stay as typed.
     pub subfolder: String,
     work: Work,
     /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
@@ -78,7 +81,15 @@ struct RenderWork {
     hdr_job: Option<crate::media::RenderJob>,
     meta: Option<Metadata>,
     opts: ExportOptions,
+    /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
+    locations_unknown: Option<&'static str>,
 }
+
+/// Why the location is removed while locations.json is blocked (it couldn't be read, or a copy of
+/// it couldn't be kept) and the list may be missing entries.
+const LOCATIONS_UNREADABLE: &str = "the location is removed because locations.json couldn't be read or kept safe when the library opened, so which saved locations are private isn't known; make the file readable and its folder writable, then reopen the library";
+/// Why the location is removed while the saved locations lost entries.
+const LOCATIONS_INCOMPLETE: &str = "the location is removed because some saved locations couldn't be read, so which are private isn't known; check the saved locations on the Map view, then Keep This List (map.locations.confirm)";
 
 enum Work {
     Render(Box<RenderWork>),
@@ -95,6 +106,9 @@ enum Work {
         /// The original must not carry a location ([`removes_location`]).
         remove_location: bool,
         video_size: Option<u64>,
+        /// It must because the saved locations aren't all known: why, and what to do (said when
+        /// the original is refused, and in the result).
+        locations_unknown: Option<&'static str>,
         label: String,
         size: (usize, usize),
     },
@@ -104,8 +118,7 @@ enum Work {
 }
 
 /// What the Export Subfolder template's `{album}` expands to: the name of the album the library
-/// is showing, or `None` when it isn't showing one. [`super::place::expand_subfolder`] cleans it
-/// ([`super::place::clean_album_name`]) before use.
+/// is showing, or `None` when it isn't showing one. [`super::clean_album_name`] cleans it before use.
 fn export_album_name(session: &crate::Session) -> Option<String> {
     match session.source {
         crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
@@ -153,11 +166,46 @@ pub const SUBFOLDER_ALBUM_WARNINGS: &[&str] = &[
 /// `to` and `photos` (how many photos are exported) say where it goes: one photo to an exact file path ignores the
 /// subfolder, so there is nothing to warn about. `None` for `to` means a folder export (the dialog).
 pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions, to: Option<&Destination>, photos: usize) -> Option<String> {
-    if !o.subfolder.contains("{album}") {
+    let selection = &session.selection;
+    let ids = if selection.ids.is_empty() { selection.active.as_slice() } else { &selection.ids };
+    album_warning(session, o, to, photos, ids)
+}
+
+/// As [`subfolder_album_warning`], using the photos requested by the command, which may
+/// differ from the selection shown in the dialog.
+pub fn subfolder_album_warning_for(
+    session: &crate::Session,
+    o: &ExportOptions,
+    to: &Destination,
+    ids: &[lightcraft_catalog::PhotoId],
+) -> Option<String> {
+    album_warning(session, o, Some(to), ids.len(), ids)
+}
+
+fn album_warning(
+    session: &crate::Session,
+    o: &ExportOptions,
+    to: Option<&Destination>,
+    photos: usize,
+    ids: &[lightcraft_catalog::PhotoId],
+) -> Option<String> {
+    use super::params::{FolderPart, subfolder_parts};
+
+    let mut uses_album = false;
+    let mut per_photo = false;
+    for part in subfolder_parts(&o.subfolder) {
+        if let FolderPart::Token(tag) = part {
+            match tag[1..tag.len() - 1].trim().to_ascii_lowercase().as_str() {
+                "album" => uses_album = true,
+                "date" | "hour" => {}
+                _ => per_photo = true,
+            }
+        }
+    }
+    if !uses_album {
         return None;
     }
     let album = export_album_name(session);
-    // the same cleaning `expand_subfolder` gives the name
     if album.as_deref().is_some_and(|a| !super::place::clean_album_name(a).is_empty()) {
         return None;
     }
@@ -165,8 +213,16 @@ pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions, to: 
     if photos == 1 && to.is_some_and(|d| d.exact.is_some()) {
         return None;
     }
-    // the template as the export will expand it with `{album}` empty: empty means the destination folder itself
-    let goes_to_root = super::place::expand_subfolder(&o.subfolder, None, None).is_empty();
+    // Only say that every file goes to the root if no photo has another folder.
+    // For a batch-only template, one expansion suffices even on a large selection.
+    let now = super::place::local_now();
+    let mut targets = ids.iter().filter_map(|id| session.catalog.photo(*id)).enumerate();
+    let goes_to_root = match targets.next() {
+        None => o.expand_subfolder_for(&craft_naming::NameInput::default(), 1, None, now).is_empty(),
+        Some((_, first)) => {
+            o.subfolder_for(first, 1, None, now).is_empty() && (!per_photo || targets.all(|(i, p)| o.subfolder_for(p, i + 1, None, now).is_empty()))
+        }
+    };
     let own_folders = o.destination_mode == DestinationMode::SameAsOriginal;
     let w = match (album.is_some(), goes_to_root, own_folders) {
         (false, true, false) => SUBFOLDER_NO_ALBUM_TO_FOLDER,
@@ -215,7 +271,7 @@ fn prepare_guarded(
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
-    let subfolder = super::place::expand_subfolder(&o.subfolder, album, now);
+    let subfolder = o.subfolder_for(p, seq, album, now);
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
     let sdr_opts;
     let o = if o.hdr && !p.develop.hdr.enabled {
@@ -225,9 +281,16 @@ fn prepare_guarded(
         o
     };
     // a photo inside a private saved location is exported without its location, as if "Remove
-    // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906)
+    // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906); every photo with a position
+    // is, while the saved locations may be missing some (which locations are private isn't known;
+    // a photo without a position is inside none of them either way). A locations.json that could be
+    // read whole but not set aside is blocked, yet loses no location: only an incomplete list counts.
     let private_opts;
-    let o = if !o.remove_location && session.map.locations.private_at(p.meta.gps).is_some() {
+    let unknown = session.map.locations.is_incomplete() && lightcraft_catalog::rules::valid_gps(p.meta.gps).is_some();
+    // a blocked file can't be kept as it is (map.locations.confirm refuses it): it is read again on reopening
+    let locations_unknown =
+        (!o.remove_location && unknown).then_some(if session.locations_writable().is_err() { LOCATIONS_UNREADABLE } else { LOCATIONS_INCOMPLETE });
+    let o = if !o.remove_location && (unknown || session.map.locations.private_at(p.meta.gps).is_some()) {
         private_opts = ExportOptions { remove_location: true, ..o.clone() };
         &private_opts
     } else {
@@ -252,7 +315,8 @@ fn prepare_guarded(
         let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
-        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h));
+        let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
+        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
             return Err(format!("{label}: {why}"));
         }
@@ -264,7 +328,7 @@ fn prepare_guarded(
         } else {
             None
         };
-        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone() })), weight)
+        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone(), locations_unknown })), weight)
     } else {
         let lightcraft_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
@@ -287,6 +351,7 @@ fn prepare_guarded(
             }),
             remove_location: removes_location(p, &session.catalog, o),
             video_size: p.is_video().then_some(p.file_size),
+            locations_unknown,
             label: p.file_name.clone(),
             size: (p.width as usize, p.height as usize),
         };
@@ -376,6 +441,17 @@ fn read_video_original(path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Working memory the spots of `s` add to rendering photo `p` at `out` pixels: the copies of what
+/// they read from the image before any of them ran ([`lightcraft_pipeline::spots::snapshot_bytes`]).
+fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::DevelopSettings, apply_crop: bool, out: (usize, usize)) -> usize {
+    if s.spots.is_empty() {
+        return 0;
+    }
+    let frame =
+        lightcraft_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, s, apply_crop, p.embedded_lens.as_deref());
+    lightcraft_pipeline::spots::snapshot_bytes(&s.spots, &frame, out.0, out.1, frame.px_per_long(out.0))
+}
+
 impl PreparedExport {
     /// Run the prepared export: the encoded bytes to write, or (for a video in a rendered
     /// format) the reason the batch leaves it out.
@@ -389,7 +465,7 @@ impl PreparedExport {
         match self.work {
             Work::Skip(why) => Ok(Ran::Skipped(why)),
             Work::Render(w) => {
-                let RenderWork { job, hdr_job, meta, opts } = *w;
+                let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *w;
                 let result = job.run();
                 let r = result.rendered?;
                 let gpu_fallback = result.gpu_fallback;
@@ -401,9 +477,17 @@ impl PreparedExport {
                     }
                     None => encode_rendered(&r, &opts, meta.as_ref())?,
                 };
-                Ok(Ran::Exported(Exported { file_name, bytes, width: r.image.width, height: r.image.height, sidecars: Vec::new(), gpu_fallback }))
+                Ok(Ran::Exported(Exported {
+                    file_name,
+                    bytes,
+                    width: r.image.width,
+                    height: r.image.height,
+                    sidecars: Vec::new(),
+                    gpu_fallback,
+                    location_removed: locations_unknown.map(str::to_string),
+                }))
             }
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, video_size } => {
+            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown, video_size } => {
                 let video = video_size.is_some();
                 if video && streaming {
                     return Ok(Ran::Original {
@@ -414,6 +498,7 @@ impl PreparedExport {
                             height: size.1,
                             sidecars: vec![("xmp", packet.into_bytes())],
                             gpu_fallback: None,
+                            location_removed: locations_unknown.map(str::to_string),
                         },
                         source: path,
                         remove_location,
@@ -436,33 +521,39 @@ impl PreparedExport {
                 let Some(dng) = dng else {
                     // the file is copied byte for byte: refuse rather than leak a location it embeds
                     if remove_location {
+                        let why = locations_unknown.map(|w| format!(" ({w})")).unwrap_or_default();
                         if video {
                             lightcraft_meta::verify_video_location_absent(&bytes).map_err(|e| format!("{label}: {e}"))?;
                         }
                         let metadata = lightcraft_meta::try_extract(&bytes)
-                            .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
-                        let unverifiable = |why: &str| format!("{label}: can't verify location metadata in this original file: {why}");
-                        let embedded = lightcraft_meta::embedded(&bytes);
-                        let check_packet = |xmp: &str, what: &str| -> Result<bool, String> {
-                            let packet = lightcraft_meta::parse_xmp_inventory(xmp).map_err(|e| unverifiable(&format!("malformed {what}: {e}")))?;
-                            // A packet whose flattened property map a size limit cut short could hide
-                            // a location behind unrelated keys, so it cannot prove absence.
-                            if packet.properties_truncated {
-                                return Err(unverifiable(&format!("the {what} property inventory exceeds the size limit")));
-                            }
-                            if packet.extended_xmp_guid().is_some_and(|guid| embedded.xmp_extended_guid.as_deref() != Some(guid)) {
-                                return Err(unverifiable("the XMP announces Extended XMP that the file doesn't hold in full under the same GUID"));
-                            }
-                            Ok(packet.has_location_metadata())
-                        };
+                            .map_err(|e| format!("{label}: can't verify location metadata in this original file{why}: {e}"))?;
+                        let unverifiable = |what: &str| format!("{label}: can't verify location metadata in this original file{why}: {what}");
                         let mut xmp_has_location = false;
-                        if let Some(xmp) = embedded.xmp.as_deref() {
-                            xmp_has_location = check_packet(xmp, "embedded XMP")?;
-                        }
-                        // JPEG Extended XMP continues the main packet in further APP1 segments and can
-                        // hold GPS or a place on its own.
-                        if let Some(extended) = embedded.xmp_extended.as_deref() {
-                            xmp_has_location |= check_packet(extended, "Extended XMP")?;
+                        if !bytes.starts_with(b"8BPS") {
+                            let embedded = lightcraft_meta::embedded(&bytes);
+                            let check_packet = |xmp: &str, what: &str| -> Result<bool, String> {
+                                let packet =
+                                    lightcraft_meta::parse_xmp_inventory(xmp).map_err(|e| unverifiable(&format!("malformed {what}: {e}")))?;
+                                // A packet whose flattened property map a size limit cut short could hide
+                                // a location behind unrelated keys, so it cannot prove absence.
+                                if packet.properties_truncated {
+                                    return Err(unverifiable(&format!("the {what} property inventory exceeds the size limit")));
+                                }
+                                if packet.extended_xmp_guid().is_some_and(|guid| embedded.xmp_extended_guid.as_deref() != Some(guid)) {
+                                    return Err(unverifiable(
+                                        "the XMP announces Extended XMP that the file doesn't hold in full under the same GUID",
+                                    ));
+                                }
+                                Ok(packet.has_location_metadata())
+                            };
+                            if let Some(xmp) = embedded.xmp.as_deref() {
+                                xmp_has_location = check_packet(xmp, "embedded XMP")?;
+                            }
+                            // JPEG Extended XMP continues the main packet in further APP1 segments and can
+                            // hold GPS or a place on its own.
+                            if let Some(extended) = embedded.xmp_extended.as_deref() {
+                                xmp_has_location |= check_packet(extended, "Extended XMP")?;
+                            }
                         }
                         let embeds_place_name =
                             [metadata.sublocation.as_deref(), metadata.city.as_deref(), metadata.state.as_deref(), metadata.country.as_deref()]
@@ -472,7 +563,7 @@ impl PreparedExport {
                         if metadata.gps.is_some() || embeds_place_name || xmp_has_location || lightcraft_meta::embeds_location(&bytes) {
                             let instead = if lightcraft_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
                             return Err(format!(
-                                "{label}: can't remove the location from this original file: it contains GPS, place names, or other XMP location metadata, or its location metadata could not be fully checked; export as {instead} instead"
+                                "{label}: can't remove the location from this original file{why}: it contains GPS, place names, or other XMP location metadata, or its location metadata could not be fully checked; export as {instead} instead"
                             ));
                         }
                     }
@@ -483,6 +574,7 @@ impl PreparedExport {
                         height: size.1,
                         sidecars: vec![("xmp", packet.into_bytes())],
                         gpu_fallback: None,
+                        location_removed: locations_unknown.map(str::to_string),
                     }));
                 };
                 if lightcraft_raw::probe(&bytes).is_none() {
@@ -504,7 +596,15 @@ impl PreparedExport {
                     &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() },
                 )
                 .map_err(|e| e.to_string())?;
-                Ok(Ran::Exported(Exported { file_name, bytes, width, height, sidecars: Vec::new(), gpu_fallback: None }))
+                Ok(Ran::Exported(Exported {
+                    file_name,
+                    bytes,
+                    width,
+                    height,
+                    sidecars: Vec::new(),
+                    gpu_fallback: None,
+                    location_removed: locations_unknown.map(str::to_string),
+                }))
             }
         }
     }

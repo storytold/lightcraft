@@ -155,6 +155,8 @@ pub enum Fault {
     /// The per-pixel stage's work never runs (what a driver that silently drops or resets a
     /// submission looks like: the readback holds no image).
     DropWork,
+    /// Only the first workgroup rows of the crop dispatch run. The finish pass still runs.
+    PartialCrop,
     /// A storage-buffer limit of this many bytes for this render.
     Limit(u64),
 }
@@ -668,6 +670,20 @@ pub fn on_window_device() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         existing_device().is_some_and(|g| g.window)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+/// The window's device was lost under the renderer: renders ran on it ([`adopt_window_device`])
+/// and wgpu reported it lost (a driver reset). The window's own renderer fails on it too, with
+/// whatever message its failing call gives (issue #5566).
+pub fn window_device_lost() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        on_window_device() && ctx::device_lost()
     }
     #[cfg(target_arch = "wasm32")]
     {
