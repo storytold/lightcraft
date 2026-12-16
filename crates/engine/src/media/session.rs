@@ -674,38 +674,78 @@ impl crate::Session {
     }
 
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
-    /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
+    /// has wrong is corrected too ([`Self::learn_file_lens`], [`Self::learn_as_shot_wb`]).
     pub fn accept(&mut self, r: &RenderResult) {
-        if let Some(info) = self.cache_source(r) {
+        let Some(src) = self.decode_of_current_file(r) else { return };
+        // (the lens before the source is kept: recording one forgets the photo's decoded sources)
+        if let Some(info) = &src.info {
+            self.learn_file_lens(r.photo, info);
+        }
+        if self.keep_source(r, src)
+            && let Some(info) = &src.info
+        {
             self.learn_as_shot_wb(r.photo, info);
         }
     }
 
     /// For a read-only query: keep a finished job's loaded source as [`Self::accept`] would, without correcting the
-    /// catalog. A source that has something to teach the catalog ([`Self::learn_as_shot_wb`]) is not kept, so the
-    /// next ordinary render decodes the file again and its `accept` learns it.
+    /// catalog. A source that has something to teach the catalog ([`Self::learn_file_lens`],
+    /// [`Self::learn_as_shot_wb`]) is not kept, so the next ordinary render decodes the file again and its `accept`
+    /// learns it.
     pub fn cache_source_read_only(&mut self, r: &RenderResult) {
-        let teaches = r.loaded.as_ref().and_then(|src| src.info.as_ref()).is_some_and(|info| self.as_shot_wb_to_learn(r.photo, info).is_some());
+        let Some(src) = self.decode_of_current_file(r) else { return };
+        let teaches = src
+            .info
+            .as_ref()
+            .is_some_and(|info| self.as_shot_wb_to_learn(r.photo, info).is_some() || self.file_lens_to_learn(r.photo, info).is_some());
         if !teaches {
-            self.cache_source(r);
+            self.keep_source(r, src);
         }
     }
 
-    /// Keep a finished job's loaded source in the cache (when it is still the photo's file and its denoise). What the
-    /// decode learnt about the file, for [`Self::accept`] to correct the catalog with.
-    fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
+    /// A finished job's loaded source, when it is still of the photo's file.
+    fn decode_of_current_file<'r>(&self, r: &'r RenderResult) -> Option<&'r super::source::DecodedSource> {
         let src = r.loaded.as_ref()?;
-        if !r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key)) {
-            return None;
-        }
+        r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key)).then_some(src)
+    }
+
+    /// Keep `src`, job `r`'s decode of its photo's file, in the cache when it has the photo's denoise. Whether it was kept.
+    fn keep_source(&mut self, r: &RenderResult, src: &super::source::DecodedSource) -> bool {
         if let Some(twin) = &src.denoised {
             self.denoise_note_product(&twin.product_key);
         }
         if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
-            return None;
+            return false;
         }
         self.media.insert_source(r.photo, r.level, src.clone());
-        src.info.as_ref()
+        true
+    }
+
+    /// Record the file's own lens correction a decode of photo `id`'s file read (`info`) when the catalog has none or a
+    /// lens database profile: a raw catalogued before LightCraft read its camera's correction renders with it
+    /// ([`super::source::pinned_lens`]) while the Optics panel, which reads the catalog, says it has none (issue #3764).
+    /// Recorded as Reload from Disk and a lens database lookup record lens data ([`crate::cmd::convert::lens_ops`]): a
+    /// photo still at its import settings gets the correction turned on, as import would have (else the lens alone
+    /// would make it count as edited); an edited photo keeps its settings. Bookkeeping, not an undo step.
+    /// A profile chosen by hand stays, a database profile the decode looked up is not taken (`cmd::lens_refresh` gives
+    /// those), and a decode that reads no correction takes none away (a preview or a smart preview may read none). A
+    /// file correction already held stays too: a reduced decode (a thumbnail of a DNG that keeps smaller copies)
+    /// re-expresses the same one in slightly other numbers, and each change would forget the photo's decoded sources.
+    /// Reload from Disk replaces it.
+    fn learn_file_lens(&mut self, id: PhotoId, info: &SourceInfo) {
+        let Some(lens) = self.file_lens_to_learn(id, info) else { return };
+        let Some(p) = self.catalog.photo(id) else { return };
+        let ops = crate::cmd::convert::lens_ops(id, p, &crate::media::ProbeInfo { embedded_lens: Some(lens), ..Default::default() });
+        if let Err(e) = self.apply_system(Op::Batch { ops }) {
+            log::warn!("photo {}: the file's lens correction not recorded: {e}", id.0);
+        }
+    }
+
+    /// The lens correction [`Self::learn_file_lens`] would record from `info`; `None` when it doesn't apply.
+    fn file_lens_to_learn(&self, id: PhotoId, info: &SourceInfo) -> Option<lightcraft_develop::EmbeddedLens> {
+        use lightcraft_develop::LensSource;
+        let read = info.lens.filter(|l| l.source == LensSource::File)?;
+        self.catalog.photo(id)?.embedded_lens.as_deref().is_none_or(|held| held.source == LensSource::Database).then_some(read)
     }
 
     /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
@@ -825,6 +865,7 @@ impl crate::Session {
         let r = self.media.source_ref(&p, level).load_source()?;
         let image = r.image.clone();
         if let Some(info) = &r.info {
+            self.learn_file_lens(id, info);
             self.learn_as_shot_wb(id, info);
         }
         self.media.insert_source(id, level, r);
@@ -890,6 +931,7 @@ impl crate::Session {
                 let r = r.map(|r| {
                     let image = r.image.clone();
                     if learns && let Some(info) = &r.info {
+                        self.learn_file_lens(id, info);
                         self.learn_as_shot_wb(id, info);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
