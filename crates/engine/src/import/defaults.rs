@@ -86,11 +86,17 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
     if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
+    apply_import_look(s, p);
+}
+
+/// The develop part of [`apply_import_defaults`]: the camera defaults, then the matching default preset,
+/// remembered as the photo's import look. The photo's metadata is left as it is.
+pub fn apply_import_look(s: &Session, p: &mut Photo) {
     apply_default_look(&s.import_defaults, &s.presets, p);
 }
 
-/// The develop half of [`apply_import_defaults`], from the defaults and presets as they were when an import started
-/// (an import's worker predicts the settings a photo will end with from them).
+/// [`apply_import_look`] from the defaults and presets as they were when an import started (an import's worker
+/// predicts the settings a photo will end with from them).
 pub(crate) fn apply_default_look(defaults: &ImportDefaults, presets: &[lightcraft_develop::Preset], p: &mut Photo) {
     let base = p.camera_defaults();
     // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one

@@ -14,6 +14,42 @@ pub struct FilterPreset {
     pub filter: Filter,
 }
 
+/// A misspelled field must not turn a command into an unrestricted query. Check just
+/// the filter object against the field names Serde derives (including optional fields
+/// omitted from serialized defaults). Stored presets and albums stay forward compatible.
+struct CommandFilter(Value);
+
+impl<'de> serde::Deserializer<'de> for CommandFilter {
+    type Error = serde_json::Error;
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        use serde::de::Error;
+        let object = self.0.as_object().ok_or_else(|| Self::Error::custom("filter must be an object"))?;
+        if let Some(key) = object.keys().find(|k| !fields.contains(&k.as_str())) {
+            return Err(Self::Error::unknown_field(key, fields));
+        }
+        self.0.deserialize_struct(name, fields, visitor)
+    }
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, Self::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
+        unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+    }
+}
+
+pub(super) fn command_filter(command: &str, value: Value) -> Result<Filter> {
+    Filter::deserialize(CommandFilter(value)).map_err(|e| bad(command, e.to_string()))
+}
+
 fn list(s: &Session) -> Value {
     json!(s.filter_presets)
 }
