@@ -71,3 +71,18 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
 - At the default sensitivity, about 1 in 4 or 5 findings is not on an infrared-marked defect (some of
   those are real defects the infrared pass misses), and faint defects (under 10 % transmittance change)
   are mostly left.
+
+## Tried and left out
+
+Measured on six development frames of one roll at sensitivity 35 (944 spots, precision 0.83, touched
+recall of defects of depth 0.10 or more: specks 29 %, linear marks 42 %):
+
+- Judging a speck next to structure by a top-hat residual (a closing with a square a little larger than
+  the speck, subtracted) instead of its raw surround: specks 35 % but precision 0.79, and on a frame
+  with highlights it erased them.
+- A rescue of strokes with a failed flank test by a DullRazor-style closing with line elements at 12
+  angles: linear marks 46 %, precision 0.82, and only a third of the added spots were on defects.
+- A highlight veto (a bright extremum within a few pixels of the defect): no gain in precision, and
+  linear marks fell to 38 %.
+- Switching the edge width test off: precision 0.79, 0.66 false positives per Mpx, specks 33 %,
+  linear marks 49 %.
