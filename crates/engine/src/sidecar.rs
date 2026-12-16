@@ -173,6 +173,10 @@ pub struct SidecarData {
     pub film_stock: Option<String>,
     pub film_camera: Option<String>,
     pub film_lens: Option<String>,
+    /// `lc:scanCamera`, `lc:scanLens`: the device that made the file, when an export wrote the film camera and lens
+    /// in its place as Exif `Model` and `LensModel`. [`merge_into`] puts them back as the photo's camera and lens.
+    pub scan_camera: Option<String>,
+    pub scan_lens: Option<String>,
     pub location: Option<String>,
     pub city: Option<String>,
     pub state: Option<String>,
@@ -232,6 +236,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         film_stock: lc("filmStock"),
         film_camera: lc("filmCamera"),
         film_lens: lc("filmLens"),
+        scan_camera: lc("scanCamera"),
+        scan_lens: lc("scanLens"),
         location: lc("location").or_else(|| m.sublocation.clone()),
         city: m.city.clone(),
         state: m.state.clone(),
@@ -379,6 +385,15 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
             *dst = v.clone();
         }
     }
+    // the file names the film camera as its camera: the device it replaced is the photo's camera and lens
+    if let Some(camera) = sc.scan_camera.as_deref().filter(|c| !c.trim().is_empty()) {
+        m.camera = camera.to_string();
+        m.make.clear();
+    }
+    if let Some(lens) = sc.scan_lens.as_deref().filter(|l| !l.trim().is_empty()) {
+        m.lens = lens.to_string();
+        m.lens_make.clear();
+    }
     if let Some(marked) = sc.copyright_marked {
         m.copyright_status = lightcraft_catalog::CopyrightStatus::from_marked(Some(marked));
     }
@@ -468,6 +483,12 @@ impl SidecarData {
         }
         if other.film_lens.is_some() {
             self.film_lens = other.film_lens;
+        }
+        if other.scan_camera.is_some() {
+            self.scan_camera = other.scan_camera;
+        }
+        if other.scan_lens.is_some() {
+            self.scan_lens = other.scan_lens;
         }
         if other.location.is_some() {
             self.location = other.location;

@@ -97,6 +97,39 @@ pub struct Region {
     pub description: Option<String>,
 }
 
+/// What was shot on a film photo, kept in LightCraft's own XMP namespace (`lc:filmStock`, `lc:filmCamera`,
+/// `lc:filmLens`): no standard property names these. Exif `Make`, `Model` and `LensModel` name the device that made
+/// the file. An export that writes the film camera into `Model` and `LensModel` keeps the device it replaced in
+/// `scan_camera` and `scan_lens` (`lc:scanCamera`, `lc:scanLens`), so reading the file back restores them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilmNotes {
+    pub stock: Option<String>,
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    pub scan_camera: Option<String>,
+    pub scan_lens: Option<String>,
+}
+
+impl FilmNotes {
+    /// The `lc:` properties these notes are written as: the name after `lc:` and the text, for the ones set.
+    pub fn properties(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("filmStock", &self.stock),
+            ("filmCamera", &self.camera),
+            ("filmLens", &self.lens),
+            ("scanCamera", &self.scan_camera),
+            ("scanLens", &self.scan_lens),
+        ]
+        .into_iter()
+        .filter_map(|(name, text)| text.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (name, t)))
+        .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Everything LightCraft shows or searches about a photo. All fields are optional; unknown = `None`/empty.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metadata {
@@ -167,6 +200,9 @@ pub struct Metadata {
     /// Where the camera focused, from its maker notes ([`focus`]; Sony only for now), on the upright photo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusPoint>,
+    /// What was shot on film, written to and read from XMP as `lc:` properties.
+    #[serde(default, skip_serializing_if = "FilmNotes::is_empty")]
+    pub film: FilmNotes,
 }
 
 macro_rules! fill {
