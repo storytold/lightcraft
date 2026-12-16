@@ -1210,8 +1210,9 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 let _ = app.run("develop.beginInteraction", json!({"label": "Luminance Range"}));
                 ui.data_mut(|d| d.insert_temp(handle_id.with("begun"), true));
             }
+            // (a drag's position is the framework's: egui drops its own drag when another button comes up)
             if (resp.dragged() || resp.clicked())
-                && let Some(pos) = resp.interact_pointer_pos()
+                && let Some(pos) = if resp.dragged() { resp.drag_pos() } else { resp.interact_pointer_pos() }
             {
                 let v = (((pos.x - rect.left()) / w) as f64).clamp(0.0, 1.0);
                 let low =
