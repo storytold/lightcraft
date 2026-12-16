@@ -118,6 +118,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                 };
                 crate::widgets::announce(&resp, spoken);
                 register(ui, format!("film:{}", id.0), cr);
+                crate::panels::second::thumbnail(app, *id, &resp);
                 // a cell focused from the keyboard highlights its pin too (AGENTS.md rule 21)
                 if resp.hovered() {
                     app.film_hover = Some(id.0);

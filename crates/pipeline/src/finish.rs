@@ -712,7 +712,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
 
             // --- process V18: the colour mixer, then Whites and the tone curves
             d = fp.mixer_stage.as_ref().map_or(d, |stage| stage.apply(d));
-            d = fp.curve_stage.as_ref().map_or(d, |stage| stage.apply(d));
+            d = fp.curve_stage.as_ref().map_or(d, |stage| if exact { stage.apply(d) } else { stage.apply_preview(d) });
             if stop == Stop::Curve && fp.sample_at_curve_stage {
                 let pro = mul3(&to_pro, d);
                 // (above SDR white stays above 1, beyond the curve's axes, as on the output path)
@@ -1107,6 +1107,26 @@ pub(crate) fn encode_srgb(lut: &[f32; SRGB_LUT_N + 1], v: f32) -> f32 {
     let i = (f as usize).min(SRGB_LUT_N - 1);
     let t = f - i as f32;
     lut[i] + (lut[i + 1] - lut[i]) * t
+}
+
+/// sRGB-encoded → linear table (`SRGB_LUT_N + 1` entries over 0..1), interpolated linearly.
+pub fn srgb_decode_lut() -> &'static [f32; SRGB_LUT_N + 1] {
+    static LUT: std::sync::OnceLock<Box<[f32; SRGB_LUT_N + 1]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = Box::new([0.0f32; SRGB_LUT_N + 1]);
+        for (i, v) in t.iter_mut().enumerate() {
+            *v = lightcraft_color::transfer::srgb_to_linear(i as f32 / SRGB_LUT_N as f32);
+        }
+        t
+    })
+}
+
+/// sRGB-encoded → linear (clamped to 0..1) by an interpolated table: the decoding curve is smooth, so this is within
+/// 1e-7 of the exact one, and several times faster than `powf`. (The same interpolation as [`encode_srgb`], on the
+/// decoding table.)
+#[inline]
+pub(crate) fn decode_srgb(lut: &[f32; SRGB_LUT_N + 1], v: f32) -> f32 {
+    encode_srgb(lut, v)
 }
 
 #[rustfmt::skip]
