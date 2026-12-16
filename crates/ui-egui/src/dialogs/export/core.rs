@@ -404,8 +404,9 @@ fn export_output_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Exp
         if !matches!(opts.metadata, M::None | M::Copyright) {
             check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
         }
-        // the camera's Model and LensModel name the device that made the file unless this is on; only the `All` policy writes them
-        if opts.metadata == M::All {
+        // the camera's Model and LensModel name the device that made the file unless this is on; only the `All` policy writes
+        // them, and only a format with XMP keeps the device they replace (this block is for rendered formats only)
+        if opts.metadata == M::All && opts.format.carries_xmp() {
             check(ui, "check:exportFilmCameraAsExif", "Film camera and lens in Exif", &mut opts.film_camera_as_exif);
         }
     });
