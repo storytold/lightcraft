@@ -425,6 +425,9 @@ pub struct UiState {
     /// or component row the pointer is on. Not kept between sessions: the photo opens without it.
     #[serde(skip)]
     pub mask_overlay: bool,
+    /// A preview of one revision only. Leaving Masking or editing the photo restores its masks.
+    #[serde(skip)]
+    pub masks_hidden: Option<(lightcraft_catalog::PhotoId, std::sync::Arc<lightcraft_develop::DevelopSettings>)>,
     /// The mask whose pin or component row the pointer is on, this frame and the last (the overlay
     /// shows it), with the photo it is on: a mask of the same id on another photo is another mask.
     /// Not the mask's own row: there its effect is judged.
@@ -959,6 +962,7 @@ impl Default for UiState {
             proof_intent: lightcraft_engine::proof::ProofIntent::Perceptual,
             proof_paper_ink: false,
             mask_overlay: false,
+            masks_hidden: None,
             mask_hover: None,
             mask_hover_prev: None,
             mask_overlay_hidden: Vec::new(),

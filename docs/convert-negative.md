@@ -8,7 +8,10 @@ saved in a preset and undone, and previews and exports convert with the same num
 ## Using it
 
 1. Select the scan and choose **Photo ▸ Convert Negative**. The conversion goes on and the **Convert
-   Negative** panel opens. Switching it on measures the scan once: the film base (the unexposed film,
+   Negative** panel opens. With several photos selected, the command converts every selected photo that is not yet converted, shown and
+   measured, each measured on its own scan. A frame that is already converted, shown and measured is left as it
+   is, with the measurement it has. The app says how many frames could not be measured (they convert from the
+   preset's levels). Switching it on measures the scan once: the film base (the unexposed film,
    orange on colour negative film), each channel's black and white point, and a balance that makes the
    scene average grey (unless **Measure** in Advanced is set to Scene Color). The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo), so the film holder
    and the sprocket holes stay out of it.
@@ -44,10 +47,29 @@ The **Film negative** box switches the conversion off and on again without losin
 the section's eye (`develop.sectionEnabled` with `negative`); resetting the section switches the whole
 conversion off.
 
-To convert a roll, convert one frame, then **Copy Edit Settings** with **Convert Negative** ticked and
-paste or sync to the rest: they convert with that frame's measurement, preset, picks and sliders, as a
-lab scans a roll. A copy states the whole conversion: copied from a photo that isn't a negative, it
-switches the conversion off; copied without picks, it clears the photo's own.
+To convert a roll, select its frames and choose **Photo ▸ Convert Negative**: each frame is measured on its
+own scan and the conversion is one undo step. To give the frames one preset and the same sliders, convert one
+frame, then **Copy Edit Settings** and paste or sync to the rest. The conversion has two settings groups in the
+copy, paste, sync and preset checklists, both ticked by default:
+
+- **Convert Negative**: the preset, choices, sliders and picks (JSON name `convertNegative`).
+- **Negative Measurement**: the film base, black and white points and balance the scan measured, how the
+  measurement balances colour and its border (`negativeMeasurement`).
+
+With only **Convert Negative** ticked, each target keeps its own measurement, and a target that has none is
+measured on its own scan (one that can't be measured converts from the preset's levels, and the paste says so in
+`notMeasured`). With both ticked the targets convert with the source's measurement, as a lab scans a roll. A
+saved selection, preset or command that names the old group, `negative`, means both. A copy states the whole
+conversion: copied from a photo that isn't a negative, it switches the conversion off; copied without picks, it
+clears the photo's own.
+
+Frames of one roll shot at different exposures, or with different scenes, measure differently on their own, so
+the same patch can come out at different brightness in each. **Measure Selection as a Roll** (a button in the
+panel while more than one photo is selected and the active photo's conversion is shown) measures the selected frames together and stores that one
+measurement on each frame that gave pixels, in one undo step. Each frame is read inside its own crop, orientation and
+measurement border, and the black and white points and the balance come from all the samples together. A frame
+with no pixels to read (its crop is too small) is left as it was and listed. It does not switch conversions on or
+change their other settings.
 
 ### Sliders
 
@@ -77,7 +99,9 @@ conversion all read the same scan values, and the automatic adjustments (Auto, a
 its selector, the B&W mix) see the positive. GPU renders run that stage on the CPU while a negative is
 converted.
 
-The measurement and the selectors read the preview-size copy of the scan. The measurement uses the
+The measurement and the selectors read the preview-size copy of the scan. A selection is read and measured a few frames at a time, in parallel, on rayon's thread pool.
+
+In the app, the conversion of several photos and **Measure Selection as a Roll** run in the background: the window stays usable, the activity stack shows a row (**Converting negatives**, kind `convertNegatives`, or **Measuring the roll**, kind `measureRoll`) that counts the frames and stops with its ✕, and the result is written as one undo step when the last frame is done. Stopping writes nothing. If the library, the undo history or the settings of one of the frames changed while the frames were read (an edit, an undo, another library), nothing is written and a toast says the selection changed: run the command again. Only one of the two runs at a time. A call with `wait: true`, and the CLI, MCP and scripts, run the command in place and answer with its result; the app answers `{pending: true}` otherwise. The measurement uses the
 crop as the render shows it: a straighten angle is applied, so the measured area is the turned crop.
 Lens and perspective corrections are not.
 
@@ -88,9 +112,11 @@ are their makers' trademarks and only say which stock a recipe takes after.
 
 | Command | What it does |
 |---|---|
-| `photo.convertNegative` | Photo ▸ Convert Negative: switches the conversion on (measuring it if it has no measurement) and opens the panel. No photo selected: an error. A scan with no tonal range to measure (a flat frame) is converted without a measurement, with the reason in `notMeasured` (the app shows it as a toast). A photo that can't be read, or a crop with no scan pixels, is still an error. |
-| `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). Switching on a photo with no measurement whose scan has no tonal range to measure (a flat frame) still converts, with no measurement, and `notMeasured` holds the reason (a photo that can't be read, or a crop with no scan pixels, is still an error); a stated `measure: true`, `border` or `balance` change is an error instead. |
+| `photo.convertNegative` | Photo ▸ Convert Negative: switches the conversion on for every selected photo that is not converted (measuring each on its own scan if it has no measurement) and opens the panel. No photo selected: an error. A scan with no tonal range to measure (a flat frame) is converted without a measurement, with the reason in `notMeasured` (the app shows it as a toast: the reason for one photo, a count for several). A photo that can't be read, or a crop with no scan pixels, is still an error. |
+| `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. With `photos: [ids]` (default: the active photo) it converts each listed photo with the same parameters in one undo step, measuring the photos that have no measurement, each on its own scan, while `measure: true` measures each again (an error while a slider drag is in progress on one of the photos: end or cancel the drag first), and returns `{photos: [{id, …the conversion}], notMeasured?: [{id, reason}]}` (the app, with several photos, reads them in the background and answers `{pending: true}` unless `wait: true`): a frame that has no measurement and no tonal range to measure converts without one and is listed, while a stated `measure: true`, `border` or `balance` change that fails for any frame is an error and stores no edit. A list of one photo converts only that photo (no Auto Sync to the other selected photos) and returns the shape below; with `photos` omitted the active photo converts, with Auto Sync. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). Switching on a photo with no measurement whose scan has no tonal range to measure (a flat frame) still converts, with no measurement, and `notMeasured` holds the reason (a photo that can't be read, or a crop with no scan pixels, is still an error); a stated `measure: true`, `border` or `balance` change is an error instead. |
 | `develop.negativePick` | `{x, y, target?}`: the film base (`target: "base"`, the default) or the gray point (`"gray"`) from the scan at a normalized point (outside 0 … 1: the nearest edge). Switches the conversion on and to Advanced, and measures it first if it has no measurement. If the scan has no tonal range to measure, the pick is kept with no measurement and `notMeasured` holds the reason. A photo that can't be read, or a crop with no scan pixels, is still an error. |
+| `develop.negativeRoll` | `{photos?, ids?, id?, balance?}`: Measure Selection as a Roll. Measures the frames `photos` names (or `ids`, or one `id`; default: the selection) together and stores that one measurement, with the balance choice (`neutral` or `scene`; default the active photo's when it is one of the frames, else the first frame's), on every frame that has pixels to contribute, in one undo step (an error while a slider drag is in progress on one of them: end or cancel the drag first). Returns `{measured: [ids], skipped: [{id, reason}], measurement, balance}` (the app reads the frames in the background and answers `{pending: true}` unless `wait: true`). It fails when no frame can contribute or the pooled samples have no tonal range. It is a command of its own, not a mode of `develop.negative`, because it changes no setting but the measurement and its balance. |
+| `develop.copy`, `develop.paste`, `develop.sync` | `groups` may name `convertNegative` and `negativeMeasurement` (see above). A paste or sync that brings the conversion without the measurement to a photo with none measures that photo, and returns `notMeasured: [{id, reason}]` for the ones it could not. |
 | `develop.set` | The sliders above, by id. |
 
 `develop.negative` parameters (each optional; an unknown name or a wrong type is an error, and then
