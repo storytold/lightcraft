@@ -52,7 +52,9 @@ fn decode(code: u32) -> Option<egui::Theme> {
 #[cfg(target_os = "linux")]
 fn gtk_theme() -> Option<egui::Theme> {
     let exe = gsettings_exe(std::env::var_os("PATH").as_deref())?;
-    let output = std::process::Command::new(exe).args(["get", "org.gnome.desktop.interface", "color-scheme"]).output().ok()?;
+    let mut cmd = std::process::Command::new(exe);
+    crate::window_gpu::strip_relaunch_env(&mut cmd);
+    let output = cmd.args(["get", "org.gnome.desktop.interface", "color-scheme"]).output().ok()?;
     if !output.status.success() {
         return None;
     }
