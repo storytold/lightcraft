@@ -181,6 +181,33 @@ fn the_dialog_keeps_its_changed_paths_when_automation_rescans_the_same_folder() 
 }
 
 #[test]
+fn switching_to_fast_sync_rescans_and_remembers_the_choice() {
+    use lightcraft_engine::sync::SyncMode;
+    let dir = Scratch::new("fast-mode");
+    let folder = dir.path("trip");
+    let mut h = changed_folder(&dir);
+    h.view.ctx.enable_accesskit();
+    std::fs::write(dir.path("trip/a.png"), b"replacement").unwrap();
+    std::fs::write(dir.path("trip/a.xmp"), b"contents not needed").unwrap();
+    open_and_scan(&mut h, &folder);
+    h.settle(SETTLE);
+    assert_eq!(counts(&h).changed, 1);
+    assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label().is_some_and(|s| s.starts_with("Scan mode"))));
+    for (method, p) in [("ui.clickWidget", json!({"id":"combo:syncMode"})), ("ui.key", json!({"key":"End"})), ("ui.key", json!({"key":"Enter"}))] {
+        let response = h.request(method, p, T);
+        assert_eq!(response["ok"], true, "{response}");
+    }
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog,Some(Dialog::SynchronizeFolder{counts:Some(c),..}) if c.mode==SyncMode::Fast)));
+    let c = counts(&h);
+    assert_eq!((c.changed, c.sidecars, c.missing, c.new), (0, 1, 1, 1));
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == "syncReadMetadata"));
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), ["a.png", "b.png", "c.png"]);
+    open_and_scan(&mut h, &folder);
+    assert_eq!(counts(&h).mode, SyncMode::Fast);
+}
+
+#[test]
 fn the_dialog_says_what_changed_in_the_folder() {
     let dir = Scratch::new("counts");
     let mut h = changed_folder(&dir);

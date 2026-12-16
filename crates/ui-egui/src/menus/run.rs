@@ -433,6 +433,17 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     // the app's own context: a toast's time comes from its clock (a fresh context's clock is at 0,
     // and a toast set by it was long over by the app's clock: it never showed)
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    if matches!(
+        id,
+        "develop.focusNextControl"
+            | "develop.focusPreviousControl"
+            | "develop.nudgeFocused"
+            | "develop.decreaseFocused"
+            | "develop.increaseFocusedLarge"
+            | "develop.decreaseFocusedLarge"
+    ) {
+        return Some(crate::panels::edit::slider_command(app, &ctx, id, p));
+    }
     const PARTS: [fn(&mut LightcraftApp, &egui::Context, &str, &Value) -> Option<Result<Value, String>>; 12] = [
         ui_commands_1,
         ui_commands_2,
@@ -525,10 +536,7 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 }
             }
         }
-        "view.secondWindow" => {
-            app.ui.second_window = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.second_window);
-            Ok(json!({"show": app.ui.second_window}))
-        }
+        "view.secondWindow" => bool_param(id, p, "show").and_then(|show| crate::panels::second::configure(app, p, show)),
         "view.photoCounts" => {
             app.ui.show_counts = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_counts);
             Ok(json!({"show": app.ui.show_counts}))
@@ -817,6 +825,14 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"reference": id}))
         }
         "compare.swap" => crate::panels::compare::swap(app),
+        "compare.topBottom" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.compare_top_bottom);
+            if app.ui.compare_top_bottom != on {
+                app.ui.compare_top_bottom = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Compare Top and Bottom" } else { "Compare Side by Side" }));
+            }
+            json!({"on": on})
+        }),
         "compare.set" => {
             let Some(id) = p.get("id").and_then(Value::as_u64) else { return Some(Err("compare.set needs `id`".into())) };
             crate::panels::compare::set_photo(app, lightcraft_catalog::PhotoId(id), p.get("side").and_then(Value::as_str))
@@ -1190,6 +1206,14 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.show_clipping = !app.ui.show_clipping;
             Ok(Value::Null)
         }
+        "view.compositionGrid" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.composition_grid);
+            if on != app.ui.composition_grid {
+                app.ui.composition_grid = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Composition Grid On" } else { "Composition Grid Off" }));
+            }
+            json!({"on": on})
+        }),
         "view.visualizeHdr" => {
             // {on?}; no params toggles. Shown on photos edited in HDR (see `develop.hdr`).
             app.ui.hdr_visualize = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.hdr_visualize);
@@ -1402,6 +1426,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
             json!({"soloSections": app.ui.single_panel})
         }),
+        "view.syncMode" => crate::sync::set_mode(app, p),
         "view.filterBar" => {
             app.ui.filter_bar = !app.ui.filter_bar;
             if app.ui.filter_bar && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
