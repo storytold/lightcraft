@@ -502,16 +502,54 @@ fn rights_params_are_checked_and_round_trip() {
 }
 
 #[test]
+fn legacy_watermark_text_keeps_braces_literal_after_a_preset_round_trip() {
+    let text = "Proof {caption} · {filename}";
+    let mut p = crate::rename::sample_photo();
+    p.meta.caption = "Unpublished".into();
+    for input in [json!(text), json!({"text": text}), json!({"text":text,"photoTags":null})] {
+        let opts = ExportOptions::from_params(&json!({"watermark":input})).unwrap();
+        let mut wm = ExportOptions::from_params(&opts.to_json()).unwrap().watermark.unwrap();
+        wm.expand_text(&p, None);
+        assert_eq!(wm.text, text);
+    }
+}
+
+#[test]
+fn watermark_rights_can_replace_visible_text_without_embedding_metadata() {
+    let mut params = json!({
+        "format":"png", "metadata":"none", "rights":{"creator":"Studio", "copyright":"© Studio"},
+        "watermark":{"text":"{Creator} · {copyright}", "photoTags":true}
+    });
+    let opts = ExportOptions::from_params(&params).unwrap();
+    let p = crate::rename::sample_photo();
+    assert!(export_metadata(&p, &lightcraft_catalog::Catalog::new(), &opts).is_none());
+    let mut wm = ExportOptions::from_params(&opts.to_json()).unwrap().watermark.unwrap();
+    wm.expand_text(&p, opts.rights.as_deref());
+    assert_eq!(wm.text, "Studio · © Studio");
+
+    params["watermark"]["text"] = json!("{copyright}");
+    assert!(ExportOptions::from_params(&params).is_err(), "creator is unused");
+    params["rights"] = json!({"copyright":"© Studio"});
+    params["watermark"]["image"] = json!("logo.png");
+    assert!(ExportOptions::from_params(&params).is_err(), "graphics hide the text");
+}
+
+#[test]
 fn export_watermark_expands_photo_text_once_and_respects_rights() {
     let mut p = crate::rename::sample_photo();
     p.meta.caption = "Dawn / {title}\nPier".into();
     p.meta.copyright = "Old notice".into();
     let rights = RightsOverride { copyright: Some("New © / Notice".into()), creator: Some(String::new()), ..Default::default() };
-    let mut wm =
-        Watermark { text: "{caption} | {title} | {date} | {copyright} | {creator} | {filename} | {file} | {unknown}".into(), ..Default::default() };
+    let mut wm = Watermark {
+        text: "{caption} | {title} | {date} | {copyright} | {creator} | {filename} | {file} | {unknown}".into(),
+        photo_tags: true,
+        ..Default::default()
+    };
+    wm.expand_text(&p, Some(&rights));
+    // Braces in the resulting caption must never be treated as a second template.
     wm.expand_text(&p, Some(&rights));
     assert_eq!(wm.text, "Dawn / {title}\nPier | Harbour | 2026-01-14 | New © / Notice |  | IMG_0042 | IMG_0042.CR3 | {unknown}");
-    let mut graphic = Watermark { image: "logo.png".into(), text: "{caption}".into(), ..Default::default() };
+    let mut graphic = Watermark { image: "logo.png".into(), text: "{caption}".into(), photo_tags: true, ..Default::default() };
     graphic.expand_text(&p, None);
     assert_eq!(graphic.text, "{caption}", "the hidden text of a graphic watermark is left alone");
 }
@@ -526,7 +564,7 @@ fn batch_watermarks_render_each_caption_even_when_file_metadata_is_omitted() {
     }
     let options = |text| {
         ExportOptions::from_json(&json!({
-            "format":"png", "width":192, "metadata":"none", "watermark":{"text":text, "size":0.14, "opacity":1.0}
+            "format":"png", "width":192, "metadata":"none", "watermark":{"text":text, "photoTags":true, "size":0.14, "opacity":1.0}
         }))
     };
     let template = options("{caption}");
@@ -1598,10 +1636,10 @@ fn watermark_params_are_validated() {
     use serde_json::json;
     let err = |w: serde_json::Value| ExportOptions::from_params(&json!({"watermark": w})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err(json!(5)).contains(
-        "`watermark` must be text or an object {text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}"
+        "`watermark` must be text or an object {text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}"
     ));
     assert!(err(json!({"text": "x", "bogus": 1})).contains(
-        "unknown watermark key `bogus` (one of text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth)"
+        "unknown watermark key `bogus` (one of text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth)"
     ));
     assert!(err(json!({"text": "x", "sizee": 0.1})).contains("did you mean `size`"));
     for size in [json!(3), json!(0.5001), json!(0), json!("big")] {
@@ -1622,6 +1660,7 @@ fn watermark_params_are_validated() {
     assert!(err(json!({"text": "x", "color": [255, 255]})).contains("`watermark.color` must be [r, g, b]"));
     assert!(err(json!({"text": "x", "color": [255, 255, 256]})).contains("`watermark.color`"));
     assert!(err(json!({"text": "x", "vertical": "yes"})).contains("`watermark.vertical` must be true or false"));
+    assert!(err(json!({"text": "{title}", "photoTags": "false"})).contains("`watermark.photoTags` must be true or false"));
     assert!(err(json!({"text": 7})).contains("`watermark.text` must be a string"));
     // the documented shapes pass and read as before
     let o = ExportOptions::from_params(&json!({"watermark": "© me"})).unwrap();

@@ -194,13 +194,16 @@ pub(super) fn export_dialog_params(
     resize: &lightcraft_engine::export::Resize,
     limit_kb: u32,
 ) -> serde_json::Value {
-    // Metadata None on a rendered format embeds nothing: a preset's rights (not shown in the dialog)
-    // have nothing to apply to there, and `app.export` would refuse them. Original and DNG keep them.
-    let rights_apply = !(opts.format.is_rendered() && opts.metadata == lightcraft_engine::export::MetadataPolicy::None);
+    // With no embedded metadata, a preset can still supply the visible attribution.
+    let rights = if opts.format.is_rendered() && opts.metadata == lightcraft_engine::export::MetadataPolicy::None {
+        opts.watermark_rights()
+    } else {
+        opts.rights.clone()
+    };
     let o = lightcraft_engine::export::ExportOptions {
         resize: (!full_size).then_some(*resize),
         limit_kb: (limit_kb > 0).then_some(limit_kb),
-        rights: opts.rights.clone().filter(|_| rights_apply),
+        rights,
         ..opts.clone()
     };
     o.to_json()

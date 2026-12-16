@@ -98,7 +98,7 @@ pub struct ExportOptions {
     /// Rights metadata written into the exported files in place of the photo's own (issue #5067); the
     /// catalogue and the sidecar are not changed. The creator also feeds `{creator}` in file names. `None` = the photo's values.
     pub rights: Option<Box<RightsOverride>>,
-    /// Text watermark (photo tags such as `{caption}` expand for each rendered export) or graphic.
+    /// Text watermark (optionally with photo tags) or graphic.
     pub watermark: Option<Watermark>,
     /// Output colour space (AVIF is always sRGB: its muxer cannot embed a profile; lossy JPEG XL
     /// writes Adobe RGB and ProPhoto as Rec. 2020, see [`ExportOptions::effective_space`]).
