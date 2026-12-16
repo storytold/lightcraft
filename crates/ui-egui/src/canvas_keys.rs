@@ -65,6 +65,10 @@ pub fn handle(ui: &mut Ui, key: &str, name: &str, value: String, at: Pos2) -> Ha
         return out;
     }
     mark_focused(ui.ctx(), id);
+    // the arrows move the handle: egui keeps them from moving the focus to the nearest widget
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false });
+    });
     // a ring shows where the focus is
     ui.painter().circle_stroke(at, 9.0, egui::Stroke::new(2.0, ui.visuals().selection.stroke.color));
     ui.painter().circle_stroke(at, 11.0, egui::Stroke::new(1.0, egui::Color32::BLACK));

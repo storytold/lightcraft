@@ -181,6 +181,12 @@ impl Indexes {
     pub(crate) fn keywords_changed(&mut self) {
         self.keywords.take();
     }
+
+    /// Whether the keyword index is built (not forgotten since it last was).
+    #[cfg(test)]
+    pub(crate) fn keywords_built(&self) -> bool {
+        self.keywords.get().is_some()
+    }
 }
 
 /// A map from photos, for a pass over the library that asks about each one in id order.

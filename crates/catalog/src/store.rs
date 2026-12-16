@@ -242,6 +242,9 @@ pub(crate) fn check_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::
     Ok(())
 }
 
+/// Most bytes of one catalog file read into memory.
+const MAX_READ: u64 = 8 << 30;
+
 impl Store for FsStore {
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -249,7 +252,7 @@ impl Store for FsStore {
             // what was handed over, written or still held
             return w.read();
         }
-        let bytes = match std::fs::read(self.path(name)) {
+        let bytes = match crate::safe_file::read_regular(self.path(name), MAX_READ) {
             Ok(b) => Some(b),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -306,7 +309,7 @@ impl Store for FsStore {
         let tmp = self.path(&format!("{name}.tmp"));
         let mut file = create_staging(&tmp)?;
         let written = (|| {
-            let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, &mut file), n: 0 };
+            let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, &mut file), n: 0, limit: MAX_READ };
             fill(&mut w)?;
             w.flush()?;
             let n = w.n;
@@ -484,14 +487,19 @@ impl Store for FsStore {
     }
 }
 
-/// Counts the bytes written through it.
+/// Counts the bytes written through it, and refuses more than [`MAX_READ`]: a file this store cannot read
+/// back is not committed over the one it can (the write fails and the old file stays).
 struct Counter<W> {
     inner: W,
     n: u64,
+    limit: u64,
 }
 
 impl<W: io::Write> io::Write for Counter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.n.saturating_add(buf.len() as u64) > self.limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("more than the {} bytes a catalog file may hold", self.limit)));
+        }
         let k = self.inner.write(buf)?;
         self.n += k as u64;
         Ok(k)
@@ -615,6 +623,19 @@ mod tests_failed_write {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(name)).unwrap();
         dir
+    }
+
+    mod counter_tests {
+        use super::super::Counter;
+        use std::io::Write;
+
+        #[test]
+        fn a_counter_refuses_what_passes_its_limit() {
+            let mut c = Counter { inner: Vec::new(), n: 0, limit: 8 };
+            c.write_all(b"12345678").unwrap();
+            assert_eq!(c.write(b"9").unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(c.inner, b"12345678");
+        }
     }
 
     /// A write that can't land (here the rename fails, the name being a directory) leaves no staging file behind: the

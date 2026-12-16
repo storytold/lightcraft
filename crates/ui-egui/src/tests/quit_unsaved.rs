@@ -156,7 +156,7 @@ fn damaged_settings_file_is_shown() {
     h.step();
     h.step();
     assert_eq!(h.app.notices.len(), 1);
-    assert!(h.app.notices[0].contains("presets.json is damaged"), "{:?}", h.app.notices);
+    assert!(h.app.notices[0].text.contains("presets.json is damaged"), "{:?}", h.app.notices);
     assert!(has(&h, "button:noticeOk"));
     assert!(files.files.lock().unwrap().keys().any(|k| k.starts_with("presets.json.corrupt-")));
     click(&mut h, "button:noticeOk");

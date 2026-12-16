@@ -271,13 +271,19 @@ pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &s
         params["ids"] = json!(ids);
     }
     let r = app.run("photo.moveToFolder", params)?;
+    keep_selection_visible(app);
+    Ok(r["moved"].as_u64().unwrap_or(0))
+}
+
+/// After a move: the photos no longer in the view leave the selection, and the active photo
+/// with them.
+pub(crate) fn keep_selection_visible(app: &mut LightcraftApp) {
     let visible: std::collections::HashSet<lightcraft_catalog::PhotoId> = app.session.visible_cloned().into_iter().collect();
     let sel = &mut app.session.selection;
     sel.ids.retain(|id| visible.contains(id));
     if sel.active.is_some_and(|a| !visible.contains(&a)) {
         sel.active = sel.ids.first().copied();
     }
-    Ok(r["moved"].as_u64().unwrap_or(0))
 }
 
 /// What a move of `n` photos into the folder `name` says: how many moved and that Undo moves them

@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::develop::{DevelopSettings, EmbeddedLens};
 use lightcraft_engine::media::{DecodedSource, MediaCache, RenderJob, SourceLevel, SourceRef};
-use lightcraft_engine::pipeline::{Quality, RenderRequest, Rendered, SourceInfo, StageCache};
+use lightcraft_engine::pipeline::{OutputSpace, Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_preview::{Hash128, Lru, PreviewCache};
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +66,10 @@ pub struct WireJob {
     pub window: Option<[usize; 4]>,
     #[serde(default)]
     pub curve_input: Option<lightcraft_engine::pipeline::curve_input::CurveInput>,
+    /// The colour space to render into (the scopes' render may ask for another than sRGB); sRGB for a job sent
+    /// before the field existed.
+    #[serde(default)]
+    pub space: OutputSpace,
 }
 
 impl WireJob {
@@ -105,6 +109,7 @@ impl WireJob {
             overlay: job.request.overlay.to_parts(),
             window: job.request.window.map(|w| [w.x, w.y, w.w, w.h]),
             curve_input: job.curve_input,
+            space: job.request.space,
         }
     }
 
@@ -129,8 +134,8 @@ impl WireJob {
             quality: if self.draft { Quality::Draft } else { Quality::Full },
             apply_crop: self.apply_crop,
             overlay: lightcraft_engine::pipeline::Overlay::from_parts(self.overlay.0, self.overlay.1),
-            // workers render previews (exports run in-process)
-            space: lightcraft_engine::pipeline::OutputSpace::Srgb,
+            // (previews are sRGB; the scopes' render is in the space they measure in. Exports run in-process)
+            space: self.space,
             depth: lightcraft_engine::pipeline::OutputDepth::U8,
             proof: None,
             window: self.window.map(|[x, y, w, h]| lightcraft_engine::pipeline::PixelWindow { x, y, w, h }),
@@ -139,11 +144,24 @@ impl WireJob {
         }
     }
 
+    /// The photo's profile chosen by hand, which its raw is decoded with ([`lightcraft_engine::media::RawDecode::lens`]).
+    fn chosen_lens(&self) -> Option<EmbeddedLens> {
+        self.lens.filter(|l| l.source == lightcraft_engine::develop::LensSource::Chosen)
+    }
+
     /// Identifies the decoded source this job needs.
     fn source_key(&self) -> String {
         match &self.origin {
             Source::File { path } => {
-                format!("{}:{:?}:{}:{}:{path}", self.cache_generation, self.source_identity, self.max_edge, self.settings.removes_hot_pixels())
+                // (a profile chosen by hand is part of the decode: the camera look is fitted with it)
+                let chosen = format!("{:?}", self.chosen_lens());
+                format!(
+                    "{}:{:?}:{}:{}:{chosen}:{path}",
+                    self.cache_generation,
+                    self.source_identity,
+                    self.max_edge,
+                    self.settings.removes_hot_pixels()
+                )
             }
             Source::Demo { scene } => format!("{}:{:?}:{}:demo:{scene}", self.cache_generation, self.source_identity, self.max_edge),
         }
@@ -197,9 +215,10 @@ impl WorkerCore {
                 let src = match (&job.origin, original) {
                     (Source::File { .. }, Some(bytes)) => {
                         let outliers = job.settings.removes_hot_pixels();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers };
+                        let lens = job.chosen_lens();
+                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, lens: lens.as_ref() };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
-                        DecodedSource { outliers, ..DecodedSource::new(Arc::new(image), Some(info)) }
+                        DecodedSource { outliers, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }
                     (Source::File { path }, None) => return Err(format!("{path}: original not found in browser storage")),
                     (origin @ Source::Demo { .. }, _) => self.media.origin_ref(origin, job.max_edge).load_source()?,
@@ -525,6 +544,29 @@ mod tests {
         assert_eq!(old.request().window, None);
     }
 
+    // Review of #5517: a scopes job in another colour space renders in it on a worker too, as in-process; a job sent
+    // before the field existed renders sRGB
+    #[test]
+    fn a_job_in_another_space_renders_in_it_on_a_worker() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let job = s.thumb_job(id, 128).unwrap().with_space(OutputSpace::DisplayP3);
+        let wire = WireJob::from_job(&job, false, "Scopes");
+        let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        assert_eq!(wire.request().space, OutputSpace::DisplayP3);
+        let mut core = WorkerCore::default();
+        let p3 = core.render(&wire, None).unwrap();
+        // (the CPU reference, as `wire_job_renders_like_the_engine` uses)
+        let source = job.source.load_source().unwrap();
+        let native = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info), &job.settings, &job.request);
+        assert_eq!(p3.image.data, native.image.data, "rendered in Display P3, as in-process");
+        let mut old = serde_json::to_value(&wire).unwrap();
+        old.as_object_mut().unwrap().remove("space");
+        let old: WireJob = serde_json::from_value(old).unwrap();
+        assert_eq!(old.request().space, OutputSpace::Srgb);
+        assert_ne!(core.render(&old, None).unwrap().image.data, p3.image.data, "sRGB is another rendering");
+    }
+
     #[test]
     fn wire_job_renders_like_the_engine() {
         let mut s = Session::with_demo();
@@ -579,6 +621,7 @@ mod tests {
             overlay: (0, 0.0),
             window: None,
             curve_input: None,
+            space: OutputSpace::Srgb,
         };
         let mut core = WorkerCore::default();
         assert_eq!(core.needs_original(&job).as_deref(), Some(hash.as_str()));

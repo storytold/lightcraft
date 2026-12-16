@@ -14,7 +14,7 @@ use craft::ui::runtime::env::{WheelScope, with_env};
 use craft::ui::runtime::keys::{ScalarKeyPolicy, ScalarKeyTrigger};
 use craft::ui::value_drag::{DragModifier, DragModifiers, SliderScale, TrackFace};
 use egui::{Rect, Ui};
-use lightcraft_develop::{ControlSpec, Track};
+use lightcraft_develop::{ControlSpec, KelvinScale, Track};
 
 /// What a slider did this pass, as one summary of the framework's edit stream.
 #[derive(Default, Debug, Clone, Copy)]
@@ -64,6 +64,37 @@ pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_
 pub fn slider_named(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label: Option<&str>, spoken: Option<&str>) -> SliderOut {
     let row = Row { spec, value, enabled, label, salt: egui::Id::NULL, record: None };
     let shown = field_named(ui, &row, spoken);
+    if !real(ui) {
+        return SliderOut::default();
+    }
+    summarize(&shown.events, value)
+}
+
+/// [`slider_salted`] that paints `short` and is heard by its control's own label: the Channel Mixer draws "Red",
+/// "Green" and "Blue" under each output's sub-title, and a screen reader hears "Blue from Red" (issue #2158).
+pub(crate) fn slider_short(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, short: &str, salt: egui::Id) -> SliderOut {
+    let spoken = crate::i18n::tr(spec.label).to_owned();
+    let row = Row { spec, value, enabled, label: Some(short), salt, record: None };
+    let shown = field_named(ui, &row, Some(&spoken));
+    if !real(ui) {
+        return SliderOut::default();
+    }
+    summarize(&shown.events, value)
+}
+
+/// [`slider_salted`] with the Kelvin temperature's track on `kelvin` (Settings ▸ Interface ▸ Temp slider scale);
+/// every other control's track is linear whatever it is.
+pub(crate) fn slider_on(
+    ui: &mut Ui,
+    spec: &ControlSpec,
+    value: f64,
+    enabled: bool,
+    label: Option<&str>,
+    salt: egui::Id,
+    kelvin: KelvinScale,
+) -> SliderOut {
+    let row = Row { spec, value, enabled, label, salt, record: None };
+    let shown = field_on(ui, &row, None, kelvin);
     if !real(ui) {
         return SliderOut::default();
     }
@@ -141,6 +172,8 @@ struct RowProps<'a> {
     name: String,
     id: egui::Id,
     scrub_rate: f64,
+    #[memo_props(hash = "a plain enum of the Temp slider scale choices; its Hash tells the scales apart")]
+    kelvin: KelvinScale,
     events: Outbox<'a, EditEvents<f64>>,
 }
 
@@ -158,13 +191,23 @@ thread_local! {
 }
 
 fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
+    field_on(ui, row, spoken, KelvinScale::default())
+}
+
+/// [`field_named`] with the Kelvin temperature's track on `kelvin`.
+pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin: KelvinScale) -> Shown {
     let spec = row.spec;
     let name = crate::i18n::tr(row.label.unwrap_or(spec.label)).to_owned();
     let id = ui.scope_id().with(("lc-slider", spec.id, row.salt));
-    // A scrub of the value moves it as far as the same drag on the thumb: the range over the track's value span
-    // (as the last pass laid it out; before that, the row's width less its margins and a thumb).
+    // A scrub of the value moves it as far as the same drag on the thumb where the press starts: the track's slope
+    // at the value over the track's value span (as the last pass laid it out; before that, the row's width less its
+    // margins and a thumb). The rate is held while a button is down, so it stays the same for the whole drag: one
+    // that followed the scrubbed value would feed back on itself on a track that is not linear.
     let span = ui.data(|data| data.get_temp::<f32>(id.with("span"))).unwrap_or(ui.available_width() - 46.0 - 14.0).max(1.0);
-    let scrub_rate = (spec.max - spec.min) / f64::from(span);
+    let held = ui.input(|input| input.pointer.any_down()).then(|| ui.data(|data| data.get_temp::<f64>(id.with("scrub-slope")))).flatten();
+    let slope = held.unwrap_or_else(|| track_slope(spec, row.value, kelvin));
+    ui.data_mut(|data| data.insert_temp(id.with("scrub-slope"), slope));
+    let scrub_rate = slope / f64::from(span);
     let mut sent = Vec::new();
     let props = RowProps {
         spec: *spec,
@@ -174,6 +217,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
         name: name.clone(),
         id,
         scrub_rate,
+        kelvin,
         events: Outbox::new(&mut sent),
     };
     // The record stays outside the view: a replay adds the settled row's parts to it, so every pass still names them.
@@ -189,10 +233,43 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
             let _ = MemoView::new(id, props, show_row).show(ui);
         }
     });
-    let events = sent.pop().unwrap_or_default();
+    let mut events = sent.pop().unwrap_or_default();
     let mut track = None;
+    let mut value_id = None;
     if let Some(record) = record {
-        track = publish(ui, row, id, spoken.unwrap_or(&name), &events, &record);
+        (track, value_id) = publish(ui, row, id, spoken.unwrap_or(&name), &events, &record);
+    }
+    if real(ui)
+        && let Some(value_id) = value_id
+    {
+        // The edit lands after the pass that pushed it, so the new value shows up in a later pass: that one speaks it.
+        let announce_key = id.with("lc-value-announce");
+        let marker = ui.ctx().data(|data| data.get_temp::<Announce>(announce_key));
+        if let Some(marker) = marker {
+            let frame = ui.ctx().cumulative_frame_nr();
+            if marker.announced.is_some_and(|announced| frame > announced) {
+                // The frame that spoke it completed, so it was seen; a discarded pass and its retry share a frame.
+                ui.ctx().data_mut(|data| data.remove::<Announce>(announce_key));
+            } else if row.value != marker.before {
+                // Kept until that frame completes: a discarded pass rebuilds the tree in its retry, which needs the flag too.
+                ui.ctx().accesskit_node_builder(value_id, |node| node.set_live(egui::accesskit::Live::Polite));
+                let marker = Announce { announced: Some(frame), ..marker };
+                ui.ctx().data_mut(|data| data.insert_temp(announce_key, marker));
+            } else if ui.ctx().cumulative_pass_nr() > marker.pass.saturating_add(2) {
+                ui.ctx().data_mut(|data| data.remove::<Announce>(announce_key));
+            }
+        }
+        if let Some(steps) = take_value_nudge(ui.ctx(), spec.id)
+            && row.enabled
+            && ui.is_enabled()
+        {
+            let after = super::nudged(spec, row.value, f64::from(steps));
+            if after != row.value {
+                events.push(EditEvent::set(Mixed::Same(row.value), after, spec.label.into(), None));
+                let marker = Announce { before: row.value, pass: ui.ctx().cumulative_pass_nr(), announced: None };
+                ui.ctx().data_mut(|data| data.insert_temp(announce_key, marker));
+            }
+        }
     }
     Shown { events, track }
 }
@@ -207,7 +284,7 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
     // Lightroom's keys: a nudge is about 1/200 of the range on the control's steps, Shift five, on the hovered or
     // the focused row; a wheel notch is a nudge too.
     let policy = ScalarKeyPolicy::new(nudge).model_step(spec.step).shift_factor(5.0).trigger(ScalarKeyTrigger::HoveredOrFocused);
-    let (id, enabled, value, scrub_rate) = (props.id, props.enabled, props.value, props.scrub_rate);
+    let (id, enabled, value, scrub_rate, kelvin) = (props.id, props.enabled, props.value, props.scrub_rate, props.kelvin);
     let name = props.name.clone();
     // A vertical wheel edits only a row a press selected; a sideways swipe edits the row under the pointer.
     let out = with_env(
@@ -236,7 +313,7 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                             NumberCodec::new(Reader::new(), usize::from(spec.decimals))
                                 .parse_with(move |text| super::typed_value(&number_spec, text)),
                         )
-                        .scale(if spec.id == "wb.temp" { SliderScale::custom(kelvin_position, kelvin_value_at) } else { SliderScale::Linear })
+                        .scale(if spec.id == "wb.temp" { kelvin_scale(kelvin) } else { SliderScale::Linear })
                         .fill(false)
                         .tooltip(crate::i18n::tr(VALUE_HINT).to_owned())
                         .enabled(enabled)
@@ -261,8 +338,76 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
     props.events.send(out.edit.events);
 }
 
+/// A nudge's edit that has been pushed but not yet seen in the row: the value before it, the pass that pushed it, and
+/// the frame that spoke the new value (set once the row shows it). The marker stays until that frame completes, so a
+/// discarded pass and its retry, which share a frame, both carry the live flag.
+#[derive(Clone, Copy)]
+struct Announce {
+    before: f64,
+    pass: u64,
+    announced: Option<u64>,
+}
+
+/// A pointer-over-the-value nudge waiting for the pass that draws its row: the control's name (the same on every
+/// photo, unlike the readout's id) and the steps (Shift is five) the arrow presses of one input batch add up to.
+#[derive(Clone)]
+struct ValueNudge {
+    control: String,
+    steps: i32,
+}
+
+fn value_nudge_key() -> egui::Id {
+    egui::Id::unique("lc-hover-value-nudge")
+}
+
+/// The name a control shares its hover target with: white balance has a raw row and a rendered-photo row, and a nudge
+/// queued over one belongs to the other after the photo changes.
+fn hover_target(control: &str) -> &str {
+    match control {
+        "wb.tempRel" => "wb.temp",
+        "wb.tintRel" => "wb.tint",
+        other => other,
+    }
+}
+
+fn same_target(a: &str, b: &str) -> bool {
+    hover_target(a) == hover_target(b)
+}
+
+/// Queues `steps` for the control named `control`; later calls in the same batch add up.
+pub(crate) fn queue_value_nudge(ctx: &egui::Context, control: &str, steps: i32) {
+    ctx.data_mut(|data| {
+        let key = value_nudge_key();
+        let steps = match data.get_temp::<ValueNudge>(key) {
+            Some(old) if same_target(&old.control, control) => old.steps.saturating_add(steps),
+            _ => steps,
+        };
+        data.insert_temp(key, ValueNudge { control: control.to_owned(), steps });
+    });
+}
+
+/// Forgets a waiting nudge.
+pub(crate) fn drop_value_nudge(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<ValueNudge>(value_nudge_key()));
+}
+
+/// Whether a nudge is waiting to be applied.
+pub(crate) fn value_nudge_pending(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<ValueNudge>(value_nudge_key()).is_some())
+}
+
+/// Takes the waiting nudge when it is for the control named `control`.
+fn take_value_nudge(ctx: &egui::Context, control: &str) -> Option<i32> {
+    ctx.data_mut(|data| {
+        let key = value_nudge_key();
+        let pending = data.get_temp::<ValueNudge>(key).filter(|pending| same_target(&pending.control, control))?;
+        data.remove::<ValueNudge>(key);
+        Some(pending.steps)
+    })
+}
+
 /// Names the row's real parts for automation, says how to reset it, keeps the shortcut gate's slider focus and
-/// gives the value field back after a typed edit ends. Returns the track's id.
+/// gives the value field back after a typed edit ends. Returns the track's id and the value readout's.
 fn publish(
     ui: &Ui,
     row: &Row<'_>,
@@ -270,12 +415,13 @@ fn publish(
     name: &str,
     events: &EditEvents<f64>,
     record: &craft::ui::runtime::inspect::Recorded,
-) -> Option<egui::Id> {
+) -> (Option<egui::Id>, Option<egui::Id>) {
     let spec = row.spec;
     let ctx = ui.ctx();
     let focused = craft::ui::runtime::focus::focused_rec(ctx);
     let reset_hint = crate::i18n::tr_format!("{name} — double-click to reset it", name = name);
     let mut track = None;
+    let mut value = None;
     let mut number_focus = None;
     let mut engaged = Engaged { rect: Rect::NOTHING, held: false };
     let ended = events.iter().any(|event| matches!(event, EditEvent::Set { .. } | EditEvent::Commit { .. } | EditEvent::Cancel { .. }));
@@ -315,10 +461,12 @@ fn publish(
         // The recorded element is the actual framework owner, also for an arena child with no egui response of its
         // own: the alias names it, it is no second widget.
         let hit = match ctx.read_response(element.id) {
-            Some(response) => super::WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect },
+            Some(response) => {
+                super::WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() }
+            }
             None => {
                 let Some(layer_id) = ctx.data(|data| data.get_temp::<egui::LayerId>(id.with("layer"))) else { continue };
-                super::WidgetHit { id: element.id, layer_id, interact_rect: rect.intersect(ui.clip_rect()) }
+                super::WidgetHit { id: element.id, layer_id, interact_rect: rect.intersect(ui.clip_rect()), enabled: row.enabled && ui.is_enabled() }
             }
         };
         let focus = focused.as_ref().filter(|focused| focused.stop.id == element.id);
@@ -337,7 +485,7 @@ fn publish(
                     // thumbs. Naming that span keeps a fraction along `slider:` the same fraction of the scale.
                     target = rect.shrink2(egui::vec2((thumb.bounds.width() * 0.5).min(rect.width() * 0.5), 0.0));
                     ctx.data_mut(|data| data.insert_temp(id.with("span"), target.width()));
-                    super::register_geometry(ctx, format!("sliderThumb:{}", spec.id), thumb.bounds);
+                    super::register_hit(ctx, format!("sliderThumb:{}", spec.id), thumb.bounds, hit);
                     hint(ui, element.id, thumb.bounds, row.enabled.then_some(reset_hint.as_str()));
                 }
                 if let Some(focus) = focus
@@ -348,6 +496,9 @@ fn publish(
                 }
             }
             "sliderValue" => {
+                if value.is_none() {
+                    value = Some(element.id);
+                }
                 if let Some(focus) = focus {
                     number_focus = Some(focus.stop.root);
                 }
@@ -362,6 +513,7 @@ fn publish(
                 hint(ui, element.id, rect, row.enabled.then_some(reset_hint.as_str()));
             }
         }
+        let hit = super::WidgetHit { enabled: if prefix == "sliderValue" { row.enabled && ui.is_enabled() } else { hit.enabled }, ..hit };
         super::register_hit(ctx, format!("{prefix}:{}", spec.id), target, hit);
         // `sliderField:` is the editor: it is there while a value is being typed, as the old field was
         if prefix == "sliderValue" && focus.is_some_and(|focus| focus.stop.text) && !giving_back {
@@ -378,7 +530,7 @@ fn publish(
         ctx.data_mut(|data| data.insert_temp(pending_key, true));
     }
     ctx.data_mut(|data| data.insert_temp(id.with("engaged"), engaged));
-    track
+    (track, value)
 }
 
 /// Whether the key named `code` went down in this pass, for the reader `key`, which keeps its own memory of the key
@@ -410,13 +562,57 @@ fn hint(ui: &Ui, owner: egui::Id, area: Rect, text: Option<&str>) {
     craft::ui::contract::tooltip::at_pointer(ui, owner, tip.as_ref(), at, pressed);
 }
 
+/// How far the value moves over a whole track at the thumb's pace around `value`: the range on a linear track. On
+/// the Kelvin temperature it is the track's slope there (100 K per 1 % of the track in the even left half, more and
+/// more in the logarithmic right half), not the whole 2000–50000 K range, which made a scrub near daylight about
+/// five times coarser than the thumb.
+fn track_slope(spec: &ControlSpec, value: f64, kelvin: KelvinScale) -> f64 {
+    let at = spec.position_on(value, kelvin);
+    let (low, high) = ((at - 0.01).max(0.0), (at + 0.01).min(1.0));
+    (spec.value_at_on(high, kelvin) - spec.value_at_on(low, kelvin)) / (high - low)
+}
+
+/// The Kelvin temperature's track on `scale` ([`ControlSpec::position_on`]).
+fn kelvin_scale(scale: KelvinScale) -> SliderScale {
+    match scale {
+        KelvinScale::Lightroom => SliderScale::custom(kelvin_position, kelvin_value_at),
+        KelvinScale::Logarithmic => SliderScale::custom(kelvin_log_position, kelvin_log_value_at),
+        KelvinScale::Mired => SliderScale::custom(kelvin_mired_position, kelvin_mired_value_at),
+    }
+}
+
+/// The Kelvin temperature's position on `scale` (the framework's scale functions are plain `fn`s, one pair per scale).
+fn kelvin_position_on(value: f64, scale: KelvinScale) -> f64 {
+    lightcraft_develop::controls::find("wb.temp").map_or(0.0, |spec| spec.position_on(value, scale))
+}
+
+fn kelvin_value_at_on(position: f64, scale: KelvinScale) -> f64 {
+    lightcraft_develop::controls::find("wb.temp").map_or(6500.0, |spec| spec.value_at_on(position, scale))
+}
+
 /// Lightroom's Kelvin track: 2000–7000 K over the left half, logarithmic up to 50000 K ([`ControlSpec::position`]).
 fn kelvin_position(value: f64, _min: f64, _max: f64) -> f64 {
-    lightcraft_develop::controls::find("wb.temp").map_or(0.0, |spec| spec.position(value))
+    kelvin_position_on(value, KelvinScale::Lightroom)
 }
 
 fn kelvin_value_at(position: f64, _min: f64, _max: f64) -> f64 {
-    lightcraft_develop::controls::find("wb.temp").map_or(6500.0, |spec| spec.value_at(position))
+    kelvin_value_at_on(position, KelvinScale::Lightroom)
+}
+
+fn kelvin_log_position(value: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_position_on(value, KelvinScale::Logarithmic)
+}
+
+fn kelvin_log_value_at(position: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_value_at_on(position, KelvinScale::Logarithmic)
+}
+
+fn kelvin_mired_position(value: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_position_on(value, KelvinScale::Mired)
+}
+
+fn kelvin_mired_value_at(position: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_value_at_on(position, KelvinScale::Mired)
 }
 
 /// The colour ramp of a coloured track (temperature, tint, the mixer's bands, gradients), drawn in the real

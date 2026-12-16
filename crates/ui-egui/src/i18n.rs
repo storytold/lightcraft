@@ -379,6 +379,11 @@ pub(crate) fn plural_s(n: usize) -> &'static str {
 // `locales/*-formats.json`.
 include!(concat!(env!("OUT_DIR"), "/tr-formats.rs"));
 
+/// Feedback after the browser confirms a clipboard write.
+pub(crate) fn copied_file_paths(count: usize) -> String {
+    if count == 1 { tr("Copied one file path").to_owned() } else { tr_format!("Copied {count} file paths", count = count) }
+}
+
 /// The web build's notice for a dropped file the browser could not read.
 pub fn dropped_file_unreadable(name: &str, error: &str) -> String {
     tr_format!("Could not read {name}: {e}", name = name, e = error)

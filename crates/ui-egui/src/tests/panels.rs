@@ -170,6 +170,41 @@ fn a_narrow_window_shrinks_the_panels_without_forgetting_their_width() {
     assert_eq!(widget(&h, "panel:right_panel").width(), 480.0);
 }
 
+/// With the Library, Tools and Presets all open, a narrow window shows Presets as a tab of Tools' column so the
+/// photo keeps its width instead of the panels drawing over each other; the saved layout keeps Presets' own column.
+#[test]
+fn a_narrow_window_with_three_panels_open_tabs_the_inner_one_instead_of_overlapping() {
+    use crate::docking::{Panel, column_rect, columns};
+    use craft::behavior::dock::DockEdge;
+    let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "edit", "leftPanel": true}));
+    h.app.run("panel.presets", json!({})).unwrap();
+    h.settle(SETTLE);
+    let end_columns =
+        |h: &Headless| columns(h.app.ui.docking.as_ref().unwrap(), DockEdge::End).into_iter().map(|(_, groups)| groups).collect::<Vec<_>>();
+    let own_columns = vec![vec![vec![Panel::Tools]], vec![vec![Panel::Presets]]];
+    assert_eq!(end_columns(&h), own_columns);
+    let column = |h: &Headless, panel| column_rect(&h.view.ctx, panel);
+    let apart = |a: egui::Rect, b: egui::Rect| a.right() <= b.left() + 0.5 || b.right() <= a.left() + 0.5;
+    assert!(column(&h, Panel::Presets).is_some_and(|presets| column(&h, Panel::Tools).is_some_and(|tools| apart(presets, tools))));
+    for width in [1000.0, 900.0] {
+        h.request("ui.resize", json!({"width": width, "height": 800.0}), T);
+        h.settle(SETTLE);
+        let photo = h.app.canvas_rect.expect("the photo area is drawn");
+        assert!(photo.width() >= MIN_PHOTO_WIDTH - 1.0, "{width}: photo {photo:?}");
+        let drawn: Vec<_> = [Panel::Library, Panel::Tools, Panel::Presets].into_iter().filter_map(|panel| column(&h, panel)).collect();
+        assert!(drawn.len() >= 2, "{width}: {drawn:?}");
+        for (at, rect) in drawn.iter().enumerate() {
+            assert!(apart(*rect, photo), "{width}: column {rect:?} overlaps the photo {photo:?}");
+            assert!(drawn[at + 1..].iter().all(|other| apart(*rect, *other)), "{width}: column {rect:?} overlaps another in {drawn:?}");
+        }
+        assert_eq!(end_columns(&h), own_columns, "{width}: the saved layout is not changed");
+    }
+    h.request("ui.resize", json!({"width": 1400.0, "height": 900.0}), T);
+    h.settle(SETTLE);
+    let (tools, presets) = (column(&h, Panel::Tools), column(&h, Panel::Presets));
+    assert!(tools.zip(presets).is_some_and(|(tools, presets)| apart(tools, presets)), "{tools:?} {presets:?}");
+}
+
 /// The left sidebar's Albums, Local, By Date and Keywords headers fold their sections; the choice
 /// is part of the saved UI state.
 #[test]
@@ -231,7 +266,7 @@ fn folded_sections_of_an_older_settings_file_stay_folded() {
     assert!(ui.sidebar_section_collapsed("byDate") && ui.sidebar_section_collapsed("keywords") && !ui.sidebar_section_collapsed("albums"));
     let saved = serde_json::to_value(&ui).unwrap();
     assert!(saved.get("collapsedSidebar").is_none(), "{saved}");
-    assert_eq!(saved["sidebar"][2], json!({"id": "byDate", "hidden": false, "collapsed": true}));
+    assert_eq!(saved["sidebar"][3], json!({"id": "byDate", "hidden": false, "collapsed": true}));
 }
 
 /// Given a settings file whose sidebar arrangement is damaged, when it is loaded, then the rest of
@@ -244,6 +279,93 @@ fn a_damaged_sidebar_arrangement_does_not_lose_the_settings() {
         assert_eq!(ui.left_width, 300.0, "{saved}");
         assert_eq!(ui.sidebar.sections().len(), crate::sidebar::SidebarSection::ALL.len(), "{saved}");
     }
+}
+
+/// The sidebar as an older settings file saved it: the old usual order, Local hidden, By Date folded.
+fn old_usual_sidebar() -> serde_json::Value {
+    json!([
+        {"id": "albums", "hidden": false, "collapsed": false},
+        {"id": "local", "hidden": true, "collapsed": false},
+        {"id": "byDate", "hidden": false, "collapsed": true},
+        {"id": "folders", "hidden": false, "collapsed": false},
+        {"id": "keywords", "hidden": false, "collapsed": false}
+    ])
+}
+
+fn order_of(ui: &crate::UiState) -> Vec<&'static str> {
+    ui.sidebar.sections().iter().map(|s| s.id.id()).collect()
+}
+
+/// Given a settings file saved while Folders came after By Date (the old usual order, no order
+/// version), when it is loaded, then Folders sits above Local, with what was hidden or folded
+/// still so; and when the person then drags Folders back down, the next starts keep that order.
+#[test]
+fn a_sidebar_in_the_old_usual_order_gets_folders_above_local_once() {
+    let old = json!({"leftPanel": true, "leftWidth": 300.0, "sidebar": old_usual_sidebar()});
+    let first = serde_json::from_value::<crate::UiState>(old).unwrap().sanitized();
+    assert_eq!(order_of(&first), ["albums", "folders", "local", "byDate", "keywords"]);
+    assert!(first.sidebar_section_collapsed("byDate") && first.sidebar.is_hidden(crate::sidebar::SidebarSection::Local));
+    assert_eq!(first.left_width, 300.0, "the other settings load as they were");
+    let saved = serde_json::to_value(&first).unwrap();
+    assert_eq!(saved["sidebarOrderVersion"], crate::sidebar::ORDER_VERSION, "{saved}");
+    // the person drags Folders back below By Date; it is saved and loaded twice more
+    let mut arranged = first;
+    assert!(arranged.sidebar.move_before(crate::sidebar::SidebarSection::Folders, Some(crate::sidebar::SidebarSection::Keywords)));
+    let mut back = arranged.clone();
+    for _ in 0..2 {
+        back = serde_json::from_value::<crate::UiState>(serde_json::to_value(&back).unwrap()).unwrap().sanitized();
+        assert_eq!(order_of(&back), ["albums", "local", "byDate", "folders", "keywords"]);
+    }
+    assert_eq!(back.sidebar, arranged.sidebar);
+}
+
+/// A sidebar the person arranged before the order version existed, or one that was never saved,
+/// is not rearranged; a new library starts with Folders above Local and records the version.
+#[test]
+fn an_arranged_or_new_sidebar_is_not_moved() {
+    let custom = json!([{"id": "keywords"}, {"id": "albums"}, {"id": "local"}, {"id": "byDate"}, {"id": "folders"}]);
+    let ui = serde_json::from_value::<crate::UiState>(json!({"sidebar": custom})).unwrap().sanitized();
+    assert_eq!(order_of(&ui), ["keywords", "albums", "local", "byDate", "folders"]);
+    let ui = serde_json::from_value::<crate::UiState>(json!({"leftPanel": true})).unwrap().sanitized();
+    assert_eq!(order_of(&ui), ["albums", "folders", "local", "byDate", "keywords"]);
+    let fresh = serde_json::to_value(crate::UiState::default().sanitized()).unwrap();
+    assert_eq!(fresh["sidebarOrderVersion"], crate::sidebar::ORDER_VERSION);
+    assert_eq!(fresh["sidebar"][1]["id"], "folders");
+    // already past the version: the old order is the person's own choice
+    let saved = json!({"sidebar": old_usual_sidebar(), "sidebarOrderVersion": crate::sidebar::ORDER_VERSION});
+    let ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
+    assert_eq!(order_of(&ui), ["albums", "local", "byDate", "folders", "keywords"]);
+    // a newer build's generation is kept, not lowered, and moves nothing either
+    let saved = json!({"sidebar": old_usual_sidebar(), "sidebarOrderVersion": crate::sidebar::ORDER_VERSION + 6});
+    let ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
+    assert_eq!(order_of(&ui), ["albums", "local", "byDate", "folders", "keywords"]);
+    assert_eq!(ui.sidebar_order_version, crate::sidebar::ORDER_VERSION + 6);
+}
+
+/// Given a settings file whose order version or sidebar list is corrupt or partial, when it is
+/// loaded, then nothing panics, the other settings load and every section is listed once.
+#[test]
+fn a_corrupt_order_version_or_list_does_not_lose_the_settings() {
+    let junk = [json!("x"), json!(null), json!(-1), json!(1.5), json!(4_294_967_296_u64), json!([1]), json!({"a": 1})];
+    for version in junk {
+        for sidebar in [old_usual_sidebar(), json!(["albums", "local"]), json!([{"id": "folders"}, 7, null]), json!("oops")] {
+            let saved = json!({"leftWidth": 300.0, "sidebar": sidebar, "sidebarOrderVersion": version});
+            let ui = serde_json::from_value::<crate::UiState>(saved.clone()).unwrap().sanitized();
+            assert_eq!(ui.left_width, 300.0, "{saved}");
+            assert_eq!(ui.sidebar.sections().len(), crate::sidebar::SidebarSection::ALL.len(), "{saved}");
+            assert_eq!(ui.sidebar_order_version, crate::sidebar::ORDER_VERSION, "{saved}");
+        }
+    }
+}
+
+/// Given a library opened at 1280 × 800 with no saved arrangement, when the sidebar is drawn, then
+/// the Folders section sits above Local, right under Albums.
+#[test]
+fn the_sidebar_lists_folders_above_local() {
+    let h = demo([1280.0, 800.0], json!({"view": "photoGrid", "leftPanel": true}));
+    let drawn = sections_drawn(&h);
+    assert_eq!(drawn, ["albums", "folders", "local", "byDate", "keywords"]);
+    assert!(widget(&h, "sidebarSection:folders").top() < widget(&h, "sidebarSection:local").top());
 }
 
 /// The sections drawn in the sidebar, top to bottom.
@@ -263,7 +385,7 @@ fn the_sidebar_draws_its_sections_as_arranged() {
     // (Local is not on every platform)
     let listed = |drawn: &[String]| drawn.iter().filter(|s| s.as_str() != "local").cloned().collect::<Vec<_>>();
     let usual = sections_drawn(&h);
-    assert_eq!(listed(&usual), ["albums", "byDate", "folders", "keywords"], "{usual:?}");
+    assert_eq!(listed(&usual), ["albums", "folders", "byDate", "keywords"], "{usual:?}");
     // the demo library was imported from no folder: Folders says so in place of rows
     assert!(has(&h, "sidebarEmpty:folders") && !has(&h, "sidebarEmpty:keywords"));
     let r = h.request("ui.set", json!({"sidebar": [{"id": "keywords"}, {"id": "byDate", "hidden": true}, {"id": "albums"}]}), T);
@@ -418,7 +540,7 @@ fn a_new_album_brings_a_hidden_albums_section_back() {
 fn sidebar_commands_refuse_what_they_cannot_read() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
     for (params, says) in [
-        (json!({}), "`section` is needed (albums|local|byDate|folders|keywords)"),
+        (json!({}), "`section` is needed (albums|folders|local|byDate|keywords)"),
         (json!({"section": 3}), "`section` is needed"),
         (json!({"section": "map"}), "unknown section `map`"),
         (json!({"section": "albums", "show": "no"}), "`show` must be true or false"),
@@ -466,7 +588,7 @@ fn dragging_a_header_moves_its_section() {
     let usual = sections_drawn(&h);
     let with_local = usual.contains(&"local".to_string());
     let listed = |ids: &[&str]| ids.iter().filter(|s| with_local || **s != "local").map(|s| s.to_string()).collect::<Vec<_>>();
-    assert_eq!(usual, listed(&["albums", "local", "byDate", "folders", "keywords"]));
+    assert_eq!(usual, listed(&["albums", "folders", "local", "byDate", "keywords"]));
     assert!(has(&h, "sidebarEmpty:keywords"), "no keywords in this library: the section says so and stays");
     // Folders, dragged to just above Albums
     let (from, to) = (header(&h, "folders").center(), header(&h, "albums").center() - egui::vec2(0.0, 12.0));
@@ -2144,6 +2266,127 @@ fn settling_waits_for_a_recount_owed_during_a_timed_refresh() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A photo moved to another folder while a count of Missing Photos runs is not counted at its
+/// old place: the count, which listed the photos before the move and checked the files after it,
+/// doesn't bring up a Missing Photos row that the recount then takes away again. That row moved
+/// every folder row below it for a moment, so a photo dragged onto a folder just then landed in
+/// the folder above.
+#[test]
+fn a_photo_moved_during_a_count_is_not_missing_at_its_old_place() {
+    use lightcraft_catalog::{Op, PhotoId, Source};
+    let delay = Duration::from_secs(1);
+    let dir = std::env::temp_dir().join(format!("lc-ui-missing-moved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (trip, home) = (dir.join("trip"), dir.join("home"));
+    std::fs::create_dir_all(&trip).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let (old, new) = (trip.join("a.jpg"), home.join("a.jpg"));
+    std::fs::write(&old, b"photo").unwrap();
+    std::fs::write(home.join("b.jpg"), b"photo").unwrap();
+    let services = Services { png: None, ..Default::default() };
+    let paths = [old.to_string_lossy().to_string(), home.join("b.jpg").to_string_lossy().to_string()];
+    let mut h = folders_app_prepared(&[&paths[0], &paths[1]], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    assert!(!has(&h, "source:missing"), "nothing is missing");
+    let id = h.app.session.catalog.photos().find(|p| p.source == Source::File { path: paths[0].clone() }).map(|p| p.id).unwrap();
+    // no count running (a timed refresh started while settling has ended), then one starts for an edit
+    std::thread::sleep(delay + delay / 2);
+    h.app.session.catalog.apply(Op::SetRating { id: PhotoId(id.0), rating: 3 }).unwrap();
+    h.step();
+    // while it runs, the photo moves to home: its file first, then the library
+    std::fs::rename(&old, &new).unwrap();
+    let source = Source::File { path: new.to_string_lossy().into() };
+    h.app.session.catalog.apply(Op::SetFile { id, file_name: "a.jpg".into(), source }).unwrap();
+    // the count lands, then the recount the move asked for
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < delay * 3 {
+        h.step();
+        assert!(!has(&h, "source:missing"), "the moved photo is not missing at {:?}", t0.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.settle(Duration::from_secs(30)), "the sidebar settles");
+    assert!(!has(&h, "source:missing"), "nothing is missing after the recount");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A count that lands after the library changed still shows the files it found gone that are
+/// still the library's: while edits keep coming (an import, a batch of ratings), every count is
+/// one the catalog has moved past, and the Missing Photos row must not wait for them to stop.
+#[test]
+fn a_count_overtaken_by_edits_still_shows_a_file_that_is_gone() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let delay = Duration::from_millis(300);
+    let dir = std::env::temp_dir().join(format!("lc-ui-missing-overtaken-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.jpg");
+    std::fs::write(&file, b"photo").unwrap();
+    let services = Services { png: None, ..Default::default() };
+    let mut h = folders_app_prepared(&[&file.to_string_lossy()], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    assert!(!has(&h, "source:missing"), "nothing is missing yet");
+    let id = h.app.session.catalog.photos().next().map(|p| p.id).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    // an edit every frame: each count is out of date by the time it lands
+    let t0 = std::time::Instant::now();
+    let mut rating = 0u8;
+    while !has(&h, "source:missing") {
+        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(30)), "the Missing Photos row never came while edits kept coming");
+        rating = (rating + 1) % 5;
+        h.app.session.catalog.apply(Op::SetRating { id: PhotoId(id.0), rating }).unwrap();
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A photo relinked from a temporary KDE mount to a file that is there, while a count of Missing
+/// Photos runs, doesn't bring up the KDE recovery hint: the count found it gone at the mount but
+/// doesn't count it, as it is no longer there, so the hint about the photos counted leaves it out
+/// too.
+#[test]
+fn a_photo_relinked_off_a_kde_mount_during_a_count_does_not_bring_up_the_kde_hint() {
+    use lightcraft_catalog::{Op, Source};
+    let hint = |h: &Headless| {
+        h.view.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text.contains("temporary KDE mount")))
+    };
+    let delay = Duration::from_secs(1);
+    let dir = std::env::temp_dir().join(format!("lc-ui-missing-kde-relinked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.jpg");
+    std::fs::write(&file, b"photo").unwrap();
+    let kde = "/run/user/1000/kio-fuse-test/smb/nas/a.jpg";
+    // a photo that stays missing keeps the Missing Photos row, and the hint's place under it
+    let (file, gone) = (file.to_string_lossy().to_string(), dir.join("gone.jpg").to_string_lossy().to_string());
+    let services = Services { png: None, ..Default::default() };
+    let mut h = folders_app_prepared(&[&file, &gone], [1400.0, 900.0], services, |app| app.missing_count_test_delay = Some(delay));
+    click(&mut h, "source:missing");
+    assert!(h.settle(SETTLE), "the sidebar settles");
+    assert!(!hint(&h), "no missing photo is on a KDE mount");
+    let id = h.app.session.catalog.photos().find(|p| p.source == Source::File { path: file.clone() }).map(|p| p.id).unwrap();
+    let relink = |h: &mut Headless, path: &str| {
+        let source = Source::File { path: path.into() };
+        h.app.session.catalog.apply(Op::SetFile { id, file_name: "a.jpg".into(), source }).unwrap();
+    };
+    // no count running (a timed refresh started while settling has ended), then one starts with
+    // the photo on the mount
+    std::thread::sleep(delay + delay / 2);
+    relink(&mut h, kde);
+    h.step();
+    // while it runs, the photo is relinked to its file; the count lands, then the recount
+    relink(&mut h, &file);
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < delay * 3 {
+        h.step();
+        assert!(!hint(&h), "the KDE hint is shown for a photo that isn't counted, at {:?}", t0.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // a photo counted on the mount does show it
+    relink(&mut h, kde);
+    assert!(h.settle(SETTLE), "the sidebar settles");
+    assert!(hint(&h), "a missing photo on a KDE mount shows the hint");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Right-click a folder ▸ Set Color Label ▸ a colour: the folder's row shows the label's dot (a
 /// row without a label shows none), and None takes it off again.
 #[test]
@@ -2976,6 +3219,153 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(hint(&h), None, "Masking takes the key");
+}
+
+/// Photo ▸ Empty Recently Deleted asks first (#4894): the photos leave the library and their files stay
+/// on disk. Cancel leaves them in Recently Deleted; confirming removes them.
+#[test]
+fn empty_recently_deleted_asks_first() {
+    let mut h = folders_app(&["/photos/b.jpg", "/photos/a.jpg"]);
+    let all = h.app.session.visible_cloned();
+    let photos = all[..2].to_vec();
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    exec(&mut h, "library.select", json!({"ids": ids}));
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+    let in_trash = |h: &Headless| photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted));
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    let Some(crate::state::Dialog::EmptyRecentlyDeleted { ids: asked, .. }) = h.app.ui.dialog.clone() else {
+        panic!("the menu item asks: {:?}", h.app.ui.dialog)
+    };
+    assert_eq!(asked.len(), 2);
+    click(&mut h, "button:copyKeptPaths");
+    assert_eq!(h.view.clipboard, "/photos/a.jpg\n/photos/b.jpg");
+    let count = h.view.clipboard.lines().count().to_string();
+    assert!(h.app.ui.toast.as_ref().is_some_and(|(message, ..)| message.split_whitespace().any(|word| word == count)));
+    assert!(in_trash(&h), "asking removes nothing");
+    h.request("ui.dialog.cancel", json!({}), T);
+    assert_eq!(h.app.ui.dialog, None);
+    assert!(in_trash(&h), "Cancel keeps the photos in Recently Deleted");
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_none()), "confirming removes them from the library");
+}
+
+/// A host may refuse clipboard access. The same dialog still lets the user save the exact list.
+#[test]
+fn empty_recently_deleted_can_save_paths_without_clipboard_access() {
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let output = saved.clone();
+    let mut h = folders_app(&["/photos/b.jpg", "/photos/a.jpg"]);
+    let expected = ["/photos/a.jpg", "/photos/b.jpg"];
+    let reply = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let pending = reply.clone();
+    h.app.services.copy_file_paths = Some(Box::new(move |paths, finished| {
+        assert_eq!(paths, expected);
+        *pending.borrow_mut() = Some(finished);
+    }));
+    h.app.services.write = Some(Box::new(move |_, bytes| {
+        *output.borrow_mut() = bytes.to_vec();
+        Ok(())
+    }));
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids": ids}));
+    exec(&mut h, "photo.delete", json!({"ids": ids}));
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    h.app.ui.toast = None;
+    click(&mut h, "button:copyKeptPaths");
+    assert!(h.app.ui.toast.is_none(), "only the host knows whether the copy succeeded");
+    assert!(reply.borrow().is_some() && h.view.clipboard.is_empty());
+    let confirm = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(confirm["ok"], false, "Empty must wait for the clipboard outcome");
+    assert!(h.app.ui.dialog.is_some());
+    reply.borrow_mut().take().unwrap()(false);
+    h.settle(SETTLE);
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Save Path List")));
+    click(&mut h, "button:saveKeptPaths");
+    assert_eq!(&*saved.borrow(), b"/photos/a.jpg\n/photos/b.jpg");
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().deleted));
+    let confirm = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(confirm["ok"], true);
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).is_none()));
+}
+
+/// A photo trashed while the question is open (an agent, a command) was never asked about, so
+/// confirming removes nothing (#4894).
+#[test]
+fn empty_recently_deleted_removes_only_what_it_asked_about() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let photos = h.app.session.visible_cloned()[..3].to_vec();
+    exec(&mut h, "photo.delete", json!({"ids": [photos[0].0, photos[1].0]}));
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    h.settle(SETTLE);
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    h.app.run("photo.delete", json!({"ids": [photos[2].0]})).unwrap();
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted)), "all three stay in Recently Deleted");
+}
+
+/// Another record can start using a source without changing the ids in Recently Deleted (#5525).
+#[test]
+fn empty_recently_deleted_rechecks_the_source_count() {
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let path = "/offline/x.jpg";
+    let mut h = folders_app(&[path]);
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    exec(&mut h, "library.select", json!({"ids": [id.0]}));
+    exec(&mut h, "photo.delete", json!({"ids": [id.0]}));
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::EmptyRecentlyDeleted { files: 1, .. })));
+    let shows = |h: &Headless, text: &str| h.painted_text().iter().any(|t| t.contains(text));
+    assert!(shows(&h, "No files will be deleted"));
+    assert!(!shows(&h, "file manager"));
+
+    let other = h.app.session.catalog.alloc_photo_id();
+    let photo = Photo::new(other, Source::File { path: path.into() }, "x.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(h.app.session.catalog.photo(id).is_some_and(|p| p.deleted));
+    assert!(h.app.session.catalog.photo(other).is_some_and(|p| !p.deleted));
+}
+
+/// Photo ids are numbered per library: a question left open while another library opens removes
+/// nothing there (#4894).
+#[test]
+fn empty_recently_deleted_left_open_while_another_library_opens_removes_nothing() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-empty-trash-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(dir.join("first"), true).unwrap();
+    let services = Services { png: None, local_places: Some(Vec::new()), ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(session, services), [1400.0, 900.0], 1.0);
+    h.settle(SETTLE);
+    let first = h.app.session.catalog.photos().next().expect("the library is seeded").id;
+    exec(&mut h, "photo.delete", json!({"ids": [first.0]}));
+
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()})).unwrap();
+    h.settle(SETTLE);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap_or_default().contains("Another library"), "{r}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Outside Recently Deleted, the Delete key leaves photos that are in it already alone: it used to
