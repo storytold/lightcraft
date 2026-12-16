@@ -229,7 +229,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view", always, |s, p| {
             let mut tests_missing = false;
             let ids = if p.get("filter").is_some() || p.get("sort").is_some() {
-                let f = p.get("filter").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
+                let f = p.get("filter").map(|f| super::filters::command_filter("catalog.query", f.clone())).transpose()?.unwrap_or_default();
                 let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
                 tests_missing = lightcraft_catalog::Filter::tests_missing_metadata(&f);
                 if tests_missing && let Some(rules) = &f.rule_set && let Some(problem) = rules.check(&s.catalog).first() {
@@ -463,6 +463,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if crate::files::set_hot_pixel_limit(share) {
                     // decoded with the old limit, and their render keys change
                     s.media.clear_sources();
+                    // (and the preset previews' Auto white balance worked out on those pixels)
+                    s.auto_wb_memo.clear();
                 }
             }
             Ok(json!({"percent": crate::files::hot_pixel_limit() * 100.0, "default": lightcraft_raw::HOT_PIXEL_MAX_SHARE * 100.0}))

@@ -120,6 +120,18 @@ fn measure_scan(
     neutral: bool,
     c: &str,
 ) -> Result<lightcraft_develop::NegativeMeasurement> {
+    try_measure_scan(src, d, border, neutral, c)?.map_err(|e| bad(c, e))
+}
+
+/// [`measure_scan`] telling a scan that can't be measured (the inner `Err`, with the reason: a flat frame has no
+/// tonal range) from a crop that has no pixels to measure (the outer one, always an error).
+fn try_measure_scan(
+    src: &lightcraft_raster::Rgb32f,
+    d: &DevelopSettings,
+    border: f64,
+    neutral: bool,
+    c: &str,
+) -> Result<std::result::Result<lightcraft_develop::NegativeMeasurement, String>> {
     let angle = d.crop.geometry.angle;
     if angle.is_finite() && angle != 0.0 {
         // A turned crop is not a box of the scan: sample the straightened crop, as the render does.
@@ -147,7 +159,7 @@ fn measure_scan(
             return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));
         }
         let straightened = frame.sample(src, w, h);
-        return lightcraft_pipeline::negative::measure(&straightened, border, neutral).map_err(|e| bad(c, e));
+        return Ok(lightcraft_pipeline::negative::measure(&straightened, border, neutral).map_err(|e| e.to_string()));
     }
     let o = src.oriented(d.orientation);
     let r = d.crop.geometry.rect;
@@ -170,7 +182,7 @@ fn measure_scan(
         let (x1, y1) = (x1.max(x0 + 1), y1.max(y0 + 1));
         o.crop(x0, y0, x1 - x0, y1 - y0)
     };
-    lightcraft_pipeline::negative::measure(&framed, border, neutral).map_err(|e| bad(c, e))
+    Ok(lightcraft_pipeline::negative::measure(&framed, border, neutral).map_err(|e| e.to_string()))
 }
 
 /// Keeps a stored measurement the one its balance choice makes. An edit (`partial`, a merge or a
@@ -274,7 +286,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Negative",
             [],
             None,
-            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet; an Auto white balance is worked out again on the positive → the conversion",
+            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if that fails the conversion goes on with no measurement and the result has `notMeasured`: the reason; a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
             has_active,
             |s, p| {
                 let c = "develop.negative";
@@ -311,8 +323,27 @@ pub fn specs() -> Vec<CommandSpec> {
                 // stated border asks for it).
                 // The stored measurement depends on the balance, so a changed one measures again.
                 let neutral = new_balance.unwrap_or(current.measure_neutral);
-                let measuring = remeasure.unwrap_or(stated) || (on && current.measured.is_none()) || neutral != current.measure_neutral;
-                let measured = if measuring { Some(measure(s, id, border, neutral, c)?) } else { None };
+                // A measurement the edit does not state (switching on a photo that has none) may fail:
+                // the conversion then uses the preset's levels, as with no measurement, and the
+                // result says why.
+                let explicit = remeasure.unwrap_or(stated) || neutral != current.measure_neutral;
+                let measuring = explicit || (on && current.measured.is_none());
+                let mut not_measured = None;
+                let measured = if !measuring {
+                    None
+                } else if explicit {
+                    Some(measure(s, id, border, neutral, c)?)
+                } else {
+                    let src = s.source_now(id, SCAN).map_err(|e| bad(c, e))?;
+                    let d = s.develop_of(id).unwrap_or_default();
+                    match try_measure_scan(&src, &d, border, neutral, c)? {
+                        Ok(m) => Some(m),
+                        Err(why) => {
+                            not_measured = Some(why);
+                            None
+                        }
+                    }
+                };
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 // (switching it on shows it: the eye of the Convert Negative section would
                 // otherwise keep the conversion off while the command reports it on)
@@ -347,8 +378,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     n.measured = measured;
                 }
                 let mut out = state(n, c)?;
-                if measuring {
+                if measuring && not_measured.is_none() {
                     out["border"] = json!(border_percent);
+                }
+                if let Some(why) = not_measured {
+                    out["notMeasured"] = json!(why);
                 }
                 s.set_develop(id, d, "Convert Negative")?;
                 Ok(out)
@@ -359,7 +393,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Film Base Selector",
             [],
             None,
-            "{x, y: normalized image point (outside 0..1 is the nearest edge), target?: base|gray (default base)} — the colour of the scan there is the film base (the unexposed border) or a gray point; switches the conversion on and to Advanced; an Auto white balance is worked out again on the positive",
+            "{x, y: normalized image point (outside 0..1 is the nearest edge), target?: base|gray (default base)} — the colour of the scan there is the film base (the unexposed border) or a gray point; switches the conversion on and to Advanced; measures the scan when it has no measurement (if that fails the pick is kept with no measurement and the result has `notMeasured`: the reason); an Auto white balance is worked out again on the positive",
             has_active,
             |s, p| {
                 let c = "develop.negativePick";
@@ -390,8 +424,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 let patch: Vec<[f32; 3]> =
                     (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dx, dy))).map(|(dx, dy)| o.get_clamped(cx + dx, cy + dy)).collect();
                 let colour = lightcraft_pipeline::negative::scan_colour_mean(&patch);
-                let measured =
-                    if d.negative.measured.is_none() { Some(measure_scan(&src, &d, DEFAULT_BORDER, d.negative.measure_neutral, c)?) } else { None };
+                // (a scan that can't be measured is still picked from: the conversion then uses the preset's levels)
+                let (mut measured, mut not_measured) = (None, None);
+                if d.negative.measured.is_none() {
+                    match try_measure_scan(&src, &d, DEFAULT_BORDER, d.negative.measure_neutral, c)? {
+                        Ok(m) => measured = Some(m),
+                        Err(why) => not_measured = Some(why),
+                    }
+                }
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 d.set_section_enabled("negative", true);
                 let n = &mut d.negative;
@@ -405,7 +445,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else {
                     n.base = Some(colour);
                 }
-                let out = state(n, c)?;
+                let mut out = state(n, c)?;
+                if let Some(why) = not_measured {
+                    out["notMeasured"] = json!(why);
+                }
                 s.set_develop(id, d, if gray { "Gray Point" } else { "Film Base" })?;
                 Ok(out)
             }

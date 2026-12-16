@@ -433,6 +433,52 @@ fn an_old_sidecar_or_one_that_agrees_is_no_update() {
 }
 
 #[test]
+fn fast_sync_finds_new_and_missing_files_and_leaves_existing_ones_for_a_full_scan() {
+    let dir = Scratch::new("fast");
+    let mut s = library(&dir);
+    let folder = dir.path("trip");
+    let known = dir.path("trip/a.png");
+    let gone = dir.path("trip/day1/b.png");
+    let new = dir.path("trip/day1/c.png");
+    write_png(&new, 3);
+    std::fs::remove_file(&gone).unwrap();
+    std::fs::write(&known, b"replacement").unwrap();
+    write_sidecar(&known, 4, Duration::ZERO);
+    let full = scan(&mut s, &folder);
+    assert_eq!(paths(&full, "changed"), std::slice::from_ref(&known));
+    assert_eq!(paths(&full, "metadata"), [known]);
+    let fast = json!({"path":folder,"mode":"fast"});
+    let changes = s.execute("folder.scanChanges", &fast).unwrap();
+    assert_eq!(paths(&changes, "missing"), [gone]);
+    assert_eq!(paths(&changes, "new"), [new]);
+    assert_eq!(changes["sidecars"], 1);
+    assert!(paths(&changes, "changed").is_empty() && paths(&changes, "metadata").is_empty());
+    let result = s.execute("folder.synchronize", &json!({"path":folder,"scanned":true,"removeMissing":true})).unwrap();
+    assert_eq!(result["removed"], 1);
+    assert_eq!(result["imported"], 1);
+    assert!(holdings(&s).contains(&("a.png".into(), true, 0)));
+}
+
+#[test]
+fn a_reviewed_sync_cannot_change_modes_or_read_unreviewed_sidecar_updates() {
+    let dir = Scratch::new("reviewed-mode");
+    let mut s = library(&dir);
+    let path = dir.path("trip");
+    write_png(&dir.path("trip/c.png"), 3);
+    write_sidecar(&dir.path("trip/a.png"), 4, Duration::ZERO);
+    let before = holdings(&s);
+    for choice in [
+        json!({"path":path,"scanned":true,"mode":"full"}),
+        json!({"path":path,"scanned":true,"readMetadata":true}),
+        json!({"path":path,"mode":"partial"}),
+    ] {
+        s.execute("folder.scanChanges", &json!({"path":path,"mode":"fast"})).unwrap();
+        assert!(s.execute("folder.synchronize", &choice).is_err());
+        assert_eq!(holdings(&s), before);
+    }
+}
+
+#[test]
 fn synchronizing_imports_new_files_and_leaves_the_rest_unless_asked() {
     let dir = Scratch::new("sync");
     let mut s = library(&dir);

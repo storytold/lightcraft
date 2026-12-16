@@ -1024,7 +1024,7 @@ fn navigate(
     let hovered_before = pointer.filter(|p| canvas_rect.contains(*p)).and_then(|p| pin_at(&before, local(p)));
     // (the open hover card takes the wheel and the double-click)
     let on_card = pointer.is_some_and(|p| on_open_card(map_ui, carrying, p));
-    if canvas_response.hovered() && !on_card {
+    if crate::panels::wheel_hovered(ui.ctx(), canvas_response) && !on_card {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         let delta_zoom = if canvas_response.double_clicked() && hovered_before.is_none() {
             1.0
@@ -1936,18 +1936,18 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
         }
         if shown("fit") {
             ui.add_space(6.0);
-            let fit = ui.button(crate::i18n::tr("Fit to Photos"));
+            let fit = ui.add(egui::Button::new(crate::i18n::tr("Fit to Photos")).frame_when_inactive(false));
             crate::widgets::register(ui, "map:fit", fit.rect);
             fit_clicked = fit.clicked();
         }
         if shown("zoom") {
             ui.add_space(12.0);
-            if ui.button("-").clicked() {
+            if ui.add(egui::Button::new("-").frame_when_inactive(false)).clicked() {
                 *zoom = (*zoom - 1.0).max(min_zoom(max_zoom));
             }
             let slider = ui.add(egui::Slider::new(zoom, min_zoom(max_zoom)..=max_zoom).show_value(false));
             crate::widgets::register(ui, "map:zoom", slider.rect);
-            if ui.button("+").clicked() {
+            if ui.add(egui::Button::new("+").frame_when_inactive(false)).clicked() {
                 *zoom = (*zoom + 1.0).min(max_zoom);
             }
         }
@@ -2082,7 +2082,7 @@ fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos
             ui.label(egui::RichText::new(&ph.file_name).strong().color(t.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
-                if ui.button("X").clicked() {
+                if ui.add(egui::Button::new("X").frame_when_inactive(false)).clicked() {
                     map_ui.active_pin_photo = None;
                 }
             });
