@@ -117,14 +117,9 @@ pub(super) fn open_key(place: &str, path: &str) -> egui::Id {
     egui::Id::unique(("folder-open", place.to_string(), path.to_string()))
 }
 
-/// The top-level Local place whose tree owns `path`, using the last sidebar pass's places or
-/// falling back to the app's configured/saved Local places when called headlessly.
-pub(super) fn owning_place(app: &LightcraftApp, ctx: &egui::Context, path: &str) -> Option<String> {
-    use lightcraft_catalog::query::{folder_key, folder_within};
-    if let Some(places) = ctx.data(|d| d.get_temp::<Vec<String>>(local_places_cache_id()))
-        && let Some(owner) = places.iter().filter(|p| folder_within(path, p)).max_by_key(|p| folder_key(p).len())
-    {
-        return Some(owner.clone());
+fn known_places(app: &LightcraftApp, ctx: &egui::Context, path: &str) -> Vec<String> {
+    if let Some(places) = ctx.data(|d| d.get_temp::<Vec<String>>(local_places_cache_id())) {
+        return places;
     }
     let home = home_folder();
     let builtin = app
@@ -132,9 +127,27 @@ pub(super) fn owning_place(app: &LightcraftApp, ctx: &egui::Context, path: &str)
         .local_places
         .clone()
         .unwrap_or_else(|| default_places(&home).into_iter().map(|(name, p)| (crate::i18n::tr(name).to_string(), p)).collect());
-    let places =
-        local_places_with_unlisted(builtin, &app.ui.local_roots, Some(path), app.ui.local_browse_root.as_deref(), &app.ui.hidden_locations, &[]);
-    places.owner.and_then(|i| places.places.get(i).map(|(_, p)| p.clone()))
+    local_places_with_unlisted(builtin, &app.ui.local_roots, Some(path), app.ui.local_browse_root.as_deref(), &app.ui.hidden_locations, &[])
+        .places
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// The most specific top-level Local place whose tree owns `path`, using the last sidebar pass's
+/// places or falling back to the app's configured/saved Local places when called headlessly.
+pub(super) fn owning_place(app: &LightcraftApp, ctx: &egui::Context, path: &str) -> Option<String> {
+    use lightcraft_catalog::query::{folder_key, folder_within};
+    known_places(app, ctx, path).into_iter().filter(|p| folder_within(path, p)).max_by_key(|p| folder_key(p).len())
+}
+
+/// Resolves an explicit `place` parameter for a Local `path`, returning the matching sidebar place
+/// string so overlapping occurrences (e.g. Pictures at top level vs. inside Home) can be addressed.
+pub(super) fn resolve_place(app: &LightcraftApp, ctx: &egui::Context, place: &str, path: &str) -> Result<String, String> {
+    if !lightcraft_catalog::query::folder_within(path, place) {
+        return Err(format!("path `{path}` is not within place `{place}`"));
+    }
+    Ok(known_places(app, ctx, path).into_iter().find(|p| same_folder(p, place)).unwrap_or_else(|| place.to_string()))
 }
 
 /// A folder on disk with a disclosure triangle: click browses it, the triangle lists its
