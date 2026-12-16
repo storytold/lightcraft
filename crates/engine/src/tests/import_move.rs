@@ -857,3 +857,18 @@ fn a_rollback_leaves_a_file_that_replaced_the_placed_one() {
     assert!(src.join("b.png").exists(), "the source is never touched");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A program that overwrites the placed file in place keeps its inode: the rollback tells it by its size and
+/// modification time too, and leaves it.
+#[test]
+fn a_rollback_leaves_a_file_overwritten_in_place() {
+    let dir = temp_dir("rollback-overwritten");
+    let (src, dst) = (dir.join("in"), dir.join("out"));
+    write_png(&src.join("a.png"), 1);
+    let placed = crate::import_move::place(&src.join("a.png"), &dst, "a.png", true).unwrap();
+    // (`fs::write` truncates the file and writes into the same inode)
+    std::fs::write(&placed.dst, b"newer content from another program").unwrap();
+    crate::import_move::rollback(&placed);
+    assert_eq!(std::fs::read(&placed.dst).unwrap(), b"newer content from another program");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -5976,7 +5976,7 @@ fn preset_apply_of_an_auto_white_balance_preset_on_an_imported_photo() {
 }
 
 /// Two imported photos whose own Auto white balances differ from each other and from (3000 K, +40), with an Auto preset
-/// carrying those numbers; the first is on Auto, the second is not.
+/// carrying those numbers (added to the session). Neither photo is on Auto until a test puts it there, as `own_auto_of` does.
 fn two_photos_for_auto_wb(tag: &str) -> (Session, std::path::PathBuf, [lightcraft_catalog::PhotoId; 2], lightcraft_develop::Preset) {
     let dir = temp_dir(tag);
     write_png(&dir.join("one.png"), 40);
@@ -6182,8 +6182,11 @@ fn a_local_import_with_an_auto_white_balance_preset_leaves_the_photo_untouched()
     write_png(&src.join("one.png"), 40);
     let mut s = Session::new().with_fs();
     let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(auto_foreign_preset()), local: true, ..Default::default() });
-    assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (3000.0, 40.0), "the Auto was worked out");
     assert!(p.untouched_local());
+    let (stored, id) = (p.develop.wb, p.id);
+    let own = own_auto_of(&mut s, id);
+    assert_ne!((own.temp, own.tint), (3000.0, 40.0), "the photo's own Auto must differ from the preset's numbers");
+    assert_eq!((stored.temp, stored.tint), (own.temp, own.tint), "the Auto was worked out");
     let _ = std::fs::remove_dir_all(src);
 }
 
@@ -6202,9 +6205,12 @@ fn a_history_step_of_an_auto_preset_has_the_photos_own_auto_after_a_recipe_names
     commit_prepared(&mut s, &opts, job.now(), prepared).unwrap();
     let p = s.catalog.photos().find(|p| p.file_name == "one.png").unwrap();
     assert_eq!(p.develop.wb.temp, 6000.0, "the recipe's own white balance");
-    let step = p.history.iter().find(|h| h.label.starts_with("Preset")).expect("the preset's step");
-    assert_eq!(step.settings.wb.mode, lightcraft_develop::WbMode::Auto);
-    assert_ne!((step.settings.wb.temp, step.settings.wb.tint), (3000.0, 40.0), "the preset's numbers are not this photo's");
+    let step = p.history.iter().find(|h| h.label.starts_with("Preset")).expect("the preset's step").settings.wb;
+    let id = p.id;
+    assert_eq!(step.mode, lightcraft_develop::WbMode::Auto);
+    let own = own_auto_of(&mut s, id);
+    assert_ne!((own.temp, own.tint), (3000.0, 40.0), "the photo's own Auto must differ from the preset's numbers");
+    assert_eq!((step.temp, step.tint), (own.temp, own.tint), "the step has the photo's own Auto");
     let _ = std::fs::remove_dir_all(src);
 }
 
@@ -6229,8 +6235,11 @@ fn the_import_look_gets_its_own_auto_when_a_sidecar_names_white_balance() {
     let p = import_with_opts(&mut s, &src, "one.png", ImportOptions::default());
     assert_eq!((p.develop.wb.mode, p.develop.wb.temp, p.develop.wb.tint), (WbMode::Custom, 4800.0, 12.0), "the sidecar's own");
     let look = p.import_look.as_ref().expect("the default preset's look").wb;
+    let id = p.id;
     assert_eq!(look.mode, WbMode::Auto);
-    assert_ne!((look.temp, look.tint), (3000.0, 40.0), "the photo's own Auto, not the preset's numbers");
+    let own = own_auto_of(&mut s, id);
+    assert_ne!((own.temp, own.tint), (3000.0, 40.0), "the photo's own Auto must differ from the preset's numbers");
+    assert_eq!((look.temp, look.tint), (own.temp, own.tint), "the photo's own Auto, not the preset's numbers");
     let _ = std::fs::remove_dir_all(src);
 }
 
@@ -6253,7 +6262,11 @@ fn a_sidecar_with_a_negative_conversion_keeps_its_read_whole_for_auto() {
     let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(auto_foreign_preset()), ..Default::default() });
     assert!(p.develop.negative.enabled, "the sidecar's conversion");
     assert_eq!(p.develop.wb.mode, WbMode::Auto);
-    assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (3000.0, 40.0), "the photo's own Auto, not the preset's numbers");
+    let (stored, id) = (p.develop.wb, p.id);
+    // (`develop.wb` measures the positive of the photo's own conversion, as the import's read of the whole thumbnail does)
+    let own = own_auto_of(&mut s, id);
+    assert_ne!((own.temp, own.tint), (3000.0, 40.0), "the photo's own Auto must differ from the preset's numbers");
+    assert_eq!((stored.temp, stored.tint), (own.temp, own.tint), "the photo's own Auto, not the preset's numbers");
     let _ = std::fs::remove_dir_all(src);
 }
 
@@ -6283,7 +6296,7 @@ fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
     let _ = std::fs::remove_dir_all(src);
 }
 
-/// A synchronous import is one prepare and one commit: one Undo step however many files it lists, and a JPEG listed
+/// A synchronous import is one prepare and one commit: one Undo step however many files it lists, and a TIFF listed
 /// before the raw of its name does not take the raw's stem sidecar, however far apart they are in the list.
 #[test]
 fn a_long_import_is_one_undo_step_and_the_raw_keeps_its_stem_sidecar() {
@@ -6315,15 +6328,19 @@ fn a_long_import_is_one_undo_step_and_the_raw_keeps_its_stem_sidecar() {
     let rating = |name: &str| s.catalog.photos().find(|p| p.file_name == name).map(|p| p.rating).unwrap_or_default();
     assert_eq!((rating("IMG_1.NEF"), rating("IMG_1.TIF")), (5, 0), "the raw owns the stem sidecar");
     assert!(s.catalog.photos().filter(|p| p.file_name.starts_with('p')).all(|p| p.develop.wb.temp != 3000.0));
+    let first = s.catalog.photos().find(|p| p.file_name == "p000.png").map(|p| (p.id, p.develop.wb)).unwrap();
+    let own = own_auto_of(&mut s, first.0);
+    assert_eq!((first.1.temp, first.1.tint), (own.temp, own.tint), "the photo's own Auto");
     let _ = std::fs::remove_dir_all(src);
 }
 
-/// After a Cancel, a file that was to be read for its Auto is not imported with the preset's numbers: it comes back as
-/// a failure, and the batch says it was cut short. Without the Cancel the same file is imported on its own Auto.
+/// After a Cancel, a file that was to be read for its Auto is not imported with the preset's numbers: it is left out of
+/// the batch (it is not reported as unreadable), and the batch says it was cut short. Without the Cancel the files are
+/// imported on their own Auto.
 #[test]
 fn a_cancel_before_the_auto_reads_imports_no_photo_on_the_presets_numbers() {
     use crate::import::{ImportJob, ImportOptions, commit_prepared};
-    let src = temp_dir("auto-wb-cancel-reads");
+    let src = temp_dir("auto-wb-cancel-reads-before");
     write_png(&src.join("one.png"), 40);
     write_png(&src.join("two.png"), 200);
     let mut s = Session::new().with_fs();
@@ -6338,13 +6355,89 @@ fn a_cancel_before_the_auto_reads_imports_no_photo_on_the_presets_numbers() {
     assert!(cut, "the reads were not made");
     let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
     assert!(report.imported.is_empty(), "{:?}", report.imported);
-    assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
+    assert!(report.failed.is_empty(), "a file the Cancel left undone is not a failure: {:?}", report.failed);
     assert!(s.catalog.photos().all(|p| p.develop.wb.temp != 3000.0), "no photo keeps the preset's numbers");
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// A Cancel during the Auto reads of `prepare_files`: the file whose read was skipped is left out (it is not imported with
+/// the preset's numbers as its Auto, and it is not reported as unreadable), the batch says it was cut short, and the file
+/// read before the Cancel is imported on its own Auto. Without a Cancel both files are imported on their own Auto.
+#[test]
+fn a_cancel_during_the_auto_reads_cuts_the_batch_short() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let src = temp_dir("auto-wb-cancel-reads");
+    write_png(&src.join("one.png"), 40);
+    write_png(&src.join("two.png"), 200);
+    let paths: Vec<String> = ["one.png", "two.png"].iter().map(|n| src.join(n).to_string_lossy().into_owned()).collect();
+    let run = |cancel_on_read: bool| {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let mut s = Session::new().with_fs();
+        if cancel_on_read {
+            // (the Cancel comes while the first file is read: the import's own reads are the only users of the loader)
+            let (plain, flag) = (s.media.file_loader.clone().unwrap(), cancel.clone());
+            s.media.file_loader = Some(std::sync::Arc::new(move |path, max_edge, dcp| {
+                flag.store(true, SeqCst);
+                plain(path, max_edge, dcp)
+            }));
+        }
+        let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(auto_foreign_preset()), ..Default::default() }).unwrap();
+        // (one thread: the reads run one after another, so the Cancel of the first stops the second)
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let prepared = pool.install(|| job.prepare_files(paths.clone(), &cancel));
+        let cut_short = prepared.cut_short;
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        (s, report, cut_short)
+    };
+    let (mut s, report, cut_short) = run(true);
+    assert!(cut_short, "the batch was cut short");
+    assert_eq!(report.imported.len(), 1, "the file read before the Cancel is imported: {:?}", report.imported);
+    assert!(report.failed.is_empty() && report.kept.is_empty(), "a file the Cancel left undone is not a failure: {:?}", report.failed);
+    let (id, stored) = s.catalog.photos().next().map(|p| (p.id, p.develop.wb)).unwrap();
+    let own = own_auto_of(&mut s, id);
+    assert_ne!((own.temp, own.tint), (3000.0, 40.0), "the photo's own Auto must differ from the preset's numbers");
+    assert_eq!((stored.temp, stored.tint), (own.temp, own.tint), "the file read before the Cancel has its own Auto");
+
+    let (mut s, report, cut_short) = run(false);
+    assert!(!cut_short && report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.imported.len(), 2, "without a Cancel both are imported");
+    for id in s.catalog.photos().map(|p| p.id).collect::<Vec<_>>() {
+        let stored = s.develop_of(id).unwrap().wb;
+        let own = own_auto_of(&mut s, id);
+        assert_eq!((stored.temp, stored.tint), (own.temp, own.tint), "photo {} has its own Auto", id.0);
+    }
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// A Move cut short during the Auto reads leaves no `Kept` item behind for the file it dropped: a file that is already
+/// inside the destination is not reported as added where it is.
+#[test]
+fn a_cancel_during_the_auto_reads_of_a_move_drops_the_kept_item_of_its_file() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, commit_prepared};
+    let base = temp_dir("auto-wb-cancel-kept");
+    let dest = base.join("out");
+    write_png(&dest.join("one.png"), 40);
+    let mut s = Session::new().with_fs();
+    let opts = ImportOptions {
+        mode: ImportMode::Move,
+        destination: Some(dest.to_string_lossy().to_string()),
+        preset: Some(auto_foreign_preset()),
+        ..Default::default()
+    };
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let mut prepared = job.prepare(&[dest.join("one.png").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    assert!(prepared.read_autos(&job, &std::sync::atomic::AtomicBool::new(true)), "the read was not made");
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert!(report.imported.is_empty() && report.failed.is_empty(), "{:?}", report.failed);
+    assert!(report.kept.is_empty(), "no file is reported as added where it is: {:?}", report.kept);
+    assert!(dest.join("one.png").is_file(), "the file itself was never touched");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A Copy import cancelled during the Auto reads leaves no copy, and no backup copy it made, for the files whose read was
-/// skipped: they are reported as failures. A backup that was already there before the import stays.
+/// skipped: they are left out of the batch, not reported as failures. A backup that was already there before the import
+/// stays.
 #[test]
 fn a_cancel_during_the_auto_reads_of_a_copy_removes_its_copies_and_backups() {
     use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
@@ -6369,7 +6462,7 @@ fn a_cancel_during_the_auto_reads_of_a_copy_removes_its_copies_and_backups() {
     assert!(dest.join("one.png").is_file() && backup.join("one.png").is_file(), "the copies were made by the prepare");
     assert!(prepared.read_autos(&job, &std::sync::atomic::AtomicBool::new(true)), "the reads were not made");
     let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
-    assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
+    assert!(report.imported.is_empty() && report.failed.is_empty(), "{:?} {:?}", report.imported, report.failed);
     let left: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().collect();
     assert!(left.is_empty(), "no copy stays in the destination: {left:?}");
     assert!(!backup.join("one.png").exists(), "the backup this import made is removed");
@@ -6471,4 +6564,157 @@ fn a_bare_auto_sidecar_is_read_on_the_profile_of_a_preset_without_white_balance(
         assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own.temp, own.tint), "default: {by_default}");
         let _ = std::fs::remove_dir_all(src);
     }
+}
+
+/// Copy Before to After and Swap store the before settings with the white balance they carry: an Auto's numbers are not
+/// measured again on the photo.
+#[test]
+fn copy_before_to_after_and_swap_keep_the_auto_numbers_they_carry() {
+    use lightcraft_develop::WbMode;
+    let (mut s, dir, [one, _], _) = two_photos_for_auto_wb("auto-wb-before-after");
+    for command in ["beforeAfter.swap", "beforeAfter.copyBeforeToAfter"] {
+        // (the photo on Auto at numbers its pixels do not give, kept as the before side; then another white balance)
+        own_auto_of(&mut s, one);
+        s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 3100.0, "tint": 33.0}}})).unwrap();
+        s.execute("beforeAfter.copyAfterToBefore", &json!({})).unwrap();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 7000.0, "tint": 5.0})).unwrap();
+        let r = s.execute(command, &json!({})).unwrap();
+        let wb = s.develop_of(one).unwrap().wb;
+        assert_eq!((wb.mode, wb.temp, wb.tint), (WbMode::Auto, 3100.0, 33.0), "{command}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Resetting the Temp or Tint control of a photo on Auto stores the control's default and keeps the other number.
+#[test]
+fn resetting_a_white_balance_number_on_an_auto_photo_resets_it() {
+    use lightcraft_develop::WbMode;
+    let (mut s, dir, [one, _], _) = two_photos_for_auto_wb("auto-wb-reset-control");
+    own_auto_of(&mut s, one);
+    s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 6100.0, "tint": 9.0}}})).unwrap();
+    s.execute("develop.resetControl", &json!({"control": "wb.tint"})).unwrap();
+    let wb = s.develop_of(one).unwrap().wb;
+    assert_eq!((wb.mode, wb.temp, wb.tint), (WbMode::Auto, 6100.0, 0.0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A preset that names a tint and no mode, applied to a photo on Auto, sets that tint and keeps the photo's temperature,
+/// in the commit and in the preview.
+#[test]
+fn a_preset_naming_only_a_tint_is_applied_to_a_photo_on_auto() {
+    use lightcraft_develop::WbMode;
+    let (mut s, dir, [one, _], _) = two_photos_for_auto_wb("auto-wb-tint-preset");
+    let own = own_auto_of(&mut s, one);
+    let tint_only = lightcraft_develop::Preset {
+        id: "user.1.tint".into(),
+        name: "Tint".into(),
+        settings: json!({"wb": {"tint": 10.0}}),
+        ..auto_foreign_preset()
+    };
+    s.presets.push(tint_only.clone());
+    let previewed = s.preset_applied(one, &tint_only, 1.0).unwrap().wb;
+    assert_eq!((previewed.mode, previewed.temp, previewed.tint), (WbMode::Auto, own.temp, 10.0), "preview");
+    s.execute("preset.apply", &json!({"id": "user.1.tint", "ids": [one.0]})).unwrap();
+    let wb = s.develop_of(one).unwrap().wb;
+    assert_eq!((wb.mode, wb.temp, wb.tint), (WbMode::Auto, own.temp, 10.0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Reset Edits goes back to the import look's white balance as stored, also when the photo's file cannot be read.
+#[test]
+fn reset_edits_restores_an_auto_import_look_when_the_file_is_gone() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-reset-offline");
+    write_png(&src.join("one.png"), 40);
+    let mut s = Session::new().with_fs();
+    s.presets.push(auto_foreign_preset());
+    s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+    let p = import_with_opts(&mut s, &src, "one.png", ImportOptions::default());
+    let look = p.import_look.as_ref().expect("the default preset's look").wb;
+    assert_eq!(look.mode, lightcraft_develop::WbMode::Auto);
+    s.execute("library.select", &json!({"ids": [p.id.0], "active": p.id.0})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "custom", "temp": 6000.0, "tint": 0.0})).unwrap();
+    std::fs::remove_file(src.join("one.png")).unwrap();
+    s.media.forget(p.id);
+    let r = s.execute("develop.reset", &json!({})).unwrap();
+    assert!(r.get("autoWbKept").is_none(), "{r}");
+    assert_eq!(s.develop_of(p.id).unwrap().wb, look);
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// `develop.wb` returns the temperature and tint it stored: values out of range are clamped before both.
+#[test]
+fn develop_wb_returns_the_clamped_values_it_stored() {
+    let (mut s, dir, [one, _], _) = two_photos_for_auto_wb("auto-wb-clamped");
+    s.execute("library.select", &json!({"ids": [one.0], "active": one.0})).unwrap();
+    let r = s.execute("develop.wb", &json!({"mode": "custom", "temp": 60000.0, "tint": -400.0})).unwrap();
+    let wb = s.develop_of(one).unwrap().wb;
+    assert_eq!((r["temp"].as_f64(), r["tint"].as_f64()), (Some(wb.temp), Some(wb.tint)), "{r}");
+    assert_eq!((wb.temp, wb.tint), (50000.0, -150.0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An import preset that names a tint only, on top of a default preset on Auto, gives the photo its own Auto with that
+/// tint over it, not the temperature of the photo the default preset was saved from.
+#[test]
+fn an_import_preset_naming_a_tint_goes_over_the_photos_own_auto() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-tint-over-auto");
+    write_png(&src.join("one.png"), 40);
+    let tint_only = lightcraft_develop::Preset {
+        id: "user.1.tint".into(),
+        name: "Tint".into(),
+        settings: json!({"wb": {"tint": 10.0}}),
+        ..auto_foreign_preset()
+    };
+    let mut s = Session::new().with_fs();
+    s.presets.extend([auto_foreign_preset(), tint_only.clone()]);
+    s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+    let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(tint_only), ..Default::default() });
+    let (stored, look, id) = (p.develop.wb, p.import_look.as_ref().expect("the default preset's look").wb, p.id);
+    let own = own_auto_of(&mut s, id);
+    assert_ne!(own.temp, 3000.0, "the photo's own Auto must differ from the default preset's temperature");
+    assert_eq!((stored.mode, stored.temp, stored.tint), (lightcraft_develop::WbMode::Auto, own.temp, 10.0));
+    assert_eq!((look.temp, look.tint), (own.temp, own.tint), "the look has the photo's own Auto");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// A default preset that names Auto but does not apply to a file (another kind of file, or a camera entry while
+/// per-camera defaults are off) makes the import read nothing of it.
+#[test]
+fn an_auto_default_that_does_not_apply_to_a_file_is_not_read() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-default-not-applied");
+    write_png(&src.join("one.png"), 40);
+    for (raw_default, camera_default, reads) in [(true, false, 0), (false, true, 0), (false, false, 0)] {
+        let mut s = Session::new().with_fs();
+        s.presets.push(auto_foreign_preset());
+        let auto = Some("user.0.auto-foreign".to_string());
+        s.import_defaults.raw_preset = auto.clone().filter(|_| raw_default);
+        if camera_default {
+            s.import_defaults.cameras = vec![crate::import::CameraDefault { camera: "Camera".into(), preset: auto.clone() }];
+        }
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let (plain, counted) = (s.media.file_loader.clone().unwrap(), calls.clone());
+        s.media.file_loader = Some(std::sync::Arc::new(move |path, max_edge, dcp| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            plain(path, max_edge, dcp)
+        }));
+        let p = import_with_opts(&mut s, &src, "one.png", ImportOptions::default());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), reads, "raw default {raw_default}, camera default {camera_default}");
+        assert_eq!(p.develop.wb.mode, lightcraft_develop::WbMode::AsShot);
+    }
+    // ... and the default that does apply to the file is read
+    let mut s = Session::new().with_fs();
+    s.presets.push(auto_foreign_preset());
+    s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let (plain, counted) = (s.media.file_loader.clone().unwrap(), calls.clone());
+    s.media.file_loader = Some(std::sync::Arc::new(move |path, max_edge, dcp| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        plain(path, max_edge, dcp)
+    }));
+    import_with_opts(&mut s, &src, "one.png", ImportOptions::default());
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 0, "the file's own default names Auto");
+    let _ = std::fs::remove_dir_all(src);
 }

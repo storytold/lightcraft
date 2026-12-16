@@ -90,13 +90,11 @@ impl AutoRead {
 /// Which new photos the import reads, and how: taken from the session when the job is made.
 #[derive(Clone)]
 pub(super) struct AutoReader {
-    /// Some preset this import can apply (the import's own, or a default one) names Auto.
-    wanted: bool,
     /// The import's own preset names Auto: it applies to every file, whatever its sidecar says.
     own_preset: bool,
-    /// The import's own preset converts a negative: every read is kept whole.
+    /// The import's own preset names a `negative` object (it may convert one): every read is kept whole.
     own_negative: bool,
-    /// The default presets that convert a negative (by id): a file they apply to keeps its read whole.
+    /// The default presets that name a `negative` object (by id): a file they apply to keeps its read whole.
     negative_defaults: std::collections::HashSet<String>,
     /// The camera profile the import's own preset names.
     own_profile: Option<String>,
@@ -118,9 +116,7 @@ fn profile_named(preset: &lightcraft_develop::Preset) -> Option<String> {
 impl AutoReader {
     pub(super) fn new(s: &crate::Session, opts: &super::ImportOptions) -> Self {
         let own_preset = opts.preset.as_ref().is_some_and(preset_brings_auto_wb);
-        let wanted = own_preset || super::defaults::defaults_bring_auto_wb(&s.import_defaults, &s.presets);
         let mut reader = AutoReader {
-            wanted,
             own_preset,
             own_negative: false,
             negative_defaults: Default::default(),
@@ -152,7 +148,8 @@ impl AutoReader {
     }
 
     /// The imported camera profile the settings of the new photo `r` develop with: the import's own preset's, else its
-    /// sidecar's, else its default preset's (the order the commit applies them in).
+    /// sidecar's, else its default preset's (the order of precedence: the commit applies the default preset first, then
+    /// the sidecar, and the import's own preset last, so the last one that names a profile wins).
     fn profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
         let sidecar = r.sidecar.as_ref().and_then(|sc| match sc.develop.as_ref()? {
             crate::sidecar::DevelopPatch::Full(d) => Some(d.profile.id.as_str()),
@@ -167,30 +164,37 @@ impl AutoReader {
         self.default_profiles.get(self.default_for(r)?).map(String::as_str)
     }
 
-    /// Read the thumbnail source of every ready file in `items` that may end on a preset's Auto (several at once). A
-    /// file whose sidecar names its own white balance does not, unless the import's preset names Auto after it, or the
-    /// default preset's look (which the Before view shows) needs one. A file that does not decode has no read: the
+    /// Read the thumbnail source of every ready file in `items` that may end on a preset's Auto (several at once): one
+    /// the import's own preset gives Auto, or, when its sidecar names no white balance of its own, one whose default
+    /// preset names Auto or whose sidecar selects Auto alone. The default preset's look (which the Before view shows)
+    /// is read also when a sidecar has the settings' white balance. A file that does not decode has no read: the
     /// commit keeps the preset's numbers for it.
     ///
     /// A Cancel stops the decoding. A file that was to be read and was not is not imported with the preset's numbers
-    /// as its Auto: it comes back as a failure (its copy, if a Move placed one, is rolled back), and the result is
-    /// `true`: the batch is cut short.
-    pub(super) fn read(&self, items: &mut [PreparedItem], cancel: &std::sync::atomic::AtomicBool) -> bool {
+    /// as its Auto: it is left out of `items`, like a file a Cancel stopped from being prepared, and the result is
+    /// `true`: the batch is cut short. What this import wrote for the file (a Move's placed file, a Copy's photo, the
+    /// backups it made) is removed, and so is the `Kept` item a Move put before the file's own.
+    pub(super) fn read(&self, items: &mut Vec<PreparedItem>, cancel: &std::sync::atomic::AtomicBool) -> bool {
         use rayon::prelude::*;
         use std::sync::atomic::Ordering::Relaxed;
         let mut asked: Vec<(usize, SourceRef, bool, Option<SourceRef>)> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let PreparedItem::Ready(r) = it else { continue };
-            // (a sidecar that selects Auto without numbers needs its own Auto even when no preset brings one)
-            if !self.wanted && !r.sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone()) {
-                continue;
-            }
-            // (a sidecar that names a white balance replaces the develop settings' one, not the look's)
-            let settings = self.own_preset || !r.sidecar.as_ref().is_some_and(|sc| sc.names_wb());
-            let look = self.look_may_need_read(r);
+            // (the default preset that applies to this file, not any default: per-camera ones count only when they apply)
+            let default_auto = self.look_may_need_read(r);
+            // (a sidecar that names a white balance replaces the develop settings' one, not the look's; one that selects
+            // Auto without numbers needs its own Auto even when no preset brings one)
+            let sidecar_wb = r.sidecar.as_ref().is_some_and(|sc| sc.names_wb());
+            let sidecar_auto = r.sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
+            let settings = self.own_preset || (!sidecar_wb && (default_auto || sidecar_auto));
+            let look = default_auto;
             if !settings && !look {
                 continue;
             }
+            // (every raw is read with its hot pixels removed: the import ignores a preset or sidecar that switches Remove
+            // Hot Pixels off, so the Auto of such a raw is measured on pixels that differ by a single photosite from the
+            // ones `develop.wb` and the commit's refresh decode with the photo's own setting. `decoded_fits` leaves the
+            // setting out too)
             let from = |camera_profile| SourceRef::File {
                 path: r.stored.clone(),
                 max_edge: SourceLevel::Thumb.max_edge(),
@@ -228,12 +232,20 @@ impl AutoReader {
                 (!cancel.load(Relaxed)).then(|| {
                     let mut read = AutoRead::new(from.load_source()?, *keep_full);
                     // (the look's read is only that: its failure leaves the look on the preset's numbers)
-                    read.look = look.as_ref().and_then(|l| l.load_source().ok()).map(|src| Box::new(AutoRead::new(src, *keep_full)));
+                    read.look = look.as_ref().and_then(|l| match l.load_source() {
+                        Ok(src) => Some(Box::new(AutoRead::new(src, *keep_full))),
+                        Err(e) => {
+                            if let SourceRef::File { path, .. } = l {
+                                log::warn!("Auto white balance on the import look of imported photo {path}: {e}");
+                            }
+                            None
+                        }
+                    });
                     Ok(read)
                 })
             })
             .collect();
-        let mut cut = false;
+        let mut cut = Vec::new();
         for ((i, from, _, _), read) in asked.into_iter().zip(loaded) {
             let Some(slot) = items.get_mut(i) else { continue };
             match read {
@@ -248,15 +260,32 @@ impl AutoReader {
                     }
                 }
                 None => {
-                    cut = true;
-                    if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Failed(String::new(), String::new())) {
+                    if let PreparedItem::Ready(r) = slot {
                         r.undo_disk();
-                        *slot = PreparedItem::Failed(r.path, "cancelled before its Auto white balance was read".into());
+                        cut.push(i);
                     }
                 }
             }
         }
-        cut
+        if cut.is_empty() {
+            return false;
+        }
+        // (a Move puts a `Kept` item right before the item of a file it adds where it is, or of a symbolic link it copies)
+        let mut dropped = std::collections::HashSet::new();
+        for i in cut {
+            dropped.insert(i);
+            if let (Some(PreparedItem::Kept(k)), Some(PreparedItem::Ready(r))) = (i.checked_sub(1).and_then(|j| items.get(j)), items.get(i))
+                && k.path == r.path
+            {
+                dropped.insert(i - 1);
+            }
+        }
+        let mut at = 0;
+        items.retain(|_| {
+            at += 1;
+            !dropped.contains(&(at - 1))
+        });
+        true
     }
 
     /// Whether the default preset's look on a new photo like `r` names Auto: its Auto is worked out on the photo's

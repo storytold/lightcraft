@@ -288,6 +288,9 @@ pub struct Interaction {
     /// `requested_wb` holds Auto numbers an edit worked out or a merge set ([`AutoWb::Numbers`]): the end stores them
     /// as they are, where an Auto request is worked out on the pixels.
     pub numbers_wb: bool,
+    /// When a preview last failed to read the photo for `requested_wb`: the pending Auto is tried again only after
+    /// [`presets::AUTO_WB_RETRY`], not on every step.
+    pub auto_failed_at: Option<web_time::Instant>,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -353,6 +356,16 @@ fn needs_own_auto(before: &DevelopSettings, d: &DevelopSettings) -> bool {
     d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || !cmd::converts_alike(before, d))
 }
 
+/// Whether `d`, the settings that applying `partial` (a merge's JSON, a preset's settings) gave a photo that has `before`,
+/// only sets white balance numbers on a photo already on Auto: `partial` names white balance fields but no mode, and
+/// converts the negative alike. Those numbers are the edit's own, not an Auto brought from another photo: they are stored
+/// as they are, and read back as Auto's ([`Session::commit_with_resolved_wb`]).
+pub(crate) fn sets_wb_numbers_on_auto(partial: &serde_json::Value, before: &DevelopSettings, d: &DevelopSettings) -> bool {
+    partial.get("wb").and_then(serde_json::Value::as_object).is_some_and(|w| !w.contains_key("mode"))
+        && before.wb.mode == lightcraft_develop::WbMode::Auto
+        && cmd::converts_alike(before, d)
+}
+
 /// `d` keeps the white balance the photo had before the edit, whatever its mode: what the edit brought for Auto
 /// was not worked out on this photo's pixels.
 fn keep_wb(before: &DevelopSettings, d: &mut DevelopSettings) {
@@ -409,10 +422,11 @@ fn write_refreshed(op: &mut Op, at: &mut usize, changed: &HashMap<usize, Arc<Dev
     }
 }
 
-/// What an edit does with an Auto white balance when it converts a negative differently.
+/// What an edit does with an Auto white balance it brings: when it converts a negative differently, or brings a white
+/// balance of its own ([`needs_own_auto`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoWb {
-    /// Work it out again on the new positive.
+    /// Work it out again on the photo's positive.
     Refresh,
     /// Keep the one the edit carries (a restore brings its own).
     Keep,
@@ -1062,6 +1076,17 @@ impl Session {
         self.commit_op(label, op, true, AutoWb::Keep)
     }
 
+    /// [`Session::commit`] for an op whose settings of the photos `resolved` already have their white balance as it is to
+    /// be stored: numbers an edit set on an Auto photo, or an Auto worked out on the photo's pixels already. The others
+    /// are worked out as in [`Session::commit`].
+    pub(crate) fn commit_with_resolved_wb(&mut self, label: &str, mut op: Op, resolved: &[PhotoId]) -> Result<()> {
+        if resolved.is_empty() {
+            return self.commit(label, op);
+        }
+        self.refresh_auto_wb_in(&mut op, resolved);
+        self.commit_keeping_wb(label, op)
+    }
+
     /// A completed source read must leave newer pending reads usable.
     pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
         self.commit_op(label, op, invalidate_reads, AutoWb::Refresh)
@@ -1085,11 +1110,12 @@ impl Session {
     }
 
     fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb) -> Result<()> {
-        // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
+        // an edit that converts a negative differently, or brings a white balance of its own on Auto, takes the Auto
+        // worked out on the photo along, in its own undo step
         // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
         self.auto_wb_memo.clear();
         if auto_wb == AutoWb::Refresh {
-            self.refresh_auto_wb_in(&mut op);
+            self.refresh_auto_wb_in(&mut op, &[]);
         }
         let album_order = self.album_removal_order(&op);
         if album_order.is_some() {
@@ -1781,16 +1807,19 @@ impl Session {
                 i.requested_wb = requested.wb;
                 i.numbers_wb = numbers;
                 i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto && !numbers;
+                i.auto_failed_at = None;
             }
             let mut shown = (*settings).clone();
             if auto_wb == AutoWb::Refresh {
                 // an edit that carries the shown white balance (a Custom fallback after a failed Auto) leaves the
-                // pending Auto request standing: this preview tries it again, and keeps the shown one if it fails
-                let pending = self
-                    .interaction
-                    .as_ref()
-                    .map(|i| i.requested_wb)
-                    .filter(|w| !names_wb && requested.wb == shown_now.wb && w.mode == lightcraft_develop::WbMode::Auto && *w != shown_now.wb);
+                // pending Auto request standing while it is unresolved: this preview tries it again, and keeps the shown
+                // one if it fails. A request that failed is tried again only once it is old enough, not on every step.
+                let unresolved =
+                    self.interaction.as_ref().filter(|i| i.auto_unresolved).map(|i| (i.requested_wb, i.auto_failed_at)).filter(|(w, _)| {
+                        !names_wb && requested.wb == shown_now.wb && w.mode == lightcraft_develop::WbMode::Auto && *w != shown_now.wb
+                    });
+                let waiting = unresolved.is_some_and(|(_, failed)| failed.is_some_and(|at| at.elapsed() < presets::AUTO_WB_RETRY));
+                let pending = unresolved.filter(|_| !waiting).map(|(w, _)| w);
                 let mut wanted = shown.clone();
                 if let Some(w) = pending {
                     wanted.wb = w;
@@ -1800,14 +1829,19 @@ impl Session {
                 match self.refresh_auto_wb(id, &shown_now, &mut wanted) {
                     Ok(()) if read => {
                         shown = wanted;
-                        if let Some(i) = &mut self.interaction {
+                        // (a request that waits for its retry has not been read: it stays unresolved)
+                        if !waiting && let Some(i) = &mut self.interaction {
                             i.auto_unresolved = false;
+                            i.auto_failed_at = None;
                         }
                     }
                     Ok(()) => {}
                     // without a pending request the white balance kept is the shown one, which `wanted` carries
                     Err(e) => {
                         log::warn!("Auto white balance on photo {}: {e}", id.0);
+                        if let Some(i) = &mut self.interaction {
+                            i.auto_failed_at = Some(web_time::Instant::now());
+                        }
                         if pending.is_none() {
                             shown = wanted;
                         }
@@ -1827,7 +1861,8 @@ impl Session {
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
-            AutoWb::Refresh => self.commit(label, op),
+            // (the photos Auto Sync worked an Auto out for have it, measured on their own pixels: not read again)
+            AutoWb::Refresh => self.commit_with_resolved_wb(label, op, &own_auto.keys().copied().collect::<Vec<_>>()),
             AutoWb::Keep | AutoWb::Numbers => self.commit_keeping_wb(label, op),
         }
     }
@@ -1863,18 +1898,20 @@ impl Session {
     }
 
     /// [`Session::refresh_auto_wb`] for every photo `op` sets, through nested batches: each
-    /// against the photo as it is now. Only the ops that need it are read: their photos are decoded
-    /// in parallel, as their new settings leave them, and the History steps a batch pushes for
-    /// them carry the refreshed settings too. A photo whose pixels don't load keeps its white
-    /// balance and is noted in [`Session::auto_wb_kept`]. (The edits that bring their own white
-    /// balance don't come here: [`AutoWb::Keep`].)
-    fn refresh_auto_wb_in(&mut self, op: &mut Op) {
+    /// against the photo as it is now. Only the ops that need it ([`needs_own_auto`]: an Auto that converts the
+    /// negative differently, or brings a white balance of its own, which includes presets, pastes and syncs) are read:
+    /// their photos are decoded in parallel, as their new settings leave them, and the History steps a batch pushes for
+    /// them carry the refreshed settings too. The photos in `resolved` are not read: their white balance is stored as
+    /// the op has it. A photo whose pixels don't load keeps its white balance and is noted in
+    /// [`Session::auto_wb_kept`]. (The edits that bring their own white balance don't come here: [`AutoWb::Keep`].)
+    fn refresh_auto_wb_in(&mut self, op: &mut Op, resolved: &[PhotoId]) {
         use lightcraft_develop::WbMode;
         let mut needy: Vec<(usize, PhotoId, Arc<DevelopSettings>, Arc<DevelopSettings>)> = Vec::new();
         let mut at = 0;
         visit_set_develop(op, &mut |o| {
             if let Op::SetDevelop { id, settings, .. } = o {
                 if settings.wb.mode == WbMode::Auto
+                    && !resolved.contains(id)
                     && let Some(before) = self.develop_of(*id)
                     && needs_own_auto(&before, settings)
                 {
@@ -2236,6 +2273,7 @@ impl Session {
             requested_wb: original.wb,
             auto_unresolved: false,
             numbers_wb: false,
+            auto_failed_at: None,
             original,
             original_edited,
             deferred_sidecar: false,

@@ -112,11 +112,13 @@ pub(super) struct ReadyFile {
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
     pub(super) backup: Option<Result<String, String>>,
-    /// What this import wrote at the destination for the file and a cancelled import removes: a Copy's photo and each
-    /// backup copy this import made (not a backup that was already there). A Move's photo is `placed`.
+    /// What this import wrote at the destination for the file and removes when the file is cut short during the Auto
+    /// reads ([`super::auto_read`]): a Copy's photo and each backup copy this import made (not a backup that was already
+    /// there). A Move's photo is `placed`. ([`Prepared::rollback`] leaves copies in place.)
     pub(super) written: Vec<crate::import_move::Written>,
-    /// The file's thumbnail source, read for the Auto white balance of a preset ([`super::auto_read`]); `None` when
-    /// no preset of the import names Auto, or the file did not decode.
+    /// The file's thumbnail source, read for the Auto white balance a preset brings ([`super::auto_read`]); `None` when
+    /// the file needs no read (no preset that applies to it names Auto, and its sidecar does not select Auto alone), or
+    /// it did not decode.
     pub(super) auto_read: Option<super::auto_read::AutoRead>,
 }
 
@@ -323,8 +325,10 @@ impl ImportJob {
 
     /// The file-system half of importing `paths`: expand folders, skip known paths, probe, skip
     /// duplicates by content, read sidecars, copy or place (Move) the files — several at once,
-    /// with the names and outcomes of one after another. Nothing in the catalog changes. Stops
-    /// before the next file once `cancel` is set.
+    /// with the names and outcomes of one after another; then read the pixels of the files that may end on an Auto
+    /// white balance a preset brings ([`super::auto_read`]). Nothing in the catalog changes. Stops
+    /// before the next file once `cancel` is set. A Cancel during the Auto reads cuts the files not read short: they
+    /// are left out of the batch (what was written for them is removed) and [`Prepared::cut_short`] is set.
     pub fn prepare(&mut self, paths: &[String], cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         let found = self.expand_report(paths);
         let mut prepared = self.prepare_files(found.files, cancel);

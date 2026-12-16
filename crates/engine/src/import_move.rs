@@ -47,29 +47,30 @@ pub(crate) struct PlacedSidecar {
     pub stem: bool,
 }
 
-/// Which file a path held when [`place`] made it: its inode on Unix, else its size and modification time. A file another
-/// process put at the same path afterwards has another one.
+/// Which file a path held when [`place`] made it: its size and modification time, and on Unix its inode too. A file
+/// another process put at the same path afterwards usually has another one; one that overwrote it in place keeps the
+/// inode (and the system may give a freed inode to a new file), but not the size and modification time as well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileId {
     #[cfg(unix)]
     inode: (u64, u64),
-    #[cfg(not(unix))]
-    made: (u64, Option<std::time::SystemTime>),
+    size: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
 impl FileId {
     /// The identity of the file at `path`, as it is now (`None`: it can't be read).
     pub(crate) fn of(path: &Path) -> Option<FileId> {
         let m = fs::symlink_metadata(path).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Some(FileId { inode: (m.dev(), m.ino()) })
-        }
-        #[cfg(not(unix))]
-        {
-            Some(FileId { made: (m.len(), m.modified().ok()) })
-        }
+        Some(FileId {
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino())
+            },
+            size: m.len(),
+            modified: m.modified().ok(),
+        })
     }
 }
 

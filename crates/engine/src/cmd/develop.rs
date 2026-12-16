@@ -499,10 +499,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
             s.names_wb = wb_partial_names_a_field(&partial);
             // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
-            // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
-            // Auto, worked out by the commit
-            let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
-            if numbers_only && before.wb.mode == WbMode::Auto && super::converts_alike(&before, &d) {
+            // (Auto keeps its mode and reads them back), when the merge also converts the negative alike; a merge that
+            // converts it differently, like a partial that names Auto or brings it, goes through the commit's refresh,
+            // which replaces the numbers with the Auto worked out on the photo's pixels
+            if crate::sets_wb_numbers_on_auto(&partial, &before, &d) {
                 s.set_develop_with_wb_numbers(id, d, &label)?;
             } else {
                 s.set_develop(id, d, &label)?;
@@ -542,7 +542,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
                 })
                 .collect();
-            s.commit("Reset", Op::Batch { ops })?;
+            // (the white balance is the import look's, an Auto one worked out at import, or As Shot: stored as it is. Worked out
+            // again, a photo whose file can't be read now would keep the edited white balance instead)
+            s.commit_keeping_wb("Reset", Op::Batch { ops })?;
             ok()
         }),
         CommandSpec {
@@ -595,7 +597,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
-            edit_naming_wb(s, "develop.resetControl", spec.label, c.starts_with("wb."), |d| {
+            // (a reset white balance number on a photo that stays on Auto is stored as it is, as a merge of numbers does: the
+            // commit would take it for a white balance brought from another photo and replace both numbers with the Auto)
+            let wb = c.starts_with("wb.");
+            edit_naming_wb_as(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
@@ -855,16 +860,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         })
                         .unwrap_or((info.as_shot_temp, info.as_shot_tint)),
                 };
-                t = f64_or(p, "temp", t);
-                tint = f64_or(p, "tint", tint);
+                // (clamped here, so the values returned are the ones stored)
+                t = f64_or(p, "temp", t).clamp(2000.0, 50000.0);
+                tint = f64_or(p, "tint", tint).clamp(-150.0, 150.0);
                 // The resolved temperature/tint is stored, so rendering never depends on the mode; the
                 // mode is kept for the UI's WB dropdown.
-                // (the values returned are the ones stored: Auto was worked out above, on the photo as it is now)
+                // (Auto was worked out above, on the photo as it is now: stored as it is, not worked out again)
                 edit_naming_wb_as(s, "develop.wb", "White Balance", true, mode == WbMode::Auto, |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = mode;
-                    d.wb.temp = t.clamp(2000.0, 50000.0);
-                    d.wb.tint = tint.clamp(-150.0, 150.0);
+                    d.wb.temp = t;
+                    d.wb.tint = tint;
                     Ok(())
                 })?;
                 Ok(json!({"temp": t, "tint": tint}))
@@ -1633,6 +1639,8 @@ pub fn specs() -> Vec<CommandSpec> {
             // `id` names the preset here: the photos are `ids`, else the selection
             let ids = s.targets(&json!({"ids": p.get("ids")}))?;
             let mut ops = Vec::new();
+            // the photos a preset that names white balance numbers and no mode only sets numbers on: they are stored as they are
+            let mut numbers = Vec::new();
             for id in ids {
                 let Some(before) = s.develop_of(id) else { continue };
                 // the same composition, white balance preparation and final scale as previews and import
@@ -1645,9 +1653,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     continue;
                 }
                 let keep = crate::LensBlurKeep::of_partial(&preset.settings);
+                if crate::sets_wb_numbers_on_auto(&preset.settings, &before, &next) {
+                    numbers.push(id);
+                }
                 ops.extend(s.develop_op_with_lens_blur(id, next, &format!("Preset: {}", preset.name), keep));
             }
-            s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
+            s.commit_with_resolved_wb(&format!("Preset: {}", preset.name), Op::Batch { ops }, &numbers)?;
             ok()
         }),
         cmd!("preset.create", "Create Preset", ["Photo"], None, "{name, group?, groups?: [settingsGroup]}", has_active, |s, p| {

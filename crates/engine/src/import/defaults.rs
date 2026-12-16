@@ -112,10 +112,3 @@ pub fn apply_import_look(s: &Session, p: &mut Photo) {
 pub(crate) fn default_preset_of<'a>(s: &'a Session, camera: &str, raw: bool) -> Option<&'a lightcraft_develop::Preset> {
     s.import_defaults.preset_for(raw, camera).and_then(|id| s.presets.iter().find(|x| x.id == id))
 }
-
-/// Whether any default preset of `d` names the Auto white balance mode: an import may then end with a photo on the
-/// numbers of the photo the preset was saved from, which its own pixels replace.
-pub(crate) fn defaults_bring_auto_wb(d: &ImportDefaults, presets: &[lightcraft_develop::Preset]) -> bool {
-    let ids = [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
-    ids.filter_map(|id| presets.iter().find(|p| p.id == id)).any(crate::presets::preset_brings_auto_wb)
-}

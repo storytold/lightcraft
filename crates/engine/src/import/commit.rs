@@ -505,6 +505,9 @@ struct PresetAutos {
     look: bool,
     /// The History steps (indexes) that carry the settings' white balance.
     steps: Vec<usize>,
+    /// The temperature and tint a preset named on top of an Auto: its Auto is worked out first, then these go over it.
+    temp_on_top: Option<f64>,
+    tint_on_top: Option<f64>,
 }
 
 impl PresetAutos {
@@ -525,12 +528,21 @@ impl PresetAutos {
     }
 
     /// After the import's own preset gave the photo settings `d`: its Auto replaces the settings' white balance; one
-    /// that names other white balance numbers is the preset's own.
+    /// that names other white balance numbers is the preset's own. A preset that names a temperature or a tint and no
+    /// mode, on settings that hold an Auto a default preset brought, leaves that Auto to be worked out on the photo's
+    /// pixels, and the named numbers go on top of it.
     fn after_preset(&mut self, preset: &lightcraft_develop::Preset, d: &lightcraft_develop::DevelopSettings) {
+        let named = |key: &str| preset.settings.get("wb").and_then(serde_json::Value::as_object).is_some_and(|w| w.contains_key(key));
         if crate::presets::preset_brings_auto_wb(preset) && d.wb.mode == lightcraft_develop::WbMode::Auto {
             self.develop = true;
+            (self.temp_on_top, self.tint_on_top) = (None, None);
         } else if crate::presets::preset_names_wb(preset) {
-            self.develop = false;
+            if self.develop && d.wb.mode == lightcraft_develop::WbMode::Auto && !named("mode") && (named("temp") || named("tint")) {
+                self.temp_on_top = named("temp").then_some(d.wb.temp);
+                self.tint_on_top = named("tint").then_some(d.wb.tint);
+            } else {
+                self.develop = false;
+            }
         }
     }
 
@@ -559,10 +571,16 @@ impl PresetAutos {
             }
             Some(d.wb)
         };
+        // (the numbers a preset named on top of the Auto go over it, in the settings and their History steps; not in the look)
+        let on_top = |mut wb: lightcraft_develop::WhiteBalance| {
+            wb.temp = self.temp_on_top.unwrap_or(wb.temp);
+            wb.tint = self.tint_on_top.unwrap_or(wb.tint);
+            wb
+        };
         if self.develop
             && let Some(wb) = own(&p.develop, p, "settings")
         {
-            Arc::make_mut(&mut p.develop).wb = wb;
+            Arc::make_mut(&mut p.develop).wb = on_top(wb);
         }
         if self.look
             && let Some(look) = p.import_look.clone()
@@ -577,7 +595,7 @@ impl PresetAutos {
                 && let Some(wb) = own(&step, p, "History step")
                 && let Some(step) = p.history.get_mut(*i)
             {
-                Arc::make_mut(&mut step.settings).wb = wb;
+                Arc::make_mut(&mut step.settings).wb = on_top(wb);
             }
         }
     }
