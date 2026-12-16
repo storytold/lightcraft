@@ -164,6 +164,28 @@ fn preview_without_masks_renders_the_global_edits_and_cannot_replace_the_saved_p
 }
 
 #[test]
+fn preview_without_masks_preserves_the_lens_blur_focus_selection() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("mask.add", &serde_json::json!({"kind":"linear"})).unwrap();
+    s.execute("mask.adjust", &serde_json::json!({"values":{"exposure":-2}})).unwrap();
+    let mut settings = (*s.develop_of(id).unwrap()).clone();
+    settings.lens_blur.enabled = true;
+    settings.lens_blur.amount = 90.0;
+    settings.lens_blur.focus_mask = s.active_mask;
+    s.set_develop(id, settings, "Focus on the gradient").unwrap();
+    let render = |job: RenderJob| job.run().rendered.unwrap().image.data;
+    let edited = s.loupe_job(id, 256, 256, true).unwrap();
+    let preview = render(edited.clone().without_masks());
+    assert!(preview != render(edited), "the local exposure must disappear");
+
+    // Hide the adjustment by hand. The gradient should still define what stays sharp.
+    s.execute("mask.visible", &serde_json::json!({"visible":false})).unwrap();
+    let global = render(s.loupe_job(id, 256, 256, true).unwrap());
+    assert!(preview == global, "hiding adjustments must keep Lens Blur focused on the same pixels");
+}
+
+#[test]
 fn hidden_grading_wheels_render_neutral_without_touching_the_photo() {
     let mut s = crate::Session::with_demo();
     let id = s.active().unwrap();

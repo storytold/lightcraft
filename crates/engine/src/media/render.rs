@@ -266,7 +266,12 @@ impl RenderJob {
             return self;
         }
         let mut s = (*self.settings).clone();
-        s.masks.clear();
+        // Global Lens Blur uses the shape of its focus mask even when that mask's own
+        // adjustments are hidden. Removing the shape would refocus the photo.
+        s.masks.retain_mut(|mask| {
+            mask.visible = false;
+            Some(mask.id) == s.lens_blur.focus_mask
+        });
         // The three lower bits identify the hidden grading wheels.
         self.view_settings(s, 1 << 3)
     }

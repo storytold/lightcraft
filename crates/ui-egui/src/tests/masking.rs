@@ -94,6 +94,56 @@ fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibilit
     assert!(h.app.ui.mask_overlay_all, "the preview keeps overlay preferences");
 }
 
+fn hidden_mask_preview() -> Headless {
+    let mut h = detail("panel.masking");
+    h.app.run("mask.add", json!({"kind":"linear"})).unwrap();
+    h.app.run("view.maskEffects", json!({"show":false})).unwrap();
+    assert!(h.app.mask_effects_hidden());
+    h
+}
+
+#[test]
+fn mask_effects_preview_ends_when_the_panel_reopens_between_frames() {
+    let mut h = hidden_mask_preview();
+    h.app.run("panel.close", json!({})).unwrap();
+    h.app.run("panel.masking", json!({})).unwrap();
+    assert_eq!(h.app.ui.right, RightPanel::Masking);
+    assert!(!h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_preview_ends_when_switching_photos_and_back_between_frames() {
+    let mut h = hidden_mask_preview();
+    let original = h.app.session.active().unwrap();
+    let other = h.app.session.visible_cloned().into_iter().find(|&id| id != original).unwrap();
+    for id in [other, original] {
+        h.app.run("library.select", json!({"ids":[id]})).unwrap();
+    }
+    assert!(!h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_preview_survives_an_unrelated_ui_change() {
+    let mut h = hidden_mask_preview();
+    let response = h.request("ui.set", json!({"histogram":false}), T);
+    assert_eq!(response["ok"], true, "{response}");
+    assert!(h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_eye_is_disabled_outside_detail() {
+    let mut h = detail("panel.masking");
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.compare", json!({})).unwrap();
+    h.app.run("mask.add", json!({"kind":"linear"})).unwrap();
+    h.settle(SETTLE);
+    assert!(!develop(&h).masks.is_empty());
+    assert!(h.app.run("view.maskEffects", json!({})).is_err());
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let (_, eye) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Show mask adjustments")).unwrap();
+    assert!(eye.is_disabled());
+}
+
 fn brush_at(h: &mut Headless, x: f64, y: f64) {
     pointer(h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "up", "x": x, "y": y}]));
 }

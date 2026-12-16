@@ -36,10 +36,6 @@ Open them from the **Window** menu, or press the key shown next to each one:
 | **Masking**       | `M`         |
 | **Presets**       | `Shift`+`P` |
 
-In **Masking**, click the eye beside **Masks** to see how the photo looks with only
-the global edits. Click it again to restore the effects of the visible masks. The preview
-also ends when you edit the photo, change photos or leave Masking.
-
 ## Good to know
 
 - A raw photo that LightCraft cannot decode yet is edited from the camera's embedded JPEG. The **Edit** panel then shows **Preview only**. See [A raw photo opens as "Preview only"](../troubleshooting/preview-only-raw.md).

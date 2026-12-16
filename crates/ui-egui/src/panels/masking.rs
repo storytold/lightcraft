@@ -34,6 +34,13 @@ impl LightcraftApp {
             .as_ref()
             .is_some_and(|(id, settings)| self.mask_preview_photo().is_some_and(|p| p.id == *id && std::sync::Arc::ptr_eq(&p.develop, settings)))
     }
+
+    /// Two commands can leave the panel or photo and come back before the next frame.
+    pub(crate) fn end_stale_mask_preview(&mut self) {
+        if self.ui.masks_hidden.is_some() && !self.mask_effects_hidden() {
+            self.ui.masks_hidden = None;
+        }
+    }
 }
 
 const fn spec(id: &'static str, label: &'static str, min: f64, max: f64, step: f64, decimals: u8, track: Track) -> ControlSpec {
@@ -245,7 +252,8 @@ pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
             ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Masks")).font(t.semibold(13.0)).color(t.text_label)).selectable(false));
             let shown = !app.mask_effects_hidden();
             let icon = if shown { Icon::Eye } else { Icon::EyeOff };
-            if icon_button(ui, "maskEffects", icon, vec2(24.0, 24.0), shown, !d.masks.is_empty(), "Show mask adjustments").clicked()
+            let enabled = app.mask_preview_photo().is_some();
+            if icon_button(ui, "maskEffects", icon, vec2(24.0, 24.0), shown, enabled, "Show mask adjustments").clicked()
                 && let Err(e) = app.run("view.maskEffects", json!({}))
             {
                 app.toast(ui.ctx(), e);
