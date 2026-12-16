@@ -1,7 +1,6 @@
 //! Man pages and completions: the example itself, so the test writes the files exactly as the
 //! packages get them.
 
-#[allow(dead_code)]
 #[path = "../../examples/man-and-completions.rs"]
 mod example;
 
@@ -68,7 +67,10 @@ fn the_example_can_write_them_for_another_command_name() {
 fn the_freebsd_package_installs_completions_and_man_pages() {
     let work = tmp("freebsd-package");
     let _ = std::fs::remove_dir_all(&work);
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/freebsd/package.sh");
+    // read at run time first: a nextest archive relocates the crate, and the compile-time path is then wrong
+    let manifest =
+        std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(), std::path::PathBuf::from);
+    let script = manifest.join("../../packaging/freebsd/package.sh");
     let out = std::process::Command::new("bash")
         .arg(&script)
         .arg("--dry-run")

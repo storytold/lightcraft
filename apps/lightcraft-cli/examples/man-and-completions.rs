@@ -10,13 +10,16 @@
 //! The command name is `lightcraft-cli` unless the package installs it as another (the Nightly
 //! packages: `lightcraft-nightly-cli`).
 
-use std::path::Path;
-use std::process::ExitCode;
-
 use clap::ValueEnum;
 use clap_complete::Shell;
+use std::path::Path;
 
-fn main() -> ExitCode {
+// Not in the test binary, which includes this file as a module for `generate` (the test crate has
+// no use for `main`, so it would be dead code there).
+#[cfg(not(test))]
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+
     let mut args = std::env::args_os().skip(1);
     let (Some(dir), name, None) = (args.next(), args.next(), args.next()) else {
         eprintln!("usage: man-and-completions <out-dir> [<command-name>]");
