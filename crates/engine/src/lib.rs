@@ -96,6 +96,7 @@ pub mod smart;
 pub mod sync;
 mod sync_same;
 pub mod text;
+pub mod threads;
 pub mod tracklog;
 pub mod trash;
 mod view;
