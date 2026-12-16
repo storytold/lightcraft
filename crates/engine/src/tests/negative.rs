@@ -1907,3 +1907,64 @@ fn frames_of_a_roll_render_a_shared_patch_closer_with_the_roll_measurement() {
     assert!(own > 0.05, "each frame's own levels move the patch: {own}");
     assert!(pooled < own * 0.1, "the roll's levels keep it where it was: {pooled} against {own}");
 }
+
+/// Frame `id` of `s` converted, then left with the conversion on and no measurement (as a pasted conversion leaves it).
+fn unmeasured(s: &mut Session, id: u64) {
+    s.execute("library.select", &json!({"ids": [id], "active": id})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": null}}})).unwrap();
+    let n = negative_of(s, id);
+    assert!(n.enabled && n.measured.is_none(), "{n:?}");
+}
+
+#[test]
+fn a_paste_without_the_conversion_leaves_an_unmeasured_photo_alone() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0)]);
+    unmeasured(&mut s, ids[1]);
+    s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    let r = s.execute("develop.paste", &json!({})).unwrap();
+    assert!(r.get("notMeasured").is_none(), "{r}");
+    assert!(negative_of(&s, ids[1]).measured.is_none(), "a paste of Light does not measure");
+    // a conversion pasted without its measurement still measures
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    assert!(negative_of(&s, ids[1]).measured.is_some(), "a pasted conversion measures");
+}
+
+/// A crop with no pixels at the size of the scan, set on frame `id`.
+fn crop_without_pixels(s: &mut Session, id: u64) {
+    s.execute("library.select", &json!({"ids": [id], "active": id})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"crop": {"geometry": {"rect": {"x0": 0.5, "y0": 0.0, "x1": 0.5001, "y1": 1.0}}}}})).unwrap();
+}
+
+#[test]
+fn a_selection_with_a_crop_without_pixels_fails_as_one_photo_does() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0)]);
+    crop_without_pixels(&mut s, ids[1]);
+    assert!(s.execute("develop.negative", &json!({"photos": [ids[1]]})).is_err(), "alone");
+    let r = s.execute("develop.negative", &json!({"photos": ids}));
+    assert!(r.is_err(), "{r:?}");
+    assert!(!negative_of(&s, ids[0]).enabled, "nothing changed");
+    // a paste is tolerant: the frame is listed and the others are pasted
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    let r = s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(r["notMeasured"][0]["id"], json!(ids[1]), "{r}");
+}
+
+#[test]
+fn photos_run_without_a_selection() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0)]);
+    s.execute("library.select", &json!({"ids": []})).unwrap();
+    assert!(s.execute("develop.negative", &json!({})).is_err(), "no photos named, nothing selected");
+    s.execute("develop.negative", &json!({"photos": ids})).unwrap();
+    assert!(ids.iter().all(|id| negative_of(&s, *id).enabled));
+    s.execute("library.select", &json!({"ids": []})).unwrap();
+    assert!(s.execute("develop.negativeRoll", &json!({})).is_err());
+    let r = s.execute("develop.negativeRoll", &json!({"photos": ids})).unwrap();
+    assert_eq!(r["measured"].as_array().map(Vec::len), Some(2), "{r}");
+}

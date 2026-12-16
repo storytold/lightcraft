@@ -315,7 +315,7 @@ fn has_outdated_process(s: &Session) -> std::result::Result<(), String> {
 /// The photos a call names (`ids`, or `id`), each of which must be in the library; `None` when it
 /// names none (the selection applies).
 fn named_photos(s: &Session, p: &Value, c: &str) -> Result<Option<Vec<PhotoId>>> {
-    if !super::names_photos(p) {
+    if !["ids", "id"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
         return Ok(None);
     }
     let given = match p.get("ids").filter(|v| !v.is_null()) {

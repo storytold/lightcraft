@@ -214,9 +214,9 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 
 // ---------- param helpers
 
-/// The call names its target photos (`ids` or `id`, not null) instead of using the selection.
+/// The call names its target photos (`ids`, `id` or `photos`, not null) instead of using the selection.
 pub(crate) fn names_photos(p: &Value) -> bool {
-    ["ids", "id"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
+    ["ids", "id", "photos"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
 }
 
 /// The call names its target photos in `ids`, whatever else it carries in `id` (`album.addPhotos`'s `id` is the album).

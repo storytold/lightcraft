@@ -59,7 +59,7 @@ pub enum SettingsGroup {
 }
 
 /// The keys of `negative` that hold a scan's measurement.
-const MEASUREMENT_KEYS: [&str; 3] = ["measured", "measure_neutral", "measure_border"];
+pub const MEASUREMENT_KEYS: [&str; 3] = ["measured", "measure_neutral", "measure_border"];
 
 impl SettingsGroup {
     pub const ALL: [SettingsGroup; 23] = [

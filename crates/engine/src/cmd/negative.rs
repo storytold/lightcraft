@@ -284,8 +284,15 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
     n
 }
 
+/// Why a frame has no measurement. `flat`: the frame was read and framed but has no tonal range (the one case a
+/// conversion goes on without); else the scan could not be read or the crop has no pixels, which fail a single photo.
+pub(crate) struct Unmeasured {
+    pub why: String,
+    pub flat: bool,
+}
+
 /// What measuring a frame found: its measurement, or why it has none.
-type Found = std::result::Result<lightcraft_develop::NegativeMeasurement, String>;
+type Found = std::result::Result<lightcraft_develop::NegativeMeasurement, Unmeasured>;
 
 /// The reason an error gives, without the command it came from.
 fn reason(e: crate::EngineError) -> String {
@@ -302,7 +309,8 @@ fn read_batch() -> usize {
 
 /// Measures each photo of `asked` on its own scan, with its own settings (crop, orientation, border and balance
 /// choice). The scans are read and measured in parallel, a few at a time. A photo that can't be measured (its scan
-/// doesn't load, the crop has no pixels, the frame is flat) has the reason instead.
+/// doesn't load, the crop has no pixels, the frame is flat) has the reason instead, with `flat` telling the last from
+/// the others.
 pub(crate) fn measure_each(s: &mut Session, asked: &[(crate::PhotoId, std::sync::Arc<DevelopSettings>)], c: &str) -> Vec<(crate::PhotoId, Found)> {
     use rayon::prelude::*;
     let mut out = Vec::with_capacity(asked.len());
@@ -313,10 +321,10 @@ pub(crate) fn measure_each(s: &mut Session, asked: &[(crate::PhotoId, std::sync:
             .into_par_iter()
             .zip(chunk.par_iter())
             .map(|((_, read), (_, d))| {
-                let (src, _) = read?;
+                let (src, _) = read.map_err(|why| Unmeasured { why, flat: false })?;
                 match try_measure_scan(&src, d, d.negative.measure_border, d.negative.measure_neutral, c) {
-                    Ok(found) => found,
-                    Err(e) => Err(reason(e)),
+                    Ok(found) => found.map_err(|why| Unmeasured { why, flat: true }),
+                    Err(e) => Err(Unmeasured { why: reason(e), flat: false }),
                 }
             })
             .collect();
@@ -353,8 +361,12 @@ fn photos_param(s: &Session, p: &Value, c: &str) -> Result<Vec<crate::PhotoId>> 
 /// named none (the conversion was copied without it): each such photo is measured on its own scan. The photos that
 /// could not be measured, with the reason, are returned; they convert from the preset's levels.
 pub(crate) fn measure_unmeasured(s: &mut Session, items: &mut [(crate::PhotoId, DevelopSettings)], partial: &Value) -> Vec<(crate::PhotoId, String)> {
-    let carries = partial.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured"));
-    if carries {
+    // only a paste that brings the conversion (a key of `negative` that is not part of the measurement) without a
+    // measurement of its own measures; one of other settings leaves an unmeasured photo as it is
+    let named = partial.get("negative").and_then(Value::as_object);
+    let converts = named.is_some_and(|n| n.keys().any(|k| !lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k.as_str())));
+    let carries = named.is_some_and(|n| n.contains_key("measured"));
+    if !converts || carries {
         return Vec::new();
     }
     let needy: Vec<usize> = (0..items.len()).filter(|i| items[*i].1.negative.enabled && items[*i].1.negative.measured.is_none()).collect();
@@ -363,7 +375,7 @@ pub(crate) fn measure_unmeasured(s: &mut Session, items: &mut [(crate::PhotoId, 
     for (i, (id, found)) in needy.into_iter().zip(measure_each(s, &asked, "paste")) {
         match found {
             Ok(m) => items[i].1.negative.measured = Some(m),
-            Err(why) => failed.push((id, why)),
+            Err(u) => failed.push((id, u.why)),
         }
     }
     failed
@@ -488,7 +500,8 @@ struct Plan {
 }
 
 /// `develop.negative` for several photos: the same edit on each, each measured on its own scan, one undo step.
-/// A frame that has no measurement and can't be measured converts without one and is listed in `notMeasured`.
+/// A frame that has no measurement and has no tonal range converts without one and is listed in `notMeasured`; one
+/// whose scan can't be read or whose crop has no pixels fails the whole edit before anything is stored, as for one photo.
 fn convert_many(s: &mut Session, p: &Value, ids: &[crate::PhotoId]) -> Result<Value> {
     use std::sync::Arc;
     let c = "develop.negative";
@@ -517,9 +530,11 @@ fn convert_many(s: &mut Session, p: &Value, ids: &[crate::PhotoId]) -> Result<Va
             match found.next() {
                 Some((_, Ok(m))) => Some(m),
                 // a measurement the edit asked for fails the edit, as for one photo
-                Some((_, Err(why))) if plan.explicit => return Err(bad(c, format!("photo {} could not be measured: {why}", id.0))),
-                Some((_, Err(why))) => {
-                    not_measured.push((*id, why));
+                Some((_, Err(u))) if plan.explicit || !u.flat => {
+                    return Err(bad(c, format!("photo {} could not be measured: {}", id.0, u.why)));
+                }
+                Some((_, Err(u))) => {
+                    not_measured.push((*id, u.why));
                     None
                 }
                 None => None,
@@ -551,120 +566,126 @@ fn convert_many(s: &mut Session, p: &Value, ids: &[crate::PhotoId]) -> Result<Va
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(
-            "develop.negative",
-            "Convert Negative",
-            [],
-            None,
-            "{photos?: [photo ids] (default: the active photo; with several, each is measured on its own scan, one undo step, the result is {photos: [{id, …the conversion}], notMeasured?: [{id, reason}]} and a frame that has no measurement and can't be measured converts without one), on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8, kept for the photo's later measurements; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if that fails the conversion goes on with no measurement and the result has `notMeasured`: the reason; a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
-            has_active,
-            |s, p| {
-                let c = "develop.negative";
-                let ids = photos_param(s, p, c)?;
-                if ids.len() > 1 {
-                    return convert_many(s, p, &ids);
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.negative",
+                "Convert Negative",
+                [],
+                None,
+                "{photos?: [photo ids] (default: the active photo; with several, each is measured on its own scan, one undo step, the result is {photos: [{id, …the conversion}], notMeasured?: [{id, reason}]} and a frame that has no measurement and no tonal range converts without one), on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8, kept for the photo's later measurements; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if the frame has no tonal range the conversion goes on with no measurement and the result has `notMeasured`: the reason; an unreadable scan, a crop with no pixels, a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
+                has_active,
+                |s, p| {
+                    let c = "develop.negative";
+                    let ids = photos_param(s, p, c)?;
+                    if ids.len() > 1 {
+                        return convert_many(s, p, &ids);
+                    }
+                    let id = ids[0];
+                    let edit = Edit::parse(p, c)?;
+                    let current = s.develop_of(id).unwrap_or_default().negative.clone();
+                    let plan = edit.plan(&current);
+                    // A measurement the edit does not state (switching on a photo that has none) may fail:
+                    // the conversion then uses the preset's levels, as with no measurement, and the
+                    // result says why.
+                    let mut not_measured = None;
+                    let measured = if !plan.measuring {
+                        None
+                    } else if plan.explicit {
+                        Some(measure(s, id, plan.border, plan.neutral, c)?)
+                    } else {
+                        let src = s.source_now(id, SCAN).map_err(|e| bad(c, e))?;
+                        let d = s.develop_of(id).unwrap_or_default();
+                        match try_measure_scan(&src, &d, plan.border, plan.neutral, c)? {
+                            Ok(m) => Some(m),
+                            Err(why) => {
+                                not_measured = Some(why);
+                                None
+                            }
+                        }
+                    };
+                    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                    edit.apply(&mut d, &plan, measured);
+                    let mut out = state(&d.negative, c)?;
+                    if plan.measuring && not_measured.is_none() {
+                        out["border"] = json!(plan.percent);
+                    }
+                    if let Some(why) = not_measured {
+                        out["notMeasured"] = json!(why);
+                    }
+                    s.set_develop(id, d, "Convert Negative")?;
+                    Ok(out)
                 }
-                let id = ids[0];
-                let edit = Edit::parse(p, c)?;
-                let current = s.develop_of(id).unwrap_or_default().negative.clone();
-                let plan = edit.plan(&current);
-                // A measurement the edit does not state (switching on a photo that has none) may fail:
-                // the conversion then uses the preset's levels, as with no measurement, and the
-                // result says why.
-                let mut not_measured = None;
-                let measured = if !plan.measuring {
-                    None
-                } else if plan.explicit {
-                    Some(measure(s, id, plan.border, plan.neutral, c)?)
-                } else {
-                    let src = s.source_now(id, SCAN).map_err(|e| bad(c, e))?;
-                    let d = s.develop_of(id).unwrap_or_default();
-                    match try_measure_scan(&src, &d, plan.border, plan.neutral, c)? {
-                        Ok(m) => Some(m),
-                        Err(why) => {
-                            not_measured = Some(why);
-                            None
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.negativeRoll",
+                "Measure Selection as a Roll",
+                [],
+                None,
+                "{photos?: [photo ids] (default: the selection), balance?: \"neutral\" | \"scene\" (default: the active photo's choice, else the first frame's)} → {measured: [photo ids], skipped: [{id, reason}], measurement, balance} — measures the frames together, each inside its own crop, orientation and measurement border, and stores that one measurement (and the balance) on every frame that has pixels to contribute, in one undo step; the conversion's other settings and whether it is on stay as they are. Fails when no frame can contribute or the pooled samples have no tonal range",
+                has_selection,
+                |s, p| {
+                    use rayon::prelude::*;
+                    let c = "develop.negativeRoll";
+                    let ids = if p.get("photos").is_some_and(|v| !v.is_null()) { photos_param(s, p, c)? } else { s.selected() };
+                    let first = *ids.first().ok_or_else(|| bad(c, "no photos selected"))?;
+                    let own = |id| s.develop_of(id).map(|d| d.negative.measure_neutral);
+                    let neutral = match balance(p, c)? {
+                        Some(n) => n,
+                        None => s.active().filter(|a| ids.contains(a)).and_then(own).or_else(|| own(first)).unwrap_or(true),
+                    };
+                    let mut roll = lightcraft_pipeline::negative::RollMeasure::new(neutral);
+                    let (mut used, mut skipped) = (Vec::new(), Vec::new());
+                    let before: Vec<_> = ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, d))).collect();
+                    for chunk in before.chunks(read_batch()) {
+                        let wanted: Vec<_> = chunk.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
+                        let reads = s.sources_with(&wanted, SCAN);
+                        // each frame as its own measurement would read it
+                        let framed: Vec<std::result::Result<lightcraft_raster::Rgb32f, String>> = reads
+                            .into_par_iter()
+                            .zip(chunk.par_iter())
+                            .map(|((_, read), (_, d))| {
+                                let (src, _) = read?;
+                                frame_scan(&src, d, d.negative.measure_border, c).map_err(reason)
+                            })
+                            .collect();
+                        for ((id, d), frame) in chunk.iter().zip(framed) {
+                            match frame.and_then(|f| roll.add(&f, d.negative.measure_border)) {
+                                Ok(()) => used.push(*id),
+                                Err(why) => skipped.push((*id, why)),
+                            }
                         }
                     }
-                };
-                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-                edit.apply(&mut d, &plan, measured);
-                let mut out = state(&d.negative, c)?;
-                if plan.measuring && not_measured.is_none() {
-                    out["border"] = json!(plan.percent);
-                }
-                if let Some(why) = not_measured {
-                    out["notMeasured"] = json!(why);
-                }
-                s.set_develop(id, d, "Convert Negative")?;
-                Ok(out)
-            }
-        ),
-        cmd!(
-            "develop.negativeRoll",
-            "Measure Selection as a Roll",
-            [],
-            None,
-            "{photos?: [photo ids] (default: the selection), balance?: \"neutral\" | \"scene\" (default: the active photo's choice, else the first frame's)} → {measured: [photo ids], skipped: [{id, reason}], measurement, balance} — measures the frames together, each inside its own crop, orientation and measurement border, and stores that one measurement (and the balance) on every frame that has pixels to contribute, in one undo step; the conversion's other settings and whether it is on stay as they are. Fails when no frame can contribute or the pooled samples have no tonal range",
-            has_selection,
-            |s, p| {
-                use rayon::prelude::*;
-                let c = "develop.negativeRoll";
-                let ids = if p.get("photos").is_some_and(|v| !v.is_null()) { photos_param(s, p, c)? } else { s.selected() };
-                let first = *ids.first().ok_or_else(|| bad(c, "no photos selected"))?;
-                let own = |id| s.develop_of(id).map(|d| d.negative.measure_neutral);
-                let neutral = match balance(p, c)? {
-                    Some(n) => n,
-                    None => s.active().filter(|a| ids.contains(a)).and_then(own).or_else(|| own(first)).unwrap_or(true),
-                };
-                let mut roll = lightcraft_pipeline::negative::RollMeasure::new(neutral);
-                let (mut used, mut skipped) = (Vec::new(), Vec::new());
-                let before: Vec<_> = ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, d))).collect();
-                for chunk in before.chunks(read_batch()) {
-                    let wanted: Vec<_> = chunk.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
-                    let reads = s.sources_with(&wanted, SCAN);
-                    // each frame as its own measurement would read it
-                    let framed: Vec<std::result::Result<lightcraft_raster::Rgb32f, String>> = reads
-                        .into_par_iter()
-                        .zip(chunk.par_iter())
-                        .map(|((_, read), (_, d))| {
-                            let (src, _) = read?;
-                            frame_scan(&src, d, d.negative.measure_border, c).map_err(reason)
+                    if used.is_empty() {
+                        let why = skipped.first().map(|(_, w)| format!(": {w}")).unwrap_or_default();
+                        return Err(bad(c, format!("no frame has pixels to measure{why}")));
+                    }
+                    let m = roll.finish().map_err(|e| bad(c, e))?;
+                    let ops: Vec<_> = before
+                        .iter()
+                        .filter(|(id, _)| used.contains(id))
+                        .filter_map(|(id, d)| {
+                            let mut next = (**d).clone();
+                            next.negative.measured = Some(m);
+                            next.negative.measure_neutral = neutral;
+                            (next != **d).then(|| s.develop_op(*id, next, "Measure Roll")).flatten()
                         })
                         .collect();
-                    for ((id, d), frame) in chunk.iter().zip(framed) {
-                        match frame.and_then(|f| roll.add(&f, d.negative.measure_border)) {
-                            Ok(()) => used.push(*id),
-                            Err(why) => skipped.push((*id, why)),
-                        }
+                    if !ops.is_empty() {
+                        s.commit("Measure Roll", lightcraft_catalog::Op::Batch { ops })?;
                     }
+                    Ok(json!({
+                        "measured": used.iter().map(|id| id.0).collect::<Vec<_>>(),
+                        "skipped": not_measured_json(&skipped),
+                        "measurement": m,
+                        "balance": if neutral { "neutral" } else { "scene" },
+                    }))
                 }
-                if used.is_empty() {
-                    let why = skipped.first().map(|(_, w)| format!(": {w}")).unwrap_or_default();
-                    return Err(bad(c, format!("no frame has pixels to measure{why}")));
-                }
-                let m = roll.finish().map_err(|e| bad(c, e))?;
-                let ops: Vec<_> = before
-                    .iter()
-                    .filter(|(id, _)| used.contains(id))
-                    .filter_map(|(id, d)| {
-                        let mut next = (**d).clone();
-                        next.negative.measured = Some(m);
-                        next.negative.measure_neutral = neutral;
-                        (next != **d).then(|| s.develop_op(*id, next, "Measure Roll")).flatten()
-                    })
-                    .collect();
-                if !ops.is_empty() {
-                    s.commit("Measure Roll", lightcraft_catalog::Op::Batch { ops })?;
-                }
-                Ok(json!({
-                    "measured": used.iter().map(|id| id.0).collect::<Vec<_>>(),
-                    "skipped": not_measured_json(&skipped),
-                    "measurement": m,
-                    "balance": if neutral { "neutral" } else { "scene" },
-                }))
-            }
-        ),
+            )
+        },
         cmd!(
             "develop.negativePick",
             "Film Base Selector",
