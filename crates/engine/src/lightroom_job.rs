@@ -443,7 +443,7 @@ fn original_paths(
     Ok(Originals { read: paths, missing, cloud_only })
 }
 
-fn normalize(path: &str) -> String {
+pub(crate) fn normalize(path: &str) -> String {
     let path = path.replace('\\', "/");
     if cfg!(windows) { path.to_lowercase() } else { path }
 }

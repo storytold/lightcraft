@@ -33,6 +33,9 @@ pub struct FileTypePicker {
     #[serde(skip)]
     count: crate::lightroom_import::FileTypeCount,
     error: Option<String>,
+    /// The count just ended: the button that started it is gone, so focus goes to what replaced it.
+    #[serde(skip)]
+    refocus: bool,
 }
 
 impl FileTypePicker {
@@ -60,6 +63,7 @@ impl FileTypePicker {
             self.loading = false;
             let count = std::mem::take(&mut self.count);
             self.error = self.finish(count.get(), path).err();
+            self.refocus = true;
         }
         if self.loading {
             crate::widgets::announce_live(&ui.label(tr("Counting file types…")));
@@ -68,6 +72,9 @@ impl FileTypePicker {
         if self.counts.is_empty() {
             let choose = Button::new(tr("Choose File Types…").to_owned()).id_salt("lightroomFileTypes").show(ui);
             register(ui, "button:lightroomFileTypes", &choose.response);
+            if !measuring(ui) && std::mem::take(&mut self.refocus) {
+                choose.response.request_focus();
+            }
             if !measuring(ui) && choose.clicked() {
                 match crate::lightroom_import::count_file_types(app, path) {
                     Ok(count) => {
@@ -95,12 +102,16 @@ impl FileTypePicker {
         }
         let Some(selected) = &mut self.selected else { return };
         crate::widgets::announce_live(&ui.label(tr("File types to import (originals)")));
+        let mut refocus = !measuring(ui) && std::mem::take(&mut self.refocus);
         egui::ScrollArea::vertical().id_salt("lightroomTypes").max_height(ui.spacing().interact_size.y * 5.0).show(ui, |ui| {
             for (ext, count) in &self.counts {
                 let mut include = selected.contains(ext);
                 let label = format!("{} ({count})", ext.to_ascii_uppercase());
                 let checked = Checkbox::new(Bind::bound(&mut include)).id_salt(("lightroomType", ext)).label(label).show(ui);
                 register(ui, &format!("check:lightroomType-{ext}"), &checked.response);
+                if std::mem::take(&mut refocus) {
+                    checked.response.request_focus();
+                }
                 if !measuring(ui) && include != selected.contains(ext) {
                     if include {
                         selected.insert(ext.clone());
@@ -267,8 +278,9 @@ pub fn import(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Valu
 }
 
 /// Make the new library (`app.newLibrary {path: location, name}`: its rules, its errors), open it
-/// and import the catalog there. The catalog is checked first, so a mistyped path doesn't leave an
-/// empty library behind.
+/// and import the catalog there. The catalog is checked first (that it is there and, with
+/// `fileTypes`, that some original matches), so a mistyped path or a filter that matches nothing
+/// doesn't leave an empty library behind.
 fn into_new_library(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Value, String> {
     busy(app)?;
     if !Path::new(path).is_file() {
@@ -281,6 +293,11 @@ fn into_new_library(app: &mut LightcraftApp, path: &str, req: &Request) -> Resul
     };
     if !location.is_absolute() {
         return Err(format!("file.importLightroom: {}: the location must be a full folder path", location.display()));
+    }
+    // a filter that matches no original would fail the import after the library exists: refuse it first
+    if let Some(types) = &req.file_types {
+        let temp = lightcraft_engine::lightroom_catalog::backup_temp_root(&app.session);
+        lightcraft_engine::lightroom_catalog::ensure_types_match(Path::new(path), temp.as_deref(), types)?;
     }
     let name = req.name.clone().unwrap_or_else(|| default_name(Path::new(path), Some(&location)));
     let library = app.run("app.newLibrary", json!({"path": location.to_string_lossy(), "name": name}))?;

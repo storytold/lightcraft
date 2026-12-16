@@ -109,6 +109,7 @@ filmstrip is visible.
 | Method | Params | Result |
 |---|---|---|
 | `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`) |
+| `engine.executeWithFileTypes` | `{command, params}` | Same as `engine.execute`, only for `library.importLightroom` / `file.importLightroom` with `fileTypes` or `library.inspectLightroom` with `typesOnly`; an older app refuses the method instead of ignoring the option |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
 | `ui.menu.tree` | — | The menu bar as shown (File … Help): items `{id, params?, label, shortcut?, enabled, checked?}`, separators, submenus — the model behind the native macOS menu bar and the in-window menus |
@@ -296,7 +297,8 @@ places (`EngineError::LightroomCatalog`, so `lightcraft-cli --library` and `mcp 
 ### Import Lightroom Catalog: where the catalog goes
 
 For one catalog, **Choose File Types…** (`button:lightroomFileTypes`) lists the original count for each
-extension. Uncheck a type with `check:lightroomType-psd`, for example. All types start checked.
+extension. Uncheck a type with `check:lightroomType-psd`, for example. All types start checked,
+unless the command gave `fileTypes`: then only those types start checked.
 Virtual copies follow their original. The list includes videos and offline originals.
 Cancelling the count leaves the current selection in place. If the count fails, retry it or
 choose **Use All File Types** or **Keep Selected File Types** (`button:lightroomKeepTypes`)
@@ -308,7 +310,10 @@ from the catalog without checking the originals. Omit `typesOnly` to also get th
 Both import commands accept `fileTypes`, a nonempty array of extensions such as `["arw","mov"]`.
 Case and a leading dot are optional. The job skips excluded originals before any original file checks,
 reports the number of skipped image records (including copies) as `excludedImages`, and fails if
-no original matches. Omit `fileTypes` to import every supported type. Multi-catalog imports take all types.
+no original matches. Omit `fileTypes` (or send `null`) to import every supported type. A request that gives `fileTypes` together
+with several catalogs (`paths`) is refused with an error asking for one catalog at a time; the filter is never
+dropped silently. A `fileTypes` filter with `into: "new"` is checked against the catalog before the new library
+is made, so a filter that matches no original creates nothing.
 The recovery archive still covers the source catalog, including rows for excluded originals.
 The usual archive size and retention limits apply. An unchanged catalog can reuse the same
 archive across different selections.

@@ -3,6 +3,7 @@ use super::{CatalogImport, CatalogPhoto, number};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// File extensions selected for this import. Omission imports all supported files.
 pub type FileTypes = BTreeSet<String>;
@@ -18,7 +19,7 @@ pub fn types_only(params: &Value) -> Result<bool, String> {
 
 /// Parse the same option in the engine, background job and destination dialog.
 pub fn parse_file_types(params: &Value) -> Result<Option<FileTypes>, String> {
-    let Some(value) = params.get("fileTypes") else { return Ok(None) };
+    let Some(value) = params.get("fileTypes").filter(|v| !v.is_null()) else { return Ok(None) };
     let list = value.as_array().ok_or("fileTypes must be a list of extensions")?;
     let mut types = FileTypes::new();
     for item in list {
@@ -35,6 +36,14 @@ pub fn parse_file_types(params: &Value) -> Result<Option<FileTypes>, String> {
     Ok(Some(types))
 }
 
+/// Read the catalog and refuse a filter that no original matches, so a caller can say so before it
+/// creates anything for the import. Only the catalog's own rows are read, never the originals.
+pub fn ensure_types_match(path: &Path, temp_root: Option<&Path>, types: &FileTypes) -> Result<(), String> {
+    let (cancel, total, done) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
+    let data = super::read_source(path, temp_root, &cancel, &total, &done)?;
+    data.selected_masters(types).map(|_| ())
+}
+
 fn extension(photo: &CatalogPhoto) -> String {
     Path::new(&photo.path).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
 }
@@ -46,7 +55,7 @@ impl CatalogImport {
         let mut counts = BTreeMap::<String, usize>::new();
         let mut seen = HashSet::new();
         for photo in &self.photos {
-            if number(&photo.image, "masterImage") == 0 && seen.insert(&photo.path) {
+            if number(&photo.image, "masterImage") == 0 && seen.insert(crate::lightroom_job::normalize(&photo.path)) {
                 *counts.entry(extension(photo)).or_default() += 1;
             }
         }

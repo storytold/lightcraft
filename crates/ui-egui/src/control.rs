@@ -2,6 +2,8 @@
 //!
 //! Methods (JSON-lines over the host's transport):
 //! - `engine.execute {command, params}` / `ui.menu.invoke`: run any engine or UI command
+//! - `engine.executeWithFileTypes {command, params}`: `engine.execute` for a catalog import with
+//!   `fileTypes` or an inspection with `typesOnly` (an older app refuses it instead of ignoring them)
 //! - `engine.commands`: engine + UI commands with enablement
 //! - `ui.inspect`: UI state, panels, view, canvas/image rects, perf
 //! - `ui.widgets {filter?}`: every registered widget id → rect (sliders, buttons, thumbnails…)

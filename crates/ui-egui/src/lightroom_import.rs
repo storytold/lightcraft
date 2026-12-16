@@ -39,7 +39,8 @@ pub(crate) type FileTypeCount = Arc<std::sync::OnceLock<Value>>;
 /// A Lightroom task in flight.  The receiver is polled from the egui owner thread; the activity stack shows it.
 pub struct LightroomTask {
     kind: Kind,
-    count: Option<FileTypeCount>,
+    /// The chooser that asked; once it is dropped (its window closed) nobody wants the count.
+    count: Option<std::sync::Weak<std::sync::OnceLock<Value>>>,
     path: PathBuf,
     cancel: Arc<AtomicBool>,
     progress: LightroomProgress,
@@ -259,7 +260,9 @@ fn spawn_finalize(
 fn store_result(app: &mut LightcraftApp, task: &LightroomTask, value: Value) {
     if let Some(count) = &task.count {
         app.lightroom_last.get_or_insert_with(|| value.clone());
-        let _ = count.set(value);
+        if let Some(count) = count.upgrade() {
+            let _ = count.set(value);
+        }
     } else {
         app.lightroom_last = Some(value);
     }
@@ -446,7 +449,7 @@ pub(crate) fn count_file_types(app: &mut LightcraftApp, path: &str) -> Result<Fi
     started?;
     let task = app.lightroom.as_mut().ok_or_else(|| crate::i18n::tr("The file types could not be read.").to_owned())?;
     let count = FileTypeCount::default();
-    task.count = Some(count.clone());
+    task.count = Some(Arc::downgrade(&count));
     Ok(count)
 }
 
@@ -523,6 +526,10 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     let message = match task.rx.try_recv() {
         Ok(m) => m,
         Err(mpsc::TryRecvError::Empty) => {
+            // the window that asked for the file types has closed: stop the read, which frees the catalog slot
+            if task.count.as_ref().is_some_and(|count| count.strong_count() == 0) && !task.cancelled {
+                task.cancel();
+            }
             task.refresh();
             app.lightroom = Some(task);
             return;

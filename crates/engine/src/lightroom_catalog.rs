@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod file_types;
-pub use file_types::{FileTypes, parse_file_types, types_only};
+pub use file_types::{FileTypes, ensure_types_match, parse_file_types, types_only};
 
 type Row = BTreeMap<String, Value>;
 const COMMAND: &str = "library.importLightroom";
