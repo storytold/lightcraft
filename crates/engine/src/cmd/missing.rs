@@ -602,6 +602,15 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     Ok(plan)
 }
 
+/// The account's name, for the mounts under `/media/<user>` and `/run/media/<user>`: `USER`, else `LOGNAME`, else
+/// the home folder's name (a session without `USER` would otherwise take `/media/<user>` for a disk).
+fn account_name() -> Option<String> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    var("USER")
+        .or_else(|| var("LOGNAME"))
+        .or_else(|| var("HOME").and_then(|home| Path::new(&home).file_name().map(|n| n.to_string_lossy().into_owned())))
+}
+
 /// Where `path` starts on its drive, and the rest of it: a Windows drive (`D:\`, `D:/`), or a mount point
 /// (`/Volumes/<name>`, `/mnt/<name>`, `/media/<name>`, `/media/<user>/<name>` and `/run/media/<user>/<name>`,
 /// `user` being the account's name), whether or not that drive is there now. `None` for other paths, and for a
@@ -629,20 +638,17 @@ pub fn split_volume<'a>(path: &'a str, user: Option<&str>) -> Option<(&'a str, &
 }
 
 /// The drives there are now, to look for missing files on ([`plan_other_drives`]): on Windows the drive letters
-/// C: to Z: that exist; on macOS the volumes under `/Volumes`; elsewhere the mounts under `/media/<user>`,
-/// `/run/media/<user>`, `/media` and `/mnt`.
+/// C: to Z: that exist, probed without the system's "No Disk" dialog for a drive with no medium in it
+/// ([`lightcraft_sysmem::quiet_drive_errors`]); on macOS the volumes under `/Volumes`; elsewhere the mounts under
+/// `/media/<user>`, `/run/media/<user>`, `/media` and `/mnt`.
 pub fn drive_roots() -> Vec<String> {
     let mut roots = Vec::new();
     if cfg!(windows) {
-        for letter in 'C'..='Z' {
-            let root = format!("{letter}:\\");
-            if Path::new(&root).is_dir() {
-                roots.push(root);
-            }
-        }
-        return roots;
+        return lightcraft_sysmem::quiet_drive_errors(|| {
+            ('C'..='Z').map(|letter| format!("{letter}:\\")).filter(|root| Path::new(root).is_dir()).collect()
+        });
     }
-    let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
+    let user = account_name();
     let parents: Vec<String> = if cfg!(target_os = "macos") {
         vec!["/Volumes".into()]
     } else {
@@ -761,7 +767,7 @@ pub fn plan_other_drives(snapshot: &FindSnapshot, roots: &[String], verify_hash:
     if cfg!(target_arch = "wasm32") {
         return plan;
     }
-    let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
+    let user = account_name();
     let io = DriveIo {
         exists: &|f| Path::new(f).exists(),
         is_file: &|f| Path::new(f).is_file(),
@@ -769,7 +775,8 @@ pub fn plan_other_drives(snapshot: &FindSnapshot, roots: &[String], verify_hash:
         captured: &file_capture_time,
         hash: &file_hash,
     };
-    let found = plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io);
+    // (a missing photo's own path, or a drive, may be a card reader with no card in it: no "No Disk" dialog)
+    let found = lightcraft_sysmem::quiet_drive_errors(|| plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io));
     (plan.found, plan.missing, plan.ambiguous) = (found.found, found.missing, found.ambiguous);
     plan
 }
@@ -816,8 +823,11 @@ pub fn plan_other_drives_with(
             };
             // 3. otherwise a size and a capture time known on both sides must match, to the second; a file of
             //    another time isn't taken, but left for the user to confirm
-            let time_matches = matches!((&want_time, (io.captured)(&file).as_deref().and_then(capture_key)), (Some(want), Some(got)) if &got == want);
-            hits.push(Hit { file, proven: hashed || (size_known && time_matches), hashed });
+            //    (read only when it can decide: the file isn't hashed, and a size and a time are on record)
+            let time_matches = !hashed
+                && size_known
+                && want_time.as_ref().is_some_and(|want| (io.captured)(&file).as_deref().and_then(capture_key).as_ref() == Some(want));
+            hits.push(Hit { file, proven: hashed || time_matches, hashed });
         }
         let pick = match hits.as_slice() {
             [] => None,
@@ -850,15 +860,35 @@ struct Hit {
     hashed: bool,
 }
 
-/// The `paths` of a `findMissingOnOtherDrives` request, as [`path_key`]s (`None`: every missing photo).
-pub fn only_paths(p: &Value) -> Option<HashSet<String>> {
-    p.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(path_key).collect())
+/// The `paths` of a `findMissingOnOtherDrives` request, as [`path_key`]s (`None`: every missing photo). Anything
+/// but an array of paths is refused, never read as every photo or as none.
+pub fn only_paths(p: &Value) -> std::result::Result<Option<HashSet<String>>, String> {
+    match p.get("paths") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(path_key).ok_or_else(|| format!("`paths` must hold file paths, not {v}")))
+            .collect::<std::result::Result<HashSet<_>, _>>()
+            .map(Some),
+        Some(other) => Err(format!("`paths` must be an array of file paths, not {other}")),
+    }
+}
+
+/// The `hash` of a `findMissingOnOtherDrives` request (`default` when absent); anything but true or false is refused.
+pub fn hash_param(p: &Value, default: bool) -> std::result::Result<bool, String> {
+    match p.get("hash") {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(format!("`hash` must be true or false, not {other}")),
+    }
 }
 
 /// `library.findMissingOnOtherDrives {hash?, paths?}`: [`plan_other_drives`] over [`drive_roots`], relinked in one undo step.
 fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
-    let verify_hash = p.get("hash").and_then(Value::as_bool).unwrap_or(true);
-    let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only_paths(p).as_ref());
+    const C: &str = "library.findMissingOnOtherDrives";
+    let verify_hash = hash_param(p, true).map_err(|e| bad(C, e))?;
+    let only = only_paths(p).map_err(|e| bad(C, e))?;
+    let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only.as_ref());
     commit_find(s, plan)
 }
 
@@ -958,7 +988,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos on Other Drives",
             [],
             None,
-            "{hash?, paths?} — relink every missing photo (with paths, only those at these paths) whose file is at the same path on another drive (another drive letter, or another mount under /Volumes, /media, /run/media or /mnt), when its size, and the capture time in its Exif, are the ones on record; with hash (default true) also its content hash, when the library knows one (the whole file is read) → {found: [{id, from, to, by: drive}], missing, ambiguous}",
+            "{hash?, paths?} — relink every missing photo (with paths, only those at these paths) whose file is at the same path on another drive (another drive letter, or another mount under /Volumes, /media, /run/media or /mnt), on proof that it is that photo: a size on record must match, and then either its content hash (with hash, default true, when the library knows one; the whole file is read) or the capture time in its Exif must match the one on record; a file without that proof, or found unconfirmed on several drives, is not relinked but listed in ambiguous for the user to check → {found: [{id, from, to, by: drive, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}]}",
             always,
             find_missing_on_other_drives
         ),
@@ -1206,6 +1236,49 @@ mod drive_tests {
             ..FindPlan::default()
         };
         assert_eq!(FindPlan::from_json(&plan.to_json()), plan);
+    }
+
+    /// The capture time costs a read of the file's start: it is read only for a file it can prove, not for one the
+    /// hash proved or a photo without a capture time on record.
+    #[test]
+    fn the_capture_time_is_read_only_when_it_can_decide() {
+        let disk = Disk(HashMap::from([
+            (r"E:\a.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h1")),
+            (r"E:\b.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h2")),
+            (r"E:\c.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h3")),
+        ]));
+        let read = std::cell::RefCell::new(Vec::new());
+        let io = DriveIo {
+            exists: &|f| disk.0.contains_key(f),
+            is_file: &|f| disk.0.contains_key(f),
+            size: &|f| disk.0.get(f).map(|e| e.0),
+            captured: &|f| {
+                read.borrow_mut().push(f.to_string());
+                disk.0.get(f).and_then(|e| e.1.map(str::to_string))
+            },
+            hash: &|f| disk.0.get(f).map(|e| e.2.to_string()),
+        };
+        let photos = [
+            photo(1, r"D:\a.ARW", 100, Some("2020-05-01T10:00:00"), Some("h1")),
+            photo(2, r"D:\b.ARW", 100, None, None),
+            photo(3, r"D:\c.ARW", 100, Some("2020-05-01T10:00:00"), None),
+        ];
+        let plan = plan_other_drives_with(&photos, &[r"E:\".to_string()], true, None, None, &io);
+        assert_eq!(read.borrow().as_slice(), [r"E:\c.ARW"]);
+        assert_eq!(plan.found.iter().map(|f| f.id.0).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(plan.ambiguous.iter().map(|a| a.id.0).collect::<Vec<_>>(), [2]);
+    }
+
+    /// `paths` that aren't an array of paths, or a `hash` that isn't true or false, are refused: never read as
+    /// every missing photo, as none, or as the default.
+    #[test]
+    fn malformed_parameters_are_refused() {
+        let mut s = Session::new();
+        for p in [json!({"paths": r"D:\a.ARW"}), json!({"paths": [1]}), json!({"hash": "false"})] {
+            let r = s.execute("library.findMissingOnOtherDrives", &p);
+            assert!(r.is_err(), "{p}: {r:?}");
+        }
+        assert!(s.execute("library.findMissingOnOtherDrives", &json!({"paths": [], "hash": false})).is_ok());
     }
 
     #[test]

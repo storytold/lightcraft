@@ -2575,7 +2575,7 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
 pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, reply: std::sync::mpsc::Sender<Value>) -> crate::control::Outcome {
     use crate::control::{Outcome, failure, success};
     const LABEL: &str = "Find Missing Photos";
-    if app.tasks.is_running(LABEL) {
+    if searching_for_missing(app) {
         return Outcome::Done(failure("Find Missing Photos is already searching"));
     }
     let candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session);
@@ -2642,7 +2642,7 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
     // the search (checking every photo's file, walking the folder) runs on a worker thread;
     // the relinking happens back here, as one undo step
     const LABEL: &str = "Find Missing Photos";
-    if app.tasks.is_running(LABEL) {
+    if searching_for_missing(app) {
         return Err("Find Missing Photos is already searching".into());
     }
     let mut candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session);
@@ -2672,35 +2672,97 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
     app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: worker terminated unexpectedly".into()))
 }
 
+/// The task label of the search on other drives.
+const FIND_ON_OTHER_DRIVES: &str = "Find Missing Photos on Other Drives";
+
+/// Whether a search for missing photos runs, in a folder or on the other drives: one at a time, as both leave
+/// their result in the one place a caller that waits reads (`last_find_missing_result`).
+fn searching_for_missing(app: &LightcraftApp) -> bool {
+    app.tasks.is_running("Find Missing Photos") || app.tasks.is_running(FIND_ON_OTHER_DRIVES)
+}
+
+/// Start the search on other drives for `command`'s `{hash?, paths?}` on a worker thread (`hash` defaulting to
+/// `default_hash`); `done` gets the plan back on the UI thread. Refused while a search for missing photos runs, and
+/// for malformed parameters.
+fn spawn_drive_search(
+    app: &mut LightcraftApp,
+    command: &str,
+    p: &Value,
+    default_hash: bool,
+    done: impl FnOnce(&mut LightcraftApp, &egui::Context, Result<lightcraft_engine::cmd::missing::FindPlan, String>) + Send + 'static,
+) -> Result<(), String> {
+    use lightcraft_engine::cmd::missing;
+    let verify_hash = missing::hash_param(p, default_hash).map_err(|e| format!("{command}: {e}"))?;
+    let only = missing::only_paths(p).map_err(|e| format!("{command}: {e}"))?;
+    if searching_for_missing(app) {
+        return Err(crate::i18n::tr("Find Missing Photos is already searching").to_string());
+    }
+    let candidates = missing::find_candidates(&app.session);
+    #[cfg(test)]
+    let test_delay = app.ui.find_missing_test_delay;
+    let work = move || {
+        #[cfg(test)]
+        if let Some(d) = test_delay {
+            std::thread::sleep(d);
+        }
+        let roots = missing::drive_roots();
+        Ok(missing::plan_other_drives(&candidates, &roots, verify_hash, only.as_ref()))
+    };
+    app.ui.last_find_missing = None;
+    app.ui.last_find_missing_result = None;
+    crate::tasks::spawn(app, FIND_ON_OTHER_DRIVES, Some("findMissing"), work, done)
+}
+
 /// The `file.findMissingOnOtherDrives {hash?, paths?, wait?, timeout?}` command: every missing photo (with `paths`,
 /// only those at these paths) looked for at the same path on the other drives (`lightcraft_engine::cmd::missing::plan_other_drives`) on a worker thread, and what is
 /// found relinked as one undo step. The full content check follows Settings ▸ Missing photos unless `hash` says.
 pub(crate) fn file_find_missing_on_other_drives_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    const LABEL: &str = "Find Missing Photos on Other Drives";
-    if app.tasks.is_running(LABEL) || app.tasks.is_running("Find Missing Photos") {
-        return Err("Find Missing Photos is already searching".into());
-    }
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     let timeout = find_missing_timeout(p)?;
-    let verify_hash = p.get("hash").and_then(Value::as_bool).unwrap_or(app.ui.settings.missing_other_drives_hash);
-    let only = lightcraft_engine::cmd::missing::only_paths(p);
-    let candidates = lightcraft_engine::cmd::missing::find_candidates(&app.session);
-    let work = move || {
-        let roots = lightcraft_engine::cmd::missing::drive_roots();
-        Ok(lightcraft_engine::cmd::missing::plan_other_drives(&candidates, &roots, verify_hash, only.as_ref()))
-    };
-    app.ui.last_find_missing = None;
-    app.ui.last_find_missing_result = None;
     let generation = app.session.library_generation();
-    crate::tasks::spawn(app, LABEL, Some("findMissing"), work, move |app, ctx, plan| find_missing_done(app, ctx, plan, generation))?;
+    let default_hash = app.ui.settings.missing_other_drives_hash;
+    spawn_drive_search(app, "file.findMissingOnOtherDrives", p, default_hash, move |app, ctx, plan| find_missing_done(app, ctx, plan, generation))?;
     if !wait {
         return Ok(json!({"background": true}));
     }
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
-    if !crate::tasks::wait_for(app, &ctx, LABEL, timeout) {
-        return Err("Find Missing Photos on Other Drives: search timed out (search continues in the background)".into());
+    if !crate::tasks::wait_for(app, &ctx, FIND_ON_OTHER_DRIVES, timeout) {
+        return Err(crate::i18n::tr("Find Missing Photos on Other Drives: search timed out (search continues in the background)").to_string());
     }
-    app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos on Other Drives: worker terminated unexpectedly".into()))
+    app.ui
+        .last_find_missing_result
+        .take()
+        .unwrap_or_else(|| Err(crate::i18n::tr("Find Missing Photos on Other Drives: worker terminated unexpectedly").to_string()))
+}
+
+/// `library.findMissingOnOtherDrives {hash?, paths?}` from the control channel, searched the way the menu searches
+/// and answered when it is done: the engine's command would hold the UI thread while it probes every drive and
+/// reads the files it finds there.
+pub(crate) fn find_missing_on_other_drives_for_control(
+    app: &mut LightcraftApp,
+    p: &Value,
+    reply: std::sync::mpsc::Sender<Value>,
+) -> crate::control::Outcome {
+    use crate::control::{Outcome, failure, success};
+    let library = app.session.library_generation();
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
+        let result = if app.session.library_generation() == library {
+            find_missing_done(app, ctx, plan, library);
+            app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos on Other Drives: no result".into()))
+        } else {
+            Err(crate::i18n::tr("Another library was opened while Find Missing Photos searched: nothing was relinked").to_string())
+        };
+        // (a caller that gave up waiting has no one to send to; the relink is done all the same)
+        let _ = reply.send(match result {
+            Ok(v) => success(v),
+            Err(e) => failure(e),
+        });
+    };
+    // (the engine command's default: the whole content is compared)
+    match spawn_drive_search(app, "library.findMissingOnOtherDrives", p, true, done) {
+        Ok(()) => Outcome::Later,
+        Err(e) => Outcome::Done(failure(e)),
+    }
 }
 
 /// The `photo.tagFromTracklog` command.

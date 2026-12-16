@@ -82,7 +82,7 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     #[cfg(not(target_arch = "wasm32"))]
     lens_profiles(app, ui, t);
     // (last, so the sections above keep their places)
-    heading(ui, t, crate::i18n::tr("Missing photos"));
+    heading(ui, t, "Missing photos");
     check(
         ui,
         "settings.missingOtherDrivesAuto",

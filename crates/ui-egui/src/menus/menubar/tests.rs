@@ -548,7 +548,7 @@ fn the_search_after_an_import_waits_for_a_running_search() {
     // the running search looks for nothing (an empty scope), so a result that counts the photo is the waiting one's
     let running = json!({"hash": false, "paths": []});
     assert_eq!(run_item(&mut app, "file.findMissingOnOtherDrives", running).unwrap(), json!({"background": true}));
-    crate::lightroom_import::search_other_drives(&mut app, vec![json!(gone)]);
+    crate::lightroom_import::search_other_drives(&mut app, &egui::Context::default(), vec![json!(gone)]);
     assert_eq!(app.other_drives_waiting, vec![json!(gone)], "waits behind the running search");
     let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
     let t = std::time::Duration::from_secs(20);
@@ -559,9 +559,9 @@ fn the_search_after_an_import_waits_for_a_running_search() {
     // waiting paths of a library that was closed meanwhile are dropped, not searched in the next one
     let r = run_item(&mut h.app, "file.findMissingOnOtherDrives", json!({"hash": false, "paths": []})).unwrap();
     assert_eq!(r, json!({"background": true}));
-    crate::lightroom_import::search_other_drives(&mut h.app, vec![json!(gone)]);
+    crate::lightroom_import::search_other_drives(&mut h.app, &egui::Context::default(), vec![json!(gone)]);
     h.app.session.open_library(dir.join("Other library"), false).unwrap();
-    crate::lightroom_import::search_other_drives(&mut h.app, Vec::new());
+    crate::lightroom_import::search_other_drives(&mut h.app, &egui::Context::default(), Vec::new());
     assert!(h.app.other_drives_waiting.is_empty(), "the other library's paths were dropped");
     let _ = std::fs::remove_dir_all(&dir);
 }

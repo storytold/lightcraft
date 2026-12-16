@@ -334,15 +334,15 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
     // Settings ▸ Missing photos: the originals the import couldn't find are looked for on the other drives (once the
     // batch's other catalogs are in, when several were chosen)
     if let Some(paths) = missing_after_import.filter(|_| app.ui.settings.missing_other_drives_auto) {
-        search_other_drives(app, paths);
+        search_other_drives(app, ctx, paths);
     }
 }
 
 /// Settings ▸ Missing photos: look for `paths` (originals an import couldn't find) on the other drives, now or, while
 /// a search for missing photos runs (it took its photos before this import) or a batch's next catalog is imported,
 /// as soon as that ends. Each frame calls it with none to start what waits. Paths of a library that is no longer
-/// open are dropped.
-pub(crate) fn search_other_drives(app: &mut LightcraftApp, paths: Vec<Value>) {
+/// open are dropped. A search that can't start says so, and points to the menu item.
+pub(crate) fn search_other_drives(app: &mut LightcraftApp, ctx: &egui::Context, paths: Vec<Value>) {
     let library = app.session.library_generation();
     if app.other_drives_waiting_in != library {
         app.other_drives_waiting.clear();
@@ -359,6 +359,13 @@ pub(crate) fn search_other_drives(app: &mut LightcraftApp, paths: Vec<Value>) {
     let paths = std::mem::take(&mut app.other_drives_waiting);
     if let Some(Err(e)) = crate::menus::run_ui_command(app, "file.findMissingOnOtherDrives", &json!({"paths": paths})) {
         log::warn!("the search on other drives after a Lightroom import didn't start: {e}");
+        app.toast_error(
+            ctx,
+            crate::i18n::tr_format!(
+                "The imported photos that are missing weren't looked for on the other drives ({e}): use File ▸ Find Missing Photos on Other Drives",
+                e = e
+            ),
+        );
     }
 }
 
@@ -525,7 +532,7 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value, ctx: &egui::Context
 
 /// Poll owner-thread work, commit a prepared import, and finish its archive index.
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
-    search_other_drives(app, Vec::new());
+    search_other_drives(app, ctx, Vec::new());
     show_result(app);
     let Some(mut task) = app.lightroom.take() else { return };
     let message = match task.rx.try_recv() {
@@ -710,7 +717,7 @@ mod tests {
         let (task, tx, _, _) = fake_import(&h);
         h.app.lightroom = Some(task);
         let gone = serde_json::json!(dir.join("gone.png").to_string_lossy());
-        search_other_drives(&mut h.app, vec![gone.clone()]);
+        search_other_drives(&mut h.app, &egui::Context::default(), vec![gone.clone()]);
         for _ in 0..3 {
             h.step();
         }
