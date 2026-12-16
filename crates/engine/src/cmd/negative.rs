@@ -1,6 +1,7 @@
-//! Convert Negative: switch the active photo's conversion on or off, measure the scan, choose the
-//! film preset and the advanced choices, and pick the film base or a gray point from the scan. The
-//! sliders are develop controls (`negative.*`, set with `develop.set`).
+//! Convert Negative: switch the conversion of the active photo (or of the photos a call names) on or off,
+//! measure the scan, choose the film preset and the advanced choices, pick the film base or a gray point from
+//! the scan, and measure several frames together as a roll. The sliders are develop controls (`negative.*`,
+//! set with `develop.set`).
 
 use lightcraft_develop::{DevelopSettings, Negative};
 use lightcraft_pipeline::negative::film::{Look, Preset, Tone, WbPreset};
@@ -357,8 +358,8 @@ fn photos_param(s: &Session, p: &Value, c: &str) -> Result<Vec<crate::PhotoId>> 
     }
 }
 
-/// The settings of a paste or sync that came to `after` with the conversion on and no measurement, when the paste
-/// named none (the conversion was copied without it): each such photo is measured on its own scan. The photos that
+/// The settings `items` of a paste or sync that came with the conversion on and no measurement, when the paste
+/// `partial` named none (the conversion was copied without it): each such photo is measured on its own scan. The photos that
 /// could not be measured, with the reason, are returned; they convert from the preset's levels.
 pub(crate) fn measure_unmeasured(s: &mut Session, items: &mut [(crate::PhotoId, DevelopSettings)], partial: &Value) -> Vec<(crate::PhotoId, String)> {
     // only a paste that brings the conversion (a key of `negative` that is not part of the measurement) without a
@@ -724,7 +725,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Film Base Selector",
             [],
             None,
-            "{x, y: normalized image point (outside 0..1 is the nearest edge), target?: base|gray (default base)} — the colour of the scan there is the film base (the unexposed border) or a gray point; switches the conversion on and to Advanced; measures the scan when it has no measurement (if that fails the pick is kept with no measurement and the result has `notMeasured`: the reason); an Auto white balance is worked out again on the positive",
+            "{x, y: normalized image point (outside 0..1 is the nearest edge), target?: base|gray (default base)} — the colour of the scan there is the film base (the unexposed border) or a gray point; switches the conversion on and to Advanced; measures the scan when it has no measurement (if the scan has no tonal range the pick is kept with no measurement and the result has `notMeasured`: the reason; an unreadable scan or a crop with no pixels still fails); an Auto white balance is worked out again on the positive",
             has_active,
             |s, p| {
                 let c = "develop.negativePick";

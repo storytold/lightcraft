@@ -1461,7 +1461,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} — from the photo that was active before this one",
+            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, notMeasured?: [{id, reason}]} (as develop.paste) — from the photo that was active before this one",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
