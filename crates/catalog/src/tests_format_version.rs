@@ -619,9 +619,10 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
+    /// v19 adds `Filter.missing` to saved smart albums.
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 18;
+    const NEWEST_FIELDS: u32 = 19;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -872,6 +873,35 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     assert_eq!(names, [LOG, "catalog.log.v6-8.tmp", SNAPSHOT], "nothing but the library and the name that was taken");
     assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap.as_bytes());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A format 18 reader would accept these records but treat the smart album as unfiltered.
+#[test]
+fn missing_metadata_smart_albums_wait_for_a_current_snapshot() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let mut album = Album::new(c.alloc_album_id(), "No caption");
+    let id = album.id;
+    let rules = Box::new(Filter { missing: Some("caption".into()), ..Default::default() });
+    album.smart = Some(rules.clone());
+    let add = Op::AddAlbum { album };
+    let change = Op::Batch { ops: vec![Op::SetAlbumRules { id, rules }] };
+    let before = files.get(LOG);
+    assert!(journal.append(std::slice::from_ref(&add)).is_err());
+    assert!(journal.append(&[change]).is_err());
+    assert_eq!(files.get(LOG), before);
+    drop(journal);
+
+    let (mut journal, _, upgrade) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(upgrade.upgraded_from, Some(18));
+    journal.append(&[add]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.album(id).unwrap().smart.as_ref().unwrap().missing.as_deref(), Some("caption"));
 }
 
 /// Given an older library whose upgrade can't be written, when it is opened, then it opens as it

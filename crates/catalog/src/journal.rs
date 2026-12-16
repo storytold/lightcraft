@@ -50,7 +50,7 @@
 //! no header of its own, and is appended to under a snapshot of this build's format. (Except
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
-//! except the ops that carry source facts, which an older build cannot replay: those are refused
+//! except ops that older builds cannot replay safely, such as source facts or new smart album filters. These are refused
 //! until a snapshot of this build's format is written.)
 //!
 //! | Version | Written by | Adds |
@@ -74,6 +74,7 @@
 //! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
+//! | 19 | smart albums with missing metadata | `Filter.missing` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -129,7 +130,7 @@ const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -826,7 +827,7 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Appends are not refused meanwhile, except the ops that carry source facts
+            // again). Appends are not refused meanwhile, except ops older builds cannot replay safely
             // ([`Journal::needs_snapshot_for`]; they wait for a snapshot): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
@@ -1023,7 +1024,8 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
-    /// Older readers cannot replay these source facts, so the library needs a current snapshot.
+    /// Older readers would lose source facts or silently drop a smart album constraint.
+    /// Wait for a current snapshot before writing these changes to the log.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         if self.behind.is_none() {
             return false;
@@ -1033,6 +1035,8 @@ impl Journal {
             match op {
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } => return true,
                 Op::AddPhoto { photo } if photo.source_relative_wb.is_some() => return true,
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| f.missing.is_some()) => return true,
+                Op::SetAlbumRules { rules, .. } if rules.missing.is_some() => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -1046,7 +1050,7 @@ impl Journal {
             return Ok(());
         }
         if self.needs_snapshot_for(ops) {
-            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts")));
+            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling these changes")));
         }
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
