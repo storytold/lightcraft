@@ -182,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Edit Capture Time",
                 [],
                 None,
-                "{ids?, time?: `2026-09-30T14:05:00` (the active photo gets it, or the first of `ids` when the active photo isn't one of them; the others shift by the same amount), each?: bool (every photo gets `time`), shift?: seconds, hours?: time-zone shift in hours} → {changed, captured: [..], unreadable: photos skipped because their capture time can't be read}",
+                "{ids?, time?: `2026-09-30T14:05:00` (the active photo gets it, or, when the active photo isn't one of them, the first of `ids` that is in the library; the others shift by the same amount), each?: bool (every photo gets `time`), shift?: seconds, hours?: time-zone shift in hours} → {changed, captured: [..], unreadable: photos skipped because their capture time can't be read}",
                 has_selection,
                 |s, p| {
                     use lightcraft_catalog::dates::{iso_seconds, normalize_iso, shift_iso};
