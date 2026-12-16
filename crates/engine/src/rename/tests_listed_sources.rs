@@ -202,3 +202,92 @@ fn a_listing_larger_than_its_budget_is_skipped_not_counted_below_zero() {
     assert!(names_lower(&to).contains(&"p00.xmp".to_string()), "the sidecar still follows its photo");
     let _ = std::fs::remove_dir_all(from.parent().unwrap());
 }
+
+/// A case-insensitive model volume that counts folder reads (`listed` and `list_dir`). With `keeps_spelling`, a
+/// one-step respelling answers "done" and changes nothing, as Linux does on a FAT or exFAT volume.
+struct CountingModel {
+    fs: super::tests::FakeFs,
+    keeps_spelling: bool,
+    reads: Cell<usize>,
+}
+
+impl MoveFs for CountingModel {
+    fn exists(&self, p: &Path) -> bool {
+        self.fs.exists(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        self.fs.is_file(p)
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        self.fs.same_file(a, b)
+    }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.rename_no_replace(a, b)
+    }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.respell(a, b)
+    }
+    fn respell_unchecked(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        if self.keeps_spelling { Ok(()) } else { self.fs.respell(a, b) }
+    }
+    fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.fs.copy_no_replace(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        self.fs.remove_file(p)
+    }
+    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        self.fs.stem_sibling(sidecar)
+    }
+    fn listed(&self, p: &Path) -> bool {
+        self.reads.set(self.reads.get() + 1);
+        self.fs.listed(p)
+    }
+    fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
+        self.reads.set(self.reads.get() + 1);
+        let dir = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
+        let names: Vec<_> =
+            self.fs.listing().into_iter().filter_map(|(p, _)| p.strip_prefix(&dir).filter(|n| !n.contains('/')).map(Into::into)).collect();
+        (names.len() <= budget).then_some(names)
+    }
+    fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
+        self.fs.packet_version(path)
+    }
+}
+
+/// 24 photos `/m/IMG_00.JPG`… with their sidecars `IMG_00.xmp`…, each renamed to its lower-case spelling.
+fn case_only_batch(keeps_spelling: bool) -> (CountingModel, Vec<(String, String)>) {
+    let names: Vec<String> = (0..24).map(|i| format!("IMG_{i:02}")).collect();
+    let files: Vec<(String, &str)> = names.iter().flat_map(|n| [(format!("/m/{n}.JPG"), "photo"), (format!("/m/{n}.xmp"), "<x/>")]).collect();
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+    let fs = super::tests::FakeFs::new(true, &files);
+    let moves = names.iter().map(|n| (format!("/m/{n}.JPG"), format!("/m/{}.jpg", n.to_lowercase()))).collect();
+    (CountingModel { fs, keeps_spelling, reads: Cell::new(0) }, moves)
+}
+
+/// Given a batch that only changes the letter case of photos (and their sidecars) in one folder of a
+/// case-insensitive volume, when it runs, then the folder is read a few times in all, not once or more for
+/// each photo: the uppercase sidecar checks are answered from the batch's listing, and the check that the
+/// host took a new spelling stops once it has seen it take in that folder (issue #5849).
+#[test]
+fn a_case_only_batch_reads_its_folder_a_bounded_number_of_times() {
+    let (fs, moves) = case_only_batch(false);
+    move_all(&fs, &moves).unwrap();
+    let listing = fs.fs.listing();
+    assert!(listing.iter().all(|(p, _)| p == &p.to_lowercase()), "every photo and sidecar took the new spelling: {listing:?}");
+    assert_eq!(listing.len(), 2 * moves.len());
+    assert!(fs.reads.get() < moves.len() / 4, "{} folder reads for {} photos", fs.reads.get(), moves.len());
+}
+
+/// Given a volume that keeps the old spelling after a one-step respelling (FAT or exFAT on Linux), when a
+/// case-only batch runs, then every file still takes the new spelling in two steps, and each respelling is
+/// checked: the folder never counts as one that changes case in place.
+#[test]
+fn a_volume_that_keeps_the_old_spelling_is_checked_at_every_respelling() {
+    let (fs, moves) = case_only_batch(true);
+    move_all(&fs, &moves).unwrap();
+    let listing = fs.fs.listing();
+    assert!(listing.iter().all(|(p, _)| p == &p.to_lowercase()), "{listing:?}");
+    assert!(!listing.iter().any(|(p, _)| p.contains("lc-respell")), "no temporary name stays: {listing:?}");
+    assert!(fs.reads.get() >= 2 * moves.len(), "each photo's and sidecar's respelling is checked: {} reads", fs.reads.get());
+}
