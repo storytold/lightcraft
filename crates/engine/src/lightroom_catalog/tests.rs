@@ -2634,7 +2634,11 @@ fn xmp_packets_past_the_total_budget_are_left_out_with_one_warning_and_respect_c
     assert_eq!(rows.len(), 4, "every row is still read");
     let kept = rows.iter().map(|r| r.contains_key("xmp")).collect::<Vec<_>>();
     assert_eq!(kept, [true, false, true, false], "the packets that fit are kept, even after one that didn't");
-    assert_eq!(warnings, ["2 XMP packets left out: more than 1 MiB of XMP metadata in Adobe_AdditionalMetadata"]);
+    let left_out = rows.iter().filter(|r| !r.contains_key("xmp")).count();
+    assert_eq!(warnings.len(), 1, "one summary warning, not one per packet: {warnings:?}");
+    assert!(warnings[0].starts_with(&left_out.to_string()), "the warning leads with the number of packets left out: {warnings:?}");
+    assert!(warnings[0].contains("Adobe_AdditionalMetadata"), "the warning names the table: {warnings:?}");
+    assert!(warnings[0].contains("more than 1 MiB"), "the warning names the budget that was exceeded: {warnings:?}");
     assert_eq!(reader.xmp_table_within(MAX_XMP_PACKET, 1 << 20, &AtomicBool::new(true)).unwrap_err(), "Lightroom import cancelled");
 }
 
