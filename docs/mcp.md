@@ -162,6 +162,15 @@ existing paths. The library path does not relocate settings, logs or optional mo
 the README's settings/log locations). Make sure an external drive is mounted before
 starting either process.
 
+Use `folder.scanChanges` with `{"path":"…","mode":"fast"}` to check names of
+known photos. The result counts originals with listed sidecars in `sidecars`.
+Fast skips checks for replaced originals and changed sidecar contents. It still
+probes new files for duplicates and moves, and verifies uncertain paths when a
+directory listing is inconclusive. Use `mode: "full"` (default) to check sizes
+and sidecar contents. Pass `scanned: true` to `folder.synchronize` to act on
+the reviewed scan. A different explicit mode requires a new scan, and
+`readMetadata: true` requires Full.
+
 Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
 folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders
 beside the catalog remain browsable. Import still attempts explicitly selected files.
