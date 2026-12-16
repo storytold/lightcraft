@@ -37,7 +37,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "dialog.slideshowExport" | "app.slideshowExport" => {
             !cfg!(target_arch = "wasm32") && !app.session.slideshow_export.as_ref().is_some_and(|r| r.running())
         }
-        "photo.showInMap" => app.session.active().is_some(),
+        "photo.showInMap" | "photo.convertNegative" => app.session.active().is_some(),
         "map.copyCoordinates" => app
             .session
             .active()
