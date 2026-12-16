@@ -1608,6 +1608,42 @@ fn an_exif_rating_is_reread_like_import_reads_it() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Develop settings in a rendered file's own XMP are already in its pixels: reading the file again takes its metadata
+/// and leaves the develop settings alone, as import does.
+#[test]
+fn rereading_a_rendered_file_does_not_apply_its_baked_in_develop_settings() {
+    let src = temp_dir("embedded-xmp-develop");
+    let packet = |rating: u8| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmp:Rating="{rating}" crs:Version="15.0" crs:Exposure2012="+1.50" crs:Blacks2012="-40"/></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    for name in ["photo.jpg", "photo.png"] {
+        let file = src.join(name);
+        let write = |packet: &str| {
+            if name.ends_with(".jpg") {
+                write_jpeg_xmp(&file, packet);
+            } else {
+                std::fs::write(&file, encode_as(name, &lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() })).unwrap();
+            }
+        };
+        write(&packet(2));
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = only(&s);
+        let imported = s.catalog.photo(id).unwrap().develop.clone();
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 2, "{name}: import reads the packet");
+
+        write(&packet(5));
+        let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(read["failed"], json!([]), "{name}: {read}");
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.rating, 5, "{name}: the metadata is read again");
+        assert_eq!(photo.develop, imported, "{name}: the baked-in develop settings are not applied");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn embedded_jpeg_xmp_reread_keeps_sidecar_precedence() {
     let src = temp_dir("jpeg-xmp-sidecar");
