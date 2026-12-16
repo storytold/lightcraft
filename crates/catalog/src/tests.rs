@@ -119,6 +119,24 @@ fn albums_and_folders() {
 }
 
 #[test]
+fn sorting_by_flag_groups_picks_and_rejects_and_follows_an_updated_flag() {
+    let mut c = Catalog::new();
+    let date = "2026-03-05T12:00:00";
+    let plain = photo(&mut c, "IMG_3.jpg", date);
+    let reject = photo(&mut c, "IMG_5.jpg", date);
+    let pick = photo(&mut c, "IMG_2.jpg", date);
+    let later = photo(&mut c, "IMG_10.jpg", date);
+    c.apply(Op::SetFlag { id: reject, flag: Flag::Reject }).unwrap();
+    c.apply(Op::SetFlag { id: pick, flag: Flag::Pick }).unwrap();
+    let mut sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    assert_eq!(c.query(&Filter::default(), &sort), [pick, later, plain, reject]);
+    sort.ascending = true;
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, later, pick]);
+    c.apply(Op::SetFlag { id: later, flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, pick, later]);
+}
+
+#[test]
 fn filter_search_sort() {
     let mut c = Catalog::new();
     let a = photo(&mut c, "beach.jpg", "2026-05-01T10:00:00");
@@ -179,6 +197,32 @@ fn filter_flags_any_of_and_the_old_single_flag() {
     let round: Filter =
         serde_json::from_value(serde_json::to_value(Filter { flags: vec![Flag::Pick, Flag::None], ..Default::default() }).unwrap()).unwrap();
     assert_eq!(round.flags, vec![Flag::Pick, Flag::None]);
+}
+
+#[test]
+fn excluded_keywords_match_a_whole_branch_including_the_parent() {
+    let mut c = Catalog::new();
+    let mut add = |name, tags: &[&str]| {
+        let id = photo(&mut c, name, "2026-01-01T10:00:00");
+        let mut m = c.photo(id).unwrap().meta.clone();
+        m.keywords = tags.iter().map(|k| k.to_string()).collect();
+        c.apply(Op::SetMeta { id, meta: Box::new(m) }).unwrap();
+        id
+    };
+    let parent = add("a.jpg", &["Fête 2026"]);
+    let child = add("b.jpg", &["Film", "Fête 2026|May|Dinner"]);
+    let sibling = add("c.jpg", &["Film", "Fête 2026 extra"]);
+    let bare = add("d.jpg", &[]);
+    let q = |text: &str| {
+        let mut ids = c.query(&Filter { text: text.into(), ..Default::default() }, &Sort::default());
+        ids.sort();
+        ids
+    };
+    assert_eq!(q("keyword:\"Fête 2026\""), [parent, child]);
+    assert_eq!(q("-keyword:\"FÊTE 2026\""), [sibling, bare]);
+    assert_eq!(q("kw:film -kw:\"fête 2026|May\""), [sibling]);
+    assert_eq!(q("-kw:film -keyword:\"Fête 2026\""), [bare]);
+    assert!(q("-keyword:").is_empty() && q("-kw:\" \"").is_empty(), "an incomplete exclusion must not select the whole library");
 }
 
 #[test]
@@ -1004,6 +1048,29 @@ proptest::proptest! {
         if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
             proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
         }
+    }
+}
+
+#[test]
+fn synonym_search_observes_phrases_and_keeps_unrelated_fields_and_tags_separate() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "One.jpg", "2026-01-29");
+    let other = photo(&mut c, "Two.jpg", "2026-01-29");
+    for (id, tag) in [(id, "Street|A7"), (other, "More|A7")] {
+        let mut meta = c.photo(id).unwrap().meta.clone();
+        meta.keywords = vec![tag.into()];
+        c.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let info = keywords::KeywordInfo { synonyms: vec!["Zebra Crossing".into(), "Île".into()], ..Default::default() };
+    c.apply(Op::SetKeyword { path: "Street|a7".into(), info: Some(info) }).unwrap();
+    let filter = |text: &str| Filter { text: text.into(), ..Default::default() };
+    for query in ["zEb", "île Zebra", "keyword:Zebra Crossing", r#"kw:"Zebra crossing""#, r#""Zebra Crossing" file:one"#] {
+        let f = filter(query);
+        assert_eq!(c.query(&f, &Sort::default()), [id], "{query}");
+        assert!(f.matches(c.photo(id).unwrap(), &c));
+    }
+    for query in ["camera:zebra", "file:zebra", r#"kw:"Zebra""#, r#""Crossing Île""#] {
+        assert!(c.query(&filter(query), &Sort::default()).is_empty(), "{query}");
     }
 }
 
