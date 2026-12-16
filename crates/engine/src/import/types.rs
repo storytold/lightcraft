@@ -27,7 +27,8 @@ pub enum OnDeleted {
     /// file is no longer where the library had it is relinked to the imported file.
     #[default]
     Restore,
-    /// Delete the trashed record permanently and import the file as a new photo.
+    /// Permanently delete every trashed record with the file's content (intentional copies and their edits
+    /// included) and the one from its path, then import the file as a new photo (one undo step brings them back).
     Fresh,
 }
 
