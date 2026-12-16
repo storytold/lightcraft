@@ -1083,6 +1083,22 @@ fn display_exposure_shoulder_matches() {
         s.process = Process::V19.version();
         check(&format!("V19 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
     }
+    // a mask brightening the whole frame takes the same shoulder on its own gain, on both
+    let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
+    s.masks.push(Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { exposure: 1.2, ..Default::default() },
+        ..Default::default()
+    });
+    check("V22 local Exposure +1.2", &src, &info, &s, &req);
+    s.light.exposure = 0.8;
+    s.effects.dehaze = 60.0;
+    check("V22 Exposure +0.8, local +1.2, Dehaze 60", &src, &info, &s, &req);
     // a warm white balance lifting channels past white, brought back by a mask darkening the whole frame: both
     // keep the order above white, also at a tiny Exposure
     let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };

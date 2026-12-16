@@ -330,9 +330,10 @@ pub struct FinishParams {
     pub air: f32,
     pub air_pre: f32,
     pub gain: f32,
-    /// Process V22's Exposure on a display-referred source: the channel level past which a brightening gain is
-    /// compressed towards white instead of clipping ([`expose`], [`EXPOSURE_KNEE`]); 0 when off (raws, which
-    /// have their tone curve's roll-off, darkening, HDR renders, and processes before V22).
+    /// Process V22's Exposure on a display-referred source: the channel level past which a brightening gain (the
+    /// global one, and a brush or mask's local Exposure) is compressed towards white instead of clipping
+    /// ([`expose`], [`EXPOSURE_KNEE`]); 0 when off (raws, which have their tone curve's roll-off, HDR renders, and
+    /// processes before V22). A gain of 1 or less is a plain gain whatever the knee.
     pub expo_knee: f32,
     pub ev: f32,
     /// Film grain: the model of the photo's process ([`GrainModel`]).
@@ -388,7 +389,7 @@ impl FinishParams {
         let grain = if effects && finite_frame { GrainModel::new(s, px_per_long, draft) } else { None };
         let calibration = s.section_enabled("calibration");
         let peak = s.hdr.peak();
-        let expo_knee = if s.process.process() >= Process::V22 && !info.raw && peak <= 1.0 && gain > 1.0 { EXPOSURE_KNEE } else { 0.0 };
+        let expo_knee = if s.process.process() >= Process::V22 && !info.raw && peak <= 1.0 { EXPOSURE_KNEE } else { 0.0 };
         let l = &s.light;
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
@@ -519,13 +520,23 @@ pub fn expose(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
     compress_exposed(c.map(|v| v * gain), gain, knee)
 }
 
-/// [`expose`]'s compression towards white of a pixel `c` already multiplied by the plain `gain`. The scene stage
-/// applies it after Dehaze, which divides out an airlight scaled by the plain gain ([`FinishParams::air`]): Dehaze
-/// on a compressed pixel would take the gap between the two for veil and darken the image as Exposure rises.
+/// [`expose`]'s compression towards white of a pixel `c` already multiplied by the plain `gain`.
 pub fn compress_exposed(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
+    let scale = exposure_scale(c, gain, knee);
+    c.map(|v| v * scale)
+}
+
+/// The factor [`compress_exposed`] scales a pixel `c` (already multiplied by the plain `gain`) by; 1 when off.
+///
+/// The scene stage reads it off the pixel right after the plain gain and applies it after Dehaze, which divides out
+/// an airlight scaled by the plain gain ([`FinishParams::air`]): Dehaze on a compressed pixel would take the gap
+/// between the two for veil and darken the image as Exposure rises. The factor comes from the source's level, so
+/// the source's white lands on white also with Dehaze on, and Dehaze (whose result grows with the gain) keeps
+/// raising Exposure from darkening a pixel.
+pub fn exposure_scale(c: [f32; 3], gain: f32, knee: f32) -> f32 {
     let y = c[0].max(c[1]).max(c[2]);
     if knee <= 0.0 || gain <= 1.0 || y <= knee {
-        return c;
+        return 1.0;
     }
     let m = y / gain;
     let f = if m >= 1.0 {
@@ -536,8 +547,7 @@ pub fn compress_exposed(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
         let z = (y - knee) / (1.0 - knee);
         knee + (1.0 - knee) * z * (1.0 + z / (zw * zw)) / (1.0 + z)
     };
-    let scale = f / y;
-    c.map(|v| v * scale)
+    f / y
 }
 
 /// The base tone map (scene → display luminance, with Contrast, Whites and Blacks) of `s`'s
@@ -936,12 +946,12 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
 
 fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 3], local: &PixelLocalTerms) -> ([f32; 3], f32) {
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe] = local.values;
-    // The plain gain here; process V22's compression towards white comes after Dehaze (`compress_exposed`), so
-    // Moiré, Defringe and Dehaze see the plain gain's pixel exactly as V19's, and V22 is V19's result compressed
-    // instead of clipped. Two consequences, by design: the compression takes the pixel as those stages leave it, so
-    // "the source's white lands on white" holds as long as they leave it alone (with Dehaze on, it is Dehaze's
-    // result that is compressed); and Exposure's local brush or mask, applied after it, is still a plain gain.
+    // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
+    // source's white lands on white also with Dehaze on) and applied after Dehaze, so Moiré, Defringe and Dehaze see
+    // the plain gain's pixel exactly as V19's, and V22 is V19's result compressed instead of clipped. A brush or
+    // mask's local Exposure takes the same shoulder on its own gain, after it.
     let mut color = if fp.gain == 1.0 { raw } else { raw.map(|value| value * fp.gain) };
+    let shoulder = exposure_scale(color, fp.gain, fp.expo_knee);
 
     let moire = (l_moire + 0.5 * l_noise.max(0.0)).clamp(-1.0, 1.0);
     if moire != 0.0
@@ -979,11 +989,14 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
             color = color.map(|value| value + (fp.air * 0.9 - value) * amount);
         }
     }
-    color = compress_exposed(color, fp.gain, fp.expo_knee);
+    if shoulder != 1.0 {
+        color = color.map(|value| value * shoulder);
+    }
 
     if l_exp != 0.0 {
+        // a brush or mask's brightening takes the same shoulder as the global Exposure
         let gain = l_exp.exp2();
-        color = color.map(|value| value * gain);
+        color = compress_exposed(color.map(|value| value * gain), gain, fp.expo_knee);
     }
     if l_temp != 0.0 || l_tint != 0.0 {
         let luminance_before = luminance_2020(color);
@@ -994,7 +1007,7 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 
     let l0 = p.log_l.data[index] + fp.ev;
     // (Exposure's compression towards white changes the pixel's luminance from `l0`'s plain gain)
-    let log_luminance = if dehaze != 0.0 || l_exp != 0.0 || fp.expo_knee > 0.0 { log_lum(color) } else { l0 };
+    let log_luminance = if dehaze != 0.0 || l_exp != 0.0 || (fp.expo_knee > 0.0 && fp.gain > 1.0) { log_lum(color) } else { l0 };
     (color, log_luminance)
 }
 
@@ -1352,10 +1365,46 @@ mod tests {
         };
         assert_eq!(knee(Process::V22, false, 1.0), EXPOSURE_KNEE);
         assert_eq!(knee(Process::V22, true, 1.0), 0.0, "raws keep their tone curve's roll-off");
-        assert_eq!(knee(Process::V22, false, -1.0), 0.0, "darkening is a plain gain");
+        // (the knee is on for a local Exposure too: a gain of 1 or less is a plain gain in `exposure_scale`)
+        assert_eq!(knee(Process::V22, false, -1.0), EXPOSURE_KNEE);
+        assert_eq!(expose([0.9; 3], 0.5, EXPOSURE_KNEE), [0.45; 3], "darkening is a plain gain");
         for p in Process::ALL.into_iter().filter(|p| *p < Process::V22) {
             assert_eq!(knee(p, false, 1.0), 0.0, "{p:?} keeps its plain gain");
         }
+    }
+
+    #[test]
+    fn a_local_exposure_brush_keeps_the_highlights_too() {
+        // a mask over the whole frame brightening a display-referred ramp by +1.5 EV, Exposure at 0: V19 turns the
+        // upper part flat white, V22 keeps it a gradient
+        use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+        let src = lightcraft_raster::Rgb32f::from_fn(256, 4, |x, _| [(x as f32 / 255.0).powf(2.2); 3]);
+        let row = |p: Process| {
+            let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+            s.masks.push(Mask {
+                components: vec![MaskComponent {
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Radial {
+                        center: lightcraft_geom::Point::new(0.5, 0.5),
+                        rx: 4.0,
+                        ry: 4.0,
+                        angle: 0.0,
+                        feather: 0.0,
+                        invert: false,
+                    },
+                }],
+                adjust: LocalAdjustments { exposure: 1.5, ..Default::default() },
+                ..Default::default()
+            });
+            let r = crate::render(&src, &SourceInfo::default(), &s, &crate::RenderRequest::fit(256, 4));
+            (0..256).map(|x| r.image.get(x, 2)[1]).collect::<Vec<u8>>()
+        };
+        let (before, v22) = (row(Process::V19), row(Process::V22));
+        let white = |r: &[u8]| r.iter().filter(|v| **v >= 254).count();
+        assert!(white(&before) > 80 && white(&v22) * 4 < white(&before), "flat white: V19 {}, V22 {}", white(&before), white(&v22));
+        assert!(v22.windows(2).all(|p| u16::from(p[1]) + 1 >= u16::from(p[0])), "V22 stays a ramp: {v22:?}");
     }
 
     #[test]
