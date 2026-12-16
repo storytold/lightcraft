@@ -8,6 +8,9 @@
 //! Native: a fixed set of worker threads, started on first use. wasm32 (no threads): the host
 //! calls [`JobPool::run_inline`] once per frame.
 //!
+//! A host that sleeps between frames installs a wake with [`JobPool::set_wake`]: a worker calls it
+//! after each finished job's result can be received, so the host looks at the pool only then.
+//!
 //! No worker outlives its pool by more than a deadline (issue #620: a render still inside the GPU
 //! driver while the process exits crashes there): [`JobPool::shutdown`] and dropping the pool
 //! discard the queued jobs and wait, bounded, for the running ones.
@@ -18,6 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Called on a worker thread when a job's result can be received (see [`JobPool::set_wake`]).
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub type Job<R> = Box<dyn FnOnce() -> R + Send>;
 
@@ -57,6 +63,8 @@ struct Shared<S, R> {
     live: Mutex<Vec<std::thread::ThreadId>>,
     #[cfg(not(target_arch = "wasm32"))]
     ended: Condvar,
+    #[cfg(not(target_arch = "wasm32"))]
+    wake: Mutex<Option<Wake>>,
 }
 
 /// How long dropping a pool waits for the jobs still running (see [`JobPool::shutdown`]).
@@ -101,6 +109,8 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                 live: Mutex::new(Vec::new()),
                 #[cfg(not(target_arch = "wasm32"))]
                 ended: Condvar::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                wake: Mutex::new(None),
             }),
             tx,
             rx,
@@ -149,6 +159,12 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                         if tx.send(done).is_err() {
                             break;
                         }
+                        // after the send, so the result is there when the host wakes; the lock is
+                        // released before the call
+                        let wake = shared.wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(wake) = wake {
+                            wake();
+                        }
                     }
                 });
                 match spawned {
@@ -160,6 +176,18 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                 }
             }
         }
+    }
+
+    /// Call `wake` on a worker thread after each finished job's result can be received (the next
+    /// [`Self::try_recv`] returns it). It must be cheap and must not block. It replaces an earlier
+    /// one, also for jobs already running; [`Self::run_inline`] never calls it. Does nothing on wasm.
+    pub fn set_wake(&self, wake: Wake) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *self.shared.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = wake;
     }
 
     /// Stop the pool: queued jobs are dropped, no new one starts, and the call waits up to
