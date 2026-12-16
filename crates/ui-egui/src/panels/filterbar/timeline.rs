@@ -1,12 +1,16 @@
 //! A capture-date histogram of this grid. Only a bounded slice of the current view
-//! is counted per frame, including on the web. The view generation invalidates a
-//! partial count immediately when the source or a filter changes.
+//! is counted per frame, including on the web. A partial count is dropped as soon as the
+//! photos in the view or their capture dates change, or the level does; an edit of anything
+//! else (a rating, a flag, a keyword) keeps the count, the page and a pending range start.
+use std::sync::Arc;
+
 use egui::{Align2, Rect, Stroke, StrokeKind, pos2, vec2};
-use lightcraft_catalog::{Filter, GroupBy, dates::DateHistogram};
+use lightcraft_catalog::{Filter, GroupBy, PhotoId, dates::DateHistogram};
 use serde_json::{Value, json};
 
-use super::{filter_action, measuring};
+use super::{filter_action, filter_choice, measuring};
 use crate::LightcraftApp;
+use crate::caches::{READS_CAPTURED, still_right};
 use crate::panels::detail::host::{Target, target};
 use crate::theme::Tokens;
 use crate::widgets::{announce_live, register_response};
@@ -18,6 +22,9 @@ mod tests;
 
 pub(crate) struct Timeline {
     generation: u64,
+    /// The catalog revision and photo list the counts were made from.
+    revision: u64,
+    ids: Arc<[PhotoId]>,
     scanned: usize,
     peak: usize,
     data: DateHistogram,
@@ -26,10 +33,14 @@ pub(crate) struct Timeline {
 }
 
 fn resolution(by: GroupBy, filter: &Filter) -> GroupBy {
-    match (by, filter.date.as_deref().map(str::len)) {
-        (GroupBy::Auto, Some(4)) => GroupBy::Month,
-        (GroupBy::Auto, Some(7 | 10)) => GroupBy::Day,
-        (GroupBy::Auto | GroupBy::None, _) => GroupBy::Year,
+    // A range keeps the level of its bounds, so a range of months still shows months to narrow.
+    let bounds = filter.date_from.iter().chain(&filter.date_to).map(String::len).max();
+    match (by, filter.date.as_deref().map(str::len), bounds) {
+        (GroupBy::Auto, Some(4), _) => GroupBy::Month,
+        (GroupBy::Auto, Some(7 | 10), _) => GroupBy::Day,
+        (GroupBy::Auto, None, Some(7)) => GroupBy::Month,
+        (GroupBy::Auto, None, Some(10)) => GroupBy::Day,
+        (GroupBy::Auto | GroupBy::None, _, _) => GroupBy::Year,
         _ => by,
     }
 }
@@ -59,9 +70,21 @@ pub(in crate::panels) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, by: Gr
     let (generation, ids) = app.session.visible_shared();
     let f = &app.session.filter;
     let level = resolution(by, f);
-    let chart = app.caches.timeline.get_or_insert_with(|| Timeline::new(generation, level, &app.session.catalog));
-    if chart.generation != generation || chart.data.by != level {
-        *chart = Timeline::new(generation, level, &app.session.catalog);
+    let catalog = &app.session.catalog;
+    let chart = app.caches.timeline.get_or_insert_with(|| Timeline::new(generation, &ids, level, catalog));
+    if chart.data.by != level {
+        *chart = Timeline::new(generation, &ids, level, catalog);
+    } else if chart.generation != generation {
+        if *chart.ids == *ids && still_right(catalog, chart.revision, READS_CAPTURED) {
+            // Only something the counts do not read changed: keep them, and where the user was.
+            chart.generation = generation;
+            chart.revision = catalog.revision;
+        } else {
+            let (first, anchor) = (chart.first, chart.anchor.take());
+            *chart = Timeline::new(generation, &ids, level, catalog);
+            chart.first = first;
+            chart.anchor = anchor;
+        }
     }
     if chart.scanned < ids.len() {
         let end = (chart.scanned + SLICE).min(ids.len());
@@ -78,10 +101,14 @@ pub(in crate::panels) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, by: Gr
     let per_page = ((ui.available_width() / 84.0) as usize).clamp(1, 24);
     let total = chart.data.counts.len();
     let ready = chart.scanned == ids.len();
+    if ready {
+        // A kept page may lie past the end of a smaller count.
+        chart.first = chart.first.min(total.saturating_sub(1));
+    }
     let dated = f.date.is_some() || f.date_from.is_some() || f.date_to.is_some();
     ui.horizontal_wrapped(|ui| {
         for (by, label) in [(GroupBy::Year, "Years"), (GroupBy::Month, "Months"), (GroupBy::Day, "Days")] {
-            if filter_action(ui, &format!("button:timeline{label}"), label, by != level) {
+            if filter_choice(ui, &format!("button:timeline{label}"), label, by == level) {
                 group = Some(by);
             }
         }
@@ -109,7 +136,11 @@ pub(in crate::panels) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, by: Gr
         } else {
             crate::i18n::tr_format!("{} photos with a capture date, {} without", ids.len() - chart.data.undated, chart.data.undated)
         };
-        announce_live(&ui.label(status));
+        // Only a finished count is announced: the progress changes every frame and would be read each time.
+        let label = ui.label(status);
+        if ready {
+            announce_live(&label);
+        }
     });
     if !ready {
         ui.ctx().request_repaint();
@@ -131,8 +162,17 @@ pub(in crate::panels) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, by: Gr
 }
 
 impl Timeline {
-    fn new(generation: u64, by: GroupBy, catalog: &lightcraft_catalog::Catalog) -> Self {
-        Self { generation, scanned: 0, peak: 0, data: catalog.date_histogram(&[], by), first: 0, anchor: None }
+    fn new(generation: u64, ids: &Arc<[PhotoId]>, by: GroupBy, catalog: &lightcraft_catalog::Catalog) -> Self {
+        Self {
+            generation,
+            revision: catalog.revision,
+            ids: ids.clone(),
+            scanned: 0,
+            peak: 0,
+            data: catalog.date_histogram(&[], by),
+            first: 0,
+            anchor: None,
+        }
     }
 
     fn bars(&mut self, ui: &mut egui::Ui, f: &Filter, per_page: usize) -> Option<Value> {

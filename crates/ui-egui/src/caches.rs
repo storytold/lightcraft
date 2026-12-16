@@ -58,7 +58,7 @@ pub(crate) fn key_of(parts: impl std::hash::Hash) -> u64 {
 /// `reads` of a photo: nothing changed since, or only other things of some photos did (a rating changes no folder's
 /// count, a slider changes none at all). Each of these tallies asks every photo, so one kept is a pass over the
 /// library saved on every edit.
-fn still_right(cat: &lightcraft_catalog::Catalog, revision: u64, reads: lightcraft_catalog::Aspects) -> bool {
+pub(crate) fn still_right(cat: &lightcraft_catalog::Catalog, revision: u64, reads: lightcraft_catalog::Aspects) -> bool {
     revision == cat.revision || cat.aspects_since(revision).is_some_and(|changed| !changed.any_of(reads))
 }
 
@@ -73,7 +73,7 @@ const READS_KEYWORDS: lightcraft_catalog::Aspects =
 
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
-const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
+pub(crate) const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
 
 const READS_FLAG: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::FLAG);
 

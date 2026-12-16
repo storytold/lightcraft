@@ -163,15 +163,16 @@ pub struct DateHistogram {
 }
 
 fn capture_day(value: &str) -> Option<&str> {
+    // The same shapes the catalog stores and the grid headers group by day: four year digits, a
+    // time with or without seconds, and any of the zone spellings.
+    tail_start(value)?;
+    iso_seconds(value)?;
     let day = value.get(..10)?;
-    if day.starts_with("0000") || day.as_bytes().get(4) != Some(&b'-') || day.as_bytes().get(7) != Some(&b'-') {
+    if day.starts_with("0000") {
         return None;
     }
-    if value.len() == day.len() {
-        chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
-    } else if chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").is_err() {
-        chrono::DateTime::parse_from_rfc3339(value).ok()?;
-    }
+    // a real calendar day: `iso_seconds` lets 2023-02-29 roll over into March
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
     Some(day)
 }
 

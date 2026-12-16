@@ -243,6 +243,24 @@ fn filter_action(ui: &mut egui::Ui, widget: &str, label: &str, enabled: bool) ->
     enabled && shown.clicked()
 }
 
+/// A button that picks one of several choices: the chosen one stays enabled and exposes its
+/// selected state, so it is not read as unavailable. True when another choice was activated.
+fn filter_choice(ui: &mut egui::Ui, widget: &str, label: &str, chosen: bool) -> bool {
+    let enabled = ui.is_enabled();
+    let shown = Button::new(crate::i18n::tr(label).to_owned())
+        .id(egui::Id::unique(widget))
+        .size(craft::theme::ControlSize::Sm)
+        .variant(craft::theme::Variant::GHOST)
+        .selected(chosen)
+        .enabled(enabled)
+        .show(ui);
+    if measuring(ui) {
+        return false;
+    }
+    crate::widgets::register_response(widget, shown.response.rect, &shown.response);
+    enabled && !chosen && shown.clicked()
+}
+
 /// What the filter presets menu asked for.
 enum PresetAction {
     Apply(String),

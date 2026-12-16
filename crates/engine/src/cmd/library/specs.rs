@@ -519,7 +519,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 let by = match p.get("by") {
-                    None => GroupBy::Year,
+                    None | Some(serde_json::Value::Null) => GroupBy::Year,
                     Some(v) => v.as_str().and_then(GroupBy::parse)
                         .filter(|by| matches!(by, GroupBy::Year | GroupBy::Month | GroupBy::Day))
                         .ok_or_else(|| bad("library.dateHistogram", "by must be year, month or day"))?,

@@ -47,6 +47,35 @@ fn timeline_keeps_the_start_of_a_range_when_paging_to_another_month() {
 }
 
 #[test]
+fn timeline_keeps_months_for_a_range_of_months_and_survives_an_edit_of_another_aspect() {
+    let library = SyntheticLibrary::with_photos("timeline-range-level", 5);
+    let mut app = library.app();
+    let ids = app.session.visible_cloned();
+    for (i, &id) in ids.iter().enumerate() {
+        app.session.catalog.apply(Op::SetCaptured { id, captured: Some(format!("2024-{:02}-10T08:30:00", i + 1)) }).unwrap();
+    }
+    let mut h = Headless::new(app, [1500.0, 900.0], 1.0);
+    h.app.run("view.timeline", json!({"on":true})).unwrap();
+    h.step();
+    h.step();
+    let shown = |h: &Headless, name: &str| h.app.widgets.iter().any(|(id, _)| id == name);
+    click(&mut h, "timeline:2024");
+    assert!(shown(&h, "timeline:2024-02"));
+    let r = h.request("ui.clickWidget", json!({"id":"timeline:2024-02","shift":true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.app.session.catalog.apply(Op::SetRating { id: ids[0], rating: 3 }).unwrap();
+    h.step();
+    h.step();
+    assert!(shown(&h, "button:timelineCancel"), "a rating edit keeps the chosen start");
+    click(&mut h, "timeline:2024-04");
+    assert_eq!(h.app.session.filter.date_from.as_deref(), Some("2024-02"));
+    assert_eq!(h.app.session.filter.date_to.as_deref(), Some("2024-04"));
+    assert!(shown(&h, "timeline:2024-03"), "the months of the range stay on the chart");
+    assert!(!shown(&h, "timeline:2024"), "the chart does not fall back to one year bar");
+}
+
+#[test]
 fn timeline_filters_the_grid_by_range_then_drills_from_year_to_day() {
     let library = SyntheticLibrary::with_photos("timeline-grid", 5);
     let mut app = library.app();

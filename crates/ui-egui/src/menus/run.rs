@@ -1429,7 +1429,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.timeline" => {
             use lightcraft_catalog::GroupBy;
             let by = match p.get("by") {
-                None => None,
+                None | Some(Value::Null) => None,
                 Some(value) => match value.as_str().and_then(GroupBy::parse) {
                     Some(by @ (GroupBy::Year | GroupBy::Month | GroupBy::Day | GroupBy::Auto)) => Some(by),
                     _ => return Some(Err("view.timeline: by must be auto, year, month or day".into())),

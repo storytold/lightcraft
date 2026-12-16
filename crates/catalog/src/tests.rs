@@ -37,6 +37,19 @@ fn capture_histogram_skips_bad_dates_and_keeps_leap_days_in_the_cameras_month() 
     assert_eq!(c.date_histogram(&[morning, leap], GroupBy::Day).counts["2024-02-29"], 2);
 }
 
+#[test]
+fn capture_histogram_counts_every_time_shape_the_catalog_stores_and_refuses_signed_years() {
+    let mut c = Catalog::new();
+    let stored = ["2024-02-29T12:00", "2024-02-29 12:00:00", "2024-02-29T12:00:00+0200", "2024-02-29T12:00+02:00", "2024-02-29T12:00:00+02"]
+        .map(|date| photo(&mut c, "stored.jpg", date));
+    let signed = photo(&mut c, "signed.jpg", "+024-02-29T12:00:00");
+    let ids = [&stored[..], &[signed]].concat();
+    let days = c.date_histogram(&ids, GroupBy::Day);
+    assert_eq!(days.counts["2024-02-29"], stored.len());
+    assert_eq!(days.counts.len(), 1);
+    assert_eq!(days.undated, 1);
+}
+
 /// ORF probes record both supported and preview-only outcomes, without changing other formats.
 #[test]
 fn orf_support_checks_keep_a_stamp_even_when_sensor_data_decodes() {
