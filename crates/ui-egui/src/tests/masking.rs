@@ -1830,7 +1830,16 @@ fn second_window_grid_and_comparisons_select_without_changing_the_editor() {
     click(&mut h, &format!("secondPhoto:{}", ids[2].0));
     assert_eq!(h.app.session.active(), Some(ids[2]));
     assert!(h.app.session.selection.contains(ids[1]));
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(0)].photo, ids[1], "the left photo stays on the left");
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2]);
     exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
+    h.settle(SETTLE);
+    let pair = |h: &Headless| [0, 1].map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo);
+    let shown = pair(&h);
+    assert_eq!(shown[0], ids[3], "a new selection starts a different comparison");
+    click(&mut h, &format!("secondPhoto:{}", shown[1].0));
+    assert_eq!(pair(&h), shown, "activating the right photo must not substitute a third one");
+    click(&mut h, &format!("secondPhoto:{}", shown[0].0));
     click(&mut h, "button:secondView-survey");
     let painted: Vec<_> = (0..3).map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo).collect();
     assert_eq!(painted, &ids[1..4]);
@@ -1845,6 +1854,49 @@ fn second_window_grid_and_comparisons_select_without_changing_the_editor() {
     exec(&mut h, "view.secondWindow", json!({"show":false}));
     h.settle(SETTLE);
     assert!(h.app.renderer.wanted(Slot::Second).is_none());
+}
+
+#[test]
+fn second_window_grid_keeps_the_main_compare_target_on_screen() {
+    let library = SyntheticLibrary::with_photos("second-main-compare", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1]],"active":ids[0]}));
+    exec(&mut h, "view.compare", json!({}));
+    exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":format!("secondPhoto:{}", ids[2].0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    assert_eq!(h.app.ui.compare, Some((ids[0].0, ids[2].0)), "rating keys must act on the photo shown");
+}
+
+#[test]
+fn second_window_grid_tabs_through_photos_beyond_the_viewport() {
+    let library = SyntheticLibrary::with_photos("second-grid-focus", 24);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    h.app.ui.thumb_size = 240.0;
+    h.view.ctx.enable_accesskit();
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0]]}));
+    exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    h.settle(SETTLE);
+    let tile = |h: &Headless, i: usize| crate::control::widget_hit(&h.app, &format!("secondPhoto:{}", ids[i].0));
+    let last = ids.len() - 1;
+    assert!(tile(&h, last).is_none(), "later rows start off screen");
+    let first = tile(&h, 0).unwrap().id;
+    h.view.ctx.memory_mut(|m| m.request_focus(first));
+    h.step();
+    for (shift, i) in (1..=last).map(|i| (false, i)).chain((0..last).rev().map(|i| (true, i))) {
+        let r = h.request("ui.key", json!({"key":"Tab","shift":shift}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let hit = tile(&h, i).unwrap_or_else(|| panic!("photo {i} was not built"));
+        assert!(h.view.ctx.memory(|m| m.has_focus(hit.id)), "Tab should focus photo {i}, reverse={shift}");
+        assert!(hit.interact_rect.is_positive(), "photo {i} is clipped away");
+    }
+    assert_eq!(h.app.session.active(), Some(ids[0]), "walking focus leaves the selection alone");
 }
 
 #[test]

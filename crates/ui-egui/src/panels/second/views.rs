@@ -6,7 +6,8 @@ use crate::panels::{compare, detail::host, grid as thumbnails};
 use crate::theme::Tokens;
 use crate::widgets::{announce_live, register_response};
 
-/// Only lay out thumbnail rows that meet this window's scroll area.
+/// Keep a focus stop one row beyond each edge for Tab and Shift+Tab.
+/// Only visible thumbnails need painting or a cache entry.
 pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let ids = app.session.visible_shared().1;
     if ids.is_empty() {
@@ -24,16 +25,20 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let top = (index / columns) as f32 * (edge + ui.spacing().item_spacing.y);
         scroll = scroll.vertical_scroll_offset((top - (ui.available_height() - edge).max(0.0) * 0.5).max(0.0));
     }
-    scroll.show_rows(ui, edge, ids.len().div_ceil(columns), |ui, rows| {
-        for row in rows {
-            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), edge), egui::Sense::hover());
-            let step = (line.width() / columns as f32).min(edge);
+    scroll.show(ui, |ui| {
+        let rows = ids.len().div_ceil(columns);
+        let pitch = edge + ui.spacing().item_spacing.y;
+        let height = (rows - 1) as f32 * pitch + edge;
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
+        let step = (area.width() / columns as f32).min(edge);
+        let (first, end) = crate::widgets::visible_rows(area.top(), pitch, rows, ui.clip_rect().expand2(vec2(0.0, pitch)));
+        for row in first..end {
             for (i, &id) in ids.iter().skip(row * columns).take(columns).enumerate() {
-                let cell = Rect::from_min_size(line.min + vec2(i as f32 * step, 0.0), vec2(step, edge));
-                app.renderer.second_grid.insert(id);
+                let cell = Rect::from_min_size(area.min + vec2(i as f32 * step, row as f32 * pitch), vec2(step, edge));
                 tile(app, ui, id, cell, None);
             }
         }
+        crate::panels::scroll_focus::reveal_focus(ui, egui::Id::unique("second-grid-focus"));
     });
     // The main grid and Detail manage the same thumbnail cache. In other
     // views the second grid can be the only one scrolling through a library.
@@ -44,10 +49,21 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+fn pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
+    if let Some((a, b)) = app.ui.second_compare
+        && app.session.active().is_some_and(|id| id == a || id == b)
+        && [a, b].into_iter().all(|id| app.session.selection.contains(id) && compare::live(app, id))
+    {
+        return Some((a, b));
+    }
+    app.ui.second_compare = compare::pair_for_selection(app);
+    app.ui.second_compare
+}
+
 pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
     let area = ui.available_rect_before_wrap();
     let (photos, cells) = if app.ui.second_view == SecondView::Compare {
-        let Some((a, b)) = compare::pair_for_selection(app) else {
+        let Some((a, b)) = pair(app) else {
             announce_live(&ui.label(crate::i18n::tr("Choose two photos to compare")));
             return 0;
         };
@@ -74,7 +90,39 @@ pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
 }
 
 fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slot: Option<Slot>) {
-    let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let Some(photo) = app.session.catalog.photo(id) else { return };
+    let spoken = thumbnails::cell_description(app, photo);
+    if slot.is_some() || ui.is_rect_visible(cell) {
+        let photo = photo.clone();
+        paint_tile(app, ui, &photo, cell, slot);
+    }
+    let hit = host::target(ui, ("second-photo", id.0), cell, host::Target::new(spoken).selected(app.session.selection.contains(id)));
+    register_response(format!("secondPhoto:{}", id.0), cell, &hit);
+    if hit.clicked() {
+        let m = ui.input(|i| i.modifiers);
+        let result = if app.ui.view == crate::state::ViewMode::Compare {
+            // Just as in the main filmstrip, the rating target must stay on screen.
+            if m.command || m.shift { compare::select_with_modifier(app, id, !m.command) } else { app.run("compare.set", json!({"id":id.0})) }
+        } else {
+            let mode = if m.command {
+                "toggle"
+            } else if m.shift {
+                "range"
+            } else if slot.is_some() {
+                "add"
+            } else {
+                "replace"
+            };
+            app.run("library.select", json!({"ids":[id],"mode":mode}))
+        };
+        if let Err(e) = result {
+            app.toast(ui.ctx(), e);
+        }
+    }
+}
+
+fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog::Photo, cell: Rect, slot: Option<Slot>) {
+    let id = photo.id;
     let t = Tokens::get(ui.ctx());
     let state = app.session.selection.state_of(id);
     let gap = compare::survey::GAP.min(cell.width().min(cell.height()) * 0.1);
@@ -90,26 +138,8 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slo
         let drawn = super::fit_photo(app, ui, id, image, slot).unwrap_or(image);
         thumbnails::selection_ring(ui.painter(), &t, drawn, state);
     } else {
-        let flags =
-            thumbnails::ThumbFlags { state, onscreen: true, ppp: ui.ctx().pixels_per_point(), aspect: thumbnails::photo_aspect(Some(&photo)) };
+        app.renderer.second_grid.insert(id);
+        let flags = thumbnails::ThumbFlags { state, onscreen: true, ppp: ui.ctx().pixels_per_point(), aspect: thumbnails::photo_aspect(Some(photo)) };
         let _ = thumbnails::paint_cell_thumbnail(app, ui.painter(), &t, id, image, flags);
-    }
-    let spoken = thumbnails::cell_description(app, &photo);
-    let hit = host::target(ui, ("second-photo", id.0), cell, host::Target::new(spoken).selected(app.session.selection.contains(id)));
-    register_response(format!("secondPhoto:{}", id.0), cell, &hit);
-    if hit.clicked() {
-        let m = ui.input(|i| i.modifiers);
-        let mode = if m.shift {
-            "range"
-        } else if m.command {
-            "toggle"
-        } else if slot.is_some() {
-            "add"
-        } else {
-            "replace"
-        };
-        if let Err(e) = app.run("library.select", json!({"ids":[id],"mode":mode})) {
-            app.toast(ui.ctx(), e);
-        }
     }
 }

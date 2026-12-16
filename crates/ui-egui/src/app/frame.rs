@@ -352,6 +352,7 @@ impl LightcraftApp {
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
             self.ui.second_follow = crate::state::SecondFollow::Normal;
+            self.ui.second_compare = None;
         }
         self.shown_library = Some(generation);
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {

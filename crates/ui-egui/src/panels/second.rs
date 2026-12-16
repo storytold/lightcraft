@@ -79,6 +79,9 @@ pub(crate) fn configure(app: &mut LightcraftApp, p: &Value, show: Option<bool>) 
         app.ui.second_view = view;
     }
     app.ui.second_window = show.unwrap_or(view.is_some() || mode.is_some() || !app.ui.second_window);
+    if !app.ui.second_window || app.ui.second_view != SecondView::Compare {
+        app.ui.second_compare = None;
+    }
     Ok(inspect(app))
 }
 
@@ -104,6 +107,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.chrome)).show(ui, |ui| body(app, ui));
         if class != egui::ViewportClass::EmbeddedWindow && ui.ctx().input(|i| i.viewport().close_requested()) {
             app.ui.second_window = false;
+            app.ui.second_compare = None;
         }
     });
 }

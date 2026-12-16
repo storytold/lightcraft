@@ -666,6 +666,9 @@ pub struct UiState {
     pub second_view: SecondView,
     #[serde(skip)]
     pub second_follow: SecondFollow,
+    /// The second window keeps its own left and right photos as focus moves between them.
+    #[serde(skip)]
+    pub second_compare: Option<(lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId)>,
     /// Grid or filmstrip thumbnail under the pointer or keyboard focus this frame.
     #[serde(skip)]
     pub second_hover: Option<lightcraft_catalog::PhotoId>,
@@ -1041,6 +1044,7 @@ impl Default for UiState {
             second_window: false,
             second_view: SecondView::Loupe,
             second_follow: SecondFollow::Normal,
+            second_compare: None,
             second_hover: None,
             keyword_painter: None,
             keyword_painter_text: String::new(),
