@@ -2182,7 +2182,9 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             crate::links::open(app, url)
         }
         "app.exportPrevious" => match app.session.last_export.clone() {
-            Some(prev) => export_previous(app, ctx, prev),
+            // Keep the stored settings; only the caller's target IDs may differ (the browser
+            // freezes them while an Original loads).
+            Some(prev) => export_previous(app, ctx, prev, p.get("ids")),
             None => Err("nothing exported yet — use Export…".into()),
         },
         _ => return None,
@@ -2190,11 +2192,31 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
     Some(r)
 }
 
-fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value) -> Result<Value, String> {
-    let params = lightcraft_engine::export::ExportOptions::known_keys_only(&previous);
+fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value, ids: Option<&Value>) -> Result<Value, String> {
+    let mut params = lightcraft_engine::export::ExportOptions::known_keys_only(&previous);
+    let pinned = match ids.filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_array()
+                .ok_or("app.exportPrevious: `ids` must be a list of photo ids")?
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .map(lightcraft_catalog::PhotoId)
+                        .ok_or_else(|| "app.exportPrevious: `ids` must be photo ids (whole numbers)".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        None => None,
+    };
+    if let Some(ids) = &pinned {
+        params["ids"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+    }
     let Some(dir) = previous_export_folder(&previous).map(str::to_owned) else { return export_and_warn(app, ctx, &params) };
     let library = app.session.library_generation();
-    let photos = crate::control::export_selection(app);
+    let photos = match pinned {
+        Some(ids) => ids,
+        None => crate::control::export_selection(app),
+    };
     if photos.is_empty() {
         return Err("no photo selected".into());
     }

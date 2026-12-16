@@ -485,6 +485,7 @@ fn size_op(ph: &lightcraft_catalog::Photo, file_size: u64) -> Option<Op> {
         content_hash: ph.content_hash.clone(),
         preview_only: ph.preview_only.clone(),
         preview_checked: ph.preview_checked.clone(),
+        duration: ph.duration,
     })
 }
 
@@ -523,7 +524,8 @@ pub(crate) fn content_facts_op(
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
-        && preview_checked == ph.preview_checked;
+        && preview_checked == ph.preview_checked
+        && info.duration == ph.duration;
     (!same).then(|| Op::SetContent {
         id,
         width: info.width,
@@ -532,6 +534,7 @@ pub(crate) fn content_facts_op(
         content_hash: info.content_hash.clone(),
         preview_only: info.preview_only.clone(),
         preview_checked,
+        duration: info.duration,
     })
 }
 

@@ -42,6 +42,7 @@ fn library(name: &str) -> Lib {
         content_hash: p.content_hash.clone(),
         preview_only: p.preview_only.clone(),
         preview_checked: OTHER.into(),
+        duration: None,
     })
     .unwrap();
     assert!(s.catalog.photo(id).unwrap().preview_only_stale());
@@ -319,6 +320,7 @@ fn relinked_copy_rechecks_its_own_file() {
         content_hash: p.content_hash.clone(),
         preview_only: p.preview_only.clone(),
         preview_checked: OTHER.into(),
+        duration: p.duration,
     })
     .unwrap();
     let listed = recheck::stale(&mut x.s, false);
@@ -350,6 +352,7 @@ fn stale_copy_is_checked_when_its_parent_is_current() {
         content_hash: p.content_hash.clone(),
         preview_only: p.preview_only.clone(),
         preview_checked: APP_VERSION.into(),
+        duration: p.duration,
     })
     .unwrap();
     assert_eq!(recheck::stale(&mut x.s, false).iter().map(|p| p.id).collect::<Vec<_>>(), vec![copy]);
@@ -378,6 +381,7 @@ fn review_stale_copies_share_one_probe_when_the_parent_is_current() {
         content_hash: p.content_hash.clone(),
         preview_only: p.preview_only.clone(),
         preview_checked: APP_VERSION.into(),
+        duration: p.duration,
     })
     .unwrap();
     decodable_now(&x);
@@ -611,6 +615,7 @@ fn review_recheck_after_relink_keeps_fresh_facts_and_the_untouched_copy() {
             content_hash: p.content_hash.clone(),
             preview_only: None,
             preview_checked: p.preview_checked.clone(),
+            duration: p.duration,
         })
         .unwrap();
     let p = x.s.catalog.photo(x.id).unwrap();
@@ -623,6 +628,7 @@ fn review_recheck_after_relink_keeps_fresh_facts_and_the_untouched_copy() {
             content_hash: p.content_hash.clone(),
             preview_only: None,
             preview_checked: OTHER.into(),
+            duration: p.duration,
         })
         .unwrap();
     let listed = recheck::stale(&mut x.s, false);
@@ -740,6 +746,7 @@ fn a_stamp_only_recheck_keeps_the_face_scan() {
         content_hash: p.content_hash.clone(),
         preview_only: None,
         preview_checked: OTHER.into(),
+        duration: p.duration,
     })
     .unwrap();
     x.s.faces.scanned.insert(x.id.0);

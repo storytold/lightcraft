@@ -1728,6 +1728,11 @@ impl Session {
     }
 
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
+        // A clip has no frame to develop: playback and frame edits come in a later update, so an
+        // edit here must fail instead of being recorded as if it had been applied.
+        if self.catalog.photo(id).is_some_and(|p| p.is_video()) {
+            return Err(EngineError::Other("a video has no frame to develop: playback, trim and frame edits come in a later update".into()));
+        }
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it

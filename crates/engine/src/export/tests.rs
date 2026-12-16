@@ -2049,7 +2049,9 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         };
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
         for (i, bytes) in [b"raw", b"jpg"].into_iter().enumerate() {
-            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(exported(bytes))).unwrap();
+            placer
+                .place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(Ran::Exported(exported(bytes))))
+                .unwrap();
         }
         let out = std::mem::take(&mut placer.out);
         drop(placer);
@@ -2084,7 +2086,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         };
         let exists = |p: &str| p == "out/a.jpg";
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&exists), false);
-        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
+        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(Ran::Exported(exported()))).unwrap();
         drop(placer);
         assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
     }
@@ -2120,7 +2122,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             gpu_fallback: None,
             location_removed: None,
         };
-        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
+        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
     }
     let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
     drop(placer);
@@ -2253,7 +2255,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 gpu_fallback: None,
                 location_removed: None,
             };
-            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
         }
         assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);
         drop(placer);

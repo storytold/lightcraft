@@ -21,6 +21,7 @@ pub mod heif;
 mod iptc;
 pub mod mrw;
 mod psd;
+pub mod video;
 mod xmp;
 
 pub use craft_metadata::DateTime;
@@ -54,13 +55,17 @@ pub fn embedded(bytes: &[u8]) -> Embedded {
     if heif::is_heif(bytes) {
         return heif::metadata(bytes);
     }
+    if let Some(xmp) = crate::video::extract_video_xmp(bytes) {
+        return Embedded { xmp: Some(xmp), ..Default::default() };
+    }
     craft_metadata::embedded(bytes)
 }
 pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
 pub use focus::FocusPoint;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
-pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
+pub use video::{VideoMeta, probe_video, verify_video_location_absent};
+pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, parse_xmp_inventory, write_xmp, write_xmp_lc};
 
 /// Which properties [`merge_xmp`] takes from the fresh packet.
 #[derive(Clone, Copy, Debug, Default)]

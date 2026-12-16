@@ -73,7 +73,7 @@
 //! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
 //! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
-//! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
+//! | 18 | Reload refreshes a replaced clip's duration; probed source classification and white balance on Relink and Reload | `Op::SetContent.duration`, `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
