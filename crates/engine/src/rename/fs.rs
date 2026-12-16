@@ -499,7 +499,8 @@ fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
 /// include `a`'s, so a name near the length limit still has room for the hop (#5847). Each name is numbered from
 /// one counter for the process, so two hops at once in this process never try the same one (a volume without an exclusive rename
 /// would let the second replace the first); a name something else takes between the look and the rename is passed
-/// over for the next one.
+/// over for the next one only where the no-replace rename reports the collision (`AlreadyExists`). On a volume
+/// whose no-replace rename falls back to a plain rename, a file created after the look can still be replaced.
 fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
     static TEMP_NAMES: AtomicU64 = AtomicU64::new(0);
     let numbered = |_| a.with_file_name(format!(".lc-respell-{}-{}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
