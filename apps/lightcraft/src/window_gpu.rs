@@ -121,12 +121,10 @@ impl Files {
     fn clear(f: &File, path: Option<PathBuf>) {
         if f.set_len(0).is_err()
             && let Some(p) = path
+            && let Err(e) = std::fs::remove_file(&p)
+            && e.kind() != std::io::ErrorKind::NotFound
         {
-            if let Err(e) = std::fs::remove_file(&p)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("window: could not remove {}: {e}", p.display());
-            }
+            log::warn!("window: could not remove {}: {e}", p.display());
         }
     }
     /// Before the window opens: record what is being started, holding the marker's lock until
