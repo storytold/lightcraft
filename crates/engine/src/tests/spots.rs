@@ -73,6 +73,43 @@ fn spots_select_move_edit_refresh_and_delete() {
     assert_eq!(s.active_spot, None);
 }
 
+/// A spot command that names its photo with `id` edits that photo, whatever is active, so a script's spots no longer
+/// land on a photo the user clicked between two calls (#5834). The active photo's spots and selected spot stay as
+/// they were.
+#[test]
+fn spot_commands_act_on_the_photo_id_names_whatever_is_active() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    let (a, b) = (vis[0], vis[1]);
+    s.selection = crate::Selection::single(b);
+    s.execute("spot.add", &json!({"points": [[0.2, 0.2]], "source": [0.05, 0.0]})).unwrap();
+    let on = |s: &Session, id| s.develop_of(id).unwrap().spots.clone();
+    let (b_spots, b_selected) = (on(&s, b), s.active_spot);
+    assert_eq!((b_spots.len(), b_selected), (1, Some(0)));
+
+    let r = s.execute("spot.add", &json!({"id": a.0, "mode": "heal", "points": [[0.4, 0.5]], "size": 0.02})).unwrap();
+    assert_eq!(r["index"], 0);
+    assert_eq!(on(&s, a).len(), 1, "the spot is on the named photo");
+    assert!(on(&s, a)[0].source_offset.is_some(), "with its automatic source");
+    assert!(s.execute("spot.update", &json!({"id": a.0, "size": 0.03})).is_err(), "the selected spot is the active photo's");
+    s.execute("spot.update", &json!({"id": a.0, "index": 0, "size": 0.03})).unwrap();
+    assert_eq!(on(&s, a)[0].size, 0.03);
+    let source = on(&s, a)[0].source_offset;
+    s.execute("spot.refreshSource", &json!({"id": a.0, "index": 0})).unwrap();
+    assert_ne!(on(&s, a)[0].source_offset, source);
+    assert!(s.execute("spot.select", &json!({"id": a.0, "index": 0})).is_err(), "only the active photo's spots are selected");
+    assert_eq!((on(&s, b), s.active_spot, s.active()), (b_spots.clone(), b_selected, Some(b)), "the active photo is untouched");
+    s.execute("spot.delete", &json!({"id": a.0, "index": 0})).unwrap();
+    assert!(on(&s, a).is_empty());
+    assert_eq!((on(&s, b), s.active_spot), (b_spots, b_selected));
+
+    // with no active photo, a named one is still edited; an unknown one is refused
+    s.selection = Default::default();
+    s.execute("spot.add", &json!({"id": a.0, "points": [[0.4, 0.5]], "source": [0.05, 0.0]})).unwrap();
+    assert_eq!(on(&s, a).len(), 1);
+    assert!(s.execute("spot.add", &json!({"id": u64::MAX, "points": [[0.4, 0.5]]})).is_err());
+}
+
 #[test]
 fn a_content_aware_spot_has_no_source() {
     let mut s = Session::with_demo();
