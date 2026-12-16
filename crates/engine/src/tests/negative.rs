@@ -1727,6 +1727,24 @@ fn measured(s: &Session, id: u64) -> lightcraft_develop::NegativeMeasurement {
     negative_of(s, id).measured.expect("a measurement")
 }
 
+/// A slider drag on a photo of the batch ends first, as its own undo step: undoing the batch does not keep the drag.
+#[test]
+fn a_batch_ends_a_live_drag_on_one_of_its_photos() {
+    let exposure = |s: &Session, id: u64| s.develop_of(crate::PhotoId(id)).unwrap().light.exposure;
+    for cmd in ["develop.negative", "develop.negativeRoll"] {
+        let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+        let original = exposure(&s, ids[0]);
+        s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.25})).unwrap();
+        assert_eq!(exposure(&s, ids[0]), 1.25, "the drag previews");
+        s.execute(cmd, &json!({"photos": ids})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(exposure(&s, ids[0]), 1.25, "{cmd}: undoing the batch leaves the drag's step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(exposure(&s, ids[0]), original, "{cmd}: the drag is its own step");
+    }
+}
+
 #[test]
 fn a_selection_converts_with_each_frames_own_measurement_in_one_undo_step() {
     let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5), roll_frame(-1.5)]);
