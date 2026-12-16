@@ -7,7 +7,7 @@ use crate::theme::Tokens;
 use craft::ui::contract::{Props as _, Show as _};
 
 use crate::headless::HeadlessView;
-use crate::widgets::{WidgetHit, take_registries, text_button, text_button_size};
+use crate::widgets::{WidgetHit, take_registries, text_button, text_button_quiet, text_button_size};
 use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Ui, Vec2, vec2};
 
 struct Frames {
@@ -224,7 +224,7 @@ fn settings_choices_change_by_pointer_enter_and_space_with_a_visible_focus_ring(
             rect_shapes(&clipped.shape, &mut rects);
         }
         let t = Tokens::get(&frames.ctx);
-        let focus_visible = rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.accent);
+        let focus_visible = rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.focus);
         assert_eq!(focus_visible, activation.is_some(), "keyboard focus is visible; pointer focus does not add a ring");
     }
 }
@@ -328,6 +328,58 @@ fn selected_face_and_raw_user_label_are_preserved_in_each_app_theme() {
         let node = frames.nodes.get("Auto").unwrap();
         assert_eq!(node.role(), egui::accesskit::Role::Button);
         assert_eq!(node.toggled(), Some(egui::accesskit::Toggled::True));
+    }
+}
+
+#[test]
+fn quiet_button_has_no_fill_until_hovered_keeps_its_focus_ring_and_a_selected_one_is_filled() {
+    let id = "button:quietProbe";
+    for kind in crate::theme::ThemeKind::ALL {
+        let draw_with = |active: bool| move |ui: &mut Ui| drop(text_button_quiet(ui, "quietProbe", "Reset", active));
+        let rects_of = |frames: &Frames| {
+            let mut rects = vec![];
+            for clipped in &frames.shapes {
+                rect_shapes(&clipped.shape, &mut rects);
+            }
+            rects
+        };
+        let fresh = || {
+            let frames = Frames::new();
+            crate::theme::apply_kind(&frames.ctx, kind);
+            frames
+        };
+
+        // At rest nothing is painted behind the label.
+        let mut frames = fresh();
+        frames.settle(draw_with(false));
+        let rect = frames.rect(id);
+        assert!(rects_of(&frames).iter().all(|r| r.rect != rect || r.fill.a() == 0), "idle quiet button has no fill: {kind:?}");
+
+        // Hovering fills it with the hover colour.
+        frames.frame(vec![Event::PointerMoved(rect.center())], draw_with(false));
+        // (the framework fades the hover in: let it finish)
+        (0..20).for_each(|_| frames.settle(draw_with(false)));
+        let t = Tokens::get(&frames.ctx);
+        assert!(rects_of(&frames).iter().any(|r| r.rect == rect && r.fill == t.hover), "hovered quiet button is filled: {kind:?}");
+
+        // Keyboard focus draws the ring, with the pointer elsewhere.
+        let mut frames = fresh();
+        frames.settle(draw_with(false));
+        let target = frames.hit(id);
+        frames.ctx.memory_mut(|m| m.request_focus(target.id));
+        frames.frame(vec![], draw_with(false));
+        frames.frame(key(Key::Space, false), draw_with(false));
+        frames.frame(vec![Event::PointerGone], draw_with(false));
+        frames.settle(draw_with(false));
+        let t = Tokens::get(&frames.ctx);
+        assert!(rects_of(&frames).iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.focus), "focused quiet button has a ring: {kind:?}");
+
+        // A toggle that is on keeps its fill at rest.
+        let mut frames = fresh();
+        frames.settle(draw_with(true));
+        let rect = frames.rect(id);
+        let t = Tokens::get(&frames.ctx);
+        assert!(rects_of(&frames).iter().any(|r| r.rect == rect && r.fill == t.pressed), "selected quiet button is filled: {kind:?}");
     }
 }
 

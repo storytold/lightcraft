@@ -175,94 +175,100 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"renamed": n, "plans": plans}))
             }
         ),
-        cmd!(
-            "photo.setCaptureTime",
-            "Edit Capture Time",
-            [],
-            None,
-            "{ids?, time?: `2026-09-30T14:05:00` (the active photo gets it, the others shift by the same amount), each?: bool (every photo gets `time`), shift?: seconds, hours?: time-zone shift in hours} → {changed, captured: [..], unreadable: photos skipped because their capture time can't be read}",
-            has_selection,
-            |s, p| {
-                use lightcraft_catalog::dates::{iso_seconds, normalize_iso, shift_iso};
-                let c = "photo.setCaptureTime";
-                let targets: Vec<_> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some()).collect();
-                if targets.is_empty() {
-                    return Err(bad(c, "no photos"));
-                }
-                // photos without a capture time start from their import time
-                let base = |s: &crate::Session, id| s.catalog.photo(id).map(|p| p.date().to_string()).unwrap_or_default();
-                // seconds; a shift beyond 10,000 years is a mistake (and would overflow), not a date
-                const MAX_SHIFT: f64 = 10_000.0 * 365.25 * 86_400.0;
-                let shift = f64_or(p, "shift", 0.0) + f64_or(p, "hours", 0.0) * 3600.0;
-                if shift.is_nan() || shift.abs() > MAX_SHIFT {
-                    return Err(bad(c, "the shift is more than 10,000 years"));
-                }
-                let mut delta = shift.round() as i64;
-                let mut each: Option<String> = None;
-                if let Some(t) = str_param(p, "time") {
-                    let t = normalize_iso(t).ok_or_else(|| bad(c, format!("`{t}` is not a date (YYYY-MM-DDTHH:MM:SS)")))?;
-                    if bool_or(p, "each", false) {
-                        each = Some(t);
-                    } else {
-                        let anchor = s.active().filter(|a| targets.contains(a)).unwrap_or(targets[0]);
-                        let anchor_date = base(s, anchor);
-                        // An impossible calendar date cannot anchor changes to the other photos.
-                        let from = normalize_iso(anchor_date.trim().get(..10).unwrap_or(""))
-                            .and_then(|_| iso_seconds(&anchor_date))
-                            .ok_or_else(|| bad(c, "the photo's date doesn't parse"))?;
-                        // the others move by the anchor's change, so it must read in full, not just
-                        // its leading digits (a Lightroom catalog's capture time is copied verbatim);
-                        // alone, it simply gets the time, which repairs it
-                        if shift_iso(&anchor_date, 0).is_some() {
-                            delta += iso_seconds(&t).unwrap_or(from) - from;
-                        } else if targets.len() == 1 {
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.setCaptureTime",
+                "Edit Capture Time",
+                [],
+                None,
+                "{ids?, time?: `2026-09-30T14:05:00` (the active photo gets it, or, when the active photo isn't one of them, the first of `ids` that is in the library; the others shift by the same amount), each?: bool (every photo gets `time`), shift?: seconds, hours?: time-zone shift in hours} → {changed, captured: [..], unreadable: photos skipped because their capture time can't be read}",
+                has_selection,
+                |s, p| {
+                    use lightcraft_catalog::dates::{iso_seconds, normalize_iso, shift_iso};
+                    let c = "photo.setCaptureTime";
+                    // each photo once, however often `ids` names it
+                    let mut seen = std::collections::HashSet::new();
+                    let targets: Vec<_> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some() && seen.insert(*id)).collect();
+                    if targets.is_empty() {
+                        return Err(bad(c, "no photos"));
+                    }
+                    // photos without a capture time start from their import time
+                    let base = |s: &crate::Session, id| s.catalog.photo(id).map(|p| p.date().to_string()).unwrap_or_default();
+                    // seconds; a shift beyond 10,000 years is a mistake (and would overflow), not a date
+                    const MAX_SHIFT: f64 = 10_000.0 * 365.25 * 86_400.0;
+                    let shift = f64_or(p, "shift", 0.0) + f64_or(p, "hours", 0.0) * 3600.0;
+                    if shift.is_nan() || shift.abs() > MAX_SHIFT {
+                        return Err(bad(c, "the shift is more than 10,000 years"));
+                    }
+                    let mut delta = shift.round() as i64;
+                    let mut each: Option<String> = None;
+                    if let Some(t) = str_param(p, "time") {
+                        let t = normalize_iso(t).ok_or_else(|| bad(c, format!("`{t}` is not a date (YYYY-MM-DDTHH:MM:SS)")))?;
+                        if bool_or(p, "each", false) {
                             each = Some(t);
                         } else {
-                            return Err(bad(
-                                c,
-                                "the active photo's capture time can't be read, so the other photos can't move by the same amount; set its time with it selected alone",
-                            ));
+                            let anchor = s.active().filter(|a| targets.contains(a)).unwrap_or(targets[0]);
+                            let anchor_date = base(s, anchor);
+                            // An impossible calendar date cannot anchor changes to the other photos.
+                            let from = normalize_iso(anchor_date.trim().get(..10).unwrap_or(""))
+                                .and_then(|_| iso_seconds(&anchor_date))
+                                .ok_or_else(|| bad(c, "the photo's date doesn't parse"))?;
+                            // the others move by the anchor's change, so it must read in full, not just
+                            // its leading digits (a Lightroom catalog's capture time is copied verbatim);
+                            // alone, it simply gets the time, which repairs it
+                            if shift_iso(&anchor_date, 0).is_some() {
+                                delta += iso_seconds(&t).unwrap_or(from) - from;
+                            } else if targets.len() == 1 {
+                                each = Some(t);
+                            } else {
+                                return Err(bad(
+                                    c,
+                                    "the active photo's capture time can't be read, so the other photos can't move by the same amount; set its time with it selected alone",
+                                ));
+                            }
                         }
                     }
-                }
-                let mut ops = Vec::new();
-                let mut out = Vec::new();
-                let mut out_of_range = 0usize;
-                let mut unreadable = 0usize;
-                for id in &targets {
-                    let from = match &each {
-                        Some(t) => t.clone(),
-                        None => base(s, *id),
-                    };
-                    let Some(new) = shift_iso(&from, delta) else {
-                        // a date that reads but would leave years 0000–9999 is refused below; one
-                        // that doesn't read is skipped and counted
-                        if shift_iso(&from, 0).is_some() {
-                            out_of_range += 1;
-                        } else {
-                            unreadable += 1;
+                    let mut ops = Vec::new();
+                    let mut out = Vec::new();
+                    let mut out_of_range = 0usize;
+                    let mut unreadable = 0usize;
+                    for id in &targets {
+                        let from = match &each {
+                            Some(t) => t.clone(),
+                            None => base(s, *id),
+                        };
+                        let Some(new) = shift_iso(&from, delta) else {
+                            // a date that reads but would leave years 0000–9999 is refused below; one
+                            // that doesn't read is skipped and counted
+                            if shift_iso(&from, 0).is_some() {
+                                out_of_range += 1;
+                            } else {
+                                unreadable += 1;
+                            }
+                            continue;
+                        };
+                        out.push(json!(new));
+                        if s.catalog.photo(*id).and_then(|p| p.captured.as_deref()) != Some(new.as_str()) {
+                            ops.push(Op::SetCaptured { id: *id, captured: Some(new) });
                         }
-                        continue;
-                    };
-                    out.push(json!(new));
-                    if s.catalog.photo(*id).and_then(|p| p.captured.as_deref()) != Some(new.as_str()) {
-                        ops.push(Op::SetCaptured { id: *id, captured: Some(new) });
                     }
+                    if out_of_range > 0 {
+                        return Err(bad(c, format!("the shift would take {out_of_range} photo(s) outside the years 0000–9999; nothing was changed")));
+                    }
+                    let n = ops.len();
+                    if n > 0 {
+                        let changed: Vec<_> =
+                            ops.iter().filter_map(|op| if let Op::SetCaptured { id, .. } = op { Some(*id) } else { None }).collect();
+                        s.commit("Edit Capture Time", Op::Batch { ops })?;
+                        // once it landed: the sidecars, written after the command, and an undo follow
+                        // LightCraft's capture time (Session::captured_edited)
+                        s.own_captured(changed);
+                    }
+                    Ok(json!({"changed": n, "captured": out, "unreadable": unreadable}))
                 }
-                if out_of_range > 0 {
-                    return Err(bad(c, format!("the shift would take {out_of_range} photo(s) outside the years 0000–9999; nothing was changed")));
-                }
-                let n = ops.len();
-                if n > 0 {
-                    let changed: Vec<_> = ops.iter().filter_map(|op| if let Op::SetCaptured { id, .. } = op { Some(*id) } else { None }).collect();
-                    s.commit("Edit Capture Time", Op::Batch { ops })?;
-                    // once it landed: the sidecars, written after the command, and an undo follow
-                    // LightCraft's capture time (Session::captured_edited)
-                    s.own_captured(changed);
-                }
-                Ok(json!({"changed": n, "captured": out, "unreadable": unreadable}))
-            }
-        ),
+            )
+        },
         cmd!(
             "photo.autoTagTracklog",
             "Auto-Tag Photos from Tracklog",

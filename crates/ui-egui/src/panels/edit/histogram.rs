@@ -121,7 +121,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     }
     // an owned painter: the clipping buttons below borrow the Ui mutably
     let p = &ui.painter().clone();
-    p.rect_filled(r, 0.0, t.button);
+    p.rect_filled(r, 0.0, t.field);
     let plot = Rect::from_min_max(r.min + vec2(0.0, 6.0), pos2(r.right(), r.bottom() - 26.0 - legend));
     // Lightroom Classic's tonal zones (Blacks / Shadows / Exposure / Highlights / Whites across the
     // plot): a drag over one moves its control (the band and the readout show which and how far), a
@@ -422,7 +422,7 @@ fn proof_options(ui: &mut egui::Ui, intent: &mut lightcraft_engine::proof::Proof
 mod soft_proof_wave155_tests;
 
 /// The tile and chevron colours of a clipping button, from the theme's own raised fills: the tile
-/// sits one step above the plot's backdrop (`button`) and the chevron (bright when clipping shows, dim otherwise) stands 3:1 on it in every
+/// sits one step above the plot's backdrop (`field`, the sunken surface) and the chevron (bright when clipping shows, dim otherwise) stands 3:1 on it in every
 /// state and theme.
 fn clip_button_colors(t: &Tokens, active: bool, hovered: bool, clipped: bool) -> (Color32, Color32) {
     let tile = if active || hovered { t.pressed } else { t.hover };
@@ -449,8 +449,8 @@ mod tests {
             }
             // the idle tile is the theme's own raised fill, not a fixed gray, and a quiet one next to the plot's backdrop
             let (idle, _) = clip_button_colors(&t, false, false, false);
-            assert_ne!(idle, t.button, "{kind:?}: the tile vanishes into the histogram's backdrop");
-            assert!(crate::widgets::button::contrast(idle, t.button) < 3.0, "{kind:?}: the tile is a heavy block, not a quiet raised fill");
+            assert_ne!(idle, t.field, "{kind:?}: the tile vanishes into the histogram's backdrop");
+            assert!(crate::widgets::button::contrast(idle, t.field) < 3.0, "{kind:?}: the tile is a heavy block, not a quiet raised fill");
         }
     }
 

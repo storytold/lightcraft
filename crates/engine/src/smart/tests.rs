@@ -167,6 +167,25 @@ fn facts_and_mattes_travel_with_the_proxy() {
 }
 
 #[test]
+fn proxy_keeps_source_facts_at_its_matte_limit_and_refuses_more() {
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let info = |count| {
+        let mut mattes = Mattes::default();
+        for _ in 0..count {
+            mattes.push(MatteKind::Person, Image { width: 1, height: 1, data: vec![255] });
+        }
+        SourceInfo { raw: true, as_shot_temp: 4200.0, mattes: Some(std::sync::Arc::new(mattes)), ..Default::default() }
+    };
+    let bytes = encode(&img, Some(&info(MAX_STORED_MATTES))).unwrap();
+    let (_, _, stored) = decode(&bytes).unwrap();
+    let stored = stored.expect("a proxy at the limit retains its source facts");
+    assert_eq!(stored.as_shot_temp, 4200.0);
+    assert_eq!(stored.mattes.unwrap().iter().count(), MAX_STORED_MATTES);
+    let error = encode(&img, Some(&info(MAX_STORED_MATTES + 1))).unwrap_err();
+    assert!(error.contains("semantic mattes"), "{error}");
+}
+
+#[test]
 fn roundtrip_keeps_the_picture() {
     let img = lightcraft_scenes::demo_library()[0].render(160, 100);
     let (back, tone, _) = decode(&encode(&img, None).unwrap()).unwrap();
@@ -559,4 +578,38 @@ fn a_scan_cannot_clear_pending_behind_a_newer_marker_for_another_database() {
     mark_look_checked_with_lens_key(&dir, key).unwrap();
     assert!(look_checked(&dir), "a stable scan with the recorded key clears pending");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A tail holding more mattes than any real preview is not trusted; a normal count is.
+#[test]
+fn a_tail_with_too_many_mattes_is_not_trusted() {
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let mut mattes = Mattes::default();
+    for _ in 0..MAX_STORED_MATTES {
+        mattes.push(MatteKind::Sky, Image { width: 1, height: 1, data: vec![255] });
+    }
+    let info = SourceInfo { mattes: Some(std::sync::Arc::new(mattes)), ..Default::default() };
+    let bytes = encode(&img, Some(&info)).unwrap();
+    assert!(decode(&bytes).unwrap().2.is_some_and(|i| i.mattes.is_some()));
+
+    // the encoder refuses a 65th matte, so add one to the stored tail by hand
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let mut head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    let tail_len = usize::try_from(head["tail"].as_u64().unwrap()).unwrap();
+    let tail = &bytes[bytes.len() - tail_len..];
+    let n = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
+    let mut facts: serde_json::Value = serde_json::from_slice(&tail[4..4 + n]).unwrap();
+    let kind = facts["mattes"][0]["kind"].clone();
+    facts["mattes"].as_array_mut().unwrap().push(serde_json::json!({ "kind": kind, "w": 1, "h": 1, "len": 1 }));
+    let facts = facts.to_string().into_bytes();
+    let mut new_tail = u32::try_from(facts.len()).unwrap().to_le_bytes().to_vec();
+    new_tail.extend_from_slice(&facts);
+    new_tail.extend_from_slice(&tail[4 + n..]);
+    new_tail.push(255);
+    head["tail"] = serde_json::json!(new_tail.len());
+    let mut over = MAGIC.to_vec();
+    over.extend_from_slice(head.to_string().as_bytes());
+    over.extend_from_slice(&bytes[nl..bytes.len() - tail_len]);
+    over.extend_from_slice(&new_tail);
+    assert!(decode(&over).unwrap().2.is_none(), "a tail with more than the limit of mattes is not trusted");
 }

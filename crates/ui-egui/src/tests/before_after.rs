@@ -574,12 +574,12 @@ fn a_failed_before_render_says_so_in_its_pane() {
         // (the pane paints its message only when it drew nothing: no edited stand-in took its place)
         assert!(text(&h, "the test's Before render fails"), "{mode:?}: the Before pane shows its error");
         // …and where to go from there, which a screen reader reads with the error (review of #3993)
-        let hint = crate::thumb::failure_hint(false).replace('▸', "→");
-        assert!(text(&h, &hint), "{mode:?}: the Before pane says how to try again");
+        let hint = crate::thumb::failure_hint(false);
+        assert!(text(&h, hint), "{mode:?}: the Before pane says how to try again");
         let tree = h.view.accesskit.as_ref().expect("an accessibility tree");
         assert!(
             // (egui gives a label's text as the node's value)
-            tree.nodes.iter().any(|(_, n)| n.value().is_some_and(|l| l.contains("the test's Before render fails") && l.contains(&hint))),
+            tree.nodes.iter().any(|(_, n)| n.value().is_some_and(|l| l.contains("the test's Before render fails") && l.contains(hint))),
             "{mode:?}: the error and the hint are in the accessibility tree"
         );
         assert!(!text(&h, crate::i18n::tr("This photo can't be opened")), "{mode:?}: no \"can't be opened\" for a photo that opens");

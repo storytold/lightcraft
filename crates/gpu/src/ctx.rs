@@ -38,8 +38,8 @@ const MODULES: &[Module] = &[
         entries: &["gauss_h", "gauss_v"],
     },
     Module {
-        src: include_str!("wgsl/resize.wgsl"),
-        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32")],
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/resize.wgsl")),
+        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32"), ("completed", true, "atomic<u32>")],
         entries: &["resize_h", "resize_v"],
     },
     Module {
@@ -47,12 +47,13 @@ const MODULES: &[Module] = &[
         bindings: &[("a", false, "f32"), ("b", false, "f32"), ("c", false, "f32"), ("dst", true, "f32")],
         entries: &[
             "log_lum_k",
+            "log_lum_pos_k",
             "dark_k",
             "guided_pre",
             "guided_ab",
             "guided_apply",
             "clamp_between_k",
-            "wb_k",
+            "clamp_rgb_k",
             "nr_lum",
             "chroma_k",
             "nr_col",
@@ -84,7 +85,15 @@ const MODULES: &[Module] = &[
     },
     Module {
         src: include_str!("wgsl/spot.wgsl"),
-        bindings: &[("img", true, "f32"), ("pts", false, "f32"), ("al", true, "f32"), ("sp", true, "f32"), ("df", true, "f32"), ("wt", true, "f32")],
+        bindings: &[
+            ("img", true, "f32"),
+            ("pts", false, "f32"),
+            ("al", true, "f32"),
+            ("sp", true, "f32"),
+            ("df", true, "f32"),
+            ("wt", true, "f32"),
+            ("orig", false, "f32"),
+        ],
         entries: &["spot_prep", "spot_apply", "spot_score"],
     },
     Module { src: include_str!("wgsl/hist.wgsl"), bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>")], entries: &["histogram"] },
@@ -99,9 +108,9 @@ const MODULES: &[Module] = &[
         entries: &["unwritten", "pad_rows"],
     },
     Module {
-        src: include_str!("wgsl/geom.wgsl"),
-        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32")],
-        entries: &["orient", "sample_affine", "sample_warp"],
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/geom.wgsl")),
+        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32"), ("completed", true, "atomic<u32>")],
+        entries: &["orient", "sample_affine", "sample_warp", "wb_k"],
     },
 ];
 
@@ -368,6 +377,10 @@ static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The render device is lost: wgpu's `poll` panics from then on, so [`Gpu::poll`] stops calling it.
 /// Other failures that retire the GPU leave the device usable for releasing its buffers.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+/// Whether wgpu reported the render device lost.
+pub(crate) fn device_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Relaxed)
+}
 /// Bytes in the free pool.
 static POOLED: AtomicU64 = AtomicU64::new(0);
 /// Most bytes kept in the free pool (see [`crate::set_pool_limit`]).
@@ -427,6 +440,18 @@ fn constants() -> String {
     ] {
         let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
         s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
+    }
+    {
+        use lightcraft_pipeline::hs_range as hr;
+        s += &format!(
+            "const HS_H_AMP: f32 = {:?};\nconst HS_H_SPAN: f32 = {:?};\nconst HS_H_POW: f32 = {:?};\nconst HS_H_REACH: f32 = {:?};\nconst HS_H_AMP_MIN: f32 = {:?};\nconst HS_H_SPAN_MAX: f32 = {:?};\n",
+            hr::H_AMP,
+            hr::H_SPAN,
+            hr::H_POW,
+            hr::H_REACH,
+            hr::H_AMP_MIN,
+            hr::H_SPAN_MAX
+        );
     }
     s += &format!(
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\n"
@@ -819,7 +844,7 @@ impl Gpu {
     }
 
     /// Record kernel `name` with parameters `p` over buffers `bufs` (None = unused binding).
-    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3], completed: Option<&Buf>) {
         if failed() {
             return; // the render is redone on the CPU: don't spend the GPU on it
         }
@@ -835,6 +860,13 @@ impl Gpu {
             return;
         }
         let params = self.init_buffer(bytemuck::cast_slice(if p.is_empty() { &[0u32] } else { p }), wgpu::BufferUsages::STORAGE);
+        // Finish checks the count on the device. No mid-render CPU readback or extra
+        // storage binding (finish already uses all ten on some adapters).
+        if let Some(count) = completed
+            && let Some(i) = crate::params::index("GRID_DONE")
+        {
+            enc.copy_buffer_to_buffer(count.raw(), 0, &params, i as u64 * 4, 4);
+        }
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }];
         for (i, b) in bufs.iter().enumerate() {
             let buf = b.map(|b| b.raw()).unwrap_or(&self.dummy);

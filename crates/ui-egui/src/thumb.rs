@@ -391,9 +391,9 @@ pub(crate) fn failure_text(offline: bool, error: &str) -> String {
 /// an offline original again, else read the file again.
 pub(crate) fn failure_hint(offline: bool) -> &'static str {
     crate::i18n::tr(if offline {
-        "Right-click ▸ Locate Missing File… to find it again."
+        "Right-click → Locate Missing File… to find it again."
     } else {
-        "Right-click ▸ Reload from Disk to try again."
+        "Right-click → Reload from Disk to try again."
     })
 }
 
@@ -552,7 +552,7 @@ fn offline_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, smart: bool, copy: Op
     paint(&p, Rect::from_center_size(br.center(), vec2(icon, icon)), Icon::Warning, t.caution);
     let id = th.photo.id;
     register(ui, th.surface.widget(Mark::Offline, id), br);
-    let tip = format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."));
+    let tip = format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click → Locate Missing File… to find it again."));
     ui.interact(br, egui::Id::unique((th.surface, "offline-mark", id.0)), Sense::hover())
         .on_hover_text(&tip)
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tip.replace('\n', ": ")));
