@@ -1658,6 +1658,24 @@ fn redo_checks_for_a_new_packet_at_a_shared_destination() {
 }
 
 #[test]
+fn redo_takes_the_raws_own_packet_saved_after_it_arrived_beside_a_jpeg() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library("redo-own-packet", &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image))]);
+    rename_one(&mut s, 1, "b");
+    // The RAW owns the stem sidecar at its new name: this is its own packet, written after the rename.
+    s.execute("photo.saveMetadataToFile", &serde_json::json!({"ids": [1]})).unwrap();
+    let edits = std::fs::read(root.join("b.xmp")).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(std::fs::read(root.join("a.xmp")).unwrap(), edits);
+    assert!(!root.join("b.xmp").exists(), "the packet must not stay behind at the JPEG's name");
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert!(root.join("b.dng").is_file());
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), edits);
+    assert!(!root.join("b.jpg.xmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_sidecar_repair_checks_only_its_own_photos_packets_after_a_batch_gets_stuck() {
     let fs =
         FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/a.xmp", "A edits"), ("/p/b.jpg", "B"), ("/p/b.xmp", "B stem"), ("/p/b.jpg.xmp", "B edits")]);

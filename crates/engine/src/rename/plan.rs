@@ -468,12 +468,12 @@ impl Session {
                     (true, _) => StemShare::DemotedAlone,
                 };
             }
-            // The lone file brings its own packet to a shared destination. Remember its
-            // ownership there for undo and repairs, provided no file on disk shares it at home.
+            // The lone file owns the stem sidecar of a shared destination. Remember that for undo and repairs
+            // even when it has no packet yet: one it saves there later is its own, and undo takes it back
+            // instead of leaving it to block redo. Not when a file on disk shares the stem at home.
             if share == StemShare::Alone
                 && at_destination.as_ref().is_some_and(|stems| stems.displaces.contains_key(b))
                 && !crate::sidecar::same_stem(a, b)
-                && has_stem_packet(fs, a)
                 && !other_file_of_stem(fs, a)
             {
                 share = StemShare::Owner;

@@ -501,6 +501,8 @@ pub(crate) fn move_all_guarded(
         {
             // History can list moves in a different order than the original batch.
             // Let the departing owner take its packet first, then recheck the disk.
+            // (Only the owner's own move is deferred; ordering a chain such as `p → b.dng, q → p` so each destination is
+            // freed before it is used is not attempted: the rename planner never emits one, and such a batch rolls back whole.)
             if deferred < remaining.len()
                 && remaining.iter().any(|(from, to)| {
                     crate::sidecar::same_stem(from, &m.1)
