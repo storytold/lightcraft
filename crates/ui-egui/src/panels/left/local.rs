@@ -105,8 +105,36 @@ struct Meta {
 const BROWSE: &str = "local:browse";
 const RESTORE: &str = "local:restoreHidden";
 
-fn open_key(place: &str, path: &str) -> egui::Id {
+/// Maximum descendant folders opened automatically by a recursive expand in Local so expanding
+/// a huge OS root like Home cannot spawn unbounded directory-listing threads (#3629).
+const MAX_LOCAL_EXPAND_DIRS: usize = 256;
+
+fn local_places_cache_id() -> egui::Id {
+    egui::Id::unique("local-places-cache")
+}
+
+pub(super) fn open_key(place: &str, path: &str) -> egui::Id {
     egui::Id::unique(("folder-open", place.to_string(), path.to_string()))
+}
+
+/// The top-level Local place whose tree owns `path`, using the last sidebar pass's places or
+/// falling back to the app's configured/saved Local places when called headlessly.
+pub(super) fn owning_place(app: &LightcraftApp, ctx: &egui::Context, path: &str) -> Option<String> {
+    use lightcraft_catalog::query::{folder_key, folder_within};
+    if let Some(places) = ctx.data(|d| d.get_temp::<Vec<String>>(local_places_cache_id()))
+        && let Some(owner) = places.iter().filter(|p| folder_within(path, p)).max_by_key(|p| folder_key(p).len())
+    {
+        return Some(owner.clone());
+    }
+    let home = home_folder();
+    let builtin = app
+        .services
+        .local_places
+        .clone()
+        .unwrap_or_else(|| default_places(&home).into_iter().map(|(name, p)| (crate::i18n::tr(name).to_string(), p)).collect());
+    let places =
+        local_places_with_unlisted(builtin, &app.ui.local_roots, Some(path), app.ui.local_browse_root.as_deref(), &app.ui.hidden_locations, &[]);
+    places.owner.and_then(|i| places.places.get(i).map(|(_, p)| p.clone()))
 }
 
 /// A folder on disk with a disclosure triangle: click browses it, the triangle lists its
@@ -129,13 +157,25 @@ fn flatten(
     rows: &mut Vec<SideRow>,
     meta: &mut HashMap<String, Meta>,
     above: Option<Said>,
+    expand_budget: &mut usize,
 ) {
     let open_id = open_key(place, path);
     let sel = current.is_some_and(|c| same_folder(c, path));
     let on_the_way = !sel && current.is_some_and(|c| lightcraft_catalog::query::folder_within(c, path));
-    let mut open = tree_open(ui, open_id, false, above);
-    // what an Alt-click on this folder's triangle said of the folders inside it
-    let inside = tree_inside(ui, open_id, above);
+    let inherited_open = above.is_some_and(Said::is_open);
+    let allowed_above = if inherited_open {
+        if *expand_budget > 0 {
+            *expand_budget -= 1;
+            above
+        } else {
+            None
+        }
+    } else {
+        above
+    };
+    let mut open = tree_open(ui, open_id, false, allowed_above);
+    // what an Alt-click on this folder's triangle (or folder.expandAll/collapseAll) said of the folders inside it
+    let inside = tree_inside(ui, open_id, allowed_above);
     if reveal && on_the_way {
         // opened once per browsed folder: collapsing it again afterwards sticks
         let revealed_id = egui::Id::unique(("folder-revealed", place.to_string(), path.to_string()));
@@ -152,7 +192,7 @@ fn flatten(
     meta.insert(key, Meta { path: path.to_string(), name: name.to_string(), depth, transient, place: place.to_string() });
     if open && depth < MAX_DEPTH.min(8) {
         for (n, p) in subfolders(ui, path).iter() {
-            flatten(ui, place, n, p, depth + 1, current, reveal, false, rows, meta, inside);
+            flatten(ui, place, n, p, depth + 1, current, reveal, false, rows, meta, inside, expand_budget);
         }
     }
 }
@@ -160,12 +200,15 @@ fn flatten(
 /// Local's rows: each place as a folder tree, Browse Folder…, and the way back for hidden places.
 pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &LocalNow) {
     let (local, current) = (&now.places, now.current.as_deref());
+    let place_paths: Vec<String> = local.places.iter().map(|(_, p)| p.clone()).collect();
+    ui.data_mut(|d| d.insert_temp(local_places_cache_id(), place_paths));
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
+    let mut expand_budget = MAX_LOCAL_EXPAND_DIRS;
     for (i, (name, path)) in local.places.iter().enumerate() {
         let transient = local.browse_root.as_deref() == Some(path.as_str());
         let reveal = local.owner == Some(i);
-        flatten(ui, path, name, path, 0, current, reveal, transient, &mut rows, &mut meta, None);
+        flatten(ui, path, name, path, 0, current, reveal, transient, &mut rows, &mut meta, None, &mut expand_budget);
     }
     let browse = app.services.pick_folder.is_some();
     if browse {
@@ -185,6 +228,11 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     let selected = meta.iter().find(|(_, m)| current.is_some_and(|c| same_folder(c, &m.path))).map(|(key, _)| key.clone());
     let spec = SideSpec::new("local", crate::i18n::tr("Local"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
+    if let Some(key) = out.focused_key.as_deref()
+        && let Some(m) = meta.get(key)
+    {
+        super::set_focused_folder(ui.ctx(), super::FocusedFolder::Local { place: m.place.clone(), path: m.path.clone() });
+    }
     let request = apply_row_events(app, ui, &out, &meta, &now.hidden);
     host_menu(ui, "local", crate::i18n::tr("Local"), out.response.as_ref(), request, |ui, key| {
         if key == RESTORE {

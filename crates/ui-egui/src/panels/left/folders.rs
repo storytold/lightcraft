@@ -15,6 +15,10 @@ struct Meta<'a> {
     open: bool,
 }
 
+pub(super) fn open_id_for(path: &str) -> egui::Id {
+    egui::Id::unique(("libfolder-open", lightcraft_catalog::query::folder_key(path)))
+}
+
 /// The rows of `nodes` and, for the open ones, of the folders inside them.
 fn flatten<'a>(
     app: &LightcraftApp,
@@ -26,8 +30,7 @@ fn flatten<'a>(
     above: Option<Said>,
 ) {
     for n in nodes {
-        let key = lightcraft_catalog::query::folder_key(&n.path);
-        let open_id = egui::Id::unique(("libfolder-open", key));
+        let open_id = open_id_for(&n.path);
         // a disk starts open, and so does a folder that holds nothing itself and leads to one
         // folder (`Users` → `me`): the first row where the library branches is what you look for
         let leads_on = n.own == 0 && n.children.len() == 1;
@@ -74,6 +77,11 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
         .map(|(key, _)| key.clone());
     let spec = SideSpec::new("folders", crate::i18n::tr("Folders"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
+    if let Some(key) = out.focused_key.as_deref()
+        && let Some(m) = meta.get(key)
+    {
+        super::set_focused_folder(ui.ctx(), super::FocusedFolder::Library(m.node.path.clone()));
+    }
     let mut request = None;
     for event in &out.events {
         match event {
