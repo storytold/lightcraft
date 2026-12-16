@@ -866,6 +866,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 ("Modified Date", EditDate, "editDate"),
                 ("File Name", FileName, "fileName"),
                 ("Rating", Rating, "rating"),
+                ("Flag", Flag, "flag"),
                 ("File Size", FileSize, "fileSize"),
                 ("Random", Random, "random"),
             ]
