@@ -409,6 +409,7 @@ cargo xtask web --serve                                 # the same app in the br
 cargo run --release -p lightcraft-cli -- render photo.jpg -o out.jpg --set light.exposure=0.5
 cargo xtask ci                                          # fmt, clippy, HEIF, tests, parity, layers, assets, WASM
 cargo xtask ci --quick                                  # only what your branch's changes can break (minutes)
+cargo xtask test -p lightcraft-raw --keep-going         # tests only, with ci's caps; runs every binary, names each that failed
 ```
 
 `cargo xtask ci --quick` compares with the merge base of `origin/main` (`--base REF` for another)
@@ -422,12 +423,24 @@ turn. `LIGHTCRAFT_CI_SLOTS=2` allows two; `LIGHTCRAFT_CI_LOCK=off` skips the loc
 CI defaults to line-table debug information and one build job per 1.5 GB of RAM
 available when it starts (at most one per CPU; 4 if memory can't be read), so an
 8 GB machine with 6 GB free builds with 4, and a busy machine with little free
-builds with fewer. Test threads follow, capped at 4.
+builds with fewer. Test threads follow, capped at 4. On Linux a container's or cgroup's memory
+limit (a CI runner, a systemd scope with `MemoryMax`) counts: RAM available is then at most the
+room left under it.
 Full-debuginfo linkers, one per CPU, otherwise exhaust RAM before any test runs. GPU coverage is
 unchanged. Explicit `CARGO_PROFILE_DEV_DEBUG`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and
 `NEXTEST_TEST_THREADS` settings override these defaults. The tests run under
 `cargo test`; `LIGHTCRAFT_NEXTEST=1` runs them under [cargo-nextest](https://nexte.st) instead (one
 process per test, slower here because each regenerates the demo scenes). Ordinary development commands keep their own settings.
+
+To run tests without the rest of `ci`, use `cargo xtask test` rather than `cargo test --workspace`,
+which runs one test per CPU in every test binary (on a 16-core machine the UI tests alone run out of
+memory) and takes no CI slot. It has `ci`'s caps and waits for its slot, builds every test target
+once (the same build as `ci`'s, so neither rebuilds the other) and runs each test binary, or those
+of the `-p PKG` packages, with whatever follows `--` (`cargo xtask test -p lightcraft-ui-egui --
+i18n::`). It stops at the first failing binary; `--keep-going` runs them all and names each that
+failed, as `ci`'s test step does. `--doc` adds the doctests; `LIGHTCRAFT_NEXTEST=1` applies here too, where
+`--test-threads N` and `--nocapture` become nextest's own options and only filters, `--exact`,
+`--skip`, `--ignored` and `--include-ignored` may follow `--`.
 
 **Release builds on memory-constrained machines:** [#1196](https://github.com/storytold/lightcraft/issues/1196)
 reports Arch/AUR release-link OOM kills on a 16 GB machine when the desktop and CLI build concurrently
@@ -586,6 +599,13 @@ Questions, ideas or a bug you'd like to talk through first? Bring them to [Disco
 **New to LightCraft?** Download it from the [LightCraft page on getartcraft.com](https://getartcraft.com/apps/lightcraft). That's the easiest way to install it.
 
 **Want a specific build or format?** On GitHub, the [latest release](https://github.com/storytold/lightcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/lightcraft/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
+
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask lightcraft    # the app
+brew install lightcraft-cli       # the command-line tool
+```
 
 ### Windows
 

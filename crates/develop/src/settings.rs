@@ -130,7 +130,8 @@ pub enum Process {
     /// V17, with Whites and the parametric curve from a fitted model, and the tone curves applied
     /// hue-preserving: Whites, the parametric and point curve in linear ProPhoto RGB, then the red, green and
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
-    /// `docs/curve-stage.md`).
+    /// `docs/curve-stage.md`). Global Shadows takes its amount linearly again, without V13's easing
+    /// (`lightcraft_pipeline::finish::tone_slider`, `docs/hs-range.md`).
     V18,
     /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
     V19,
@@ -280,8 +281,9 @@ impl Default for DevelopSettings {
 ///
 /// What belongs to the scan (the film base, each channel's black and white point, the neutral
 /// balance) is a whole-scan measurement kept in [`Negative::measured`], so every render of the
-/// photo converts with the same numbers. This part only stores and applies it; the commands that
-/// measure the scan and switch the conversion on come later. What belongs to the film is the
+/// photo converts with the same numbers. This crate only stores and applies it; the engine's
+/// `develop.negative` and `develop.negativePick` measure the scan and switch the conversion on.
+/// What belongs to the film is the
 /// [`Negative::preset`]; the sliders are the panel's. Without [`Negative::advanced`] the preset
 /// and the basic sliders apply; with it the rest apply too.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -328,6 +330,18 @@ pub struct Negative {
     /// Advanced, else the preset's typical mask colour).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
     pub measured: Option<NegativeMeasurement>,
+    /// How the measurement balances colour: on (the default), it brings each channel's median to
+    /// the common one, which makes a grey scene average and over-corrects a scene dominated by one
+    /// colour; off, the black and white points are neutral and the scene keeps its own colour. It
+    /// is the choice the stored measurement was made with, so changing it measures again. The
+    /// measurement belongs to the scan and applies in Simple too, though only Advanced offers the
+    /// choice. Left out of the stored JSON while on.
+    #[serde(skip_serializing_if = "is_true")]
+    pub measure_neutral: bool,
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// A measurement that states all of `base`, `black` and `white` (the balance defaults to none);
@@ -370,6 +384,7 @@ impl Default for Negative {
             base: None,
             gray: None,
             measured: None,
+            measure_neutral: true,
         }
     }
 }

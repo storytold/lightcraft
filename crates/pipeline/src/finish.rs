@@ -274,6 +274,9 @@ pub struct FinishParams {
     /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     pub tone: ToneMap,
+    /// Process V18 with the fitted default curve ([`crate::default_tone`]): the tone map applies hue preserving
+    /// on linear ProPhoto channels ([`crate::default_tone::rgb_tone`]) instead of scaling by luminance.
+    pub rgb_tone: bool,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
     pub light: Option<crate::light_v3::LightOps>,
@@ -289,6 +292,8 @@ pub struct FinishParams {
     pub shadow_tint: f32,
     /// Tone curves (parametric ∘ point, per channel) on encoded values, 1024 entries each.
     pub curves: Option<[Lut1; 3]>,
+    /// Process V18's colour mixer (it replaces the mixer in `ops`).
+    pub mixer_stage: Option<crate::mixer_stage::MixerStage>,
     /// Process V18's Whites and tone curves (they replace `curves`, which stays `None` from V18 on).
     pub curve_stage: Option<crate::curve_stage::CurveStage>,
     /// A curve-input sample ([`crate::curve_input`]) under V18 is taken where the curve stage reads: right after it, as
@@ -306,6 +311,8 @@ pub struct FinishParams {
     pub proof: Option<crate::output::ProofParams>,
     pub hl: f32,
     pub sh: f32,
+    /// Process V18: Highlights acts relative to the frame's tonal range, exposure included ([`crate::hs_range`]).
+    pub hs_range: Option<crate::hs_range::FrameRange>,
     pub clar: f32,
     pub tex: f32,
     pub dehaze: f32,
@@ -345,6 +352,8 @@ pub struct FinishParamsInput<'a> {
     pub image_size: (usize, usize),
     pub px_per_long: f64,
     pub air_pre: f32,
+    /// The whole frame's tonal range before exposure ([`crate::Plan::hs_range`]).
+    pub hs_range: Option<crate::hs_range::FrameRange>,
     pub space: OutputSpace,
     /// A draft render (a drag, [`crate::Quality::Draft`]): see [`GrainModel::new`].
     pub draft: bool,
@@ -353,7 +362,7 @@ pub struct FinishParamsInput<'a> {
 impl FinishParams {
     /// Parameters for a `w × h` render into `space`; `ev`/`air_pre` as in [`crate::Prepared`].
     pub fn new(input: FinishParamsInput<'_>) -> FinishParams {
-        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, space, draft } = input;
+        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, hs_range, space, draft } = input;
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
             ((s.effects.clarity / 100.0) as f32, texture_slider(s.effects.texture, s.process.process()), (s.effects.dehaze / 100.0) as f32)
@@ -383,10 +392,12 @@ impl FinishParams {
             calib: crate::colorops::scene_colour_matrix(s),
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
+            rgb_tone: crate::default_tone::for_source(s, info).is_some(),
             light: crate::light_v3::LightOps::new(s, info),
             lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
+            mixer_stage: crate::mixer_stage::MixerStage::new(s),
             sample_at_curve_stage: false,
             curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
@@ -397,6 +408,7 @@ impl FinishParams {
             proof: None,
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
+            hs_range: hs_range.filter(|_| crate::hs_range::wanted(s)).map(|r| r.shifted(ev)),
             proraw,
             lr_hs,
             clar,
@@ -443,7 +455,8 @@ pub const SHADOWS_EASE: f64 = 1.33;
 /// A global Shadows slider (−100..100) as the strength the local tone operator takes (−1..1), with `ease` =
 /// [`SHADOWS_EASE`].
 ///
-/// Up to V10 the strength is the slider's, linearly. From V13 it eases off as the amount grows, `a / (1 + ease·|a|)`
+/// Up to V10, and again from V18, the strength is the slider's, linearly. V13 to V17 ease it off as the amount grows,
+/// `a / (1 + ease·|a|)`
 /// for `a` = slider / 100: slope 1 at 0, so small amounts change least (Shadows +10 acts at 0.88 of V6's), and
 /// `1 / (1 + ease)` of V6's at ±100.
 /// Fitted to 56 Lightroom exports of real portrait edits (Canon raws, Shadows +40 to +100): V6 left their darkest
@@ -451,8 +464,11 @@ pub const SHADOWS_EASE: f64 = 1.33;
 /// Global Highlights stays linear in every process: on the same edits V6 renders their brightest tones about 5 L*
 /// too dark, but Lightroom's response to Highlights alone is close to linear and depends on the frame's content
 /// (single-slider exports, #3923), which a fixed easing would not follow. Masks keep their linear amounts.
+/// V18 renders on Lightroom's measured base curve ([`crate::default_tone`]) and curve stage, which already darken
+/// those tones; easing on top of them left Shadows +50 and +100 too weak on held-out Panasonic S9 photos (tone error
+/// 4.75 against Camera Raw, 3.27 linear; `docs/hs-range.md`).
 pub fn tone_slider(value: f64, ease: f64, process: lightcraft_develop::Process) -> f32 {
-    if process < lightcraft_develop::Process::V13 {
+    if process < lightcraft_develop::Process::V13 || process >= lightcraft_develop::Process::V18 {
         return (value / 100.0) as f32;
     }
     let a = (value / 100.0).clamp(-1.0, 1.0);
@@ -515,9 +531,10 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, l.whites, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
-        // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`)
-        Process::V18 | Process::V19 => match info.camera_tone.as_ref().filter(|_| info.raw) {
-            Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, peak),
+        // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
+        // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
+        Process::V18 | Process::V19 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+            Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
         },
@@ -549,6 +566,7 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        hs_range: p.hs_range,
         space,
         draft,
     });
@@ -583,6 +601,7 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        hs_range: p.hs_range,
         space,
         draft,
     });
@@ -664,7 +683,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // --- local tone in log luminance
             let shift = l1 - l0;
             let base = p.base.data[i] + fp.ev + shift;
-            let delta = local_tone_delta(p, fp, i, base, l1, &local);
+            let delta = local_tone_delta(p, fp, i, base, l1, &local, fp.hs_range.as_ref());
             if delta != 0.0 {
                 let g = delta.exp2();
                 c = c.map(|v| v * g);
@@ -679,13 +698,20 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None => luminance_tone(&fp.tone, c, peak),
+                None => luminance_tone(&fp.tone, c, peak, fp.rgb_tone),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
             d = apply_light(d, light.as_ref(), preview_light.as_ref(), exact, srgb);
 
-            // --- process V18: Whites and the tone curves, hue-preserving
+            // --- the colour mixer's own input, ahead of V18's mixer stage and curves (a picker's sample)
+            if stop == Stop::Color(crate::colorops::ColorInput::Mixer) {
+                *px = store(vx_u + x, vy_u + y, d);
+                continue;
+            }
+
+            // --- process V18: the colour mixer, then Whites and the tone curves
+            d = fp.mixer_stage.as_ref().map_or(d, |stage| stage.apply(d));
             d = fp.curve_stage.as_ref().map_or(d, |stage| stage.apply(d));
             if stop == Stop::Curve && fp.sample_at_curve_stage {
                 let pro = mul3(&to_pro, d);
@@ -917,10 +943,18 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 }
 
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
-fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
+fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, rgb: bool) -> [f32; 3] {
     let yl = luminance_2020(c);
     let o = tone.apply(yl);
-    let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
+    // from process V18 the fitted default curve applies hue preserving on linear ProPhoto channels
+    // ([`FinishParams::rgb_tone`]) instead of scaling by the luminance change
+    let mut d = if rgb {
+        crate::default_tone::rgb_tone(c, |v| tone.apply(v))
+    } else if yl > 1e-9 {
+        c.map(|v| v * o / yl)
+    } else {
+        [0.0; 3]
+    };
     let k = tone.chroma_scale(o);
     if k != 1.0 {
         d = d.map(|v| o + (v - o) * k);
@@ -955,14 +989,26 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
     map.apply_hdr(c, map.apply_contrast_rgb(d))
 }
 
-fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, local: &PixelLocalTerms) -> f32 {
+fn local_tone_delta(
+    p: &Prepared,
+    fp: &FinishParams,
+    index: usize,
+    base: f32,
+    l1: f32,
+    local: &PixelLocalTerms,
+    range: Option<&crate::hs_range::FrameRange>,
+) -> f32 {
     let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _] = local.values;
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
         let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
         let highlight_weight = smooth(-1.0, 2.8, base);
-        delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt() + highlights * 1.7 * highlight_weight;
+        delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt();
+        delta += match range {
+            Some(r) => r.highlights(highlights, base),
+            None => highlights * 1.7 * highlight_weight,
+        };
     }
     if l_wh != 0.0 {
         delta += l_wh * 0.8 * smooth(0.5, 3.0, l1);
@@ -1159,6 +1205,14 @@ mod tests {
     }
 
     #[test]
+    fn v18_takes_the_shadows_amount_linearly_again() {
+        for v in [-100.0, -52.0, 0.0, 13.0, 100.0] {
+            assert_eq!(tone_slider(v, SHADOWS_EASE, Process::V18), (v / 100.0) as f32);
+        }
+        assert!(tone_slider(100.0, SHADOWS_EASE, Process::V17) < tone_slider(100.0, SHADOWS_EASE, Process::V18));
+    }
+
+    #[test]
     fn v13_eases_negative_texture_only() {
         for v in [-100.0, -27.0, 0.0, 35.0] {
             for p in before_v13() {
@@ -1199,6 +1253,7 @@ mod tests {
                 image_size: (64, 8),
                 px_per_long: 64.0,
                 air_pre: 0.0,
+                hs_range: None,
                 space: OutputSpace::Srgb,
                 draft: false,
             });
@@ -1268,7 +1323,9 @@ mod tests {
             src.data[16 + x] = [0.01, 1.5, 0.02]; // row 2: green edge
             src.data[24 + x] = [0.02, 0.05, 1.8]; // row 3: blue edge
         }
-        let mut s = DevelopSettings::default();
+        // the legacy pipeline: from V18 Highlights scales with the frame's tonal range (`crate::hs_range`), which
+        // this 8 px chart barely has, so -30 no longer pulls the green edge out of the clip
+        let mut s = DevelopSettings { process: Process::V16.version(), ..Default::default() };
         s.light.highlights = -30.0;
         s.light.shadows = 20.0;
         s.curve.master = vec![Point::new(0.0, 0.04), Point::new(0.5, 0.56), Point::new(1.0, 0.96)];

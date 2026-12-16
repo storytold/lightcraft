@@ -410,6 +410,8 @@ pub(crate) struct BatchMoveError {
     pub stuck: Vec<(String, String)>,
     /// Sidecars still separated from the path where their photo ended up, in either direction.
     pub pending_sidecars: Vec<SidecarMove>,
+    /// Every file did go back: the failure is another one (the library could not follow them).
+    pub files_back: bool,
 }
 
 /// [`move_all_shared`] with every file [`StemShare::Alone`].
@@ -446,16 +448,36 @@ pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], share
                 pending_sidecars.append(&mut e.pending_sidecars);
             }
         }
-        return Err(BatchMoveError { message, stuck, pending_sidecars });
+        return Err(BatchMoveError { message, stuck, pending_sidecars, files_back: false });
     }
     Ok(())
+}
+
+/// A pre-existing blank display name can come back in an inverse even though
+/// SetFile rejects blank names. Use the file's own name for physical recovery.
+/// Catalog-only Relink can restore the original metadata verbatim.
+pub(crate) fn repair_inverse_names(op: &mut Op) {
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::Batch { ops } => pending.extend(ops),
+            Op::SetFile { file_name, source: Source::File { path }, .. } if file_name.trim().is_empty() => {
+                if let Some(name) = Path::new(path).file_name() {
+                    *file_name = name.to_string_lossy().into_owned();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// `rest`, what is left of a rollback that failed part-way, once the files were moved back (`moved_back`, the result of
 /// [`move_all_shared`] on the moves back): the `SetFile`s of a photo whose file did go back become `Relink`s, the same
 /// change to the catalog that moves no file; those of a photo whose file stayed where it went keep moving it. A photo is
-/// judged by the path its last `SetFile` points to, as `Session::file_moves` plans its move.
-pub(crate) fn rest_after_move_back(rest: Op, moved_back: &std::result::Result<(), BatchMoveError>) -> Op {
+/// judged by the path its last `SetFile` points to, as `Session::file_moves` plans its move. The result is a `Batch` of
+/// `corrections` (the ops that undo the path corrections already made, which must run first) followed by the rewritten
+/// rest; with no corrections it is the rewritten rest alone.
+pub(crate) fn rest_after_move_back(rest: Op, moved_back: &std::result::Result<(), BatchMoveError>, mut corrections: Vec<Op>) -> Op {
     fn targets<'a>(op: &'a Op, out: &mut HashMap<PhotoId, &'a str>) {
         match op {
             Op::Batch { ops } => ops.iter().for_each(|op| targets(op, out)),
@@ -468,7 +490,7 @@ pub(crate) fn rest_after_move_back(rest: Op, moved_back: &std::result::Result<()
     fn rewrite(op: Op, back: &HashSet<PhotoId>) -> Op {
         match op {
             Op::Batch { ops } => Op::Batch { ops: ops.into_iter().map(|op| rewrite(op, back)).collect() },
-            Op::SetFile { id, file_name, source } if back.contains(&id) => Op::Relink { id, file_name, source, format: None },
+            Op::SetFile { id, file_name, source } if back.contains(&id) => Op::Relink { id, file_name, source, format: None, kind: None },
             op => op,
         }
     }
@@ -483,7 +505,18 @@ pub(crate) fn rest_after_move_back(rest: Op, moved_back: &std::result::Result<()
         })
         .map(|(id, _)| id)
         .collect();
-    rewrite(rest, &back)
+    let mut rest = rewrite(rest, &back);
+    repair_inverse_names(&mut rest);
+    // Undo the path corrections first. These files are still at the new
+    // paths and must move, even though their original inverses succeeded.
+    if corrections.is_empty() {
+        return rest;
+    }
+    match rest {
+        Op::Batch { ops } => corrections.extend(ops),
+        op => corrections.push(op),
+    }
+    Op::Batch { ops: corrections }
 }
 
 /// Final `SetFile` per photo (nested batches included), filtered by destination only afterward.

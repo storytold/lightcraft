@@ -43,7 +43,7 @@ pub fn open_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
                     None => return Ok(Value::Null),
                 },
                 crate::pick::Picked::Later => return Ok(Value::Null),
-                crate::pick::Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+                crate::pick::Picked::Unavailable | crate::pick::Picked::Failed(_) => return Err("no folder dialog on this platform".into()),
             }
         }
     };
@@ -109,6 +109,10 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.external_failed.clear();
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
+    // a pin's Create Album… draft holds photo IDs of the library being left
+    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::NewAlbum { ids: Some(_), .. })) {
+        app.ui.dialog = None;
+    }
     // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
     // left (ids are per library)
     app.ui.map.library_changed();
@@ -174,7 +178,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
                     None => return Ok(Value::Null),
                 },
                 crate::pick::Picked::Later => return Ok(Value::Null),
-                crate::pick::Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+                crate::pick::Picked::Unavailable | crate::pick::Picked::Failed(_) => return Err("no folder dialog on this platform".into()),
             }
         }
     };

@@ -32,11 +32,11 @@
 
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::{FsStore, Journal, LibraryLock, LoadReport, OpenedFolder, Store};
+use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
 use lightcraft_develop::Preset;
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineError, LibrarySource, Result, Selection, Session};
+use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session};
 
 /// Library directory name inside the user's Pictures folder.
 pub const DEFAULT_NAME: &str = "LightCraft Library";
@@ -200,14 +200,19 @@ pub struct Library {
     log_held: Option<(usize, String)>,
     /// When the frame loop may retry a failed append ([`Session::persist_if_dirty`] backs off).
     retry_at: Option<web_time::Instant>,
+    /// When a failed format-upgrade snapshot may be tried again: until then [`Session::persist`] keeps the ops
+    /// queued instead of cloning and writing the whole catalog on every command.
+    snapshot_retry_at: Option<web_time::Instant>,
     /// What forgetting untouched Local records did when the library opened.
     pub forgot_local: Option<lightcraft_catalog::ForgetPlan>,
     /// What presets.json holds (see [`PresetsSaved`]).
     presets_saved: PresetsSaved,
     view_written: Vec<u8>,
     /// Settings files that were unreadable or damaged when the library opened (`library.info` →
-    /// `settingsWarnings`; shown by the UI once, see [`Session::take_library_warnings`]).
-    pub settings_warnings: Vec<String>,
+    /// `settingsWarnings`), what opening or a snapshot upgraded, a lock that couldn't be taken, and
+    /// a saved map source that can't be used; shown by the UI once, see
+    /// [`Session::take_library_notices`].
+    pub settings_warnings: Vec<LibraryWarning>,
     warnings_reported: usize,
     /// Settings files that couldn't be read or set aside: never overwritten this session.
     blocked: Vec<&'static str>,
@@ -454,6 +459,30 @@ fn presets_json(s: &Session) -> String {
     serde_json::to_string_pretty(&f).unwrap_or_default()
 }
 
+/// Write a format upgrade with the changes that cannot be appended to the old journal.
+fn snapshot_for_upgrade(
+    journal: &mut Journal,
+    catalog: &Catalog,
+    unlogged: u64,
+    interaction: Option<&Interaction>,
+) -> lightcraft_catalog::Result<()> {
+    let Some(interaction) = interaction.filter(|i| catalog.photo(i.photo).is_some()) else {
+        return journal.snapshot_with_unlogged(catalog, unlogged);
+    };
+    // The upgrade must save queued changes even during a drag. Use the committed settings
+    // on disk and keep the live catalog's preview in memory.
+    let (settings, edited) =
+        interaction.superseded.as_ref().map_or((&interaction.original, &interaction.original_edited), |(settings, edited)| (settings, edited));
+    let mut committed = catalog.clone();
+    committed.apply(Op::SetDevelop {
+        id: interaction.photo,
+        settings: settings.clone(),
+        label: interaction.label.clone(),
+        edited: edited.clone(),
+    })?;
+    journal.snapshot_with_unlogged(&committed, unlogged)
+}
+
 /// Finish a background compaction that is done (cheap otherwise). A failed one lost nothing (the
 /// log is kept whole) and is retried later; it is reported like other persistence errors.
 fn poll_compaction(lib: &mut Library) {
@@ -472,7 +501,7 @@ fn poll_compaction(lib: &mut Library) {
 fn note_upgrade_kept(lib: &mut Library) {
     let kept = lib.journal.take_kept();
     if let Some(note) = kept_note(&kept, None) {
-        lib.settings_warnings.push(note);
+        lib.settings_warnings.push(LibraryWarning { kind: LibraryWarningKind::Upgraded, text: note });
         lib.report.kept.extend(kept);
     }
 }
@@ -518,6 +547,26 @@ struct SettingsLoad {
     warnings: Vec<String>,
     /// Files not to overwrite this session.
     blocked: Vec<&'static str>,
+}
+
+/// What a library warning is about, so a front end can head it (issue #5658).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryWarningKind {
+    /// Opening (or a later snapshot) upgraded the library; the files it was are kept.
+    Upgraded,
+    /// The `catalog.lock` couldn't be taken.
+    Unlocked,
+    /// A settings file was damaged, unreadable, or partly unusable.
+    Settings,
+    /// The saved map source can't be used (an Esri layer without an ArcGIS key): the map shows OpenStreetMap.
+    MapSource,
+}
+
+/// A warning about the open library: what it is about, and the text to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryWarning {
+    pub kind: LibraryWarningKind,
+    pub text: String,
 }
 
 /// What to tell the person when opening the library upgraded it: the files it was are kept
@@ -602,13 +651,28 @@ impl Session {
     /// doesn't exist they are written there first, read back to confirm, and only then left out of
     /// `prefs.json` (by its next save). Until confirmed they stay in `prefs.json`.
     fn load_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
+        self.read_locations(files, settings, legacy);
+        // said on every open: the mark stays until the person keeps the list (not for a file that
+        // couldn't be read: its read error says so, and Keep This List can't save until it is read)
+        if self.map.locations.is_incomplete() && !settings.blocked.contains(&crate::locations::FILE) {
+            settings.warnings.push(format!(
+                "some saved locations couldn't be read from {} earlier, so exports leave out the location of every photo that has one; check the saved locations on the Map view, then choose Keep This List there",
+                crate::locations::FILE
+            ));
+        }
+    }
+
+    fn read_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
         use crate::locations::{FILE, LocationsFile, SavedLocations};
         let revision = self.map.locations.revision();
         let exists = matches!(files.read(FILE), Ok(Some(_)) | Err(_));
         self.legacy_locations = Vec::new();
         self.legacy_in_locations = false;
+        // (the list loaded keeps it: SavedLocations::is_incomplete)
+        let mut damaged = false;
         if exists {
             let read = settings.read::<LocationsFile>(files, FILE);
+            damaged = read.is_none();
             // damaged (it was set aside, so not blocked) while prefs.json still holds an older copy:
             // that copy is all there is, taken over below as when there is no file. A file written
             // later with only new locations must not be taken for one that holds them.
@@ -637,7 +701,9 @@ impl Session {
                 e
             })
             .collect();
-        let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries, last_id: 0 }, revision);
+        // a damaged locations.json (kept as a copy) may have held what these are missing
+        let file = LocationsFile { version: 1, locations: entries, incomplete: damaged, ..LocationsFile::default() };
+        let (locations, dropped) = SavedLocations::load(file, revision);
         if dropped > 0 {
             settings.warnings.push(format!("{dropped} saved location(s) in prefs.json aren't valid and were left out of {FILE}"));
         }
@@ -656,7 +722,7 @@ impl Session {
     /// Whether the saved locations can be saved: not when `locations.json` couldn't be read at open
     /// (it is never overwritten then). Location commands check it before changing anything, so no
     /// edit lives only in memory.
-    pub(crate) fn locations_writable(&self) -> Result<()> {
+    pub fn locations_writable(&self) -> Result<()> {
         if self.library.as_ref().is_some_and(|l| l.blocked.contains(&crate::locations::FILE)) {
             return Err(EngineError::Other(format!(
                 "{0} couldn't be read when the library opened, so it isn't overwritten; reopen the library to change saved locations",
@@ -680,16 +746,27 @@ impl Session {
         if read.is_none() {
             self.legacy_locations = legacy;
         }
-        let file = read.unwrap_or_default();
+        // a damaged file was kept as a copy: what it held may have been private locations, so the
+        // file written in its place is marked incomplete
+        let damaged = read.is_none();
+        let mut file = read.unwrap_or_default();
+        file.incomplete |= damaged;
         let (locations, dropped) = SavedLocations::load(file, revision);
         if dropped > 0 {
-            settings.set_aside(files, FILE, &format!("{dropped} saved location(s) in it aren't valid and were left out"));
-            // the copy is safe: write the good ones back, so the next open doesn't set it aside again
-            if !settings.blocked.contains(&FILE)
-                && let Err(e) = files.write_atomic(FILE, &locations.to_file())
-            {
-                log::error!("library: {FILE}: {e}");
-            }
+            settings.set_aside(
+                files,
+                FILE,
+                &format!("{dropped} saved location(s) or folder(s) in it aren't valid and were left out or moved to the top level"),
+            );
+        }
+        // the copy is safe: write the good ones back (marked incomplete when location records were
+        // lost or the file was damaged, so exports stay protected after the next open, which no
+        // longer sees the dropped entries; a folder left out or moved doesn't mark it)
+        if (dropped > 0 || damaged)
+            && !settings.blocked.contains(&FILE)
+            && let Err(e) = files.write_atomic(FILE, &locations.to_file())
+        {
+            log::error!("library: {FILE}: {e}");
         }
         self.map.locations.replace(locations);
     }
@@ -862,20 +939,14 @@ impl Session {
         }
     }
 
-    /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
-    /// folder they write to, when they write to one: the thumbnail cache asks it too.
-    fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
-        let LibraryStores { dir, catalog, mut files, on_disk } = stores;
-        // changes the log couldn't take yet are cleared with the library below: written first, or it stays open
+    fn save_before_switch(&mut self) -> Result<()> {
+        // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
         if !self.pending_log.is_empty()
             && let Err(e) = self.persist()
         {
             return Err(EngineError::NotSaved(format!("the open library's changes aren't on disk yet, so it stays open: {e}")));
         }
-        // the current library may be these same files: let its background snapshot land first, and
-        // what its log's thread was handed reach the file before the new journal reads it. When
-        // that can't be written, the open fails and the current library stays open with what its
-        // thread holds (retried): read now, the files would miss it (review of #3557).
+        // Let the current library's pending writes finish before opening what could be the same files.
         if let Some(old) = self.library.as_mut() {
             if let Err(e) = old.journal.wait() {
                 log::error!("library: {e}");
@@ -889,7 +960,14 @@ impl Session {
                 log::error!("library: {e} (every change is in its snapshot)");
             }
         }
-        self.save_settings_before_switch()?;
+        self.save_settings_before_switch()
+    }
+
+    /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
+    /// folder they write to, when they write to one: the thumbnail cache asks it too.
+    fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
+        let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        self.save_before_switch()?;
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
@@ -984,9 +1062,7 @@ impl Session {
         };
         self.gps_edited = owned(&prefs.gps_owned);
         self.captured_edited = owned(&prefs.captured_owned);
-        if let Some(notice) = self.map.load_source(prefs.map_source) {
-            settings.warnings.push(notice);
-        }
+        let map_notice = self.map.load_source(prefs.map_source);
         self.refresh_view();
         self.smart_previews_dir = prefs.smart_previews_dir.filter(|_| on_disk).map(PathBuf::from);
         if let Some(d) = &self.smart_previews_dir {
@@ -1073,10 +1149,17 @@ impl Session {
             locations_error: None,
             log_held: None,
             retry_at: None,
+            snapshot_retry_at: None,
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: unlocked_warning(lock.as_ref()).into_iter().chain(kept).chain(settings.warnings).collect(),
+            settings_warnings: unlocked_warning(lock.as_ref())
+                .into_iter()
+                .map(|text| LibraryWarning { kind: LibraryWarningKind::Unlocked, text })
+                .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
+                .chain(settings.warnings.into_iter().map(|text| LibraryWarning { kind: LibraryWarningKind::Settings, text }))
+                .chain(map_notice.map(|text| LibraryWarning { kind: LibraryWarningKind::MapSource, text }))
+                .collect(),
             warnings_reported: 0,
             blocked: settings.blocked,
             folder,
@@ -1181,19 +1264,40 @@ impl Session {
     pub fn persist(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
-            if let Err(e) = lib.journal.append(&self.pending_log) {
+            let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
+            if upgrade && lib.snapshot_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
+                // the last snapshot failed a moment ago: the ops stay queued, the retry waits
+                return Err(EngineError::NotSaved(lib.unsaved_error.clone().unwrap_or_default()));
+            }
+            let saved = if upgrade {
+                let unlogged = self.pending_log.len() as u64;
+                let before = lib.journal.seq();
+                let result = snapshot_for_upgrade(&mut lib.journal, &self.catalog, unlogged, self.interaction.as_ref());
+                match result {
+                    Err(e) if lib.journal.seq() > before => {
+                        log::warn!("library: the format upgrade saved the changes, but could not reset the log: {e}");
+                        Ok(())
+                    }
+                    result => result,
+                }
+            } else {
+                lib.journal.append(&self.pending_log)
+            };
+            if let Err(e) = saved {
                 // the ops stay queued (and applied in memory): the next persist retries them
                 let reason = e.to_string();
                 log::error!("library: {} change(s) not written to disk: {reason}", self.pending_log.len());
                 lib.last_error = Some(reason.clone());
                 lib.unsaved_error = Some(reason.clone());
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+                lib.snapshot_retry_at = upgrade.then(|| web_time::Instant::now() + RETRY_BACKOFF);
                 return Err(EngineError::NotSaved(reason));
             }
             if lib.unsaved_error.take().is_some() {
                 log::info!("library: queued changes written to disk");
             }
             lib.retry_at = None;
+            lib.snapshot_retry_at = None;
             self.pending_log.clear();
             lib.last_error = None;
         }
@@ -1348,6 +1452,7 @@ impl Session {
             self.pending_log.clear();
             lib.unsaved_error = None;
             lib.retry_at = None;
+            lib.snapshot_retry_at = None;
             lib.last_error = None;
         }
         let result = match (persisted, snapshot) {
@@ -1572,9 +1677,16 @@ impl Session {
         written.map_err(EngineError::Other)
     }
 
-    /// Warnings about the open library not handed out yet: its settings files, and a lock that
-    /// couldn't be taken (the UI shows each once; the CLI and MCP print them on stderr).
+    /// Warnings about the open library not handed out yet: its settings files, an upgrade that
+    /// kept the files it was, a lock that couldn't be taken, and a saved map source that can't be
+    /// used (the UI shows each once; the CLI and MCP print them on stderr).
     pub fn take_library_warnings(&mut self) -> Vec<String> {
+        self.take_library_notices().into_iter().map(|w| w.text).collect()
+    }
+
+    /// [`Session::take_library_warnings`] with what each one is about, so a front end can head it
+    /// (issue #5658). Shares the same cursor: each warning is handed out once by either.
+    pub fn take_library_notices(&mut self) -> Vec<LibraryWarning> {
         let Some(lib) = self.library.as_mut() else { return vec![] };
         let new = lib.settings_warnings[lib.warnings_reported..].to_vec();
         lib.warnings_reported = lib.settings_warnings.len();

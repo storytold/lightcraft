@@ -3050,6 +3050,64 @@ fn empty_recently_deleted_removes_only_trashed_photos() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Emptying the trash must never offer a surviving photo's source for cleanup (#5525).
+#[test]
+fn empty_recently_deleted_excludes_files_still_in_use() {
+    let src = temp_dir("trash-empty-live-copy");
+    write_png(&src.join("a.png"), 1);
+    for (delete_original, mixed) in [(true, false), (false, false), (true, true)] {
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [src.join("a.png")]})).unwrap();
+        let original = r["imported"][0].as_u64().unwrap();
+        s.execute("library.select", &json!({"ids": [original]})).unwrap();
+        let r = s.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap();
+        let copy = r["ids"][0].as_u64().unwrap();
+        let (trash, keep) = if delete_original { (original, copy) } else { (copy, original) };
+        s.execute("photo.delete", &json!({"ids": [trash]})).unwrap();
+        let preview = crate::cmd::library::recently_deleted_files(&s.catalog);
+        assert_eq!(preview, (vec![lightcraft_catalog::PhotoId(trash)], Vec::<String>::new()));
+
+        // Also exercise a mixed trash where only the second file becomes unused.
+        if mixed {
+            write_png(&src.join("b.png"), 2);
+            let r = s.execute("library.import", &json!({"paths": [src.join("b.png")]})).unwrap();
+            s.execute("photo.delete", &json!({"ids": r["imported"]})).unwrap();
+        }
+        let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
+        let unused = usize::from(mixed);
+        assert_eq!(r, json!({"deleted": 1 + unused, "filesKept": unused, "keptPaths": if mixed { vec![src.join("b.png")] } else { vec![] }}));
+        assert!(s.catalog.photo(lightcraft_catalog::PhotoId(keep)).is_some_and(|p| !p.deleted));
+    }
+    assert!(src.join("a.png").exists());
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Independent records can refer to the same offline source with different spellings.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn empty_recently_deleted_compares_source_paths() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+    let mut catalog = Catalog::new();
+    let absolute = std::env::current_dir().unwrap().join("offline/a.nef");
+    let paths = [
+        ("./offline/a.nef", true),
+        (absolute.to_str().unwrap(), false),
+        ("offline/b.nef", true),
+        ("offline/./b.nef", true),
+        ("other/b.nef", false),
+        ("offline/c.nef", true),
+        ("offline/sub/../c.nef", false),
+    ];
+    for (i, (path, deleted)) in paths.into_iter().enumerate() {
+        let mut p = Photo::new(PhotoId(i as u64 + 1), Source::File { path: path.into() }, "offline", "NEF", 16, 12, "2026-01-01T00:00:00");
+        p.deleted = deleted;
+        catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let (ids, unused) = crate::cmd::library::recently_deleted_files(&catalog);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(unused, ["offline/b.nef"], "only offline/b.nef loses its last reference, under its first trashed spelling");
+}
+
 /// A virtual copy shares its original's file: trashed together they keep one file, not two.
 #[test]
 fn empty_recently_deleted_counts_a_shared_file_once() {
@@ -3065,8 +3123,7 @@ fn empty_recently_deleted_counts_a_shared_file_once() {
     s.execute("library.select", &json!({"ids": ids})).unwrap();
     s.execute("photo.delete", &json!({"ids": ids})).unwrap();
     let r = s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
-    assert!(r["deleted"].as_u64().unwrap() > r["filesKept"].as_u64().unwrap(), "{r}");
-    assert_eq!(r["keptPaths"], json!([src.join("a.png")]));
+    assert_eq!(r, json!({"deleted": 2, "filesKept": 1, "keptPaths": [src.join("a.png")]}));
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -4868,6 +4925,7 @@ fn heic_exif_reaches_the_catalog_and_all_metadata() {
     assert_eq!(m.model.as_deref(), Some("Issue sweep camera"));
     assert_eq!(m.capture_time.map(|d| d.to_iso()).as_deref(), Some("2026-10-12T12:34:56"));
     if !lightcraft_codecs::Format::Heif.can_decode() {
+        lightcraft_testkit::skip!(Feature, "HEIF decoding is off in this build");
         return; // importing needs the decoder; `heic_imports_as_a_normal_photo_or_says_why_not` checks the error
     }
     let src = temp_dir("heic-exif");
@@ -4879,6 +4937,28 @@ fn heic_exif_reaches_the_catalog_and_all_metadata() {
     assert_eq!((p.meta.camera.as_str(), p.captured.as_deref()), ("Synthetic Issue sweep camera", Some("2026-10-12T12:34:56")));
     let all = s.execute("photo.allMetadata", &json!({"id": p.id.0})).unwrap();
     assert!(all["exif"].as_array().unwrap().iter().any(|r| r["name"] == "Model" && r["value"] == "Issue sweep camera"), "{all}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A rating set on the camera comes through a HEIF's import as a JPEG's does (#5075). The file's metadata reaches
+/// the import as one XMP packet (`ProbeInfo::xmp`: the XMP item, or one made from an Exif rating), which the import
+/// used to read only for raws and a fixed list of rendered formats; this HEIF carries its rating as Exif `Rating`.
+#[test]
+fn heic_import_preserves_embedded_rating() {
+    use craft_heif::testdata::{Spec, build};
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { rating: Some(4), ..Default::default() });
+    let bytes = build(&Spec { exif: Some(exif), ..Spec::new(96, 64, &|x, y| [(x * 3 % 200) as u16, (y * 5 % 200) as u16, 90]) });
+    assert_eq!(lightcraft_meta::extract(&bytes).rating, Some(4), "the reader finds it");
+    if !lightcraft_codecs::Format::Heif.can_decode() {
+        lightcraft_testkit::skip!(Feature, "HEIF decoding is off in this build");
+        return; // importing needs the decoder; `heic_imports_as_a_normal_photo_or_says_why_not` checks the error
+    }
+    let src = temp_dir("heic-embedded-rating");
+    std::fs::write(src.join("DSC00001.HEIC"), &bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert_eq!(s.catalog.photos().next().unwrap().rating, 4);
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -5639,6 +5719,121 @@ fn review_reload_keeps_an_implicit_copy_when_its_selected_parent_moves() {
 }
 
 #[test]
+fn review_relink_recognizes_an_extensionless_dng() {
+    use lightcraft_catalog::MediaKind;
+    let dir = super::TestDir::new("relink-extensionless-raw");
+    let image = dir.join("old.png");
+    let raw = dir.join("new-source");
+    write_png(&image, 10);
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"id": id.0, "control": "light.exposure", "value": 0.4})).unwrap();
+    let develop = s.catalog.photo(id).unwrap().develop.clone();
+    let wb = crate::cmd::reload::file_probe(&s).unwrap()(&raw.to_string_lossy()).unwrap().as_shot_wb;
+    assert!(wb.is_some());
+    s.execute("photo.relink", &json!({"id": id.0, "path": raw.to_string_lossy()})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.kind, p.format.as_str()), (MediaKind::Raw, "DNG"));
+    assert_eq!(p.as_shot_wb, wb, "the replacement raw supplies its verified As Shot value");
+    assert_eq!(p.develop, develop, "the relink preserves the user's Develop settings");
+}
+
+#[test]
+fn followup_relink_replaces_database_lens_without_changing_develop_settings() {
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("relink-database-lens");
+    let raw = dir.join("sensor.dng");
+    let rendered = dir.join("rendered.png");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    write_png(&rendered, 30);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let lens = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Database, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    assert!(!before.develop.optics.lens_profile);
+    s.execute("photo.relink", &json!({"id": id.0, "path": rendered.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(id).unwrap().clone();
+    assert!(after.embedded_lens.is_none(), "the old database profile does not belong to the replacement image");
+    assert_eq!(after.develop, before.develop, "reading lens facts does not enable a correction");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap(), &before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap(), &after);
+}
+
+#[test]
+fn relink_uses_the_replacement_cameras_white_balance_scale() {
+    use lightcraft_catalog::MediaKind;
+    let dir = super::TestDir::new("relink-camera-wb");
+    let original = dir.join("original.png");
+    let replacement = dir.join("replacement.arw");
+    write_png(&original, 10);
+    std::fs::write(&replacement, []).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(|path| {
+        let mut info = crate::media::ProbeInfo { kind: MediaKind::Raw, format: "ARW".into(), as_shot_wb: Some((4300.0, 7.0)), ..Default::default() };
+        info.meta.camera = "SONY ILCA-99M2".into();
+        if path.ends_with("replacement.arw") {
+            info.meta.lens = "Replacement lens".into();
+            info.meta.lens_make = "Replacement maker".into();
+        }
+        Ok(info)
+    }));
+    s.execute("photo.relink", &json!({"id": id.0, "path": replacement.to_string_lossy()})).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.develops_raw() && !photo.relative_wb());
+    assert_eq!(photo.as_shot_wb, Some((4300.0, 7.0)));
+    assert_eq!(photo.meta.lens, "Replacement lens");
+    assert_eq!(photo.meta.lens_make, "Replacement maker");
+    s.execute("photo.relink", &json!({"id": id.0, "path": original.to_string_lossy()})).unwrap();
+    let meta = &s.catalog.photo(id).unwrap().meta;
+    assert_eq!((meta.lens.as_str(), meta.lens_make.as_str()), ("Replacement lens", "Replacement maker"));
+}
+
+#[test]
+fn relink_keeps_a_missing_white_balance_measurement_only_for_the_same_content() {
+    use lightcraft_catalog::{MediaKind, Op};
+    let dir = super::TestDir::new("relink-missing-wb");
+    let original = dir.join("original.dng");
+    let moved = dir.join("moved.dng");
+    let other = dir.join("other.dng");
+    let raw = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    for path in [&original, &moved, &other] {
+        std::fs::write(path, &raw).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let measured = Some((4300.0, 7.0));
+    s.commit("Set as shot", Op::SetAsShotWb { id, wb: measured }).unwrap();
+    let old = s.catalog.photo(id).unwrap().clone();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path| {
+        let changed = path.ends_with("other.dng");
+        Ok(crate::media::ProbeInfo {
+            kind: MediaKind::Raw,
+            format: "DNG".into(),
+            width: old.width,
+            height: old.height,
+            file_size: old.file_size,
+            content_hash: if changed { Some("replacement-content".into()) } else { old.content_hash.clone() },
+            ..Default::default()
+        })
+    }));
+    s.execute("photo.relink", &json!({"path": moved.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, measured, "identical contents retain their measured fallback");
+    s.execute("photo.relink", &json!({"path": other.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, measured);
+}
+
+#[test]
 fn reload_refreshes_a_copy_created_during_the_probe() {
     use crate::cmd::reload;
     let dir = super::TestDir::new("reload-late-copy");
@@ -5656,4 +5851,41 @@ fn reload_refreshes_a_copy_created_during_the_probe() {
     let out = reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
     assert!(out.reloaded.contains(&copy));
     assert_eq!(s.catalog.photo(copy).unwrap().content_hash, hash);
+}
+
+#[test]
+fn reload_repairs_old_source_classification_without_replacing_edits() {
+    use lightcraft_catalog::{MediaKind, Op};
+    for raw in [false, true] {
+        let dir = super::TestDir::new(&format!("reload-kind-{raw}"));
+        let file = dir.join(if raw { "sensor.dng" } else { "rendered.png" });
+        if raw {
+            std::fs::write(&file, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        } else {
+            write_png(&file, 50);
+        }
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = s.active().unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.75})).unwrap();
+        let correct = s.catalog.photo(id).unwrap().clone();
+        assert!(correct.is_edited());
+        let mut old = (*correct).clone();
+        old.kind = if raw { MediaKind::Image } else { MediaKind::Raw };
+        old.format = if raw { "JPEG" } else { "ORF" }.into();
+        old.preview_checked = old.preview_stamp(&old.preview_only);
+        old.as_shot_wb = Some((4300.0, 7.0));
+        s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(old) }).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([id.0]));
+        let repaired = s.catalog.photo(id).unwrap().clone();
+        assert_eq!((repaired.kind, &repaired.format, &repaired.preview_checked), (correct.kind, &correct.format, &correct.preview_checked));
+        assert_eq!((repaired.develop.clone(), repaired.meta.clone()), (before.develop.clone(), before.meta.clone()));
+        assert_eq!(repaired.as_shot_wb, correct.as_shot_wb);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &before);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &repaired);
+    }
 }
