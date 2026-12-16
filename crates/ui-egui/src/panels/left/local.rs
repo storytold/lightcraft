@@ -117,37 +117,55 @@ pub(super) fn open_key(place: &str, path: &str) -> egui::Id {
     egui::Id::unique(("folder-open", place.to_string(), path.to_string()))
 }
 
-fn known_places(app: &LightcraftApp, ctx: &egui::Context, path: &str) -> Vec<String> {
-    if let Some(places) = ctx.data(|d| d.get_temp::<Vec<String>>(local_places_cache_id())) {
-        return places;
-    }
-    let home = home_folder();
-    let builtin = app
-        .services
-        .local_places
-        .clone()
-        .unwrap_or_else(|| default_places(&home).into_iter().map(|(name, p)| (crate::i18n::tr(name).to_string(), p)).collect());
-    local_places_with_unlisted(builtin, &app.ui.local_roots, Some(path), app.ui.local_browse_root.as_deref(), &app.ui.hidden_locations, &[])
+/// Local's top-level places: those of the last sidebar pass and what was kept, hidden or browsed
+/// since, or the app's configured/saved ones when Local was never drawn.
+fn known_places(app: &LightcraftApp, ctx: &egui::Context) -> Vec<String> {
+    let builtin = match ctx.data(|d| d.get_temp::<Vec<String>>(local_places_cache_id())) {
+        Some(places) => places.into_iter().map(|p| (folder_label(&p), p)).collect(),
+        None => app
+            .services
+            .local_places
+            .clone()
+            .unwrap_or_else(|| default_places(&home_folder()).into_iter().map(|(name, p)| (crate::i18n::tr(name).to_string(), p)).collect()),
+    };
+    let browsing = app.session.browse.as_ref().filter(|_| app.session.source == LibrarySource::Folder).map(|b| b.path.as_str());
+    local_places_with_unlisted(builtin, &app.ui.local_roots, browsing, app.ui.local_browse_root.as_deref(), &app.ui.hidden_locations, &[])
         .places
         .into_iter()
         .map(|(_, p)| p)
         .collect()
 }
 
-/// The most specific top-level Local place whose tree owns `path`, using the last sidebar pass's
-/// places or falling back to the app's configured/saved Local places when called headlessly.
-pub(super) fn owning_place(app: &LightcraftApp, ctx: &egui::Context, path: &str) -> Option<String> {
-    use lightcraft_catalog::query::{folder_key, folder_within};
-    known_places(app, ctx, path).into_iter().filter(|p| folder_within(path, p)).max_by_key(|p| folder_key(p).len())
-}
-
-/// Resolves an explicit `place` parameter for a Local `path`, returning the matching sidebar place
-/// string so overlapping occurrences (e.g. Pictures at top level vs. inside Home) can be addressed.
-pub(super) fn resolve_place(app: &LightcraftApp, ctx: &egui::Context, place: &str, path: &str) -> Result<String, String> {
-    if !lightcraft_catalog::query::folder_within(path, place) {
-        return Err(format!("path `{path}` is not within place `{place}`"));
+/// The (place, path) a Local row for `path` is keyed by: the place as it is listed and the folder
+/// as its listing spells it, however the caller spelled either. `place` picks one occurrence of a
+/// folder that several places hold (e.g. Pictures at top level vs. inside Home); without it, the
+/// most specific place holding `path` is used.
+pub(super) fn row_for(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Option<&str>) -> Result<(String, String), String> {
+    use lightcraft_catalog::query::{folder_key, folder_rest, folder_within};
+    if !SidebarSection::Local.available() {
+        return Err("Local folders are not available here".into());
     }
-    Ok(known_places(app, ctx, path).into_iter().find(|p| same_folder(p, place)).unwrap_or_else(|| place.to_string()))
+    let places = known_places(app, ctx);
+    let place = match place {
+        Some(place) => {
+            if !folder_within(path, place) {
+                return Err(format!("path `{path}` is not within place `{place}`"));
+            }
+            places.into_iter().find(|p| same_folder(p, place)).ok_or_else(|| format!("`{place}` is not a Local place"))?
+        }
+        None => places
+            .into_iter()
+            .filter(|p| folder_within(path, p))
+            .max_by_key(|p| folder_key(p).len())
+            .ok_or_else(|| format!("`{path}` is not in any Local place"))?,
+    };
+    let names = folder_rest(path, &place).ok_or_else(|| format!("path `{path}` is not within place `{place}`"))?;
+    let mut row = place.clone();
+    for name in names {
+        // joined as `list_subfolders` gets them from the directory listing
+        row = std::path::Path::new(&row).join(name).to_string_lossy().into_owned();
+    }
+    Ok((place, row))
 }
 
 /// A folder on disk with a disclosure triangle: click browses it, the triangle lists its
@@ -241,10 +259,11 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     let selected = meta.iter().find(|(_, m)| current.is_some_and(|c| same_folder(c, &m.path))).map(|(key, _)| key.clone());
     let spec = SideSpec::new("local", crate::i18n::tr("Local"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
-    if let Some(key) = out.focused_key.as_deref()
-        && let Some(m) = meta.get(key)
-    {
-        super::set_focused_folder(ui.ctx(), super::FocusedFolder::Local { place: m.place.clone(), path: m.path.clone() });
+    if let Some(key) = out.focused_key.as_deref() {
+        // Browse Folder… and Show hidden locations are rows without subfolders
+        let target =
+            meta.get(key).map_or(super::FocusedFolder::Leaf, |m| super::FocusedFolder::Local { place: m.place.clone(), path: m.path.clone() });
+        super::set_focused_folder(ui.ctx(), target);
     }
     let request = apply_row_events(app, ui, &out, &meta, &now.hidden);
     host_menu(ui, "local", crate::i18n::tr("Local"), out.response.as_ref(), request, |ui, key| {

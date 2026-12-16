@@ -642,6 +642,8 @@ fn folder_branch_shortcuts_live(app: &LightcraftApp, ctx: &egui::Context) -> boo
         && app.recording_shortcut.is_none()
         && !crate::panels::notices::blocks_input(app)
         && !crate::panels::library_problem::blocks_dialog_input(app)
+        // the update prompt keeps `handle` from running, so nobody would read a held chord
+        && !crate::updates_ui::blocks_input(app)
         && !popup_open(app, ctx)
         && !crate::text_field::typing(ctx)
         && !crate::panels::map::locations::row_has_focus(ctx)
@@ -687,14 +689,14 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
             ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }));
         }
     }
-    let mut claimed_branch: Vec<&'static str> = Vec::new();
+    let mut claimed_branch: Vec<(&'static str, Modifiers, Key)> = Vec::new();
     for id in FOLDER_BRANCH_COMMANDS {
         if let Some(sc) = shortcut_of(&app.ui.settings.keymap, id)
             && let Some((m, k)) = parse(sc)
             && let Some(chord) = to_craft_chord(ctx, m, k)
             && craft::ui::runtime::keys::take_claimed(ctx, folder_branch_owner(), chord)
         {
-            claimed_branch.push(id);
+            claimed_branch.push((id, m, k));
         }
     }
     // Space held over a tool ends when the key is up, whoever has the keyboard by then
@@ -707,6 +709,22 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     if !matches!(app.ui.dialog, Some(crate::state::Dialog::Shortcuts)) {
         app.recording_shortcut = None;
+    }
+    // A chord was held on what the last pass knew. If a dialog, popup or field has the keyboard by now, it goes back
+    // into the input as the key press it was (a prompt or the blocking library window drops keys, this one too).
+    if !claimed_branch.is_empty() && !folder_branch_shortcuts_live(app, ctx) {
+        if !crate::panels::notices::blocks_input(app) && !crate::panels::library_problem::blocks_dialog_input(app) {
+            let mac = ctx.os().is_mac();
+            ctx.input_mut(|i| {
+                for (_, m, key) in &claimed_branch {
+                    let mut modifiers = *m;
+                    modifiers.mac_cmd |= m.command && mac;
+                    modifiers.ctrl |= m.command && !mac;
+                    i.events.push(egui::Event::Key { key: *key, physical_key: Some(*key), pressed: true, repeat: false, modifiers });
+                }
+            });
+        }
+        claimed_branch.clear();
     }
     // Dialogs own their keys (including Esc and text editing); background photo actions wait. A
     // quit prompt or settings notice owns every key too: its Foreground dim only blocks the
@@ -722,9 +740,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     {
         return;
     }
-    if !claimed_branch.is_empty() && folder_branch_shortcuts_live(app, ctx) {
-        for id in claimed_branch {
-            let _ = app.run(id, json!({}));
+    if !claimed_branch.is_empty() {
+        for (id, _, _) in claimed_branch {
+            fire_command(app, ctx, id, false);
         }
         return;
     }
@@ -1016,10 +1034,11 @@ fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advanc
     }
 }
 
-/// Whether a key's command that fails says why in a toast: an export that can't start, and the panel
-/// commands a locked workspace refuses.
+/// Whether a key's command that fails says why in a toast: an export that can't start, the panel
+/// commands a locked workspace refuses, and a folder branch with nothing to expand or collapse.
 fn says_refusal(id: &str) -> bool {
     matches!(id, "app.export" | "app.exportPrevious" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels")
+        || FOLDER_BRANCH_COMMANDS.contains(&id)
         || id.starts_with("panel.")
 }
 
