@@ -34,6 +34,8 @@ pub struct Plan {
     /// The marked area, normalized as spots are (oriented, uncropped).
     pub area: Option<[f64; 4]>,
     pub add: bool,
+    /// Pixels per millimeter of film from the file's resolution tag; `None`: the long edge over 36 mm.
+    pub px_per_mm: Option<f32>,
     pub library: u64,
     pub commits: u64,
 }
@@ -84,9 +86,54 @@ pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
         sensitivity,
         area,
         add: bool_or(p, "add", true),
+        px_per_mm: p.get("pxPerMm").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).map(|v| v as f32).or(match &photo.source {
+            lightcraft_catalog::Source::File { path } => tiff_px_per_mm(path),
+            _ => None,
+        }),
         library: s.library_generation(),
         commits: s.commits(),
     })
+}
+
+/// The resolution a TIFF file states (XResolution with its unit), in pixels per millimeter; `None`
+/// for any other file, or one that states nothing sensible (under 100 or over 25600 dpi).
+pub(crate) fn tiff_px_per_mm(path: &str) -> Option<f32> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    let little = match &head[..4] {
+        [0x49, 0x49, 0x2a, 0] => true,
+        [0x4d, 0x4d, 0, 0x2a] => false,
+        _ => return None,
+    };
+    let u16_of = |b: [u8; 2]| if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
+    let u32_of = |b: [u8; 4]| if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+    f.seek(SeekFrom::Start(u64::from(u32_of([head[4], head[5], head[6], head[7]])))).ok()?;
+    let mut n = [0u8; 2];
+    f.read_exact(&mut n).ok()?;
+    let (mut x_res, mut unit) = (None, 2u16);
+    for _ in 0..u16_of(n).min(256) {
+        let mut e = [0u8; 12];
+        f.read_exact(&mut e).ok()?;
+        let (tag, value) = (u16_of([e[0], e[1]]), [e[8], e[9], e[10], e[11]]);
+        match tag {
+            296 => unit = u16_of([value[0], value[1]]),
+            282 => x_res = Some(u64::from(u32_of(value))),
+            _ => {}
+        }
+    }
+    // the rational is stored away from the entry: numerator and denominator
+    f.seek(SeekFrom::Start(x_res?)).ok()?;
+    let mut r = [0u8; 8];
+    f.read_exact(&mut r).ok()?;
+    let value = f64::from(u32_of([r[0], r[1], r[2], r[3]])) / f64::from(u32_of([r[4], r[5], r[6], r[7]]).max(1));
+    let per_inch = match unit {
+        2 => value,
+        3 => value * 2.54,
+        _ => return None,
+    };
+    (100.0..=25600.0).contains(&per_inch).then(|| (per_inch / 25.4) as f32)
 }
 
 /// The inverse of the orientation `o`.
@@ -120,7 +167,12 @@ pub fn run(plan: &Plan, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + 
             ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
         ]
     });
-    let options = film_dust::Options { sensitivity: plan.sensitivity, area, max_findings: MAX_SPOTS };
+    let options = film_dust::Options {
+        sensitivity: plan.sensitivity,
+        area,
+        max_findings: MAX_SPOTS,
+        px_per_mm: plan.px_per_mm.unwrap_or(w.max(h) as f32 / 36.0),
+    };
     let found = film_dust::detect(img, &options, cancel, progress);
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("cancelled".into());
@@ -219,7 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Find Film Defects",
         [],
         None,
-        "{sensitivity?: 0..100 (50; 75 with an area), add?: bool (true), area?: {x0, y0, x1, y1} (normalized, as spots; search only there)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, parallel, duplicate}, capped}",
+        "{sensitivity?: 0..100 (50; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, parallel, duplicate}, capped}",
         has_active,
         |s, p| {
             let c = "spot.findFilmDefects";

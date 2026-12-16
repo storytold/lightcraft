@@ -29,11 +29,21 @@ Sensitivity is 0 to 100 (default 50, 75 for an area). It sets the seed strength 
 units), the least depth (0.12 to 0.04 in the natural log of the transmittance ratio) and the widest edge
 (4 to 8 px of 20 to 80 % rise). Higher finds fainter defects and never fewer. The values were fitted on
 six frames of one 6400 dpi roll of color negatives (pixels of 4 µm) and checked on five others. The
-edge width limit is in scan pixels, so it is tuned to that resolution.
+edge width limit and the scales are in millimeters of film (see Resolution).
+
+## Resolution
+
+Sizes (the detector's scales, the widest hair, the largest speck, the longest hair, the widest edge)
+are stated for a 6400 dpi scan (250 pixels per millimeter of film) and scaled by the scan's pixels
+per millimeter, so a camera scan or a 2400 dpi flatbed gets the same physical thresholds. The scale is
+the TIFF's resolution tag (XResolution with its unit) when the file has one. Otherwise it is the scan's
+long edge over 36 mm, the length of a 35 mm frame: a scan of a medium format frame, or a crop of a
+frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest scale is clamped to
+0.8 px, so very low resolutions (under about 80 px/mm) see only the larger defects.
 
 ## The command
 
-`spot.findFilmDefects {sensitivity?, add?, area?}`
+`spot.findFilmDefects {sensitivity?, add?, area?, pxPerMm?}`
 
 - `area`: `{x0, y0, x1, y1}` (or an array of four) in the coordinates spots use (the oriented, uncropped
   photo, 0 to 1). Only that rectangle is searched.

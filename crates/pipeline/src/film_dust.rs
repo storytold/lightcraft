@@ -76,17 +76,35 @@ pub struct Options {
     pub area: Option<[f64; 4]>,
     /// Most findings returned.
     pub max_findings: usize,
+    /// Pixels per millimeter of film: from the file's resolution, else the long edge over a 36 mm
+    /// frame. Sizes and edge widths are scaled from the 6400 dpi roll they were fitted on.
+    pub px_per_mm: f32,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sensitivity: 50.0, area: None, max_findings: 400 }
+        Options { sensitivity: 50.0, area: None, max_findings: 400, px_per_mm: REFERENCE_PX_PER_MM }
     }
 }
 
-const SIGMAS: [f32; 6] = [1.0, 1.6, 2.6, 4.2, 7.0, 11.0];
+/// Pixels per millimeter of film of the roll the thresholds were fitted on (6400 dpi: 4 µm pixels).
+const REFERENCE_PX_PER_MM: f32 = 250.0;
+/// Scales of the ridge detector in pixels at the reference resolution.
+const BASE_SIGMAS: [f32; 6] = [1.0, 1.6, 2.6, 4.2, 7.0, 11.0];
+
+/// The detector's scales for a scan of `k` times the reference resolution: the same physical sizes,
+/// none finer than a pixel and none within 15 % of its neighbor.
+fn sigmas(k: f32) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    for b in BASE_SIGMAS {
+        let s = (b * k).max(0.8);
+        if out.last().is_none_or(|l| s > l * 1.15) {
+            out.push(s);
+        }
+    }
+    out
+}
 const TILE: usize = 512;
-const MARGIN: usize = 40;
 const BLOCK: usize = 64;
 const EPS: f32 = 1.0 / 8192.0;
 /// Largest candidate (pixels) examined: bigger ones are texture.
@@ -96,16 +114,19 @@ const MAX_CANDIDATE: usize = 20_000;
 /// log of the transmittance ratio) and the widest edge (20 to 80 % rise, in pixels) of a defect.
 /// Fitted on development frames of a 6400 dpi roll (`docs/film-defects.md`).
 struct Thresholds {
+    /// Resolution relative to the reference.
+    k: f32,
     z_hi: f32,
     z_lo: f32,
     depth: f32,
     rise: f32,
 }
 
-fn thresholds(sensitivity: f32) -> Thresholds {
+fn thresholds(sensitivity: f32, px_per_mm: f32) -> Thresholds {
+    let k = if px_per_mm.is_finite() { (px_per_mm / REFERENCE_PX_PER_MM).clamp(0.05, 8.0) } else { 1.0 };
     let s = if sensitivity.is_finite() { sensitivity.clamp(0.0, 100.0) } else { 50.0 };
     let z_hi = 10.5 - 0.05 * s;
-    Thresholds { z_hi, z_lo: 0.55 * z_hi, depth: 0.12 - 0.0008 * s, rise: 4.0 + 0.04 * s }
+    Thresholds { k, z_hi, z_lo: 0.55 * z_hi, depth: 0.12 - 0.0008 * s, rise: ((4.0 + 0.04 * s) * k).max(1.2) }
 }
 
 /// The log planes of a scan, read from the source on demand.
@@ -277,16 +298,17 @@ struct Cand {
     x: i32,
     y: i32,
     z: f32,
-    scale: u8,
+    sigma: f32,
 }
 
 /// Ridge pixels of the tile with core `[x0, x1) × [y0, y1)`.
-fn tile_candidates(scan: &Scan<'_>, core: [usize; 4], z_lo: f32) -> Vec<Cand> {
+fn tile_candidates(scan: &Scan<'_>, core: [usize; 4], z_lo: f32, sigmas: &[f32]) -> Vec<Cand> {
+    let margin = (3.0 * sigmas.iter().cloned().fold(0.0, f32::max)).ceil() as usize + 8;
     let (w, h) = (scan.src.width, scan.src.height);
-    let wx0 = core[0].saturating_sub(MARGIN);
-    let wy0 = core[1].saturating_sub(MARGIN);
-    let wx1 = (core[2] + MARGIN).min(w);
-    let wy1 = (core[3] + MARGIN).min(h);
+    let wx0 = core[0].saturating_sub(margin);
+    let wy0 = core[1].saturating_sub(margin);
+    let wx1 = (core[2] + margin).min(w);
+    let wy1 = (core[3] + margin).min(h);
     let (ww, wh) = (wx1 - wx0, wy1 - wy0);
     let mut plane = Vec::with_capacity(ww * wh);
     for y in 0..wh {
@@ -298,9 +320,9 @@ fn tile_candidates(scan: &Scan<'_>, core: [usize; 4], z_lo: f32) -> Vec<Cand> {
     let mut best_z = vec![f32::NEG_INFINITY; n];
     let mut nx = vec![0.0f32; n];
     let mut ny = vec![0.0f32; n];
-    let mut sc = vec![0u8; n];
+    let mut sc = vec![0.0f32; n];
     let (bw, bh) = (ww.div_ceil(BLOCK), wh.div_ceil(BLOCK));
-    for (si, &sigma) in SIGMAS.iter().enumerate() {
+    for &sigma in sigmas {
         let (g0, g1, g2) = (kernel(sigma, 0), kernel(sigma, 1), kernel(sigma, 2));
         let a0 = conv_x(&plane, ww, wh, &g0);
         let a1 = conv_x(&plane, ww, wh, &g1);
@@ -350,7 +372,7 @@ fn tile_candidates(scan: &Scan<'_>, core: [usize; 4], z_lo: f32) -> Vec<Cand> {
                     best_z[i] = z;
                     nx[i] = ang[i].cos();
                     ny[i] = ang[i].sin();
-                    sc[i] = si as u8;
+                    sc[i] = sigma;
                 }
             }
         }
@@ -372,7 +394,7 @@ fn tile_candidates(scan: &Scan<'_>, core: [usize; 4], z_lo: f32) -> Vec<Cand> {
             if z < at(fx + nx[i], fy + ny[i]) || z < at(fx - nx[i], fy - ny[i]) {
                 continue;
             }
-            out.push(Cand { x: x as i32, y: y as i32, z, scale: sc[i] });
+            out.push(Cand { x: x as i32, y: y as i32, z, sigma: sc[i] });
         }
     }
     out
@@ -422,7 +444,7 @@ fn median_of(v: &mut [f32]) -> f32 {
 }
 
 /// Evidence along a polyline: flanks at `d` pixels on both sides.
-fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32) -> Option<Evidence> {
+fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32, k: f32) -> Option<Evidence> {
     if path.len() < 2 {
         return None;
     }
@@ -431,9 +453,9 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32) -> Option<Evide
     let mut flat = Vec::new();
     let mut glow = Vec::new();
     let mut ch: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let k = 3usize;
+    let nb = 3usize;
     for i in 0..path.len() {
-        let (a, b) = (path[i.saturating_sub(k)], path[(i + k).min(path.len() - 1)]);
+        let (a, b) = (path[i.saturating_sub(nb)], path[(i + nb).min(path.len() - 1)]);
         let (tx, ty) = (b.0 - a.0, b.1 - a.1);
         let tl = tx.hypot(ty);
         if tl < 1e-3 {
@@ -447,7 +469,7 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32) -> Option<Evide
         let mut fr = [0.0f32; 3];
         let mut fl2 = [0.0f32; 3];
         let mut fr2 = [0.0f32; 3];
-        let offs = [-2.0f32, 0.0, 2.0];
+        let offs = [-2.0f32 * k, 0.0, 2.0 * k];
         for t in offs {
             let q = (p.0 + tx * t, p.1 + ty * t);
             let cc = scan.lc(q.0, q.1);
@@ -496,8 +518,8 @@ fn channels_neutral(scan: &Scan<'_>, e: &Evidence) -> bool {
 }
 
 /// Evidence of a compact defect at `c` with radius `r0`.
-fn speck_evidence(scan: &Scan<'_>, c: (f32, f32), r0: f32) -> Evidence {
-    let rho = 1.6 * r0 + 2.5;
+fn speck_evidence(scan: &Scan<'_>, c: (f32, f32), r0: f32, k: f32) -> Evidence {
+    let rho = 1.6 * r0 + 2.5 * k;
     let mut sectors = [[0.0f32; 3]; 8];
     for (j, s) in sectors.iter_mut().enumerate() {
         for q in 0..3 {
@@ -651,8 +673,8 @@ fn profile_metrics(p: &[f32], step: f32) -> (f32, f32) {
 }
 
 /// Median width and rise of a stroke from the profiles across it.
-fn stroke_width(scan: &Scan<'_>, path: &[(f32, f32)], sigma: f32) -> (f32, f32) {
-    let reach = (3.5 * sigma).max(8.0);
+fn stroke_width(scan: &Scan<'_>, path: &[(f32, f32)], sigma: f32, k: f32) -> (f32, f32) {
+    let reach = (3.5 * sigma).max(8.0 * k.max(0.4));
     let step = reach / 16.0;
     let (mut ws, mut rs) = (Vec::new(), Vec::new());
     for i in (0..path.len()).step_by(3) {
@@ -676,8 +698,8 @@ fn stroke_width(scan: &Scan<'_>, path: &[(f32, f32)], sigma: f32) -> (f32, f32) 
 }
 
 /// Width and rise of a compact defect from profiles through its center in four directions.
-fn speck_profile(scan: &Scan<'_>, c: (f32, f32), r0: f32) -> (f32, f32) {
-    let reach = 1.6 * r0 + 6.0;
+fn speck_profile(scan: &Scan<'_>, c: (f32, f32), r0: f32, k: f32) -> (f32, f32) {
+    let reach = 1.6 * r0 + 6.0 * k;
     let step = reach / 16.0;
     let (mut ws, mut rs) = (Vec::new(), Vec::new());
     for d in 0..4 {
@@ -739,31 +761,31 @@ fn darkest_near(scan: &Scan<'_>, c: (f32, f32), reach: f32) -> (f32, f32) {
 }
 
 fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result<Finding, Reject> {
-    let (z_hi, d_min) = (th.z_hi, th.depth);
+    let (z_hi, d_min, k) = (th.z_hi, th.depth, th.k);
     let n = comp.len();
     let zmax = comp.iter().map(|c| c.z).fold(0.0, f32::max);
-    let mut sg: Vec<f32> = comp.iter().map(|c| SIGMAS[c.scale as usize]).collect();
+    let mut sg: Vec<f32> = comp.iter().map(|c| c.sigma).collect();
     let sigma = median(&mut sg);
     let path = longest_path(comp);
     let len = path_len(&path);
     let sf = scan.noise * 0.6;
-    let (w_prof, rise_s) = if path.len() >= 2 { stroke_width(scan, &resample(&path, 2.0), sigma) } else { (0.0, 0.0) };
+    let (w_prof, rise_s) = if path.len() >= 2 { stroke_width(scan, &resample(&path, (2.0 * k).max(1.0)), sigma, k) } else { (0.0, 0.0) };
     let (x0, x1) = (comp.iter().map(|c| c.x).min().unwrap_or(0), comp.iter().map(|c| c.x).max().unwrap_or(0));
     let (y0, y1) = (comp.iter().map(|c| c.y).min().unwrap_or(0), comp.iter().map(|c| c.y).max().unwrap_or(0));
     let extent = ((x1 - x0).max(y1 - y0) + 1) as f32;
-    if extent <= (2.0 * sigma + 4.0).max(2.0 * w_prof) {
+    if extent <= (2.0 * sigma + 4.0 * k).max(2.0 * w_prof) {
         // speck
         let c = (comp.iter().map(|c| c.x as f32 + 0.5).sum::<f32>() / n as f32, comp.iter().map(|c| c.y as f32 + 0.5).sum::<f32>() / n as f32);
         let c = darkest_near(scan, c, 0.7 * sigma + 2.0);
         // the radius and the evidence depend on each other: start small, measure, repeat
         let mut r0 = 0.7 * sigma + 1.0;
-        let mut e = speck_evidence(scan, c, r0);
+        let mut e = speck_evidence(scan, c, r0, k);
         for _ in 0..4 {
             // (a blob's radius is about 1.4 times the scale it is strongest at: the cap keeps grain from growing it)
-            r0 = half_depth_radius(scan, c, 1.6 * r0 + 2.5, e.depth).min(2.2 * sigma + 2.0);
-            e = speck_evidence(scan, c, r0);
+            r0 = half_depth_radius(scan, c, 1.6 * r0 + 2.5 * k, e.depth).min(2.2 * sigma + 2.0);
+            e = speck_evidence(scan, c, r0, k);
         }
-        let (_, rise) = speck_profile(scan, c, r0);
+        let (_, rise) = speck_profile(scan, c, r0, k);
         if e.depth < d_min {
             return Err(Reject::Weak);
         }
@@ -781,14 +803,14 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result
             return Err(Reject::Glow);
         }
         let r_def = r0;
-        if 2.0 * r_def > (0.012 * long).max(16.0) {
+        if 2.0 * r_def > (0.4 * th.k * REFERENCE_PX_PER_MM).max(16.0 * k) {
             return Err(Reject::Shape);
         }
         return Ok(Finding { kind: Kind::Speck, points: vec![c], radius: r_def, strength: (zmax / z_hi).min(e.depth / d_min) });
     }
     // stroke
     let w = w_prof;
-    if w > (0.004 * long).max(12.0) {
+    if w > 0.15 * k * REFERENCE_PX_PER_MM {
         return Err(Reject::Shape);
     }
     // ridge pixels per pixel of length: about 1 to 2 for a line, more where it branches or is texture
@@ -799,11 +821,11 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result
     }
     let straight = chord / len.max(1e-3);
     let scratch = straight >= 0.97 && len >= 0.02 * long;
-    if !scratch && len > (0.3 * long).max(250.0) {
+    if !scratch && len > 8.0 * REFERENCE_PX_PER_MM * k {
         return Err(Reject::Shape);
     }
     // corners and curl
-    let step = (3.0 * w).max(6.0);
+    let step = (3.0 * w).max(6.0 * k);
     let rough = resample(&path, step);
     // (the ridge pixels jitter by a pixel: average neighbors before measuring angles)
     let coarse: Vec<(f32, f32)> = (0..rough.len())
@@ -832,8 +854,8 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result
     if total > 400f32.to_radians() {
         return Err(Reject::Shape);
     }
-    let pts = resample(&path, 2.0);
-    let e = stroke_evidence(scan, &pts, w + 2.0).ok_or(Reject::Shape)?;
+    let pts = resample(&path, (2.0 * k).max(1.0));
+    let e = stroke_evidence(scan, &pts, w + 2.0 * k, k).ok_or(Reject::Shape)?;
     // strokes are where scene structure (wires, edges, text) gets in: they need more depth
     if e.depth < 1.5 * d_min {
         return Err(Reject::Weak);
@@ -862,7 +884,8 @@ pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn
         return Found::default();
     }
     let scan = Scan::measure(src);
-    let th = thresholds(opts.sensitivity);
+    let th = thresholds(opts.sensitivity, opts.px_per_mm);
+    let sigma_set = sigmas(th.k);
     let z_lo = th.z_lo;
     let clampi = |v: f64, hi: usize| if v.is_finite() { v.round().clamp(0.0, hi as f64) as usize } else { 0 };
     let (ax0, ay0, ax1, ay1) = match opts.area {
@@ -886,7 +909,7 @@ pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn
             if cancel.load(Ordering::Relaxed) {
                 return Vec::new();
             }
-            let c = tile_candidates(&scan, *t, z_lo);
+            let c = tile_candidates(&scan, *t, z_lo, &sigma_set);
             progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
             c
         })
@@ -1436,6 +1459,55 @@ mod tests {
             let at = turned.data.iter().position(|p| p[0] == 1.0).expect("the pixel is kept");
             let (x, y) = to_oriented(o, w, h, (sx as f64 + 0.5, sy as f64 + 0.5));
             assert_eq!((x, y), ((at % turned.width) as f64 + 0.5, (at / turned.width) as f64 + 0.5), "{o:?}");
+        }
+    }
+
+    /// A defect of the same physical size is found at half the resolution (a camera scan or a
+    /// 3200 dpi flatbed) once the scan says how many pixels a millimeter is.
+    #[test]
+    fn the_same_defect_is_found_at_half_the_resolution() {
+        let hi = {
+            // twice the size: 640 × 480, the grain correlated over two pixels
+            let mut rng = Rng(21);
+            let noise: Vec<[f32; 3]> = (0..(W + 1) * (H + 1)).map(|_| [rng.normal(), rng.normal(), rng.normal()]).collect();
+            let mut img = Rgb32f::from_fn(2 * W, 2 * H, |x, y| {
+                let at = |dx: usize, dy: usize| noise[(y / 2 + dy) * (W + 1) + x / 2 + dx];
+                let base = 0.30 + 0.25 * (y as f32 / (2 * H) as f32);
+                std::array::from_fn(|c| base * [1.0, 0.8, 0.55][c] * (0.03 * (at(0, 0)[c] + at(1, 0)[c] + at(0, 1)[c] + at(1, 1)[c]) * 0.5).exp())
+            });
+            let paint_hi = |img: &mut Rgb32f, cov: &dyn Fn(f32, f32) -> f32, depth: f32| {
+                for y in 0..2 * H {
+                    for x in 0..2 * W {
+                        let c = cov(x as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0);
+                        for v in img.data[y * 2 * W + x].iter_mut() {
+                            *v *= (-depth * c).exp();
+                        }
+                    }
+                }
+            };
+            paint_hi(&mut img, &|x, y| 9.0 + 0.5 - (x - 200.0).hypot(y - 160.0), 0.6);
+            let hair: Vec<(f32, f32)> = (0..=30).map(|i| (300.0 + 8.0 * i as f32, 300.0 + 40.0 * (i as f32 * 0.1).sin())).collect();
+            paint_hi(&mut img, &|x, y| 2.6 + 0.5 - dist_to(&hair, x, y), 0.45);
+            img
+        };
+        let lo = Rgb32f::from_fn(W, H, |x, y| {
+            let p = |dx: usize, dy: usize| hi.data[(2 * y + dy) * 2 * W + 2 * x + dx];
+            std::array::from_fn(|c| 0.25 * (p(0, 0)[c] + p(1, 0)[c] + p(0, 1)[c] + p(1, 1)[c]))
+        });
+        let at = |img: &Rgb32f, px_per_mm: f32| detect(img, &Options { px_per_mm, ..Default::default() }, &AtomicBool::new(false), &|_, _| {});
+        for (found, name) in [(at(&hi, 250.0), "full"), (at(&lo, 125.0), "half")] {
+            let scale = if name == "full" { 1.0 } else { 0.5 };
+            assert!(
+                found
+                    .findings
+                    .iter()
+                    .any(|f| f.kind == Kind::Speck && (f.points[0].0 - 200.0 * scale).hypot(f.points[0].1 - 160.0 * scale) < 12.0 * scale),
+                "{name}: the speck: {found:?}"
+            );
+            assert!(
+                found.findings.iter().any(|f| f.kind != Kind::Speck && (f.points[0].1 - 300.0 * scale).abs() < 60.0 * scale),
+                "{name}: the hair: {found:?}"
+            );
         }
     }
 }
