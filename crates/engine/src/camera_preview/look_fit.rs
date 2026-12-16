@@ -85,6 +85,15 @@ pub(super) fn with_profile_colour(
 /// the render's highlight reconstruction.
 pub(super) const SENSOR_CLIP: f32 = 0.99;
 
+/// [`SENSOR_CLIP`] relative to the white level the file states, for `raw`'s normalised samples. A CR3 whose white level
+/// the decoder raised to where the sensor saturates ([`lightcraft_raw::ColorData::white_extension_ev`]) fits its look
+/// without the samples the camera clipped, as before the raise: counted as valid pairs, a heavily clipped frame's
+/// hundreds of highlight pixels shifted its fitted tone, and with it every tone under the old white level (#2053).
+pub(super) fn sensor_clip(raw: &RawImage) -> f32 {
+    let ev = raw.color.white_extension_ev;
+    if ev.is_finite() && ev > 0.0 { SENSOR_CLIP * (-ev).exp2() as f32 } else { SENSOR_CLIP }
+}
+
 /// [`fit_look_with`] for a photo without Sony's DRO.
 #[cfg(test)]
 pub(super) fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], colour: Option<(Mat3, Option<HsvTable>)>) -> Option<CameraLook> {
@@ -156,10 +165,10 @@ pub(super) fn without_clipped(sensor: &Rgb32f, clipped: &[bool]) -> Option<Rgb32
     Some(out)
 }
 
-/// 1 where any channel of a camera-RGB pixel is at or above [`SENSOR_CLIP`], else 0.
-pub(super) fn clip_mask(camera: &Rgb32f) -> Rgb32f {
+/// 1 where any channel of a camera-RGB pixel is at or above `clip` ([`sensor_clip`]), else 0.
+pub(super) fn clip_mask(camera: &Rgb32f, clip: f32) -> Rgb32f {
     let mut mask = camera.clone();
-    mask.map_in_place(|p| if p.iter().any(|v| *v >= SENSOR_CLIP) { [1.0; 3] } else { [0.0; 3] });
+    mask.map_in_place(|p| if p.iter().any(|v| *v >= clip) { [1.0; 3] } else { [0.0; 3] });
     mask
 }
 
