@@ -3,7 +3,7 @@ use super::{
     pos2, section_header, vec2,
 };
 use crate::state::InteractionOwner;
-use crate::widgets::slider_salted;
+use crate::widgets::slider_on;
 
 /// Commit a slider interaction: begin → live updates → end, so a drag is one undo step, and a typed value, a key
 /// step or a reset (which begin and stop at once) is one too. An abandoned drag cancels the interaction it began,
@@ -78,7 +78,7 @@ pub(crate) fn control_override(
     // a typed draft or a gesture belongs to the photo it began on
     let out = match label_override {
         Some(short) => crate::widgets::slider_short(ui, spec, v, enabled, short, egui::Id::unique(app.session.active())),
-        None => slider_salted(ui, spec, v, enabled, None, egui::Id::unique(app.session.active())),
+        None => slider_on(ui, spec, v, enabled, None, egui::Id::unique(app.session.active()), app.ui.settings.temp_scale),
     };
     apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
 }
@@ -453,7 +453,7 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
             }
             let response = QuickArrow {
                 common: Common::new(),
-                focus: crate::theme::Tokens::get(ui.ctx()).accent,
+                focus: crate::theme::Tokens::get(ui.ctx()).focus,
                 ink,
                 widgets,
                 padding,
@@ -566,7 +566,7 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
     let reset_on_last = used + GAP + crate::widgets::text_button_size(ui, "Reset") <= avail;
     let reset = |ui: &mut egui::Ui, clicks: &mut HeaderClicks| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            clicks.reset = crate::widgets::text_button(ui, "reset", crate::i18n::tr("Reset"), false).on_hover_text(reset_tip).clicked();
+            clicks.reset = crate::widgets::text_button_quiet(ui, "reset", crate::i18n::tr("Reset"), false).on_hover_text(reset_tip).clicked();
         });
     };
     let last = rows.len() - 1;

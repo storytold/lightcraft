@@ -4,6 +4,20 @@
 //! answers hover, press and the keyboard the same way, and its text always reads at WCAG AA on
 //! its fill.
 //!
+//! # Which kind goes where
+//!
+//! - Primary: one per place, the step to take.
+//! - Secondary: an action that needs weight: one of a group of peers inside a panel (the Edit
+//!   panel's Auto, B&W, HDR), or one standing alone among text, where without a fill it would
+//!   read as a label.
+//! - Ghost: what sits beside the thing it acts on: toolbar actions, a panel or section header's
+//!   actions (Reset, Clear, browse and options buttons), a banner's action. A banner filled with
+//!   a strong colour keeps Secondary.
+//! - Danger: the removal being asked for.
+//!
+//! The dense `text_button` follows the same rule (`text_button` is its Secondary,
+//! `text_button_quiet` its Ghost), and so do framework buttons (`Variant::GHOST`).
+//!
 //! ```ignore
 //! if Button::new("Import Photos…").primary().widget("button:emptyImportPhotos").show(ui).clicked() { … }
 //! Button::icon_only(Icon::Trash, "Delete mask").ghost().small().show(ui);
@@ -29,12 +43,13 @@ pub enum Kind {
     /// The step to take: filled with the accent. One per place (a dialog's confirm, the welcome's
     /// Import Photos…).
     Primary,
-    /// Any other action: a neutral fill with a border.
+    /// Any other action: a neutral fill, raised off its panel, with no border.
     #[default]
     Secondary,
     /// A step that removes or erases something, when it is the one being asked for: filled red.
     Danger,
-    /// A quiet action among content (a toolbar, a banner's Hide): no fill until hovered.
+    /// A quiet action beside what it acts on (a toolbar, a header's Reset, a banner's Hide): no
+    /// fill until hovered.
     Ghost,
 }
 
@@ -148,17 +163,17 @@ fn fill_for_white(fill: Color32) -> Color32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Palette {
     accent: Color32,
+    focus: Color32,
     reject: Color32,
     button: Color32,
     hover: Color32,
     pressed: Color32,
-    border: Color32,
     text: Color32,
 }
 
 impl From<&Tokens> for Palette {
     fn from(t: &Tokens) -> Self {
-        Self { accent: t.accent, reject: t.reject, button: t.button, hover: t.hover, pressed: t.pressed, border: t.button_border, text: t.text }
+        Self { accent: t.accent, focus: t.focus, reject: t.reject, button: t.button, hover: t.hover, pressed: t.pressed, text: t.text }
     }
 }
 
@@ -187,7 +202,7 @@ fn look_in(p: &Palette, kind: Kind, state: State) -> Look {
                 State::Hovered => p.hover,
                 State::Pressed => p.pressed,
             }),
-            border: Some(p.border),
+            border: None,
             content: p.text,
         },
         Kind::Ghost => Look {
@@ -276,7 +291,7 @@ impl Component for FaceButton {
         FaceStyle {
             surface: craft::ui::style::SurfaceLook::new(surface_fill).radius(CornerRadius::same(key.size.radius() as u8)).border(border, 1.0),
             // inside the control, so a narrow panel's clipping never hides the keyboard focus ring
-            focus: FocusLook::new(Stroke::new(2.0, key.palette.accent), -2.0),
+            focus: FocusLook::new(Stroke::new(2.0, key.palette.focus), -2.0),
             metrics: Metrics::new(),
             content,
         }
