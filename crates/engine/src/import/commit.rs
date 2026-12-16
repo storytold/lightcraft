@@ -381,6 +381,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 let ReadyFile { path, stored, info, sidecar, placed: pl, backup, written: _, auto_read, scan } = *r;
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
+                let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
@@ -433,7 +434,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 // Where the white balance came from: an Auto a preset brought carries the numbers of the photo the preset
                 // was saved from, and is this photo's Auto only once worked out on its pixels (below). A sidecar's
                 // (read after the default preset) and the recipe's are the photo's own.
-                let mut preset_auto = PresetAutos::after_defaults(s, &p, sidecar_wb);
+                let mut preset_auto = PresetAutos::after_defaults(s, &p, sidecar_wb, sidecar_auto);
                 if let Some(preset) = &opts.preset {
                     let d = std::sync::Arc::new(crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p)));
                     preset_auto.after_preset(preset, &d);
@@ -512,14 +513,17 @@ struct PresetAutos {
 
 impl PresetAutos {
     /// After the default preset and the sidecar: `p` has the import look the default preset gave, then the sidecar's
-    /// settings (`sidecar_wb`: it states a white balance of its own).
-    fn after_defaults(s: &Session, p: &Photo, sidecar_wb: bool) -> Self {
+    /// settings (`sidecar_wb`: it states a white balance of its own; `sidecar_auto`: it selects Auto without numbers).
+    fn after_defaults(s: &Session, p: &Photo, sidecar_wb: bool, sidecar_auto: bool) -> Self {
         let mut autos = PresetAutos::default();
         let default_auto =
             crate::import::defaults::default_preset_of(s, &p.meta.camera, p.develops_raw()).is_some_and(crate::presets::preset_brings_auto_wb);
         if default_auto && p.import_look.as_ref().is_some_and(|l| l.wb.mode == lightcraft_develop::WbMode::Auto) {
             autos.look = true;
             autos.develop = !sidecar_wb && p.develop.wb.mode == lightcraft_develop::WbMode::Auto;
+        }
+        if sidecar_auto && p.develop.wb.mode == lightcraft_develop::WbMode::Auto {
+            autos.develop = true;
         }
         autos
     }

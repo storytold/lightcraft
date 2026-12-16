@@ -6696,3 +6696,53 @@ fn the_import_look_of_a_converted_import_gets_the_auto_of_its_own_unconverted_po
     assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "not the converted positive's Auto");
     let _ = std::fs::remove_dir_all(src);
 }
+
+/// A sidecar that selects Auto white balance without numbers (`crs:WhiteBalance="Auto"`) is given the photo's own Auto
+/// at import, also when no preset and no default asks for Auto.
+#[test]
+fn a_sidecar_that_selects_auto_without_numbers_gets_the_photos_own_auto() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-sidecar-bare-auto");
+    write_png(&src.join("one.png"), 40);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:WhiteBalance="Auto" crs:Contrast2012="+5"/>
+      </rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("one.xmp"), xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    let p = import_with_opts(&mut s, &src, "one.png", ImportOptions::default());
+    assert_eq!(p.develop.wb.mode, lightcraft_develop::WbMode::Auto);
+    assert_eq!(p.develop.light.contrast, 5.0, "the sidecar was read");
+    let own = own_auto_of(&mut s, p.id);
+    assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own.temp, own.tint), "stored {:?}, own {:?}", p.develop.wb, own);
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// The import look of a default Auto preset and the settings an import's own Auto preset gives may develop with different
+/// camera profiles: each is given the Auto of a read made with its own profile, not left on the preset's numbers.
+#[test]
+fn the_look_and_the_settings_on_different_camera_profiles_each_get_their_own_auto() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-two-profiles");
+    write_png(&src.join("one.png"), 40);
+    let with_profile = |id: &str, profile: &str, temp: f64| lightcraft_develop::Preset {
+        id: id.into(),
+        name: id.into(),
+        settings: json!({"wb": {"mode": "auto", "temp": temp, "tint": 40.0, "scale": "kelvin"}, "profile": {"id": profile}}),
+        ..auto_foreign_preset()
+    };
+    let (default, own) = (with_profile("user.1.default", "dcp:a", 3000.0), with_profile("user.2.own", "dcp:b", 2500.0));
+    let mut s = Session::new().with_fs();
+    for (id, fingerprint) in [("dcp:a", 1), ("dcp:b", 2)] {
+        let profile =
+            std::sync::Arc::new(lightcraft_raw::dcp::DcpProfile { name: String::new(), camera_model: String::new(), color: Default::default() });
+        s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile, fingerprint });
+    }
+    s.presets.extend([default.clone(), own.clone()]);
+    s.import_defaults.other_preset = Some(default.id.clone());
+    let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(own), ..Default::default() });
+    assert_eq!((p.develop.profile.id.as_str(), p.import_look.as_ref().map(|l| l.profile.id.as_str())), ("dcp:b", Some("dcp:a")));
+    let look = p.import_look.as_ref().unwrap().wb;
+    assert_ne!((look.temp, look.tint), (3000.0, 40.0), "the look keeps the default preset's numbers");
+    assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, 40.0), "the settings keep the import preset's numbers");
+    let _ = std::fs::remove_dir_all(src);
+}

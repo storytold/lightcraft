@@ -809,7 +809,7 @@ fn an_auto_preset_with_a_camera_profile_gets_the_auto_of_the_profiles_pixels() {
 }
 
 /// The import look (a default preset's) may name another camera profile than the photo's settings do: it is measured
-/// only on a read made with its own profile, otherwise it keeps the preset's numbers.
+/// on a read made with its own profile, not on the settings' read and not left on the preset's numbers.
 #[test]
 fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
     let dir = temp_dir("auto-look-profile");
@@ -820,6 +820,6 @@ fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
     assert_eq!(p.develop.profile.id, "lc.vivid");
     let look = p.import_look.as_ref().expect("the default preset's look");
     assert_eq!(look.profile.id, dcp_id);
-    assert_eq!((look.wb.temp, look.wb.tint), (3000.0, 40.0), "the look's profile was not the read's: the preset's numbers stay");
+    assert_ne!((look.wb.temp, look.wb.tint), (3000.0, 40.0), "the look's own Auto, read with its profile");
     assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, -10.0), "the settings' own Auto");
 }
