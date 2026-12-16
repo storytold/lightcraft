@@ -349,6 +349,7 @@ pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result
         return std::fs::rename(&tmp, dst).map_err(|e| {
             if let Err(undo) = std::fs::rename(&tmp, src) {
                 log::warn!("could not move {} back to {}: {undo}", tmp.display(), src.display());
+                return format!("{from} → {to}: {e} (the folder is left at {}: {undo})", tmp.display());
             }
             format!("{from} → {to}: {e}")
         });
