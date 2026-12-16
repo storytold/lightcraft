@@ -238,12 +238,22 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, jpegOnly?: bool (JPEG images only), merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
+            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?: image|raw|video|null (replaces a previous JPEG choice), jpegOnly?: bool (true alone replaces the previous kind, incompatible with raw or video), merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
                 let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
                 lightcraft_develop::presets::deep_merge(&mut v, p);
                 let mut f = crate::cmd::filters::command_filter("library.filter", v)?;
+                // The kind picker and automation share one choice. Leave both
+                // fields alone when updating unrelated filters such as rating.
+                match (p.get("kind"), p.get("jpegOnly")) {
+                    (Some(_), None) => f.jpeg_only = false,
+                    (None, Some(_)) if f.jpeg_only => f.kind = None,
+                    (Some(_), Some(_)) if f.jpeg_only && f.kind.is_some_and(|k| k != lightcraft_catalog::MediaKind::Image) => {
+                        return Err(bad("library.filter", "JPEG photos cannot be raw files or videos"));
+                    }
+                    _ => {}
+                }
                 // a blank folder is no folder: no hidden "filters active" state
                 f.library_folder = f.library_folder.filter(|d| !d.trim().is_empty());
                 if f.library_folder.is_some() && s.source == LibrarySource::LibraryFolder {

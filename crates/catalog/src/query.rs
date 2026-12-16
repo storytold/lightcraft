@@ -453,6 +453,11 @@ impl Filter {
         out
     }
 
+    /// Both the filter picker and the smart album editor can test for absent metadata.
+    pub fn tests_missing_metadata(&self) -> bool {
+        self.missing.is_some() || self.rule_set.as_ref().is_some_and(|r| r.reads("missing"))
+    }
+
     /// Whether matches depend on the clock (only "in the last…" rules do).
     pub fn depends_on_now(&self) -> bool {
         self.rule_set.as_ref().is_some_and(crate::RuleSet::depends_on_now)

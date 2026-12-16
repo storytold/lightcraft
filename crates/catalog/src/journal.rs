@@ -75,7 +75,7 @@
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
-//! | 20 | smart albums with missing metadata | `Filter.missing` |
+//! | 20 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
 //! | 21 | smart albums with JPEG photos only | `Filter.jpeg_only` |
 //!
 //! Rules:
@@ -1043,11 +1043,13 @@ impl Journal {
             match op {
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if behind < SOURCE_FACTS_FORMAT_VERSION => return true,
                 Op::AddPhoto { photo } if photo.source_relative_wb.is_some() && behind < SOURCE_FACTS_FORMAT_VERSION => return true,
-                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| f.missing.is_some()) && behind < MISSING_FILTER_FORMAT_VERSION => {
+                Op::AddAlbum { album }
+                    if behind < MISSING_FILTER_FORMAT_VERSION && album.smart.as_deref().is_some_and(crate::Filter::tests_missing_metadata) =>
+                {
                     return true;
                 }
                 Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| f.jpeg_only) && behind < JPEG_FILTER_FORMAT_VERSION => return true,
-                Op::SetAlbumRules { rules, .. } if rules.missing.is_some() && behind < MISSING_FILTER_FORMAT_VERSION => return true,
+                Op::SetAlbumRules { rules, .. } if behind < MISSING_FILTER_FORMAT_VERSION && rules.tests_missing_metadata() => return true,
                 Op::SetAlbumRules { rules, .. } if rules.jpeg_only && behind < JPEG_FILTER_FORMAT_VERSION => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
