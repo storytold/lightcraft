@@ -50,8 +50,8 @@
 //! no header of its own, and is appended to under a snapshot of this build's format. (Except
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
-//! except ops that older builds cannot replay safely, such as source facts or new smart album filters. These are refused
-//! until a snapshot of this build's format is written.)
+//! except ops that older builds cannot replay safely, such as source facts, new smart album filters
+//! or folder exclusions. These are refused until a snapshot of this build's format is written.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -74,9 +74,10 @@
 //! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
-//! | 19 | smart albums with missing metadata | `Filter.missing` |
-//! | 20 | smart albums with JPEG photos only | `Filter.jpeg_only` |
-//! | 21 | excluded subfolders on a synchronization root | `FolderRecord.sync_exclusions` |
+//! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
+//! | 20 | smart albums with missing metadata | `Filter.missing` |
+//! | 21 | smart albums with JPEG photos only | `Filter.jpeg_only` |
+//! | 22 | excluded subfolders on a synchronization root | `FolderRecord.sync_exclusions` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -130,9 +131,17 @@ pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
+/// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
+const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
+/// The format that records `Filter.missing` on smart albums.
+const MISSING_METADATA_FORMAT_VERSION: u32 = 20;
+/// The format that records `Filter.jpeg_only` on smart albums.
+const JPEG_ONLY_FORMAT_VERSION: u32 = 21;
+/// The format that records `FolderRecord.sync_exclusions`.
+const SYNC_EXCLUSIONS_FORMAT_VERSION: u32 = 22;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -1029,17 +1038,28 @@ impl Journal {
     /// Older readers would lose source facts, smart album constraints or folder exclusions.
     /// Wait for a current snapshot before writing these changes to the log.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
-        if self.behind.is_none() {
-            return false;
-        }
+        let Some(behind) = self.behind else { return false };
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
-                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } => return true,
-                Op::AddPhoto { photo } if photo.source_relative_wb.is_some() => return true,
-                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| f.missing.is_some() || f.jpeg_only) => return true,
-                Op::SetAlbumRules { rules, .. } if rules.missing.is_some() || rules.jpeg_only => return true,
-                Op::SetFolderRecord { record: Some(record), .. } if !record.sync_exclusions.is_empty() => return true,
+                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if behind < SOURCE_FACTS_FORMAT_VERSION => return true,
+                Op::AddPhoto { photo } if photo.source_relative_wb.is_some() && behind < SOURCE_FACTS_FORMAT_VERSION => return true,
+                Op::AddAlbum { album }
+                    if album.smart.as_deref().is_some_and(|f| {
+                        (f.missing.is_some() && behind < MISSING_METADATA_FORMAT_VERSION) || (f.jpeg_only && behind < JPEG_ONLY_FORMAT_VERSION)
+                    }) =>
+                {
+                    return true;
+                }
+                Op::SetAlbumRules { rules, .. }
+                    if (rules.missing.is_some() && behind < MISSING_METADATA_FORMAT_VERSION)
+                        || (rules.jpeg_only && behind < JPEG_ONLY_FORMAT_VERSION) =>
+                {
+                    return true;
+                }
+                Op::SetFolderRecord { record: Some(record), .. } if !record.sync_exclusions.is_empty() && behind < SYNC_EXCLUSIONS_FORMAT_VERSION => {
+                    return true;
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }

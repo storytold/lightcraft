@@ -8,7 +8,7 @@ use std::ops::Deref;
 use craft::behavior::{Metrics, PressPhase, Sense};
 use craft::ui::contract::{Common, Component, Cx, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _};
 use craft::ui::style::{ComponentStyle, Flags, FocusLook, StyleCx};
-use egui::{Color32, Rect, Response, Shape, Stroke, Ui};
+use egui::{Color32, Pos2, Rect, Response, Shape, Stroke, Ui};
 
 use crate::theme::Tokens;
 
@@ -102,6 +102,10 @@ impl Component for MaskHit {
             by_key: cx.activation().is_some_and(|activation| activation.by_key),
             // egui's drag_stopped is only set while the press is still down, so the pass of the release is read from the press itself
             drag_ended: matches!(phase, PressPhase::Release { click: false, .. } | PressPhase::Cancel { .. }),
+            drag_pos: match phase {
+                PressPhase::DragStart { pos, .. } | PressPhase::Drag { pos, .. } | PressPhase::Release { pos, click: false, .. } => Some(pos),
+                _ => None,
+            },
         }
     }
 }
@@ -116,6 +120,7 @@ pub(in crate::panels) struct HitOutput {
     clicks: u32,
     by_key: bool,
     drag_ended: bool,
+    drag_pos: Option<Pos2>,
 }
 
 impl HitOutput {
@@ -127,6 +132,13 @@ impl HitOutput {
     /// egui's `drag_stopped`, which the framework's response does not report on the pass of the release.
     pub fn drag_ended(&self) -> bool {
         self.drag_ended
+    }
+
+    /// Where the pointer is in a drag of this control, its release included. Use it for a drag in place of egui's
+    /// `interact_pointer_pos`: egui forgets its drag when any button comes up or the pointer is reported gone for a
+    /// moment, while the framework's drag, which `dragged()` reports, goes on.
+    pub fn drag_pos(&self) -> Option<Pos2> {
+        self.drag_pos
     }
 
     /// The activation was Enter, Space or a screen reader's click rather than the pointer.

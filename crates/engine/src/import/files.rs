@@ -75,19 +75,21 @@ pub fn expand(paths: &[String], skip: Option<&Path>) -> Vec<String> {
 
 /// [`expand`] with the walk bounded by `limits` → (files, whether a walk stopped at a bound).
 pub fn expand_within(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> (Vec<String>, bool) {
-    expand_noting(paths, skip, limits, None, &|_| true)
+    expand_noting(paths, skip, limits, None, &|_| true, None)
 }
 
 /// [`expand_within`], handing the listing of every folder that is walked to `note`
-/// ([`crate::walk::files_in_noting`]).
+/// ([`crate::walk::files_in_noting`]). A Fast sync lists known originals and
+/// sidecars but never queues them as import candidates.
 pub(crate) fn expand_noting(
     paths: &[String],
     skip: Option<&Path>,
     limits: crate::walk::Limits,
     note: Option<crate::walk::NoteFolder>,
     enter: &dyn Fn(&Path) -> bool,
+    known: Option<&std::collections::HashSet<&Path>>,
 ) -> (Vec<String>, bool) {
-    let e = expand_filtered(paths, skip, limits, note, false, &|_| false, enter);
+    let e = expand_filtered(paths, skip, limits, note, false, &|_| false, (enter, known));
     (e.files, e.truncated)
 }
 
@@ -111,13 +113,7 @@ pub struct Expansion {
 /// [`expand_within`] keeping the walks' diagnostics. A walk that stops at a bound is logged here
 /// (once per folder), as it always was.
 pub fn expand_report(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> Expansion {
-    expand_report_noting(paths, skip, limits, None)
-}
-
-/// ([`expand_report`], handing the listing of every folder that is walked to `note`, as
-/// [`expand_noting`] does.)
-fn expand_report_noting(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits, note: Option<crate::walk::NoteFolder>) -> Expansion {
-    expand_report_knowing(paths, skip, limits, note, false, &|_| false)
+    expand_report_knowing(paths, skip, limits, None, false, &|_| false)
 }
 
 /// [`expand_noting`], taking the paths `known_file` says are files as files without asking the
@@ -146,7 +142,7 @@ pub(super) fn expand_report_knowing(
     timed: bool,
     known_file: &dyn Fn(&Path) -> bool,
 ) -> Expansion {
-    expand_filtered(paths, skip, limits, note, timed, known_file, &|_| true)
+    expand_filtered(paths, skip, limits, note, timed, known_file, (&|_| true, None))
 }
 
 fn expand_filtered(
@@ -156,7 +152,7 @@ fn expand_filtered(
     mut note: Option<crate::walk::NoteFolder>,
     timed: bool,
     known_file: &dyn Fn(&Path) -> bool,
-    enter: &dyn Fn(&Path) -> bool,
+    (enter, known): (&dyn Fn(&Path) -> bool, Option<&std::collections::HashSet<&Path>>),
 ) -> Expansion {
     let mut out = Expansion::default();
     for p in paths {
@@ -172,10 +168,13 @@ fn expand_filtered(
                 }
                 keep
             };
-            let w = match note.as_mut() {
-                Some(note) if timed => crate::walk::files_in_noting_timed(p, skip, limits, keep, &mut **note),
-                Some(note) => crate::walk::files_in_noting_entering(p, skip, limits, keep, &mut **note, enter),
-                None => crate::walk::files_in_entering(p, skip, limits, keep, enter),
+            let w = match (note.as_mut(), known) {
+                (Some(note), _) if timed => crate::walk::files_in_noting_timed(p, skip, limits, keep, &mut **note),
+                (Some(note), Some(paths)) => crate::walk::files_in_noting_entering_except(p, skip, limits, keep, &mut **note, enter, &|f| {
+                    paths.contains(f) || is_xmp_sidecar(f)
+                }),
+                (Some(note), None) => crate::walk::files_in_noting_entering(p, skip, limits, keep, &mut **note, enter),
+                (None, _) => crate::walk::files_in_entering(p, skip, limits, keep, enter),
             };
             if w.truncated {
                 log::warn!(

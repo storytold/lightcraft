@@ -440,6 +440,7 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
         ("Modified Date", EditDate, "editDate"),
         ("File Name", FileName, "fileName"),
         ("Rating", Rating, "rating"),
+        ("Flag", Flag, "flag"),
         ("File Size", FileSize, "fileSize"),
         ("Random", Random, "random"),
     ] {
