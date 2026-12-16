@@ -51,7 +51,9 @@ fn click(h: &mut Headless, id: &str) {
 
 #[test]
 fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibility() {
-    let mut h = detail("panel.masking");
+    // Use a file that fits at native size, so both renders start from the same decoded pixels.
+    let library = SyntheticLibrary::with_dimensions("mask-effects-eye", 1, [384, 256]);
+    let mut h = detail_with_app(library.app(), "panel.masking");
     h.app.renderer.keep_pixels = true;
     h.view.ctx.enable_accesskit();
     let cmd = "view.maskEffects";
@@ -63,23 +65,25 @@ fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibilit
     exec(&mut h, "mask.add", json!({"kind": "linear"}));
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": -2}}));
     exec(&mut h, "view.maskOverlay", json!({"show": false}));
-    let light = |h: &mut Headless| {
-        h.settle(SETTLE);
-        let t = &h.app.renderer.textures[&crate::render::Slot::Main];
-        t.pixels.as_ref().unwrap().pixels.iter().map(|p| u64::from(p.g())).sum::<u64>()
+    let render = |h: &mut Headless| {
+        assert!(h.settle(SETTLE));
+        h.app.renderer.textures[&crate::render::Slot::Main].pixels.clone().unwrap()
     };
-    let edited = light(&mut h);
+    let light = |image: &egui::ColorImage| image.pixels.iter().map(|p| u64::from(p.g())).sum::<u64>();
+    let edited = render(&mut h);
     let before = develop(&h);
     let undo = h.app.session.undo.len();
     assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label() == Some("Show mask adjustments")));
     click(&mut h, "icon:maskEffects");
-    assert!(light(&mut h) > edited);
+    assert!(light(&render(&mut h)) > light(&edited));
     assert_eq!(develop(&h), before);
     assert_eq!(h.app.session.undo.len(), undo);
     assert!(h.app.run(cmd, json!({"show": "off"})).is_err());
     assert!(h.app.mask_effects_hidden());
     assert_eq!(exec(&mut h, cmd, json!({"show": true}))["show"], true);
-    assert_eq!(light(&mut h), edited);
+    let restored = render(&mut h);
+    assert_eq!(light(&restored), light(&edited));
+    assert!(restored == edited, "showing adjustments must restore every channel of every pixel");
     assert_eq!(develop(&h), before);
 
     exec(&mut h, "view.maskOverlayAll", json!({}));
