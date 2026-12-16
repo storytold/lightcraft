@@ -342,7 +342,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Develop Values",
             [],
             None,
-            "{control?: controlId, value?: number, values?: {controlId: number}, ids?: [photo]} — see develop.controls; `crop.angle` turns the crop as crop.straighten does (kept if it still fits, else the largest of its aspect inside the photo)",
+            "{control?: controlId, value?: number, values?: {controlId: number}, ids?: [photo], interaction?: number} — see develop.controls; `crop.angle` turns the crop as crop.straighten does (kept if it still fits, else the largest of its aspect inside the photo)",
             has_active,
             |s, p| {
                 let mut vals: Vec<(String, f64)> = Vec::new();
@@ -405,7 +405,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("develop.adjust", "Nudge Develop Value", [], None, "{control, delta}", has_active, |s, p| {
+        cmd!("develop.adjust", "Nudge Develop Value", [], None, "{control, delta, interaction?: number}", has_active, |s, p| {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.adjust", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.adjust", "unknown control"))?;
             let delta = f64_req(p, "delta", "develop.adjust")?;
@@ -513,7 +513,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Section",
             [],
             None,
-            "{section: profile|light|curve|color|mixer|grading|effects|vignette|grain|detail|optics|geometry}",
+            "{section: profile|light|curve|color|mixer|grading|effects|vignette|grain|detail|optics|geometry, interaction?: number}",
             has_active,
             |s, p| {
                 let sec = section_param(p, "develop.resetSection")?;
@@ -523,7 +523,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("develop.resetControl", "Reset Control", [], None, "{control}", has_active, |s, p| {
+        cmd!("develop.resetControl", "Reset Control", [], None, "{control, interaction?: number}", has_active, |s, p| {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
@@ -539,7 +539,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Lens Blur Brush Stroke",
             [],
             None,
-            "{mode: \"focus\"|\"blur\", points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?: 0..100, flow?: 1..100, amount?: 1..100 (how far the stroke refines), erase?: bool, autoMask?: bool, pressure?: [p,…] 0..1 per point} — Lens Blur Brush Refinement: Focus strokes stay sharp, Blur strokes are blurred",
+            "{mode: \"focus\"|\"blur\", points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?: 0..100, flow?: 1..100, amount?: 1..100 (how far the stroke refines), erase?: bool, autoMask?: bool, pressure?: [p,…] 0..1 per point, interaction?: number} — Lens Blur Brush Refinement: Focus strokes stay sharp, Blur strokes are blurred",
             has_active,
             |s, p| {
                 const C: &str = "lensBlur.brushStroke";
@@ -657,7 +657,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Lens Blur Brush",
             [],
             None,
-            "{mode?: \"focus\"|\"blur\"} — removes that brush's strokes (both brushes without `mode`)",
+            "{mode?: \"focus\"|\"blur\", interaction?: number} — removes that brush's strokes (both brushes without `mode`)",
             has_active,
             |s, p| {
                 const C: &str = "lensBlur.brushReset";
@@ -678,7 +678,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool}", has_active, |s, p| {
+        cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool, interaction?: number}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
             let on = bool_or(p, "enabled", true);
             edit(s, "develop.sectionEnabled", "Toggle Section", |d| {
@@ -765,7 +765,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "White Balance",
             [],
             None,
-            "{mode: asShot|auto|daylight|cloudy|shade|tungsten|fluorescent|flash|custom, temp?, tint?}",
+            "{mode: asShot|auto|daylight|cloudy|shade|tungsten|fluorescent|flash|custom, temp?, tint?, interaction?: number}",
             has_active,
             |s, p| {
                 let mode: WbMode =
@@ -913,38 +913,54 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"mixer": d.channel_mixer}))
             }
         ),
-        cmd!("develop.treatment", "Black & White", ["Photo"], Some("V"), "{bw?: bool} (toggles when omitted)", has_active, |s, p| {
-            edit(s, "develop.treatment", "Treatment", |d| {
-                let bw = p.get("bw").and_then(Value::as_bool).unwrap_or(d.treatment != Treatment::Bw);
-                d.treatment = if bw { Treatment::Bw } else { Treatment::Color };
-                Ok(())
-            })
-        }),
-        cmd!("develop.profile", "Set Profile", [], None, "{id: profile id (see profiles.list), amount?: 0..200}", has_active, |s, p| {
-            let id = str_param(p, "id").ok_or_else(|| bad("develop.profile", "missing id"))?.to_string();
-            if !crate::presets::PROFILES.iter().any(|x| x.id == id)
-                && !s.lut_profiles.iter().any(|x| x.id == id)
-                && !s.dcp_profiles.iter().any(|x| x.id == id)
-            {
-                return Err(bad("develop.profile", format!("unknown profile `{id}`")));
+        cmd!(
+            "develop.treatment",
+            "Black & White",
+            ["Photo"],
+            Some("V"),
+            "{bw?: bool, interaction?: number} (toggles when omitted)",
+            has_active,
+            |s, p| {
+                edit(s, "develop.treatment", "Treatment", |d| {
+                    let bw = p.get("bw").and_then(Value::as_bool).unwrap_or(d.treatment != Treatment::Bw);
+                    d.treatment = if bw { Treatment::Bw } else { Treatment::Color };
+                    Ok(())
+                })
             }
-            // an imported camera profile whose file is missing or damaged: choosing it would develop with the
-            // file's own colour without saying so
-            if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
-                return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
+        ),
+        cmd!(
+            "develop.profile",
+            "Set Profile",
+            [],
+            None,
+            "{id: profile id (see profiles.list), amount?: 0..200, interaction?: number}",
+            has_active,
+            |s, p| {
+                let id = str_param(p, "id").ok_or_else(|| bad("develop.profile", "missing id"))?.to_string();
+                if !crate::presets::PROFILES.iter().any(|x| x.id == id)
+                    && !s.lut_profiles.iter().any(|x| x.id == id)
+                    && !s.dcp_profiles.iter().any(|x| x.id == id)
+                {
+                    return Err(bad("develop.profile", format!("unknown profile `{id}`")));
+                }
+                // an imported camera profile whose file is missing or damaged: choosing it would develop with the
+                // file's own colour without saying so
+                if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
+                    return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
+                }
+                // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
+                if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
+                    return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
+                }
+                edit(s, "develop.profile", "Profile", |d| {
+                    d.profile.id = id.clone();
+                    d.profile.amount = f64_or(p, "amount", d.profile.amount).clamp(0.0, 200.0);
+                    Ok(())
+                })?;
+                s.note_profile_used(&id);
+                ok()
             }
-            // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
-            if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
-                return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
-            }
-            edit(s, "develop.profile", "Profile", |d| {
-                d.profile.id = id.clone();
-                d.profile.amount = f64_or(p, "amount", d.profile.amount).clamp(0.0, 200.0);
-                Ok(())
-            })?;
-            s.note_profile_used(&id);
-            ok()
-        }),
+        ),
         cmd!("profile.favorite", "Favorite Profile", [], None, "{id, favorite?: bool} (toggles when omitted)", always, |s, p| {
             let id = str_param(p, "id").ok_or_else(|| bad("profile.favorite", "missing id"))?.to_string();
             if crate::presets::profile(&id).is_none() && !s.lut_profiles.iter().any(|x| x.id == id) && !s.dcp_profiles.iter().any(|x| x.id == id) {
@@ -959,72 +975,89 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"favorite": want}))
         }),
-        cmd!("develop.curve", "Set Point Curve", [], None, "{channel: master|red|green|blue, points: [[x,y],...] in 0..1}", has_active, |s, p| {
-            let ch = str_param(p, "channel").unwrap_or("master").to_string();
-            let mut pts: Vec<Point> = p
-                .get("points")
-                .and_then(Value::as_array)
-                .ok_or_else(|| bad("develop.curve", "missing points"))?
-                .iter()
-                .filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?.clamp(0.0, 1.0), q.get(1)?.as_f64()?.clamp(0.0, 1.0))))
-                .collect();
-            // stored in the order the curve runs, as the editor draws and drags them
-            pts.sort_by(|a, b| a.x.total_cmp(&b.x));
-            edit(s, "develop.curve", "Tone Curve", |d| {
-                match ch.as_str() {
-                    "master" | "rgb" => d.curve.master = pts,
-                    "red" => d.curve.red = pts,
-                    "green" => d.curve.green = pts,
-                    "blue" => d.curve.blue = pts,
-                    other => return Err(bad("develop.curve", format!("unknown channel `{other}`"))),
-                }
-                Ok(())
-            })
-        }),
-        // ---- crop & rotate
-        cmd!("crop.set", "Set Crop", [], None, "{rect?: [x0,y0,x1,y1] normalized in the straightened frame, angle?: degrees}", has_active, |s, p| {
-            let id = active(s, "crop.set")?;
-            let (w, h) = crop_dims(s, id);
-            // the smallest crop a drag of the crop tool can make: below it an export comes out 1×1 (#1952)
-            let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
-            let too_small = |r: Rect| {
-                (r.width() * w < min_side || r.height() * h < min_side)
-                    .then(|| bad("crop.set", format!("rect is smaller than the smallest crop ({} % of the shorter side)", MIN_CROP_FRACTION * 100.0)))
-            };
-            edit(s, "crop.set", "Crop", |d| {
-                let explicit = p.get("rect").and_then(Value::as_array);
-                if let Some(a) = explicit {
-                    let v: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
-                    if v.len() != 4 {
-                        return Err(bad("crop.set", "rect needs 4 numbers"));
+        cmd!(
+            "develop.curve",
+            "Set Point Curve",
+            [],
+            None,
+            "{channel: master|red|green|blue, points: [[x,y],...] in 0..1, interaction?: number}",
+            has_active,
+            |s, p| {
+                let ch = str_param(p, "channel").unwrap_or("master").to_string();
+                let mut pts: Vec<Point> = p
+                    .get("points")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| bad("develop.curve", "missing points"))?
+                    .iter()
+                    .filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?.clamp(0.0, 1.0), q.get(1)?.as_f64()?.clamp(0.0, 1.0))))
+                    .collect();
+                // stored in the order the curve runs, as the editor draws and drags them
+                pts.sort_by(|a, b| a.x.total_cmp(&b.x));
+                edit(s, "develop.curve", "Tone Curve", |d| {
+                    match ch.as_str() {
+                        "master" | "rgb" => d.curve.master = pts,
+                        "red" => d.curve.red = pts,
+                        "green" => d.curve.green = pts,
+                        "blue" => d.curve.blue = pts,
+                        other => return Err(bad("develop.curve", format!("unknown channel `{other}`"))),
                     }
-                    let r = Rect::new(v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3]));
-                    if let Some(e) = too_small(r) {
+                    Ok(())
+                })
+            }
+        ),
+        // ---- crop & rotate
+        cmd!(
+            "crop.set",
+            "Set Crop",
+            [],
+            None,
+            "{rect?: [x0,y0,x1,y1] normalized in the straightened frame, angle?: degrees, interaction?: number}",
+            has_active,
+            |s, p| {
+                let id = active(s, "crop.set")?;
+                let (w, h) = crop_dims(s, id);
+                // the smallest crop a drag of the crop tool can make: below it an export comes out 1×1 (#1952)
+                let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
+                let too_small = |r: Rect| {
+                    (r.width() * w < min_side || r.height() * h < min_side).then(|| {
+                        bad("crop.set", format!("rect is smaller than the smallest crop ({} % of the shorter side)", MIN_CROP_FRACTION * 100.0))
+                    })
+                };
+                edit(s, "crop.set", "Crop", |d| {
+                    let explicit = p.get("rect").and_then(Value::as_array);
+                    if let Some(a) = explicit {
+                        let v: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+                        if v.len() != 4 {
+                            return Err(bad("crop.set", "rect needs 4 numbers"));
+                        }
+                        let r = Rect::new(v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3]));
+                        if let Some(e) = too_small(r) {
+                            return Err(e);
+                        }
+                        d.crop.geometry.rect = r;
+                    }
+                    let angle = p.get("angle").and_then(Value::as_f64).map(|a| a.clamp(-45.0, 45.0));
+                    d.crop.geometry = match (p.get("rect"), angle) {
+                        // a new angle alone turns the crop as Straighten does (issue #742)
+                        (None, Some(a)) => d.crop.geometry.with_angle(a, w, h),
+                        (_, a) => CropGeometry { angle: a.unwrap_or(d.crop.geometry.angle), ..d.crop.geometry }.constrained(w, h),
+                    };
+                    // a rect far larger than the photo is shrunk to fit it, and can come out a sliver
+                    if explicit.is_some()
+                        && let Some(e) = too_small(d.crop.geometry.rect)
+                    {
                         return Err(e);
                     }
-                    d.crop.geometry.rect = r;
-                }
-                let angle = p.get("angle").and_then(Value::as_f64).map(|a| a.clamp(-45.0, 45.0));
-                d.crop.geometry = match (p.get("rect"), angle) {
-                    // a new angle alone turns the crop as Straighten does (issue #742)
-                    (None, Some(a)) => d.crop.geometry.with_angle(a, w, h),
-                    (_, a) => CropGeometry { angle: a.unwrap_or(d.crop.geometry.angle), ..d.crop.geometry }.constrained(w, h),
-                };
-                // a rect far larger than the photo is shrunk to fit it, and can come out a sliver
-                if explicit.is_some()
-                    && let Some(e) = too_small(d.crop.geometry.rect)
-                {
-                    return Err(e);
-                }
-                Ok(())
-            })
-        }),
+                    Ok(())
+                })
+            }
+        ),
         cmd!(
             "crop.drag",
             "Drag Crop Handle",
             [],
             None,
-            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)} — drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
+            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false), interaction?: number} — drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.drag")?;
@@ -1066,7 +1099,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Draw Crop Box",
             [],
             None,
-            "{from: [x,y], to: [x,y] (normalized, straightened frame), keepRatio?: bool (default false)} — draws a new crop box from the press point (its corner stays put) to the pointer, honouring the aspect lock; stops at the image edge and never goes below the minimum frame; an error (crop unchanged) when no such frame fits at `from`, e.g. off the turned photo",
+            "{from: [x,y], to: [x,y] (normalized, straightened frame), keepRatio?: bool (default false), interaction?: number} — draws a new crop box from the press point (its corner stays put) to the pointer, honouring the aspect lock; stops at the image edge and never goes below the minimum frame; an error (crop unchanged) when no such frame fits at `from`, e.g. off the turned photo",
             has_active,
             |s, p| {
                 let id = active(s, "crop.box")?;
@@ -1096,7 +1129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Straighten",
             [],
             None,
-            "{angle: degrees -45..45, from?: {rect: [x0,y0,x1,y1] normalized in the straightened frame, angle: degrees}} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest). `from` is the crop a drag began with, measured instead of the current one; a malformed `from` is an error, a `from.rect` below the smallest crop is not used (the crop as it stands is turned instead); a turn that would fit a crop of at least the smallest size to less than it is an error",
+            "{angle: degrees -45..45, from?: {rect: [x0,y0,x1,y1] normalized in the straightened frame, angle: degrees}, interaction?: number} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest). `from` is the crop a drag began with, measured instead of the current one; a malformed `from` is an error, a `from.rect` below the smallest crop is not used (the crop as it stands is turned instead); a turn that would fit a crop of at least the smallest size to less than it is an error",
             has_active,
             |s, p| {
                 let id = active(s, "crop.straighten")?;
@@ -1165,7 +1198,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Aspect",
             [],
             None,
-            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\"} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either",
+            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\", interaction?: number} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either",
             has_active,
             |s, p| {
                 let id = active(s, "crop.aspect")?;
@@ -1218,7 +1251,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{}", has_active, |s, _| {
+        cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{interaction?: number}", has_active, |s, _| {
             let id = active(s, "crop.rotateAspect")?;
             let (w, h) = crop_dims(s, id);
             edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
@@ -1231,7 +1264,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
-        cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{}", has_active, |s, _| {
+        cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{interaction?: number}", has_active, |s, _| {
             edit(s, "crop.reset", "Reset Crop", |d| {
                 d.crop = Default::default();
                 Ok(())
@@ -1243,7 +1276,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "HDR",
             [],
             None,
-            "{enabled?: bool (default: toggle), maxEv?: number 0..5 (headroom limit, stops above SDR white)} — HDR editing: highlights above SDR white for HDR exports and displays; every SDR render uses the SDR rendition (the hdr.sdr* controls)",
+            "{enabled?: bool (default: toggle), maxEv?: number 0..5 (headroom limit, stops above SDR white), interaction?: number} — HDR editing: highlights above SDR white for HDR exports and displays; every SDR render uses the SDR rendition (the hdr.sdr* controls)",
             has_active,
             |s, p| {
                 let id = active(s, "develop.hdr")?;
@@ -1372,10 +1405,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
+                let keep = crate::LensBlurKeep::of_partial(&partial);
                 let ops = ids
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
+                    .filter_map(|(id, d)| {
+                        s.develop_op_with_lens_blur(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous", keep)
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1402,10 +1438,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
+                let keep = crate::LensBlurKeep::of_partial(&clip);
                 let ops = ids
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
+                    .filter_map(|(id, d)| s.develop_op_with_lens_blur(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings", keep))
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1428,6 +1465,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
+                let keep = crate::LensBlurKeep::of_partial(&partial);
                 let ops = s
                     .selection
                     .ids
@@ -1435,7 +1473,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     .into_iter()
                     .filter(|x| *x != id)
                     .filter_map(|x| s.develop_of(x).map(|d| (x, d)))
-                    .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
+                    .filter_map(|(x, dd)| {
+                        s.develop_op_with_lens_blur(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings", keep)
+                    })
                     .collect::<Vec<_>>();
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
@@ -1558,7 +1598,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
                     continue;
                 }
-                ops.extend(s.develop_op(id, next, &format!("Preset: {}", preset.name)));
+                let keep = crate::LensBlurKeep::of_partial(&preset.settings);
+                ops.extend(s.develop_op_with_lens_blur(id, next, &format!("Preset: {}", preset.name), keep));
             }
             s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
             ok()
@@ -1752,15 +1793,15 @@ pub fn specs() -> Vec<CommandSpec> {
             go_to_history_step(s, c, id, i)
         }),
         // ---- interactions (slider drags, brush strokes)
-        cmd!("develop.beginInteraction", "Begin Interaction", [], None, "{label}", has_active, |s, p| {
+        cmd!("develop.beginInteraction", "Begin Interaction", [], None, "{label} -> {interaction}", has_active, |s, p| {
             s.begin_interaction(str_param(p, "label").unwrap_or("Edit"))?;
-            ok()
+            Ok(json!({"interaction": s.interaction_serial()}))
         }),
-        cmd!("develop.endInteraction", "End Interaction", [], None, "{}", always, |s, _| {
+        cmd!("develop.endInteraction", "End Interaction", [], None, "{interaction?: number}", always, |s, _| {
             s.end_interaction()?;
             ok()
         }),
-        cmd!("develop.cancelInteraction", "Cancel Interaction", [], None, "{}", always, |s, _| {
+        cmd!("develop.cancelInteraction", "Cancel Interaction", [], None, "{interaction?: number}", always, |s, _| {
             s.cancel_interaction()?;
             ok()
         }),
