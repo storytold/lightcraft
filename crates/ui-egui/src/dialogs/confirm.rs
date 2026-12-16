@@ -305,8 +305,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             // its album choice belongs to the account it opened under: with another signed in by
             // now, nothing goes up until the person chooses again (a dialog set up without one,
             // through the UI state, is the current account's)
-            let now = app.session.flickr_token().map(|t| t.token.as_str()).unwrap_or_default();
-            if !opts.account.is_empty() && now != opts.account {
+            if crate::flickr::account_changed(app, &opts.account) {
                 return Err(crate::i18n::tr("The Flickr account changed since this dialog opened: close it and share again").to_string());
             }
             app.flickr.last_dialog = Some(opts.clone());

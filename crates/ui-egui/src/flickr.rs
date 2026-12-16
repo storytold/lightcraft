@@ -202,6 +202,21 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
     Some(native::command(app, id, p))
 }
 
+/// Whether another Flickr account is signed in now than the one a dialog opened under (an empty
+/// one is the current account's). The web build has no Flickr session, so nothing has changed.
+pub fn account_changed(app: &LightcraftApp, opened_under: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let now = app.session.flickr_token().map(|t| t.token.as_str()).unwrap_or_default();
+        !opened_under.is_empty() && now != opened_under
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, opened_under);
+        false
+    }
+}
+
 /// Per frame: the upload's activity row, and its end.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
