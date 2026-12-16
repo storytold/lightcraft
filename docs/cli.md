@@ -16,11 +16,12 @@ from the same definition (`cargo run -p lightcraft-cli --example man-and-complet
 | Code | Meaning |
 |---|---|
 | 0 | Success. Also `--help` and `--version`. |
-| 1 | The command failed: a file could not be read, the engine refused, a `run` command or a `snapshot` script request failed. `lightcraft-cli: <message>` on stderr. |
+| 1 | The command failed: a file could not be read, the engine refused, a `run` command or a `snapshot` script request failed, a script held no commands, or the output could not be written. `lightcraft-cli: <message>` on stderr. |
 | 2 | Usage error: the command line was refused before any work started, or `lightcraft-cli` was run without a command. `error: <message>` on stderr, or the usage text. |
 
-Results go to stdout (`run` prints one JSON line per command; `mcp` writes only the protocol);
-messages, warnings, progress and the log go to stderr.
+Results go to stdout (`run` and `snapshot` print one JSON line per command, `render` its result, `mcp`
+only the protocol); messages, warnings, progress and the log go to stderr. A failure to write a
+result to stdout ends the command with exit 1; a closed pipe (`| head`) is not a failure.
 
 ## Strict options
 
@@ -33,13 +34,28 @@ These are usage errors (exit 2), checked before anything is imported, opened or 
   `--run-on tpu`, `--set light.exposure=inf`);
 - a missing required argument (`render` needs `-o`, `merge` needs files);
 - options that cannot be combined (`run --connect` with `--demo`, `--library` or `--import`; `mcp
-  --connect` with files, `--demo`, `--library` or `--headless`);
+  --connect` with files, `--demo`, `--library` or `--headless`; `snapshot --demo` with `--library` or
+  files);
+- `mcp --when-closed` where no LightCraft window is looked for (with `--headless`, files, `--demo`,
+  `--library` or `--connect`), since that option decides only what happens while the window is closed;
 - a value that is another option: write a value that starts with `-` as `--option=-value`;
   `--` ends the options.
 
-`--connect` takes an optional address, as before: `--connect ADDR` and `--connect PORT` (a port on
-127.0.0.1) are understood, and a word that is neither (a command id such as `ui.inspect`) is not
-taken for the address.
+`--connect` takes an optional address: `--connect HOST:PORT` or `--connect PORT` (a port on
+127.0.0.1) are understood, and a word that is neither (a command id such as `ui.inspect`, or a path
+with a `/` or `\`) is not taken for the address.
+
+## `mcp`: which LightCraft it talks to
+
+- While the open LightCraft window accepts agents (Settings › AI Agents), each tool call goes to that
+  window; it is found through the settings folder, with no port or token to configure.
+- Otherwise, and with `--headless`, FILES, `--demo` or `--library`, the calls go to a headless session
+  in this process, with the files imported.
+- While LightCraft is closed, Settings › AI Agents › When LightCraft is closed decides. `--when-closed
+  launch|headless|error` overrides it for this run.
+- `--connect [ADDR]` drives an app started with `lightcraft --control 7980`.
+- `--command-tools` also lists one `cmd_*` tool per command (several hundred); by default commands go
+  through `command_run`. `--compact` is accepted for old configurations and is the default.
 
 ## Environment
 
