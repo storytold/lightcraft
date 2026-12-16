@@ -210,6 +210,39 @@ opt-level = 1
 [profile.dev.package.lightcraft-scenes]
 opt-level = 1
 
+# Keep the other crates the UI test suite renders and loads through at opt-level = 1: at 0 the
+# `lightcraft-ui-egui` headless tests (slideshow, masking, before/after, compare, loupe) ran
+# several times slower and the gate stopped on its time limit.
+[profile.dev.package.lightcraft-gpu]
+opt-level = 1
+
+[profile.dev.package.lightcraft-film]
+opt-level = 1
+
+[profile.dev.package.lightcraft-catalog]
+opt-level = 1
+
+[profile.dev.package.lightcraft-preview]
+opt-level = 1
+
+[profile.dev.package.lightcraft-meta]
+opt-level = 1
+
+[profile.dev.package.lightcraft-lensdb]
+opt-level = 1
+
+[profile.dev.package.lightcraft-slideshow]
+opt-level = 1
+
+[profile.dev.package.lightcraft-faces]
+opt-level = 1
+
+[profile.dev.package.lightcraft-segment]
+opt-level = 1
+
+[profile.dev.package.lightcraft-mcp]
+opt-level = 1
+
 [profile.release]
 debug = "line-tables-only"
 
