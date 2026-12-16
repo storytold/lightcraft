@@ -601,8 +601,9 @@ impl LightcraftApp {
         })
     }
 
-    /// Hide the mouse cursor after brief pointer inactivity while full-screen preview is active,
-    /// and show it again as soon as the pointer moves, is pressed/scrolled/pinched, or an overlay opens (#5532).
+    /// Hide the mouse cursor immediately on entering full-screen preview, reveal it when the
+    /// pointer moves, is pressed/scrolled/pinched, or an overlay opens, and auto-hide it again
+    /// after brief pointer inactivity (#5532).
     fn update_fullscreen_cursor(&mut self, ctx: &egui::Context, notice_blocks: bool, pointer_active: bool) {
         if self.drawing_offscreen {
             return;
@@ -626,18 +627,22 @@ impl LightcraftApp {
         if !state.active {
             state.active = true;
             state.last_pos = pos;
-            state.last_activity = now;
+            state.last_activity = overlay_open.then_some(now);
         } else {
             let moved = pos.is_some() && pos != state.last_pos;
             state.last_pos = pos;
             if moved || pointer_active || overlay_open {
-                state.last_activity = now;
+                state.last_activity = Some(now);
             }
         }
         if overlay_open || slideshow_controls {
             return;
         }
-        let remaining = FULLSCREEN_CURSOR_IDLE_SECS - (now - state.last_activity);
+        let Some(last_activity) = state.last_activity else {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            return;
+        };
+        let remaining = FULLSCREEN_CURSOR_IDLE_SECS - (now - last_activity);
         if remaining <= 0.0 {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         } else {
@@ -663,14 +668,14 @@ const FULLSCREEN_CURSOR_IDLE_SECS: f64 = 2.0;
 pub(crate) struct FullscreenCursor {
     active: bool,
     last_pos: Option<egui::Pos2>,
-    last_activity: f64,
+    last_activity: Option<f64>,
 }
 
 impl FullscreenCursor {
     fn reset(&mut self) {
         self.active = false;
         self.last_pos = None;
-        self.last_activity = 0.0;
+        self.last_activity = None;
     }
 }
 

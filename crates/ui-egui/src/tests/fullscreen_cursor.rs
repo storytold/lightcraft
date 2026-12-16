@@ -1,6 +1,7 @@
-//! Full-screen preview (`F`) hides the mouse cursor after brief pointer inactivity,
-//! keeps it hidden across keyboard navigation, brings it back on pointer movement,
-//! keeps it visible while a dialog is open, and restores normal behavior on exit (#5532).
+//! Full-screen preview (`F`) hides the mouse cursor immediately on entry, keeps it
+//! hidden across keyboard navigation, brings it back on pointer movement or gestures,
+//! auto-hides it again after brief inactivity, keeps it visible while a dialog is open,
+//! and restores normal behavior on exit (#5532).
 
 use std::time::Duration;
 
@@ -42,13 +43,7 @@ fn fullscreen_preview_hides_idle_cursor_and_restores_on_move_and_exit() {
     h.step();
     key(&mut h, Key::F);
     assert!(h.app.ui.fullscreen, "F enters full-screen preview");
-    assert_ne!(h.last_cursor, egui::CursorIcon::None, "cursor starts visible before inactivity");
-
-    // Leave the mouse idle: the cursor auto-hides.
-    for _ in 0..IDLE_FRAMES {
-        h.step();
-    }
-    assert_eq!(h.last_cursor, egui::CursorIcon::None, "idle cursor hides in full-screen preview");
+    assert_eq!(h.last_cursor, egui::CursorIcon::None, "cursor hides immediately on entering full-screen preview");
 
     // Keyboard navigation between photos does not wake the cursor.
     let first = h.app.session.active();
@@ -61,11 +56,11 @@ fn fullscreen_preview_hides_idle_cursor_and_restores_on_move_and_exit() {
     h.step();
     assert_ne!(h.last_cursor, egui::CursorIcon::None, "pointer movement restores the cursor");
 
-    // Leaving the mouse idle again hides the cursor again.
+    // Leaving the mouse idle hides the cursor again.
     for _ in 0..IDLE_FRAMES {
         h.step();
     }
-    assert_eq!(h.last_cursor, egui::CursorIcon::None, "cursor hides again after further inactivity");
+    assert_eq!(h.last_cursor, egui::CursorIcon::None, "cursor hides again after inactivity");
 
     // A dialog over full-screen preview keeps the cursor visible even while idle.
     let r = h.request("engine.execute", json!({"command": "view.slideshowOptions"}), T);
@@ -92,6 +87,11 @@ fn fullscreen_preview_hides_idle_cursor_and_restores_on_move_and_exit() {
         h.step();
     }
     assert_ne!(h.last_cursor, egui::CursorIcon::None, "cursor does not auto-hide outside full-screen preview");
+
+    // Re-entering full-screen preview hides the cursor immediately again.
+    key(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen, "F re-enters full-screen preview");
+    assert_eq!(h.last_cursor, egui::CursorIcon::None, "cursor hides immediately on re-entering full-screen preview");
 }
 
 #[test]
@@ -110,6 +110,7 @@ fn fullscreen_preview_cursor_wakes_on_wheel_scroll_and_pinch() {
     h.step();
     key(&mut h, Key::F);
     assert!(h.app.ui.fullscreen);
+    assert_eq!(h.last_cursor, egui::CursorIcon::None, "cursor starts hidden on full-screen entry");
 
     for (label, event) in [
         (
@@ -134,18 +135,13 @@ fn fullscreen_preview_cursor_wakes_on_wheel_scroll_and_pinch() {
         ),
         ("pinch zoom", Event::Zoom(1.1)),
     ] {
-        for _ in 0..IDLE_FRAMES {
-            h.step();
-        }
-        assert_eq!(h.last_cursor, egui::CursorIcon::None, "{label}: cursor hid before gesture");
-
         h.app.synthetic.push(event);
         h.step();
         assert_ne!(h.last_cursor, egui::CursorIcon::None, "{label}: wakes the hidden cursor");
-    }
 
-    for _ in 0..IDLE_FRAMES {
-        h.step();
+        for _ in 0..IDLE_FRAMES {
+            h.step();
+        }
+        assert_eq!(h.last_cursor, egui::CursorIcon::None, "{label}: cursor hides again once gesture stops");
     }
-    assert_eq!(h.last_cursor, egui::CursorIcon::None, "cursor hides again once gestures stop");
 }
