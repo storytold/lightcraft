@@ -1800,6 +1800,53 @@ fn second_window_shows_the_active_photo() {
     h.settle(SETTLE);
 }
 
+#[test]
+fn second_window_grid_and_comparisons_select_without_changing_the_editor() {
+    use crate::render::Slot;
+    let library = SyntheticLibrary::with_photos("second-views", 5);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    h.view.ctx.enable_accesskit();
+    let ids = h.app.session.visible_cloned();
+    let click = |h: &mut Headless, widget: &str| {
+        let r = h.request("ui.clickWidget", json!({"id":widget}), T);
+        assert_eq!(r["ok"], true, "{widget} {r}");
+        h.settle(SETTLE);
+    };
+    exec(&mut h, "library.select", json!({"ids":[ids[0]]}));
+    let shown = exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    assert_eq!(shown["show"], true);
+    h.settle(SETTLE);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let name = &h.app.session.catalog.photo(ids[1]).unwrap().file_name;
+    assert!(tree.nodes.iter().any(|(_, n)| n.label().is_some_and(|s| s.starts_with(name)) && n.supports_action(egui::accesskit::Action::Focus)));
+    click(&mut h, &format!("secondPhoto:{}", ids[1].0));
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert_eq!(h.app.renderer.textures[&Slot::Main].photo, ids[1]);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    click(&mut h, "button:secondView-compare");
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(0)].photo, ids[1]);
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2]);
+    assert!(h.app.ui.compare.is_none());
+    click(&mut h, &format!("secondPhoto:{}", ids[2].0));
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    assert!(h.app.session.selection.contains(ids[1]));
+    exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
+    click(&mut h, "button:secondView-survey");
+    let painted: Vec<_> = (0..3).map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo).collect();
+    assert_eq!(painted, &ids[1..4]);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert!(h.app.run("view.secondWindow", json!({"view":"missing"})).is_err());
+    exec(&mut h, "view.photoGrid", json!({}));
+    assert_eq!(h.app.ui.second_view, crate::state::SecondView::Survey);
+    click(&mut h, "button:secondView-loupe");
+    assert_eq!(h.app.renderer.textures[&Slot::Second].photo, ids[3]);
+    assert!(h.app.renderer.wanted(Slot::SecondTile(0)).is_none());
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+    exec(&mut h, "view.secondWindow", json!({"show":false}));
+    h.settle(SETTLE);
+    assert!(h.app.renderer.wanted(Slot::Second).is_none());
+}
+
 /// Frame time of the photo grid on a 100k-photo library (ignored:
 /// `cargo test --release -p lightcraft-ui-egui -- --ignored grid_frame_100k --nocapture`).
 #[test]

@@ -16,7 +16,7 @@ pub use settings::{
 };
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage,
-    LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN,
+    LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN,
     THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
 };
 
@@ -650,6 +650,7 @@ pub struct UiState {
     pub lights_out: LightsOut,
     /// Window ▸ Second Window.
     pub second_window: bool,
+    pub second_view: SecondView,
     /// The keyword painter: clicking a photo in the grid toggles this keyword on it.
     #[serde(skip)]
     pub keyword_painter: Option<String>,
@@ -999,6 +1000,7 @@ impl Default for UiState {
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
+            second_view: SecondView::Loupe,
             keyword_painter: None,
             keyword_painter_text: String::new(),
             keywording_view: KeywordingView::default(),

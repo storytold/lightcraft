@@ -206,6 +206,13 @@ With several photos selected, the Info panel's Show Metadata For is `view.infoSe
 shows the values the selected photos share, leaves each text field and GPS where they differ empty with a Mixed hint,
 and shows Mixed as the Copyright Status when the statuses differ.
 
+Choose an independent view on a second display with `view.secondWindow {view?, show?}`.
+The views are `loupe`, `grid`, `compare` and `survey`. Choosing a view opens the window
+unless `show` is false. With neither argument the window toggles. The reply includes
+`show` and `view`. The two windows share the selection, filters and sort order.
+Activate `secondPhoto:<id>` to select a grid photo or make a compared or surveyed
+photo active while preserving the selection.
+
 The interface theme is `view.appearance {mode?: "auto" | "light" | "dark"}` (no mode: the next one,
 Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) and `view.theme {theme:
 "charcoal" | "midnight" | "silver" | "paper"}`, which picks a theme and fixes the mode to its family.

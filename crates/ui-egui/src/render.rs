@@ -62,6 +62,8 @@ pub enum Slot {
     Import(u32),
     /// The second window's view of the active photo.
     Second,
+    /// Fitted Compare and Survey tiles in the second window have independent render sizes.
+    SecondTile(usize),
     /// A slideshow slide (the one up, the one fading out, the next ones prepared in advance; see
     /// [`crate::panels::slideshow`]): a photo's, or a title screen.
     Slide(lightcraft_engine::slideshow::Item),
@@ -346,7 +348,7 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
     let idle_rank = |s: Slot| match s {
         Slot::Hover => 0,
         Slot::Compare(_) | Slot::CompareRegion(_) => 2,
-        Slot::Second => 3,
+        Slot::Second | Slot::SecondTile(_) => 3,
         _ => 5,
     };
     let view_rank = |s: Slot| match s {
@@ -525,6 +527,9 @@ pub struct Renderer {
     frame: u64,
     /// Slideshow slides may be held ([`Self::release_slides`] has something to do).
     slides_live: bool,
+    second_tiles: usize,
+    /// Thumbnails on the other display stay visible when the main grid scrolls.
+    pub(crate) second_grid: std::collections::HashSet<PhotoId>,
     /// Stage caches cleared to stay in budget (see [`stage_trim_order`]).
     stages_trimmed: u64,
     /// A budget other than the memory budget's share (tests).
@@ -673,6 +678,8 @@ impl Renderer {
             variant_want: 0,
             frame: 0,
             slides_live: false,
+            second_tiles: 0,
+            second_grid: Default::default(),
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
@@ -947,6 +954,7 @@ impl Renderer {
                 | Slot::Compare(_)
                 | Slot::CompareRegion(_)
                 | Slot::Second
+                | Slot::SecondTile(_)
                 | Slot::Slide(_)
                 | Slot::CurveHistogram
         )
@@ -1324,6 +1332,14 @@ impl Renderer {
     /// Whether `slot` was last asked for the job of `key` (queued, running or done).
     pub fn prefetch_asked(&self, slot: Slot, key: u64) -> bool {
         self.prefetched.get(&slot) == Some(&key)
+    }
+
+    /// A smaller selection, another mode or a closed window frees unused tile slots.
+    pub(crate) fn keep_second_tiles(&mut self, count: usize) {
+        for i in count..self.second_tiles {
+            self.forget(Slot::SecondTile(i));
+        }
+        self.second_tiles = count;
     }
 
     /// Drop the slideshow slides other than `keep`: their textures and their requests that have
@@ -2331,6 +2347,13 @@ impl Renderer {
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued
     /// thumbnail jobs for photos that scrolled out of `keep`.
     pub fn evict_thumbs(&mut self, keep: &std::collections::HashSet<PhotoId>, max: usize) {
+        let both;
+        let keep = if self.second_grid.is_empty() {
+            keep
+        } else {
+            both = keep.union(&self.second_grid).copied().collect();
+            &both
+        };
         self.thumb_inputs.retain(|id, _| keep.contains(id));
         let dropped = self.pool.reprioritize(|s, p| match s {
             Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep.contains(id) && p <= 11 => None,

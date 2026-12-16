@@ -17,6 +17,18 @@ fn demo() -> Headless {
     Headless::new(app, [1400.0, 900.0], 1.0)
 }
 
+#[test]
+fn survey_photos_keep_visible_order_then_hidden_selection_order() {
+    let library = SyntheticLibrary::with_photos("survey-order", 4);
+    let mut app = library.app();
+    let ids = app.session.visible_cloned();
+    let name = &app.session.catalog.photo(ids[1]).unwrap().file_name;
+    app.run("library.filter", json!({"text": name})).unwrap();
+    assert_eq!(app.session.visible(), &ids[1..2]);
+    app.session.selection = lightcraft_engine::Selection { ids: vec![ids[3], ids[1], ids[0]], active: Some(ids[3]) };
+    assert_eq!(crate::panels::compare::survey_photos(&mut app), [ids[1], ids[3], ids[0]]);
+}
+
 /// In Compare, the photo the Edit panel and the rating keys act on is always one of the two on
 /// screen: a filmstrip click must not leave the pair showing while a third photo becomes active.
 #[test]

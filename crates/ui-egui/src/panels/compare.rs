@@ -43,13 +43,19 @@ pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
             return Some((a, b));
         }
     }
+    let (sel, cand) = pair_for_selection(app)?;
+    app.ui.compare = Some((sel.0, cand.0));
+    Some((sel, cand))
+}
+
+/// A pair for a new comparison, without opening it in the main view.
+pub(super) fn pair_for_selection(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     let vis = app.session.visible_shared().1;
     let sel = app.session.active().or(vis.first().copied())?;
     let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel).or_else(|| {
         let i = vis.iter().position(|x| *x == sel)?;
         vis.get(i + 1).or(i.checked_sub(1).and_then(|j| vis.get(j))).copied()
     })?;
-    app.ui.compare = Some((sel.0, cand.0));
     Some((sel, cand))
 }
 
@@ -146,17 +152,27 @@ pub fn make_select(app: &mut LightcraftApp) -> Result<Value, String> {
 
 /// The photos a survey shows: the selection (in view order), or the active photo alone.
 pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
-    let vis = app.session.visible_cloned();
+    // Both windows can draw this selection every frame. Stop when the tiles
+    // are full instead of comparing every visible photo with every selection.
+    let vis = app.session.visible_shared().1;
     let sel = &app.session.selection;
-    let mut v: Vec<PhotoId> = vis.iter().copied().filter(|x| sel.contains(*x)).collect();
-    // selected photos hidden in the view (e.g. inside a collapsed stack) come last
-    let hidden: Vec<PhotoId> = sel.ids.iter().copied().filter(|x| !v.contains(x) && app.session.catalog.photo(*x).is_some()).collect();
-    v.extend(hidden);
-    if v.is_empty() {
-        v.extend(app.session.active());
+    let mut remaining: std::collections::HashSet<_> = sel.ids.iter().copied().collect();
+    let mut photos = Vec::new();
+    for &id in vis.iter() {
+        if photos.len() == SURVEY_MAX || remaining.is_empty() {
+            break;
+        }
+        if remaining.remove(&id) {
+            photos.push(id);
+        }
     }
-    v.truncate(SURVEY_MAX);
-    v
+    // Hidden photos (e.g. inside a collapsed stack) follow in selection order.
+    let slots = SURVEY_MAX - photos.len();
+    photos.extend(sel.ids.iter().copied().filter(|&id| remaining.contains(&id) && app.session.catalog.photo(id).is_some()).take(slots));
+    if photos.is_empty() {
+        photos.extend(app.session.active());
+    }
+    photos
 }
 
 /// Move the active photo `d` steps within the survey.

@@ -864,7 +864,7 @@ pub(crate) fn cell_description(app: &LightcraftApp, photo: &lightcraft_catalog::
     spoken
 }
 
-fn paint_cell_thumbnail(
+pub(super) fn paint_cell_thumbnail(
     app: &mut LightcraftApp,
     p: &egui::Painter,
     t: &Tokens,
@@ -972,11 +972,11 @@ fn cell_interaction(
     }
 }
 
-struct ThumbFlags {
-    state: lightcraft_engine::SelectionState,
-    onscreen: bool,
-    ppp: f32,
-    aspect: f32,
+pub(super) struct ThumbFlags {
+    pub state: lightcraft_engine::SelectionState,
+    pub onscreen: bool,
+    pub ppp: f32,
+    pub aspect: f32,
 }
 
 /// How `cell` is drawn: the layout, whether it is on screen, the pixel scale, and the photo's stack position.
