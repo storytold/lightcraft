@@ -306,6 +306,9 @@ const LIST_ENTRIES_AT_MOST: usize = crate::walk::MAX_ENTRIES;
 /// spellings kept in `spelled` (updated by `rename_no_replace`, `copy_no_replace`, `remove_file` and `respell`),
 /// and [`MoveFs::respell`] skips the listing that checks the new spelling in a folder where one respelling was
 /// already seen to take in one rename. A folder where a respelling failed has its exact spellings dropped.
+/// [`MoveFs::stem_sibling`] is answered the same way for a folder listed whole whose names are all ASCII: from the
+/// photo names of that listing, kept in `photos` as files leave and arrive (a name found only in another case drops
+/// the folder's photo names, as for `spelled`), so a batch asks the disk for no photo beside a stem sidecar.
 pub(super) struct ListedSources<'a> {
     inner: &'a dyn MoveFs,
     /// folder → the `.xmp` names in it, lower-cased.
@@ -313,6 +316,9 @@ pub(super) struct ListedSources<'a> {
     /// The same folders → their `.xmp` names spelled exactly, kept as files leave and arrive: they answer
     /// [`MoveFs::listed`] for an uppercase sidecar name without reading the folder again (issue #5849).
     spelled: std::cell::RefCell<HashMap<PathBuf, HashSet<String>>>,
+    /// The same folders → their photo names (by extension), spelled exactly and grouped by stem, kept as files leave
+    /// and arrive: they answer [`MoveFs::stem_sibling`] without reading the folder again (issue #5849).
+    photos: std::cell::RefCell<HashMap<PathBuf, HashMap<String, HashSet<String>>>>,
     /// Folder → whether a respelling there was seen to take in one rename (`true`: the volume changes case in place,
     /// so later ones there skip the listing that checks it) or seen to need two (`false`) (issue #5849).
     respells_in_place: std::cell::RefCell<HashMap<PathBuf, bool>>,
@@ -331,7 +337,7 @@ impl<'a> ListedSources<'a> {
                 *leaving.entry(dir).or_default() += 1;
             }
         }
-        let (mut folders, mut spelled) = (HashMap::new(), HashMap::new());
+        let (mut folders, mut spelled, mut photos) = (HashMap::new(), HashMap::new(), HashMap::new());
         for (dir, n) in leaving {
             if n < LIST_FOLDER_AT {
                 continue;
@@ -347,6 +353,13 @@ impl<'a> ListedSources<'a> {
                 .collect::<Option<Vec<_>>>()
                 .map(|v| v.into_iter().filter(|n| n.to_ascii_lowercase().ends_with(".xmp")).collect());
             if let Some(exact) = exact {
+                let mut by_stem: HashMap<String, HashSet<String>> = HashMap::new();
+                for name in names.iter().filter_map(|n| n.to_str()) {
+                    if let Some((stem, name)) = Self::photo_name(name) {
+                        by_stem.entry(stem).or_default().insert(name);
+                    }
+                }
+                photos.insert(dir.to_path_buf(), by_stem);
                 folders.insert(dir.to_path_buf(), exact.iter().map(|n| n.to_ascii_lowercase()).collect());
                 spelled.insert(dir.to_path_buf(), exact);
             }
@@ -355,7 +368,61 @@ impl<'a> ListedSources<'a> {
             inner,
             folders: std::cell::RefCell::new(folders),
             spelled: std::cell::RefCell::new(spelled),
+            photos: std::cell::RefCell::new(photos),
             respells_in_place: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The stem and name of a photo (by extension), as [`crate::import_move::sibling_photo`] reads them.
+    fn photo_name(name: &str) -> Option<(String, String)> {
+        let path = Path::new(name);
+        crate::import::is_supported(path).then(|| (path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), name.to_string()))
+    }
+
+    /// A file left `p`: its name leaves its folder's photo names. When the folder has the name only in another case,
+    /// the entry left under an alias: as in [`Self::left`], with `one_entry` every spelling of the name goes,
+    /// otherwise the folder's photo names are dropped and the folder is read again.
+    fn photo_left(&self, p: &Path, one_entry: bool) {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else { return };
+        let mut photos = self.photos.borrow_mut();
+        let Some(by_stem) = photos.get_mut(dir) else { return };
+        let Some((stem, name)) = Self::photo_name(name) else {
+            return;
+        };
+        if let Some(names) = by_stem.get_mut(&stem)
+            && names.remove(&name)
+        {
+            if names.is_empty() {
+                by_stem.remove(&stem);
+            }
+            return;
+        }
+        let alias = |n: &String| n.eq_ignore_ascii_case(&name);
+        if !by_stem.values().any(|names| names.iter().any(alias)) {
+            return;
+        }
+        if one_entry {
+            by_stem.values_mut().for_each(|names| names.retain(|n| !alias(n)));
+            by_stem.retain(|_, names| !names.is_empty());
+        } else {
+            photos.remove(dir);
+        }
+    }
+
+    /// A file arrived at `p`: a photo joins its folder's photo names.
+    fn photo_arrived(&self, p: &Path) {
+        let Some(dir) = p.parent() else { return };
+        let mut photos = self.photos.borrow_mut();
+        let Some(by_stem) = photos.get_mut(dir) else { return };
+        match p.file_name().and_then(|n| n.to_str()).filter(|n| n.is_ascii()) {
+            Some(name) => {
+                if let Some((stem, name)) = Self::photo_name(name) {
+                    by_stem.entry(stem).or_default().insert(name);
+                }
+            }
+            None => {
+                photos.remove(dir);
+            }
         }
     }
 
@@ -438,7 +505,9 @@ impl MoveFs for ListedSources<'_> {
         let moved = self.inner.rename_no_replace(a, b);
         if moved.is_ok() {
             self.left(a, false);
+            self.photo_left(a, false);
             self.arrived(b);
+            self.photo_arrived(b);
         }
         moved
     }
@@ -462,11 +531,14 @@ impl MoveFs for ListedSources<'_> {
         };
         if moved.is_ok() {
             self.left(a, true);
+            self.photo_left(a, true);
             self.arrived(b);
+            self.photo_arrived(b);
         } else if let Some(dir) = a.parent() {
             // (a respelling that failed part-way may have left the file under a temporary name: what the folder
             // holds isn't known any more, so its exact spellings are read from the disk again)
             self.spelled.borrow_mut().remove(dir);
+            self.photos.borrow_mut().remove(dir);
         }
         moved
     }
@@ -474,6 +546,7 @@ impl MoveFs for ListedSources<'_> {
         let copied = self.inner.copy_no_replace(a, b);
         if copied.is_ok() {
             self.arrived(b);
+            self.photo_arrived(b);
         }
         copied
     }
@@ -481,11 +554,17 @@ impl MoveFs for ListedSources<'_> {
         let removed = self.inner.remove_file(p);
         if removed.is_ok() {
             self.left(p, false);
+            self.photo_left(p, false);
         }
         removed
     }
     fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
-        self.inner.stem_sibling(sidecar)
+        // (a folder listed whole: its photo names answer, found or not, as `sibling_photo` reads them: by exact stem)
+        let photos = self.photos.borrow();
+        match (sidecar.parent().and_then(|d| photos.get(d)), sidecar.file_stem()) {
+            (Some(by_stem), Some(stem)) => by_stem.get(stem.to_string_lossy().as_ref()).and_then(|names| names.iter().min().cloned()),
+            _ => self.inner.stem_sibling(sidecar),
+        }
     }
     fn listed(&self, p: &Path) -> bool {
         match self.listed_name(p) {

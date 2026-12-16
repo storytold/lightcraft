@@ -239,6 +239,7 @@ impl MoveFs for CountingModel {
         self.fs.remove_file(p)
     }
     fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        self.reads.set(self.reads.get() + 1);
         self.fs.stem_sibling(sidecar)
     }
     fn listed(&self, p: &Path) -> bool {
