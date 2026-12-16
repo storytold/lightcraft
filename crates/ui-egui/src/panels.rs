@@ -258,7 +258,7 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
 }
 
 /// The toast's text wrapped and faded for this frame, and the rectangle it fills on `canvas`,
-/// centred at `y`: the galley to paint, the rectangle, and the colours behind and in it.
+/// centred at `y` when it fits: the galley to paint, the rectangle, and the colours behind and in it.
 fn toast_layout(
     ctx: &egui::Context,
     text: String,
@@ -270,12 +270,33 @@ fn toast_layout(
     let t = Tokens::get(ctx);
     // long messages (a save warning, the web build's notices) wrap within the canvas
     let wrap = (canvas.width() - TOAST_WRAP_MARGIN - TOAST_CLOSE - TOAST_CLOSE_GAP).clamp(TOAST_WRAP_MIN, TOAST_WRAP_MAX);
-    let (background, foreground) =
-        label.map(crate::theme::label_toast_colors).unwrap_or((egui::Color32::from_black_alpha(TOAST_BACKGROUND_ALPHA), t.text));
+    // A neutral toast always sits on a dark photo overlay, even when the surrounding chrome uses dark ink.
+    let (background, foreground) = label
+        .map(crate::theme::label_toast_colors)
+        .unwrap_or_else(|| (egui::Color32::from_black_alpha(TOAST_BACKGROUND_ALPHA), Tokens::default().text));
     let foreground = foreground.gamma_multiply(fade);
     let background = background.gamma_multiply(fade);
-    let galley = ctx.fonts_mut(|f| f.layout(text, t.font(TOAST_FONT), foreground, wrap));
+    let galley = ctx.fonts_mut(|f| {
+        let font = t.font(TOAST_FONT);
+        let full = f.layout(text, font.clone(), foreground, wrap);
+        if full.size().y + TOAST_PAD_Y <= canvas.height() {
+            return full;
+        }
+        // Even at the top of a short canvas, some warnings cannot fit. Keep
+        // the final count or reason and give the live region the full text.
+        let fit = full.rows.iter().take_while(|r| r.rect().bottom() + TOAST_PAD_Y <= canvas.height()).count();
+        let mut lines: Vec<_> = full.rows.iter().take(fit.saturating_sub(2)).map(|r| r.text()).collect();
+        if fit > 1 {
+            lines.push("…".to_owned());
+        }
+        if let Some(last) = full.rows.last() {
+            lines.push(last.text());
+        }
+        f.layout(lines.join("\n"), font, foreground, f32::INFINITY)
+    });
     let size = vec2(galley.size().x + TOAST_PAD_X + TOAST_CLOSE + TOAST_CLOSE_GAP, (galley.size().y + TOAST_PAD_Y).max(TOAST_MIN_HEIGHT));
+    // Measure before moving either a bottom toast or a slideshow's top toast.
+    let y = y.min(canvas.bottom() - size.y / 2.0).max(canvas.top() + size.y / 2.0);
     (galley, Rect::from_center_size(pos2(canvas.center().x, y), size), background, foreground)
 }
 
