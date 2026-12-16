@@ -1,5 +1,5 @@
 //! The pickers that choose one point on the photo (the White Balance selector, the Channel Mixer's
-//! Neutral pick, Point Color's sampler). A click on the photo and the keyboard cursor
+//! Neutral pick, Point Color's sampler, Convert Negative's Film Base and Gray Point selectors). A click on the photo and the keyboard cursor
 //! ([`cursor`]) both end in [`pick_at`], so the lens and perspective mapping and each picker's
 //! follow-up are the same for both.
 //!
@@ -24,6 +24,8 @@ const POINT_PICKERS: &[Picker] = &[
     Picker { tool: "wbPicker", button: "wbPicker", cursor: "White Balance selector point" },
     Picker { tool: "mixerPicker", button: "mixerPicker", cursor: "Channel Mixer neutral pick point" },
     Picker { tool: "pointColor", button: "pointColorPicker", cursor: "Point Color sample point" },
+    Picker { tool: "negBase", button: "negBase", cursor: "Film Base selector point" },
+    Picker { tool: "negGray", button: "negGray", cursor: "Gray Point selector point" },
 ];
 
 fn picker(tool: &str) -> Option<&'static Picker> {
@@ -107,21 +109,54 @@ pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap
     }
 }
 
+/// The photo's interaction ran for something other than a picker: forget the cursor's focus, so a
+/// picker that ended under another tool's overlay (Crop opened by R) does not move the focus when
+/// the Edit panel comes back.
+pub(super) fn forget_focus(ui: &egui::Ui) {
+    ui.data_mut(|d| d.remove_temp::<(String, f64, f64)>(place_key()));
+    ui.data_mut(|d| d.remove_temp::<String>(focused_key()));
+}
+
 /// After the picker whose cursor had the focus has ended (a pick, or Escape), focus goes back to
 /// the button that armed it, where a keyboard user can go on. Called each pass while no picker
 /// is armed.
 pub(super) fn restore_focus(app: &LightcraftApp, ui: &egui::Ui) {
     // an unarmed picker's next session starts at the center again
     ui.data_mut(|d| d.remove_temp::<(String, f64, f64)>(place_key()));
-    let Some(tool) = ui.data_mut(|d| d.remove_temp::<String>(focused_key())) else { return };
+    // the button may be laid out again by the pick itself (a Clear button appears beside the
+    // Film Base row), which gives it another id: the request is made again for a few passes, with
+    // the id the button has by then, until the focus is on it
+    const TRIES: u8 = 3;
+    let (tool, left) = match ui.data_mut(|d| d.remove_temp::<String>(focused_key())) {
+        Some(tool) => (tool, TRIES),
+        None => match ui.data_mut(|d| d.get_temp::<(String, u8)>(retry_key())) {
+            Some((tool, left)) if left > 0 => (tool, left),
+            _ => return,
+        },
+    };
+    ui.data_mut(|d| d.remove_temp::<(String, u8)>(retry_key()));
     let focused = ui.memory(|m| m.focused());
     if focused.is_some_and(|f| f != crate::canvas_keys::id(CURSOR_KEY)) {
         return;
     }
     let button = picker(&tool).and_then(|p| crate::control::widget_hit(app, &format!("icon:{}", p.button)));
-    if let Some(hit) = button {
-        crate::text_field::focus_id(ui.ctx(), hit.id);
+    let Some(hit) = button else { return };
+    if focused == Some(hit.id) {
+        return;
     }
+    // Return or Space still held from the pick: its key repeats would press the button and arm the
+    // picker again, so the focus waits for the release
+    if ui.input(|i| i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space)) {
+        ui.data_mut(|d| d.insert_temp(retry_key(), (tool, left)));
+        return;
+    }
+    crate::text_field::focus_id(ui.ctx(), hit.id);
+    ui.data_mut(|d| d.insert_temp(retry_key(), (tool, left - 1)));
+}
+
+/// The picker whose button the focus is still being returned to, with the passes left to try.
+fn retry_key() -> egui::Id {
+    egui::Id::unique("lc-point-pick-retry")
 }
 
 /// Pick at the screen point `q` of the photo, as a click there does, and end the tool unless the
@@ -132,14 +167,26 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
             // the selector samples the photo's own pixels, so the point clicked goes back through
             // lens and perspective correction to the pixel shown under the pointer
             let n = map.photo_point(q);
-            let _ = app.run("develop.wbPick", json!({"x": n.x, "y": n.y}));
+            if let Err(e) = app.run("develop.wbPick", json!({"x": n.x, "y": n.y})) {
+                app.toast_error(ui.ctx(), e);
+            }
             app.ui.tool.clear();
         }
         "mixerPicker" => mixer_pick(app, ui, map.photo_point(q)),
         "pointColor" => {
             let n = map.norm(q);
-            if let Ok(r) = app.run("pointColor.pick", json!({"x": n.x, "y": n.y})) {
-                app.ui.point_color = r["index"].as_u64().unwrap_or(0) as usize;
+            match app.run("pointColor.pick", json!({"x": n.x, "y": n.y})) {
+                Ok(r) => app.ui.point_color = r["index"].as_u64().unwrap_or(0) as usize,
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
+            app.ui.tool.clear();
+        }
+        tool @ ("negBase" | "negGray") => {
+            // (a point of the scan itself, before a lens or perspective warp moved it)
+            let n = map.for_mask(true).norm(q);
+            let target = if tool == "negBase" { "base" } else { "gray" };
+            if let Err(e) = app.run("develop.negativePick", json!({"x": n.x, "y": n.y, "target": target})) {
+                app.toast_error(ui.ctx(), e);
             }
             app.ui.tool.clear();
         }

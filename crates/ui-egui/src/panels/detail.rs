@@ -899,9 +899,22 @@ struct ToolView<'a> {
     aspect: f32,
 }
 
+/// Whether `tool_interaction` hands the photo to `general_interaction` (and so to the point pickers)
+/// for this panel and tool.
+fn general_route(right: RightPanel, tool: &str) -> bool {
+    match right {
+        RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye => false,
+        RightPanel::Edit => !tool.starts_with("lensBlur"),
+        _ => true,
+    }
+}
+
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    if !general_route(tv.right, &app.ui.tool) {
+        point_pick::forget_focus(ui);
+    }
     if brush_drag(app, ui, resp, tv.right, map) {
         return;
     }
@@ -922,7 +935,8 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
                 (true, Some(before), Some(q)) if before.contains(q) => (CanvasMap::new(tv.frame, v.before_img), v.before_img, *before),
                 _ => (CanvasMap::new(tv.frame, v.img_rect), v.img_rect, v.main_area),
             };
-            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect })
+            let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area));
+            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect }, &keys_view)
         }
     }
 }
@@ -1622,40 +1636,33 @@ struct PhotoPlacement {
     aspect: f32,
 }
 
-fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, placement: &PhotoPlacement) {
+fn general_interaction(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    placement: &PhotoPlacement,
+    keys_view: &(CanvasMap, Rect),
+) {
     let PhotoPlacement { img, canvas, native, aspect } = *placement;
+    // (the Film Base and Gray Point selectors belong to the Convert Negative panel's Advanced rows:
+    // anywhere else a click would switch the shown photo's conversion on)
+    if matches!(app.ui.tool.as_str(), "negBase" | "negGray") && (app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app)) {
+        app.ui.tool.clear();
+        return;
+    }
     if !point_pick::is_picker(&app.ui.tool) {
         point_pick::restore_focus(app, ui);
     }
     if point_pick::is_picker(&app.ui.tool) {
-        point_pick::cursor(app, ui, map, img.intersect(canvas));
+        // the keyboard cursor is on the After view, whatever view the pointer hovers; a click picks
+        // in the view clicked
+        let (keys_map, keys_visible) = keys_view;
+        point_pick::cursor(app, ui, keys_map, *keys_visible);
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
             point_pick::pick_at(app, ui, map, q);
-        }
-        return;
-    }
-    if let Some(target) = match app.ui.tool.as_str() {
-        "negBase" => Some("base"),
-        "negGray" => Some("gray"),
-        _ => None,
-    } {
-        // (the selector belongs to the Convert Negative panel's Advanced rows: anywhere else a click would
-        // switch the shown photo's conversion on)
-        if app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app) {
-            app.ui.tool.clear();
-            return;
-        }
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            // (a point of the scan itself, before a lens or perspective warp moved it)
-            let n = map.for_mask(true).norm(q);
-            if let Err(e) = app.run("develop.negativePick", json!({"x": n.x, "y": n.y, "target": target})) {
-                app.toast(ui.ctx(), e);
-            }
-            app.ui.tool.clear();
         }
         return;
     }
