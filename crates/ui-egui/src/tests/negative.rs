@@ -373,3 +373,72 @@ fn the_menu_entry_toasts_how_many_selected_frames_were_not_measured() {
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("2 frames could not be measured"), "{toast}");
 }
+
+fn flatten(h: &mut Headless, id: u64) {
+    use lightcraft_engine::media::SourceLevel;
+    let flat = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(48, 32, |_, _| [0.8, 0.5, 0.3]));
+    h.app.session.media.insert(lightcraft_catalog::PhotoId(id), SourceLevel::Thumb, flat.clone());
+    h.app.session.media.insert(lightcraft_catalog::PhotoId(id), SourceLevel::Preview, flat);
+}
+
+/// The selection decides what the menu entry converts, also when it leaves out the active photo.
+#[test]
+fn the_menu_entry_converts_the_selected_photos_and_not_an_active_one_outside_them() {
+    let mut h = demo();
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).take(3).collect();
+    h.app.run("library.select", json!({"ids": [ids[1], ids[2]], "active": ids[0]})).unwrap();
+    let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(negative_of(&h, ids[1]).enabled && negative_of(&h, ids[2]).enabled, "the selected photos convert");
+    assert!(!negative_of(&h, ids[0]).enabled, "the active photo outside the selection does not");
+    // all selected photos ready: nothing to convert, the panel still opens
+    h.app.run("develop.reset", json!({"ids": [ids[0]]})).ok();
+    let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!negative_of(&h, ids[0]).enabled);
+    assert_eq!(h.app.ui.right, RightPanel::Negative);
+}
+
+/// A paste from the bottom bar that leaves a frame unmeasured keeps the toast that says so.
+#[test]
+fn the_bottom_bar_paste_keeps_the_not_measured_toast() {
+    let mut h = demo();
+    let ids = select(&mut h, 2);
+    h.request("engine.execute", json!({"command": "develop.negative", "params": {}}), T);
+    h.app.run("develop.copy", json!({"groups": ["convertNegative"]})).unwrap();
+    flatten(&mut h, ids[1]);
+    h.app.run("library.select", json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    h.settle(SETTLE);
+    click(&mut h, "button:copySettings");
+    assert!(negative_of(&h, ids[1]).enabled, "the conversion was pasted");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("could not be measured"), "{toast}");
+}
+
+/// A crop with no pixels at the size of the scan, set on photo `id`.
+fn empty_crop(h: &mut Headless, id: u64) {
+    h.app.run("library.select", json!({"ids": [id], "active": id})).unwrap();
+    h.app.run("develop.merge", json!({"settings": {"crop": {"geometry": {"rect": {"x0": 0.5, "y0": 0.0, "x1": 0.5001, "y1": 1.0}}}}})).unwrap();
+}
+
+/// A roll that fails says why, and one that skips frames counts them without saying they had no pixels.
+#[test]
+fn the_roll_button_toasts_its_error_and_the_skipped_count_is_neutral() {
+    let mut h = demo();
+    let ids = select(&mut h, 3);
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    empty_crop(&mut h, ids[2]);
+    h.app.run("develop.negativeRoll", json!({"photos": ids})).unwrap();
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("1 could not be measured") && !toast.contains("no pixels"), "{toast}");
+    empty_crop(&mut h, ids[0]);
+    empty_crop(&mut h, ids[1]);
+    h.app.run("library.select", json!({"ids": ids, "active": ids[0]})).unwrap();
+    h.settle(SETTLE);
+    h.app.ui.toast = None;
+    click(&mut h, "button:negative-roll");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(!toast.is_empty() && !toast.contains("as a roll"), "the error is shown: {toast:?}");
+}
