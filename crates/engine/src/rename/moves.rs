@@ -463,7 +463,9 @@ pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], share
     move_all_guarded(fs, moves, shares, &HashMap::new())
 }
 
-/// Undo and redo have fixed destinations. Offer a way to keep the other photo's edits there.
+/// The message for a move that would take another photo's XMP sidecar at its destination. Rename and Move to Folder can
+/// be asked for another name; Undo and redo have fixed destinations. Either way, offer a way to keep the other photo's
+/// edits there.
 fn sidecar_conflict(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, packet: &Path, owner: &str) -> String {
     let packet = packet.file_name().unwrap_or_default().to_string_lossy();
     let message = format!("Moving to {to} would take another photo's XMP sidecar, {packet}.");
@@ -478,6 +480,14 @@ fn sidecar_conflict(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, packe
     }
     let name = Path::new(owner).file_name().unwrap_or_default().to_string_lossy();
     format!("{message} It belongs to {name}. Rename {packet} to {name}.xmp without replacing any file, then try again.")
+}
+
+/// Whether `packet`, the stem sidecar at a destination, has the bytes of the stem sidecar `from` has now: what the move
+/// would deliver is already there (a copy this file's own earlier move made and its undo left behind, as an undo skips
+/// a copy back over a sidecar that exists), so the move takes nothing from another photo.
+fn is_copy_of_own_packet(fs: &dyn MoveFs, from: &str, packet: &Path) -> bool {
+    packet_path(fs, from, SidecarNaming::Stem)
+        .is_some_and(|own| matches!((fs.packet_version(&own), fs.packet_version(packet)), (Ok(a), Ok(b)) if a == b))
 }
 
 /// Check the destination packet just before its move: an earlier owner in the batch may have taken it along.
@@ -498,10 +508,11 @@ pub(crate) fn move_all_guarded(
         let result = if let Some(owner) = displaces.get(&m.1)
             && !crate::sidecar::same_stem(&m.0, &m.1)
             && let Some(packet) = packet_path(disk, &m.1, SidecarNaming::Stem)
+            && !is_copy_of_own_packet(disk, &m.0, &packet)
         {
             // History can list moves in a different order than the original batch.
             // Let the departing owner take its packet first, then recheck the disk.
-            // (Only the owner's own move is deferred; ordering a chain such as `p → b.dng, q → p` so each destination is
+            // (Only the arriving move is deferred, so that the owner's own move runs first; ordering a chain such as `p → b.dng, q → p` so each destination is
             // freed before it is used is not attempted: the rename planner never emits one, and such a batch rolls back whole.)
             if deferred < remaining.len()
                 && remaining.iter().any(|(from, to)| {
@@ -536,7 +547,9 @@ pub(crate) fn move_all_guarded(
             stuck.push(m.clone());
         }
         for (d, sidecars) in done.into_iter().rev() {
-            if let Err(e) = move_one(fs, Path::new(&d.1), Path::new(&d.0)) {
+            // (a move whose paths are the same file moved nothing, so there is nothing to take back)
+            let back = if Path::new(&d.0) == Path::new(&d.1) { Ok(()) } else { move_one(fs, Path::new(&d.1), Path::new(&d.0)) };
+            if let Err(e) = back {
                 message.push_str(&format!("; {} could not be moved back to {}: {e}", d.1, d.0));
                 // This move completed before rollback. Its packets stay with the photo at its destination.
                 stuck.push(d.clone());

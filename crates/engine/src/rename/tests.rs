@@ -1676,6 +1676,54 @@ fn redo_takes_the_raws_own_packet_saved_after_it_arrived_beside_a_jpeg() {
 }
 
 #[test]
+fn redo_accepts_the_raws_own_copied_packet_left_at_the_jpegs_name_beside_an_uncatalogued_file() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "redo-copied-packet",
+        &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image)), ("a.jpg", "other", None), ("a.xmp", "raw edits", None)],
+    );
+    rename_one(&mut s, 1, "b");
+    // The uncatalogued JPEG still reads `a.xmp`, so the packet was copied and the copy stays at `b` after Undo.
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"raw edits");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(root.join("a.dng").is_file());
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert!(root.join("b.dng").is_file());
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"raw edits");
+    assert!(!root.join("b.jpg.xmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn undo_leaves_the_packet_of_a_file_that_now_ranks_first_at_the_raws_new_name() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library("undo-higher-ranked", &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image))]);
+    rename_one(&mut s, 1, "b");
+    // Another RAW whose name sorts first joins the stem and saves its own packet while the step is on the stack.
+    let mut other = file_photo(3, &root.join("b.cr3").to_string_lossy());
+    other.kind = Raw;
+    std::fs::write(root.join("b.cr3"), "cr3").unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &serde_json::json!({"ids": [3]})).unwrap();
+    let edits = std::fs::read(root.join("b.xmp")).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(root.join("a.dng").is_file());
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), edits);
+    assert!(!root.join("a.xmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn rolling_back_a_move_onto_the_same_path_is_not_a_stuck_file() {
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/b.jpg", "B"), ("/p/c.jpg", "C")]);
+    fs.fail.borrow_mut().push("/p/c.jpg".into());
+    let moves = [("/p/a.jpg".into(), "/p/a.jpg".into()), ("/p/b.jpg".into(), "/p/b.jpg".into()), ("/p/c.jpg".into(), "/p/y.jpg".into())];
+    let error = move_all(&fs, &moves).unwrap_err();
+    assert!(error.stuck.is_empty(), "{error:?}");
+    assert!(!error.message.contains("could not be moved back"), "{}", error.message);
+}
+
+#[test]
 fn a_sidecar_repair_checks_only_its_own_photos_packets_after_a_batch_gets_stuck() {
     let fs =
         FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/a.xmp", "A edits"), ("/p/b.jpg", "B"), ("/p/b.xmp", "B stem"), ("/p/b.jpg.xmp", "B edits")]);
