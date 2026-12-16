@@ -208,7 +208,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "@Sort",
             "@Stacks",
             "view.filterBar",
-            "view.timeline",
             "library.toggleFilters",
             "library.clearFilter",
             "---",
