@@ -18,6 +18,7 @@ mod prefs;
 mod screenshot;
 mod shell;
 
+pub(crate) use frame::FullscreenCursor;
 #[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
@@ -130,6 +131,7 @@ impl LightcraftApp {
             missing_count_test_delay: None,
             shadow: None,
             drawing_offscreen: false,
+            fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
             pointer_cleanup: false,
@@ -293,7 +295,7 @@ impl LightcraftApp {
         self.gesture = None;
         self.brush_live = None;
         if went_live {
-            let _ = self.session.execute("develop.endInteraction", &serde_json::json!({}));
+            self.end_drag();
         }
     }
 
@@ -328,6 +330,13 @@ impl LightcraftApp {
         self.selection_changes();
         let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
+        if self.ui.tool == "guidedUpright"
+            && (id == "geometry.upright" || id.starts_with("geometry.upright."))
+            && r.as_ref().is_ok_and(|v| v["mode"] != "guided")
+        {
+            self.ui.tool.clear();
+        }
         // a gradient picked to draw a component goes into the mask selected when it was picked: selecting another
         // mask (or another photo) puts it down, so the drag can't add it to a mask nobody chose it for
         if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {
@@ -337,6 +346,7 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        self.end_stale_mask_preview();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
@@ -365,6 +375,46 @@ impl LightcraftApp {
         self.selection_seen.1
     }
 
+    /// The toast for a command that measured several frames: how many could not be measured (a conversion of a
+    /// selection, a paste or a sync), or how many a roll measurement used.
+    fn toast_measurements(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        // several frames, some of which could not be measured (a conversion of a selection, a paste or a sync)
+        if matches!(id, "develop.negative" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
+            && let Some(list) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).filter(|l| !l.is_empty())
+        {
+            // one frame: the reason, as a conversion of one photo says it
+            let why = if let [one] = list.as_slice() { one.get("reason").and_then(Value::as_str) } else { None };
+            let message = match why {
+                Some(why) => i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why),
+                None => i18n::tr_format!(
+                    "{count} frame{} could not be measured, so the film preset's levels are used.",
+                    i18n::plural_s(list.len()),
+                    count = list.len()
+                ),
+            };
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
+        if id == "develop.negativeRoll"
+            && let Some(v) = r.as_ref().ok()
+        {
+            let measured = v.get("measured").and_then(Value::as_array).map_or(0, Vec::len);
+            let skipped = v.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+            let message = if skipped == 0 {
+                i18n::tr_format!("Measured {count} frame{} as a roll.", i18n::plural_s(measured), count = measured)
+            } else {
+                i18n::tr_format!(
+                    "Measured {count} frame{} as a roll. {skipped} could not be measured.",
+                    i18n::plural_s(measured),
+                    count = measured,
+                    skipped = skipped
+                )
+            };
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
+    }
+
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
@@ -385,6 +435,13 @@ impl LightcraftApp {
             params
         };
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        self.after_command(id, &params, &r);
+        r
+    }
+
+    /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
+    /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
+    pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -432,7 +489,7 @@ impl LightcraftApp {
             };
             if let Some(message) = completed {
                 let until = self.tick_now() + TOAST_SECONDS;
-                self.set_toast_before_warning(message, until, true);
+                self.ui.toast = Some((message, until, None));
             }
         }
         // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
@@ -441,9 +498,17 @@ impl LightcraftApp {
             let message =
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
             let until = self.tick_now() + TOAST_SECONDS;
-            self.ui.kept_wb_toast = Some((message.clone(), until));
+            self.ui.kept_wb_toast = Some((message, until));
+        }
+        // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
+        if matches!(id, "develop.negative" | "develop.negativePick")
+            && let Some(why) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_str)
+        {
+            let message = i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why);
+            let until = self.tick_now() + 6.0;
             self.ui.toast = Some((message, until, None));
         }
+        self.toast_measurements(id, r);
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");
@@ -458,7 +523,7 @@ impl LightcraftApp {
             let now = self.tick_now();
             self.ui.toast = Some((text, now + TOAST_SECONDS, label));
         }
-        match &r {
+        match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
@@ -482,7 +547,6 @@ impl LightcraftApp {
             }
             Ok(_) => {}
         }
-        r
     }
 
     /// The remembered ratio belongs to the tool until the user starts editing the crop.
@@ -680,23 +744,7 @@ impl LightcraftApp {
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let until = self.tick_now() + secs;
-        self.set_toast_before_warning(text.into(), until, true);
-    }
-
-    /// Shows `text` until `until`, before the warning that a command's photo could not be read while it shows (a toast
-    /// set meanwhile doesn't replace it). The warning keeps the expiry it was given, so later toasts can't keep an old
-    /// read failure announced: with `end_with_warning` the combined toast ends when the warning does, if that is
-    /// sooner; an error the user has to read keeps its own time.
-    fn set_toast_before_warning(&mut self, mut text: String, mut until: f64, end_with_warning: bool) {
-        let t = self.tick_now();
-        if let Some((warning, w_until)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
-            let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
-            text = format!("{text}{sep}{warning}");
-            if end_with_warning {
-                until = until.min(*w_until);
-            }
-        }
-        self.ui.toast = Some((text, until, None));
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -831,7 +879,7 @@ impl LightcraftApp {
     /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
         let until = self.tick_now() + ERROR_TOAST_SECONDS;
-        self.set_toast_before_warning(text.into(), until, false);
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is

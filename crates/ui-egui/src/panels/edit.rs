@@ -31,7 +31,7 @@ mod light_controls;
 mod mixer;
 mod sliders;
 mod value_keys;
-pub(crate) use value_keys::take_horizontal;
+pub(crate) use value_keys::{slider_command, take_horizontal};
 
 /// The Edit panel's key hooks over host input, in the order that keeps one arrow press from nudging twice: the
 /// hovered value readout takes its keys first, then the Light and Color rows' hovered-or-focused ones.
@@ -367,7 +367,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         ui.add_space(8.0);
     });
-    section(app, ui, &d, "color", "Color", |app, ui, d| {
+    let bw = crate::is_bw(&d);
+    section(app, ui, &d, "color", if bw { "Black & White" } else { "Color" }, |app, ui, d| {
         // White balance row
         egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 2 }).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -397,15 +398,37 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
         color_controls::values(app, ui, d, raw);
-        color_controls::adjustment(app, ui, d, "color.vibrance");
-        color_controls::adjustment(app, ui, d, "color.saturation");
+        let strength = |app: &mut LightcraftApp, ui: &mut egui::Ui| {
+            color_controls::adjustment(app, ui, d, "color.vibrance");
+            color_controls::adjustment(app, ui, d, "color.saturation");
+        };
+        if !bw {
+            strength(app, ui);
+        }
         ui.add_space(6.0);
         let open = app.ui.flyout_open("mixer");
-        if flyout_row(ui, "mixer", if crate::is_bw(d) { "B&W Mixer" } else { "Color Mixer" }, Icon::Radial, open).clicked() {
+        if flyout_row(ui, "mixer", if bw { "B&W Mixer" } else { "Color Mixer" }, Icon::Radial, open).clicked() {
             app.ui.toggle_flyout("mixer");
         }
         if open {
             mixer(app, ui, d);
+        }
+        // Chroma still scales a non-neutral band's contribution to lightness. Keep
+        // these controls available without placing them ahead of the B&W mixer.
+        if bw {
+            let open = app.ui.flyout_open("bwConversion");
+            if flyout_row(ui, "bwConversion", "Advanced Mix", Icon::Sliders, open).clicked() {
+                app.ui.toggle_flyout("bwConversion");
+            }
+            if open {
+                let space = &craft::ui::runtime::env::Env::of(ui).tokens.space;
+                let margin = egui::Margin::symmetric(space.inset.page_margin as i8, space.gap.row as i8);
+                egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                    let note = crate::i18n::tr("Vibrance and Saturation can change the strength of the B&W mix.");
+                    ui.label(egui::RichText::new(note).color(t.text_label));
+                });
+                strength(app, ui);
+            }
         }
         let open = app.ui.flyout_open("grading");
         if flyout_row(ui, "grading", crate::i18n::tr("Color Grading"), Icon::Presets, open).clicked() {
