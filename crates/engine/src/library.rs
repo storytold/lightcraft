@@ -410,9 +410,9 @@ struct PrefsFile {
     /// `PrepState::prepared`). Read leniently, like `prep`.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_prepared")]
     prepared_previews: Vec<crate::prep::Prepared>,
-    /// The largest finished preview size, including builds of individual selections.
+    /// Extra space for built views larger than a standard preview, in bytes.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
-    retained_preview_edge: Option<usize>,
+    retained_preview_extra: Option<u64>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -1077,8 +1077,9 @@ impl Session {
         self.cache_mb = prefs.cache_mb;
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
         self.prep.prepared = prefs.prepared_previews;
-        self.prep.retained_edge = prefs.retained_preview_edge.filter(|edge| (256..=8192).contains(edge));
-        self.prep.building_edge = None;
+        self.prep.retained_extra = prefs.retained_preview_extra.unwrap_or_default();
+        self.prep.reservations.clear();
+        self.prep.largest_loupe = 0;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
@@ -1662,7 +1663,7 @@ impl Session {
             cache_mb: self.cache_mb,
             prep: self.prep.library,
             prepared_previews: self.prep.prepared.clone(),
-            retained_preview_edge: self.prep.retained_edge,
+            retained_preview_extra: (self.prep.retained_extra > 0).then_some(self.prep.retained_extra),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
@@ -1729,38 +1730,51 @@ impl Session {
     /// Make room for the previews being prepared and those a previous build left on disk.
     /// In particular the grid can write thumbnails before the loupe first reports its size.
     pub fn automatic_cache_bytes(&self) -> u64 {
-        let edge =
-            self.prep.prepared.iter().map(|p| p.edge).chain(self.prep.retained_edge).chain(self.prep.building_edge).fold(self.loupe_edge, usize::max);
-        crate::media::disk_cache_bytes_for_edge(self.catalog.len(), crate::cmd::previews::preview_step(edge))
+        let edge = self.prep.prepared.iter().map(|p| p.edge).fold(self.loupe_edge.max(self.prep.largest_loupe), usize::max);
+        let photos = self.catalog.len();
+        let browsing = crate::media::preview_extra_bytes(crate::cmd::previews::preview_step(edge)).saturating_mul(photos as u64);
+        let reserved = self.prep.reservations.iter().fold(self.prep.retained_extra, |bytes, b| bytes.saturating_add(b.sizes.planned));
+        crate::media::disk_cache_bytes(photos, browsing.max(reserved))
     }
 
-    /// Keep a successful build's space even when a queued build replaces its status before
-    /// the next frame. Release a failed or cancelled build's reservation. Like prepared
-    /// views, a cache hint that couldn't be saved mustn't leave unsaved edits behind.
+    /// A cache hint is not a user edit. Keep it in memory for the next preferences
+    /// write if this one fails, without losing an earlier error or blocking a switch.
+    pub(crate) fn save_preview_sizes(&mut self) {
+        if self.library.as_ref().is_some_and(|l| l.on_disk)
+            && let Err(e) = self.save_prefs_or_undo(|_| {})
+        {
+            log::warn!("preview cache: {e}");
+        }
+    }
+
+    /// Release temporary space once the last lane stops. A failed photo or a late
+    /// cancel doesn't remove the views the build already wrote.
     pub(crate) fn finish_preview_budget(&mut self) {
         use std::sync::atomic::Ordering;
-        let Some(edge) = self.prep.building_edge else { return };
-        let Some(build) = self.preview_build.as_ref().filter(|b| b.finished.load(Ordering::Acquire)) else { return };
-        self.prep.building_edge = None;
-        if edge > self.prep.retained_edge.unwrap_or(crate::cmd::previews::STANDARD_EDGE)
-            && !build.cancel.load(Ordering::Relaxed)
-            && build.failed.load(Ordering::Relaxed) == 0
-            && build.error().is_none()
-        {
-            let previous = self.prep.retained_edge.replace(edge);
-            if self.library.as_ref().is_some_and(|l| l.on_disk)
-                && let Err(e) = self.save_prefs_or_undo(|s| s.prep.retained_edge = previous)
-            {
-                log::warn!("preview cache: {e}");
+        let before = self.prep.reservations.len();
+        let mut extra = self.prep.retained_extra;
+        self.prep.reservations.retain(|b| {
+            if !b.finished.load(Ordering::Acquire) {
+                return true;
             }
+            extra = b.sizes.retained(extra);
+            false
+        });
+        if extra != self.prep.retained_extra {
+            self.prep.retained_extra = extra;
+            self.save_preview_sizes();
         }
-        self.fit_disk_cache();
+        if before != self.prep.reservations.len() {
+            self.fit_disk_cache();
+        }
     }
 
-    /// Keep the enforced limit in step with Settings even with background preparation off.
+    /// A smaller window doesn't shrink the previews browsing already put on disk.
     pub fn note_loupe_edge(&mut self, edge: usize) {
-        let previous = std::mem::replace(&mut self.loupe_edge, edge);
-        if self.cache_mb == 0 && crate::cmd::previews::preview_step(previous) != crate::cmd::previews::preview_step(edge) {
+        self.loupe_edge = edge;
+        let previous = self.prep.largest_loupe;
+        self.prep.largest_loupe = previous.max(edge);
+        if self.cache_mb == 0 && crate::cmd::previews::preview_step(previous) < crate::cmd::previews::preview_step(edge) {
             self.fit_disk_cache();
         }
     }

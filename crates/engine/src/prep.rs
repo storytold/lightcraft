@@ -246,11 +246,12 @@ pub struct PrepState {
     /// most [`MAX_PREPARED`]; kept in the library's `prefs.json`, so opening the library again
     /// doesn't go over its photos.
     pub prepared: Vec<Prepared>,
-    /// Largest standard size left by a completed build. A menu or CLI build doesn't
-    /// mark a whole view prepared, but its files need room after the next launch too.
-    pub(crate) retained_edge: Option<usize>,
-    /// Temporary space for the current build, cleared on a library switch.
-    pub(crate) building_edge: Option<usize>,
+    /// Extra bytes for the large previews a build left on disk, including menu or CLI selections.
+    pub(crate) retained_extra: u64,
+    /// Keep a replaced background build here until its last lane has stopped writing.
+    pub(crate) reservations: Vec<Arc<PreviewBuild>>,
+    /// Largest loupe used in this library since the cache was opened or discarded.
+    pub(crate) largest_loupe: usize,
     /// What the running build records if it ends cleanly, with the library it was started in:
     /// (library generation, what it prepares).
     pending: Option<(u64, Prepared)>,
@@ -541,18 +542,18 @@ impl Session {
         self.prep.settings()
     }
 
-    /// The files these sizes describe have gone. A worker finishing after the clear
-    /// mustn't restore either a prepared view or its reservation.
-    pub(crate) fn forget_preview_sizes(&mut self) -> crate::Result<()> {
+    /// Discard the hints too, even if some files could only be trimmed later.
+    /// A worker finishing after the clear mustn't restore a view or its reservation.
+    pub(crate) fn forget_preview_sizes(&mut self) {
         self.prep.pending = None;
-        self.prep.building_edge = None;
-        let changed = self.prep.retained_edge.take().is_some() || !self.prep.prepared.is_empty();
+        self.prep.reservations.clear();
+        self.prep.largest_loupe = self.loupe_edge;
+        let changed = std::mem::take(&mut self.prep.retained_extra) > 0 || !self.prep.prepared.is_empty();
         self.prep.prepared.clear();
         self.fit_disk_cache();
         if changed {
-            self.save_prefs()?;
+            self.save_preview_sizes();
         }
-        Ok(())
     }
 
     /// Advance the background preparation (cheap; call every frame). `mode`: what the user is doing;
@@ -600,7 +601,11 @@ impl Session {
                 && !b.cancel.load(Ordering::Relaxed)
                 && b.failed.load(Ordering::Relaxed) == 0
                 && b.error().is_none()
-                && let Some((generation, marker)) = pending
+                && let Some((generation, marker)) = pending.map(|(generation, mut marker)| {
+                    // A reused loupe preview may fit the current canvas but not the next step.
+                    marker.edge = b.sizes.prepared_edge(marker.edge);
+                    (generation, marker)
+                })
                 && generation == self.library_generation()
                 && self.prep.prepared.first() != Some(&marker)
             {
@@ -834,6 +839,7 @@ impl Session {
                 marker = Some(Prepared { view: plan.view_marker(), edge: standard });
                 let launch = crate::cmd::previews::Launch {
                     edge: Some(standard),
+                    minimum: Some(crate::cmd::previews::standard_edge(self)),
                     background: true,
                     force: false,
                     row: true,

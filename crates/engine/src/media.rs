@@ -43,12 +43,12 @@ pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
-pub(crate) use source::disk_cache_bytes_for_edge;
 pub use source::{
     DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, MakeProduct, PairLoader,
     PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
     face_edge, thumb_bucket,
 };
+pub(crate) use source::{disk_cache_bytes, preview_extra_bytes};
 
 pub struct MediaCache {
     settings_hashes: SettingsHashes,

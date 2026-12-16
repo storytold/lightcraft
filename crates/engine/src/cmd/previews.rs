@@ -4,7 +4,7 @@
 //! the activity stack, issue #345), or inline with `wait` (CLI, MCP, tests).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -16,9 +16,53 @@ use crate::{Result, Session};
 /// The long edge of a standard-sized preview.
 pub const STANDARD_EDGE: usize = 2048;
 
+/// A selection can mix existing views, small originals and new large renders. Reserve
+/// space for the jobs we planned, then keep the estimate for what actually made it
+/// into the cache, even when another lane failed or the build was cancelled.
+#[derive(Debug, Default)]
+pub(crate) struct BuildSizes {
+    /// Automatic builds can accept an existing view between the loupe and the next step.
+    minimum: Option<usize>,
+    smaller: AtomicBool,
+    pub(crate) planned: u64,
+    kept: AtomicU64,
+    growth: AtomicU64,
+    wrote: AtomicBool,
+}
+
+impl BuildSizes {
+    /// `replaced` is absent for a cache hit, zero for a new file, or the long
+    /// edge of the view this write replaced.
+    fn record(&self, edge: usize, requested: usize, replaced: Option<usize>) {
+        if self.minimum.is_some() && (edge as f64) < requested as f64 * 0.99 {
+            self.smaller.store(true, Ordering::Relaxed);
+        }
+        let extra = crate::media::preview_extra_bytes(edge);
+        self.kept.fetch_add(extra, Ordering::Relaxed);
+        if let Some(old) = replaced {
+            self.growth.fetch_add(extra.saturating_sub(crate::media::preview_extra_bytes(old)), Ordering::Relaxed);
+            self.wrote.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn prepared_edge(&self, step: usize) -> usize {
+        if self.smaller.load(Ordering::Relaxed) { self.minimum.unwrap_or(step) } else { step }
+    }
+
+    pub(crate) fn retained(&self, previous: u64) -> u64 {
+        if !self.wrote.load(Ordering::Relaxed) {
+            return previous;
+        }
+        // Add only the growth, so an overlapping selection or a forced rewrite
+        // doesn't count twice. Existing hits may predate any saved size hint.
+        previous.saturating_add(self.growth.load(Ordering::Relaxed)).max(self.kept.load(Ordering::Relaxed))
+    }
+}
+
 /// A preview build in progress.
 #[derive(Debug, Default)]
 pub struct PreviewBuild {
+    pub(crate) sizes: BuildSizes,
     pub total: usize,
     pub done: AtomicUsize,
     pub failed: AtomicUsize,
@@ -122,15 +166,34 @@ pub(crate) fn jobs_for(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: O
 /// (`cache` of the thumbnail job), on disk when the cache has one: a render the loupe kept only in
 /// memory (its deferred disk write skipped) is built again, and written. Only file headers are read.
 pub(crate) fn already_built(jobs: &[RenderJob]) -> bool {
+    built_for(jobs, None)
+}
+
+fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
+    let mut view = None;
+    for j in jobs {
+        if j.view_cache.is_some() {
+            let requested = j.request.max_w.max(j.request.max_h);
+            let need = sizes.and_then(|s| s.minimum).unwrap_or(requested).min(requested);
+            let Some(edge) = j
+                .view_reads()
+                .filter_map(|(cache, key)| cache.stored_dims(key))
+                .map(|(w, h)| w.max(h))
+                .find(|&edge| edge as f64 >= need as f64 * 0.99)
+            else {
+                return false;
+            };
+            view = Some((edge, requested));
+        } else if !j.cache_reads().any(|(cache, key)| cache.stored_dims(key).is_some()) {
+            return false;
+        }
+    }
+    // Count the view only after confirming the thumbnail too. Otherwise the photo
+    // is rendered again and the write below accounts for it.
+    if let (Some(sizes), Some((edge, requested))) = (sizes, view) {
+        sizes.record(edge, requested, None);
+    }
     !jobs.is_empty()
-        && jobs.iter().all(|j| {
-            if j.view_cache.is_some() {
-                let want = j.request.max_w.max(j.request.max_h) as f64;
-                j.view_reads().any(|(cache, key)| cache.stored_dims(key).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99))
-            } else {
-                j.cache_reads().any(|(cache, key)| cache.stored_dims(key).is_some())
-            }
-        })
 }
 
 /// Photos some preview build is rendering right now, by (the cache they go to, photo id): two
@@ -246,16 +309,17 @@ impl Drop for Running {
 /// Make `state` the session's current build. A build that ended and was not announced yet ([`PreviewBuild::reported`])
 /// is kept for the frontend to announce ([`Session::take_unreported_builds`]), so that starting the next one right
 /// after it (as a build waiting in line does) does not lose its result, its failed count or its error.
-fn set_current(s: &mut Session, state: Arc<PreviewBuild>, edge: Option<usize>) -> Option<usize> {
+fn set_current(s: &mut Session, state: Arc<PreviewBuild>) {
     s.finish_preview_budget();
-    let previous = std::mem::replace(&mut s.prep.building_edge, edge.filter(|_| state.total > 0));
+    if state.sizes.planned > 0 {
+        s.prep.reservations.push(state.clone());
+    }
     if let Some(old) = s.preview_build.replace(state)
         && old.finished.load(Ordering::Relaxed)
         && !old.reported.load(Ordering::Relaxed)
     {
         s.keep_unreported_build(old);
     }
-    previous
 }
 
 /// What a build of `ids` was asked, as it runs later (from the line): the photos written out (the selection or the
@@ -299,12 +363,12 @@ fn wait_in_line(s: &Session, c: &str, p: &Value, what: &str, busy: bool, request
 /// (the grid thumbnail is made from the view's source instead of decoding the file again).
 /// `None` when `cancel` was asked for before a job started: that photo is not counted as done.
 /// `force`: the grid thumbnail is rendered too, not taken from the cache it is written to.
-fn run_photo_cancellable(jobs: Vec<RenderJob>, cancel: Option<&AtomicBool>, force: bool) -> Option<bool> {
+fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
     let mut decoded: Option<crate::media::DecodedSource> = None;
     let mut ok = true;
     for mut j in jobs {
         // between a photo's own previews too (a cancelled 1:1 view skips its grid thumbnail)
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if build.is_some_and(|b| b.cancel.load(Ordering::Relaxed)) {
             return None;
         }
         if let Some(src) = &decoded
@@ -318,7 +382,7 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, cancel: Option<&AtomicBool>, forc
         // queue the write, and would serve a smaller cached view.)
         // A preview that isn't kept fails the photo: it is not built (a full or unwritable cache folder, or the
         // cache discarded while the photo rendered).
-        let keep = j.view_cache.take().map(|v| (v, j.cache_generation));
+        let keep = j.view_cache.take().map(|v| (v, j.cache_generation, j.request.max_w.max(j.request.max_h)));
         // forced: the thumbnail job's cache is only written to, after the render (a job reads its cache first;
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
@@ -336,15 +400,24 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, cancel: Option<&AtomicBool>, forc
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
-        if let (Some(((cache, key), generation)), Ok(img)) = (keep, r.rendered.as_ref())
-            && !cache.put_at(generation, key, Arc::new(img.image.clone()))
-        {
-            if cache.generation() == generation {
-                log::warn!("building previews: the view preview could not be written to the cache folder");
+        if let (Some(((cache, key), generation, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
+            let old = if requested > STANDARD_EDGE && build.is_some_and(|b| b.sizes.planned > 0) {
+                cache.stored_dims(key).map_or(0, |(w, h)| w.max(h))
             } else {
-                log::warn!("building previews: the preview cache was discarded while the photo rendered");
+                0
+            };
+            if cache.put_at(generation, key, Arc::new(img.image.clone())) {
+                if let Some(b) = build {
+                    b.sizes.record(img.image.width.max(img.image.height), requested, Some(old));
+                }
+            } else {
+                if cache.generation() == generation {
+                    log::warn!("building previews: the view preview could not be written to the cache folder");
+                } else {
+                    log::warn!("building previews: the preview cache was discarded while the photo rendered");
+                }
+                ok = false;
             }
-            ok = false;
         }
         ok &= r.rendered.is_ok();
         if decoded.is_none() {
@@ -528,12 +601,12 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            if (!force && already_built(&photo_jobs)) || (state.background && online_only(&photo_jobs)) {
+            if (!force && built_for(&photo_jobs, Some(&state.sizes))) || (state.background && online_only(&photo_jobs)) {
                 state.skipped.fetch_add(1, Ordering::Relaxed);
             } else if let Some((held, shared)) = Building::wait(id, &photo_jobs, &state.cancel) {
                 // another build was rendering this photo: what it made counts, if it made it (not
                 // for a forced build, which renders every photo itself)
-                if !force && shared && (held.is_none() || already_built(&photo_jobs)) {
+                if !force && shared && (held.is_none() || built_for(&photo_jobs, Some(&state.sizes))) {
                     state.shared.fetch_add(1, Ordering::Relaxed);
                     let done = state.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
                     if let Some(task) = task {
@@ -546,7 +619,7 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                     gate.enter();
                 }
                 let outcome =
-                    crate::guard::catch("building previews", || run_photo_cancellable(photo_jobs, Some(&state.cancel), force)).unwrap_or(Some(false));
+                    crate::guard::catch("building previews", || run_photo_cancellable(photo_jobs, Some(state), force)).unwrap_or(Some(false));
                 let Some(ok) = outcome else { break };
                 if !ok {
                     state.failed.fetch_add(1, Ordering::Relaxed);
@@ -594,6 +667,8 @@ pub(crate) fn preview_step(edge: usize) -> usize {
 /// What starts a build once its photos' jobs are planned.
 pub(crate) struct Launch {
     pub edge: Option<usize>,
+    /// Smallest acceptable cached view for an automatic build. Explicit sizes are exact.
+    pub minimum: Option<usize>,
     pub background: bool,
     pub force: bool,
     /// `false`: the job that asked shows the progress in its own row.
@@ -721,9 +796,15 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     // tests: this invocation's gate, consumed here so an early error cannot attach it to a later build
     #[cfg(test)]
     let gate = test_gate::take();
-    let edge = match str_param(p, "size").unwrap_or("standard") {
-        "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or_else(|| preview_step(standard_edge(s)), |e| e.clamp(256, 8192) as usize)),
-        "full" | "1:1" => None,
+    let (edge, minimum) = match str_param(p, "size").unwrap_or("standard") {
+        "standard" => match p.get("edge").and_then(Value::as_u64) {
+            Some(edge) => (Some(edge.clamp(256, 8192) as usize), None),
+            None => {
+                let need = standard_edge(s);
+                (Some(preview_step(need)), Some(need))
+            }
+        },
+        "full" | "1:1" => (None, None),
         other => return Err(bad(C, format!("unknown size `{other}` (standard|full)"))),
     };
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false);
@@ -731,6 +812,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     let queue = queue_param(p);
     let launch = Launch {
         edge,
+        minimum,
         background,
         force,
         row: p.get("row").and_then(Value::as_bool).unwrap_or(true),
@@ -776,9 +858,21 @@ fn launch_build(
     // start leaves it running and in place: CodeRabbit on #3544)
     let previous = s.preview_build.clone();
     let order = jobs.iter().map(|j| j.0).collect();
+    // Each job already caps its view at the original's size. An explicit selection
+    // needs room for those photos only, even when it asks for the largest edge.
+    let planned = if edge.is_some() {
+        jobs.iter()
+            .flat_map(|(_, jobs)| jobs)
+            .filter(|j| j.view_cache.is_some())
+            .map(|j| crate::media::preview_extra_bytes(j.request.max_w.max(j.request.max_h)))
+            .sum()
+    } else {
+        0
+    };
+    let sizes = BuildSizes { minimum: launch.minimum, planned, ..Default::default() };
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state = PreviewBuild { total: jobs.len(), background, order, cancel, ..Default::default() };
+    let mut build_state = PreviewBuild { total: jobs.len(), background, order, cancel, sizes, ..Default::default() };
     #[cfg(test)]
     {
         build_state.gate = launch.gate;
@@ -787,7 +881,7 @@ fn launch_build(
     if let Some((at, backward)) = from {
         state.focus_on(at, backward);
     }
-    let previous_edge = set_current(s, state.clone(), edge);
+    set_current(s, state.clone());
     s.fit_disk_cache();
     let task = match adopted_task {
         Some(task) => {
@@ -804,6 +898,7 @@ fn launch_build(
             cancel.store(true, Ordering::Relaxed);
         }
         run_all(jobs, &run.state, run.task.as_ref(), lanes, force);
+        s.finish_preview_budget();
         return Ok(state.json());
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -825,8 +920,7 @@ fn launch_build(
             // build it was to replace carries on
             state.finished.store(true, Ordering::Release);
             s.preview_build = previous;
-            s.prep.building_edge = previous_edge;
-            s.fit_disk_cache();
+            s.finish_preview_budget();
             return Err(bad(C, format!("could not start: {e}")));
         }
         if let Some(cancel) = gives_way {
@@ -834,7 +928,7 @@ fn launch_build(
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (previous, previous_edge);
+    let _ = previous;
     Ok(state.json())
 }
 
@@ -1080,7 +1174,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     if background {
         let state = Arc::new(PreviewBuild { total: jobs.len(), what, ..Default::default() });
         let previous = s.preview_build.clone();
-        let previous_edge = set_current(s, state.clone(), None);
+        set_current(s, state.clone());
         // (this build always has its row)
         let run = Running { task: Some(task_for(s, &state)), state: state.clone() };
         let work = move || {
@@ -1104,7 +1198,6 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
             // (CodeRabbit on #3077)
             state.finished.store(true, Ordering::Release);
             s.preview_build = previous;
-            s.prep.building_edge = previous_edge;
             return Err(bad(C, format!("could not start: {e}")));
         }
         s.fit_disk_cache();

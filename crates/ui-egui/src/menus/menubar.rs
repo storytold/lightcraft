@@ -613,10 +613,9 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
     }
 }
 
-/// The parameterized submenus.
-/// The params of Build Standard-Sized Previews: automatic builds as big as the loupe on this screen shows photos
-/// (the engine's standard size, once a loupe has been drawn); before that, in a fresh session, the standard
-/// 2560 px, not the engine's 2048 px minimum, so a typical fit view needn't render again; a chosen limit is used as is.
+/// Build Standard-Sized Previews uses 2560 px until the loupe has been drawn. After that,
+/// automatic builds keep previews that fit and round new ones up to the next 512 px step
+/// between 2048 and 8192 px. A limit chosen in Settings is used as given.
 pub(crate) fn standard_build_params(settings: &crate::state::AppSettings, loupe_edge: usize) -> Value {
     match settings.preview_limit {
         0 if loupe_edge == 0 => json!({"size": "standard", "edge": settings.standard_preview_edge()}),
