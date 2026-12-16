@@ -433,6 +433,10 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCounts {
+    #[serde(default)]
+    pub mode: lightcraft_engine::sync::SyncMode,
+    #[serde(default)]
+    pub sidecars: usize,
     /// The folder isn't there (moved, renamed, or on a disk that isn't connected).
     #[serde(default)]
     pub offline: bool,

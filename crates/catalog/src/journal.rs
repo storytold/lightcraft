@@ -74,8 +74,9 @@
 //! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
-//! | 19 | smart albums with missing metadata | `Filter.missing` |
-//! | 20 | smart albums with JPEG photos only | `Filter.jpeg_only` |
+//! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
+//! | 20 | smart albums with missing metadata | `Filter.missing` |
+//! | 21 | smart albums with JPEG photos only | `Filter.jpeg_only` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -129,9 +130,15 @@ pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
+/// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
+const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
+/// The format that records missing-metadata smart album filters (`Filter.missing`).
+const MISSING_FILTER_FORMAT_VERSION: u32 = 20;
+/// The format that records JPEG-only smart album filters (`Filter.jpeg_only`).
+const JPEG_FILTER_FORMAT_VERSION: u32 = 21;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -1028,16 +1035,20 @@ impl Journal {
     /// Older readers would lose source facts or silently drop a smart album constraint.
     /// Wait for a current snapshot before writing these changes to the log.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
-        if self.behind.is_none() {
+        let Some(behind) = self.behind else {
             return false;
-        }
+        };
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
-                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } => return true,
-                Op::AddPhoto { photo } if photo.source_relative_wb.is_some() => return true,
-                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| f.missing.is_some() || f.jpeg_only) => return true,
-                Op::SetAlbumRules { rules, .. } if rules.missing.is_some() || rules.jpeg_only => return true,
+                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if behind < SOURCE_FACTS_FORMAT_VERSION => return true,
+                Op::AddPhoto { photo } if photo.source_relative_wb.is_some() && behind < SOURCE_FACTS_FORMAT_VERSION => return true,
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| f.missing.is_some()) && behind < MISSING_FILTER_FORMAT_VERSION => {
+                    return true;
+                }
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| f.jpeg_only) && behind < JPEG_FILTER_FORMAT_VERSION => return true,
+                Op::SetAlbumRules { rules, .. } if rules.missing.is_some() && behind < MISSING_FILTER_FORMAT_VERSION => return true,
+                Op::SetAlbumRules { rules, .. } if rules.jpeg_only && behind < JPEG_FILTER_FORMAT_VERSION => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
