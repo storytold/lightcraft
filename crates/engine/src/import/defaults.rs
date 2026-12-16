@@ -107,4 +107,5 @@ pub fn apply_import_look(s: &Session, p: &mut Photo) {
             p.import_look = None;
         }
     }
+    p.imported_hot_pixels_on = p.develop.detail.nr_outliers;
 }
