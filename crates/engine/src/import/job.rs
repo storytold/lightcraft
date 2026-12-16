@@ -128,6 +128,13 @@ impl Prepared {
         }
     }
 
+    /// Read the Auto white balance pixels of the batch again, as [`ImportJob::prepare`] does with `cancel` as it is now:
+    /// whether a Cancel left a file unread.
+    #[cfg(test)]
+    pub(crate) fn read_autos(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        job.auto_reader.read(&mut self.items, cancel)
+    }
+
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
     /// Move (their sources were never touched). Copies stay, like copies of a failed commit.
     pub fn rollback(&self) {
@@ -691,8 +698,8 @@ impl ImportJob {
         }
         self.run_plan(&mut plan, &mut out, cancel);
         // (the slow part of Auto white balance for the preset's photos: here, not in the commit on the session's thread)
-        if !cancel.load(Relaxed) {
-            self.auto_reader.read(&mut out.items);
+        if self.auto_reader.read(&mut out.items, cancel) {
+            out.cut_short = true;
         }
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)

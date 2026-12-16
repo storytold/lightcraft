@@ -525,35 +525,42 @@ impl PresetAutos {
     }
 
     /// Replace those Auto white balances by the photo's own, worked out on the thumbnail source the import's worker read
-    /// ([`super::auto_read`]): nothing is decoded here. A photo without a read of the source it develops from keeps the
+    /// ([`super::auto_read`]): nothing is decoded here. Each holder (the settings, the import look, a History step) is
+    /// measured when the read is the source its own camera profile develops from; one without such a read keeps the
     /// preset's numbers.
     fn work_out(&self, s: &Session, p: &mut Photo, read: Option<&super::auto_read::AutoRead>) {
         use std::sync::Arc;
-        if !(self.develop || self.look) {
+        if !(self.develop || self.look || !self.steps.is_empty()) {
             return;
         }
-        let Some((src, info)) = read.and_then(|r| r.for_photo(s, p)) else {
-            log::warn!("Auto white balance on imported photo {}: its pixels were not read, the preset's numbers stay", p.id.0);
-            return;
-        };
-        let own = |d: &Arc<lightcraft_develop::DevelopSettings>| {
+        let id = p.id.0;
+        let own = |d: &Arc<lightcraft_develop::DevelopSettings>, p: &Photo, what: &str| {
+            let Some((src, info)) = read.and_then(|r| r.for_settings(s, p, d)) else {
+                log::warn!("Auto white balance on imported photo {id}: no read of the source its {what} develop from, the preset's numbers stay");
+                return None;
+            };
             let mut d = (**d).clone();
             crate::work_out_auto_wb(&src, &info, &mut d);
-            d.wb
+            Some(d.wb)
         };
-        if self.develop {
-            let wb = own(&p.develop);
+        if self.develop
+            && let Some(wb) = own(&p.develop, p, "settings")
+        {
             Arc::make_mut(&mut p.develop).wb = wb;
         }
         if self.look
+            && let Some(look) = p.import_look.clone()
+            && let Some(wb) = own(&look, p, "import look")
             && let Some(look) = &mut p.import_look
         {
-            let wb = own(look);
             Arc::make_mut(look).wb = wb;
         }
+        // (a step recorded while the settings were on the preset's Auto keeps it even when the settings left it since)
         for i in &self.steps {
-            if let Some(step) = p.history.get_mut(*i) {
-                let wb = own(&step.settings);
+            if let Some(step) = p.history.get(*i).map(|st| st.settings.clone())
+                && let Some(wb) = own(&step, p, "History step")
+                && let Some(step) = p.history.get_mut(*i)
+            {
                 Arc::make_mut(&mut step.settings).wb = wb;
             }
         }

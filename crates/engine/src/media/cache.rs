@@ -406,7 +406,11 @@ impl MediaCache {
     /// The imported camera profile photo `p` develops with, when its profile setting names one this library has: what a
     /// source decoded with it is tagged with (its id and the file's fingerprint), and the profile.
     pub fn camera_profile_of(&self, p: &Photo) -> Option<(String, Arc<DcpProfile>)> {
-        let id = &p.develop.profile.id;
+        self.camera_profile_named(&p.develop.profile.id)
+    }
+
+    /// [`MediaCache::camera_profile_of`] for the profile setting `id`.
+    pub fn camera_profile_named(&self, id: &str) -> Option<(String, Arc<DcpProfile>)> {
         if !crate::cmd::dcp_profiles::is_dcp_id(id) {
             return None;
         }
@@ -428,10 +432,11 @@ impl MediaCache {
         self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
     }
 
-    /// Whether `a` was decoded as photo `p` is: with the camera profile `p` names and the lens chosen by hand for it (a
-    /// raw's Remove Hot Pixels, which moves a single photosite, is not asked).
-    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo) -> bool {
-        let wanted = self.camera_profile_of(p);
+    /// Whether `a` was decoded as settings of photo `p` that have the profile setting `profile_id` need: with the camera
+    /// profile it names and the lens chosen by hand for `p` (a raw's Remove Hot Pixels, which moves a single photosite,
+    /// is not asked). The import look of a photo may name another camera profile than its settings do.
+    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, profile_id: &str) -> bool {
+        let wanted = self.camera_profile_named(profile_id);
         a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str()) && a.fits_lens(chosen_lens(p).as_deref())
     }
 

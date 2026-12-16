@@ -6186,3 +6186,75 @@ fn a_local_import_with_an_auto_white_balance_preset_leaves_the_photo_untouched()
     assert!(p.untouched_local());
     let _ = std::fs::remove_dir_all(src);
 }
+
+/// A History step the preset was recorded as has the photo's own Auto even when the settings left the preset's Auto
+/// since (a recipe that names white balance: `ImportJob::new` refuses one, the commit must not rely on that).
+#[test]
+fn a_history_step_of_an_auto_preset_has_the_photos_own_auto_after_a_recipe_names_white_balance() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("auto-wb-step");
+    write_png(&src.join("one.png"), 40);
+    let mut s = Session::new().with_fs();
+    let preset = auto_foreign_preset();
+    let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset.clone()), ..Default::default() }).unwrap();
+    let prepared = job.prepare(&[src.join("one.png").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    let opts = ImportOptions { recipe: vec![("wb.temp".into(), 6000.0)], ..job.opts.clone() };
+    commit_prepared(&mut s, &opts, job.now(), prepared).unwrap();
+    let p = s.catalog.photos().find(|p| p.file_name == "one.png").unwrap();
+    assert_eq!(p.develop.wb.temp, 6000.0, "the recipe's own white balance");
+    let step = p.history.iter().find(|h| h.label.starts_with("Preset")).expect("the preset's step");
+    assert_eq!(step.settings.wb.mode, lightcraft_develop::WbMode::Auto);
+    assert_ne!((step.settings.wb.temp, step.settings.wb.tint), (3000.0, 40.0), "the preset's numbers are not this photo's");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// The import look (the default preset's, which the Before view shows) is worked out on the photo's pixels also when a
+/// sidecar gives the settings a white balance of their own: the sidecar's numbers stay in the settings.
+#[test]
+fn the_import_look_gets_its_own_auto_when_a_sidecar_names_white_balance() {
+    use crate::import::ImportOptions;
+    use lightcraft_develop::{DevelopSettings, WbMode, WbScale, WhiteBalance};
+    let src = temp_dir("auto-wb-look-sidecar");
+    write_png(&src.join("one.png"), 40);
+    let sidecar =
+        DevelopSettings { wb: WhiteBalance { mode: WbMode::Custom, temp: 4800.0, tint: 12.0, scale: WbScale::Kelvin }, ..Default::default() };
+    let xmp = lightcraft_meta::write_xmp_lc(
+        &lightcraft_meta::Metadata { rating: Some(3), ..Default::default() },
+        &[("settings", serde_json::to_string(&sidecar).unwrap().as_str())],
+    );
+    std::fs::write(src.join("one.xmp"), &xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    s.presets.push(auto_foreign_preset());
+    s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+    let p = import_with_opts(&mut s, &src, "one.png", ImportOptions::default());
+    assert_eq!((p.develop.wb.mode, p.develop.wb.temp, p.develop.wb.tint), (WbMode::Custom, 4800.0, 12.0), "the sidecar's own");
+    let look = p.import_look.as_ref().expect("the default preset's look").wb;
+    assert_eq!(look.mode, WbMode::Auto);
+    assert_ne!((look.temp, look.tint), (3000.0, 40.0), "the photo's own Auto, not the preset's numbers");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// After a Cancel, a file that was to be read for its Auto is not imported with the preset's numbers: it comes back as
+/// a failure, and the batch says it was cut short. Without the Cancel the same file is imported on its own Auto.
+#[test]
+fn a_cancel_before_the_auto_reads_imports_no_photo_on_the_presets_numbers() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("auto-wb-cancel-reads");
+    write_png(&src.join("one.png"), 40);
+    write_png(&src.join("two.png"), 200);
+    let mut s = Session::new().with_fs();
+    let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(auto_foreign_preset()), ..Default::default() }).unwrap();
+    let paths: Vec<String> = ["one.png", "two.png"].iter().map(|n| src.join(n).to_string_lossy().into_owned()).collect();
+    let mut prepared = job.prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+    prepared.forget_auto_reads();
+    prepared.forget_auto_reads();
+    assert!(!prepared.read_autos(&job, &std::sync::atomic::AtomicBool::new(false)), "read as ever with no Cancel");
+    prepared.forget_auto_reads();
+    let cut = prepared.read_autos(&job, &std::sync::atomic::AtomicBool::new(true));
+    assert!(cut, "the reads were not made");
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert!(report.imported.is_empty(), "{:?}", report.imported);
+    assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
+    assert!(s.catalog.photos().all(|p| p.develop.wb.temp != 3000.0), "no photo keeps the preset's numbers");
+    let _ = std::fs::remove_dir_all(src);
+}
