@@ -619,10 +619,10 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v19 adds `Filter.missing` to saved smart albums.
+    /// v20 adds `Filter.jpeg_only`, v19 adds `Filter.missing` to saved smart albums.
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 19;
+    const NEWEST_FIELDS: u32 = 20;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -873,6 +873,24 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     assert_eq!(names, [LOG, "catalog.log.v6-8.tmp", SNAPSHOT], "nothing but the library and the name that was taken");
     assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap.as_bytes());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Older builds would show all image formats if the library failed to upgrade in place.
+#[test]
+fn jpeg_smart_albums_wait_for_a_current_snapshot() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(19, &base, ""));
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let mut album = Album::new(c.alloc_album_id(), "JPEG only");
+    let id = album.id;
+    let rules = Box::new(Filter { jpeg_only: true, ..Default::default() });
+    album.smart = Some(rules.clone());
+    let before = files.get(LOG);
+    assert!(journal.append(&[Op::AddAlbum { album }]).is_err());
+    assert!(journal.append(&[Op::SetAlbumRules { id, rules }]).is_err());
+    assert_eq!(files.get(LOG), before);
 }
 
 /// A format 18 reader would accept these records but treat the smart album as unfiltered.

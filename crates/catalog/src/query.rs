@@ -45,6 +45,9 @@ pub struct Filter {
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_empty")]
     pub flags: Vec<Flag>,
     pub kind: Option<MediaKind>,
+    /// Only JPEG images. This narrows the Photos kind without turning a file format into a media kind.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jpeg_only: bool,
     pub edited: Option<bool>,
     /// Virtual copies only (`true`) or originals only (`false`); `None` = both (#5029).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,6 +382,9 @@ impl Filter {
         if let Some(k) = self.kind {
             v.push(format!("kind {}", format!("{k:?}").to_lowercase()));
         }
+        if self.jpeg_only {
+            v.push("JPEG".into());
+        }
         if let Some(e) = self.edited {
             v.push(if e { "edited".into() } else { "unedited".into() });
         }
@@ -518,6 +524,12 @@ impl Filter {
         }
         if self.flag.is_some_and(|f| f != p.flag) || self.label.is_some_and(|l| Some(l) != p.label) || self.kind.is_some_and(|k| k != p.kind) {
             return false;
+        }
+        if self.jpeg_only {
+            let jpeg = p.format.eq_ignore_ascii_case("jpeg") || p.format.eq_ignore_ascii_case("jpg");
+            if p.kind != MediaKind::Image || !jpeg {
+                return false;
+            }
         }
         if self.edited.is_some_and(|e| e != p.is_edited()) {
             return false;

@@ -167,7 +167,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             "Query photos",
             "List photos (id, file name, size, rating, flag, edited…). Without filter/sort: the current library view.",
             json!({
-                "filter": {"type": "object", "description": "Catalog Filter JSON (e.g. {\"rating\": 3, \"missing\": \"caption\"} for photos with at least three stars and no caption)", "additionalProperties": true},
+                "filter": {"type": "object", "description": "Catalog Filter JSON (e.g. {\"rating\": 3, \"missing\": \"caption\"} for photos with at least three stars and no caption). Use {\"jpegOnly\": true} for JPEG photos.", "additionalProperties": true},
                 "sort": {"type": "object", "additionalProperties": true},
                 "offset": {"type": "integer"},
                 "limit": {"type": "integer", "description": "Default 200"}

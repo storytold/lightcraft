@@ -198,6 +198,9 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         };
         add(format!("Type: {n}"), json!({"kind": Null}));
     }
+    if f.jpeg_only {
+        add("Type: JPEG".into(), json!({"jpegOnly": false}));
+    }
     if let Some(m) = &f.merged {
         let n = match m.as_str() {
             "hdr" => "HDR",
