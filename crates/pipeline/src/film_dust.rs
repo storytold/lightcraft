@@ -436,6 +436,8 @@ struct Evidence {
     flat: f32,
     /// How much brighter the surround farther out is than the flanks (a halo).
     glow: f32,
+    /// Spread of the surround farther out (a speck's): how busy the scene is around it.
+    activity: f32,
     channel: [f32; 3],
 }
 
@@ -505,6 +507,7 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32, k: f32) -> Opti
         asym: am,
         flat: good,
         glow: median_of(&mut glow),
+        activity: 0.0,
         channel: [median_of(&mut ch[0]), median_of(&mut ch[1]), median_of(&mut ch[2])],
     })
 }
@@ -549,10 +552,15 @@ fn speck_evidence(scan: &Scan<'_>, c: (f32, f32), r0: f32, k: f32) -> Evidence {
     let good = comb.iter().filter(|s| **s - cm >= 0.5 * depth).count();
     // halo: the ring farther out is brighter than the near ring when the center sits in a glow
     let mut far = 0.0;
-    for j in 0..12 {
-        let a = j as f32 / 12.0 * std::f32::consts::TAU;
-        far += scan.l(c.0 + a.cos() * rho * 2.2, c.1 + a.sin() * rho * 2.2) / 12.0;
+    let mut ring = Vec::with_capacity(16);
+    for j in 0..16 {
+        let a = j as f32 / 16.0 * std::f32::consts::TAU;
+        let v = scan.l(c.0 + a.cos() * rho * 2.2, c.1 + a.sin() * rho * 2.2);
+        far += v / 16.0;
+        ring.push(v);
     }
+    ring.sort_by(|a, b| a.total_cmp(b));
+    let activity = ring[13] - ring[2];
     let near = comb.iter().sum::<f32>() / 8.0;
     let mut channel = [0.0f32; 3];
     for k in 0..3 {
@@ -560,7 +568,7 @@ fn speck_evidence(scan: &Scan<'_>, c: (f32, f32), r0: f32, k: f32) -> Evidence {
         v.sort_by(|a, b| a.total_cmp(b));
         channel[k] = 0.5 * (v[3] + v[4]) - cen[k];
     }
-    Evidence { depth, asym, flat: good as f32 / 8.0, glow: far - near, channel }
+    Evidence { depth, asym, flat: good as f32 / 8.0, glow: far - near, activity, channel }
 }
 
 /// The longest chain of a candidate's pixels, in pixel centers: two breadth-first passes.
@@ -790,7 +798,9 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result
             return Err(Reject::Weak);
         }
         // a wide defect may have a wide edge, in proportion: a Gaussian blob's rise is 0.7 of its width
-        if rise > th.rise.max(0.8 * r0) {
+        // (a speck on a smooth surround is not mistaken for scene structure: its edge may be soft)
+        let smooth = e.activity <= (0.4 * e.depth).max(8.0 * sf);
+        if !smooth && rise > th.rise.max(0.8 * r0) {
             return Err(Reject::Soft);
         }
         if e.flat < 0.62 || e.asym > 0.4 * e.depth + 2.0 * sf {
