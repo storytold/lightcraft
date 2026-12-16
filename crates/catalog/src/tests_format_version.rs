@@ -619,10 +619,10 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v19: `Meta.film_stock`, `film_camera` and `film_lens`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`;
-    /// v17: `EmbeddedLens.source = chosen`.
+    /// v20: `Meta.film_stock`, `film_camera` and `film_lens`; v19: `Negative.measure_border`;
+    /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 19;
+    const NEWEST_FIELDS: u32 = 20;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -675,21 +675,42 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
 /// A film note is a field an older build would drop without saying so, so a library from before it is upgraded (and
 /// its files kept) at open, and the note a later change set is not lost.
 #[test]
-fn format_19_film_notes_survive_the_upgrade() {
+fn format_20_film_notes_survive_the_upgrade() {
     let (catalog, _, _) = legacy_parts();
     let id = catalog.photos().next().unwrap().id;
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(18, &catalog, ""));
+    files.set(SNAPSHOT, snap_at(19, &catalog, ""));
     let mut meta = catalog.photo(id).unwrap().meta.clone();
     (meta.film_stock, meta.film_camera, meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
     files.set(LOG, format!("{}\n", encode_record(3, &Op::SetMeta { id, meta: Box::new(meta) })).into_bytes());
 
     let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
 
-    assert_eq!(report.upgraded_from, Some(18));
+    assert_eq!(report.upgraded_from, Some(19));
     let m = &reopened.photo(id).unwrap().meta;
     assert_eq!((m.film_stock.as_str(), m.film_camera.as_str(), m.film_lens.as_str()), ("Portra 400", "Pentax K1000", "SMC 50mm f/2"));
     assert_eq!(snapshot_version(&files), u64::from(VERSION));
+}
+
+#[test]
+fn format_18_measurement_border_survives_the_upgrade() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &catalog, ""));
+    let mut settings = (*catalog.photo(id).unwrap().develop).clone();
+    settings.negative.measure_border = 0.2;
+    let set = Op::SetDevelop { id, settings: Arc::new(settings), label: "Border".into(), edited: None };
+    files.set(LOG, format!("{}\n", encode_record(3, &set)).into_bytes());
+
+    let (journal, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(18));
+    assert_eq!(reopened.photo(id).unwrap().develop.negative.measure_border, 0.2);
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    drop(journal);
+    let (_, again, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(again.photo(id).unwrap().develop.negative.measure_border, 0.2);
 }
 
 #[test]
@@ -759,15 +780,15 @@ fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
     assert_eq!(reopened.photo(id).unwrap(), base.photo(id).unwrap());
 }
 
-/// Given a library left at format 18 (its snapshot can't be written yet), when a film note or a smart album rule on a
-/// film field is journaled, then the append is refused until the snapshot is durable (a format-18 build would drop the
+/// Given a library left at format 19 (its snapshot can't be written yet), when a film note or a smart album rule on a
+/// film field is journaled, then the append is refused until the snapshot is durable (a format-19 build would drop the
 /// note, and ignore the rule so the album widened), and an ordinary metadata change still saves.
 #[test]
-fn film_fields_wait_for_the_format_19_snapshot() {
+fn film_fields_wait_for_the_format_20_snapshot() {
     use crate::{Album, AlbumId, Filter, Rule, RuleSet};
     let (base, log, _) = legacy_parts();
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(SNAPSHOT, snap_at(19, &base, ""));
     files.set(LOG, log.into_bytes());
     let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
     let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
@@ -1425,15 +1446,15 @@ fn source_facts_are_refused_only_below_format_18() {
     }
 }
 
-/// Given a library left at format 18, when a smart album's text holds a film search token (`film:portra`, a constraint here
-/// and plain text to a format-18 build), then the append is refused; a quoted phrase and an ordinary search are literal text
+/// Given a library left at format 19, when a smart album's text holds a film search token (`film:portra`, a constraint here
+/// and plain text to a format-19 build), then the append is refused; a quoted phrase and an ordinary search are literal text
 /// in both and save, in a rule set group or not.
 #[test]
-fn film_search_tokens_wait_for_the_format_19_snapshot() {
+fn film_search_tokens_wait_for_the_format_20_snapshot() {
     use crate::{Album, AlbumId, Filter};
     let (base, log, _) = legacy_parts();
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(SNAPSHOT, snap_at(19, &base, ""));
     files.set(LOG, log.into_bytes());
     let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
     let (mut journal, _, _) = Journal::open(Box::new(blocked)).unwrap();

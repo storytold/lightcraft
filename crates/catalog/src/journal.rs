@@ -74,7 +74,8 @@
 //! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
-//! | 19 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
+//! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
+//! | 20 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -131,10 +132,10 @@ const DENOISER_FORMAT_VERSION: u32 = 15;
 /// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
 const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The format that records and replays film notes, film rules and film search tokens.
-const FILM_FORMAT_VERSION: u32 = 19;
+const FILM_FORMAT_VERSION: u32 = 20;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -653,12 +654,12 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
     Ok((s, h.version))
 }
 
-/// Whether a photo carries a film stock, film camera or film lens, which a format-18 build drops on replay.
+/// Whether a photo carries a film stock, film camera or film lens, which a format-19 build drops on replay.
 fn has_film_notes(meta: &crate::Meta) -> bool {
     !(meta.film_stock.is_empty() && meta.film_camera.is_empty() && meta.film_lens.is_empty())
 }
 
-/// Whether a smart album's filter tests a film field which a format-18 build ignores (it would match more photos).
+/// Whether a smart album's filter tests a film field which a format-19 build ignores (it would match more photos).
 fn names_film_field(filter: &crate::Filter) -> bool {
     fn in_set(set: &crate::RuleSet) -> bool {
         set.rules.iter().any(|rule| match rule {

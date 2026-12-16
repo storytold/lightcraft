@@ -1,4 +1,4 @@
-//! Culling views: **Compare** (the "select" and a "candidate" side by side, with synced zoom and
+//! Culling views: **Compare** (the "select" and a "candidate" side by side or stacked, with synced zoom and
 //! pan) and **Survey** (the selected photos tiled). Rating, flag and label keys act on the active
 //! photo only here, and with Auto Advance on they move to the next candidate / photo.
 
@@ -357,6 +357,8 @@ fn photo_tile(
     if photo.flag == Flag::Reject {
         p.rect_filled(display, 0.0, Color32::from_black_alpha(110));
     }
+    let grid = app.ui.view == ViewMode::Survey && app.ui.composition_grid;
+    super::detail::composition_grid(&p, &t, grid.then_some(display));
     if app.ui.settings.focus_point {
         super::detail::draw_focus_point(&p, display, &photo, &format!("compare:focusPoint:{}", id.0));
     }
@@ -583,11 +585,22 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     };
     let area = canvas.shrink(18.0);
-    let half = (area.width() - 16.0) / 2.0;
-    let panes = [
-        (sel, Rect::from_min_size(area.min, vec2(half, area.height())), "Select", 0u8),
-        (cand, Rect::from_min_size(pos2(area.right() - half, area.top()), vec2(half, area.height())), "Candidate", 1u8),
-    ];
+    let (first, second, divider) = if app.ui.compare_top_bottom {
+        let gap = vec2(0.0, 8.0);
+        (
+            Rect::from_min_max(area.min, area.right_center() - gap),
+            Rect::from_min_max(area.left_center() + gap, area.max),
+            [area.left_center(), area.right_center()],
+        )
+    } else {
+        let gap = vec2(8.0, 0.0);
+        (
+            Rect::from_min_max(area.min, area.center_bottom() - gap),
+            Rect::from_min_max(area.center_top() + gap, area.max),
+            [area.center_top(), area.center_bottom()],
+        )
+    };
+    let panes = [(sel, first, "Select", 0u8), (cand, second, "Candidate", 1u8)];
     let zoom = app.ui.zoom;
     for (id, r, label, i) in panes {
         let (img, _, resp) = photo_tile(app, ui, id, Slot::Compare(i), r, label, zoom);
@@ -607,12 +620,15 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             if compare_action(ui, "compare:makeSelect", "Make Candidate the Select") {
                 let _ = make_select(app);
             }
+            let label = if app.ui.compare_top_bottom { "Compare Side by Side" } else { "Compare Top and Bottom" };
+            if compare_action(ui, "compare:topBottom", label) {
+                let _ = app.run("compare.topBottom", json!({}));
+            }
             craft::ui::display::Divider::horizontal().show(ui);
             super::grid::context_menu(app, ui, id);
         });
     }
-    let mid = area.center().x;
-    ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    ui.painter().line_segment(divider, Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
 }
 
 pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
