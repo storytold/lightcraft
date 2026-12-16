@@ -121,7 +121,8 @@ function of the scan's pixels (film is a layer 1 crate) with two detectors, chos
 
 **Auto** (the default) tries the film holder first and the picture detector only when the scan shows no strip
 edge and no sprocket holes that fit a film format. A scan whose holder structure is there but whose frame is
-unclear is declined, not handed to the picture detector, because a wrong crop is worse than none.
+unclear is declined, not handed to the picture detector, because a wrong crop is worse than none. The frame nearest the center must also hold a picture: a blank one is declined, and no other
+frame is taken instead.
 
 The film presets are starting points built from the stocks' published characteristics; the film names
 are their makers' trademarks and only say which stock a recipe takes after.

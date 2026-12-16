@@ -954,6 +954,41 @@ fn film_columns(r: &Raster, vt: f32, vb: f32) -> Vec<usize> {
     (0..r.w).step_by(2).filter(|&u| [a, m, b].iter().all(|&v| r.lv(u, v).is_finite())).collect()
 }
 
+/// Whether the frame between columns `a` and `e` holds a picture, away from its edges: at least 5 % of the cells
+/// are darker than the local film base or textured, as for the picture method. A blank frame placed from its
+/// neighbors' evidence has none.
+fn has_picture(r: &Raster, (a, e): (f32, f32), (vt, vb): (f32, f32), s: f32, fallback: [f32; 3]) -> bool {
+    // the picture method's second look: some channel under 94 % of the base, or a 3 x 3 texture over 1.2 % of it
+    const RATIO: f32 = 0.94;
+    const FLAT: f32 = 0.012;
+    let base = column_base(r, vt, vb, s, fallback);
+    let m = 1.5 * s;
+    let (u0, u1) = ((a + m).ceil().max(1.0) as usize, ((e - m).floor().max(0.0) as usize).min(r.w.saturating_sub(2)));
+    let (v0, v1) = ((vt + m).ceil().max(1.0) as usize, ((vb - m).floor().max(0.0) as usize).min(r.h.saturating_sub(2)));
+    let (mut total, mut exposed) = (0usize, 0usize);
+    for v in v0..=v1 {
+        for u in u0..=u1 {
+            let (c, b) = (r.c(u, v), base.get(u).copied().unwrap_or(fallback));
+            if !c.iter().all(|x| x.is_finite()) {
+                continue;
+            }
+            let bl = (b[0] + b[1] + b[2]) / 3.0;
+            let (mut sum, mut sum2) = (0.0f32, 0.0f32);
+            for (du, dv) in (0..9).map(|k| (k % 3, k / 3)) {
+                let l = r.l(u + du - 1, v + dv - 1);
+                sum += l;
+                sum2 += l * l;
+            }
+            let texture = ((sum2 / 9.0 - (sum / 9.0).powi(2)).max(0.0)).sqrt();
+            total += 1;
+            if (0..3).any(|k| c[k] < RATIO * b[k]) || texture >= FLAT * bl {
+                exposed += 1;
+            }
+        }
+    }
+    total > 0 && exposed * 20 >= total
+}
+
 fn analyze(r: &Raster, lay: &Layout, c: f32, hint: Option<Format>, fallback: [f32; 3]) -> Result<Pass, Outcome> {
     let s = lay.s;
     let half = (if lay.is_120 { BAND_120 } else { BAND_35 }) / 2.0 * s;
@@ -992,6 +1027,11 @@ fn analyze(r: &Raster, lay: &Layout, c: f32, hint: Option<Format>, fallback: [f3
         k += 1.0;
     }
     let a0 = pick.ok_or(Outcome::Declined(NoFrame::Uncertain))?;
+    // the frame nearest the center is the result or nothing: with no picture in it the neighbors' evidence
+    // places an empty frame, which is declined, not replaced by another frame
+    if !has_picture(r, (a0, a0 + len), (vt, vb), s, fallback) {
+        return Err(Outcome::Declined(NoFrame::Uncertain));
+    }
     let place = |ev_of: &[f32], raw: &[f32], p: f32| {
         let (ev, _) = near_max(ev_of, p, 0.6 * s);
         if ev < 0.9 {
@@ -1122,6 +1162,8 @@ mod tests {
         print: bool,
         /// The film ends this many pixels after the frame's end.
         end_after: Option<f32>,
+        /// The frame at `start` has no picture: unexposed film.
+        blank: bool,
     }
 
     impl Strip {
@@ -1142,6 +1184,7 @@ mod tests {
                 falloff: 0.0,
                 print: false,
                 end_after: None,
+                blank: false,
             }
         }
 
@@ -1210,7 +1253,7 @@ mod tests {
                             if idx != 0.0 {
                                 s.fade = [0.0; 4];
                             }
-                            px = s.picture(fa, fb, x, y);
+                            px = if self.blank && idx == 0.0 { BASE } else { s.picture(fa, fb, x, y) };
                         }
                     }
                     let g = 1.0 - self.falloff * ((x as f32 / self.w as f32).powi(2) + (y as f32 / self.h as f32).powi(2)) / 2.0;
@@ -1283,6 +1326,17 @@ mod tests {
     #[test]
     fn a_frame_at_the_end_of_the_strip_is_found() {
         finds(&Strip { end_after: Some(10.0), start: 200.0, k: 5.5, ..Strip::mm35(36.0) }, Format::Mm35, "strip end");
+    }
+
+    #[test]
+    fn a_blank_frame_between_exposed_ones_is_declined_not_placed_from_its_neighbors() {
+        // the frame nearest the center of the scan has no picture; the frames on both sides do
+        let exposed = Strip { k: 4.0, start: 168.0, angle: 1.0, ..Strip::mm35(36.0) };
+        finds(&exposed, Format::Mm35, "all exposed");
+        let blank = Strip { blank: true, ..exposed };
+        for method in [Method::Holder, Method::Auto] {
+            assert_eq!(find(&blank, method, None), Err(NoFrame::Uncertain), "{method:?}");
+        }
     }
 
     #[test]
