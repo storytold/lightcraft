@@ -49,6 +49,7 @@ mod filmstrip_drag;
 mod find_similar;
 mod focus_point;
 mod folder_drop;
+mod fullscreen_cursor;
 mod gpu_warm_up;
 mod grading;
 mod grid;

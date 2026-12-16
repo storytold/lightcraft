@@ -526,10 +526,12 @@ impl LightcraftApp {
                 panels::notices::restore_prompt_pointer(self, &ctx);
             }
             self.repaint_on_mask_hover_change(&ctx);
+            self.update_fullscreen_cursor(&ctx, notice_blocks);
             (self.next_widgets, self.next_widget_hits) = widgets::take_registries(&ctx);
             self.end_frame(&ctx, t0);
             return;
         }
+        self.fullscreen_cursor.reset();
         // The framework allocates the real title/search bar, tool rail and workspace regions.
         // The saved docking model still owns all panel placement inside that workspace.
         super::shell::show(self, background);
@@ -576,6 +578,55 @@ impl LightcraftApp {
         self.end_frame(&ctx, t0);
     }
 
+    /// Hide the mouse cursor after brief pointer inactivity while full-screen preview is active,
+    /// and show it again as soon as the pointer moves, is pressed/scrolled, or an overlay opens (#5532).
+    fn update_fullscreen_cursor(&mut self, ctx: &egui::Context, notice_blocks: bool) {
+        if self.drawing_offscreen {
+            return;
+        }
+        if !self.ui.fullscreen {
+            self.fullscreen_cursor.reset();
+            return;
+        }
+        let now = self.tick_now();
+        let (pos, pointer_active, files_hovered) = ctx.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released() || i.smooth_scroll_delta != egui::Vec2::ZERO,
+                !i.raw.hovered_files.is_empty(),
+            )
+        });
+        let overlay_open = notice_blocks
+            || self.ui.dialog.is_some()
+            || self.library_problem.as_ref().is_some_and(|p| !p.dismissed)
+            || self.space_hand.is_some()
+            || files_hovered
+            || egui::Popup::is_any_open(ctx)
+            || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Any);
+        let slideshow_controls = self.ui.slideshow.as_ref().is_some_and(|run| run.controls_until > now);
+        let state = &mut self.fullscreen_cursor;
+        if !state.active {
+            state.active = true;
+            state.last_pos = pos;
+            state.last_activity = now;
+        } else {
+            let moved = pos.is_some() && pos != state.last_pos;
+            state.last_pos = pos;
+            if moved || pointer_active || overlay_open {
+                state.last_activity = now;
+            }
+        }
+        if overlay_open || slideshow_controls {
+            return;
+        }
+        let remaining = FULLSCREEN_CURSOR_IDLE_SECS - (now - state.last_activity);
+        if remaining <= 0.0 {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.clamp(0.016, FULLSCREEN_CURSOR_IDLE_SECS)));
+        }
+    }
+
     /// The pointer moved onto another mask pin or component row, or off them, this frame: the overlay drawn earlier in the
     /// frame still showed the last one (it falls back to it while panels set the new one), so one more frame shows
     /// the new one at once rather than at the next input (CodeRabbit on #2920).
@@ -583,6 +634,25 @@ impl LightcraftApp {
         if self.ui.mask_hover != self.ui.mask_hover_prev {
             ctx.request_repaint();
         }
+    }
+}
+
+/// Seconds of pointer inactivity before full-screen preview hides the mouse cursor (#5532).
+const FULLSCREEN_CURSOR_IDLE_SECS: f64 = 2.0;
+
+/// Pointer inactivity state for auto-hiding the mouse cursor during full-screen preview.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FullscreenCursor {
+    active: bool,
+    last_pos: Option<egui::Pos2>,
+    last_activity: f64,
+}
+
+impl FullscreenCursor {
+    fn reset(&mut self) {
+        self.active = false;
+        self.last_pos = None;
+        self.last_activity = 0.0;
     }
 }
 
