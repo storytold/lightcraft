@@ -886,7 +886,17 @@ pub(crate) fn export_selection(app: &mut LightcraftApp) -> Vec<lightcraft_catalo
 /// or Original and DNG): the Export dialog keeps one for each. Not a parameter of `app.export`.
 pub(crate) const OTHER_METADATA: &str = "otherMetadata";
 
-/// What [`OTHER_METADATA`] holds after an export with `now`, given the last one.
+/// Keep the Metadata choice the Export dialog has for the kind of format that wasn't exported: it may have changed
+/// since the last export.
+pub(crate) fn remember_other_metadata(app: &mut LightcraftApp, choice: lightcraft_engine::export::MetadataPolicy) {
+    if let Some(last) = app.session.last_export.as_mut().and_then(Value::as_object_mut) {
+        last.insert(OTHER_METADATA.into(), json!(choice.name()));
+        let _ = app.session.save_prefs();
+    }
+}
+
+/// What [`OTHER_METADATA`] holds after an export with `now`, given the last one; the dialog has a choice of its own
+/// ([`remember_other_metadata`]).
 fn other_metadata(last: Option<&Value>, now: &lightcraft_engine::export::ExportOptions) -> Option<lightcraft_engine::export::MetadataPolicy> {
     use lightcraft_engine::export::{ExportOptions, MetadataPolicy};
     let last = last?;
