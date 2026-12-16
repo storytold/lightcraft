@@ -148,7 +148,7 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let width = ui.available_width();
     let framed = egui::Frame::new()
-        .fill(t.button)
+        .fill(t.field)
         .inner_margin(egui::Margin { left: TABS_INSET, right: TABS_INSET, top: TABS_TOP, bottom: TABS_BOTTOM })
         .show(ui, |ui| {
             ui.set_width(width - f32::from(TABS_INSET) * 2.0);

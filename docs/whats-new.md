@@ -1,13 +1,57 @@
 # What's new in LightCraft
 
-## 2026-12-02
-
-### Lightroom catalogs with undated photos import again
-- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
-  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
-  each one under its warnings (issue #5001).
-
 ## Unreleased
+
+### Highlights adapts to each photo's tonal range (process 18)
+- Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
+  recovers more and reaches further into the upper midtones, and on a flat photo it acts more gently. A zoomed-in
+  view, a preview and an export of the same photo get the same result. A black border or backdrop no longer makes it
+  overreach.
+- Shadows takes its full amount again: process 13 eased it off at large amounts, which on process 18's Lightroom
+  base curve left Shadows +50 and +100 too weak.
+- This is part of rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to
+  Current Process. See [Highlights relative to the frame's range](hs-range.md).
+
+### A default base curve for camera profiles without one (process 18)
+- A raw developed with an imported camera profile that has no tone curve of its own, such as Adobe Standard, now gets
+  a default base tone curve, applied hue preserving, instead of the tone of the camera's JPEG. Panasonic Lumix S9,
+  S5, S5 II and S5 IIX raws (RW2) have a measured exposure offset; other cameras get the same curve without one, so
+  they can come out a little lighter or darker. This is part of rendering process 18: photos you already edited keep
+  their look until you choose Photo ▸ Update to Current Process. See [The default base curve](default-tone.md).
+
+### Colour Grading wheels reach different tones and spare colours already leaning their way (process 18)
+- The colour grading wheels now tint with a strength and direction that depend on the wheel's hue, reach different
+  tones (the shadows wheel spares the deepest blacks and reaches into the midtones, the global wheel acts most on the
+  midtones), and give less tint to colours that already lean its way, so a warm grade no longer oversaturates warm
+  colours. Blending, Balance and Luminance change with them. This is part of rendering process 18: photos you
+  already edited keep their look until you choose Photo ▸ Update to Current Process. See
+  [Colour Grading](grading-stage.md).
+
+### Colour mixer bands in new places, stronger at large amounts (process 18)
+- Each band of the colour mixer now covers different colours (a red-orange such as skin answers to Orange, Blue
+  reaches further towards aqua and purple), and Hue, Saturation and Luminance act more strongly at large amounts
+  than at small ones. The mixer now works before Whites, as in Lightroom, where it used to come after it. This is part
+  of rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to Current
+  Process. See [The colour mixer](mixer-stage.md).
+
+### Convert Negative
+- Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
+  presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
+  to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
+
+### Close or group panels from their tool icons
+- Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
+  Click the icon to reopen its panel at its saved place.
+
+### Lightroom catalogs import into libraries on exFAT drives
+- Importing a Lightroom catalog into a library on an exFAT or FAT drive (or a network share without hard links) no
+  longer fails with "cannot atomically publish archive: Operation not supported": the recovery archive in the
+  library's `Interop` folder is saved another way that still never replaces an existing archive. When the archive
+  can't be saved at all, the import goes on and warns, naming the folder, as documented. An `Interop` folder that can't
+  be written to at all (or is a link) is refused before any photo is imported, naming it, since the import index must
+  be saved there; a failed import-index write now names the file instead of reporting "invalid parameters".
+
+## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
@@ -23,6 +67,13 @@
   towards red: the point curve keeps colours' hue, and the red, green and blue curves act on their channel after it.
   This is rendering process 18: new photos (and Reset) get it, photos you already edited keep their look until you
   choose Photo ▸ Update to Current Process. See [Whites and the tone curves](curve-stage.md).
+
+### Folders sits right under Albums
+- The sidebar now lists Albums, Folders, Local, By Date and Keywords: the folders your photos were imported from come
+  right after Albums, ahead of Local, which stays the way to browse any folder on this computer. A sidebar still in
+  the previous usual order is moved once, the first time this version opens it, keeping what you hid or folded; one
+  you arranged yourself is left as it is, and a Folders you drag back below Local stays there. Reset Sidebar Sections
+  gives the new order.
 
 ### Zoom to 1600 %
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
@@ -144,6 +195,16 @@
 - The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
   library, older versions refuse it, as with every format change.
 
+### Reload and Locate keep a photo's file facts current
+- Reload from Disk and Locate Missing File now update what the catalog knows about a photo's file from the file
+  itself: whether it is a raw or a rendered image, its file type, its lens data and the As Shot white balance. A raw
+  replaced by a JPEG (or the other way round) no longer keeps the old type, and a photo whose camera was read wrongly
+  at import edits white balance on the right scale. Your edits survive, a lens profile you chose is kept, and
+  locating the same file at a new place keeps a camera or lens name you corrected. Undo restores the facts the photo
+  had before.
+- The catalog format is now version 18 (the file kind of a relink, the stored white balance scale). Once this version
+  has opened a library, older versions refuse it, as with every format change.
+
 ### Renaming one photo of a pair no longer gives it the other's metadata
 - When two photos in the library share a name apart from the extension (a raw and its JPEG, or `IMG_0001.jpg` and
   `IMG_0001.tif`), Rename Photos and Move to Folder now move the shared `IMG_0001.xmp` only with the photo it belongs
@@ -153,6 +214,9 @@
   (issue #4713). Renaming a photo to a name whose shared sidecar another photo in the library comes first for (a raw
   of that name, or else the file whose name sorts first) keeps its edits under its own `<file>.xmp` name rather than
   in that photo's sidecar.
+
+### macOS: the traffic lights are centred on the top bar
+- The red, yellow and green window buttons now sit in the middle of the top bar's height, in line with its buttons and search field. Before, they kept macOS's own title-bar position and sat about 4 points higher. They stay centred when the window is resized, leaves full screen or changes appearance.
 
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
@@ -216,6 +280,13 @@
   doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses that fit your camera's mount, and typing
   narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
   again (issue #1049).
+
+## 2026-12-02
+
+### Lightroom catalogs with undated photos import again
+- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
+  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
+  each one under its warnings (issue #5001).
 
 ## 2026-12-01
 
@@ -491,6 +562,11 @@
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
 
+### A synchronize canceled at the very end says it finished
+- Canceling Synchronize Folder when it had already handed over its last piece of work still showed "Stopped · Imported N",
+  although every photo had come in. "Stopped" now appears only when something was left undone; a Cancel that
+  arrives too late to stop anything shows the normal result.
+
 ### No point added on top of another on the point curve
 - Clicking the point curve's graph level with a point, but away from it, added a second point at the same spot in the
   input range, and the curve fell off a cliff between the two. A drag already kept a point at least 1 % of the graph
@@ -574,6 +650,13 @@
 - In Survey (N) and Compare (C), ↑ and ↓ now step through the photos on screen, as → and ← do. Before, they ran the
   grid's Photo Below and Photo Above, which selected a single photo, so the survey shrank to that one photo
   (issue #3640).
+
+### The web version no longer offers a Lightroom catalog import it can't do
+- In LightCraft in the browser, File ▸ Import Lightroom Catalog… did nothing when chosen: the browser build can't read a
+  Lightroom catalog and has no dialog to pick one. The item is now greyed out there, as Import from Folder… already
+  is without a folder dialog (the empty library already left the button out). Run any other way (a key you gave it,
+  the command palette, an agent) without a path, it and the folder and tracklog imports and Find Missing Photos… say
+  there is no file or folder dialog instead of doing nothing (issue #3655). The desktop app is unchanged.
 
 ### Lightroom catalogs with a print inside a collection import their collections
 - Lightroom Classic can keep a saved print, book, slideshow or web gallery inside a plain collection, but a
