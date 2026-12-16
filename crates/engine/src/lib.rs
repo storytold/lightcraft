@@ -283,6 +283,9 @@ pub struct Interaction {
     /// `requested_wb` is an Auto that no preview worked out (its reads failed, or none was made) while the preview
     /// shows another white balance: the end works it out on the final positive, whether or not the conversion changed.
     pub auto_unresolved: bool,
+    /// `requested_wb` holds Auto numbers an edit worked out or a merge set ([`AutoWb::Numbers`]): the end stores them
+    /// as they are, where an Auto request is worked out on the pixels.
+    pub numbers_wb: bool,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -327,12 +330,25 @@ static VISIBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Work out the Auto white balance of the positive `d` draws from `src` (decoded with `info`) and store it in `d`.
-fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
-    let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(src, d), info);
+pub(crate) fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
+    let measured = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(src, d), info);
+    store_auto_wb(measured, info, d);
+}
+
+/// Store in `d` the Auto white balance `(temp, tint)` measured on the positive of a photo decoded with `info`.
+pub(crate) fn store_auto_wb((t, tint): (f64, f64), info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
     lightcraft_pipeline::local::normalize_wb(d, info);
     d.wb.mode = lightcraft_develop::WbMode::Auto;
     d.wb.temp = t.clamp(2000.0, 50000.0);
     d.wb.tint = tint.clamp(-150.0, 150.0);
+}
+
+/// Whether the Auto white balance in `d`, the settings an edit gives a photo that has `before`, has to be worked out on
+/// the photo's pixels: its numbers were not worked out on them. `d` is on Auto and either converts the photo's
+/// negative differently from `before`, or brings a white balance of its own (a preset, a paste or a sync carries the
+/// numbers of the photo it came from; Auto there means this photo's Auto).
+fn needs_own_auto(before: &DevelopSettings, d: &DevelopSettings) -> bool {
+    d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || !cmd::converts_alike(before, d))
 }
 
 /// `d` keeps the white balance the photo had before the edit, whatever its mode: what the edit brought for Auto
@@ -398,6 +414,9 @@ pub(crate) enum AutoWb {
     Refresh,
     /// Keep the one the edit carries (a restore brings its own).
     Keep,
+    /// Store the white balance numbers the edit names on a photo already on Auto, as they are: in a drag they stay a
+    /// preview inside it.
+    Numbers,
 }
 
 pub struct Session {
@@ -1057,6 +1076,7 @@ impl Session {
                 i.requested_wb = after.wb;
                 // this commit resolved the white balance: a Keep one brought its own, a Refresh one worked Auto out
                 i.auto_unresolved = false;
+                i.numbers_wb = false;
                 i.superseded = Some((after, edited));
             }
         }
@@ -1727,6 +1747,12 @@ impl Session {
         self.set_develop_with(id, settings, label, AutoWb::Keep)
     }
 
+    /// [`Session::set_develop`] for white balance numbers set on a photo already on Auto (a merge naming numbers and
+    /// no mode): they are stored as they are, and read back as Auto's. During a drag this is one more preview.
+    pub(crate) fn set_develop_with_wb_numbers(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+        self.set_develop_with(id, settings, label, AutoWb::Numbers)
+    }
+
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
@@ -1749,8 +1775,10 @@ impl Session {
             if let Some(i) = &mut self.interaction
                 && (names_wb || requested.wb != shown_now.wb)
             {
+                let numbers = auto_wb == AutoWb::Numbers && requested.wb.mode == lightcraft_develop::WbMode::Auto;
                 i.requested_wb = requested.wb;
-                i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto;
+                i.numbers_wb = numbers;
+                i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto && !numbers;
             }
             let mut shown = (*settings).clone();
             if auto_wb == AutoWb::Refresh {
@@ -1765,7 +1793,8 @@ impl Session {
                 if let Some(w) = pending {
                     wanted.wb = w;
                 }
-                let read = pending.is_none() || !cmd::converts_alike(&shown_now, &wanted);
+                // (the refresh reads the photo when `needs_own_auto` says so: the same condition tells whether it did)
+                let read = pending.is_none() || needs_own_auto(&shown_now, &wanted);
                 match self.refresh_auto_wb(id, &shown_now, &mut wanted) {
                     Ok(()) if read => {
                         shown = wanted;
@@ -1797,17 +1826,18 @@ impl Session {
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
             AutoWb::Refresh => self.commit(label, op),
-            AutoWb::Keep => self.commit_keeping_wb(label, op),
+            AutoWb::Keep | AutoWb::Numbers => self.commit_keeping_wb(label, op),
         }
     }
 
     /// An Auto white balance belongs to the pixels it was worked out on: when the change from
-    /// `before` to `d` converts photo `id` differently (a film negative's positive), work it out
-    /// again on the new positive. Nothing is decoded for a photo not on Auto, or converted alike.
+    /// `before` to `d` converts photo `id` differently (a film negative's positive), or brings a white balance of
+    /// its own (a preset's, a paste's), work it out again on the photo's positive. Nothing is decoded for a photo not
+    /// on Auto, or one whose conversion and white balance the edit leaves alone ([`needs_own_auto`]).
     /// The photo is read as `d` would have it (its camera profile too). When its pixels don't load, `d` gets the
     /// white balance `before` had, in any mode, along with the error.
     pub(crate) fn refresh_auto_wb(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> Result<()> {
-        if d.wb.mode != lightcraft_develop::WbMode::Auto || cmd::converts_alike(before, d) {
+        if !needs_own_auto(before, d) {
             return Ok(());
         }
         // the pixels with the facts the decoder gave, read before the cache can evict the entry
@@ -1844,7 +1874,7 @@ impl Session {
             if let Op::SetDevelop { id, settings, .. } = o {
                 if settings.wb.mode == WbMode::Auto
                     && let Some(before) = self.develop_of(*id)
-                    && !cmd::converts_alike(&before, settings)
+                    && needs_own_auto(&before, settings)
                 {
                     needy.push((at, *id, settings.clone(), before));
                 }
@@ -2203,6 +2233,7 @@ impl Session {
             photo: id,
             requested_wb: original.wb,
             auto_unresolved: false,
+            numbers_wb: false,
             original,
             original_edited,
             crop_edited: false,
@@ -2266,6 +2297,10 @@ impl Session {
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
+        // numbers a merge set on an Auto photo are stored as they are, as the same merge does outside a drag
+        if i.numbers_wb && cmd::converts_alike(&start, &last) {
+            return self.set_develop_with_wb_numbers(i.photo, last, &i.label);
+        }
         self.set_develop(i.photo, last, &i.label)
     }
 

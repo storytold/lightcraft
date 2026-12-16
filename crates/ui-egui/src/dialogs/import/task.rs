@@ -133,7 +133,8 @@ impl ImportRun {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         ctx: &egui::Context,
     ) -> Result<Runner, String> {
-        let (tx, rx) = std::sync::mpsc::channel();
+        // (bounded: the worker waits while the UI has batches to commit, so the reads and copies it holds stay a few batches)
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
         let ctx = ctx.clone();
         let work = move || {
             let files = job.expand(&queue);

@@ -1086,6 +1086,73 @@ mod auto_wb_follows {
         assert_ne!(shown, custom, "worked out from the pixels now available");
     }
 
+    /// The pending Auto is read once the photo loads, also by an edit that leaves the conversion alone: the preview
+    /// shows the worked-out Auto, not the Custom white balance it fell back to.
+    #[test]
+    fn a_preview_that_leaves_the_conversion_alone_still_reads_the_pending_auto() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
+        super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        let shown = s.develop_of(id).unwrap().wb;
+        assert_eq!(shown.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!(shown, custom, "worked out from the pixels now available");
+    }
+
+    /// White balance numbers a merge sets on an Auto photo are a preview inside a drag: cancelling it brings the
+    /// original settings back.
+    #[test]
+    fn numbers_merged_on_an_auto_photo_stay_a_preview_in_a_drag() {
+        let (mut s, id) = unreadable_auto();
+        let original = s.develop_of(id).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Numbers"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 6100.0, "tint": 9.0}}})).unwrap();
+        let shown = s.develop_of(id).unwrap().wb;
+        assert_eq!((shown.mode, shown.temp, shown.tint), (lightcraft_develop::WbMode::Auto, 6100.0, 9.0));
+        s.execute("develop.cancelInteraction", &json!({})).unwrap();
+        assert_eq!(*s.develop_of(id).unwrap(), *original);
+    }
+
+    /// Numbers a merge names on an Auto photo are what a drag shows after later edits, and what its end stores: the
+    /// same merge outside a drag stores them, and a pixel read would give the photo's own Auto instead.
+    #[test]
+    fn numbers_merged_on_an_auto_photo_are_stored_when_the_drag_ends() {
+        for readable in [false, true] {
+            let (mut s, id) = unreadable_auto();
+            if readable {
+                super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+            }
+            s.execute("develop.beginInteraction", &json!({"label": "Numbers"})).unwrap();
+            s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 6100.0, "tint": 9.0}}})).unwrap();
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+            let shown = s.develop_of(id).unwrap().wb;
+            assert_eq!((shown.mode, shown.temp, shown.tint), (lightcraft_develop::WbMode::Auto, 6100.0, 9.0), "preview, readable={readable}");
+            let r = s.execute("develop.endInteraction", &json!({})).unwrap();
+            assert!(r.get("autoWbKept").is_none(), "{r}");
+            let d = s.develop_of(id).unwrap();
+            assert_eq!((d.wb.mode, d.wb.temp, d.wb.tint), (lightcraft_develop::WbMode::Auto, 6100.0, 9.0), "end, readable={readable}");
+            assert_eq!(d.light.exposure, 0.5);
+        }
+    }
+
+    /// An explicit Auto request in a drag is still worked out on the pixels at its end.
+    #[test]
+    fn an_auto_request_after_numbers_in_a_drag_is_still_worked_out() {
+        let (mut s, id) = unreadable_auto();
+        super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.beginInteraction", &json!({"label": "Numbers"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 6100.0, "tint": 9.0}}})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"wb": {"mode": "auto"}}})).unwrap();
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        let wb = s.develop_of(id).unwrap().wb;
+        assert_eq!(wb.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!((wb.temp, wb.tint), (6100.0, 9.0), "worked out on the pixels");
+    }
+
     /// When the pixels still don't load at the end, the commit keeps the start's white balance and says so.
     #[test]
     fn a_drag_that_cannot_read_at_its_end_keeps_the_start_white_balance() {

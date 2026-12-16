@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Placed {
     pub src: PathBuf,
     pub dst: PathBuf,
+    /// The file [`place`] made at `dst`, to tell it from one that replaced it since ([`rollback`]).
+    pub made: Option<FileId>,
     pub sidecars: Vec<PlacedSidecar>,
 }
 
@@ -39,8 +41,36 @@ pub(crate) struct PlacedSidecar {
     pub dst: PathBuf,
     /// `false`: an identical sidecar was already there (the other half of a raw + JPEG pair).
     pub created: bool,
+    /// The file [`place`] made at `dst` (when `created`).
+    pub made: Option<FileId>,
     /// Named after the photo's stem (`IMG_1.xmp`), so possibly shared with a sibling photo.
     pub stem: bool,
+}
+
+/// Which file a path held when [`place`] made it: its inode on Unix, else its size and modification time. A file another
+/// process put at the same path afterwards has another one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileId {
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(not(unix))]
+    made: (u64, Option<std::time::SystemTime>),
+}
+
+impl FileId {
+    /// The identity of the file at `path`, as it is now (`None`: it can't be read).
+    pub(crate) fn of(path: &Path) -> Option<FileId> {
+        let m = fs::symlink_metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(FileId { inode: (m.dev(), m.ino()) })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(FileId { made: (m.len(), m.modified().ok()) })
+        }
+    }
 }
 
 /// Test-only fault injection (per thread), to exercise the failure paths.
@@ -232,7 +262,7 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
         }
     }
     let Some(dst) = dst else { return Err(format!("move {}: no free name in {}", src.display(), dir.display())) };
-    let mut placed = Placed { src: src.to_path_buf(), dst, sidecars: Vec::new() };
+    let mut placed = Placed { src: src.to_path_buf(), made: FileId::of(&dst), dst, sidecars: Vec::new() };
     for (sc, stem_named) in sidecars_of(src).into_iter().filter(|(_, stem_named)| owns_stem || !stem_named) {
         let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
         let sc_dst =
@@ -247,7 +277,13 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
             link_or_copy(&sc, &sc_dst).map(|()| true).map_err(|e| format!("move {}: {e} (the original is kept)", sc.display()))
         };
         match r {
-            Ok(created) => placed.sidecars.push(PlacedSidecar { src: sc, dst: sc_dst, created, stem: stem_named }),
+            Ok(created) => placed.sidecars.push(PlacedSidecar {
+                src: sc,
+                made: created.then(|| FileId::of(&sc_dst)).flatten(),
+                dst: sc_dst,
+                created,
+                stem: stem_named,
+            }),
             Err(e) => {
                 rollback(&placed);
                 return Err(e);
@@ -339,12 +375,20 @@ pub(crate) fn backup_intact(p: &Placed, backup: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Undo a [`place`]: remove what it created at the destination (the sources were never touched).
+/// Undo a [`place`]: remove what it created at the destination (the sources were never touched). A file that is
+/// not the one placed (another process replaced it since) is left where it is.
 pub(crate) fn rollback(p: &Placed) {
+    let remove = |path: &Path, made: &Option<FileId>| {
+        if made.is_some() && FileId::of(path) == *made {
+            let _ = fs::remove_file(path);
+        } else {
+            log::warn!("import: {} is not the file placed there any more: left in place", path.display());
+        }
+    };
     for sc in p.sidecars.iter().filter(|s| s.created) {
-        let _ = fs::remove_file(&sc.dst);
+        remove(&sc.dst, &sc.made);
     }
-    let _ = fs::remove_file(&p.dst);
+    remove(&p.dst, &p.made);
 }
 
 /// Remove a placed photo's source (its catalog record is committed and saved): only when the

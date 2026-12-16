@@ -756,3 +756,70 @@ fn a_merge_changing_profile_and_balance_choice_measures_the_new_profile() {
     assert_eq!(measured(&s), step_by_step);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A library with the camera profile `Swap` imported and a raw in `files`.
+fn library_with_profile_and_raw(dir: &std::path::Path) -> (Session, PathBuf, String) {
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    let raw = files.join("IMG_0007.dng");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    std::fs::write(files.join("Swap.dcp"), write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [files.join("Swap.dcp").to_string_lossy()]})).unwrap();
+    let dcp_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    (s, raw, dcp_id)
+}
+
+fn auto_preset(id: &str, temp: f64, tint: f64, profile: &str) -> lightcraft_develop::Preset {
+    lightcraft_develop::Preset {
+        id: id.into(),
+        name: id.into(),
+        group: "User Presets".into(),
+        settings: json!({"wb": {"mode": "auto", "temp": temp, "tint": tint, "scale": "kelvin"}, "profile": {"id": profile}}),
+        favorite: false,
+        builtin: false,
+    }
+}
+
+/// Import `raw` with `preset` (a session that has the presets and profiles).
+fn import_raw_with(s: &mut Session, raw: &std::path::Path, preset: Option<lightcraft_develop::Preset>) -> std::sync::Arc<lightcraft_catalog::Photo> {
+    let mut job = crate::import::ImportJob::new(s, crate::import::ImportOptions { preset, ..Default::default() }).unwrap();
+    let prepared = job.prepare(&[raw.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    crate::import::commit_prepared(s, &job.opts, job.now(), prepared).unwrap();
+    s.catalog.photos().next().unwrap().clone()
+}
+
+/// A preset that names Auto and an imported camera profile gives the photo the Auto of its pixels developed with that
+/// profile: the one `preset.apply` gives it.
+#[test]
+fn an_auto_preset_with_a_camera_profile_gets_the_auto_of_the_profiles_pixels() {
+    let dir = temp_dir("auto-preset-profile");
+    let (mut s, raw, dcp_id) = library_with_profile_and_raw(&dir);
+    let preset = auto_preset("user.0.auto-dcp", 3000.0, 40.0, &dcp_id);
+    s.presets.push(preset.clone());
+    let p = import_raw_with(&mut s, &raw, Some(preset));
+    assert_eq!(p.develop.profile.id, dcp_id);
+    let imported = p.develop.wb;
+    s.execute("library.select", &json!({"ids": [p.id.0], "active": p.id.0})).unwrap();
+    s.execute("preset.apply", &json!({"id": "user.0.auto-dcp"})).unwrap();
+    let own = s.develop_of(p.id).unwrap().wb;
+    assert_ne!((own.temp, own.tint), (3000.0, 40.0), "the photo's own Auto must differ from the preset's numbers");
+    assert_eq!((imported.temp, imported.tint), (own.temp, own.tint));
+}
+
+/// The import look (a default preset's) may name another camera profile than the photo's settings do: it is measured
+/// only on a read made with its own profile, otherwise it keeps the preset's numbers.
+#[test]
+fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
+    let dir = temp_dir("auto-look-profile");
+    let (mut s, raw, dcp_id) = library_with_profile_and_raw(&dir);
+    s.presets.push(auto_preset("user.1.look", 3000.0, 40.0, &dcp_id));
+    s.import_defaults.raw_preset = Some("user.1.look".into());
+    let p = import_raw_with(&mut s, &raw, Some(auto_preset("user.2.own", 2500.0, -10.0, "lc.vivid")));
+    assert_eq!(p.develop.profile.id, "lc.vivid");
+    let look = p.import_look.as_ref().expect("the default preset's look");
+    assert_eq!(look.profile.id, dcp_id);
+    assert_eq!((look.wb.temp, look.wb.tint), (3000.0, 40.0), "the look's profile was not the read's: the preset's numbers stay");
+    assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, -10.0), "the settings' own Auto");
+}

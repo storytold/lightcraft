@@ -88,8 +88,7 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
     }
     let base = p.camera_defaults();
     // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
-    let raw = p.develops_raw();
-    let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
+    let preset = default_preset_of(s, &p.meta.camera, p.develops_raw());
     match preset {
         Some(pr) => {
             let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p)));
@@ -101,4 +100,16 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
             p.import_look = None;
         }
     }
+}
+
+/// The default preset a photo of `camera` gets ([`ImportDefaults::preset_for`]), when the library still has it.
+pub(crate) fn default_preset_of<'a>(s: &'a Session, camera: &str, raw: bool) -> Option<&'a lightcraft_develop::Preset> {
+    s.import_defaults.preset_for(raw, camera).and_then(|id| s.presets.iter().find(|x| x.id == id))
+}
+
+/// Whether any default preset of `d` names the Auto white balance mode: an import may then end with a photo on the
+/// numbers of the photo the preset was saved from, which its own pixels replace.
+pub(crate) fn defaults_bring_auto_wb(d: &ImportDefaults, presets: &[lightcraft_develop::Preset]) -> bool {
+    let ids = [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
+    ids.filter_map(|id| presets.iter().find(|p| p.id == id)).any(crate::presets::preset_brings_auto_wb)
 }
