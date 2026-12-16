@@ -23,6 +23,13 @@ impl MoveFs for Faults {
             RealFs.rename_no_replace(a, b)
         }
     }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        if self.0.iter().any(|p| same_path_or_file(p, a)) {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected provenance partial move"))
+        } else {
+            RealFs.respell(a, b)
+        }
+    }
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         RealFs.copy_no_replace(a, b)
     }

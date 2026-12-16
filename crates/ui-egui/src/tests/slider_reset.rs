@@ -134,6 +134,28 @@ fn a_sliders_name_and_thumb_say_a_double_click_resets_it() {
     assert!(h.step_until(Duration::from_secs(5), |h| h.painted_text().iter().any(|t| t == "Click to type a value, drag to change it")));
 }
 
+/// A script drags the thumb by its own id, as it lists it (#5589): the thumb is pressed, not refused as unseen.
+#[test]
+fn dragging_the_thumb_by_its_widget_id_moves_the_value() {
+    let mut h = edit_panel();
+    let before = value(&h, "light.exposure");
+    ask(&mut h, "ui.dragWidget", json!({"id": "sliderThumb:light.exposure", "dx": 60, "steps": 6}));
+    assert!(value(&h, "light.exposure") > before, "{} -> {}", before, value(&h, "light.exposure"));
+}
+
+/// `ui.text` or a clipboard paste with a number is refused, not answered `ok` with nothing typed, and the paste does not fall back to the system clipboard (#5589).
+#[test]
+fn text_that_is_not_a_string_is_refused_rather_than_typed_as_nothing() {
+    let mut h = edit_panel();
+    h.view.clipboard = "2".into();
+    set(&mut h, "light.exposure", 1.25);
+    ask(&mut h, "ui.clickWidget", json!({"id": "sliderValue:light.exposure"}));
+    assert_eq!(h.request("ui.text", json!({"text": 0.5}), T)["ok"], false);
+    assert_eq!(h.request("ui.clipboard", json!({"action": "paste", "text": 0.5}), T)["ok"], false);
+    ask(&mut h, "ui.key", json!({"key": "Enter"}));
+    assert_eq!(value(&h, "light.exposure"), 1.25);
+}
+
 /// Typing a value (KEY-SLIDER-TYPE, #1362) still works next to the reset.
 #[test]
 fn a_typed_value_still_applies_after_a_reset() {

@@ -2,11 +2,11 @@ use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
 use super::{
-    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp, MAX_PENDING_GESTURES,
-    MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver, SCREEN_PROFILE,
-    SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session, ShotGeometry,
-    TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import, lightroom_import, menus,
-    merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
+    MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
+    SCREEN_PROFILE, SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session,
+    ShotGeometry, TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import,
+    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
 
@@ -60,7 +60,16 @@ impl LightcraftApp {
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
     /// Set `native_menu` to the host's choice before the first installation on this context.
     pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
-        install_runtime_for_host(ctx, ShellInfo::default(), self.native_menu)?;
+        let shell = ShellInfo::default();
+        // Match the desktop launcher's XWayland preference. On native Wayland the runtime
+        // must know to avoid misaligned bitmap cursors under display scaling.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let shell = if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
+            shell
+        } else {
+            shell.backend(craft::host::target::Backend::from_env())
+        };
+        install_runtime_for_host(ctx, shell, self.native_menu)?;
         // (before LightCraft's own fonts reach the context in its first pass)
         theme::tell_framework_fonts(ctx);
         completion::install(ctx);
@@ -144,6 +153,7 @@ impl LightcraftApp {
             after_pane: None,
             grid_scroll: None,
             film_scroll: None,
+            film_hover: None,
             map_drawn: Default::default(),
             map_points: Default::default(),
             mini_map: None,
@@ -287,6 +297,17 @@ impl LightcraftApp {
         }
     }
 
+    /// Finish the drag in progress (a panel or tool that is left ends it first). It goes through the command, so an
+    /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
+    /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
+    pub(crate) fn end_drag(&mut self) {
+        // (with none open the command would do nothing but add an entry to the command journal)
+        if self.session.interaction.is_none() {
+            return;
+        }
+        let _ = self.run_command("develop.endInteraction", serde_json::json!({}));
+    }
+
     /// Run a UI or engine command by id. The single entry point for every frontend path.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_typed(id, params).map_err(|e| e.message)
@@ -316,7 +337,21 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        // after each command, not at the next frame: the next command of the same frame (a script) must not find
+        // a way back left over from a loupe since left
+        self.forget_person_from_outside_loupe();
         r
+    }
+
+    /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
+    /// view forgets it (People does so itself), so a later Escape doesn't jump to People.
+    fn forget_person_from_outside_loupe(&mut self) {
+        if !matches!(
+            self.ui.view,
+            state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
+        ) {
+            self.ui.person_from = None;
+        }
     }
 
     /// How many times the selection has been seen to change, counting a change to other photos and
@@ -396,9 +431,18 @@ impl LightcraftApp {
                 _ => None,
             };
             if let Some(message) = completed {
-                let now = self.tick_now();
-                self.ui.toast = Some((message, now + TOAST_SECONDS, None));
+                let until = self.tick_now() + TOAST_SECONDS;
+                self.set_toast_before_warning(message, until, true);
             }
+        }
+        // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
+        let kept = r.as_ref().ok().and_then(|v| v.get("autoWbKept")).and_then(Value::as_array).map_or(0, Vec::len);
+        if kept > 0 {
+            let message =
+                i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.kept_wb_toast = Some((message.clone(), until));
+            self.ui.toast = Some((message, until, None));
         }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
@@ -424,6 +468,11 @@ impl LightcraftApp {
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
+            Ok(v) if id == "photo.readMetadataFromFile" => {
+                if let Some(message) = metadata_read_failures(v) {
+                    self.ui.toast = Some((message, self.tick_now() + ERROR_TOAST_SECONDS, None));
+                }
+            }
             Ok(v) if id == "faces.renamePerson" => {
                 let to = v["to"].as_str().unwrap_or("").to_string();
                 let from = params.get("from").and_then(Value::as_str).unwrap_or("");
@@ -630,8 +679,24 @@ impl LightcraftApp {
 
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
+        let until = self.tick_now() + secs;
+        self.set_toast_before_warning(text.into(), until, true);
+    }
+
+    /// Shows `text` until `until`, before the warning that a command's photo could not be read while it shows (a toast
+    /// set meanwhile doesn't replace it). The warning keeps the expiry it was given, so later toasts can't keep an old
+    /// read failure announced: with `end_with_warning` the combined toast ends when the warning does, if that is
+    /// sooner; an error the user has to read keeps its own time.
+    fn set_toast_before_warning(&mut self, mut text: String, mut until: f64, end_with_warning: bool) {
         let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + secs, None));
+        if let Some((warning, w_until)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
+            let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
+            text = format!("{text}{sep}{warning}");
+            if end_with_warning {
+                until = until.min(*w_until);
+            }
+        }
+        self.ui.toast = Some((text, until, None));
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -763,10 +828,10 @@ impl LightcraftApp {
         }
     }
 
-    /// A toast for an error the user has to read and act on (stays 6 s).
+    /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
-        let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + 6.0, None));
+        let until = self.tick_now() + ERROR_TOAST_SECONDS;
+        self.set_toast_before_warning(text.into(), until, false);
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is
@@ -818,6 +883,8 @@ impl LightcraftApp {
         // then draws with the new visuals. `ui` keeps its own call for a settings change made by
         // a command during the same pass; it is a no-op when the theme already matches.
         self.sync_theme(ctx);
+        // (also here, for a view changed without a command)
+        self.forget_person_from_outside_loupe();
         self.logic_background(ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }
@@ -924,6 +991,14 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// How many photos `photo.readMetadataFromFile` couldn't read, and the first one's reason; `None` when it read them all.
+fn metadata_read_failures(v: &Value) -> Option<String> {
+    let failed = v["failed"].as_array()?;
+    let reason = failed.first()?["error"].as_str().unwrap_or_default();
+    let n = failed.len();
+    Some(i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", i18n::plural_s(n), n = n, reason = reason))
 }
 
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is
