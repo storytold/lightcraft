@@ -501,7 +501,7 @@ struct Plan {
 
 /// `develop.negative` for several photos: the same edit on each, each measured on its own scan, one undo step.
 /// A frame that has no measurement and has no tonal range converts without one and is listed in `notMeasured`; one
-/// whose scan can't be read or whose crop has no pixels fails the whole edit before anything is stored, as for one photo.
+/// whose scan can't be read or whose crop has no pixels fails the whole edit before any edit is stored, as for one photo.
 fn convert_many(s: &mut Session, p: &Value, ids: &[crate::PhotoId]) -> Result<Value> {
     use std::sync::Arc;
     let c = "develop.negative";
