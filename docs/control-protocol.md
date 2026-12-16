@@ -108,7 +108,7 @@ filmstrip is visible.
 
 | Method | Params | Result |
 |---|---|---|
-| `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`) |
+| `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`). `develop.beginInteraction` returns `{interaction: number}` (the interaction's serial). Interaction-scoped commands (`develop.set`, `crop.*` drags, `develop.endInteraction`, `develop.cancelInteraction`, and any other command run during an interaction) accept an optional `interaction` integer; when supplied, the engine rejects the request without applying it or ending the live interaction if that serial was replaced (`interaction <n> was replaced by interaction <m>`) or has already ended (`interaction <n> has ended`). Omitting `interaction` keeps the unscoped behaviour. A serial that was never issued is rejected as `unknown interaction <n>`. The check is made by the engine for the commands it runs; the desktop app handles some commands itself (UI commands, and `develop.auto`) without it, so `interaction` has no effect there. |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
 | `ui.menu.tree` | — | The menu bar as shown (File … Help): items `{id, params?, label, shortcut?, enabled, checked?}`, separators, submenus — the model behind the native macOS menu bar and the in-window menus |
@@ -124,7 +124,7 @@ filmstrip is visible.
 | `ui.scroll` | `{dx, dy, source?, unit?, phase?, cmd?, ctrl?, shift?, alt?}` | Wheel / two-finger scroll at the current pointer; pans over the image, modifier-scroll zooms. `source` is `unknown` (default), `wheel`, `trackpad` or `momentum`; `unit` is `point` (default), `line` or `page`; `phase` is `move` (default), `start`, `end` or `cancel`. Wheel/line events drive the grid/filmstrip one-third wheel step and the loupe's notch zoom; trackpad/momentum phases drive kinetic scrolling and rubber-band boundaries. Invalid values are refused and queue nothing |
 | `ui.zoom` | `{factor}` | Pinch zoom at the current pointer (positive scale multiplier; 1 = unchanged). Position it first with `ui.move` or `ui.hoverWidget` |
 | `ui.set` | partial UI state, e.g. `{"view": "detail"}` | Resulting UI state |
-| `ui.dialog.confirm` / `ui.dialog.cancel` | — | Close the open dialog (confirm runs its action; Synchronize Folder on a folder that is up to date answers `{"upToDate": true}` and starts nothing) |
+| `ui.dialog.confirm` / `ui.dialog.cancel` | — | Close the open dialog (confirm runs its action; Synchronize Folder with no actions returns `{"upToDate": true}` after a Full scan or `{"mode":"fast","namesUnchanged":true,"sidecars":…}` after a Fast scan. Use `engine.execute` with `view.syncMode` and `{"mode":"fast"}` or `{"mode":"full"}` to remember the choice and restart an open scan) |
 | `ui.resize` | `{width, height}` | Resize the window |
 | `ui.dropFiles` | `{paths: [..], hover?}` | Files dragged from the file manager. `hover: true` makes every following frame report `paths` as hovered over the window (the drop card appears, `ui.widgets` lists `dropOverlay`) until another `ui.dropFiles` replaces them; `{paths: [], hover: true}` ends the hover. Without `hover` the files are dropped: the hover ends and the next frame receives them as dropped files, exactly as an OS drop arrives (photos and folders open the import review, or import at once with Settings ▸ Import ▸ Import dropped files without review). An empty path stands for a file whose path the platform doesn't tell |
 | `ui.zoomFactor` | `{factor}` | Set the interface scale (0.5–3; egui's zoom keys are off, Cmd+= / Cmd+- zoom the photo) |
@@ -181,6 +181,11 @@ out as `Custom` values first, because a number merged into such a mode would oth
 reads it (the panel would show 5800 while the photo stayed at as shot); a partial that names a `mode` itself stays
 authoritative. Partials naming both fields mean the same as before.
 
+In Compare, `compare.topBottom` switches between side by side and top and bottom.
+Pass `{"on": true}` to place the Select above the Candidate or `{"on": false}` to put it on
+the left. Omit `on` to toggle. The result reports `on`. The two photos keep their roles,
+active selection, zoom and pan. The layout preference is saved with the UI.
+
 Image navigation is also available directly as the UI command `view.navigate`, with
 `{zoom?: "fit" | "fill" | {"percent": number}, pan?: [x, y]}`. Percentage zoom accepts fractional
 values greater than 0 and at most 1600; pan is the normalized image centre, with coordinates from 0 to 1.
@@ -188,6 +193,11 @@ Pinching keeps the image point under the pointer steady and zooms between Fit an
 scrolling pans in both axes and respects the operating system's scrolling direction and momentum.
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
+
+`view.compositionGrid` toggles the rule-of-thirds guides in single-photo Detail and Survey.
+Pass `{"on": true}` or `{"on": false}` to set the switch explicitly. The result reports `on`.
+The guides follow the displayed photo and stay off in Crop. They last for the current session
+and leave the photo, edit history and exports unchanged.
 
 The camera's focus point ([focus-points.md](focus-points.md)) is `meta.focus` in `photo.inspect`: `{rect: {x0, y0,
 x1, y1}, mode?, area?, tracking?}`, normalized to the upright photo (absent when the file records none).
@@ -205,6 +215,13 @@ With several photos selected, the Info panel's Show Metadata For is `view.infoSe
 `settings.infoSelectedPhotos`): off (Target Photo) shows the active photo's values and saves edits to it alone, on (Selected Photos, the default)
 shows the values the selected photos share, leaves each text field and GPS where they differ empty with a Mixed hint,
 and shows Mixed as the Copyright Status when the statuses differ.
+
+The second display accepts `view.secondWindow {show?, mode?, id?}`. With no arguments it
+toggles the window. Choosing a mode opens it unless `show` is false. In `normal` it follows
+the active photo. In `live` a hovered or focused grid or filmstrip thumbnail takes precedence.
+In `locked` it holds the current selection's active photo or the given photo `id` until
+another mode or reference is chosen. Changing libraries clears the lock. The command and
+`ui.inspect.secondWindow` report `{show, mode, id}` with the target photo or null.
 
 The interface theme is `view.appearance {mode?: "auto" | "light" | "dark"}` (no mode: the next one,
 Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) and `view.theme {theme:
@@ -382,6 +399,17 @@ For MCP, use `lightcraft-cli mcp --connect 127.0.0.1:7980`: `command_run` reache
 `lightcraft://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine
 session; use connect mode for feedback from edits in the desktop app.
 
+In Detail with Edit open, `develop.focusNextControl` and `develop.focusPreviousControl`
+move keyboard focus between enabled slider tracks in expanded sections and return the
+`control` name. Press `.` or `,` to move, or click a track to start there. Use `=` or `+`
+to increase and `-` to decrease. Shift multiplies the step by five. These keys leave
+text entry alone. Grid thumbnail sizing and map zoom keep their usual keys.
+`develop.nudgeFocused {delta: -2}` queues two steps down on the focused track and returns
+the `control` and signed step count `queued`. Omit `delta` for one step up. A step uses
+the slider's display scale and stops at its limit. The row applies the edit on the next
+draw, so read back the active photo after the frame. Use `develop.adjust` for edits
+without an open panel.
+
 The import review's **Thumbnail size** slider is `slider:importThumbSize` in `ui.widgets`.
 `engine.execute {command: "view.importThumbSize", params: {size: 240}}` sets its size in points
 (80–320, clamped); omitting `size` reads it. Both return `{size}`. Non-numeric or non-finite
@@ -453,7 +481,31 @@ the pending name. `ui.dialog.confirm` starts the same import into the selected a
 
 ## Panel docking
 
-Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences as a craft-ui docking workspace (`docking`: `version`, `layout`, `hidden`, `saved`, `locked`); settings written before workspaces had a `version` load as version 1. These operations do not edit document contents.
+Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences under `docking`. The framework records `version`, `layout`, `hidden` and optional `floated` return locations. LightCraft also preserves the optional `saved` layout and the `locked` flag. A workspace without its own `version` reads as version 1. Preferences that predate the app's separate `dockingVersion` start with the default panel arrangement. These operations do not edit document contents.
+
+In the interface, the double chevrons collapse a column to icons; they do not close its panels.
+Right-click a panel's tab and choose **Close** to remove it. The fixed right-hand tool icons
+offer **Close panel**, including while Tools is collapsed or behind the Presets tab. Edit,
+Crop, Remove, Masking, Red Eye, Versions, History & Activity, Keywords and Info are modes of the
+single **Tools** panel, not separate dockable panels. Their context menus all act on that same
+panel. Closing Tools leaves Presets open, and closing Presets leaves Tools open.
+Click the **Presets** icon to reopen Presets; click **Edit** or the desired tool icon to reopen Tools
+in that mode, at its recorded place. The existing panel shortcuts also reopen them. Photo tools
+need a selected photo; History & Activity remains available without one. An icon that is disabled
+cannot be clicked or right-clicked, so with no photo selected only History & Activity and the
+tool that is open offer the menu, and a closed Presets cannot be reopened from its icon (use Shift+P).
+
+With both panels open, right-click an Edit/Crop/other tool icon and choose **Move to group → Presets**
+to share one tab group. The Presets icon offers the reverse destination, **Tools**. Dragging a panel
+tab onto the middle of the other panel is still supported. These context-menu actions are disabled
+when the workspace is locked or the icon's panel is closed; grouping is also disabled when the
+other panel is closed. Only layout changes: no preset is applied and no photo or undo entry is changed.
+If clicking the current tool would restore a previous tool in the same column, it still does so
+while locked. A click that would close the column or Presets leaves the panel open. Open and
+activate operations remain available. `panel.close` closes both Tools and Presets together; if a
+locked workspace has either panel visible, the command returns an error and preserves both.
+To lock an existing arrangement through the control channel, send
+`{"method":"ui.set","params":{"docking":{"locked":true}}}`. Set `locked` to `false` to unlock it.
 
 Panel IDs: `library`, `tools`, `presets`. The protected center is `canvas`.
 
