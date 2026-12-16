@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Preset groups of your own
+- ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
+- A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
+- Add to Favorites on any group's header, built-in ones included, stars it and lists it above the other groups.
+
 ### Exposure no longer burns out JPEGs (process 22)
 - Raising Exposure on a JPEG, PNG or TIFF used to turn every tone it lifted past white flat white, so a small
   move could ruin the highlights. It now brightens the shadows and midtones by the full amount and eases the
