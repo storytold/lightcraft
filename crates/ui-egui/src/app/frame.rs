@@ -89,7 +89,12 @@ impl LightcraftApp {
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }
+        self.ui.scope_region = self.ui.scope_region.for_photo(self.session.active());
+        if self.ui.right != crate::state::RightPanel::Edit || self.ui.fullscreen || self.ui.scopes.is_empty() {
+            self.ui.scope_region.selecting = false;
+        }
         self.renderer.measure_scope = self.ui.scopes.front();
+        self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -349,6 +354,8 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            self.ui.scope_region = Default::default();
+            self.renderer.scope_region = Default::default();
         }
         self.shown_library = Some(generation);
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {

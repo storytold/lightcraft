@@ -207,6 +207,27 @@ fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, Strin
     }
 }
 
+/// Validate the whole change before replacing the current region or switching a scope on.
+fn scope_region_param(app: &LightcraftApp, command: &str, p: &Value) -> Result<Option<crate::state::ScopeRegion>, String> {
+    let selecting = bool_param(command, p, "selectArea")?;
+    if p.get("area").is_none() && selecting.is_none() {
+        return Ok(None);
+    }
+    let photo = app.session.active();
+    let mut region = app.ui.scope_region.for_photo(photo);
+    region.photo = photo;
+    if let Some(value) = p.get("area") {
+        region.area = lightcraft_engine::scope::ScopeArea::parse(value).map_err(|why| format!("{command}: {why}"))?;
+    }
+    if let Some(select) = selecting {
+        region.selecting = select;
+    }
+    if photo.is_none() && (region.area.is_some() || region.selecting) {
+        return Err(format!("{command}: select a photo first"));
+    }
+    Ok(Some(region))
+}
+
 /// An optional `space` parameter, the colour space the scopes measure in: absent or null is `None`, one of
 /// `srgb`, `displayP3`, `adobeRgb` or `rec2020` is that space, anything else is refused.
 fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engine::pipeline::OutputSpace>, String> {
@@ -255,8 +276,10 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         changed = true;
     }
     let space = scope_space_param(COMMAND, p)?;
-    changed |= space.is_some();
+    let region = scope_region_param(app, COMMAND, p)?;
+    changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Vectorscope, changed)?;
+    app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.vectorscope = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
     scope_set(app, crate::state::Scope::Vectorscope, show);
@@ -290,8 +313,10 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
         changed = true;
     }
     let space = scope_space_param(COMMAND, p)?;
-    changed |= space.is_some();
+    let region = scope_region_param(app, COMMAND, p)?;
+    changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Waveform, changed)?;
+    app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.waveform = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
     scope_set(app, crate::state::Scope::Waveform, show);
@@ -322,6 +347,9 @@ fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde
         o.insert("show".into(), json!(app.ui.scopes.is_on(scope)));
         o.insert("front".into(), json!(app.ui.scopes.front() == Some(scope)));
         o.insert("space".into(), json!(app.ui.scope_space.id()));
+        let region = app.ui.scope_region.for_photo(app.session.active());
+        o.insert("area".into(), json!(region.area));
+        o.insert("selectArea".into(), json!(region.selecting));
     }
     out
 }

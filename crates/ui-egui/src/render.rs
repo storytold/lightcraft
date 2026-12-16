@@ -97,8 +97,9 @@ pub struct ScopeFrame {
 /// keeps the last one. [`Renderer::scope_measurements`] keeps the last one of each scope.
 pub struct ScopeMeasurement {
     pub photo: PhotoId,
-    /// The key of the frame it was measured on.
+    /// The frame and the measured area together key the density texture.
     pub key: u64,
+    pub area: Option<lightcraft_engine::scope::ScopeArea>,
     /// The scope it was measured for.
     pub scope: crate::state::Scope,
     /// The colour space of the frame it was measured in: it is only ever drawn against that space's graticule.
@@ -113,9 +114,13 @@ impl ScopeMeasurement {
         key: u64,
         scope: crate::state::Scope,
         space: lightcraft_engine::pipeline::OutputSpace,
+        area: Option<lightcraft_engine::scope::ScopeArea>,
         image: &lightcraft_raster::Rgba8,
     ) -> Self {
         use lightcraft_raster::scope::{Vectorscope, Waveform};
+        // Crop once on the measurement worker. Pixel Values still reads the whole frame.
+        let cropped = area.map(|a| a.crop(image));
+        let image = cropped.as_ref().unwrap_or(image);
         let measured_in = space.scope_space();
         let (mut vectorscopes, mut waveform) = (Vec::new(), None);
         match scope {
@@ -136,7 +141,7 @@ impl ScopeMeasurement {
             }
             crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
         }
-        Self { photo, key, scope, space, vectorscopes, waveform }
+        Self { photo, key, area, scope, space, vectorscopes, waveform }
     }
 
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
@@ -469,6 +474,7 @@ pub struct Renderer {
     /// The scope in front, so its frames are worth measuring (the pixel readout alone reads
     /// only the frame's pixels, and a scope behind a tab costs nothing); set every frame.
     pub measure_scope: Option<crate::state::Scope>,
+    pub scope_region: crate::state::ScopeRegion,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
     curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
     pub last_main_ms: f64,
@@ -651,6 +657,7 @@ impl Renderer {
             scope_measuring: None,
             scope_measure_failed: None,
             measure_scope: None,
+            scope_region: crate::state::ScopeRegion::default(),
             curve_input_request: None,
             last_main_ms: 0.0,
             completed: 0,
@@ -1759,9 +1766,16 @@ impl Renderer {
         self.scope_measuring.is_some()
     }
 
+    fn scope_key(&self, frame: &ScopeFrame) -> u64 {
+        self.scope_region
+            .for_photo(Some(frame.photo))
+            .area
+            .map_or(frame.key, |area| egui::Id::unique(("scope-area", frame.key, area.bounds().map(f32::to_bits))).value())
+    }
+
     /// Whether measuring the newest scope frame for the scope in front failed.
     pub fn scope_measure_failed(&self) -> bool {
-        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
+        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((self.scope_key(f), scope)))
     }
 
     /// Take a finished scope measurement, and start measuring the newest scope frame when
@@ -1792,12 +1806,15 @@ impl Renderer {
         let Some(scope) = self.measure_scope else { return arrived };
         let Some(frame) = self.scope_frame.as_ref() else { return arrived };
         // (the measurement of this frame for the scope in front: an older frame's plot is shown meanwhile)
-        let measured = self.scope_measurement(scope).is_some_and(|m| m.photo == frame.photo && m.key == frame.key);
-        if measured || self.scope_measure_failed == Some((frame.key, scope)) {
+        let key = self.scope_key(frame);
+        let measured = self.scope_measurement(scope).is_some_and(|m| m.photo == frame.photo && m.key == key);
+        if measured || self.scope_measure_failed == Some((key, scope)) {
             return arrived;
         }
-        let (photo, key, space, image) = (frame.photo, frame.key, frame.space, frame.image.clone());
-        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, space, &image));
+        let (photo, space, image) = (frame.photo, frame.space, frame.image.clone());
+        let area = self.scope_region.for_photo(Some(photo)).area;
+        let measure =
+            move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, space, area, &image));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();

@@ -118,6 +118,20 @@ pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
     [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::Rec2020]
 };
 
+/// The scopes share a rectangle on one photo. Never carry it to another photo or save it in preferences.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopeRegion {
+    pub photo: Option<lightcraft_catalog::PhotoId>,
+    pub area: Option<lightcraft_engine::scope::ScopeArea>,
+    pub selecting: bool,
+}
+
+impl ScopeRegion {
+    pub fn for_photo(self, photo: Option<lightcraft_catalog::PhotoId>) -> Self {
+        if self.photo == photo { self } else { Self::default() }
+    }
+}
+
 /// How the vectorscope draws (its settings menu, `view.vectorscope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -372,6 +386,8 @@ pub struct UiState {
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
     /// Waveform); with two or more on they are tabs.
     pub scopes: ScopeStack,
+    #[serde(skip)]
+    pub scope_region: ScopeRegion,
     /// Legacy: the one scope an older settings file saved. Only read: [`UiState::sanitized`] turns it on and in
     /// front in `scopes` when it loads, and it is never written.
     #[serde(rename = "scope", skip_serializing)]
@@ -901,6 +917,7 @@ impl Default for UiState {
             vectorscope: VectorscopeSettings::default(),
             waveform: WaveformSettings::default(),
             scope_space: lightcraft_engine::pipeline::OutputSpace::Srgb,
+            scope_region: ScopeRegion::default(),
             pixel_values: true,
             pixel_format: PixelFormat::default(),
             soft_proof: false,

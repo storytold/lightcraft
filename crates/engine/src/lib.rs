@@ -84,6 +84,7 @@ pub mod proof;
 pub(crate) mod read_file;
 pub mod relocate;
 pub mod rename;
+pub mod scope;
 pub mod segment;
 pub mod sidecar;
 pub mod slide;

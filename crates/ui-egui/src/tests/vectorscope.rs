@@ -31,6 +31,47 @@ fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
     h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r)
 }
 
+#[test]
+fn selected_area_drag_remeasures_the_same_frame_for_both_scopes_and_resets() {
+    let mut h = edit_panel();
+    let ask = |h: &mut Headless, method, params| {
+        let reply = h.request(method, params, T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(SETTLE);
+        reply["result"].clone()
+    };
+    ask(&mut h, "engine.execute", json!({"command":"view.vectorscope","params":{"show":true}}));
+    let count = |h: &Headless| h.app.renderer.scope_measurement(Scope::Vectorscope).unwrap().vectorscope(1).unwrap().total;
+    let all = count(&h);
+    let frame = h.app.renderer.scope_frame.as_ref().unwrap().key;
+    ask(&mut h, "ui.clickWidget", json!({"id":"button:scopeSelectArea"}));
+    let photo = h.app.image_rect.unwrap();
+    let from = photo.center() + photo.size() * 0.25;
+    let to = photo.center() - photo.size() * 0.25;
+    ask(&mut h, "ui.drag", json!({"x":from.x,"y":from.y,"toX":to.x,"toY":to.y}));
+    let region = h.app.ui.scope_region.area.unwrap();
+    assert!(region.relative([0.5, 0.5]).is_some() && region.relative([0.0, 0.0]).is_none());
+    assert_eq!(h.app.renderer.scope_frame.as_ref().unwrap().key, frame, "no new render");
+    let selected = count(&h);
+    assert!(selected > 0 && selected < all);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Whole Photo") && n.supports_action(egui::accesskit::Action::Focus)));
+    ask(&mut h, "ui.set", json!({"filmstrip":false}));
+    let settings = ask(&mut h, "engine.execute", json!({"command":"view.waveform","params":{"show":true}}));
+    assert_eq!(settings["area"], json!(region));
+    let wave_count = |h: &Headless| h.app.renderer.scope_measurement(Scope::Waveform).unwrap().waveform().unwrap().luma.total;
+    assert_eq!(wave_count(&h), selected);
+    let bad = h.request("engine.execute", json!({"command":"view.waveform","params":{"show":false,"area":[0,1,1,0]}}), T);
+    assert_eq!(bad["ok"], false);
+    assert_eq!(h.app.ui.scope_region.area, Some(region));
+    ask(&mut h, "ui.clickWidget", json!({"id":"button:scopeWhole"}));
+    assert_eq!(wave_count(&h), all);
+    assert!(h.app.ui.scope_region.area.is_none());
+}
+
 /// Off, it is not drawn and its render is never asked for; on, it sits under the histogram and
 /// measures the active photo; off again, it is gone.
 #[test]

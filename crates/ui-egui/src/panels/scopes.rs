@@ -22,6 +22,7 @@ use crate::LightcraftApp;
 use crate::render::{ScopeFrame, ScopeMeasurement, Slot};
 use crate::state::{BeforeAfter, Scope};
 
+pub(super) mod area;
 mod vectorscope;
 mod waveform;
 
@@ -130,6 +131,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         Scope::Vectorscope => vectorscope::show(app, ui, id),
         Scope::Waveform => waveform::show(app, ui, id),
     }
+    area::controls(app, ui, id, row_of(front).command);
 }
 
 /// The tab strip of the scopes that are on, `front` shown. One Tab stop: arrows move the focus along the tabs, a click,
@@ -223,7 +225,13 @@ enum State<'a> {
 }
 
 fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
-    let measured = app.ui.scopes.front().and_then(|s| app.renderer.scope_measurement(s)).filter(|m| m.photo == id && m.space == app.ui.scope_space);
+    let area = app.ui.scope_region.for_photo(Some(id)).area;
+    let measured = app
+        .ui
+        .scopes
+        .front()
+        .and_then(|s| app.renderer.scope_measurement(s))
+        .filter(|m| m.photo == id && m.space == app.ui.scope_space && m.area == area);
     if let Some(m) = measured {
         return State::Measured(m);
     }
@@ -245,6 +253,17 @@ fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
 #[cfg(test)]
 pub(crate) fn measured_now(app: &LightcraftApp, id: PhotoId) -> bool {
     matches!(state(app, id), State::Measured(_))
+}
+
+/// A point on the plot, unlike the independent Pixel Values readout, is relative to the selection.
+fn marker(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId) -> Option<([u8; 3], [f32; 2])> {
+    let point = hovered_point(app, ctx)?;
+    let local = match app.ui.scope_region.for_photo(Some(id)).area {
+        Some(area) => area.relative(point)?,
+        None => point,
+    };
+    let frame = frame(app, id).filter(|frame| frame.space == app.ui.scope_space)?;
+    Some((lightcraft_raster::scope::color_at(&frame.image, point)?, local))
 }
 
 /// The colour of the photo under the pointer, encoded in the colour space of the scopes' frame of `id`
