@@ -161,7 +161,13 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
             // (a B&W profile, as the Color Mixer panel shows it: its B&W mix)
             let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.");
             let [_, _, h] = color_sample(s, c, x, y, if bw { ColorInput::Bw } else { ColorInput::Mixer })?;
-            let w = lightcraft_pipeline::colorops::band_weights(h);
+            // V18's mixer stage has bands of its own shape (Orange centred near OkLCh hue 52, not 82): share the
+            // drag out by the bands that render this colour. The B&W mix keeps the earlier bands.
+            let w = if !bw && d.process.process() >= lightcraft_develop::Process::V18 {
+                lightcraft_pipeline::mixer_stage::band_weights(h)
+            } else {
+                lightcraft_pipeline::colorops::band_weights(h)
+            };
             let top = w.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
             label = if bw { "B&W Mix" } else { "Color Mixer" };
             for (i, band) in MIXER_BANDS.iter().enumerate() {
@@ -213,7 +219,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Targeted Adjustment",
             [],
             None,
-            "{target: curve|hue|sat|lum, x, y (normalized image coords), delta (slider units; point curves: output levels 0..255), channel?: parametric|master|red|green|blue (curve)} — adjusts the curve region / colour-mixer bands under the point; returns the changed controls",
+            "{target: curve|hue|sat|lum, x, y (normalized image coords), delta (slider units; point curves: output levels 0..255), channel?: parametric|master|red|green|blue (curve), interaction?: number} — adjusts the curve region / colour-mixer bands under the point; returns the changed controls",
             has_active,
             targeted
         ),

@@ -525,7 +525,8 @@ fn file_orientation(path: &str) -> Option<lightcraft_meta::Orientation> {
 /// [`file_orientation`] with `xmp` false leaves out an orientation only the file's XMP states: the photo is shown by
 /// its Exif (a raw's decoder) alone, so that is the frame its stored pixels are in.
 fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orientation> {
-    let mut file = std::fs::File::open(path).ok()?;
+    // not `File::open`: an original that is now a FIFO would wait for a writer (#5634)
+    let mut file = crate::read_file::open_regular(path).ok()?;
     let mut head = Vec::new();
     (&mut file).take(ORIENTATION_SPAN).read_to_end(&mut head).ok()?;
     // Import takes a raw's orientation from the decoder, not from Exif IFD0 / XMP alone. Re-read and sync must do the
@@ -1556,7 +1557,22 @@ impl Session {
         self.auto_write_sidecar_ids(ids);
     }
 
-    fn auto_write_sidecar_ids(&mut self, ids: Vec<PhotoId>) {
+    /// Cancellation and an unchanged drag make no new log entry. The earlier
+    /// commit still needs its sidecar, now from the restored settings.
+    pub(super) fn write_deferred_sidecar(&mut self, id: PhotoId, deferred: bool) {
+        if deferred && self.xmp.auto_write {
+            self.auto_write_sidecar_ids(vec![id]);
+        }
+    }
+
+    fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
+        // Only the dragged photo holds a live preview. Other photos need their sidecars
+        // now, before the catalog save clears the command's ops.
+        if let Some(drag) = &mut self.interaction {
+            let before = ids.len();
+            ids.retain(|id| *id != drag.photo);
+            drag.deferred_sidecar |= ids.len() != before;
+        }
         if ids.is_empty() {
             return;
         }
@@ -1593,6 +1609,11 @@ impl Session {
         }
         let mut ready = Vec::new();
         for id in self.unsaved_sidecars.clone() {
+            // A retry reads the current settings too. Leave a live preview
+            // queued until it has been committed or cancelled.
+            if self.interaction.as_ref().is_some_and(|drag| drag.photo == id) {
+                continue;
+            }
             match self.catalog.photo(id).filter(|p| p.copy_of.is_none()).and_then(|p| file_path(p).map(str::to_owned)) {
                 None => {
                     self.unsaved_sidecars.remove(&id);
@@ -1643,6 +1664,32 @@ mod tests {
         let error = read.unwrap_err();
         assert!(error.contains("photo.jpg"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An original that is now a FIFO states no orientation, and the read doesn't wait for a writer (#5634): Read
+    /// Metadata from File takes the orientation from the original even when a sidecar holds the packet.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_original_that_became_a_fifo_gives_no_orientation_without_blocking() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = crate::tests_xmp::temp_dir("orientation-fifo");
+        let fifo = dir.join("photo.jpg");
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            lightcraft_testkit::skip!(System, "no mkfifo");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let original = fifo.to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::file_orientation(&original));
+        });
+        let read = rx.recv_timeout(std::time::Duration::from_secs(20));
+        if read.is_err() {
+            // release a blocked open on regression without waiting for a reader ourselves
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read.expect("the read waits for a writer"), None);
     }
 
     /// Under the stored frame, replacing the regions replaces what describes them too: a packet with no size or

@@ -22,6 +22,8 @@
 //!   and sync, plus a read-back check, and the file then appears under its final name **without
 //!   replacing anything** (a hard link, which fails on a taken name; where the volume has no hard
 //!   links, an exclusive create that claims the name, then a rename over that placeholder).
+//!   [`publish_new`] is that last step on its own, for a writer with its own temp file (the
+//!   Lightroom recovery archive).
 //! - [`read_regular`] reads a file named by a library or a user: the OPENED file must be a regular
 //!   file within a byte cap (a link to an endless source, a FIFO or a device is refused).
 //! - [`same_file`] tells whether two paths name the same file on disk (device + inode on Unix,
@@ -38,16 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// file that grows while it is read is refused, never read to EOF.
 pub fn read_regular(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    // A FIFO can wait for a writer before we get a handle to check.
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
-    }
+    let (file, meta) = open_regular(path.as_ref())?;
     if meta.len() > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} bytes is more than the {max} allowed", meta.len())));
     }
@@ -59,9 +52,28 @@ pub fn read_regular(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// `path` opened for reading, with its metadata, when it is a regular file. Opened without waiting: a FIFO can wait
+/// for a writer before we get a handle to check.
+fn open_regular(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok((file, meta))
+}
+
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(feature = "fault-injection")]
+    static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
+    #[cfg(feature = "fault-injection")]
+    static FALLBACK_PUBLISHES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many file and folder syncs this module made **on the calling thread** (for tests: a
@@ -92,6 +104,41 @@ pub struct FaultGuard(());
 impl Drop for FaultGuard {
     fn drop(&mut self) {
         FAIL_AFTER.with(|c| c.set(None));
+    }
+}
+
+/// Fault injection for tests (in any crate): while the returned guard lives, [`publish_new`]
+/// **on the calling thread** acts as on a volume without hard links (FAT/exFAT, some shares), so
+/// it takes the exclusive-create + rename fallback. It exists only with the `fault-injection`
+/// feature, which crates turn on in their `[dev-dependencies]`, so a shipped binary can't call it.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn without_hard_links() -> NoHardLinksGuard {
+    NoHardLinksGuard { previous: NO_HARD_LINKS.with(|c| c.replace(true)), _same_thread: std::marker::PhantomData }
+}
+
+/// How many times [`publish_new`] gave a name by the exclusive-create + rename fallback **on the
+/// calling thread** (for tests: proves the fallback ran, not a hard link). Only with the
+/// `fault-injection` feature.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn fallback_publishes_on_this_thread() -> u64 {
+    FALLBACK_PUBLISHES.with(Cell::get)
+}
+
+/// Ends a [`without_hard_links`] when dropped, putting back what was set before (so nested guards
+/// work). It stays on the thread whose flag it set (not `Send`).
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub struct NoHardLinksGuard {
+    previous: bool,
+    _same_thread: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(feature = "fault-injection")]
+impl Drop for NoHardLinksGuard {
+    fn drop(&mut self) {
+        NO_HARD_LINKS.with(|c| c.set(self.previous));
     }
 }
 
@@ -266,19 +313,45 @@ pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u
     r
 }
 
-/// Give the complete temp file `tmp` the name `path`, unless that is taken.
-fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
-    match fs::hard_link(tmp, path) {
+/// Give the complete temp file `tmp` (in the same folder) the name `path`, unless that is taken
+/// (`AlreadyExists`): a hard link, or, when the hard link fails for any other reason (no hard
+/// links on the volume, but also a permission error or too many links), [`publish_new_by_rename`].
+/// After a hard link `tmp` is a second name of the file; after the fallback it is gone. If the
+/// process dies during the fallback, `path` can be left as an empty file: a reader must not take
+/// an empty file for a complete one.
+pub fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    match hard_link(tmp, path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        // no hard links on this volume (FAT/exFAT, some shares)
-        Err(_) => publish_new_by_rename(tmp, path, &|| {}),
+        // no hard links on this volume (FAT/exFAT, some shares), or any other hard-link failure
+        Err(_) => {
+            publish_new_by_rename(tmp, path, &|| {})?;
+            #[cfg(feature = "fault-injection")]
+            FALLBACK_PUBLISHES.with(|c| c.set(c.get() + 1));
+            Ok(())
+        }
     }
+}
+
+/// `fs::hard_link`, failing as on a volume without hard links under `without_hard_links` (in a
+/// build with the `fault-injection` feature).
+fn hard_link(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(feature = "fault-injection")]
+    {
+        if NO_HARD_LINKS.with(Cell::get) {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+    }
+    fs::hard_link(tmp, path)
 }
 
 /// Fallback of [`publish_new`]: reserve the name with an exclusive create (atomic, so a file that
 /// appears at the same time is never replaced), then rename the complete temp file over our own
 /// empty placeholder. `before_claim` runs just before the name is claimed (a test hook).
+///
+/// That guarantee holds against other writers that also create names exclusively (as everything in
+/// a library folder does). A process that deletes or replaces our placeholder between the claim and
+/// the rename would have its file replaced, and a failed rename removes whatever then has the name.
 fn publish_new_by_rename(tmp: &Path, path: &Path, before_claim: &dyn Fn()) -> io::Result<()> {
     before_claim();
     OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -292,8 +365,9 @@ fn publish_new_by_rename(tmp: &Path, path: &Path, before_claim: &dyn Fn()) -> io
 /// Does the file at `path` hold exactly `data`?
 fn same_content(path: &Path, data: &[u8]) -> io::Result<bool> {
     use std::io::Read;
-    let mut f = File::open(path)?;
-    if f.metadata()?.len() != data.len() as u64 {
+    // the temp file was written by us, but anyone who can write the folder can swap it for a FIFO (#5634)
+    let (mut f, meta) = open_regular(path)?;
+    if meta.len() != data.len() as u64 {
         return Ok(false);
     }
     let mut buf = vec![0u8; 1 << 20];
@@ -616,6 +690,26 @@ mod tests {
         std::os::unix::fs::symlink(&fifo, &link).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(read_regular(link, 100)).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            // Release a blocked open on regression without waiting for a reader ourselves.
+            let _ = OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.expect("waited for a FIFO writer").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// The read-back of a written file: a FIFO swapped in for it is refused, not waited on (#5634).
+    #[cfg(unix)]
+    #[test]
+    fn the_read_back_refuses_a_fifo_without_a_writer() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = temp("same-content-fifo");
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || tx.send(same_content(&path, b"data")).unwrap());
         let result = rx.recv_timeout(std::time::Duration::from_secs(5));
         if result.is_err() {
             // Release a blocked open on regression without waiting for a reader ourselves.
