@@ -171,12 +171,52 @@ pub fn survey_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> {
     Ok(json!({"active": v[j].0}))
 }
 
+/// Restore the shortlist in selection order, without bringing back a photo that
+/// was removed from the album, deleted, or filtered out during the preview.
+pub(crate) fn finish_preview(app: &mut LightcraftApp) {
+    let mut preview = std::mem::take(&mut app.ui.preview_selection);
+    app.ui.end_preview();
+    if preview.order.is_empty() || preview.library != app.session.library_generation() {
+        return;
+    }
+    let visible: std::collections::HashSet<_> = app.session.visible().iter().copied().filter(|id| preview.members.contains(id)).collect();
+    preview.order.retain(|id| visible.contains(id));
+    if preview.order.is_empty() {
+        return;
+    }
+    let active = app.session.active().filter(|id| visible.contains(id));
+    if let Err(e) = app.run("library.select", json!({"ids":preview.order, "active":active})) {
+        app.toast_error(&app.tasks.repaint.clone().unwrap_or_default(), e);
+    }
+}
+
+/// A deletion or a rating that takes the photo out of the view can activate
+/// an unselected neighbour. Keep the next action inside the shortlist.
+pub(crate) fn after_preview_command(app: &mut LightcraftApp, command: &str) {
+    let preview = &app.ui.preview_selection;
+    let active = app.session.active();
+    let in_preview = active.is_some_and(|id| preview.members.contains(&id));
+    if preview.library != app.session.library_generation() || app.session.selection.ids.len() > 1 || (command.starts_with("library.") && !in_preview)
+    {
+        // A different library or a new explicit selection supersedes the old shortlist.
+        app.ui.end_preview();
+        return;
+    }
+    let left_view =
+        matches!(command, "photo.restore" | "album.removePhotos") && (!in_preview || active.is_none_or(|id| !app.session.visible().contains(&id)));
+    if (left_view || (command.starts_with("photo.") && !in_preview))
+        && let Err(e) = preview_step(app, true, 1)
+    {
+        app.toast_error(&app.tasks.repaint.clone().unwrap_or_default(), e);
+    }
+}
+
 /// Full-screen preview keeps the selection made when it opened. Walk it in the current
 /// view's order, skipping photos that have since been filtered out or removed. As with
 /// ordinary Next and Previous, stay on the end photo instead of wrapping.
 pub(crate) fn preview_step(app: &mut LightcraftApp, forward: bool, steps: usize) -> Result<Value, String> {
     let order = app.session.visible_shared().1;
-    let selected = &app.ui.preview_selection;
+    let selected = &app.ui.preview_selection.members;
     let active = app.session.active();
     let current = active.and_then(|id| order.iter().position(|p| *p == id));
     let in_preview = |id: &PhotoId| selected.contains(id);
@@ -198,9 +238,14 @@ pub(crate) fn preview_step(app: &mut LightcraftApp, forward: bool, steps: usize)
             .last()
             .or_else(|| order.iter().copied().find(in_preview))
     };
-    if let Some(id) = target.filter(|id| Some(*id) != active) {
-        // Adding an already selected id moves the active photo and retains the selection.
-        app.run("library.select", json!({"ids":[id.0], "mode":"add"}))?;
+    if let Some(id) = target {
+        if Some(id) != active {
+            app.run("library.select", json!({"ids":[id.0]}))?;
+        }
+    } else {
+        // The last shortlisted photo has left the view.
+        app.ui.end_preview();
+        app.run("library.select", json!({"ids":[]}))?;
     }
     Ok(json!({"active":app.session.active().map(|id| id.0)}))
 }
@@ -211,7 +256,7 @@ pub(crate) fn preview_step(app: &mut LightcraftApp, forward: bool, steps: usize)
 pub fn advance(app: &mut LightcraftApp, was: Option<PhotoId>) {
     if app.ui.previewing_selection() {
         let current = app.session.active();
-        if current == was || current.is_none_or(|id| !app.ui.preview_selection.contains(&id)) {
+        if current == was || current.is_none_or(|id| !app.ui.preview_selection.members.contains(&id)) {
             let _ = preview_step(app, true, 1);
         }
         return;
@@ -226,7 +271,7 @@ pub fn advance(app: &mut LightcraftApp, was: Option<PhotoId>) {
 
 /// In the culling views, point a photo command at the active photo only (not the whole selection).
 pub fn target_active(app: &LightcraftApp, params: &mut Value) {
-    if (culling(app) || app.ui.previewing_selection())
+    if culling(app)
         && params.get("ids").is_none()
         && let Some(a) = app.session.active()
     {

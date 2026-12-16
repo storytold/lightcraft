@@ -99,7 +99,7 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
 /// End the slideshow (back to the view it started from, on the last photo shown).
 pub fn end(app: &mut LightcraftApp) {
     app.ui.slideshow = None;
-    app.ui.end_preview();
+    super::compare::finish_preview(app);
     app.renderer.release_slides(&[]);
 }
 

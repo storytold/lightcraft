@@ -328,6 +328,9 @@ impl LightcraftApp {
         self.selection_changes();
         let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        if r.is_ok() && self.ui.previewing_selection() {
+            crate::panels::compare::after_preview_command(self, id);
+        }
         // a gradient picked to draw a component goes into the mask selected when it was picked: selecting another
         // mask (or another photo) puts it down, so the drag can't add it to a mask nobody chose it for
         if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {

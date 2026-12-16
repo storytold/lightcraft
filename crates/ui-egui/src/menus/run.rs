@@ -91,10 +91,9 @@ fn color_mixer_layout(app: &mut LightcraftApp, p: &Value) -> Result<Value, Strin
     app.ui.right = RightPanel::Edit;
     app.ui.view = ViewMode::Detail;
     // (full-screen preview and a slideshow show only the photo: the mixer would not appear)
-    if app.ui.slideshow.is_some() {
+    if app.ui.fullscreen || app.ui.slideshow.is_some() {
         crate::panels::slideshow::end(app);
     }
-    app.ui.end_preview();
     if !app.ui.section_open("color") {
         app.ui.toggle_section("color");
     }
@@ -853,10 +852,12 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 // two fields directly left every rendered slide in the renderer.
                 crate::panels::slideshow::end(app);
             } else {
-                app.ui.begin_preview(&app.session.selection.ids);
+                app.end_drag();
+                if let Err(e) = app.ui.begin_preview(&mut app.session) {
+                    return Some(Err(e));
+                }
                 app.ui.zoom = Zoom::Fit;
                 app.ui.tool.clear();
-                app.end_drag();
             }
             Ok(json!({"fullscreen": app.ui.fullscreen}))
         }
@@ -1448,10 +1449,9 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.right = RightPanel::Negative;
             app.ui.view = ViewMode::Detail;
             // (full-screen preview and a slideshow show only the photo: the panel would not appear)
-            if app.ui.slideshow.is_some() {
+            if app.ui.fullscreen || app.ui.slideshow.is_some() {
                 crate::panels::slideshow::end(app);
             }
-            app.ui.end_preview();
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
             }
@@ -1680,10 +1680,9 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.right = RightPanel::Negative;
                     app.ui.view = ViewMode::Detail;
                     // (full-screen preview and a slideshow show only the photo, as for Convert Negative)
-                    if app.ui.slideshow.is_some() {
+                    if app.ui.fullscreen || app.ui.slideshow.is_some() {
                         crate::panels::slideshow::end(app);
                     }
-                    app.ui.end_preview();
                     app.ui.tool = tool.into();
                 }
                 other => return Some(Err(format!("unknown tool `{other}`"))),

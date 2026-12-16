@@ -352,6 +352,18 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
     top_modal == at_layer && !above_modal
 }
 
+/// A ui.set rebuilds the serializable UI state. Carry the transient selection
+/// across unrelated requests and restore it when the preview closes.
+fn set_preview(app: &mut LightcraftApp, next: &mut crate::UiState) -> Result<(), String> {
+    match (app.ui.fullscreen, next.fullscreen) {
+        (false, true) => next.begin_preview(&mut app.session)?,
+        (true, true) => next.preview_selection = std::mem::take(&mut app.ui.preview_selection),
+        (true, false) => crate::panels::slideshow::end(app),
+        (false, false) => {}
+    }
+    Ok(())
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -475,12 +487,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (and what a panel toggle replaced, so pressing its key again still puts that back)
                     u.toggle_return = app.ui.toggle_return.clone();
                     u.right_shown_by_f8 = app.ui.right_shown_by_f8;
-                    if u.fullscreen {
-                        if app.ui.fullscreen {
-                            u.preview_selection = std::mem::take(&mut app.ui.preview_selection);
-                        } else {
-                            u.begin_preview(&app.session.selection.ids);
-                        }
+                    if let Err(e) = set_preview(app, &mut u) {
+                        return err(e);
                     }
                     u.dialog = app.ui.dialog.clone();
                     u.status = app.ui.status.clone();
