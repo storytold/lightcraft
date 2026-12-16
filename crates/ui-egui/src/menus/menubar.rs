@@ -218,7 +218,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.zoom100",
             "---",
             "view.clipping",
-            "view.compositionGrid",
             "view.visualizeHdr",
             "view.softProof",
             "view.visualizeSpots",
