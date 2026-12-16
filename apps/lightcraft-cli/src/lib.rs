@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! lightcraft-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
-//! lightcraft-cli mcp [--connect [ADDR]] [--demo] [--compact] [FILES/FOLDERS…]
+//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [FILES/FOLDERS…]
 //! lightcraft-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
 //! lightcraft-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
@@ -41,8 +41,6 @@ use lightcraft_engine::Session;
 use lightcraft_mcp::{Backend, Headless, Remote, Server, expand_paths};
 use serde_json::{Value, json};
 
-/// Why `--library DIR` can't be opened; for a library open in another program, how to work with
-/// that one instead (issue #99).
 /// Print the open library's warnings (an unlockable library, damaged settings files) on stderr:
 /// stdout carries command results / MCP protocol messages only.
 fn library_warnings(io: &mut Io, session: &mut Session, who: &str) {
@@ -51,10 +49,11 @@ fn library_warnings(io: &mut Io, session: &mut Session, who: &str) {
     }
 }
 
+/// Why the library cannot be opened and how several clients can share one owner.
 fn library_error(dir: &str, e: lightcraft_engine::EngineError) -> String {
     match e {
         lightcraft_engine::EngineError::LibraryInUse(why) => format!(
-            "{dir}: {why}\nTo work with the library while the app has it open, start the app with `--control PORT` and use `lightcraft-cli mcp --connect 127.0.0.1:PORT`."
+            "{dir}: {why}\nUse only one headless `mcp --library` connection per library. To share it, close any headless owner, open the library in the desktop app with `--control PORT` and use `lightcraft-cli mcp --connect 127.0.0.1:PORT` for each client."
         ),
         e @ lightcraft_engine::EngineError::LightroomCatalog { .. } => format!(
             "{e}\nOpen a LightCraft library with `--library DIR` (an empty folder makes a new one) and run `library.importLightroom` with the catalog's path."
@@ -86,6 +85,10 @@ pub fn command() -> clap::Command {
 
 /// Run the CLI with these arguments (the first is the program name) and return the exit code:
 /// 0 on success, 2 for a usage error, 1 for any other failure.
+///
+/// Results go to `out` and diagnostics to `err`. Two things write to the process streams
+/// directly: `mcp` (its protocol replies, on stdout, read from stdin) and the progress lines of
+/// `calibrate`, which are printed from worker threads.
 pub fn run<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -104,9 +107,15 @@ where
             return e.exit_code();
         }
     };
-    let mut io = Io { out, err };
+    let mut io = Io { out, err, failure: None };
     match dispatch(&mut io, cli.command) {
-        Ok(()) => 0,
+        Ok(()) => match io.failure.take() {
+            None => 0,
+            Some(e) => {
+                errln!(io, "lightcraft-cli: writing the output failed: {e}");
+                1
+            }
+        },
         Err(e) => {
             match &e {
                 CliError::Usage(_) | CliError::NotUnicode(_) => errln!(io, "error: {e}"),
@@ -145,11 +154,7 @@ fn attach_connect_addresses(args: Vec<OsString>) -> Vec<OsString> {
             out.extend(rest);
             break;
         }
-        let address = arg == "--connect"
-            && rest
-                .peek()
-                .and_then(|next| next.to_str())
-                .is_some_and(|next| !next.contains('=') && (next.contains(':') || next.bytes().all(|b| b.is_ascii_digit())) && !next.is_empty());
+        let address = arg == "--connect" && rest.peek().and_then(|next| next.to_str()).is_some_and(looks_like_address);
         if address && let Some(next) = rest.next() {
             let mut joined = OsString::from("--connect=");
             joined.push(next);
@@ -159,6 +164,13 @@ fn attach_connect_addresses(args: Vec<OsString>) -> Vec<OsString> {
         }
     }
     out
+}
+
+/// A word that can be the address after a bare `--connect`: a port, or `host:port` without `=`, a
+/// path separator (so `C:\photos` or `/a:1` stays a word of its own).
+fn looks_like_address(word: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(word) || (!word.contains(['=', '/', '\\']) && word.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && digits(port)))
 }
 
 /// An argument as text, for the engine calls that take strings.
@@ -279,11 +291,31 @@ fn calibrate(io: &mut Io, args: CalibrateArgs) -> Result<(), CliError> {
 }
 
 fn mcp(io: &mut Io, args: McpArgs) -> Result<(), CliError> {
-    let McpArgs { connect, headless: _, demo, library, compact, files } = args;
+    use lightcraft_mcp::live::{self, WhenAppClosed};
+    let McpArgs { connect, headless, demo, library, when_closed, command_tools, compact: _, files } = args;
     let files = texts(&files)?;
     let library = library.as_deref().map(text).transpose()?;
-    let backend: Box<dyn Backend> = match connect {
-        Some(addr) => match Remote::connect(&addr) {
+    // A session with files or a library of its own works without a window, as --headless does.
+    let headless = headless || !files.is_empty() || demo || library.is_some();
+    let live = connect.is_none() && !headless && live::mcp_flag();
+    // The open window is found through the settings folder; without one, work without a window.
+    let live_dir = if live { lightcraft_engine::config::config_dir() } else { None };
+    if live && live_dir.is_none() {
+        errln!(io, "lightcraft-cli mcp: no settings folder (no home folder, or LIGHTCRAFT_CONFIG_DIR is empty), so not looking for the open window");
+    }
+    let when_closed = when_closed
+        .map(|name| {
+            WhenAppClosed::parse(&name).ok_or_else(|| CliError::Usage(format!("--when-closed takes launch, headless or error, not `{name}`")))
+        })
+        .transpose()?;
+    if when_closed.is_some() && live_dir.is_none() {
+        return Err(CliError::Usage(
+            "--when-closed decides what happens while LightCraft is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)"
+                .into(),
+        ));
+    }
+    let backend: Box<dyn Backend> = match (connect, live_dir) {
+        (Some(addr), _) => match Remote::connect(&addr) {
             Ok(r) => {
                 errln!(io, "lightcraft-cli mcp: connected to LightCraft at {addr}");
                 Box::new(r)
@@ -293,11 +325,22 @@ fn mcp(io: &mut Io, args: McpArgs) -> Result<(), CliError> {
                 Box::new(Remote::lazy(&addr))
             }
         },
-        None => {
+        (None, Some(dir)) => {
+            let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
+            config.when_closed = when_closed;
+            config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
+            Box::new(live::Live::new(config))
+        }
+        (None, None) => {
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
-                    let r = h.session.open_library(dir, demo).map_err(|e| library_error(dir, e))?;
+                    let r = h.session.open_library(dir, demo).map_err(|e| {
+                        let message = library_error(dir, e);
+                        // Clients may show only the protocol reply, never stderr (#579).
+                        Server::reject_stdio(&message);
+                        message
+                    })?;
                     errln!(io, "lightcraft-cli mcp: opened library {dir} ({r:?})");
                     library_warnings(io, &mut h.session, "lightcraft-cli mcp");
                     h
@@ -314,7 +357,7 @@ fn mcp(io: &mut Io, args: McpArgs) -> Result<(), CliError> {
         }
     };
     errln!(io, "lightcraft-cli mcp: serving MCP on stdio ({})", backend.describe());
-    let mut server = Server::new(backend).with_command_tools(!compact);
+    let mut server = Server::new(backend).with_command_tools(command_tools);
     server.serve_stdio(std::io::stdout()).map_err(|e| CliError::Failed(e.to_string()))
 }
 
@@ -335,6 +378,9 @@ fn merge(io: &mut Io, args: MergeArgs) -> Result<(), CliError> {
     }
     if let Some(warp) = args.boundary_warp {
         p.insert("boundaryWarp".into(), json!(warp));
+    }
+    if let Some(megapixels) = args.max_megapixels {
+        p.insert("maxMegapixels".into(), json!(megapixels));
     }
     if args.auto_crop {
         p.insert("autoCrop".into(), json!(true));
@@ -442,23 +488,35 @@ fn run_step(b: &mut dyn Backend, s: &Step) -> Result<Value, String> {
     if direct { b.call(&s.id, s.params.clone()) } else { b.call("engine.execute", json!({"command": s.id, "params": s.params})) }
 }
 
+/// The text of a script file, or of standard input for `-`.
+fn read_script(path: &str) -> Result<String, String> {
+    if path == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+    }
+}
+
+/// The lines of a script that carry a request: not blank, and not a `#` or `//` comment. A
+/// Windows PowerShell 5.1 UTF-8 byte-order mark is not part of the first line.
+fn script_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.trim_start_matches('\u{feff}').lines().enumerate().filter_map(|(n, line)| {
+        let line = line.trim();
+        (!line.is_empty() && !line.starts_with('#') && !line.starts_with("//")).then_some((n, line))
+    })
+}
+
 fn run_commands(io: &mut Io, args: RunArgs) -> Result<(), CliError> {
     let RunArgs { demo, library, imports, connect, script, keep_going, words } = args;
     let imports = texts(&imports)?;
     let library = library.as_deref().map(text).transpose()?;
     let script = script.as_deref().map(text).transpose()?;
-    let mut steps = parse_steps(&words)?;
+    let mut steps = parse_steps(&words).map_err(CliError::Usage)?;
     if let Some(path) = &script {
-        let text = if path == "-" {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
-            s
-        } else {
-            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?
-        };
-        // Windows PowerShell 5.1 writes a UTF-8 BOM; it is not part of the first JSON line.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
+        let text = read_script(path)?;
+        for (n, line) in script_lines(&text) {
             let v: Value = serde_json::from_str(line).map_err(|e| format!("{path}:{}: {e}", n + 1))?;
             // `{"command": id, "params": …}` or a control request `{"method": m, "params": …}`
             let id = v
@@ -475,7 +533,11 @@ fn run_commands(io: &mut Io, args: RunArgs) -> Result<(), CliError> {
         }
     }
     if steps.is_empty() {
-        return Err(CliError::Usage("run: no command given (see `lightcraft-cli commands`)".into()));
+        return Err(match &script {
+            // the command line was fine and the file was read: a failure, not a usage error
+            Some(path) => CliError::Failed(format!("run: {path} has no commands")),
+            None => CliError::Usage("run: no command given (see `lightcraft-cli commands`)".into()),
+        });
     }
     let mut backend: Box<dyn Backend> = match connect {
         Some(addr) => Box::new(
@@ -589,9 +651,13 @@ fn file_session() -> Session {
 }
 
 fn render(io: &mut Io, args: RenderArgs) -> Result<(), CliError> {
+    let started = std::time::Instant::now();
     let RenderArgs { input, output, set, settings, preset, size, quality, opts: export_opts } = args;
     let input = text(&input)?;
     let output = text(&output)?;
+    if Path::new(&input).is_dir() {
+        return Err(format!("render: `{input}` is a folder; render takes one photo file (to export several, use `run` with app.export)").into());
+    }
     let mut values = serde_json::Map::new();
     for ControlValue { control, value } in set {
         values.insert(control, json!(value));
@@ -659,49 +725,37 @@ fn render(io: &mut Io, args: RenderArgs) -> Result<(), CliError> {
         }
         errln!(io, "lightcraft-cli: added to Apple Photos: {photos}");
     }
+    let paths: Vec<_> = sidecars.iter().map(|(path, _)| path).collect();
+    outln!(io, "{}", json!({"path": output, "width": e.width, "height": e.height, "sidecars": paths, "ms": started.elapsed().as_millis()}));
     Ok(())
 }
 
 fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
     use lightcraft_ui_egui::headless::Headless;
     use std::time::{Duration, Instant};
-    let SnapshotArgs { demo: _, library, script, output, size: Size(size), scale, files } = args;
+    let SnapshotArgs { demo, library, script, output, size: Size(size), scale, files } = args;
     let library = library.as_deref().map(text).transpose()?;
     let script = script.as_deref().map(text).transpose()?;
     let output = output.as_deref().map(text).transpose()?;
     let files = texts(&files)?;
+    if demo && (library.is_some() || !files.is_empty()) {
+        return Err(CliError::Usage("snapshot: --demo cannot be combined with --library or input files".into()));
+    }
     if script.is_none() && output.is_none() {
         return Err(CliError::Usage("snapshot: give -o OUT.png and/or --script FILE".into()));
     }
     lightcraft_ui_egui::headless::viewport_pixels(size, scale).map_err(|e| CliError::Usage(format!("snapshot: bad --size/--scale: {e}")))?;
     let t0 = Instant::now();
-    let mut session = match &library {
-        Some(dir) => {
-            let mut s = Session::new()
-                .with_fs()
-                .with_default_denoise_models()
-                .with_system_clock()
-                .with_default_face_models()
-                .with_default_lens_database()
-                .with_default_slide_templates();
-            s.open_library(dir, false).map_err(|e| library_error(dir, e))?;
-            s
-        }
-        None if files.is_empty() => Session::with_demo()
-            .with_fs()
-            .with_default_denoise_models()
-            .with_system_clock()
-            .with_default_face_models()
-            .with_default_lens_database()
-            .with_default_slide_templates(),
-        None => Session::new()
-            .with_fs()
-            .with_default_denoise_models()
-            .with_system_clock()
-            .with_default_face_models()
-            .with_default_lens_database()
-            .with_default_slide_templates(),
-    };
+    let mut session = if library.is_none() && files.is_empty() { Session::with_demo() } else { Session::new() }
+        .with_fs()
+        .with_default_denoise_models()
+        .with_system_clock()
+        .with_default_face_models()
+        .with_default_lens_database()
+        .with_default_slide_templates();
+    if let Some(dir) = &library {
+        session.open_library(dir, false).map_err(|e| library_error(dir, e))?;
+    }
     // Apply compute policy before imports or the first scripted query can discover an adapter.
     session.execute("app.gpu", &json!({"enabled": false})).map_err(|e| e.to_string())?;
     if !files.is_empty() {
@@ -745,29 +799,25 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
     // on (like `run --keep-going`), but the exit status reports it — CI judges by exit status.
     let mut failed = 0usize;
     if let Some(script) = &script {
-        let text = std::fs::read_to_string(script).map_err(|e| format!("{script}: {e}"))?;
-        // Windows PowerShell 5.1 writes a UTF-8 BOM; it is not part of the first JSON line.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
-                continue;
-            }
+        let text = read_script(script)?;
+        for (n, line) in script_lines(&text) {
             let msg: Value = serde_json::from_str(line).map_err(|e| format!("{script}:{}: {e}", n + 1))?;
             let id = msg.get("id").cloned().unwrap_or(json!(n + 1));
-            let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+            let method = msg.get("method").and_then(Value::as_str);
             let mut params = msg.get("params").cloned().unwrap_or(json!({}));
             let ts = Instant::now();
-            let mut reply = match method.as_str() {
-                "ui.settle" => {
+            let mut reply = match method {
+                None => {
+                    json!({"ok": false, "error": format!("{script}:{}: snapshot needs a control-protocol `method`; use `engine.execute` for a catalog command", n + 1)})
+                }
+                Some("ui.settle") => {
                     let ms = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000);
                     json!({"ok": true, "result": {"settled": h.settle(Duration::from_millis(ms))}})
                 }
-                "ui.screenshot" => {
+                Some(method @ "ui.screenshot") => {
                     if params.get("path").and_then(Value::as_str).is_none() {
                         match next_path(&mut shots) {
                             Some(p) => {
-                                wrote_output = true;
                                 // `params` is untrusted script JSON: `params["path"] = …` panics on
                                 // an array or a string. Only an object (or null, like an absent
                                 // `params`) may take the path.
@@ -783,12 +833,15 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
                             None => return Err(format!("{script}:{}: ui.screenshot needs a `path` (or give -o)", n + 1).into()),
                         }
                     }
-                    h.request(&method, params, timeout)
+                    h.request(method, params, timeout)
                 }
-                _ => h.request(&method, params, timeout),
+                Some(method) => h.request(method, params, timeout),
             };
             if reply["ok"] != true {
                 failed += 1;
+            } else if method == Some("ui.screenshot") {
+                // a screenshot the script took, with or without a path: no final one is written
+                wrote_output = true;
             }
             if let Some(o) = reply.as_object_mut() {
                 o.insert("id".into(), id);
@@ -797,7 +850,7 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
                 o.insert("t".into(), json!((t0.elapsed().as_secs_f64() * 1e4).round() / 10.0));
             }
             writeln!(io.out, "{reply}").map_err(|e| e.to_string())?;
-            if method == "ui.screenshot" {
+            if method == Some("ui.screenshot") {
                 errln!(
                     io,
                     "lightcraft-cli snapshot: {} ({:.0} ms)",

@@ -61,7 +61,8 @@ fn the_delete_key_in_an_album_removes_from_the_album_only() {
     assert!(h.app.ui.settings.confirm_delete, "the delete confirmation is on by default");
     let album = garden(&h);
     exec(&mut h, "library.source", json!({"kind": "album", "id": album}));
-    let photo = h.app.session.visible_cloned()[0];
+    let shown = h.app.session.visible_cloned();
+    let photo = shown[0];
     exec(&mut h, "library.select", json!({"ids": [photo.0]}));
 
     let r = h.request("ui.key", json!({"key": "delete"}), T);
@@ -70,6 +71,7 @@ fn the_delete_key_in_an_album_removes_from_the_album_only() {
     h.step();
     assert_eq!(h.app.ui.dialog, None, "removing from an album asks nothing (it is undoable and keeps the photo)");
     assert!(!in_album(&h, album, photo), "the photo left the album");
+    assert_eq!(h.app.session.active(), Some(shown[1]));
     assert!(!h.app.session.catalog.photo(photo).unwrap().deleted, "the photo is not deleted from the library");
     exec(&mut h, "library.source", json!({"kind": "all"}));
     assert!(h.app.session.visible_cloned().contains(&photo), "All Photos still shows it");
@@ -131,4 +133,33 @@ fn the_delete_key_in_a_smart_album_deletes_nothing() {
     assert!(!h.app.session.catalog.photo(photo).unwrap().deleted);
     assert!(h.app.session.visible_cloned().contains(&photo));
     assert!(!photo_menu(&h).iter().any(|(id, _)| id == "album.removePhotos"));
+}
+
+#[test]
+fn delete_then_right_continues_from_the_filmstrip_selection_in_detail() {
+    let mut h = demo();
+    exec(&mut h, "library.selectAll", json!({}));
+    let album = exec(&mut h, "album.create", json!({"name": "Cull", "addSelected": true}))["id"].as_u64().unwrap();
+    exec(&mut h, "library.source", json!({"kind": "album", "id": album}));
+    let visible = h.app.session.visible_cloned();
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..6 {
+        h.step();
+    }
+    let r = h.request("ui.clickWidget", json!({"id": format!("film:{}", visible[1].0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(h.app.session.active(), Some(visible[1]));
+    for (key, expected) in [("delete", visible[2]), ("right", visible[3])] {
+        let r = h.request("ui.key", json!({"key": key}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        assert_eq!(h.app.session.active(), Some(expected), "{key}");
+    }
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.active(), Some(visible[1]));
+    exec(&mut h, "edit.redo", json!({}));
+    assert_eq!(h.app.session.active(), Some(visible[2]));
 }

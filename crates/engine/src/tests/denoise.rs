@@ -1151,10 +1151,16 @@ fn mixed_queue_uses_each_photos_pin_and_changed_versions_never_fall_back() {
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+fn watch_next_denoise_outcome(s: &mut Session) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.denoise.next_outcome_ready = Some(tx);
+    rx
+}
+
 #[test]
 fn changing_photo_pin_rejects_a_previous_model_job_in_flight() {
     use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
+    let timeout = denoise_ready_timeout();
     let mut x = setup("per-photo-inflight", true);
     let id = photo(&x.s);
     set_amount(&mut x.s, 80.0);
@@ -1166,28 +1172,47 @@ fn changing_photo_pin_rejects_a_previous_model_job_in_flight() {
     let runs = x.runs.clone();
     x.s.denoise.loader = Arc::new(move |_, _| {
         entered_tx.send(()).map_err(|e| e.to_string())?;
-        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
         Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
     });
+    let finished = watch_next_denoise_outcome(&mut x.s);
     x.s.execute("denoise.queue", &json!({"ids":[id.0]})).unwrap();
     x.s.execute("denoise.pump", &json!({"pace":"full"})).unwrap();
-    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let oldkey = x.s.denoise_running_product().unwrap().1;
+    entered_rx.recv_timeout(timeout).unwrap();
+    let (product, oldkey) = x.s.denoise_running_product().unwrap();
     x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
     release_tx.send(()).unwrap();
-    for _ in 0..1000 {
-        x.s.denoise_pump(crate::denoise::Pace::Pause);
-        if x.s.denoise_running_json().is_null() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    finished.recv_timeout(timeout).expect("cancelled worker did not report its outcome");
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
     assert!(x.s.denoise_running_json().is_null());
+    assert!(!lightcraft_denoise::product::is_current(&product, &oldkey), "cancellation during loading must prevent the old product write");
     assert_ne!(x.s.media.denoise.spec(id).map(|s| s.key.as_str()), Some(oldkey.as_str()));
     assert_eq!(x.s.denoise_made(), 0, "old model result cannot count as the new photo edit");
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
     x.s.undo_step().unwrap();
     assert_eq!(x.s.develop_of(id).unwrap().enhance.denoise_model.as_ref().unwrap().id, "stand-in");
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn changing_photo_pin_discards_a_finished_result_before_the_next_pump() {
+    let mut x = setup("per-photo-unpolled", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 80.0);
+    x.s.execute("denoise.settings", &json!({"auto":false})).unwrap();
+    let finished = watch_next_denoise_outcome(&mut x.s);
+    x.s.execute("denoise.queue", &json!({"ids":[id.0]})).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Full);
+    let (product, oldkey) = x.s.denoise_running_product().unwrap();
+    finished.recv_timeout(denoise_ready_timeout()).expect("worker did not report its outcome");
+    assert!(lightcraft_denoise::product::is_current(&product, &oldkey), "the old model successfully wrote a real product");
+    x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(x.s.denoise_running_json().is_null());
+    assert_eq!(x.s.denoise_made(), 0, "a completed result for the old model must be discarded");
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
+    assert_ne!(x.s.media.denoise.spec(id).map(|s| s.key.as_str()), Some(oldkey.as_str()));
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
 }
@@ -1210,4 +1235,67 @@ fn changed_installed_bytes_fail_sha_verification_instead_of_using_another_model(
     assert!(matches!((spec.make.unwrap())(),Err(e) if e.contains("SHA-256")), "an available BM3D default cannot replace this model");
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A prepared view whose photo has a denoised picture, opened again: until the first pump has indexed the library's
+/// denoised pictures, no render counts the picture, so the view's keys would look changed. The background
+/// preparation waits for the index instead of building the whole view again and keeping a marker of it; once the
+/// index is there, the view is recognised as prepared (spot-checked) and nothing starts.
+#[test]
+fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothing() {
+    let x = setup("prep-denoise-index", true);
+    let (dir, mut s, runs) = (x.dir.clone(), x.s, x.runs.clone());
+    // two more raw photos, so the user can step through three
+    let originals = dir.join("originals");
+    let more: Vec<String> = [(176, "ramp-2.dng"), (160, "ramp-3.dng")]
+        .into_iter()
+        .map(|(w, name)| {
+            std::fs::write(originals.join(name), ramp_dng(w, 160, "RGGB")).unwrap();
+            originals.join(name).to_string_lossy().to_string()
+        })
+        .collect();
+    s.execute("library.import", &json!({"paths": more})).unwrap();
+    let mut ids: Vec<(String, lightcraft_catalog::PhotoId)> = s.catalog.photos().map(|p| (p.file_name.clone(), p.id)).collect();
+    ids.sort();
+    let ids: Vec<lightcraft_catalog::PhotoId> = ids.into_iter().map(|(_, id)| id).collect();
+    // the first photo's denoised picture made
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    set_amount(&mut s, 80.0);
+    pump_until_ready(&mut s, 1);
+    let denoised = |s: &Session| s.media.denoise_salt(ids[0], &s.catalog.photo(ids[0]).unwrap().develop);
+    assert_ne!(denoised(&s), 0, "renders use the denoised picture");
+    // the view prepared and remembered
+    let b = super::preview_prep::prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    let kept = s.prep.prepared.first().copied().expect("remembered");
+    s.close_library().unwrap();
+    drop(s);
+
+    // opened again: the denoised pictures aren't indexed yet
+    let mut s = Session::new().with_fs();
+    s.set_denoise_models_dir(Some(dir.join("denoise-models")));
+    s.denoise.loader = dim_loader(&runs);
+    s.open_library(dir.join("library"), false).unwrap();
+    assert!(s.denoise_index_pending(), "just opened");
+    assert_eq!(denoised(&s), 0, "not counted by a render yet");
+    let mode = crate::prep::Mode::Library;
+    crate::prep::SPOT_CHECKED.with(|c| c.borrow_mut().clear());
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    assert!(s.preview_build.is_none(), "no build while the index waits");
+    assert_eq!(s.prep.prepared, [kept], "nor another marker");
+    assert!(crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "nothing looked at yet");
+
+    // indexed by the pump: the same denoised picture counts again, and the view is the prepared one
+    s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(!s.denoise_index_pending());
+    assert_ne!(denoised(&s), 0, "renders use the denoised picture again");
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(s.preview_build.is_none(), "prepared: nothing to build");
+    assert_eq!(s.prep.prepared, [kept]);
+    assert!(!crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "recognised as prepared and spot-checked");
+    s.close_library().unwrap();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
 }

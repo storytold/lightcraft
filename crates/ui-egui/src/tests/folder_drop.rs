@@ -105,11 +105,13 @@ fn hint(h: &Headless) -> Option<String> {
     h.view.ctx.data(|d| d.get_temp::<(u64, String)>(egui::Id::unique("drag-photos-hint"))).map(|(_, text)| text)
 }
 
-/// Click a widget the way a person does (press and release on it).
+/// Click a widget the way a person does: the control channel moves to it, presses and releases there (the
+/// framework gives a press to the part the pointer was over in the pass before, which it takes care of).
 fn click(h: &mut Headless, id: &str) {
-    let at = widget(h, id).unwrap_or_else(|| panic!("no {id}")).center();
-    press(h, at);
-    release(h, at);
+    let r = h.request("ui.clickWidget", json!({"id": id}), std::time::Duration::from_secs(10));
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
 }
 
 fn toast(h: &Headless) -> String {
@@ -154,6 +156,42 @@ fn photos_dropped_on_a_folder_move_there_on_disk() {
     // and one Undo moves it back
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "back where it was");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The photo context menu's Move to Folder… moves the files as a drop does: the photos that leave
+/// the folder on show leave the selection too (nothing done next reaches a photo no longer on
+/// screen), and the toast says where they went.
+#[test]
+fn move_to_folder_from_the_context_menu_leaves_no_hidden_photo_selected() {
+    let (root, trip, home) = folders("context-menu");
+    std::fs::copy(trip.join("beach.png"), trip.join("dunes.png")).unwrap();
+    let into = home.to_string_lossy().to_string();
+    let mut h = app_prepared(&[(trip.join("beach.png"), false), (trip.join("dunes.png"), false), (home.join("garden.png"), false)], |app| {
+        app.services.pick_folder = Some(Box::new(move || Some(into.clone())));
+    });
+    let beach = id_of(&h, "beach.png");
+    h.app.run("library.source", json!({"kind": "libraryFolder", "path": trip.to_string_lossy()})).unwrap();
+    h.app.run("library.select", json!({"ids": [beach], "active": beach})).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    let thumb = widget(&h, &format!("thumb:{beach}")).expect("the beach photo in the grid");
+    let r = h.request("ui.click", json!({"x": thumb.center().x, "y": thumb.center().y, "button": "right"}), std::time::Duration::from_secs(10));
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    click(&mut h, "button:contextMoveToFolder");
+    assert!(home.join("beach.png").is_file(), "moved on disk");
+    let dunes = lightcraft_catalog::PhotoId(id_of(&h, "dunes.png"));
+    let visible = h.app.session.visible_cloned();
+    assert!(visible.contains(&dunes) && !visible.contains(&lightcraft_catalog::PhotoId(beach)), "{visible:?}");
+    let sel = &h.app.session.selection;
+    assert!(
+        !sel.contains(lightcraft_catalog::PhotoId(beach)) && sel.active != Some(lightcraft_catalog::PhotoId(beach)),
+        "the moved photo left the view and the selection: {sel:?}"
+    );
+    assert!(toast(&h).starts_with("Moved 1 file to “home”."), "{}", toast(&h));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -207,16 +245,7 @@ fn photos_already_in_the_folder_stay_put() {
     let (root, trip, home) = folders("here");
     let mut h = app(&[(trip.join("beach.png"), false), (home.join("garden.png"), false)]);
     // open the folder holding both
-    let toggle = widget(&h, &format!("libraryFolderToggle:{}", folder_key(&root))).unwrap();
-    h.app.synthetic.push(egui::Event::PointerMoved(toggle.center()));
-    h.app.synthetic.push(egui::Event::PointerButton {
-        pos: toggle.center(),
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.step();
-    release(&mut h, toggle.center());
+    click(&mut h, &format!("libraryFolderToggle:{}", folder_key(&root)));
     let target = folder_row(&h, &home).expect("opened");
     let garden = id_of(&h, "garden.png");
     h.app.synthetic.push(egui::Event::PointerMoved(target.center()));
@@ -256,9 +285,7 @@ fn hint_over_home(tag: &str, extra_copies: usize, demo: bool, pick: impl Fn(&Hea
         let p = Photo::new(id, Source::Demo { scene: 1 }, "demo.jpg", "JPEG", 8, 8, "2026-01-01T10:00:00");
         h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
-    let toggle = widget(&h, &format!("libraryFolderToggle:{}", folder_key(&root))).unwrap();
-    press(&mut h, toggle.center());
-    release(&mut h, toggle.center());
+    click(&mut h, &format!("libraryFolderToggle:{}", folder_key(&root)));
     let target = folder_row(&h, &home).expect("opened");
     press(&mut h, target.center());
     h.step();

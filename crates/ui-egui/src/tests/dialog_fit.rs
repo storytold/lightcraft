@@ -74,6 +74,29 @@ fn export_dialog_fits_a_short_window_and_its_button_exports() {
     }
 }
 
+// Scenario: with a watermark, the Export dialog still scrolls down to its last row (#5663: the preview was left out
+// of the measured height, so the rows under it ran past the end of the scroll)
+#[test]
+fn export_dialog_with_a_watermark_scrolls_to_its_last_row() {
+    let mut h = export_dialog([1366.0, 690.0]);
+    if let Some(crate::state::Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+        opts.watermark = Some(lightcraft_engine::export::Watermark { text: "© LightCraft".into(), ..Default::default() });
+    }
+    let shown = h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "image:exportWatermarkPreview"));
+    assert!(shown, "the watermark preview is shown");
+    h.settle(T);
+    let dialog = rect(&h, "dialog:window");
+    h.request("ui.move", json!({"x": dialog.center().x, "y": dialog.center().y}), T);
+    for _ in 0..20 {
+        h.request("ui.scroll", json!({"dy": -2000.0}), T);
+        h.step();
+    }
+    h.settle(T);
+    let save = rect(&h, "button:exportSavePreset");
+    let footer = rect(&h, "button:dialogOk");
+    assert!(save.bottom() <= footer.top() && save.top() >= dialog.top(), "Save preset {save:?} is out of reach above the footer {footer:?}");
+}
+
 // Scenario: Cancel is on screen too, and closes the dialog
 #[test]
 fn export_dialog_cancel_is_on_screen_in_a_short_window() {
@@ -97,9 +120,13 @@ fn export_dialog_is_unchanged_in_a_tall_window() {
     // since #956; 615 wide since the format row gained JPEG XL, #780. On macOS the dialog has one
     // more row, "Add to Apple Photos" (#236), so it is 30 taller there. 8 more since its footer's
     // buttons are the button component's medium size, 30 points, as the welcome's and every dialog's)
+    // The framework dialog's title bar and footer are its own, so the exact height is no longer the old window's:
+    // the whole dialog still shows unscrolled, no taller than it was.
     let height = if cfg!(target_os = "macos") { 916.0 } else { 886.0 };
-    assert!((dialog.height() - height).abs() <= 1.0, "{dialog:?}");
-    assert!((dialog.width() - 615.2).abs() <= 1.0, "{dialog:?}");
+    assert!(dialog.height() <= height + 1.0, "{dialog:?}");
+    // About 6 points wider than 615.2 since the short choice groups are framework radios kept to one line (the
+    // format row with "Original files"); main's chips were narrower. The port owner accepted the wider dialog.
+    assert!(dialog.width() >= 614.2 && dialog.width() <= 640.0, "{dialog:?}");
 }
 
 // Scenario: other long dialogs fit a short window too, with their buttons on screen

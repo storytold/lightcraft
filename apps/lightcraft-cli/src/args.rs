@@ -21,9 +21,13 @@ pub enum Command {
     ///
     /// A word without `=` starts the next command; values are JSON when they parse (1, true, [1,2],
     /// {…}), else strings. The exit status is 1 when a command fails.
-    #[command(override_usage = "lightcraft-cli run [OPTIONS] COMMAND [key=value | '{json}']… [COMMAND …]…")]
     Run(RunArgs),
-    /// Serve MCP (JSON-RPC 2.0 over stdio). Headless by default, with the given files imported.
+    /// Serve MCP (JSON-RPC 2.0 over stdio).
+    ///
+    /// While the open LightCraft window accepts agents, each tool call goes to it (found by itself:
+    /// no port or token to configure). Otherwise, and with --headless, FILES, --demo or --library, the
+    /// calls go to a headless session with the given files imported. While LightCraft is closed, its
+    /// settings decide (see --when-closed).
     Mcp(McpArgs),
     /// Develop one file and export it, with the same encoder as the app's Export dialog.
     ///
@@ -84,13 +88,22 @@ pub struct RunArgs {
     pub words: Vec<String>,
 }
 
+/// `--when-closed`: what to do while LightCraft is closed. Checked here, the handler applies it.
+fn when_closed(text: &str) -> Result<String, String> {
+    if lightcraft_mcp::live::WhenAppClosed::parse(text).is_some() {
+        Ok(text.to_string())
+    } else {
+        Err(format!("takes launch, headless or error, not `{text}`"))
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct McpArgs {
-    /// Drive a running app instead; written --connect=ADDR (default 127.0.0.1:7980).
+    /// Drive an app started with `lightcraft --control 7980` (default 127.0.0.1:7980).
     #[arg(long, value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = DEFAULT_ADDR, value_parser = address,
         conflicts_with_all = ["headless", "demo", "library", "files"])]
     pub connect: Option<String>,
-    /// Stay headless (the default).
+    /// Always work without a window.
     #[arg(long)]
     pub headless: bool,
     /// Headless: start with the procedurally generated demo library.
@@ -99,7 +112,13 @@ pub struct McpArgs {
     /// Headless: open (or create) a persistent LightCraft library; edits are saved.
     #[arg(long, value_name = "DIR")]
     pub library: Option<PathBuf>,
-    /// List only the helper tools (every command stays reachable through run_command).
+    /// While LightCraft is closed: open it, work without a window, or report an error (overrides the setting).
+    #[arg(long, value_name = "launch|headless|error", value_parser = when_closed)]
+    pub when_closed: Option<String>,
+    /// Also list one cmd_* tool per command (several hundred; by default commands run through command_run).
+    #[arg(long)]
+    pub command_tools: bool,
+    /// Accepted for old configs; the helper tools are now the default.
     #[arg(long)]
     pub compact: bool,
     /// Files or folders to import.
@@ -185,8 +204,8 @@ pub struct SnapshotArgs {
     /// Open (or create) a LightCraft library.
     #[arg(long, value_name = "DIR")]
     pub library: Option<PathBuf>,
-    /// JSON-lines control-protocol requests, one per line (docs/control-protocol.md). Replies go to stdout.
-    #[arg(long, value_name = "FILE")]
+    /// JSON-lines control-protocol requests, one per line (docs/control-protocol.md), or `-` for stdin. Replies go to stdout.
+    #[arg(long, value_name = "FILE|-")]
     pub script: Option<PathBuf>,
     /// PNG path: a final screenshot is written here if the script took none.
     #[arg(short, long, value_name = "OUT.png")]
@@ -245,6 +264,11 @@ fn warp(text: &str) -> Result<f64, String> {
     if (0.0..=100.0).contains(&v) { Ok(v) } else { Err("a number from 0 to 100".into()) }
 }
 
+fn megapixels(text: &str) -> Result<f64, String> {
+    let v: f64 = text.parse().map_err(|_| format!("`{text}` is not a number"))?;
+    if v.is_finite() && v > 0.0 { Ok(v) } else { Err("a positive number of megapixels".into()) }
+}
+
 #[derive(Debug, Args)]
 pub struct MergeArgs {
     /// What to merge.
@@ -265,6 +289,9 @@ pub struct MergeArgs {
     /// Boundary warp, 0 to 100.
     #[arg(long, value_name = "0..100", value_parser = warp)]
     pub boundary_warp: Option<f64>,
+    /// Largest output size in megapixels (panorama and HDR panorama).
+    #[arg(long, value_name = "N", value_parser = megapixels)]
+    pub max_megapixels: Option<f64>,
     /// Crop the result to the largest clean rectangle.
     #[arg(long)]
     pub auto_crop: bool,

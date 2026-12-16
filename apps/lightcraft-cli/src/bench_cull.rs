@@ -482,7 +482,7 @@ mod tests {
             lightcraft_testkit::skip!(System, "can't make a hard link here ({e})");
             return;
         }
-        finish(&mut Io { out: &mut std::io::sink(), err: &mut std::io::sink() }, json!({"browse": 1}), Some(report.clone())).unwrap();
+        finish(&mut Io { out: &mut std::io::sink(), err: &mut std::io::sink(), failure: None }, json!({"browse": 1}), Some(report.clone())).unwrap();
         assert_eq!(std::fs::read(&photo).unwrap(), b"photo", "the photo is unchanged");
         let written: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
         assert_eq!(written["browse"], 1);

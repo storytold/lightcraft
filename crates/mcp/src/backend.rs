@@ -20,6 +20,18 @@ pub trait Backend {
     fn describe(&self) -> String;
     /// Progress/cancellation for the next headless batch export. Other backends ignore it.
     fn set_progress(&mut self, _hook: Option<ProgressHook>) {}
+    /// Whether a long export may run in this process, so the server gives it a progress hook
+    /// ([`Self::set_progress`]): a session without a window does, an app's window reports its own.
+    fn runs_exports_here(&self) -> bool {
+        !self.has_ui()
+    }
+    /// The `agent_folders` tool's answer: Settings › AI Agents' folders, else the default agent
+    /// folder `Documents/ArtCraft/Agents/LightCraft`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn agent_folders(&self) -> Value {
+        let default = craft_control::agents::default_folder(crate::live::APP_NAME);
+        crate::live::agent_folders(lightcraft_engine::config::config_dir().as_deref(), default.as_deref())
+    }
 }
 
 /// `(completed photos, total photos, next filename)`; false stops before the next photo.

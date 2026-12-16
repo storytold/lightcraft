@@ -26,6 +26,13 @@ impl Session {
         }
     }
 
+    /// Whether the index of the library's denoised pictures waits to be made again (the library was just opened, or
+    /// the model choice or the cache changed): until [`Self::denoise_pump`] makes it, no render counts a photo's
+    /// picture, so a render key worked out now is not the one the photo's renders will have.
+    pub(crate) fn denoise_index_pending(&self) -> bool {
+        self.denoise.dirty
+    }
+
     /// The folder the products of the open library are kept in; `None` without a library on disk.
     pub(crate) fn denoise_products_dir(&self) -> Option<PathBuf> {
         self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(DIR))
@@ -360,6 +367,8 @@ impl Session {
             let outcome: Arc<Mutex<Option<Outcome>>> = Arc::new(Mutex::new(None));
             let (key, product) = (spec.key.clone(), spec.product.clone());
             let (worker_progress, worker_outcome) = (progress.clone(), outcome.clone());
+            #[cfg(test)]
+            let outcome_ready = self.denoise.next_outcome_ready.take();
             let started = std::thread::Builder::new().name("denoise".into()).stack_size(STACK).spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_product(&spec, Some(&worker_progress))));
                 let o = match result {
@@ -370,6 +379,10 @@ impl Session {
                     Err(_) => Outcome::Failed("the denoiser stopped unexpectedly".into(), false),
                 };
                 *worker_outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(o);
+                #[cfg(test)]
+                if let Some(ready) = outcome_ready {
+                    let _ = ready.send(());
+                }
             });
             match started {
                 Ok(_) => {
