@@ -69,9 +69,20 @@ fn demo() -> Headless {
 }
 
 fn click(h: &mut Headless, id: &str) {
+    click_unsettled(h, id);
+    h.settle(SETTLE);
+}
+
+/// A click that does not settle: a toast lasts 6 s of app time and settling moves the clock on by an
+/// amount that depends on how long the renders take, so a test reads its toast before it settles.
+fn click_unsettled(h: &mut Headless, id: &str) {
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
-    h.settle(SETTLE);
+}
+
+/// The text of the toast shown now.
+fn toast_text(h: &Headless) -> String {
+    h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
 }
 
 /// The Gray Point selector, as the Film Base one; leaving Advanced or switching the conversion off
@@ -309,7 +320,7 @@ fn the_menu_entry_converts_a_flat_frame_and_toasts_that_it_was_not_measured() {
     let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
     assert_eq!(r["ok"], true, "{r}");
     // (read before settling: the toast expires on the app clock that settling moves on)
-    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    let toast = toast_text(&h);
     assert!(toast.contains("could not be measured"), "{toast}");
     h.settle(SETTLE);
     assert_eq!((h.app.ui.right, h.app.ui.view), (RightPanel::Negative, ViewMode::Detail));
@@ -343,11 +354,12 @@ fn the_menu_entry_converts_the_selection_and_the_roll_button_needs_several_photo
     assert_eq!(h.app.ui.right, RightPanel::Negative);
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:negative-roll"), "the roll button shows with three photos selected");
     // the button measures the three together
-    click(&mut h, "button:negative-roll");
+    click_unsettled(&mut h, "button:negative-roll");
+    let toast = toast_text(&h);
+    assert!(toast.contains("as a roll"), "{toast}");
+    h.settle(SETTLE);
     let m = negative_of(&h, ids[0]).measured;
     assert!(ids.iter().all(|id| negative_of(&h, *id).measured == m), "one measurement on every frame");
-    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(toast.contains("as a roll"), "{toast}");
     // one photo selected: no roll button
     select(&mut h, 1);
     h.settle(SETTLE);
@@ -367,11 +379,11 @@ fn the_menu_entry_toasts_how_many_selected_frames_were_not_measured() {
     }
     let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
     assert_eq!(r["ok"], true, "{r}");
+    let toast = toast_text(&h);
+    assert!(toast.contains("2 frames could not be measured"), "{toast}");
     h.settle(SETTLE);
     assert!(ids.iter().all(|id| negative_of(&h, *id).enabled), "all three convert");
     assert!(negative_of(&h, ids[0]).measured.is_some() && negative_of(&h, ids[1]).measured.is_none());
-    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(toast.contains("2 frames could not be measured"), "{toast}");
 }
 
 fn flatten(h: &mut Headless, id: u64) {
@@ -393,7 +405,6 @@ fn the_menu_entry_converts_the_selected_photos_and_not_an_active_one_outside_the
     assert!(negative_of(&h, ids[1]).enabled && negative_of(&h, ids[2]).enabled, "the selected photos convert");
     assert!(!negative_of(&h, ids[0]).enabled, "the active photo outside the selection does not");
     // all selected photos ready: nothing to convert, the panel still opens
-    h.app.run("develop.reset", json!({"ids": [ids[0]]})).ok();
     let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(!negative_of(&h, ids[0]).enabled);
@@ -405,15 +416,17 @@ fn the_menu_entry_converts_the_selected_photos_and_not_an_active_one_outside_the
 fn the_bottom_bar_paste_keeps_the_not_measured_toast() {
     let mut h = demo();
     let ids = select(&mut h, 2);
-    h.request("engine.execute", json!({"command": "develop.negative", "params": {}}), T);
+    let r = h.request("engine.execute", json!({"command": "develop.negative", "params": {}}), T);
+    assert_eq!(r["ok"], true, "{r}");
     h.app.run("develop.copy", json!({"groups": ["convertNegative"]})).unwrap();
     flatten(&mut h, ids[1]);
     h.app.run("library.select", json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
     h.settle(SETTLE);
-    click(&mut h, "button:copySettings");
-    assert!(negative_of(&h, ids[1]).enabled, "the conversion was pasted");
-    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    click_unsettled(&mut h, "button:copySettings");
+    let toast = toast_text(&h);
     assert!(toast.contains("could not be measured"), "{toast}");
+    h.settle(SETTLE);
+    assert!(negative_of(&h, ids[1]).enabled, "the conversion was pasted");
 }
 
 /// A crop with no pixels at the size of the scan, set on photo `id`.
@@ -431,14 +444,14 @@ fn the_roll_button_toasts_its_error_and_the_skipped_count_is_neutral() {
     h.settle(SETTLE);
     empty_crop(&mut h, ids[2]);
     h.app.run("develop.negativeRoll", json!({"photos": ids})).unwrap();
-    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    let toast = toast_text(&h);
     assert!(toast.contains("1 could not be measured") && !toast.contains("no pixels"), "{toast}");
     empty_crop(&mut h, ids[0]);
     empty_crop(&mut h, ids[1]);
     h.app.run("library.select", json!({"ids": ids, "active": ids[0]})).unwrap();
     h.settle(SETTLE);
     h.app.ui.toast = None;
-    click(&mut h, "button:negative-roll");
-    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    click_unsettled(&mut h, "button:negative-roll");
+    let toast = toast_text(&h);
     assert!(!toast.is_empty() && !toast.contains("as a roll"), "the error is shown: {toast:?}");
 }
