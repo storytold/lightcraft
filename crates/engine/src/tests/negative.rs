@@ -2131,6 +2131,27 @@ fn merging_a_measurement_without_a_border_sets_the_border_it_was_made_with() {
     assert_eq!(negative_of(&s, ids[0]).measure_border, lightcraft_develop::DEFAULT_MEASURE_BORDER);
 }
 
+/// The groups an update names are kept from the preset too when the photo has nothing to state for them.
+#[test]
+fn updating_a_preset_with_groups_from_an_unconverted_photo_keeps_its_negative_values() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    s.execute("develop.negative", &json!({"photos": [ids[0]]})).unwrap();
+    let both = ["convertNegative", "negativeMeasurement"];
+    let id = s.execute("preset.create", &json!({"name": "Held", "groups": both})).unwrap()["id"].as_str().unwrap().to_string();
+    let held = s.presets.iter().find(|p| p.id == id).unwrap().settings["negative"].clone();
+    assert!(held["enabled"] == true && held["measured"].is_object(), "{held}");
+    // a photo whose conversion is off and that has no measurement
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    assert!(!negative_of(&s, ids[1]).enabled);
+    s.execute("preset.update", &json!({"id": id, "groups": both})).unwrap();
+    assert_eq!(s.presets.iter().find(|p| p.id == id).unwrap().settings["negative"], held);
+    // only the conversion group: the measurement is not one of the groups, so it is not kept
+    s.execute("preset.update", &json!({"id": id, "groups": ["convertNegative"]})).unwrap();
+    let n = s.presets.iter().find(|p| p.id == id).unwrap().settings["negative"].clone();
+    assert_eq!(n["enabled"], held["enabled"], "{n}");
+    assert!(n.get("measured").is_none(), "{n}");
+}
+
 /// Updating from a photo that states neither group (conversion off, no measurement) leaves the preset's own.
 #[test]
 fn updating_a_preset_from_an_unconverted_unmeasured_photo_keeps_what_it_holds() {
