@@ -504,12 +504,13 @@ pub struct UiState {
     /// starts and once when the folder can be read again, and shown in Settings ▸ Import.
     #[serde(skip)]
     pub auto_import_error: Option<(String, String)>,
-    /// When the automatic XMP writes that failed were last tried again (monotonic app time), and how
-    /// many were waiting then.
+    /// When the automatic XMP writes that failed were last tried again (monotonic app time).
     #[serde(skip)]
     pub sidecar_retry_at: f64,
+    /// The library generation for which the UI reported waiting writes. A new
+    /// library's empty queue says nothing about whether those writes succeeded.
     #[serde(skip)]
-    pub sidecars_waiting: usize,
+    pub sidecars_waiting_in: Option<u64>,
     /// The cards and cameras already seen (volume roots) while Settings → Import → "Show the
     /// import review when a camera or card is connected" is on; `None` = not looked yet.
     #[serde(skip)]
@@ -968,7 +969,7 @@ impl Default for UiState {
             auto_import_at: 0.0,
             auto_import_error: None,
             sidecar_retry_at: 0.0,
-            sidecars_waiting: 0,
+            sidecars_waiting_in: None,
             known_cards: None,
             search: String::new(),
             focus_search: false,
