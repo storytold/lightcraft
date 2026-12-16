@@ -438,7 +438,7 @@ impl LightcraftApp {
 
     /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
     /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
-    fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
+    pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
