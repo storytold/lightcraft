@@ -267,6 +267,8 @@ pub struct Interaction {
     pub original: Arc<DevelopSettings>,
     /// The timestamp paired with the original settings, including an originally unedited photo.
     pub original_edited: Option<String>,
+    /// A committed edit to this photo needs XMP once its live preview is gone.
+    pub deferred_sidecar: bool,
     /// Whether an edit during the interaction changed the crop itself. If none did, the crop the
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
@@ -996,7 +998,7 @@ impl Session {
         }
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
-            if r.is_ok() && !skip && self.xmp.auto_write && self.interaction.is_none() && self.pending_log.len() > log_start {
+            if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
                 self.auto_write_sidecars_since(log_start);
             }
         }
@@ -2202,6 +2204,7 @@ impl Session {
             auto_unresolved: false,
             original,
             original_edited,
+            deferred_sidecar: false,
             crop_edited: false,
             superseded: None,
         });
@@ -2257,13 +2260,19 @@ impl Session {
             if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) || *cur != *start {
                 self.apply_silent(Op::SetDevelop { id: i.photo, settings: start, label: i.label, edited: start_edited })?;
             }
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
             return Ok(());
         }
         // Restore the start silently, then commit the final value as one step. A conversion that changed works its Auto
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
-        self.set_develop(i.photo, last, &i.label)
+        self.set_develop(i.photo, last, &i.label)?;
+        // Inside a command, its ordinary auto-write already covers this commit.
+        if self.depth == 0 {
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+        }
+        Ok(())
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
@@ -2275,6 +2284,7 @@ impl Session {
                 None => (i.original, i.original_edited),
             };
             self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
         }
         Ok(())
     }

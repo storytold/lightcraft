@@ -199,7 +199,9 @@ impl LightcraftApp {
                 ctx.request_repaint_after(std::time::Duration::from_secs(10));
             }
             let waiting = self.session.unsaved_sidecars();
-            if waiting > 0 && self.ui.sidecars_waiting == 0 {
+            let library = self.session.library_generation();
+            let was_waiting = self.ui.sidecars_waiting_in == Some(library);
+            if waiting > 0 && !was_waiting {
                 self.toast_for(
                     ctx,
                     crate::i18n::tr_format!(
@@ -208,10 +210,10 @@ impl LightcraftApp {
                     ),
                     8.0,
                 );
-            } else if waiting == 0 && self.ui.sidecars_waiting > 0 {
+            } else if waiting == 0 && was_waiting {
                 self.toast(ctx, crate::i18n::tr("Wrote the XMP sidecars that were waiting"));
             }
-            self.ui.sidecars_waiting = waiting;
+            self.ui.sidecars_waiting_in = (waiting > 0).then_some(library);
         }
         // Settings → Import: open the import review when a camera or card is connected
         #[cfg(not(target_arch = "wasm32"))]
