@@ -1,7 +1,11 @@
 //! Finds the exposed frame of a film scan: the picture inside the film holder, the unexposed film
 //! border (the film base) and the sprocket holes, as a rectangle turned by a small angle.
 //!
-//! The scan is reduced to a grid of about 320 cells on its long side. Each cell is a holder (much
+//! There are two detectors ([`Method`]). The holder detector reads the film's geometry (see
+//! the `strip` module) and declines when unsure. The picture detector, described next, reads the
+//! picture against the film base. [`find_frame`] runs either, or the holder detector first.
+//!
+//! The picture detector reduces the scan to a grid of about 320 cells on its long side. Each cell is a holder (much
 //! darker than the film base and flat), film base or light (close to the base colour or brighter,
 //! and flat) or picture (anything else: darker than the base in some channel, or textured). The
 //! picture cells are cleaned of thin rims, the largest connected group is kept, the angle that
@@ -18,12 +22,13 @@
 //! - A frame needs a border (the scan's edge at least 1.5 % away) on three sides: a flat area of
 //!   the picture can pass for film base, and a picture running to the scan's edge has no frame to
 //!   find. With a holder around the film but no base to tell the picture from, the frame is the
-//!   film area inside the holder.
+//!   film area inside the holder, provided it holds an exposed picture (blank film is not cropped).
 //!
 //! The result uses the convention of a crop: the straightened frame is the scan turned `angle`
 //! degrees about its center (`x' = x cos a - y sin a`, `y' = x sin a + y cos a`, y down), and `rect`
 //! is normalized in that frame.
 
+use crate::strip;
 use core::fmt;
 
 /// The largest turn the search considers, in degrees.
@@ -41,12 +46,80 @@ const FILLS: f32 = 0.97;
 /// Smallest scan side, in pixels, that can be analyzed.
 const MIN_SIDE: usize = 16;
 
+/// A film format: the size of the frame on the film. 35 mm film has sprocket holes, 120 does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// 36 x 24 mm on 35 mm film.
+    Mm35,
+    /// 18 x 24 mm on 35 mm film.
+    Half,
+    /// 65 x 24 mm on 35 mm film.
+    Pano,
+    F645,
+    F66,
+    F67,
+    F68,
+    F69,
+}
+
+impl Format {
+    /// The names the command and the panel use.
+    pub const ALL: [(Format, &'static str); 8] = [
+        (Format::Mm35, "35mm"),
+        (Format::Half, "half"),
+        (Format::Pano, "pano"),
+        (Format::F645, "6x4.5"),
+        (Format::F66, "6x6"),
+        (Format::F67, "6x7"),
+        (Format::F68, "6x8"),
+        (Format::F69, "6x9"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Format::ALL.iter().find(|(f, _)| *f == self).map_or("", |(_, n)| n)
+    }
+
+    pub fn from_name(name: &str) -> Option<Format> {
+        Format::ALL.iter().find(|(_, n)| *n == name).map(|(f, _)| *f)
+    }
+}
+
+/// Which detector looks for the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    /// The holder detector, then the picture detector when the scan shows no film structure.
+    Auto,
+    /// The film's geometry: strip edges, sprocket holes, format sizes. Never falls back.
+    Holder,
+    /// The picture's content: the exposed area against the film base.
+    Picture,
+}
+
+impl Method {
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Auto => "auto",
+            Method::Holder => "holder",
+            Method::Picture => "picture",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Method> {
+        [Method::Auto, Method::Holder, Method::Picture].into_iter().find(|m| m.name() == name)
+    }
+}
+
 /// The exposed frame: `angle` in degrees (the crop's straighten angle) and `rect` as
 /// `[x0, y0, x1, y1]` normalized in the straightened frame, inset by the requested margin.
+/// `method` is the detector that found it (never [`Method::Auto`]); `format` and `confidence`
+/// (0..1) come from the holder detector only.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FilmFrame {
     pub angle: f32,
     pub rect: [f32; 4],
+    pub method: Method,
+    pub format: Option<Format>,
+    pub confidence: Option<f32>,
 }
 
 /// Why no frame was found.
@@ -63,6 +136,12 @@ pub enum NoFrame {
     /// The picture has no border on at least two sides: there is no film border or holder to
     /// tell the frame from the scan, as when the picture runs to the film's edge.
     NoBorder,
+    /// The holder detector found no strip edge and no sprocket holes that fit a format.
+    NoStructure,
+    /// The film's holes or width do not fit the format asked for.
+    FormatMismatch,
+    /// The film's geometry is there but the frame's edges do not agree with the format.
+    Uncertain,
 }
 
 impl fmt::Display for NoFrame {
@@ -72,21 +151,24 @@ impl fmt::Display for NoFrame {
             NoFrame::NoImage => "no frame found: the scan has no exposed area apart from the film base and holder",
             NoFrame::FillsScan => "no frame found: the picture fills the whole scan",
             NoFrame::NoBorder => "no frame found: the picture reaches the edge of the scan on several sides, with no film border or holder around it",
+            NoFrame::NoStructure => "no frame found from the film holder: no film edges or sprocket holes that fit a film format",
+            NoFrame::FormatMismatch => "no frame found from the film holder: the film's holes or width do not fit the format asked for",
+            NoFrame::Uncertain => "no frame found from the film holder: the frame's edges do not agree with the format's size",
             NoFrame::Unclear => "no clear frame found: the edges are not distinct enough (the frame would be under 30 % of the scan)",
         })
     }
 }
 
 /// The scan reduced to cells: mean colour and luma.
-struct Cells {
-    w: usize,
-    h: usize,
-    rgb: Vec<[f32; 3]>,
-    luma: Vec<f32>,
+pub(crate) struct Cells {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) rgb: Vec<[f32; 3]>,
+    pub(crate) luma: Vec<f32>,
 }
 
-fn reduce(pixels: &[[f32; 3]], w: usize, h: usize) -> Cells {
-    let f = (w.max(h) as f32 / GRID).max(1.0);
+pub(crate) fn reduce(pixels: &[[f32; 3]], w: usize, h: usize, grid: f32) -> Cells {
+    let f = (w.max(h) as f32 / grid).max(1.0);
     let gw = ((w as f32 / f).round() as usize).clamp(1, w);
     let gh = ((h as f32 / f).round() as usize).clamp(1, h);
     let mut rgb = Vec::with_capacity(gw * gh);
@@ -112,7 +194,7 @@ fn reduce(pixels: &[[f32; 3]], w: usize, h: usize) -> Cells {
 }
 
 /// Standard deviation of the luma over each cell's 3 x 3 neighborhood.
-fn texture(c: &Cells) -> Vec<f32> {
+pub(crate) fn texture(c: &Cells) -> Vec<f32> {
     let at = |x: isize, y: isize| {
         let (x, y) = (x.clamp(0, c.w as isize - 1) as usize, y.clamp(0, c.h as isize - 1) as usize);
         c.luma.get(y * c.w + x).copied().unwrap_or(0.0)
@@ -149,7 +231,7 @@ fn quantile(v: &[f32], q: f32) -> f32 {
 /// The film base: the brightest large flat area. Bins the luma of flat, not dark cells, takes the
 /// highest bin holding at least a quarter of the fullest one (sprocket holes are bright but small),
 /// and averages the cells of that bin and its neighbors.
-fn estimate_base(c: &Cells, tex: &[f32]) -> [f32; 3] {
+pub(crate) fn estimate_base(c: &Cells, tex: &[f32]) -> [f32; 3] {
     let reference = quantile(&c.luma, 0.99);
     let flat: Vec<usize> = (0..c.luma.len())
         .filter(|&i| tex.get(i).is_some_and(|&t| t < 0.03 * reference) && c.luma.get(i).is_some_and(|&l| l > 0.1 * reference))
@@ -420,6 +502,21 @@ fn film_area(cells: &Cells, tex: &[f32]) -> (Vec<bool>, f32) {
     (holder.iter().map(|&h| !h).collect(), share)
 }
 
+/// Whether the cells of `mask` hold an exposed picture: at least 5 % of them are darker than the
+/// base in some channel or textured. Blank film (base and holder only) has none.
+fn has_picture(cells: &Cells, tex: &[f32], mask: &[bool], base: [f32; 3], base_luma: f32) -> bool {
+    let (mut total, mut exposed) = (0usize, 0usize);
+    for i in (0..mask.len()).filter(|&i| mask.get(i).copied().unwrap_or(false)) {
+        let (Some(c), Some(&t)) = (cells.rgb.get(i), tex.get(i)) else { continue };
+        total += 1;
+        let ratio = (0..3).map(|k| if base[k] > 0.0 { c[k] / base[k] } else { f32::INFINITY }).fold(f32::INFINITY, f32::min);
+        if ratio < LOOSE.ratio || t >= LOOSE.flat * base_luma {
+            exposed += 1;
+        }
+    }
+    total > 0 && exposed * 20 >= total
+}
+
 /// Cleans the picture mask and fits the frame to it.
 fn fit(cells: &Cells, picture: Vec<bool>) -> Result<Located, NoFrame> {
     let (gw, gh) = (cells.w, cells.h);
@@ -535,19 +632,12 @@ fn rebate_base(pixels: &[[f32; 3]], w: usize, h: usize, found: &Located) -> Opti
     (n > 0.0).then(|| acc.map(|a| a / n))
 }
 
-/// Finds the exposed frame of a `w x h` scan (row-major linear or encoded samples, any positive
+/// The picture detector: finds the exposed frame of a `w x h` scan (row-major linear or encoded samples, any positive
 /// scale). `base` is the film base colour in the same values when known (a picked or measured one),
 /// else it is estimated from the brightest large flat area. `margin` is the inset from the frame's
 /// edges as a share of the scan's short side (0.01 = 1 %), clamped to `0..=0.1`.
-pub fn find_frame(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, margin: f32) -> Result<FilmFrame, NoFrame> {
-    if w < MIN_SIDE || h < MIN_SIDE || pixels.len() < w.saturating_mul(h) {
-        return Err(NoFrame::TooSmall);
-    }
-    // a margin that is not a number has no clamp: refuse it before it reaches the rectangle
-    if !margin.is_finite() {
-        return Err(NoFrame::Unclear);
-    }
-    let cells = reduce(pixels, w, h);
+fn by_picture(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, margin: f32) -> Result<FilmFrame, NoFrame> {
+    let cells = reduce(pixels, w, h, GRID);
     let (gw, gh) = (cells.w, cells.h);
     let tex = texture(&cells);
     let given = base.filter(|b| b.iter().all(|v| v.is_finite() && *v > 0.0));
@@ -582,14 +672,74 @@ pub fn find_frame(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]
         // no film border to tell the picture from: the film area inside a holder, if there is one
         Err(first @ (NoFrame::NoImage | NoFrame::Unclear | NoFrame::NoBorder)) => {
             let (mask, holder) = film_area(&cells, &tex);
-            if holder < MIN_HOLDER {
+            // (a film area with nothing exposed in it is blank film, not a picture)
+            if holder < MIN_HOLDER || !has_picture(&cells, &tex, &mask, base, base_luma) {
                 return Err(first);
             }
             fit(&cells, mask).map_err(|_| first)?
         }
         Err(e) => return Err(e),
     };
-    let (angle, [nx0, ny0, nx1, ny1]) = (found.angle, found.rect);
+    let rect = inset(found.angle, found.rect, margin, (gw, gh), MIN_AREA)?;
+    Ok(FilmFrame { angle: found.angle, rect, method: Method::Picture, format: None, confidence: None })
+}
+
+/// The holder detector: the film's geometry (see the `strip` module).
+fn by_holder(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, margin: f32, format: Option<Format>) -> Result<FilmFrame, NoFrame> {
+    let cells = reduce(pixels, w, h, strip::GRID);
+    let base = base.filter(|b| b.iter().all(|v| v.is_finite() && *v > 0.0)).unwrap_or_else(|| estimate_base(&cells, &texture(&cells)));
+    if !(base.iter().sum::<f32>() > 0.0 && base.iter().all(|v| v.is_finite())) {
+        return Err(NoFrame::NoImage);
+    }
+    match strip::locate(&cells, base, format) {
+        strip::Outcome::Found(f) => {
+            let rect = inset(f.angle, f.rect, margin, (cells.w, cells.h), 0.04)?;
+            Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: Some(f.format), confidence: Some(f.confidence) })
+        }
+        strip::Outcome::NotFilm => Err(NoFrame::NoStructure),
+        strip::Outcome::Declined(e) => Err(e),
+    }
+}
+
+/// Finds the exposed frame of a `w x h` scan (row-major linear or encoded samples, any positive
+/// scale). `base` is the film base colour in the same values when known (a picked or measured one),
+/// else it is estimated from the brightest large flat area. `margin` is the inset from the frame's
+/// edges as a share of the scan's short side (0.01 = 1 %), clamped to `0..=0.1`. `format` is the
+/// film format when the user states it (the holder detector then reads only that format).
+///
+/// `method` picks the detector: the holder detector reads the strip's geometry and declines when
+/// it is unsure, the picture detector reads the picture against the film base, and `Auto` tries
+/// the holder detector first and the picture detector when the scan shows no film structure.
+pub fn find_frame(
+    pixels: &[[f32; 3]],
+    w: usize,
+    h: usize,
+    base: Option<[f32; 3]>,
+    margin: f32,
+    format: Option<Format>,
+    method: Method,
+) -> Result<FilmFrame, NoFrame> {
+    if w < MIN_SIDE || h < MIN_SIDE || pixels.len() < w.saturating_mul(h) {
+        return Err(NoFrame::TooSmall);
+    }
+    // a margin that is not a number has no clamp: refuse it before it reaches the rectangle
+    if !margin.is_finite() {
+        return Err(NoFrame::Unclear);
+    }
+    match method {
+        Method::Holder => by_holder(pixels, w, h, base, margin, format),
+        Method::Picture => by_picture(pixels, w, h, base, margin),
+        Method::Auto => match by_holder(pixels, w, h, base, margin, format) {
+            Err(NoFrame::NoStructure) => by_picture(pixels, w, h, base, margin),
+            other => other,
+        },
+    }
+}
+
+/// Insets the frame `rect` (normalized in the frame straightened by `angle`) by the margin, a share
+/// of the scan's short side, then shrinks it toward its center until its turned corners are on a
+/// scan of `gw x gh` cells.
+fn inset(angle: f32, [nx0, ny0, nx1, ny1]: [f32; 4], margin: f32, (gw, gh): (usize, usize), min_area: f32) -> Result<[f32; 4], NoFrame> {
     // grid units of the straightened frame
     let (x0, x1) = (nx0 * gw as f32, nx1 * gw as f32);
     let (y0, y1) = (ny0 * gh as f32, ny1 * gh as f32);
@@ -623,10 +773,10 @@ pub fn find_frame(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]
     let (hw, hh) = (hw * k, hh * k);
     let (gwf, ghf) = (gw as f32, gh as f32);
     let rect = [(cx - hw + gwf / 2.0) / gwf, (cy - hh + ghf / 2.0) / ghf, (cx + hw + gwf / 2.0) / gwf, (cy + hh + ghf / 2.0) / ghf];
-    if (rect[2] - rect[0]) * (rect[3] - rect[1]) < MIN_AREA {
+    if (rect[2] - rect[0]) * (rect[3] - rect[1]) < min_area {
         return Err(NoFrame::Unclear);
     }
-    Ok(FilmFrame { angle, rect })
+    Ok(rect)
 }
 
 #[cfg(test)]
@@ -634,6 +784,11 @@ mod tests {
     use super::*;
 
     const BASE: [f32; 3] = [0.8, 0.45, 0.2];
+
+    /// The picture detector (these scenes have a holder and holes that are not to scale).
+    fn find_frame(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, margin: f32) -> Result<FilmFrame, NoFrame> {
+        super::find_frame(pixels, w, h, base, margin, None, Method::Picture)
+    }
 
     /// A deterministic value in -1..1 for an integer pair.
     fn noise(x: i64, y: i64, seed: u64) -> f32 {
@@ -915,7 +1070,11 @@ mod tests {
             (vec![[0.5; 3]; 4000], 4000, 1, None, 0.01),
         ];
         for (px, w, h, base, m) in cases {
-            let _ = find_frame(&px, w, h, base, m);
+            for method in [Method::Auto, Method::Holder, Method::Picture] {
+                for format in [None, Some(Format::F66)] {
+                    let _ = super::find_frame(&px, w, h, base, m, format, method);
+                }
+            }
         }
     }
 }

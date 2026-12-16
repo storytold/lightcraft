@@ -39,11 +39,12 @@ pub mod frame;
 pub mod look;
 pub mod measure;
 pub mod preset;
+mod strip;
 pub mod tone;
 
 pub use analysis::{Analysis, ValueHistogram};
 pub use color::Encoding;
-pub use frame::{FilmFrame, NoFrame, find_frame};
+pub use frame::{FilmFrame, Format, Method, NoFrame, find_frame};
 pub use look::{Look, WbPreset};
 pub use measure::{MeasureOptions, Measurement};
 pub use preset::{PRESETS, Preset, SCAN_SPREAD, Sliders};

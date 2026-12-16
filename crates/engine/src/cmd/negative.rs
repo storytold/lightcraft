@@ -4,7 +4,7 @@
 
 use lightcraft_develop::{DevelopSettings, Negative};
 use lightcraft_geom::CropGeometry;
-use lightcraft_pipeline::negative::film::{Look, Preset, Tone, WbPreset};
+use lightcraft_pipeline::negative::film::{Format, Look, Method, Preset, Tone, WbPreset};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, f64_req, has_active, str_param};
@@ -360,7 +360,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop to Frame",
             [],
             None,
-            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1)} — finds the exposed frame of the film scan (inside the holder, the film border and the sprocket holes, turned by up to 10°) and crops to it, setting the crop and the straighten angle; with Convert Negative on, the scan is measured again inside the new crop in the same step. No clear frame: an error, nothing changes → {rect, angle, measured}",
+            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1), method?: auto|holder|picture (default auto), format?: auto|35mm|half|pano|6x4.5|6x6|6x7|6x8|6x9 (default auto)} — finds the exposed frame of the film scan (turned by up to 10°) and crops to it, setting the crop and the straighten angle. holder reads the film's geometry (strip edges, sprocket holes, the format's frame size, so it needs the holder and film border in view) and declines when unsure; picture reads the picture against the film base (for scans with no film structure, such as a flatbed scan of one frame); auto tries holder, then picture when the scan shows no film structure. format states the film format for holder (auto detects it). With Convert Negative on, the scan is measured again inside the new crop in the same step. No clear frame: an error naming the method tried, nothing changes → {rect, angle, measured, method: holder|picture, format?, confidence?}",
             has_active,
             |s, p| {
                 let c = "crop.toFilmFrame";
@@ -372,6 +372,20 @@ pub fn specs() -> Vec<CommandSpec> {
                         _ => return Err(bad(c, "`margin` must be a number from 0 to 10 (%)")),
                     },
                 };
+                let method = match p.get("method") {
+                    None | Some(Value::Null) => Method::Auto,
+                    Some(Value::String(m)) => Method::from_name(m).ok_or_else(|| bad(c, format!("unknown method {m} (auto, holder or picture)")))?,
+                    Some(m) => return Err(bad(c, format!("unknown method {m} (auto, holder or picture)"))),
+                };
+                let format = match p.get("format") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(f)) if f == "auto" => None,
+                    Some(Value::String(f)) => Some(
+                        Format::from_name(f)
+                            .ok_or_else(|| bad(c, format!("unknown format {f} (auto, 35mm, half, pano, 6x4.5, 6x6, 6x7, 6x8 or 6x9)")))?,
+                    ),
+                    Some(f) => return Err(bad(c, format!("unknown format {f} (auto, 35mm, half, pano, 6x4.5, 6x6, 6x7, 6x8 or 6x9)"))),
+                };
                 // the oriented scan, whatever the crop is now
                 let src = s.source_now(id, SCAN).map_err(|e| bad(c, e))?;
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
@@ -382,10 +396,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 // holes in it, and can be the brightness of a hole.
                 let known = d.negative.base.map(|b| b.map(|v| v as f32));
                 let margin = (margin / 100.0) as f32;
+                let find = |base| lightcraft_pipeline::negative::film::find_frame(&pixels, o.width, o.height, base, margin, format, method);
                 let frame = known
-                    .and_then(|b| lightcraft_pipeline::negative::film::find_frame(&pixels, o.width, o.height, Some(b), margin).ok())
-                    .map_or_else(|| lightcraft_pipeline::negative::film::find_frame(&pixels, o.width, o.height, None, margin), Ok)
-                    .map_err(|e| bad(c, e.to_string()))?;
+                    .and_then(|b| find(Some(b)).ok())
+                    .map_or_else(|| find(None), Ok)
+                    .map_err(|e| bad(c, format!("{e} (method tried: {})", method.name())))?;
                 let (w, h) = (o.width as f64, o.height as f64);
                 let [x0, y0, x1, y1] = frame.rect.map(f64::from);
                 let angle = (f64::from(frame.angle) * 100.0).round() / 100.0;
@@ -398,7 +413,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let r = d.crop.geometry.rect;
                 s.set_develop(id, d, "Crop to Frame")?;
-                Ok(json!({"rect": [r.x0, r.y0, r.x1, r.y1], "angle": angle, "measured": measured}))
+                Ok(json!({
+                    "rect": [r.x0, r.y0, r.x1, r.y1], "angle": angle, "measured": measured,
+                    "method": frame.method.name(), "format": frame.format.map(Format::name), "confidence": frame.confidence,
+                }))
             }
         ),
         cmd!(
