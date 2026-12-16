@@ -90,7 +90,7 @@ pub struct CommandInfo {
     pub label: &'static str,
     pub menu: Vec<&'static str>,
     pub shortcut: Option<&'static str>,
-    pub params: &'static str,
+    pub params: std::borrow::Cow<'static, str>,
     pub enabled: bool,
     /// See [`CommandSpec::read_only`].
     pub read_only: bool,
@@ -101,12 +101,18 @@ pub struct CommandInfo {
 impl CommandSpec {
     pub fn info(&self, s: &Session) -> CommandInfo {
         let e = (self.enabled)(s);
+        // `Session::dispatch` checks an `interaction` serial on every command but the one that begins an interaction
+        let params = if self.id == "develop.beginInteraction" || self.params.contains("interaction?") {
+            std::borrow::Cow::Borrowed(self.params)
+        } else {
+            std::borrow::Cow::Owned(format!("{} (also `interaction?: number`, the serial develop.beginInteraction returned)", self.params))
+        };
         CommandInfo {
             id: self.id,
             label: self.label,
             menu: self.menu.to_vec(),
             shortcut: self.shortcut,
-            params: self.params,
+            params,
             enabled: e.is_ok(),
             read_only: self.read_only,
             disabled_reason: e.err(),
