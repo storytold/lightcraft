@@ -166,6 +166,34 @@ fn auto_write_and_naming_preference() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+#[test]
+fn auto_write_during_a_drag_defers_only_the_photo_being_previewed() {
+    let src = temp_dir("drag-other-photo");
+    let lib = temp_dir("drag-other-library");
+    write_png(&src.join("drag.png"), 3);
+    write_png(&src.join("other.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = |name| s.catalog.photos().find(|p| p.file_name == name).unwrap().id.0;
+    let (drag, other) = (id("drag.png"), id("other.png"));
+    s.execute("library.select", &json!({"ids": [drag]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+
+    // Both ratings commit together. Only the dragged photo has an uncommitted exposure.
+    s.execute("photo.rate", &json!({"ids": [drag, other], "rating": 4})).unwrap();
+    let rated = |file| std::fs::read_to_string(src.join(file)).is_ok_and(|text| text.contains("<xmp:Rating>4</xmp:Rating>"));
+    assert!(rated("other.xmp"), "the other photo's rating must reach its sidecar during the drag");
+    assert!(!src.join("drag.xmp").exists(), "the preview must not reach disk");
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    assert!(rated("drag.xmp"));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Hand-written sidecar in the style other raw developers use (attribute form, `crs:` fields).
 const FOREIGN: &str = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">

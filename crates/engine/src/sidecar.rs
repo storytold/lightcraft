@@ -1557,7 +1557,12 @@ impl Session {
         self.auto_write_sidecar_ids(ids);
     }
 
-    fn auto_write_sidecar_ids(&mut self, ids: Vec<PhotoId>) {
+    fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
+        // Only the dragged photo holds a live preview. Other photos need their sidecars
+        // now, before the catalog save clears the command's ops.
+        if let Some(drag) = &self.interaction {
+            ids.retain(|id| *id != drag.photo);
+        }
         if ids.is_empty() {
             return;
         }
