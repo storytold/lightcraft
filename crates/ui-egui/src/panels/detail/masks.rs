@@ -436,13 +436,15 @@ pub(super) fn region_overlay(
             let cx = rect.center().x.clamp(label.left() + caret + 4.0, label.right() - caret - 4.0);
             p.add(egui::Shape::convex_polygon(vec![pos2(cx - caret, base), pos2(cx + caret, base), pos2(cx, tip)], fill, Stroke::NONE));
         }
+        // (a screen reader hears what the label shows, the name or the guess, then what a click does)
+        let spoken = crate::i18n::tr_format!("{label}, click to name this face", label = galley.text());
         p.galley(label.min + pad, galley, color);
         let check = confirm.as_ref().map(|_| confirm_button(label, pad));
         let mut label_stop = None;
         if is_face && live.is_none() {
             // a click on the label opens the name box, filled with the name or the guess (the ✓ is its own button)
             let text_part = check.map_or(label, |c| Rect::from_min_max(label.min, pos2(c.left() - 2.0, label.bottom())));
-            let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, text_part);
+            let resp = Hit::new(&format!("regionLabel:{index}"), spoken).show_at(ui, text_part);
             label_stop = Some(resp.id);
             if resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
                 let start = r.name.clone().or_else(|| hint.and_then(|h| h.suggestion.as_ref().map(|(n, _)| n.clone()))).unwrap_or_default();

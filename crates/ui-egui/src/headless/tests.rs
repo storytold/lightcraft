@@ -820,6 +820,12 @@ fn a_refused_face_name_confirmation_is_shown() {
 fn a_confirm_button_hands_its_focus_to_the_label() {
     let t = Duration::from_secs(10);
     let (mut h, id) = loupe_with_a_guess([1400.0, 900.0], lightcraft_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.6 }, "Ann");
+    h.view.ctx.enable_accesskit();
+    // the name a screen reader gives the node with the focus
+    let focused_name = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+        tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label()).unwrap_or_default().to_string()
+    };
     // the keyboard focus is on the ✓ (as a Tab to it would leave it), and Enter presses it
     let (check, label) = (egui::Id::unique("regionConfirm:0"), egui::Id::unique("regionLabel:0"));
     craft::ui::runtime::focus::request(&h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(check));
@@ -831,6 +837,8 @@ fn a_confirm_button_hands_its_focus_to_the_label() {
     h.step();
     assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.as_deref(), Some("Ann"));
     assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(label), "the label has the focus");
+    let name = focused_name(&h);
+    assert!(name.starts_with("Ann") && !name.starts_with("Ann?"), "a screen reader hears the name just given: {name:?}");
 }
 
 /// A guessed name wider than the loupe is cut short so its ✓ stays in view, and the ✓ still gives the whole name.
