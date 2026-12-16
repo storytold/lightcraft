@@ -76,6 +76,31 @@ fn smart_album_from_view_updates_live_and_persists() {
 }
 
 #[test]
+fn missing_metadata_filter_validates_fields_and_saves_a_live_album() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.setMeta", &json!({"ids":[id.0],"caption":" "})).unwrap();
+    s.execute("library.filter", &json!({"missing":"caption"})).unwrap();
+    for (command, params) in [
+        ("catalog.query", json!({"filter":{"missing":"captin"}})),
+        ("library.filter", json!({"missing":"captin"})),
+        ("library.filter", json!({"ruleSet":{"rules":[{"field":"missing","op":"is","value":"captin"}]}})),
+    ] {
+        let err = s.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("captin"), "{err}");
+    }
+    assert_eq!(s.filter.missing.as_deref(), Some("caption"));
+    let album = s.execute("album.createSmart", &json!({"name":"Needs a caption"})).unwrap();
+    let chip = crate::filter_chips(&s.filter, &s.catalog).pop().unwrap();
+    s.execute("library.filter", &chip.clear).unwrap();
+    assert_eq!(s.filter, Default::default());
+    s.execute("library.source", &json!({"kind":"album","id":album["id"]})).unwrap();
+    assert!(s.visible_cloned().contains(&id));
+    s.execute("photo.setMeta", &json!({"ids":[id.0],"caption":"A summer day"})).unwrap();
+    assert!(!s.visible_cloned().contains(&id));
+}
+
+#[test]
 fn smart_album_from_smart_album_view_keeps_its_rules() {
     let mut s = Session::with_demo();
     let id = s.execute("album.createSmart", &json!({"name": "Picks", "rules": {"flag": "pick"}})).unwrap()["id"].as_u64().unwrap();

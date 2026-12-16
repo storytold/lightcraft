@@ -61,6 +61,41 @@ pub enum Kind {
     Circle,
 }
 
+/// Metadata the filter bar and smart albums can check for missing values.
+pub const MISSING_FIELDS: &[(&str, &str)] = &[
+    ("gps", "GPS"),
+    ("keywords", "Keywords"),
+    ("title", "Title"),
+    ("caption", "Caption"),
+    ("camera", "Camera"),
+    ("lens", "Lens"),
+    ("creator", "Creator"),
+    ("copyright", "Copyright"),
+    ("rating", "Rating"),
+    ("flag", "Pick Flag"),
+    ("label", "Color Label"),
+];
+
+/// A blank string (including a list of nothing but blank keywords) is as good as no value.
+/// Unknown fields never match, even under a negative comparison.
+pub(crate) fn missing_value(p: &Photo, field: &str) -> Option<bool> {
+    let m = &p.meta;
+    Some(match field {
+        "gps" => valid_gps(m.gps).is_none(),
+        "keywords" => m.keywords.iter().all(|k| k.trim().is_empty()),
+        "title" => m.title.trim().is_empty(),
+        "caption" => m.caption.trim().is_empty(),
+        "camera" => m.camera.trim().is_empty(),
+        "lens" => m.lens.trim().is_empty(),
+        "creator" => m.creator.trim().is_empty(),
+        "copyright" => m.copyright.trim().is_empty(),
+        "rating" => p.rating == 0,
+        "flag" => p.flag == crate::Flag::None,
+        "label" => p.label.is_none(),
+        _ => return None,
+    })
+}
+
 /// The fields rules can test: (id, label, kind), in field-menu order ([`TOP_LEVEL_FIELDS`], then
 /// each of [`FIELD_GROUPS`]).
 pub const FIELDS: &[(&str, &str, Kind)] = &[
@@ -72,6 +107,7 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
         Kind::Choice(&[("red", "Red"), ("yellow", "Yellow"), ("green", "Green"), ("blue", "Blue"), ("purple", "Purple"), ("none", "No Label")]),
     ),
     ("text", "Any Searchable Text", Kind::Text),
+    ("missing", "Missing Value", Kind::Choice(MISSING_FIELDS)),
     // Source
     ("album", "Album", Kind::Album),
     ("virtualCopy", "Virtual Copy", Kind::Bool),
@@ -138,7 +174,7 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
 ];
 
 /// The fields the field menu shows at its top level, before the groups.
-pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text"];
+pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text", "missing"];
 
 /// The field menu's submenus: (label, fields), in order. Every field of [`FIELDS`] is either here
 /// once or in [`TOP_LEVEL_FIELDS`].
@@ -1285,6 +1321,7 @@ impl Rule {
         let yes = |have: bool| bool_value(value).is_some_and(|b| have == b);
         match field {
             "rating" => num_op(op, Some(p.rating as f64), value),
+            "missing" => missing_value(p, &want).is_some_and(|missing| missing == (op == "is")),
             "flag" => {
                 let f = flag_name(p.flag);
                 (f == want || (want == "picked" && f == "pick") || (want == "rejected" && f == "reject")) == (op == "is")

@@ -28,7 +28,7 @@ use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
 /// Bar width (points) below which the controls take two rows.
-const WIDE: f32 = 1240.0;
+const WIDE: f32 = 1340.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -449,6 +449,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let shown = if shown.chars().count() > 22 { format!("{}…", shown.chars().take(21).collect::<String>()) } else { shown };
         picker(app, ui, id, &shown, current.is_some(), items);
     }
+
+    // Missing values are independent of exact camera, lens and keyword filters.
+    let mut items = vec![("Any photo".into(), json!({"missing": Value::Null}), f.missing.is_none())];
+    items.extend(
+        lightcraft_catalog::rules::MISSING_FIELDS
+            .iter()
+            .map(|&(key, label)| (label.to_owned(), json!({"missing": key}), f.missing.as_deref() == Some(key))),
+    );
+    picker(app, ui, "missing", "Missing", f.missing.is_some(), items);
 
     // save / clear
     ui.add_space(14.0);
