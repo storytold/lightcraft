@@ -904,10 +904,11 @@ fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
 }
 
 /// An untouched record made from the catalog's row alone (`wanted`) has no file to read: it still gets what a file
-/// import gives its kind (a raw's sharpening and colour noise reduction, the user's default preset).
+/// import gives its kind (a raw's sharpening and colour noise reduction, the user's default preset). Only the develop
+/// settings and import look: the metadata defaults go to every record alike, not to these alone.
 fn offline_import_defaults(s: &crate::Session, p: &mut Photo, wanted: bool) {
     if wanted {
-        crate::import::apply_import_defaults(s, p);
+        crate::import::apply_import_look(s, p);
     }
 }
 
