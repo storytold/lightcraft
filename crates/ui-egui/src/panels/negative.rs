@@ -215,6 +215,8 @@ fn crop_to_frame_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if text_button(ui, "negative-crop-frame", "Crop to Frame", false).clicked() {
         let format = known(&app.ui.settings.film_format, &FORMATS).to_string();
         let method = known(&app.ui.settings.frame_method, &METHODS).to_string();
+        // the command refuses to run over a slider drag, so the click ends it first
+        app.end_drag();
         match app.run("crop.toFilmFrame", json!({"format": format, "method": method})) {
             Ok(r) => {
                 let text = match r.get("method").and_then(Value::as_str) {

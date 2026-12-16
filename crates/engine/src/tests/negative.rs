@@ -1665,6 +1665,27 @@ fn crop_to_frame_does_not_sync_the_crop_to_the_selection() {
     assert_eq!(crop_of(&s), lightcraft_geom::CropGeometry::default());
 }
 
+/// With a slider drag open on the photo the crop would be committed from the settings that carry the drag's preview, so Cancel
+/// and Undo could not take the preview back: the command refuses and touches nothing.
+#[test]
+fn crop_to_frame_refuses_while_a_slider_drag_is_open_on_the_photo() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, Some(FRAME), 2.0);
+    let id = s.active().unwrap();
+    let start = s.develop_of(id).unwrap();
+    let depth = s.undo.len();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+    let previewed = s.develop_of(id).unwrap();
+    assert_ne!(previewed, start);
+    let e = s.execute("crop.toFilmFrame", &json!({})).unwrap_err();
+    assert!(e.to_string().contains("slider drag in progress"), "{e}");
+    assert_eq!(s.develop_of(id).unwrap(), previewed);
+    assert_eq!(s.undo.len(), depth);
+    s.execute("develop.cancelInteraction", &json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), start);
+}
+
 #[test]
 fn crop_to_frame_without_a_frame_changes_nothing() {
     let mut s = Session::with_demo();
