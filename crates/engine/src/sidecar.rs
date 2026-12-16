@@ -437,13 +437,16 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
         && s.profile.id.starts_with("lut:")
     {
         let id = match crate::profile_refs::resolve(look, luts) {
-            crate::profile_refs::Resolved::Imported(id) if id != s.profile.id => id,
-            crate::profile_refs::Resolved::Imported(_) => return std::borrow::Cow::Borrowed(&sc.develop),
+            crate::profile_refs::Resolved::Imported(id) => id,
             // (whether or not a profile here has the id now: one imported later could be given it)
             _ => unresolved_id(look),
         };
-        // (a profile without an Amount applies fully, as a preset naming it does)
+        // (a profile without an Amount applies fully, as a preset naming it does, whether or not its id here is the
+        // one the settings name)
         let fixed = luts.iter().find(|p| p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);
+        if id == s.profile.id && (!fixed || s.profile.amount == 100.0) {
+            return std::borrow::Cow::Borrowed(&sc.develop);
+        }
         let mut s = s.clone();
         s.profile.id = id;
         if fixed {
