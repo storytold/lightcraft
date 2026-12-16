@@ -6432,3 +6432,43 @@ fn the_look_and_the_settings_on_different_camera_profiles_each_get_their_own_aut
     assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, 40.0), "the settings keep the import preset's numbers");
     let _ = std::fs::remove_dir_all(src);
 }
+
+/// A sidecar that selects Auto without numbers, imported with a preset that names an imported camera profile but no white
+/// balance (the import's own, or a default one): the Auto is the one read with that profile.
+#[test]
+fn a_bare_auto_sidecar_is_read_on_the_profile_of_a_preset_without_white_balance() {
+    use crate::import::ImportOptions;
+    for by_default in [false, true] {
+        let src = temp_dir("auto-wb-bare-sidecar-profile");
+        write_png(&src.join("one.png"), 40);
+        let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:WhiteBalance="Auto"/>
+          </rdf:RDF></x:xmpmeta>"#;
+        std::fs::write(src.join("one.xmp"), xmp).unwrap();
+        let preset = lightcraft_develop::Preset {
+            id: "user.1.profile-only".into(),
+            name: "Profile only".into(),
+            settings: json!({"profile": {"id": "dcp:a"}}),
+            ..auto_foreign_preset()
+        };
+        let mut s = Session::new().with_fs();
+        let profile = std::sync::Arc::new(lightcraft_raw::dcp::DcpProfile {
+            name: String::new(),
+            camera_model: String::new(),
+            color: lightcraft_raw::ColorData { baseline_exposure: 1.0, ..Default::default() },
+        });
+        s.media.camera_profiles.insert("dcp:a".into(), crate::media::LoadedCameraProfile { profile, fingerprint: 1 });
+        s.presets.push(preset.clone());
+        let opts = if by_default {
+            s.import_defaults.other_preset = Some(preset.id.clone());
+            ImportOptions::default()
+        } else {
+            ImportOptions { preset: Some(preset), ..Default::default() }
+        };
+        let p = import_with_opts(&mut s, &src, "one.png", opts);
+        assert_eq!((p.develop.profile.id.as_str(), p.develop.wb.mode), ("dcp:a", lightcraft_develop::WbMode::Auto), "default: {by_default}");
+        let own = crate::tests::dcp::own_auto_with(&mut s, p.id, &p.develop);
+        assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own.temp, own.tint), "default: {by_default}");
+        let _ = std::fs::remove_dir_all(src);
+    }
+}

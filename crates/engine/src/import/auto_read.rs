@@ -131,9 +131,8 @@ impl AutoReader {
             profiles: s.media.camera_profiles.keys().filter_map(|id| s.media.camera_profile_named(id).map(|found| (id.clone(), found))).collect(),
             loader: s.media.file_loader.clone(),
         };
-        if !wanted {
-            return reader;
-        }
+        // (also when no preset names Auto: a sidecar that selects Auto without numbers is read on the profile and
+        // conversion the presets give the photo)
         let d = &s.import_defaults;
         let default_ids =
             [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
