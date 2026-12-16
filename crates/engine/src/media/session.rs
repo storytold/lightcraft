@@ -21,7 +21,12 @@ impl crate::Session {
             return 0;
         }
         let (temp, tint) = p.as_shot_wb.unwrap_or((5500.0, 0.0));
-        Hasher128::new().str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits()).finish().0 as u64 | 1
+        let mut key = Hasher128::new();
+        key.str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits());
+        if p.fitted_look() {
+            key.str("legacy-relative-white-balance");
+        }
+        key.finish().0 as u64 | 1
     }
 
     fn with_smart_wb(ck: Hash128, smart_wb: u64) -> Hash128 {
@@ -577,6 +582,7 @@ impl crate::Session {
             minimum_embedded_edge: None,
             small: apply_crop.then(|| Box::new(small)),
             cache_only: None,
+            tone_reference: None,
         })
     }
 
@@ -584,10 +590,34 @@ impl crate::Session {
     /// a camera that stores one), for the loupe zoomed to 100 % while LightCraft renders the window
     /// on screen: a focus check needs the pixels at once, and a 45 MP render of the window takes
     /// seconds. Not kept in any cache (a full-size picture is 180 MB). `None` for other photos.
-    pub fn embedded_full_job(&mut self, id: PhotoId, max_edge: usize) -> Option<QuickJob> {
+    ///
+    /// `match_view = Some(apply_crop)` matches the picture's low-frequency tone and colour to the
+    /// photo's own view render ([`Self::view_keys`] in the rendered cache, where the loupe keeps
+    /// it), so swapping to the camera JPEG and back does not flicker between two exposures (issue
+    /// #5629). Without that view render kept (or with one of another shape) the job fails rather
+    /// than show the camera's own look: ask [`Self::view_render_kept`] first. The match is part of
+    /// the job's key.
+    pub fn embedded_full_job(&mut self, id: PhotoId, max_edge: usize, match_view: Option<bool>) -> Option<QuickJob> {
         let p = self.catalog.photo(id)?.clone();
         let (path, l) = self.embedded_of(&p)?;
-        let key = Hasher128::new().str(&content_key(&p)).str("embedded-full").u64(id.0).u64(max_edge as u64).finish().0 as u64;
+        let tone_reference = match_view.map(|crop| {
+            let (key, original) = self.view_keys(&p, crop);
+            (self.media.rendered.clone(), key, original)
+        });
+        let mut h = Hasher128::new();
+        h.str(&content_key(&p)).str("embedded-full").u64(id.0).u64(max_edge as u64);
+        match &tone_reference {
+            Some((_, key, original)) => {
+                h.str("matched");
+                for k in original.iter().chain([key]) {
+                    h.u64((k.0 >> 64) as u64).u64(k.0 as u64);
+                }
+            }
+            None => {
+                h.str("unmatched");
+            }
+        }
+        let key = h.finish().0 as u64;
         Some(QuickJob {
             request_id: 0,
             photo: id,
@@ -599,6 +629,17 @@ impl crate::Session {
             minimum_embedded_edge: None,
             small: None,
             cache_only: None,
+            tone_reference,
+        })
+    }
+
+    /// Whether the view render a matched [`Self::embedded_full_job`] needs is kept (memory, or a
+    /// file on disk; nothing is loaded or reordered): a memory look-up, at worst a file header
+    /// read, so the loupe can ask each frame instead of sending a job that fails.
+    pub fn view_render_kept(&self, id: PhotoId, apply_crop: bool) -> bool {
+        self.catalog.photo(id).is_some_and(|p| {
+            let (key, original) = self.view_keys(p, apply_crop);
+            original.into_iter().chain([key]).any(|k| self.media.rendered.dims(k).is_some())
         })
     }
 
@@ -628,6 +669,7 @@ impl crate::Session {
                 Source::File { path } => Some(path.clone()),
                 _ => None,
             }),
+            tone_reference: None,
         })
     }
 

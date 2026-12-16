@@ -176,17 +176,18 @@ impl Default for Params {
 }
 
 /// A conversion ready to run on pixels of one encoding: the analysis and the edits folded into
-/// per-channel factors, one exponent, one colour pipeline and one tone curve. [`Converter::convert`]
-/// is the exact path (two `powf` per channel, and an `expf` when the curve has contrast);
-/// [`Converter::convert_with`] runs through [`Tables`] instead, with no transcendental call per
-/// sample, for hosts that meter instructions.
+/// per-channel black points, one exponent, one colour pipeline and one tone curve.
+/// [`Converter::convert`] is the exact path (up to three `powf` per channel, and an `expf` when
+/// the curve has contrast); [`Converter::convert_with`] runs through [`Tables`] instead, with no
+/// transcendental call per sample, for hosts that meter instructions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Converter {
     enc: Encoding,
     /// Per channel, the normalised exposure `2^(u · RANGE_STOPS)` of a scan value `t` is
-    /// `factor · t^(−exponent)`, where `u` is the position of its density between the black and
-    /// white points (0..1): levels in density space folded into one `powf`.
-    factor: [f32; 3],
+    /// `(t_black / t)^exponent`, where `u` is the position of its density between the black and
+    /// white points (0..1): levels in density space folded into one `powf`. `t_black` is the
+    /// linear scan value of the black point.
+    t_black: [f32; 3],
     exponent: [f32; 3],
     /// `gain / (2^RANGE_STOPS − 1)`: the normalised exposure to a positive, exposure folded in.
     scale: f32,
@@ -211,7 +212,7 @@ impl Converter {
         let gain = libm::exp2f(finite(p.exposure, 0.0).clamp(-10.0, 10.0));
         let stops = finite(p.range, DISPLAY_STOPS).clamp(1.0, 10.0);
         let scale = gain / (libm::exp2f(stops) - 1.0);
-        let mut factor = [0.0; 3];
+        let mut t_black = [0.0; 3];
         let mut exponent = [0.0; 3];
         for ch in 0..3 {
             // Stops between the black and white points; the base-only default is RANGE_STOPS.
@@ -219,19 +220,28 @@ impl Converter {
             let white = if a.white[ch].is_finite() { a.white[ch] } else { 0.0 };
             let range = libm::log2f(white) - libm::log2f(black);
             let range = if range.is_finite() && range > 1e-3 { range } else { RANGE_STOPS };
-            // 2^(u · S) = (E / black)^(S / range) = base^(S/(γ range)) · black^(−S/range) · t^(−S/(γ range)).
+            // 2^(u · S) = (E / black)^(S / range) = (t_black / t)^(S/(γ range)), with E = (base / t)^(1/γ)
+            // and t_black = base / black^γ the scan value where E = black.
             let e = stops / (NEGATIVE_GAMMA * range);
             exponent[ch] = e;
             let base = if a.base[ch].is_finite() { a.base[ch].max(film::MIN_TRANSMITTANCE) } else { film::MIN_TRANSMITTANCE };
-            factor[ch] = libm::powf(base, e) * libm::powf(black, -stops / range);
+            t_black[ch] = base / libm::powf(black, NEGATIVE_GAMMA);
         }
+        // The neutral pick leaves the exposure gain out: the gains it yields are ratios, and with
+        // the gain in, a spot past white would hit the cap at high Exposure and lose its ratios.
+        let pick_scale = 1.0 / (libm::exp2f(stops) - 1.0);
         let levelled = |neg: [f32; 3]| {
-            let mut out = [0.0; 3];
+            let mut free = [0.0; 3];
+            let mut capped = [0.0; 3];
             for ch in 0..3 {
-                let e = film::exposure_encoded(neg[ch], enc, factor[ch], exponent[ch]);
-                out[ch] = ((e - 1.0) * scale).max(0.0);
+                let e = film::exposure_encoded(neg[ch], enc, t_black[ch], exponent[ch]);
+                free[ch] = ((e - 1.0) * pick_scale).max(0.0);
+                capped[ch] = free[ch].min(LEVELS_CAP);
             }
-            out
+            // Within the cap at some Exposure, the ratios are the ones the conversion sees there.
+            // Past that the conversion clips the sample at every Exposure, and the capped values
+            // keep a spot past white from tinting.
+            if free.iter().all(|v| *v <= PICK_REACH) { free } else { capped }
         };
         // Brightness, the profile's mid-tone gamma and the per-channel balance as one exponent per
         // channel on the linear positive (a gamma in encoded space is close to the same gamma on
@@ -248,10 +258,10 @@ impl Converter {
         }
         Self {
             enc,
-            factor,
+            t_black,
             exponent,
             scale,
-            colour: look::Colour::new(p, neutral.map(levelled)),
+            colour: look::Colour::new(p, neutral.map(levelled).map(unit_peak)),
             monochrome: p.monochrome,
             white_gain: libm::exp2f(finite(p.whites, 0.0).clamp(-50.0, 50.0) / 100.0),
             black_point: finite(p.blacks, 0.0).clamp(-50.0, 50.0) / 100.0 * 0.2,
@@ -275,8 +285,7 @@ impl Converter {
     /// The levelled linear positive of channel `ch`'s scan value, exposure folded in, capped at
     /// [`LEVELS_CAP`].
     fn levelled(&self, v: f32, ch: usize) -> f32 {
-        let e = film::exposure_encoded(v, self.enc, self.factor[ch], self.exponent[ch]);
-        ((e - 1.0) * self.scale).clamp(0.0, LEVELS_CAP)
+        levelled_positive(v, self.enc, self.t_black[ch], self.exponent[ch], self.scale)
     }
 
     /// The white and black points on a linear positive, clamped to 0..1.
@@ -328,7 +337,7 @@ impl Converter {
     }
 
     /// One RGB sample of the negative, in the converter's encoding, as the positive in the same
-    /// encoding, 0..1: the exact path, two `powf` per channel.
+    /// encoding, 0..1: the exact path, up to three `powf` per channel.
     pub fn convert(&self, neg: [f32; 3]) -> [f32; 3] {
         let p = self.positive(neg);
         if self.enc == Encoding::Linear && self.curve.is_identity() && self.toning.is_identity {
@@ -361,11 +370,13 @@ impl Converter {
         t.folded = self.toning.is_identity;
         for (ch, (levels, output)) in t.levels.iter_mut().zip(t.output.iter_mut()).enumerate() {
             // The scan value at which the relative exposure is 1: the black point.
-            let black = libm::powf(self.factor[ch], 1.0 / self.exponent[ch]);
+            let black = self.t_black[ch];
             t.black[ch] = self.levels_index(match self.enc {
                 Encoding::Srgb => color::srgb_encode(black),
                 Encoding::Linear => black,
             });
+            // Entries on the rise from the black point to the cap, against MIN_TRANSITION_ENTRIES.
+            let mut spanned = 0;
             for (i, v) in levels.iter_mut().enumerate() {
                 let u = i as f32 * step;
                 let scan = match self.enc {
@@ -374,9 +385,11 @@ impl Converter {
                 };
                 // Unfloored, so the entries run straight through the black point and an
                 // interpolation lands on it; `convert_with` floors the result.
-                let e = film::exposure_encoded_raw(scan, self.enc, self.factor[ch], self.exponent[ch]);
+                let e = film::exposure_encoded_raw(scan, self.enc, self.t_black[ch], self.exponent[ch]);
                 *v = ((e - 1.0) * self.scale).min(LEVELS_CAP);
+                spanned += usize::from(*v > 0.0 && *v < LEVELS_CAP);
             }
+            t.exact[ch] = spanned < MIN_TRANSITION_ENTRIES;
             for (i, v) in output.iter_mut().enumerate() {
                 *v = self.output_entry(i as f32 * step, ch, t.folded);
             }
@@ -387,7 +400,9 @@ impl Converter {
     /// the same positive to within the tables' interpolation (under a thousandth of the range)
     /// with no transcendental call per sample, which is what counts under an interpreter. The
     /// darkest inputs, where a steep gamma or a dense highlight outruns any table, take the
-    /// exact path: few pixels, so little cost.
+    /// exact path: few pixels, so little cost. So does every input of a channel whose rise spans
+    /// under [`MIN_TRANSITION_ENTRIES`] entries: a narrow measured range, or a high Exposure,
+    /// which reaches the cap sooner. The result is the same, only slower.
     pub fn convert_with(&self, t: &Tables, neg: [f32; 3]) -> [f32; 3] {
         let index = match self.enc {
             Encoding::Srgb => neg,
@@ -396,10 +411,10 @@ impl Converter {
         let mut p = [0.0f32; 3];
         for (ch, (v, (table, (n, u)))) in p.iter_mut().zip(t.levels.iter().zip(neg.into_iter().zip(index))).enumerate() {
             // At and past the black point (and for NaN) the positive is 0; the darkest inputs
-            // take the exact path; the rest interpolate.
+            // and a channel with a too narrow range take the exact path; the rest interpolate.
             *v = if u >= t.black[ch] || u.is_nan() {
                 0.0
-            } else if u < EXACT_BELOW {
+            } else if u < EXACT_BELOW || t.exact[ch] {
                 self.levelled(n, ch)
             } else {
                 lookup(table, u).max(0.0)
@@ -422,10 +437,38 @@ pub const TABLE_SIZE: usize = 2048;
 /// then zeroes the other two.
 const LEVELS_CAP: f32 = 16.0;
 
+/// Largest exposure-free level the neutral pick keeps uncapped: [`LEVELS_CAP`] at the lowest
+/// Exposure (-10 stops), the least gain at which the conversion still reaches that level.
+const PICK_REACH: f32 = LEVELS_CAP * 1024.0;
+
+/// `sample` divided by its largest channel, so the ratio checks in `look::neutralise` do not
+/// depend on the sample's scale. A sample with a non-finite channel or no positive channel is
+/// returned unchanged and stays invalid there.
+fn unit_peak(sample: [f32; 3]) -> [f32; 3] {
+    let peak = sample.iter().fold(0.0_f32, |m, v| m.max(*v));
+    if sample.iter().all(|v| v.is_finite()) && peak > 0.0 { sample.map(|v| v / peak) } else { sample }
+}
+
+/// The levelled linear positive of one scan value, capped at [`LEVELS_CAP`]. The neutral pick in
+/// [`Converter::new`] builds the same levels without the exposure gain, and caps them only past
+/// [`PICK_REACH`].
+fn levelled_positive(v: f32, enc: Encoding, t_black: f32, exponent: f32, scale: f32) -> f32 {
+    let e = film::exposure_encoded(v, enc, t_black, exponent);
+    ((e - 1.0) * scale).clamp(0.0, LEVELS_CAP)
+}
+
 /// Inputs below this (the tables' first eight entries) take the exact path in
 /// [`Converter::convert_with`]: a gamma of 0.2 or a highlight denser than the second entry
 /// changes faster there than an interpolation can follow.
 const EXACT_BELOW: f32 = 8.0 / (TABLE_SIZE - 1) as f32;
+
+/// Fewest entries a `levels` row must spend rising from the black point to [`LEVELS_CAP`] for
+/// [`Converter::convert_with`] to interpolate it; a channel with fewer takes the exact path.
+/// Measured on black 0.5, base 0.6 and whites 0.4999 to 0.2: the tables stay within 0.001 from
+/// about 55 entries under a neutral rendition and about 370 under the steepest output (brightness
+/// 50, balance 0.4, display range 1 stop or exposure -2), and within 4e-4 from 512. The
+/// base-only and dense test analyses spend 615 or more at every display range and exposure.
+const MIN_TRANSITION_ENTRIES: usize = 512;
 
 /// The per-channel transfer functions of a [`Converter`] sampled over their input range, so that
 /// a sample costs an interpolation per channel and stage instead of a `powf`. 48 KiB: keep one
@@ -441,6 +484,9 @@ pub struct Tables {
     /// exactly 0, as on the exact path, rather than an interpolation's few millionths (which a
     /// lifting gamma would make visible).
     black: [f32; 3],
+    /// Channels whose transition from the black point to the cap spans too few entries of
+    /// `levels` to interpolate: they take the exact path.
+    exact: [bool; 3],
     /// The toning (which mixes channels, so cannot be a table) is identity, and `output` ends
     /// in the host's encoding; otherwise it ends sRGB-encoded for the toning to follow.
     folded: bool,
@@ -448,7 +494,7 @@ pub struct Tables {
 
 impl Tables {
     pub const fn blank() -> Self {
-        Self { levels: [[0.0; TABLE_SIZE]; 3], output: [[0.0; TABLE_SIZE]; 3], black: [0.0; 3], folded: false }
+        Self { levels: [[0.0; TABLE_SIZE]; 3], output: [[0.0; TABLE_SIZE]; 3], black: [0.0; 3], exact: [false; 3], folded: false }
     }
 }
 
@@ -647,34 +693,52 @@ mod tests {
             // The steepest gammas the sliders and a balance reach, and the hardest curve.
             Params { brightness: 50.0, balance: [0.4, 1.0, 2.5], contrast: 50.0, ..Params::default() },
             Params { brightness: -50.0, balance: [2.5, 1.0, 0.4], whites: 30.0, blacks: -20.0, ..Params::default() },
+            Params { tone: Tone::Linear, ..Params::default() },
+            // The steepest output two stops darker: its rise spends more entries, so it strays at
+            // counts the plain steep case does not reach.
+            Params { brightness: 50.0, balance: [0.4, 1.0, 2.5], contrast: 50.0, exposure: -2.0, ..Params::default() },
         ];
         for enc in [Encoding::Srgb, Encoding::Linear] {
             // The base alone, and a measurement whose blue highlight sits two entries from black.
             let dense = [0.2, 0.1, if enc == Encoding::Linear { 0.001 } else { 0.03 }];
             let analyses = [Analysis::manual(BASE), Analysis::from_scan_values(enc.encode3(BASE), enc.encode3(BASE), dense, enc).unwrap()];
-            for (p, a) in cases.iter().flat_map(|p| analyses.iter().map(move |a| (p, a))) {
+            // Measured ranges narrower than a table step: the grid below steps over them, so
+            // each also gets scans spread from just above its black point to just below its white.
+            // The tables stray most within the first percent above the black point, so the scans
+            // start there. Under the steepest params 0.44 spends 235 to 248 entries on the rise
+            // and 0.42 spends 311 to 327, where the tables stray past 0.001 (0.42 on a linear
+            // host): a lower cutoff fails here. 0.33 spends 527 to 545 by default, just over it.
+            let narrow = [0.495, 0.49975, 0.485, 0.44, 0.42, 0.33].map(|w| ([0.6; 3], [0.5; 3], [w; 3])).map(|(base, black, white)| {
+                let a = Analysis::from_scan_values(enc.encode3(base), enc.encode3(black), enc.encode3(white), enc).unwrap();
+                let fractions = [0.001, 0.003, 0.01].into_iter().chain((0..=20).map(|i| 0.02 + 0.96 * i as f32 / 20.0));
+                let scans: std::vec::Vec<[f32; 3]> = fractions.map(|f| enc.encode3([black[0] - (black[0] - white[0]) * f; 3])).collect();
+                (a, scans)
+            });
+            let analyses: std::vec::Vec<(&Analysis, &[[f32; 3]])> =
+                analyses.iter().map(|a| (a, &[][..])).chain(narrow.iter().map(|(a, scans)| (a, scans.as_slice()))).collect();
+            for (p, &(a, extra)) in cases.iter().flat_map(|p| analyses.iter().map(move |a| (p, a))) {
                 let c = Converter::new(a, p, enc, None);
                 c.tables(&mut t);
                 // Compared as displayed: a linear host's output is sRGB-encoded first.
                 let shown = |v: f32| if enc == Encoding::Linear { color::srgb_encode(v) } else { v };
                 let (mut worst, mut at) = (0.0f32, [0.0f32; 3]);
-                for i in 0..=255u32 {
-                    for j in (0..=255u32).step_by(15) {
-                        for k in (0..=255u32).step_by(15) {
-                            let neg = [i as f32 / 255.0, j as f32 / 255.0, k as f32 / 255.0];
-                            // A hair above the black point no path is stable: a lifting gamma
-                            // turns the rounding of a millionth into percents.
-                            if (0..3).any(|ch| (0.0..1e-5).contains(&c.levelled(neg[ch], ch)) && c.levelled(neg[ch], ch) > 0.0) {
-                                continue;
-                            }
-                            let exact = c.convert(neg);
-                            let fast = c.convert_with(&t, neg);
-                            for ch in 0..3 {
-                                let d = (shown(exact[ch]) - shown(fast[ch])).abs();
-                                if d > worst {
-                                    (worst, at) = (d, neg);
-                                }
-                            }
+                let grid = (0..=255u32).flat_map(|i| {
+                    (0..=255u32)
+                        .step_by(15)
+                        .flat_map(move |j| (0..=255u32).step_by(15).map(move |k| [i as f32 / 255.0, j as f32 / 255.0, k as f32 / 255.0]))
+                });
+                for neg in grid.chain(extra.iter().copied()) {
+                    // A hair above the black point no path is stable: a lifting gamma
+                    // turns the rounding of a millionth into percents.
+                    if (0..3).any(|ch| (0.0..1e-5).contains(&c.levelled(neg[ch], ch)) && c.levelled(neg[ch], ch) > 0.0) {
+                        continue;
+                    }
+                    let exact = c.convert(neg);
+                    let fast = c.convert_with(&t, neg);
+                    for ch in 0..3 {
+                        let d = (shown(exact[ch]) - shown(fast[ch])).abs();
+                        if d > worst {
+                            (worst, at) = (d, neg);
                         }
                     }
                 }
@@ -693,6 +757,97 @@ mod tests {
         c.tables(&mut t);
         let odd = [f32::NAN, 0.5, f32::INFINITY];
         assert!(c.convert_with(&t, odd).iter().zip(c.convert(odd)).all(|(a, b)| (a - b).abs() < 1e-3));
+    }
+
+    #[test]
+    fn a_narrow_measured_range_keeps_its_tones() {
+        // Black and white points 0.0242 stops apart: the exponent is about 200, and a base of
+        // 0.6 raised to it is far below the smallest f32.
+        let (base, black, white) = ([0.6; 3], [0.5; 3], [0.495; 3]);
+        let mut t = Tables::default();
+        for enc in [Encoding::Linear, Encoding::Srgb] {
+            let a = Analysis::from_scan_values(enc.encode3(base), enc.encode3(black), enc.encode3(white), enc).unwrap();
+            let c = Converter::new(&a, &Params::default(), enc, None);
+            c.tables(&mut t);
+            // Linear scan values from past the black point (above 0.5) to past the white point.
+            let scans = [0.52, 0.5, 0.4985, 0.497, 0.4955, 0.495, 0.49, 0.45, 0.3, 0.1];
+            for path in 0..2 {
+                let out: std::vec::Vec<[f32; 3]> = scans
+                    .iter()
+                    .map(|&v| {
+                        let neg = enc.encode3([v; 3]);
+                        if path == 0 { c.convert(neg) } else { c.convert_with(&t, neg) }
+                    })
+                    .collect();
+                assert!(out.iter().flatten().all(|v| v.is_finite()), "{enc:?} path {path}: {out:?}");
+                let (past_black, past_white) = (out[0][1], out[scans.len() - 1][1]);
+                assert!(past_white > past_black, "{enc:?} path {path}: past the white point is brighter: {out:?}");
+                assert!(out.windows(2).all(|w| w[1][1] >= w[0][1] - 1e-3), "{enc:?} path {path}: darker scans are brighter: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_neutral_picked_past_the_white_point_adds_no_cast() {
+        // On a narrow range the exposure of a scan past the white point overflows to f32::MAX in
+        // some channels and stays finite in others; the pick must see the cap, where all three
+        // channels read as clipped and equal, so that it neither tints nor is dropped.
+        let (base, black, white) = ([0.6; 3], [0.5; 3], [0.495; 3]);
+        for enc in [Encoding::Linear, Encoding::Srgb] {
+            let a = Analysis::from_scan_values(enc.encode3(base), enc.encode3(black), enc.encode3(white), enc).unwrap();
+            let pick = enc.encode3([0.3, 0.45, 0.485]);
+            let plain = Converter::new(&a, &Params::default(), enc, None);
+            let picked = Converter::new(&a, &Params::default(), enc, Some(pick));
+            for v in [0.4985, 0.497, 0.4955] {
+                let neg = enc.encode3([v; 3]);
+                let (want, got) = (plain.convert(neg), picked.convert(neg));
+                assert!((0..3).all(|ch| (want[ch] - got[ch]).abs() < 1e-4), "{enc:?} at {v}: {got:?} vs {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_neutral_pick_gives_the_same_gains_at_any_exposure() {
+        // A spot past white: at a display range of 3 and a high Exposure, the exposure gain alone
+        // would push these channels over the cap and flatten their ratios.
+        for enc in [Encoding::Linear, Encoding::Srgb] {
+            let a = Analysis::manual(BASE);
+            let pick = enc.encode3([0.15, 0.1, 0.07]);
+            let gains = |exposure: f32| {
+                let p = Params { range: 3.0, exposure, ..Params::default() };
+                Converter::new(&a, &p, enc, Some(pick)).colour.gains
+            };
+            let want = gains(0.0);
+            assert!(want[0] != want[2], "{enc:?}: the pick has a cast to correct: {want:?}");
+            for exposure in [-5.0, 2.0, 5.0, 10.0] {
+                let got = gains(exposure);
+                assert!((0..3).all(|ch| (want[ch] - got[ch]).abs() < 1e-4), "{enc:?} at {exposure}: {got:?} vs {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picked_sample_converts_to_grey_at_low_exposure() {
+        // At -10 stops the conversion keeps this sample under the cap, while without the exposure
+        // gain the pick is far over it: the gains must still equalize the channels.
+        let a = Analysis::manual([0.6; 3]);
+        let p = Params { exposure: -10.0, tone: Tone::Linear, ..Params::default() };
+        let pick = [0.0001, 0.0002, 0.0003];
+        let out = Converter::new(&a, &p, Encoding::Linear, Some(pick)).convert(pick);
+        let (lo, hi) = out.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        assert!(hi > 0.0 && hi - lo < 0.01 * hi, "{out:?}");
+    }
+
+    #[test]
+    fn a_dim_picked_sample_converts_to_grey_at_high_exposure() {
+        // The exposure-free levels are about 2e-7..6e-7, under the ratio threshold of the pick,
+        // yet +10 stops lifts the sample into unequal channels the pick must equalize.
+        let a = Analysis::manual([0.6; 3]);
+        let p = Params { exposure: 10.0, tone: Tone::Linear, ..Params::default() };
+        let pick = [0.599999, 0.599998, 0.599997];
+        let out = Converter::new(&a, &p, Encoding::Linear, Some(pick)).convert(pick);
+        let (lo, hi) = out.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        assert!(hi > 0.0 && hi - lo < 0.01 * hi, "{out:?}");
     }
 
     #[test]

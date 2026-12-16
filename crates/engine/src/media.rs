@@ -33,6 +33,7 @@ mod render;
 mod session;
 mod settings_hash;
 mod source;
+mod tone_match;
 
 pub use cache::DenoiseIndex;
 #[cfg(test)]
