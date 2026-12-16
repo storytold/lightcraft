@@ -44,7 +44,7 @@ and the `.desktop` file into `applications/`.
 
 ## Regenerate
 
-Edit `lightcraft.svg` (or `lightcraft-small.svg`), then run `packaging/icons.sh` (needs `resvg`; `iconutil`
+Edit `lightcraft.svg`, then run `packaging/icons.sh` (needs `resvg`; `iconutil`
 on macOS for the `.icns`; the `.ico` is packed by `cargo xtask ico`). Every output is committed.
 
 ## Nightly channel
