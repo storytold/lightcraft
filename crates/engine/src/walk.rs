@@ -120,7 +120,7 @@ fn settled_time(dir: &Path) -> Option<std::time::SystemTime> {
 /// `limits` (see [`Walked::truncated`]). Unreadable folders are skipped and counted
 /// ([`Walked::unreadable`]), as are the files `keep` refuses ([`Walked::skipped`]).
 pub fn files_in(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool) -> Walked {
-    walk(root, library, limits, keep, |_| true, None)
+    walk(root, library, limits, keep, |_| true, None, None)
 }
 
 /// A library folder as a walk compares folders with it: as named and as resolved on disk.
@@ -298,20 +298,34 @@ pub fn files_in_entering(
     keep: impl FnMut(&Path) -> bool,
     enter: impl FnMut(&Path) -> bool,
 ) -> Walked {
-    walk(root, library, limits, keep, enter, None)
+    walk(root, library, limits, keep, enter, None, None)
 }
 
 /// [`files_in`], handing the listing of every folder it reads to `note`: who walks a folder to
 /// find its files has, with that, the answer to "is this name there" for everything in it, and
 /// need not ask the disk again (a round trip for each name on a network share).
 pub fn files_in_noting(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, false)))
+    walk(root, library, limits, keep, |_| true, Some((note, false)), None)
+}
+
+/// Like [`files_in_noting`], but some regular files are needed only in the
+/// listing. Never put them into the import queue or ask for their attributes.
+/// Directories and links must still pass the normal traversal checks.
+pub(crate) fn files_in_noting_except(
+    root: &Path,
+    library: Option<&Path>,
+    limits: Limits,
+    keep: impl FnMut(&Path) -> bool,
+    note: NoteFolder,
+    list_only: &dyn Fn(&Path) -> bool,
+) -> Walked {
+    walk(root, library, limits, keep, |_| true, Some((note, false)), Some(list_only))
 }
 
 /// [`files_in_noting`], also reading each folder's modification time (before it is listed; a round
 /// trip on a network share) and handing it over when it is old enough to show a later change.
 pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, true)))
+    walk(root, library, limits, keep, |_| true, Some((note, true)), None)
 }
 
 fn walk(
@@ -321,6 +335,7 @@ fn walk(
     mut keep: impl FnMut(&Path) -> bool,
     mut enter: impl FnMut(&Path) -> bool,
     mut note: Option<(NoteFolder, bool)>,
+    list_only: Option<&dyn Fn(&Path) -> bool>,
 ) -> Walked {
     let mut out = Walked::default();
     // canonical folders reached through a link, so a link loop is walked at most once
@@ -371,6 +386,13 @@ fn walk(
             let p = e.path();
             // (a hidden entry's kind is only asked for when the listing is wanted; every other
             // entry's is asked once)
+            if let (Some(list_only), Some(listed)) = (list_only, listed.as_mut())
+                && list_only(&p)
+                && e.file_type().is_ok_and(|t| t.is_file())
+            {
+                listed.push((e.file_name(), EntryKind::File(None)));
+                continue;
+            }
             let mut size = None;
             let is_hidden = hidden_with_metadata(&p, || {
                 let metadata = e.metadata()?;
