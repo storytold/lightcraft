@@ -244,22 +244,22 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if text_button_quiet(ui, "cropRotateLeft", crate::i18n::tr("Rotate Left"), false).clicked() {
+            if text_button(ui, "cropRotateLeft", crate::i18n::tr("Rotate Left"), false).clicked() {
                 let _ = app.run("photo.rotateLeft", json!({}));
             }
-            if text_button_quiet(ui, "cropRotateRight", crate::i18n::tr("Rotate Right"), false).clicked() {
+            if text_button(ui, "cropRotateRight", crate::i18n::tr("Rotate Right"), false).clicked() {
                 let _ = app.run("photo.rotateRight", json!({}));
             }
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if text_button_quiet(ui, "cropFlipH", crate::i18n::tr("Flip H"), d.crop.flip_h).clicked() {
+            if text_button(ui, "cropFlipH", crate::i18n::tr("Flip H"), d.crop.flip_h).clicked() {
                 let _ = app.run("photo.flipHorizontal", json!({}));
             }
-            if text_button_quiet(ui, "cropFlipV", crate::i18n::tr("Flip V"), d.crop.flip_v).clicked() {
+            if text_button(ui, "cropFlipV", crate::i18n::tr("Flip V"), d.crop.flip_v).clicked() {
                 let _ = app.run("photo.flipVertical", json!({}));
             }
-            if text_button_quiet(ui, "cropSwapAspect", crate::i18n::tr("Swap Aspect (X)"), false).clicked() {
+            if text_button(ui, "cropSwapAspect", crate::i18n::tr("Swap Aspect (X)"), false).clicked() {
                 let _ = app.run("crop.rotateAspect", json!({}));
             }
             if text_button_quiet(ui, "cropReset", crate::i18n::tr("Reset"), false).clicked() {
