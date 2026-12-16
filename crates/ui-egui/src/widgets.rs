@@ -1,5 +1,5 @@
 //! Lightroom-style widgets: sliders with gradient tracks and hollow thumbs, section headers,
-//! flyout rows, bordered buttons. Every interactive widget registers an automation id + rect
+//! flyout rows, filled buttons. Every interactive widget registers an automation id + rect
 //! ([`register`]) so the control channel can find and click it by name.
 
 use egui::{Align2, Color32, CornerRadius, Rect, Response, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -197,6 +197,9 @@ pub struct WidgetHit {
     /// `Context::read_response` before the next pass: at that point `read_response` can still see
     /// the pass before the registry that was just published.
     pub interact_rect: Rect,
+    /// Whether the widget takes input. A disabled readout is still a valid automation target, but a
+    /// hover shortcut must not capture keys for it.
+    pub enabled: bool,
 }
 
 #[derive(Clone, Default)]
@@ -241,7 +244,7 @@ pub(crate) fn register_with_tooltip(ui: &egui::Ui, id: impl Into<String>, rect: 
         if let Some(hint) = hint {
             craft::ui::contract::tooltip::attach(&response, &hint.to_owned().into());
         }
-        WidgetHit { id, layer_id: response.layer_id, interact_rect: response.interact_rect }
+        WidgetHit { id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() }
     });
     ctx.data_mut(|d| {
         let registry = d.get_temp_mut_or_default::<Registry>(registry);
@@ -257,13 +260,33 @@ pub(crate) fn register_with_tooltip(ui: &egui::Ui, id: impl Into<String>, rect: 
 /// geometry, and remains a valid automation target when disabled (`ui.clickWidget` on a disabled
 /// control is a successful no-op, which is the documented automation semantics).
 pub fn register_response(id: impl Into<String>, rect: Rect, response: &egui::Response) {
+    let hit = WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() };
+    register_hit(&response.ctx, id, rect, hit);
+}
+
+/// [`register_response`] from a recorded [`WidgetHit`] and the context to publish in, for a caller that holds no
+/// `egui::Response` (a stored one would keep its `Context` alive from the context's own memory).
+pub(crate) fn register_hit(ctx: &egui::Context, id: impl Into<String>, rect: Rect, hit: WidgetHit) {
     let id = id.into();
-    let ctx = response.ctx.clone();
     ctx.data_mut(|d| {
         let registry = d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry"));
         registry.rects.push((id.clone(), rect));
-        registry.hits.push((id, WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect }));
+        registry.hits.push((id, hit));
     });
+}
+
+/// Whether a click on `response` this pass was the pointer's, released on it however long it was held, and not Enter,
+/// Space, a menu row's letter or a screen reader's click. For a framework control whose output doesn't say how it
+/// was activated (a menu row): the framework marks a pointer click `CLICKED` and every other activation
+/// `FAKE_PRIMARY_CLICKED`. egui's `clicked_by` also wants egui's own click, which a press held longer than egui's
+/// click duration is not.
+///
+/// The same test as the framework's own crate-private `pointer_clicked` (craft `ui-contract`,
+/// `runtime/egui/response.rs`). It goes once craft's `MenuItemOutput` carries the row's activation, as a framework
+/// component's `cx.activation()` does; `tests::masking::a_slow_pointer_pick_still_waits_for_a_drag` and
+/// `tests::canvas_keys::gradients_are_placed_by_keyboard` fail if the flag rule changes before then.
+pub(crate) fn pointer_clicked(response: &egui::Response) -> bool {
+    response.flags.contains(egui::response::Flags::CLICKED)
 }
 
 /// Whether `response` sits on a layer that takes input: a menu body still fading out after it closed does not, and
@@ -308,7 +331,10 @@ pub(crate) fn same_pass_click(response: &egui::Response) -> bool {
 pub(crate) fn add_hit(id: &str, response: &egui::Response) {
     response.ctx.data_mut(|d| {
         let registry = d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry"));
-        registry.hits.push((id.to_owned(), WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect }));
+        registry.hits.push((
+            id.to_owned(),
+            WidgetHit { id: response.id, layer_id: response.layer_id, interact_rect: response.interact_rect, enabled: response.enabled() },
+        ));
     });
 }
 
@@ -387,7 +413,7 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
             ui.add_space(2.0);
             ui.label(egui::RichText::new(preview_only_explanation(reason)).size(11.5).color(t.text_label));
             ui.add_space(6.0);
-            reload = text_button(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
+            reload = text_button_outlined(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
         })
         .response;
     let r = r.on_hover_text(crate::i18n::tr_format!("Decoder: {reason}", reason = reason));
@@ -555,11 +581,23 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
     resp
 }
 
-/// A small bordered text button (Auto, B&W, HDR…) on the SDK interaction pipeline.
+/// A small filled text button (Auto, B&W, HDR…) on the SDK interaction pipeline.
 /// Its output keeps framework activation through tooltip chains; a menu it opens is a framework `Menu`
 /// opened by its response with `Trigger::Click`.
 pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active)
+    text_button::show(ui, id, label, active, text_button::Face::Filled)
+}
+
+/// A [`text_button`] with a 1 px outline, for a strip or card filled with the canvas colour: in
+/// Paper the plain button fill is within 1.01:1 of the canvas and would read as bare text.
+pub fn text_button_outlined(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, active, text_button::Face::Outlined)
+}
+
+/// A [`text_button`] of the same size with no fill until hovered, for actions beside the thing
+/// they act on (a header's Reset, a banner's action): the Ghost rule in `button.rs`.
+pub fn text_button_quiet(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, active, text_button::Face::Quiet)
 }
 
 /// The width of a [`text_button`] whose label is `text_width` wide.
@@ -602,7 +640,7 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
                     t.button
                 };
                 let p = ui.painter();
-                p.rect(r, CornerRadius::same(4), fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+                p.rect_filled(r, CornerRadius::same(4), fill);
                 p.text(r.center(), Align2::CENTER_CENTER, label, t.semibold(11.5), t.text);
                 // the face fills the leaf's focus ring: it goes under it, not over it
                 resp.face_under_ring();
@@ -629,6 +667,12 @@ fn split_key_hint(tip: &str) -> (&str, Option<&str>) {
 /// An icon-only SDK button. `active` keeps the selected tool-strip face.
 pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, tooltip: &str) -> IconButtonOutput {
     icon_button::show(ui, id, icon, size, active, enabled, tooltip)
+}
+
+/// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
+/// is a person's own text (a folder called "Trips (2019)" is not "Trips" with a hint "2019").
+pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, name: &str) -> IconButtonOutput {
+    icon_button::show_with_name(ui, id, icon, size, active, enabled, name)
 }
 
 /// A borderless dropdown button: `text` followed by a painted chevron (no font glyph needed).
@@ -756,6 +800,21 @@ fn value_dropdown<T: Copy + PartialEq>(
         node.set_expanded(open);
     });
     if ui.is_enabled() { chosen } else { None }
+}
+
+/// The rows `first..end` of a block of `n` rows `row_h` high starting at `top` that meet
+/// `visible`: plain arithmetic, for a list that decides itself which other rows to build (the
+/// Presets panel, and the Keyword List, which also builds a focused row and one with its menu open
+/// wherever they are). The sidebar's lists use `left::rows::rows_in_view`, which also lays out the
+/// room for the rows it leaves out and only windows lists longer than 80 rows.
+pub(crate) fn visible_rows(top: f32, row_h: f32, n: usize, visible: egui::Rect) -> (usize, usize) {
+    if row_h <= 0.0 || !top.is_finite() {
+        return (0, n);
+    }
+    // `as usize` saturates (negative and NaN give 0)
+    let first = (((visible.top() - top) / row_h).floor() as usize).min(n);
+    let end = (((visible.bottom() - top) / row_h).ceil() as usize).clamp(first, n);
+    (first, end)
 }
 
 #[cfg(test)]
@@ -1041,7 +1100,10 @@ pub mod rating;
 mod slider;
 pub use hit_area::{HitArea, HitAreaOutput};
 pub use icon_button::IconButtonOutput;
-pub(crate) use slider::{Row as SliderRow, field as slider_field, slider_row, slider_salted};
+pub(crate) use slider::{
+    Row as SliderRow, drop_value_nudge, field as slider_field, field_on as slider_field_on, queue_value_nudge, slider_on, slider_row, slider_salted,
+    slider_short, value_nudge_pending,
+};
 pub use slider::{SliderOut, slider, slider_named};
 mod text_button;
 pub mod text_field;
@@ -1050,6 +1112,10 @@ pub use text_button::TextButtonOutput;
 #[cfg(test)]
 #[path = "widgets/tests_slider_reset.rs"]
 mod slider_reset_tests;
+
+#[cfg(test)]
+#[path = "widgets/tests_slider_name.rs"]
+mod slider_name_tests;
 
 fn focused_slider_key() -> egui::Id {
     egui::Id::unique("lightcraft-focused-slider")

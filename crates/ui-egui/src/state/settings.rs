@@ -122,6 +122,9 @@ pub struct AppSettings {
     #[serde(deserialize_with = "lenient")]
     pub at_launch: LaunchLibrary,
     pub startup_view: StartupView,
+    /// Look for a newer release once the window is up (Settings ▸ General ▸ Startup; the
+    /// `--no-update-check` flag turns it off for that run). The web build never checks.
+    pub check_for_updates_at_start: bool,
     /// Ask before moving photos to Recently Deleted. Saved under a new key: earlier versions saved
     /// `confirmDelete: false` by default (#1239).
     #[serde(rename = "askBeforeDelete")]
@@ -160,7 +163,8 @@ pub struct AppSettings {
     /// values the selected photos share and marks each field where they differ (Selected Photos),
     /// false shows the active photo's values (Target Photo) (`view.infoSelectedPhotos`).
     pub info_selected_photos: bool,
-    /// Filmstrip: file names above the thumbnails.
+    /// Filmstrip: file names and formats. On shows them above every thumbnail; off (the default) shows them
+    /// only on the thumbnail under the pointer or with the keyboard focus.
     pub film_names: bool,
     /// Filmstrip: rating / flag / edited badges on the thumbnails.
     pub film_badges: bool,
@@ -199,6 +203,11 @@ pub struct AppSettings {
     /// View ▸ Loupe Overlay ▸ View Options…: the lines the loupe's info overlay shows in Info 1 and Info 2.
     #[serde(deserialize_with = "lenient")]
     pub loupe_info: LoupeInfo,
+    /// The crop tool's canvas interaction ("lightroom" | "photoshop"): Lightroom keeps the frame
+    /// fixed and pans / rotates the image under it and draws a new box in the dimmed area;
+    /// Photoshop moves the box over a still image (the tool's earlier behaviour). An unknown
+    /// saved value keeps the Photoshop-style canvas.
+    pub crop_interaction_style: String,
     /// File ▸ Import Lightroom Catalog…: ask whether the catalog merges into the open library or
     /// gets a new one, or always merge (issue #2672; the window's "Don't ask again" picks that).
     #[serde(deserialize_with = "lenient")]
@@ -211,6 +220,10 @@ pub struct AppSettings {
     /// profiles changes it). A value this version doesn't read asks again.
     #[serde(deserialize_with = "lenient")]
     pub lens_database: lightcraft_engine::lensfun_download::Offer,
+    /// How the Kelvin Temp slider spreads 2000–50000 K along its track (Settings ▸ Interface ▸ Develop):
+    /// Lightroom's scale, logarithmic, or even in mireds. Only where the thumb sits; the stored Kelvin is the same.
+    #[serde(deserialize_with = "lenient")]
+    pub temp_scale: lightcraft_develop::KelvinScale,
 }
 
 /// Where File ▸ Import Lightroom Catalog… puts a catalog (Settings ▸ General ▸ Library). Saved as
@@ -233,6 +246,7 @@ impl Default for AppSettings {
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
             startup_view: StartupView::Last,
+            check_for_updates_at_start: true,
             confirm_delete: true,
             ask_before_move: true,
             close_dialogs_outside: false,
@@ -247,7 +261,7 @@ impl Default for AppSettings {
             memory_mb: 0,
             hot_pixel_limit: HOT_PIXEL_LIMIT_DEFAULT,
             info_selected_photos: true,
-            film_names: true,
+            film_names: false,
             film_badges: true,
             grid_badges: GridBadges::Auto,
             loupe_messages: true,
@@ -262,10 +276,22 @@ impl Default for AppSettings {
             focus_point: false,
             zoom_to_focus: true,
             loupe_info: LoupeInfo::default(),
+            crop_interaction_style: "photoshop".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
             lens_database: Default::default(),
+            temp_scale: Default::default(),
         }
+    }
+}
+
+impl AppSettings {
+    /// The crop canvas follows Lightroom (the frame stays put; the image pans and rotates under
+    /// it, and a drag in the dimmed area draws a new box) when the saved style is "lightroom";
+    /// anything else — including the default and an unknown value — keeps the Photoshop-style
+    /// canvas (the tool's earlier behaviour).
+    pub fn crop_lightroom(&self) -> bool {
+        self.crop_interaction_style == "lightroom"
     }
 }
 
@@ -453,10 +479,10 @@ mod loupe_info_tests {
     /// defaults and keeps the rest of the settings.
     #[test]
     fn an_unknown_background_preparation_value_costs_nothing_else() {
-        let v = serde_json::json!({"filmNames": false, "backgroundPrep": {"culling": {"scope": "someday"}}});
+        let v = serde_json::json!({"filmNames": true, "backgroundPrep": {"culling": {"scope": "someday"}}});
         let read: AppSettings = serde_json::from_value(v).unwrap();
         assert_eq!(read.background_prep, lightcraft_engine::prep::PrepSettings::default());
-        assert!(!read.film_names);
+        assert!(read.film_names);
     }
 
     /// The lines chosen in View Options are saved with the app's settings; a settings file from
@@ -480,9 +506,9 @@ mod loupe_info_tests {
         assert_eq!(lines.loupe_info.info2, settings.loupe_info.info2);
         assert_eq!(lines.loupe_info.briefly, InfoOverlay::Off);
         let newer: AppSettings =
-            serde_json::from_value(serde_json::json!({"filmNames": false, "loupeInfo": {"info1": ["rating", "fileName", "none"]}})).unwrap();
+            serde_json::from_value(serde_json::json!({"filmNames": true, "loupeInfo": {"info1": ["rating", "fileName", "none"]}})).unwrap();
         assert_eq!(newer.loupe_info, LoupeInfo::default());
-        assert!(!newer.film_names, "the rest of the settings are still read");
+        assert!(newer.film_names, "the rest of the settings are still read");
     }
 
     /// Show message when loading or rendering photos is on until it is turned off, and is saved
@@ -497,5 +523,42 @@ mod loupe_info_tests {
         assert_eq!(saved["loupeMessages"], false);
         let read: AppSettings = serde_json::from_value(saved).unwrap();
         assert!(!read.loupe_messages);
+    }
+
+    /// The Temp slider scale is saved with the app's settings under `tempScale`; a settings file from
+    /// before it existed gets Lightroom's scale, and a scale this build doesn't know reads as Lightroom's
+    /// and keeps the rest of the settings.
+    #[test]
+    fn the_temp_slider_scale_is_saved_with_the_settings() {
+        use lightcraft_develop::KelvinScale;
+        assert_eq!(AppSettings::default().temp_scale, KelvinScale::Lightroom);
+        for (scale, name) in [(KelvinScale::Lightroom, "lightroom"), (KelvinScale::Logarithmic, "logarithmic"), (KelvinScale::Mired, "mired")] {
+            let settings = AppSettings { temp_scale: scale, ..AppSettings::default() };
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["tempScale"], name);
+            let read: AppSettings = serde_json::from_value(saved).unwrap();
+            assert_eq!(read.temp_scale, scale);
+        }
+        let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
+        assert_eq!(old.temp_scale, KelvinScale::Lightroom, "a settings file from before the choice existed");
+        for bad in [serde_json::json!("kelvin"), serde_json::json!(3), serde_json::Value::Null] {
+            let newer: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": true, "tempScale": bad})).unwrap();
+            assert_eq!(newer.temp_scale, KelvinScale::Lightroom, "{bad}");
+            assert!(newer.film_names, "the rest of the settings are still read");
+        }
+    }
+
+    /// The update check at start is on until it is turned off, and is saved with the app's
+    /// settings (`--no-update-check` overrides it for one run, in `main`).
+    #[test]
+    fn the_update_check_at_start_is_saved_with_the_settings() {
+        assert!(AppSettings::default().check_for_updates_at_start);
+        let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
+        assert!(old.check_for_updates_at_start, "a settings file from before the choice existed keeps the check");
+        let settings = AppSettings { check_for_updates_at_start: false, ..AppSettings::default() };
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["checkForUpdatesAtStart"], false);
+        let read: AppSettings = serde_json::from_value(saved).unwrap();
+        assert!(!read.check_for_updates_at_start);
     }
 }

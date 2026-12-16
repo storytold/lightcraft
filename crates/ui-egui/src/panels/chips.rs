@@ -37,11 +37,15 @@ fn label_names(filter: &lightcraft_catalog::Filter, catalog: &lightcraft_catalog
     use crate::i18n::tr;
     let shown = filter.labels_shown().unwrap_or_default();
     let name = |label: &lightcraft_catalog::ColorLabel| crate::i18n::color_label(catalog, *label);
-    let or = |labels: &[lightcraft_catalog::ColorLabel]| labels.iter().map(name).collect::<Vec<_>>().join(&format!(" {} ", tr("or")));
-    if !shown.is_empty() {
-        return or(&shown);
+    // the colours, then "No label" when the photos without one pass too
+    let or = |labels: &[lightcraft_catalog::ColorLabel], none: bool| {
+        labels.iter().map(name).chain(none.then(|| tr("No label").to_string())).collect::<Vec<_>>().join(&format!(" {} ", tr("or")))
+    };
+    if !shown.is_empty() || filter.unlabeled_shown() {
+        return or(&shown, filter.unlabeled_shown());
     }
-    let plural = if filter.labels.len() > 1 { format!("({})", or(&filter.labels)) } else { or(&filter.labels) };
+    let n = filter.labels.len() + usize::from(filter.unlabeled);
+    let plural = if n > 1 { format!("({})", or(&filter.labels, filter.unlabeled)) } else { or(&filter.labels, filter.unlabeled) };
     format!("{} {} {plural}", filter.label.as_ref().map(name).unwrap_or_default(), tr("and"))
 }
 
@@ -168,7 +172,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
     let hidden = &chips[shown..];
     if !hidden.is_empty() {
         let more_label = crate::i18n::tr_format!("+{} more", hidden.len());
-        let more = crate::widgets::text_button(&mut child, "chipsMore", &more_label, false);
+        let more = crate::widgets::text_button_outlined(&mut child, "chipsMore", &more_label, false);
         // The framework menu the button opens by its own activation (pointer, long press, keyboard); a pick closes it.
         if !child.is_sizing_pass() && !craft::ui::runtime::measure::active(child.ctx()) {
             use craft::ui::contract::{ShowContainer as _, Trigger};
@@ -176,7 +180,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
             Menu::new(more_label.clone()).id_salt("lc-chips-more").opened_by(&more.response, Trigger::Click).show(&mut child, |ui, _| {
                 for (i, c) in hidden.iter().enumerate() {
                     let label = display_label(c, &app.session.filter, &app.session.catalog).replace('&', "&&");
-                    let item = MenuItem::new(format!("{label}  ✕"))
+                    let item = MenuItem::new(format!("{label}  ×"))
                         .id_salt(("lc-chips-more-item", i))
                         .tooltip(crate::i18n::tr("Remove this filter").to_owned())
                         .show(ui);
@@ -190,7 +194,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
             });
         }
     }
-    if crate::widgets::text_button(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
+    if crate::widgets::text_button_quiet(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
         app.ui.search.clear();
         let _ = app.run("library.clearFilter", json!({}));
     }

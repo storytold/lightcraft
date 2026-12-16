@@ -46,6 +46,29 @@ fn live_hdr_histogram(live: Option<&(PhotoId, u64, Histogram)>, id: PhotoId, dra
     live.filter(|l| dragging && l.0 == id).map(|l| l.2.clone())
 }
 
+/// Right-click menu of the histogram: one checkable row per scope, shown or hidden under the histogram. Each choice
+/// goes through the scope's toggling command and says what it did, as the menu closes away from the keyboard focus.
+fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::MenuItem;
+
+    for row in &crate::panels::scopes::SCOPES {
+        let on = crate::panels::scopes::shown(&app.ui, row.scope);
+        let shown = MenuItem::new(crate::i18n::tr(row.label).to_owned()).id_salt(("histogram-scope-menu", row.widget)).entry_checked(on).show(ui);
+        // SDK measurement renders these rows too: it may neither publish invisible automation targets nor
+        // dispatch a command.
+        if !crate::panels::detail::host::live(ui) {
+            continue;
+        }
+        crate::widgets::register_response(row.widget, shown.response.rect, &shown.response);
+        if shown.ran {
+            let _ = app.run(row.command, json!({}));
+            let now = crate::panels::scopes::shown(&app.ui, row.scope);
+            app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
+        }
+    }
+}
+
 /// The histogram, its clipping buttons and the EXIF strip, drawn above the Edit panel's scrolling sliders
 /// ([`crate::panels::right::show`]).
 pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
@@ -89,10 +112,16 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     let resp = target.as_ref().map_or_else(|| ui.response(), |target| target.response.clone());
     if let Some(target) = &target {
         crate::widgets::register_response("histogram", r, &target.response);
+        // the framework's context menu (secondary click, Menu key, Shift+F10) names the scopes; it adds no popup
+        // marker to its opener, so the node says how to reach it
+        ui.ctx().accesskit_node_builder(target.response.id, |node| {
+            node.set_description(crate::i18n::tr("Shift+F10 or the context-menu key opens the scope menu").to_string());
+        });
+        crate::panels::detail::host::context_menu(ui, &target.response, crate::i18n::tr("Histogram"), |ui| scope_menu(app, ui));
     }
     // an owned painter: the clipping buttons below borrow the Ui mutably
     let p = &ui.painter().clone();
-    p.rect_filled(r, 0.0, t.button);
+    p.rect_filled(r, 0.0, t.field);
     let plot = Rect::from_min_max(r.min + vec2(0.0, 6.0), pos2(r.right(), r.bottom() - 26.0 - legend));
     // Lightroom Classic's tonal zones (Blacks / Shadows / Exposure / Highlights / Whites across the
     // plot): a drag over one moves its control (the band and the readout show which and how far), a
@@ -161,7 +190,8 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         }
         flow.paint_curve(p, plot, &h);
     }
-    let mut clicked = live && resp.clicked();
+    // a right click opens the scope menu and leaves the clipping warnings alone
+    let mut clicked = live && resp.clicked() && !resp.secondary_clicked();
     // both buttons keep clear of the panel's right edge, where its floating scroll bar widens when
     // hovered beside the sliders, the left one too so they stay symmetric (#1640)
     let [shadow_rect, highlight_rect] = crate::panels::histogram::clipping_rects(ui, plot);
@@ -392,7 +422,7 @@ fn proof_options(ui: &mut egui::Ui, intent: &mut lightcraft_engine::proof::Proof
 mod soft_proof_wave155_tests;
 
 /// The tile and chevron colours of a clipping button, from the theme's own raised fills: the tile
-/// sits one step above the plot's backdrop (`button`) and the chevron (bright when clipping shows, dim otherwise) stands 3:1 on it in every
+/// sits one step above the plot's backdrop (`field`, the sunken surface) and the chevron (bright when clipping shows, dim otherwise) stands 3:1 on it in every
 /// state and theme.
 fn clip_button_colors(t: &Tokens, active: bool, hovered: bool, clipped: bool) -> (Color32, Color32) {
     let tile = if active || hovered { t.pressed } else { t.hover };
@@ -419,8 +449,8 @@ mod tests {
             }
             // the idle tile is the theme's own raised fill, not a fixed gray, and a quiet one next to the plot's backdrop
             let (idle, _) = clip_button_colors(&t, false, false, false);
-            assert_ne!(idle, t.button, "{kind:?}: the tile vanishes into the histogram's backdrop");
-            assert!(crate::widgets::button::contrast(idle, t.button) < 3.0, "{kind:?}: the tile is a heavy block, not a quiet raised fill");
+            assert_ne!(idle, t.field, "{kind:?}: the tile vanishes into the histogram's backdrop");
+            assert!(crate::widgets::button::contrast(idle, t.field) < 3.0, "{kind:?}: the tile is a heavy block, not a quiet raised fill");
         }
     }
 

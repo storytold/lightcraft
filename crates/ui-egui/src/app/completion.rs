@@ -146,8 +146,10 @@ mod tests {
     fn marker(app: &mut LightcraftApp, name: &str) {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(20.0, 20.0));
         app.next_widgets = vec![(name.into(), rect)];
-        app.next_widget_hits =
-            vec![(name.into(), crate::widgets::WidgetHit { id: egui::Id::unique(name), layer_id: egui::LayerId::background(), interact_rect: rect })];
+        app.next_widget_hits = vec![(
+            name.into(),
+            crate::widgets::WidgetHit { id: egui::Id::unique(name), layer_id: egui::LayerId::background(), interact_rect: rect, enabled: true },
+        )];
     }
     #[test]
     fn genuine_input_is_visible_before_late_discard_and_empty_retry_never_replays_it() {

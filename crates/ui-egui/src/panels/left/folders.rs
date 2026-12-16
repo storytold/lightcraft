@@ -271,13 +271,19 @@ pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &s
         params["ids"] = json!(ids);
     }
     let r = app.run("photo.moveToFolder", params)?;
+    keep_selection_visible(app);
+    Ok(r["moved"].as_u64().unwrap_or(0))
+}
+
+/// After a move: the photos no longer in the view leave the selection, and the active photo
+/// with them.
+pub(crate) fn keep_selection_visible(app: &mut LightcraftApp) {
     let visible: std::collections::HashSet<lightcraft_catalog::PhotoId> = app.session.visible_cloned().into_iter().collect();
     let sel = &mut app.session.selection;
     sel.ids.retain(|id| visible.contains(id));
     if sel.active.is_some_and(|a| !visible.contains(&a)) {
         sel.active = sel.ids.first().copied();
     }
-    Ok(r["moved"].as_u64().unwrap_or(0))
 }
 
 /// What a move of `n` photos into the folder `name` says: how many moved and that Undo moves them
@@ -482,12 +488,11 @@ fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &Folde
     }
 }
 
-/// Show in Finder / Explorer, where the host can.
+/// Show in Finder / Explorer, where the host can. On Linux the reveal runs on a worker thread
+/// (`menus::reveal_path`), so a slow D-Bus call or opener never holds the window, and its error
+/// is toasted; elsewhere it runs in place and its error is dropped, as before.
 pub(super) fn reveal_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
-    if app.services.reveal.is_some()
-        && entry("folder", crate::i18n::tr(crate::menus::reveal_label())).show(ui)
-        && let Some(f) = app.services.reveal.as_mut()
-    {
-        let _ = f(path);
+    if app.services.reveal.is_some() && entry("folder", crate::i18n::tr(crate::menus::reveal_label())).widget("folder:showInFileManager").show(ui) {
+        let _ = crate::menus::reveal_path(app, path);
     }
 }

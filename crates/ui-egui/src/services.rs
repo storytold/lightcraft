@@ -2,6 +2,9 @@ use super::{Session, Value, pick};
 
 pub type PickFiles = Box<dyn FnMut() -> Vec<String>>;
 
+/// Start the clipboard write on the button gesture and report its outcome to the dialog.
+pub type CopyFilePaths = Box<dyn Fn(&[String], Box<dyn FnOnce(bool)>)>;
+
 /// A save dialog: suggested file name → chosen path (`None` = cancelled).
 pub type SaveFile = Box<dyn FnMut(&str) -> Option<String>>;
 
@@ -15,8 +18,26 @@ pub type PngEncode = Box<dyn Fn(&lightcraft_raster::Rgba8) -> Vec<u8>>;
 /// A folder chooser (`None` = cancelled).
 pub type PickFolder = Box<dyn FnMut() -> Option<String>>;
 
-/// Reveal a file in the system file manager (Finder / Explorer / the folder on Linux).
+/// Reveal one path in the system file manager, on the calling thread: Finder (`open -R`) and
+/// Explorer select a file or folder in its parent; on Linux a file is selected through the
+/// file manager's `FileManager1` service, or its folder opens, and a folder opens itself.
 pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
+
+/// What a [`RevealManyFn`] could show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Revealed {
+    /// Every path is shown: selected in the file manager, or in the one folder that opened.
+    All,
+    /// The file manager could not select the files, so only `folder` opened: `missed` of the
+    /// paths are in other folders and are not shown.
+    OneFolder { folder: String, missed: usize },
+}
+
+/// Reveal several paths at once (Linux `FileManager1.ShowItems` selects them in one window).
+/// Runs on a worker thread (the D-Bus call and a fallback opener can each take seconds), so it
+/// is thread-safe; the UI shows its error, or the paths it could not show, as a toast. None
+/// where the host only reveals one path via [`Services::reveal`].
+pub type RevealManyFn = std::sync::Arc<dyn Fn(&[String]) -> Result<Revealed, String> + Send + Sync>;
 
 /// Open a URL in the user's browser.
 pub type OpenUrlFn = Box<dyn FnMut(&str) -> Result<(), String>>;
@@ -98,6 +119,8 @@ pub struct Services {
     pub pick_print_templates: Option<PickFiles>,
     /// Save dialog for an exported print template (`.lcprint`).
     pub save_print_template: Option<SaveFile>,
+    /// Browser clipboard access can be denied. The host reports the outcome and offers a file via `write`.
+    pub copy_file_paths: Option<CopyFilePaths>,
     pub write: Option<WriteFn>,
     /// Create-new writer (never replaces an existing path), for screenshots of destinations that
     /// did not exist when the request was admitted. Required for such captures: falling back to
@@ -109,6 +132,9 @@ pub struct Services {
     pub png: Option<PngEncode>,
     /// Show a file in the system file manager (desktop only).
     pub reveal: Option<RevealFn>,
+    /// Show several paths at once, on a worker thread (desktop only, Linux). Where it is set,
+    /// Show in File Manager, Open Log Folder and the sidebar's folder reveal use it, not `reveal`.
+    pub reveal_many: Option<RevealManyFn>,
     /// The host's current log file (`<settings>/logs/lightcraft.log`), which Help ▸ Open Log
     /// Folder reveals (#260). None where no log is kept: the web, `--memory`, `LIGHTCRAFT_NO_PREFS`.
     pub log_file: Option<String>,
