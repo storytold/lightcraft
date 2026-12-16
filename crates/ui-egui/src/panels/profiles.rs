@@ -15,10 +15,54 @@ use crate::theme::Tokens;
 use crate::widgets::{divider, icon_button, one_line};
 use crate::{HoverPreview, LightcraftApp};
 
-/// Long edge of the variant thumbnails (px).
-const THUMB_EDGE: usize = 256;
 /// Thumbnail columns.
 const COLUMNS: usize = 2;
+
+/// Texture long edge (px) for a `cw` × `th`-point cell at `ppp`, for the photo's **shown** size
+/// `w` × `h` (`Photo::shown_size`: orientation and crop applied, as `variant_job` renders), snapped
+/// to the engine thumb buckets (`media::source::THUMB_SIZES`) so a window resize does not re-key
+/// every variant. Capped at the engine's Thumb max (512).
+///
+/// `variant_job` fits the photo into `edge`×`edge` with `apply_crop: true`, and `cover_uv` fills
+/// the (always landscape) cell, so both cover axes matter: a portrait's texture width is
+/// `edge * (w/h)` and must still cover `cw * ppp`, and a landscape's height must cover `th * ppp`.
+fn thumb_edge(cw: f32, th: f32, ppp: f32, w: f64, h: f64) -> usize {
+    let (w, h) = (w.max(1.0) as f32, h.max(1.0) as f32);
+    let need = (cw * ppp * (h / w).max(1.0)).max(th * ppp * (w / h).max(1.0)).ceil().max(16.0);
+    lightcraft_engine::media::thumb_bucket(need as usize)
+}
+
+/// What keeps a profile cell built while it is out of view (keyboard focus), from one pass to the
+/// next — the Keyword List's pattern: a control that isn't built loses its focus.
+#[derive(Clone, Default)]
+pub(crate) struct Held {
+    /// `(tag, profile id)` of the cell whose tile or star had focus last pass.
+    focus: Option<(String, String)>,
+    /// Kept one extra pass so Tab off the cell still finds it built.
+    keep: Option<(String, String)>,
+}
+
+impl Held {
+    fn key() -> egui::Id {
+        egui::Id::unique("profile-browser-held")
+    }
+
+    /// Test-only: record keyboard focus on a cell so virtualization must keep it built.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(ctx: &egui::Context, tag: &str, p_id: &str) {
+        let mut h = Self::get(ctx);
+        h.focus = Some((tag.to_string(), p_id.to_string()));
+        h.put(ctx);
+    }
+
+    fn get(ctx: &egui::Context) -> Held {
+        ctx.data(|d| d.get_temp(Self::key())).unwrap_or_default()
+    }
+
+    fn put(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::key(), self));
+    }
+}
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     show_with_thumbnail(app, ui, id, paint_thumbnail);
@@ -28,7 +72,7 @@ fn show_with_thumbnail(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
     id: PhotoId,
-    thumbnail: impl Fn(&mut LightcraftApp, &egui::Painter, PhotoId, &DevelopSettings, Rect),
+    thumbnail: impl Fn(&mut LightcraftApp, &egui::Painter, PhotoId, &DevelopSettings, Rect, usize),
 ) {
     let t = Tokens::get(ui.ctx());
     let d = (*app.session.develop_of(id).unwrap_or_default()).clone();
@@ -83,6 +127,13 @@ fn show_with_thumbnail(
         let profiles = imported.iter().filter(|p| &p.2 == g).cloned().collect();
         sections.push((g.as_str(), "", true, profiles));
     }
+    // Only the cells in view are laid out and given thumbnails: a film pack of a few hundred
+    // imported LUTs would otherwise build and hash a variant job for every profile every frame.
+    let visible = ui.clip_rect().expand(48.0);
+    let ppp = ui.ctx().pixels_per_point();
+    let held = Held::get(ui.ctx());
+    let mut next_held = Held::default();
+    let mut shown = 0usize;
     for (title, tag, imported, list) in sections {
         if !profile_group_header(ui, title, imported, list.len()) {
             continue;
@@ -90,15 +141,61 @@ fn show_with_thumbnail(
         let gap = 8.0;
         let cw = ((ui.available_width() - 44.0 - gap * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).max(40.0);
         let th = (cw * 0.75).round();
-        for row in list.chunks(COLUMNS) {
-            let (rr, _) = ui.allocate_exact_size(vec2(ui.available_width(), th + 30.0), Sense::hover());
+        // Shown size (oriented + cropped), the geometry `variant_job` renders — raw catalog w/h
+        // would pick the wrong bucket for a rotated or cropped photo.
+        let (pw, ph) = app.session.catalog.photo(id).map(|p| p.shown_size()).unwrap_or((1.0, 1.0));
+        let edge = thumb_edge(cw, th, ppp, pw, ph);
+        let row_h = th + 30.0;
+        let nrows = list.len().div_ceil(COLUMNS);
+        let top = ui.cursor().top();
+        let (first, end) = crate::widgets::visible_rows(top, row_h, nrows, visible);
+        // A cell out of view is built still while it has keyboard focus (with the rows either side,
+        // where Tab and Shift+Tab go next): a control that isn't built loses its focus.
+        let mut built: std::collections::BTreeSet<usize> = (first..end).collect();
+        for focus in [held.focus.as_ref(), held.keep.as_ref()].into_iter().flatten() {
+            if focus.0 == tag
+                && let Some(i) = list.iter().position(|(pid, _, _)| pid == &focus.1)
+            {
+                let row_i = i / COLUMNS;
+                built.extend(row_i.saturating_sub(1)..=row_i.saturating_add(1).min(nrows.saturating_sub(1)));
+            }
+        }
+        let mut after = 0usize;
+        for &row_i in &built {
+            if row_i >= nrows {
+                continue;
+            }
+            if row_i > after {
+                ui.allocate_space(vec2(ui.available_width(), (row_i - after) as f32 * row_h));
+            }
+            let start = row_i * COLUMNS;
+            let row = &list[start..list.len().min(start + COLUMNS)];
+            let (rr, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
             for (i, p) in row.iter().enumerate() {
                 let cell = Rect::from_min_size(pos2(rr.left() + 22.0 + i as f32 * (cw + gap), rr.top()), vec2(cw, th + 24.0));
-                cell_ui(app, ui, &d, id, tag, p, cell, th, &thumbnail);
+                let mut held_next = std::mem::take(&mut next_held);
+                cell_ui(app, ui, &d, id, tag, p, cell, th, edge, &thumbnail, &mut held_next);
+                next_held = held_next;
+                shown += 1;
             }
+            after = row_i + 1;
+        }
+        // the rows left out keep their room, so the panel scrolls as far as before
+        if after < nrows {
+            ui.allocate_space(vec2(ui.available_width(), (nrows - after) as f32 * row_h));
         }
         ui.add_space(6.0);
     }
+    // Keep the last focused cell built until another cell claims keyboard focus: Tab from tile
+    // to star (or a scroll that leaves the band) must not drop the stop or its a11y node.
+    if next_held.focus.is_none() {
+        next_held.focus = held.focus.clone().or_else(|| held.keep.clone());
+    }
+    next_held.keep = held.focus.clone().or_else(|| held.keep.clone());
+    next_held.put(ui.ctx());
+    // A screenful of profile tiles must stay in the texture cache; without this the LRU past
+    // VARIANT_TEXTURES evicts and re-requests the same cells every frame.
+    app.renderer.want_variants(shown);
     ui.add_space(30.0);
     let last_hover_id = egui::Id::unique("last-profile-hover");
     let pointer_in_profiles = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.max_rect().contains(pos));
@@ -182,7 +279,7 @@ mod group_header {
             Self {
                 common: Common::new(),
                 open,
-                focus: t.accent,
+                focus: t.focus,
                 label: ui.painter().layout_no_wrap(label.to_string(), t.semibold(13.0), t.text_label),
                 count: ui.painter().layout_no_wrap(count.to_string(), t.font(12.0), t.text_dim),
                 ink: t.text_label,
@@ -261,8 +358,8 @@ fn with_profile_id(d: &DevelopSettings, profile_id: &str) -> DevelopSettings {
     s
 }
 
-fn paint_thumbnail(app: &mut LightcraftApp, painter: &egui::Painter, id: PhotoId, s: &DevelopSettings, thumb: Rect) {
-    if let Some(job) = app.session.variant_job(id, s, THUMB_EDGE)
+fn paint_thumbnail(app: &mut LightcraftApp, painter: &egui::Painter, id: PhotoId, s: &DevelopSettings, thumb: Rect, edge: usize) {
+    if let Some(job) = app.session.variant_job(id, s, edge)
         && let Some(tex) = app.renderer.variant(job)
     {
         painter.image(tex.id(), thumb, cover_uv(thumb, tex.size), Color32::WHITE);
@@ -279,7 +376,9 @@ fn cell_ui(
     p: &(String, String, String),
     cell: Rect,
     th: f32,
-    thumbnail: &impl Fn(&mut LightcraftApp, &egui::Painter, PhotoId, &DevelopSettings, Rect),
+    edge: usize,
+    thumbnail: &impl Fn(&mut LightcraftApp, &egui::Painter, PhotoId, &DevelopSettings, Rect, usize),
+    held: &mut Held,
 ) {
     let (p_id, p_name, p_group) = (p.0.as_str(), p.1.as_str(), p.2.as_str());
     let t = Tokens::get(ui.ctx());
@@ -294,10 +393,17 @@ fn cell_ui(
     let hovered = controls.tile.hovered() || controls.star.hovered();
     let over_star = controls.star.hovered();
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    if real && (controls.tile.has_focus() || controls.star.has_focus()) {
+        held.focus = Some((tag.to_string(), p_id.to_string()));
+    }
     let s = with_profile_id(d, p_id);
     let painter = ui.painter();
     painter.rect_filled(thumb, 3.0, t.canvas);
-    thumbnail(app, painter, id, &s, thumb);
+    // A sizing or measuring pass only needs the layout; queueing a variant job would still
+    // hash the settings and touch the texture LRU.
+    if real {
+        thumbnail(app, painter, id, &s, thumb, edge);
+    }
     if applied {
         painter.rect_stroke(thumb.expand(1.0), 4.0, Stroke::new(2.0, t.pick), egui::StrokeKind::Outside);
     } else if hovered {
@@ -429,11 +535,11 @@ mod cell_action {
         #[common]
         common: Common,
         #[style_key]
-        accent: Color32,
+        focus: Color32,
     }
     impl ProfileCellAction {
         pub(super) fn new(ui: &egui::Ui) -> Self {
-            Self { common: Common::new(), accent: crate::theme::Tokens::get(ui.ctx()).accent }
+            Self { common: Common::new(), focus: crate::theme::Tokens::get(ui.ctx()).focus }
         }
     }
     pub(super) struct ActionOutput {
@@ -453,7 +559,7 @@ mod cell_action {
         type Style = ActionStyle;
         type Output = ActionOutput;
         fn style(_: &StyleCx<'_>, key: ProfileCellActionStyleKey) -> ActionStyle {
-            ActionStyle { metrics: Metrics::new(), focus: FocusLook::new(Stroke::new(2.0, key.accent), -2.0) }
+            ActionStyle { metrics: Metrics::new(), focus: FocusLook::new(Stroke::new(2.0, key.focus), -2.0) }
         }
         fn sense(&self) -> Sense {
             Sense::CLICK | Sense::FOCUS
@@ -468,3 +574,33 @@ mod cell_action {
 #[cfg(test)]
 #[path = "profile_tile_favorite_tests.rs"]
 mod profile_tile_favorite_tests;
+
+#[cfg(test)]
+mod thumb_edge_tests {
+    use super::thumb_edge;
+
+    /// Snapped to the engine buckets: a resize reuses the same cache key until the next bucket.
+    #[test]
+    fn thumb_edge_snaps_to_engine_buckets() {
+        // Inputs are the photo's shown size (`Photo::shown_size`), not raw catalog w/h.
+        // 109 × 82 pt cell; square photo at 1× → 128
+        assert_eq!(thumb_edge(109.0, 82.0, 1.0, 1000.0, 1000.0), 128);
+        // square at 2× needs ~218 px → 256
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 1000.0, 1000.0), 256);
+        // 3:2 landscape at 2×: height cover needs ~1.125 × 218 → 256
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 3000.0, 2000.0), 256);
+        // 2:3 portrait at 2×: width cover needs 1.5 × 218 = 327 → 384
+        // (a 3000×2000 source rotated upright is shown as this)
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 2000.0, 3000.0), 384);
+        // 234 pt cell at 2× landscape: 1.125 × 468 ≈ 527 → 512 (engine Thumb max)
+        assert_eq!(thumb_edge(234.0, 176.0, 2.0, 3000.0, 2000.0), 512);
+        // never below the first bucket
+        assert_eq!(thumb_edge(40.0, 30.0, 1.0, 1000.0, 1000.0), 128);
+        // huge ppp still caps at 512
+        assert_eq!(thumb_edge(520.0, 390.0, 4.0, 2000.0, 3000.0), 512);
+        // a crop that changes the shown aspect: 4:3 landscape still covers the height at 256
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 2000.0, 1500.0), 256);
+        // a tighter portrait crop covers the width at 384, not the source's 256
+        assert_eq!(thumb_edge(109.0, 82.0, 2.0, 1500.0, 2000.0), 384);
+    }
+}
