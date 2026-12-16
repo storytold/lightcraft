@@ -29,6 +29,11 @@ use crate::widgets::register;
 pub const HEIGHT: f32 = 40.0;
 /// Bar width (points) below which the controls take two rows.
 const WIDE: f32 = 1240.0;
+/// The width (points) below which the bar takes two rows while it shows film pickers: what its controls need without
+/// them, plus [`FILM_PICKER`] for each (the one-row bar is wider than [`WIDE`] says once the pickers are on it).
+const WIDE_FILM: f32 = 1480.0;
+/// What each film picker adds to the width the one-row bar needs.
+const FILM_PICKER: f32 = 120.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -299,10 +304,22 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
     }
 }
 
+/// How many film pickers the bar shows: those whose field the library holds a value of, or the filter is set on.
+fn film_pickers_shown(app: &mut LightcraftApp) -> usize {
+    let values = app.caches.filter_values(&app.session.catalog);
+    let f = &app.session.filter;
+    [(&values.film_stocks, &f.film_stock), (&values.film_cameras, &f.film_camera), (&values.film_lenses, &f.film_lens)]
+        .into_iter()
+        .filter(|(values, current)| !values.is_empty() || current.is_some())
+        .count()
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // one row when there is room, else the metadata pickers and actions go to a second row
-    let two_rows = ui.available_width() < WIDE;
+    let film_pickers = film_pickers_shown(app);
+    let one_row_from = if film_pickers == 0 { WIDE } else { WIDE_FILM + film_pickers as f32 * FILM_PICKER };
+    let two_rows = ui.available_width() < one_row_from;
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), if two_rows { 2.0 * HEIGHT - 8.0 } else { HEIGHT }), Sense::hover());
     ui.painter().rect_filled(bar, 0.0, t.chrome);
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.divider));

@@ -50,8 +50,8 @@
 //! no header of its own, and is appended to under a snapshot of this build's format. (Except
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
-//! except the ops that carry source facts, which an older build cannot replay: those are refused
-//! until a snapshot of this build's format is written.)
+//! except the ops that carry source facts or film fields, which an older build cannot replay:
+//! those are refused until a snapshot of the format that records them is written.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -75,7 +75,7 @@
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
-//! | 20 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
+//! | 20 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens`, `Filter.film_stock`, `Filter.film_camera`, `Filter.film_lens` (smart albums) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -852,8 +852,8 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Appends are not refused meanwhile, except the ops that carry source facts
-            // ([`Journal::needs_snapshot_for`]; they wait for a snapshot): refusing every append would
+            // again). Appends are not refused meanwhile, except the ops that carry source facts or film
+            // fields ([`Journal::needs_snapshot_for`]; they wait for a snapshot): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.

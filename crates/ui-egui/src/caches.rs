@@ -74,6 +74,9 @@ const READS_META: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRE
 const READS_KEYWORDS: lightcraft_catalog::Aspects =
     lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::KEYWORDS).with(lightcraft_catalog::Aspects::KEYWORD_LIST);
 
+/// The filter values: the photos' camera, lens, film notes and keywords, and the keyword list.
+const READS_FILTER_VALUES: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::KEYWORD_LIST);
+
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
 const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
@@ -272,29 +275,36 @@ impl Caches {
     }
     /// Cameras, lenses, keywords and film notes in the library (filter bar pickers, Info panel menus).
     pub fn filter_values(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<FilterValues> {
-        match &self.filter_values {
-            Some((r, v)) if *r == cat.revision => v.clone(),
-            _ => {
-                let distinct = |mut v: Vec<String>| {
-                    v.retain(|s| !s.trim().is_empty());
-                    // by lowercase, then exact spelling: case variants stay together and exact duplicates are adjacent for dedup
-                    v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
-                    v.dedup();
-                    v
-                };
-                let lib = || cat.photos().filter(|p| p.in_library());
-                let v = std::sync::Arc::new(FilterValues {
-                    cameras: distinct(lib().map(|p| p.meta.camera.clone()).collect()),
-                    lenses: distinct(lib().map(|p| p.meta.lens.clone()).collect()),
-                    keywords: cat.keywords().into_iter().map(|(k, _)| k).collect(),
-                    film_stocks: distinct(lib().map(|p| p.meta.film_stock.clone()).collect()),
-                    film_cameras: distinct(lib().map(|p| p.meta.film_camera.clone()).collect()),
-                    film_lenses: distinct(lib().map(|p| p.meta.film_lens.clone()).collect()),
-                });
-                self.filter_values = Some((cat.revision, v.clone()));
-                v
+        let kept = self.filter_values.take().filter(|(r, _)| still_right(cat, *r, READS_FILTER_VALUES)).map(|(_, v)| v);
+        let v = kept.unwrap_or_else(|| {
+            use std::collections::HashSet;
+            // one pass over the library; the distinct spellings are few, so only they are sorted
+            let mut sets: [HashSet<&str>; 5] = Default::default();
+            for p in cat.photos().filter(|p| p.in_library()) {
+                let m = &p.meta;
+                for (set, s) in sets.iter_mut().zip([&m.camera, &m.lens, &m.film_stock, &m.film_camera, &m.film_lens]) {
+                    if !s.trim().is_empty() {
+                        set.insert(s.as_str());
+                    }
+                }
             }
-        }
+            let sorted = |set: &HashSet<&str>| {
+                let mut v: Vec<String> = set.iter().map(|s| s.to_string()).collect();
+                // by lowercase, then exact spelling: case variants stay together
+                v.sort_by_cached_key(|s| (s.to_lowercase(), s.clone()));
+                v
+            };
+            std::sync::Arc::new(FilterValues {
+                cameras: sorted(&sets[0]),
+                lenses: sorted(&sets[1]),
+                keywords: cat.keywords().into_iter().map(|(k, _)| k).collect(),
+                film_stocks: sorted(&sets[2]),
+                film_cameras: sorted(&sets[3]),
+                film_lenses: sorted(&sets[4]),
+            })
+        });
+        self.filter_values = Some((cat.revision, v.clone()));
+        v
     }
     /// What the Add keyword box offers for `typed` (see [`panels::keywording::offers`]). Kept apart
     /// from [`Self::suggestions`]: both are asked for on every frame of typing, and each looks
