@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use lightcraft_catalog::PhotoId;
+use lightcraft_develop::presets::PresetFallbacks;
 use lightcraft_develop::{DevelopSettings, Preset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -249,7 +250,16 @@ impl Session {
     /// settings the preset does not name keep the photo's values (issue #2159). The `preset.apply`
     /// command, the hover previews and the thumbnails share this, white balance preparation
     /// included ([`apply_preset_to_photo`]).
+    ///
+    /// Quiet: the panel calls this for every visible row on every frame, so a preset that falls back
+    /// is reported by the `preset.apply` command only ([`Session::preset_composed_reporting`]).
     pub fn preset_composed(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
+        self.preset_composed_reporting(id, preset, amount).map(|(next, _)| next)
+    }
+
+    /// [`Session::preset_composed`], also telling what fell back to the photo's own settings, for the
+    /// explicit apply to report once.
+    pub fn preset_composed_reporting(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<(DevelopSettings, PresetFallbacks)> {
         let current = self.develop_of(id)?;
         let photo = self.catalog.photo(id)?;
         // The original is read only below 100 %: the panel asks for every visible row at 100 % on
@@ -258,7 +268,7 @@ impl Session {
         // the photo's source is read only for a preset that needs it (one white balance number):
         // the panel asks for every visible row on every frame
         let info = if crate::cmd::wb_partial_names_one_field(&preset.settings) { self.source_info(id) } else { Default::default() };
-        Some(apply_preset_to_photo(preset, &current, original.as_ref(), amount, &info))
+        Some(apply_preset_to_photo_reporting(preset, &current, original.as_ref(), amount, &info))
     }
 
     /// Add imported presets. Identical presets (same name, group and settings) already present are
@@ -721,18 +731,30 @@ pub fn apply_preset_to_photo(
     amount: f64,
     info: &lightcraft_pipeline::SourceInfo,
 ) -> DevelopSettings {
+    apply_preset_to_photo_reporting(preset, current, original, amount, info).0
+}
+
+/// [`apply_preset_to_photo`], also telling what fell back ([`Preset::apply_on_reporting`]). Logs
+/// nothing: the caller that applies on purpose reports it once.
+pub fn apply_preset_to_photo_reporting(
+    preset: &Preset,
+    current: &DevelopSettings,
+    original: Option<&DevelopSettings>,
+    amount: f64,
+    info: &lightcraft_pipeline::SourceInfo,
+) -> (DevelopSettings, PresetFallbacks) {
     if amount.is_nan() || (amount <= 0.0 && original.is_none()) {
-        return current.clone();
+        return (current.clone(), PresetFallbacks::default());
     }
     let prepared = crate::cmd::prepare_photo_for_wb_partial(current, &preset.settings, info);
     let on_kelvin_scale = prepared.is_some() && info.raw && !info.relative_wb;
     let base = prepared.as_ref().unwrap_or(current);
     let prepared_original = original.map(|o| crate::cmd::prepare_photo_for_wb_partial(o, &preset.settings, info).unwrap_or_else(|| o.clone()));
-    let mut next = preset.apply_on(base, prepared_original.as_ref().unwrap_or(base), amount);
+    let (mut next, fallbacks) = preset.apply_on_reporting(base, prepared_original.as_ref().unwrap_or(base), amount);
     if on_kelvin_scale {
         lightcraft_pipeline::local::normalize_wb(&mut next, info);
     }
-    next
+    (next, fallbacks)
 }
 
 #[cfg(test)]
@@ -887,6 +909,69 @@ mod tests {
 
     /// A manual edit to a setting a preset does not name survives it, though the preset styles
     /// the same group (Bright & Airy names exposure, contrast, highlights, shadows and whites).
+    /// The records logged on this thread while `f` runs (the engine's tests run on many threads).
+    fn logged_during(f: impl FnOnce()) -> Vec<String> {
+        use std::cell::RefCell;
+        thread_local! { static LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; }
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, r: &log::Record) {
+                LINES.with(|l| {
+                    if let Some(v) = l.borrow_mut().as_mut() {
+                        v.push(r.args().to_string());
+                    }
+                });
+            }
+            fn flush(&self) {}
+        }
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&Capture).expect("no other logger in the engine's tests");
+            log::set_max_level(log::LevelFilter::Debug);
+        });
+        LINES.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        f();
+        LINES.with(|l| l.borrow_mut().take()).unwrap_or_default()
+    }
+
+    /// A preset whose settings do not merge and whose mask does not parse (hand-written for this
+    /// test): previewing it on every frame logs nothing, and an explicit apply reports each category
+    /// once, without the preset's values or name, and keeps the photo's settings.
+    #[test]
+    fn a_failing_preset_is_reported_once_by_apply_and_never_by_previews() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let preset = Preset {
+            id: "user.fallback".into(),
+            name: "Fallback Fixture".into(),
+            group: "User Presets".into(),
+            settings: json!({"light": {"exposure": "very bright"}, "masks": [{"name": 7}]}),
+            favorite: false,
+            builtin: false,
+        };
+        s.presets.push(preset.clone());
+        let before = s.develop_of(id).unwrap();
+        let previews = logged_during(|| {
+            for _frame in 0..5 {
+                assert_eq!(s.preset_composed(id, &preset, 1.0).as_ref(), Some(&*before), "the preview falls back to the photo's settings");
+            }
+        });
+        assert!(previews.is_empty(), "previews logged: {previews:?}");
+        let applied = logged_during(|| {
+            let _ = s.execute("preset.apply", &json!({"id": "user.fallback", "ids": [id.0]}));
+        });
+        assert_eq!(s.develop_of(id).unwrap(), before, "the apply keeps the photo's settings");
+        let reports: Vec<&String> = applied.iter().filter(|l| l.starts_with("preset.apply:")).collect();
+        assert_eq!(reports.iter().filter(|l| l.contains("did not merge")).count(), 1, "{applied:?}");
+        assert_eq!(reports.iter().filter(|l| l.contains("did not parse")).count(), 1, "{applied:?}");
+        for l in reports {
+            assert!(!l.contains("very bright") && !l.contains("Fallback Fixture") && !l.contains("user.fallback"), "{l}");
+        }
+    }
+
     #[test]
     fn a_preset_keeps_a_setting_it_does_not_name_in_the_group_it_styles() {
         let mut s = Session::with_demo();
