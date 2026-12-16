@@ -119,10 +119,11 @@ function of the scan's pixels (film is a layer 1 crate) with two detectors, chos
   holder surrounds the film but there is no base to tell the picture from, the frame is the film area inside the
   holder, provided it holds an exposed picture: film base and holder only is not cropped.
 
-**Auto** (the default) tries the film holder first and the picture detector only when the scan shows no strip
-edge and no sprocket holes that fit a film format. A scan whose holder structure is there but whose frame is
-unclear is declined, not handed to the picture detector, because a wrong crop is worse than none. The frame nearest the center must also hold a picture: a blank one is declined, and no other
-frame is taken instead.
+**Auto** (the default) tries the film holder first and falls back to the picture detector when the holder method
+finds no film structure: no strip edge and no sprocket holes that fit a film format, including a 120 strip whose
+two edges it finds but whose frame size it cannot establish. A strip whose frames it places but cannot choose
+between is declined, not handed to the picture detector, because a wrong crop is worse than none. The frame
+nearest the center must also hold a picture: a blank one is declined, and no other frame is taken instead.
 
 The film presets are starting points built from the stocks' published characteristics; the film names
 are their makers' trademarks and only say which stock a recipe takes after.
@@ -134,7 +135,7 @@ are their makers' trademarks and only say which stock a recipe takes after.
 | `photo.convertNegative` | Photo ▸ Convert Negative: switches the conversion on (measuring it if it has no measurement) and opens the panel. No photo selected: an error. |
 | `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). |
 | `develop.negativePick` | `{x, y, target?}`: the film base (`target: "base"`, the default) or the gray point (`"gray"`) from the scan at a normalized point (outside 0 … 1: the nearest edge). Switches the conversion on and to Advanced, and measures it first if it has no measurement. |
-| `crop.toFilmFrame` | Crop to Frame: `{margin?, method?, format?}`. `margin` is 0 … 10 % of the shorter side (default 1). `method` is `auto` (default), `holder` (the film's geometry only, declines when unsure) or `picture` (the picture's content only). `format` is `auto` (default), `35mm`, `half`, `pano`, `6x4.5`, `6x6`, `6x7`, `6x8` or `6x9` and applies to the holder detector. Finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. It changes the active photo only, also with Auto Sync on (the frame belongs to one scan). Returns `rect` (normalized in the straightened frame), `angle` (degrees), `measured`, `method` (`holder` or `picture`: the detector that found the frame), and `format` and `confidence` (0 … 1) when the holder detector found it. No clear frame: an error that names the method tried, nothing changes. An unknown `method` or `format` is an error. |
+| `crop.toFilmFrame` | Crop to Frame: `{margin?, method?, format?}`. `margin` is 0 … 10 % of the shorter side (default 1). `method` is `auto` (default: the holder method, then the picture method when the holder method finds no film structure), `holder` (the film's geometry only, declines when unsure) or `picture` (the picture's content only). `format` is `auto` (default), `35mm`, `half`, `pano`, `6x4.5`, `6x6`, `6x7`, `6x8` or `6x9` and applies to the holder detector. Finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. It changes the active photo only, also with Auto Sync on (the frame belongs to one scan). Returns `rect` (normalized in the straightened frame), `angle` (degrees), `measured`, `method` (`holder` or `picture`: the detector that found the frame), and `format` and `confidence` (0 … 1) when the holder detector found it. No clear frame: an error that names the method tried, nothing changes. An unknown `method` or `format` is an error. |
 | `develop.set` | The sliders above, by id. |
 
 `develop.negative` parameters (each optional; an unknown name or a wrong type is an error, and then
