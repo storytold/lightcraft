@@ -66,3 +66,32 @@ fn the_info_panel_offers_a_library_film_stock() {
         "announced"
     );
 }
+
+/// With selected photos whose film stocks differ, the field says Mixed, so the library menu marks no row as the shown
+/// value, and a row picked goes to every selected photo.
+#[test]
+fn the_info_panel_library_menu_marks_no_stock_while_the_selection_differs() {
+    let mut h = fixture(1900.0);
+    ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [101], "filmStock": "Kodak Gold 200"}}));
+    ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [102], "filmStock": "Portra 400"}}));
+    ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [101, 102]}}));
+    h.app.ui.settings.info_selected_photos = true;
+    ask(&mut h, "ui.set", json!({"view": "detail", "right": "info"}));
+    h.settle(std::time::Duration::from_secs(5));
+    ask(&mut h, "ui.clickWidget", json!({"id": "dropdown:info-filmStock"}));
+    h.step();
+    let ctx = h.view.ctx.clone();
+    ctx.enable_accesskit();
+    h.step();
+    let checked = |h: &crate::headless::Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let rows: Vec<_> = tree.nodes.iter().filter(|(_, n)| matches!(n.label(), Some("Kodak Gold 200" | "Portra 400"))).collect();
+        assert_eq!(rows.len(), 2, "both stocks are rows");
+        rows.iter().filter(|(_, n)| n.toggled() == Some(egui::accesskit::Toggled::True)).count()
+    };
+    assert_eq!(checked(&h), 0, "the active photo's stock is not the selection's");
+    click_painted(&mut h, "Portra 400");
+    h.settle(std::time::Duration::from_secs(5));
+    let film = |id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.film_stock.clone();
+    assert_eq!((film(101), film(102)), ("Portra 400".to_string(), "Portra 400".to_string()));
+}

@@ -102,7 +102,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ("Film lens", "filmLens", &m.film_lens, &values.film_lenses, "Film lens from library"),
         ] {
             meta_field(app, ui, label, key, value, 1, mixed.contains(&key), &targets);
-            from_library(app, ui, (label, menu), key, value, library, &targets);
+            from_library(app, ui, (label, menu), key, (!mixed.contains(&key)).then_some(value.as_str()), library, &targets);
         }
         // file: name (rename), path (reveal), capture time (edit)
         let small = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).size(11.5).color(t.text_dim));
@@ -466,13 +466,13 @@ pub(crate) fn mixed_meta(catalog: &lightcraft_catalog::Catalog, ids: &[PhotoId],
 /// A menu of the values the library's photos already hold for the text field `key`, so a film stock or camera named
 /// on one photo is picked, not retyped, on the next: choosing a row sets the field on the photos `targets`. Its
 /// button is named for the field (`label`, translated), and a pick is announced as `field` set to the value, since three of them sit on the panel. Nothing is drawn while
-/// the library holds no value, and the row of the shown value is marked.
+/// the library holds no value, and the row of the shown value is marked (`value` is `None` while the selected photos differ: no row is marked, and a row picked is given to all of them).
 fn from_library(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
     (field, label): (&str, &str),
     key: &str,
-    value: &str,
+    value: Option<&str>,
     library: &[String],
     targets: &[PhotoId],
 ) {
@@ -492,7 +492,7 @@ fn from_library(
     Menu::new(text).id_salt(("info-library-menu", key)).values().opened_by(&face, Trigger::Click).show(ui, |ui, _| {
         for v in library {
             // a value the library names is data, shown as it is
-            if crate::panels::filterbar::value_row(ui, (key, v.as_str()), v, v == value) {
+            if crate::panels::filterbar::value_row(ui, (key, v.as_str()), v, Some(v.as_str()) == value) {
                 chosen = Some(v.clone());
             }
         }
