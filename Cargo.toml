@@ -44,7 +44,6 @@ craft-video = { git = "https://github.com/storytold/craft-libs", rev = "c2f7555a
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "c2f7555a160550a0e837d02c9bf5c19dced5f55d" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
 craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "c2f7555a160550a0e837d02c9bf5c19dced5f55d", features = ["ui"] }
-craft-window = { git = "https://github.com/storytold/craft-libs", rev = "c2f7555a160550a0e837d02c9bf5c19dced5f55d", features = ["appkit"] }
 # HDR gain maps: ISO 21496-1 and hdrgm metadata, compute and apply (moved from crates/codecs; craft-libs#904).
 craft-gainmap = { git = "https://github.com/storytold/craft-libs", rev = "c2f7555a160550a0e837d02c9bf5c19dced5f55d" }
 # PSD/PSB: the header, colour mode data and image resources (craft-libs#885).

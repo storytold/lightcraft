@@ -190,6 +190,10 @@ fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
     assert_eq!(r["ok"], true, "{r}");
     play(&mut h);
     assert!(!hover(&mut h, empty), "the floating panel covers the empty bar there");
+    let r = h.request("ui.click", json!({"x": empty.x, "y": empty.y, "count": 2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    play(&mut h);
+    assert!(h.window_commands.is_empty(), "double-clicking the panel must leave the window alone");
 }
 
 // A dialog on the integrated title bar behaves like a macOS sheet: the backdrop leaves the bar

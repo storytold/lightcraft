@@ -96,14 +96,16 @@ pub fn empty_area(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
     #[cfg(target_os = "macos")]
     prefetch();
     let resp = ui.interact(rect, ui.scope_id().with("title_bar_empty"), egui::Sense::CLICK);
-    let covered = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p)).and_then(|p| ui.ctx().layer_id_at(p));
-    let covered = covered.is_some_and(|top| covers(top, ui.layer_id(), resp.hovered()));
+    let pointer = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p));
+    // Framework floating windows are invisible to egui's layer hit test.
+    let over_dock = pointer.is_some_and(|p| crate::docking::floating_window_at(ui.ctx(), p));
+    let covered = over_dock || pointer.and_then(|p| ui.ctx().layer_id_at(p)).is_some_and(|top| covers(top, ui.layer_id(), resp.hovered()));
     let pass = ui.ctx().cumulative_pass_nr();
     ui.data_mut(|d| d.insert_temp(movable_id(), (pass, !covered)));
     // egui forgets which widget a press landed on once it can no longer be a click, so the press
     // is remembered (by its start time) while it still can.
     let armed = resp.id.with("drag_press");
-    if ui.input(|i| i.viewport().fullscreen).unwrap_or(false) {
+    if over_dock || ui.input(|i| i.viewport().fullscreen).unwrap_or(false) {
         ui.data_mut(|d| d.remove::<Option<f64>>(armed));
         return resp;
     }
