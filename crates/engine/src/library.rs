@@ -560,6 +560,8 @@ pub enum LibraryWarningKind {
     Settings,
     /// The saved map source can't be used (an Esri layer without an ArcGIS key): the map shows OpenStreetMap.
     MapSource,
+    /// XMP writes in the library being left could not finish.
+    Sidecars,
 }
 
 /// A warning about the open library: what it is about, and the text to show.
@@ -651,6 +653,18 @@ impl Session {
     /// doesn't exist they are written there first, read back to confirm, and only then left out of
     /// `prefs.json` (by its next save). Until confirmed they stay in `prefs.json`.
     fn load_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
+        self.read_locations(files, settings, legacy);
+        // said on every open: the mark stays until the person keeps the list (not for a file that
+        // couldn't be read: its read error says so, and Keep This List can't save until it is read)
+        if self.map.locations.is_incomplete() && !settings.blocked.contains(&crate::locations::FILE) {
+            settings.warnings.push(format!(
+                "some saved locations couldn't be read from {} earlier, so exports leave out the location of every photo that has one; check the saved locations on the Map view, then choose Keep This List there",
+                crate::locations::FILE
+            ));
+        }
+    }
+
+    fn read_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
         use crate::locations::{FILE, LocationsFile, SavedLocations};
         let revision = self.map.locations.revision();
         let exists = matches!(files.read(FILE), Ok(Some(_)) | Err(_));
@@ -951,6 +965,27 @@ impl Session {
         self.save_settings_before_switch()
     }
 
+    /// A retry uses a library-local photo ID. Give the old library a last
+    /// chance to write it before the same number can name a different photo.
+    fn finish_sidecar_retries(&mut self) -> Result<Option<LibraryWarning>> {
+        if self.interaction.as_ref().is_some_and(|drag| drag.deferred_sidecar) {
+            // Opening directly, without close_library, discards the preview.
+            self.cancel_interaction()?;
+        }
+        if self.unsaved_sidecars.is_empty() {
+            return Ok(None);
+        }
+        self.retry_unsaved_sidecars();
+        if self.unsaved_sidecars.is_empty() {
+            return Ok(None);
+        }
+        self.unsaved_sidecars.clear();
+        Ok(Some(LibraryWarning {
+            kind: LibraryWarningKind::Sidecars,
+            text: "Some XMP sidecars in the previous library could not be written. Reopen that library and use Save Metadata to File when the folder is writable.".into(),
+        }))
+    }
+
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
     fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
@@ -959,6 +994,7 @@ impl Session {
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
+        let sidecar_notice = self.finish_sidecar_retries()?;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -1147,6 +1183,7 @@ impl Session {
                 .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
                 .chain(settings.warnings.into_iter().map(|text| LibraryWarning { kind: LibraryWarningKind::Settings, text }))
                 .chain(map_notice.map(|text| LibraryWarning { kind: LibraryWarningKind::MapSource, text }))
+                .chain(sidecar_notice)
                 .collect(),
             warnings_reported: 0,
             blocked: settings.blocked,

@@ -2,11 +2,11 @@ use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
 use super::{
-    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp, MAX_PENDING_GESTURES,
-    MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver, SCREEN_PROFILE,
-    SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session, ShotGeometry,
-    TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import, lightroom_import, menus,
-    merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
+    MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
+    SCREEN_PROFILE, SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session,
+    ShotGeometry, TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import,
+    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
 
@@ -153,6 +153,7 @@ impl LightcraftApp {
             after_pane: None,
             grid_scroll: None,
             film_scroll: None,
+            film_hover: None,
             map_drawn: Default::default(),
             map_points: Default::default(),
             mini_map: None,
@@ -292,7 +293,7 @@ impl LightcraftApp {
         self.gesture = None;
         self.brush_live = None;
         if went_live {
-            let _ = self.session.execute("develop.endInteraction", &serde_json::json!({}));
+            self.end_drag();
         }
     }
 
@@ -327,6 +328,13 @@ impl LightcraftApp {
         self.selection_changes();
         let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
+        if self.ui.tool == "guidedUpright"
+            && (id == "geometry.upright" || id.starts_with("geometry.upright."))
+            && r.as_ref().is_ok_and(|v| v["mode"] != "guided")
+        {
+            self.ui.tool.clear();
+        }
         // a gradient picked to draw a component goes into the mask selected when it was picked: selecting another
         // mask (or another photo) puts it down, so the drag can't add it to a mask nobody chose it for
         if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {
@@ -336,7 +344,21 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        // after each command, not at the next frame: the next command of the same frame (a script) must not find
+        // a way back left over from a loupe since left
+        self.forget_person_from_outside_loupe();
         r
+    }
+
+    /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
+    /// view forgets it (People does so itself), so a later Escape doesn't jump to People.
+    fn forget_person_from_outside_loupe(&mut self) {
+        if !matches!(
+            self.ui.view,
+            state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
+        ) {
+            self.ui.person_from = None;
+        }
     }
 
     /// How many times the selection has been seen to change, counting a change to other photos and
@@ -370,6 +392,13 @@ impl LightcraftApp {
             params
         };
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        self.after_command(id, &params, &r);
+        r
+    }
+
+    /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
+    /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
+    fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -417,7 +446,7 @@ impl LightcraftApp {
             };
             if let Some(message) = completed {
                 let until = self.tick_now() + TOAST_SECONDS;
-                self.set_toast_before_warning(message, until, true);
+                self.ui.toast = Some((message, until, None));
             }
         }
         // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
@@ -426,7 +455,14 @@ impl LightcraftApp {
             let message =
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
             let until = self.tick_now() + TOAST_SECONDS;
-            self.ui.kept_wb_toast = Some((message.clone(), until));
+            self.ui.kept_wb_toast = Some((message, until));
+        }
+        // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
+        if matches!(id, "develop.negative" | "develop.negativePick")
+            && let Some(why) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_str)
+        {
+            let message = i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why);
+            let until = self.tick_now() + 6.0;
             self.ui.toast = Some((message, until, None));
         }
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
@@ -443,7 +479,7 @@ impl LightcraftApp {
             let now = self.tick_now();
             self.ui.toast = Some((text, now + TOAST_SECONDS, label));
         }
-        match &r {
+        match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
@@ -453,6 +489,11 @@ impl LightcraftApp {
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
+            Ok(v) if id == "photo.readMetadataFromFile" => {
+                if let Some(message) = metadata_read_failures(v) {
+                    self.ui.toast = Some((message, self.tick_now() + ERROR_TOAST_SECONDS, None));
+                }
+            }
             Ok(v) if id == "faces.renamePerson" => {
                 let to = v["to"].as_str().unwrap_or("").to_string();
                 let from = params.get("from").and_then(Value::as_str).unwrap_or("");
@@ -462,7 +503,6 @@ impl LightcraftApp {
             }
             Ok(_) => {}
         }
-        r
     }
 
     /// The remembered ratio belongs to the tool until the user starts editing the crop.
@@ -660,23 +700,7 @@ impl LightcraftApp {
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let until = self.tick_now() + secs;
-        self.set_toast_before_warning(text.into(), until, true);
-    }
-
-    /// Shows `text` until `until`, before the warning that a command's photo could not be read while it shows (a toast
-    /// set meanwhile doesn't replace it). The warning keeps the expiry it was given, so later toasts can't keep an old
-    /// read failure announced: with `end_with_warning` the combined toast ends when the warning does, if that is
-    /// sooner; an error the user has to read keeps its own time.
-    fn set_toast_before_warning(&mut self, mut text: String, mut until: f64, end_with_warning: bool) {
-        let t = self.tick_now();
-        if let Some((warning, w_until)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
-            let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
-            text = format!("{text}{sep}{warning}");
-            if end_with_warning {
-                until = until.min(*w_until);
-            }
-        }
-        self.ui.toast = Some((text, until, None));
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -808,10 +832,10 @@ impl LightcraftApp {
         }
     }
 
-    /// A toast for an error the user has to read and act on (stays 6 s).
+    /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
-        let until = self.tick_now() + 6.0;
-        self.set_toast_before_warning(text.into(), until, false);
+        let until = self.tick_now() + ERROR_TOAST_SECONDS;
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is
@@ -863,6 +887,8 @@ impl LightcraftApp {
         // then draws with the new visuals. `ui` keeps its own call for a settings change made by
         // a command during the same pass; it is a no-op when the theme already matches.
         self.sync_theme(ctx);
+        // (also here, for a view changed without a command)
+        self.forget_person_from_outside_loupe();
         self.logic_background(ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }
@@ -969,6 +995,14 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// How many photos `photo.readMetadataFromFile` couldn't read, and the first one's reason; `None` when it read them all.
+fn metadata_read_failures(v: &Value) -> Option<String> {
+    let failed = v["failed"].as_array()?;
+    let reason = failed.first()?["error"].as_str().unwrap_or_default();
+    let n = failed.len();
+    Some(i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", i18n::plural_s(n), n = n, reason = reason))
 }
 
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is
