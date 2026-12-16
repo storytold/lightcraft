@@ -1103,6 +1103,9 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     lin_cpu(&mut img, info, &plan, black_noise(src, info, &plan));
     if plan.signed_nr {
+        // Signed samples are clamped to black only after noise reduction, as the render does: clamped first, the
+        // noise of a dark area no longer averages out and tints the picked colour (#5639).
+        local::denoise(&mut img, &plan.settings, plan.detail_scale, colour_noise(src, info, &plan).as_ref());
         local::clamp_after_nr(&mut img);
     }
     let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
