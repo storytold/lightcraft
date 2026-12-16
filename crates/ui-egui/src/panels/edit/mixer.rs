@@ -257,7 +257,8 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
         app.ui.mixer_mode = (*band).to_owned();
     }
     // targeted adjustment: pick the attribute, then drag on the photo
-    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
+    // The swatch row above already leaves gap.row, so this row only adds its own below.
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap.inline;
             let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
@@ -278,7 +279,7 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
     });
     let b = bands[sel];
     if crate::is_bw(d) {
-        egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if crate::widgets::text_button(ui, "bwAuto", crate::i18n::tr("Auto"), false)
                     .on_hover_text(crate::i18n::tr("Set the mix from the photo's colours"))

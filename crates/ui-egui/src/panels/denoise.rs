@@ -209,7 +209,9 @@ pub fn detail_model(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) -> 
     let available = model["available"] == true;
     let label = tr("Denoise Method");
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
+    // The AI Denoise check box above already leaves gap.row, so this row only adds its own below.
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
         ui.add(egui::Label::new(RichText::new(label).color(t.text_label)).wrap());
         use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
         use craft::ui::pickers::Select;
