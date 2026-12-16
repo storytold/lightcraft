@@ -333,7 +333,9 @@ Right-click the Edit panel histogram or focus it and press Shift+F10 to switch
 between **RGB Histogram** and **Lab Histogram**. In Lab mode each channel
 has its own scale. The checkboxes choose which rows to show. The distribution
 uses the edited scope preview as it appears in sRGB, with D65 white, like
-Pixel Values. Use RGB mode for the exposure zones and HDR stop scale.
+Pixel Values. Lab mode has no clipping buttons (and so no clipping status),
+no EXIF strip and no tonal-zone drags; the clipping warnings still toggle with
+J. Use RGB mode for those and for the HDR stop scale.
 
 Use `engine.execute` with `view.setHistogram` and
 `{"show":true,"mode":"lab","l":true,"a":false,"b":true}` for L* and b*.

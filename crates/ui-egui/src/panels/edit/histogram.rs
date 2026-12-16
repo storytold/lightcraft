@@ -82,8 +82,8 @@ fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The histogram, its clipping buttons and the EXIF strip, drawn above the Edit panel's scrolling sliders
-/// ([`crate::panels::right::show`]).
+/// The histogram, drawn above the Edit panel's scrolling sliders ([`crate::panels::right::show`]). In RGB mode
+/// with its clipping buttons, tonal-zone drags and the EXIF strip; Lab mode ([`lab::show`]) has none of them.
 pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if app.ui.histogram_mode == crate::state::HistogramMode::Lab {
         lab::show(app, ui, id);

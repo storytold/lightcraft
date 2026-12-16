@@ -145,7 +145,11 @@ fn scope_query(s: &mut Session, p: &Value, cmd: &str, input: ScopeInput) -> crat
 }
 
 fn lab_histogram(s: &mut Session, p: &Value) -> crate::Result<Value> {
-    let ScopeQuery { image, space, .. } = scope_query(s, p, "photo.labHistogram", ScopeInput::InMemory)?;
+    const CMD: &str = "photo.labHistogram";
+    if let Some(key) = ["at", "cells"].into_iter().find(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+        return Err(bad(CMD, format!("`{key}` is not a parameter of this command")));
+    }
+    let ScopeQuery { image, space, .. } = scope_query(s, p, CMD, ScopeInput::InMemory)?;
     let h = lightcraft_raster::scope::LabHistogram::of(&image, &space.scope_space());
     Ok(json!({"space":space.id(),"white":"D65","total":h.total,"l":&h.l[..],"a":&h.a[..],"b":&h.b[..]}))
 }
@@ -328,7 +332,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Lab Histogram",
             [],
             None,
-            "{id?, size?: 512, space?: \"srgb\"} → {space, white, total, l, a, b}. Sample a demo or an edited preview already decoded in memory. Uses the chosen scope space, converted to sRGB as in Pixel Values. CIE Lab with D65 white. Counts at integer values of L* (0 to 100) and a*, b* (−128 to 127, neutral at index 128).",
+            "{id?, size?: 512, space?: \"srgb\"} → {space, white, total, l, a, b}. Sample a demo or an edited preview already decoded in memory. Uses the chosen scope space, converted to sRGB as in Pixel Values. CIE Lab with D65 white. Without the window's soft proofing or hidden color grading wheels, which the Edit panel's Lab histogram applies. Counts at integer values of L* (0 to 100) and a*, b* (−128 to 127, neutral at index 128).",
             always,
             lab_histogram
         ),

@@ -104,6 +104,10 @@ const PRIORITY: u32 = 80;
 /// readout is on and the pointer is over the photo (only then: the readout alone costs no render
 /// while the pointer is elsewhere). Only the pass that draws for real asks.
 pub(crate) fn request_frame(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId) {
+    // the Lab histogram, drawn just above, has asked for this same frame already
+    if app.ui.histogram && app.ui.histogram_mode == crate::state::HistogramMode::Lab {
+        return;
+    }
     let needed = !app.ui.scopes.is_empty() || (app.ui.pixel_values && hovered_point(app, ui.ctx()).is_some());
     if needed && crate::panels::detail::host::live(ui) {
         request(app, id);

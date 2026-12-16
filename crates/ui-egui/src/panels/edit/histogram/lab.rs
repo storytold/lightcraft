@@ -39,7 +39,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     register_response("histogram", plot, &target.response);
     host::context_menu(ui, &target.response, title, |ui| super::scope_menu(app, ui));
     let unavailable = key.is_none_or(|key| app.renderer.scope_render_failed(key))
-        || app.renderer.scope_measure_failed()
+        || app.renderer.lab_measure_failed()
         || app.session.catalog.photo(id).is_some_and(|p| p.is_video());
     let data = app
         .renderer

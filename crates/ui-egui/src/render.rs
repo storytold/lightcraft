@@ -99,10 +99,12 @@ struct ScopeRequest {
     lab: bool,
 }
 
-/// What one scope made of a [`ScopeFrame`]: its vectorscope at each zoom of
-/// [`crate::state::VectorscopeSettings::ZOOMS`], or its waveform. Measured off the UI thread
+/// What was measured of a [`ScopeFrame`]: the plot of one scope (its vectorscope at each zoom of
+/// [`crate::state::VectorscopeSettings::ZOOMS`], or its waveform), the Lab histogram, or both. A
+/// measurement with no plot holds only the Lab histogram. Measured off the UI thread
 /// (several milliseconds a zoom), so it lags the frame while a newer one is measured and the plot
-/// keeps the last one. [`Renderer::scope_measurements`] keeps the last one of each scope.
+/// keeps the last one. [`Renderer::scope_measurements`] keeps the last one of each scope, and the
+/// last one with no plot.
 pub struct ScopeMeasurement {
     pub photo: PhotoId,
     /// The key of the frame it was measured on.
@@ -115,21 +117,19 @@ pub struct ScopeMeasurement {
     waveform: Option<Arc<lightcraft_raster::scope::Waveform>>,
 }
 
-impl ScopeMeasurement {
-    fn of(
-        photo: PhotoId,
-        key: u64,
-        request: ScopeRequest,
-        space: lightcraft_engine::pipeline::OutputSpace,
-        image: &lightcraft_raster::Rgba8,
-    ) -> Self {
+/// The plot of one scope: its vectorscopes or its waveform.
+struct ScopePlot {
+    vectorscopes: Vec<(u8, Arc<lightcraft_raster::scope::Vectorscope>)>,
+    waveform: Option<Arc<lightcraft_raster::scope::Waveform>>,
+}
+
+impl ScopePlot {
+    fn of(scope: crate::state::Scope, space: lightcraft_engine::pipeline::OutputSpace, image: &lightcraft_raster::Rgba8) -> Self {
         use lightcraft_raster::scope::{Vectorscope, Waveform};
         let measured_in = space.scope_space();
         let (mut vectorscopes, mut waveform) = (Vec::new(), None);
-        let lab = request.lab.then(|| lightcraft_raster::scope::LabHistogram::of(image, &measured_in));
-        match request.plot {
-            None => {}
-            Some(crate::state::Scope::Vectorscope) => {
+        match scope {
+            crate::state::Scope::Vectorscope => {
                 vectorscopes = crate::state::VectorscopeSettings::ZOOMS
                     .iter()
                     .map(|&z| {
@@ -144,11 +144,64 @@ impl ScopeMeasurement {
                     })
                     .collect();
             }
-            Some(crate::state::Scope::Waveform) => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
+            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
         }
-        Self { photo, key, request, space, vectorscopes, waveform, lab }
+        Self { vectorscopes, waveform }
+    }
+}
+
+/// What one run of the measurement worker came back with. The plot and the Lab histogram are
+/// measured, and fail, each on its own.
+struct ScopeOutcome {
+    /// The parts that were made; `None` when none was.
+    measurement: Option<ScopeMeasurement>,
+    plot_failed: Option<(crate::state::Scope, String)>,
+    lab_failed: Option<String>,
+}
+
+impl ScopeOutcome {
+    fn measure(
+        photo: PhotoId,
+        key: u64,
+        request: ScopeRequest,
+        space: lightcraft_engine::pipeline::OutputSpace,
+        image: &lightcraft_raster::Rgba8,
+    ) -> Self {
+        use lightcraft_engine::guard::catch;
+        let plot = request.plot.map(|scope| (scope, catch("Measuring the scopes", || ScopePlot::of(scope, space, image))));
+        let lab =
+            request.lab.then(|| catch("Measuring the Lab histogram", || lightcraft_raster::scope::LabHistogram::of(image, &space.scope_space())));
+        Self::of_parts(photo, key, space, plot, lab)
     }
 
+    fn of_parts(
+        photo: PhotoId,
+        key: u64,
+        space: lightcraft_engine::pipeline::OutputSpace,
+        plot: Option<(crate::state::Scope, Result<ScopePlot, String>)>,
+        lab: Option<Result<lightcraft_raster::scope::LabHistogram, String>>,
+    ) -> Self {
+        let (plot, plot_failed) = match plot {
+            Some((scope, Ok(made))) => (Some((scope, made)), None),
+            Some((scope, Err(e))) => (None, Some((scope, e))),
+            None => (None, None),
+        };
+        let (lab, lab_failed) = match lab {
+            Some(Ok(made)) => (Some(made), None),
+            Some(Err(e)) => (None, Some(e)),
+            None => (None, None),
+        };
+        let measurement = (plot.is_some() || lab.is_some()).then(|| {
+            // (kept under its plot only when that was made: a failed plot must not replace the scope's last one)
+            let request = ScopeRequest { plot: plot.as_ref().map(|p| p.0), lab: lab.is_some() };
+            let (vectorscopes, waveform) = plot.map_or_else(|| (Vec::new(), None), |(_, p)| (p.vectorscopes, p.waveform));
+            ScopeMeasurement { photo, key, request, lab, space, vectorscopes, waveform }
+        });
+        Self { measurement, plot_failed, lab_failed }
+    }
+}
+
+impl ScopeMeasurement {
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
     pub fn vectorscope(&self, zoom: u8) -> Option<&Arc<lightcraft_raster::scope::Vectorscope>> {
         self.vectorscopes.iter().find(|(z, _)| *z == zoom).or_else(|| self.vectorscopes.first()).map(|(_, v)| v)
@@ -473,9 +526,11 @@ pub struct Renderer {
     /// front shows its last plot while the new one is made), and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
     pub scope_measurements: Vec<Arc<ScopeMeasurement>>,
-    scope_measuring: Option<(u64, ScopeRequest, std::sync::mpsc::Receiver<Result<ScopeMeasurement, String>>)>,
-    /// The frame, and the scope, whose measurement failed (not tried again for that scope).
-    scope_measure_failed: Option<(u64, ScopeRequest)>,
+    scope_measuring: Option<(u64, std::sync::mpsc::Receiver<ScopeOutcome>)>,
+    /// The frame, and the scope, whose plot failed to measure (not tried again for that scope).
+    scope_measure_failed: Option<(u64, crate::state::Scope)>,
+    /// The frame whose Lab histogram failed to measure (not tried again).
+    lab_measure_failed: Option<u64>,
     /// The scope in front, so its frames are worth measuring (the pixel readout alone reads
     /// only the frame's pixels, and a scope behind a tab costs nothing); set every frame.
     pub measure_scope: Option<crate::state::Scope>,
@@ -661,6 +716,7 @@ impl Renderer {
             scope_measurements: Vec::new(),
             scope_measuring: None,
             scope_measure_failed: None,
+            lab_measure_failed: None,
             measure_scope: None,
             measure_lab: false,
             curve_input_request: None,
@@ -1765,9 +1821,12 @@ impl Renderer {
     }
 
     pub(crate) fn lab_measurement(&self) -> Option<&ScopeMeasurement> {
-        // A different plot can have a newer Lab result for a different edit.
-        // Look up the same entry that advance_scope_measurement reuses.
-        self.scope_measurements.iter().find(|m| m.request.plot == self.measure_scope && m.lab.is_some()).map(AsRef::as_ref)
+        // Entries are kept per plot, so several can hold Lab data, of different edits. The newest
+        // frame's comes first, whichever plot it was measured with (as `advance_scope_measurement`
+        // counts it); until that frame is measured, the most recent one.
+        let lab = || self.scope_measurements.iter().filter(|m| m.lab.is_some());
+        let current = self.scope_frame.as_ref().and_then(|f| lab().find(|m| m.photo == f.photo && m.key == f.key));
+        current.or_else(|| lab().next_back()).map(AsRef::as_ref)
     }
 
     /// Keep `m` as the last measurement of its scope.
@@ -1788,7 +1847,27 @@ impl Renderer {
 
     /// Whether measuring the newest scope frame for the scope in front failed.
     pub fn scope_measure_failed(&self) -> bool {
-        self.scope_frame.as_ref().zip(self.scope_request()).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
+        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
+    }
+
+    /// Whether measuring the Lab histogram of the newest scope frame failed.
+    pub(crate) fn lab_measure_failed(&self) -> bool {
+        self.scope_frame.as_ref().is_some_and(|f| self.lab_measure_failed == Some(f.key))
+    }
+
+    /// Keep what a measurement of the frame `key` made, and note what of it failed.
+    fn keep_scope_outcome(&mut self, key: u64, outcome: ScopeOutcome) -> bool {
+        if let Some((scope, e)) = outcome.plot_failed {
+            self.scope_measure_failed = Some((key, scope));
+            log::warn!("scopes: {e}");
+        }
+        if let Some(e) = outcome.lab_failed {
+            self.lab_measure_failed = Some(key);
+            log::warn!("Lab histogram: {e}");
+        }
+        let Some(m) = outcome.measurement else { return false };
+        self.keep_scope_measurement(m);
+        true
     }
 
     /// Take a finished scope measurement, and start measuring the newest scope frame when
@@ -1796,38 +1875,32 @@ impl Renderer {
     /// that came while it worked. Whether a measurement arrived.
     fn advance_scope_measurement(&mut self, ctx: &egui::Context) -> bool {
         let mut arrived = false;
-        if let Some((measuring, scope, done)) = &self.scope_measuring {
-            let measuring = (*measuring, *scope);
+        if let Some((measuring, done)) = &self.scope_measuring {
+            let measuring = *measuring;
             match done.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return false,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scope_measuring = None,
-                Ok(result) => {
+                Ok(outcome) => {
                     self.scope_measuring = None;
-                    match result {
-                        Ok(m) => {
-                            self.keep_scope_measurement(m);
-                            arrived = true;
-                        }
-                        Err(e) => {
-                            self.scope_measure_failed = Some(measuring);
-                            log::warn!("scopes: {e}");
-                        }
-                    }
+                    arrived = self.keep_scope_outcome(measuring, outcome);
                 }
             }
         }
-        let Some(scope) = self.scope_request() else { return arrived };
+        let Some(wanted) = self.scope_request() else { return arrived };
         let Some(frame) = self.scope_frame.as_ref() else { return arrived };
-        // (the measurement of this frame for the scope in front: an older frame's plot is shown meanwhile)
-        let measured = self
-            .scope_measurements
-            .iter()
-            .any(|m| m.photo == frame.photo && m.key == frame.key && m.request.plot == scope.plot && (!scope.lab || m.lab.is_some()));
-        if measured || self.scope_measure_failed == Some((frame.key, scope)) {
+        // (what this frame still lacks, leaving out what failed on it: an older frame's plot is shown meanwhile)
+        let current = |m: &ScopeMeasurement| m.photo == frame.photo && m.key == frame.key;
+        let plot = wanted.plot.filter(|&scope| {
+            self.scope_measure_failed != Some((frame.key, scope))
+                && !self.scope_measurements.iter().any(|m| current(m) && m.request.plot == Some(scope))
+        });
+        let lab = wanted.lab && self.lab_measure_failed != Some(frame.key) && !self.scope_measurements.iter().any(|m| current(m) && m.lab.is_some());
+        if plot.is_none() && !lab {
             return arrived;
         }
+        let request = ScopeRequest { plot, lab };
         let (photo, key, space, image) = (frame.photo, frame.key, frame.space, frame.image.clone());
-        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, space, &image));
+        let measure = move || ScopeOutcome::measure(photo, key, request, space, &image);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1839,7 +1912,7 @@ impl Renderer {
             });
             match spawned {
                 Ok(_) => {
-                    self.scope_measuring = Some((key, scope, rx));
+                    self.scope_measuring = Some((key, rx));
                     return arrived;
                 }
                 Err(e) => log::warn!("scopes: can't start a thread ({e}); measuring here"),
@@ -1847,10 +1920,8 @@ impl Renderer {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;
-        match measure() {
-            Ok(m) => self.keep_scope_measurement(m),
-            Err(_) => self.scope_measure_failed = Some((key, scope)),
-        }
+        let outcome = measure();
+        self.keep_scope_outcome(key, outcome);
         true
     }
 
@@ -2514,6 +2585,39 @@ fn lab_histogram_recovers_when_undo_reuses_a_good_frame() {
     renderer.failed.insert(Slot::Scopes, (key.wrapping_add(1), "failed edit".into(), renderer.catalog_rev, photo));
     h.step();
     assert!(measured(&h), "the cached edit still has a valid Lab measurement");
+}
+
+#[test]
+fn lab_and_plot_results_follow_the_frame_and_fail_on_their_own() {
+    use crate::state::Scope;
+    use lightcraft_engine::pipeline::OutputSpace::Srgb;
+    let (photo, image) = (PhotoId(1), lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
+    let mut r = Renderer::default();
+    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()) });
+    let measure = |key, plot, lab| ScopeOutcome::measure(photo, key, ScopeRequest { plot, lab }, Srgb, &image);
+    let shown = |r: &Renderer| r.lab_measurement().map(|m| m.key);
+
+    r.keep_scope_outcome(1, measure(1, None, true));
+    r.keep_scope_outcome(2, measure(2, Some(Scope::Vectorscope), true));
+    r.scope_frame = frame(2);
+    assert_eq!(shown(&r), Some(2), "a newer edit measured under another plot");
+    r.keep_scope_outcome(2, measure(2, Some(Scope::Waveform), false));
+    r.measure_scope = Some(Scope::Waveform);
+    assert_eq!(shown(&r), Some(2), "the plot in front has no Lab data, another has this frame's");
+
+    r.measure_lab = true;
+    r.scope_frame = frame(3);
+    let lab = lightcraft_raster::scope::LabHistogram::of(&image, &Srgb.scope_space());
+    r.keep_scope_outcome(3, ScopeOutcome::of_parts(photo, 3, Srgb, Some((Scope::Waveform, Err("plot".into()))), Some(Ok(lab))));
+    assert!(r.scope_measure_failed() && !r.lab_measure_failed());
+    assert_eq!(shown(&r), Some(3));
+    assert_eq!(r.scope_measurement(Scope::Waveform).map(|m| m.key), Some(2), "the scope keeps its last plot");
+
+    r.scope_frame = frame(4);
+    let plot = ScopePlot::of(Scope::Waveform, Srgb, &image);
+    r.keep_scope_outcome(4, ScopeOutcome::of_parts(photo, 4, Srgb, Some((Scope::Waveform, Ok(plot))), Some(Err("lab".into()))));
+    assert!(r.lab_measure_failed() && !r.scope_measure_failed());
+    assert_eq!(r.scope_measurement(Scope::Waveform).map(|m| m.key), Some(4));
 }
 
 #[cfg(test)]

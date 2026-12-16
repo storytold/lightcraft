@@ -36,6 +36,9 @@ fn lab_histogram_uses_the_decoded_image_without_loading_a_file() {
         let count = h[channel].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).sum::<u64>();
         assert_eq!(count, total);
     }
+    for extra in [json!({"id": id.0, "size": 64, "at": [0.5, 0.5]}), json!({"id": id.0, "size": 64, "cells": true})] {
+        assert!(s.execute("photo.labHistogram", &extra).is_err(), "{extra}");
+    }
 }
 
 /// Taking the colour out of a photo pulls its scope into the centre: every pixel lands in the grey
