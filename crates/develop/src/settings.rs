@@ -338,6 +338,19 @@ pub struct Negative {
     /// choice. Left out of the stored JSON while on.
     #[serde(skip_serializing_if = "is_true")]
     pub measure_neutral: bool,
+    /// The share of each edge the measurement leaves out (0..0.45), as the stored measurement was
+    /// made with and as every later measurement of the photo is, unless it states another. It
+    /// lives here, not in the measurement, so a cleared measurement keeps it. Left out of the
+    /// stored JSON at [`DEFAULT_MEASURE_BORDER`].
+    #[serde(skip_serializing_if = "is_default_border")]
+    pub measure_border: f64,
+}
+
+/// The border a photo's measurement leaves out until one is stated: 8 % of each edge.
+pub const DEFAULT_MEASURE_BORDER: f64 = 0.08;
+
+fn is_default_border(b: &f64) -> bool {
+    *b == DEFAULT_MEASURE_BORDER
 }
 
 fn is_true(b: &bool) -> bool {
@@ -357,6 +370,12 @@ fn complete_measurement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
     }
     let stated = Option::<Stated>::deserialize(d)?;
     Ok(stated.and_then(|m| Some(NegativeMeasurement { base: m.base?, black: m.black?, white: m.white?, balance: m.balance.unwrap_or([1.0; 3]) })))
+}
+
+/// Whether `v` reads as a stored measurement, as [`complete_measurement`] reads it: an object with all its levels. One
+/// without them (`{}`, say) is no measurement.
+pub(crate) fn is_complete_measurement(v: &serde_json::Value) -> bool {
+    complete_measurement(v).ok().flatten().is_some()
 }
 
 impl Default for Negative {
@@ -385,6 +404,7 @@ impl Default for Negative {
             gray: None,
             measured: None,
             measure_neutral: true,
+            measure_border: DEFAULT_MEASURE_BORDER,
         }
     }
 }
@@ -425,6 +445,7 @@ impl Negative {
         n.fade = fit(n.fade, -100.0, 100.0, 0.0);
         n.glow = fit(n.glow, -100.0, 100.0, 0.0);
         n.range = fit(n.range, 1.0, 10.0, 3.0);
+        n.measure_border = fit(n.measure_border, 0.0, 0.45, DEFAULT_MEASURE_BORDER);
         n.base = n.base.map(unit);
         n.gray = n.gray.map(unit);
         n.measured = n.measured.map(|m| NegativeMeasurement {

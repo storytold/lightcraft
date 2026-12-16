@@ -26,6 +26,22 @@ fn leave_redo_entry(s: &mut Session, id: lightcraft_catalog::PhotoId) {
 }
 
 #[test]
+fn smart_album_from_an_exclusion_search_shrinks_as_children_are_tagged() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": []})).unwrap();
+    s.execute("library.filter", &json!({"text": "-keyword:Occasion"})).unwrap();
+    let album = s.execute("album.createSmart", &json!({"name": "Needs an occasion"})).unwrap();
+    s.execute("library.clearFilter", &json!({})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album["id"]})).unwrap();
+    assert!(s.visible_cloned().contains(&id));
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "addKeywords": ["Occasion|Family"]})).unwrap();
+    assert!(!s.visible_cloned().contains(&id));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.visible_cloned().contains(&id));
+}
+
+#[test]
 fn smart_album_from_view_updates_live_and_persists() {
     let dir = temp_dir("smart");
     let mut s = open(&dir);

@@ -9,10 +9,6 @@ use serde_json::{Value, json};
 use super::{CommandSpec, bad, cmd, f64_req, has_active, str_param};
 use crate::{Result, Session, media::SourceLevel};
 
-/// Fraction of each edge the measurement leaves out by default (film holder, sprocket holes,
-/// the border itself).
-const DEFAULT_BORDER: f64 = 0.08;
-
 /// The photo's conversion as the panel and the control channel see it.
 fn state(n: &Negative, c: &str) -> Result<Value> {
     let mut v = serde_json::to_value(n).map_err(|e| bad(c, format!("the conversion could not be described: {e}")))?;
@@ -186,7 +182,7 @@ fn try_measure_scan(
 }
 
 /// Keeps a stored measurement the one its balance choice makes. An edit (`partial`, a merge or a
-/// preset's settings) that changes `measure_neutral` without naming a `measured` measures `after`
+/// preset's settings) that changes `measure_neutral` or `measure_border` without naming a `measured` measures `after`
 /// again with the new choice, as `develop.negative` does; one that carries a measurement of its
 /// own, and a photo without a measurement, are left as they are.
 pub(crate) fn measure_for_choice(
@@ -216,9 +212,10 @@ pub(crate) fn measure_for_preset_choice(
 }
 
 /// Whether [`remeasure_for_choice`] would measure: the edit names no measurement, the photo has one,
-/// and the balance choice changes.
+/// and the balance choice or the border changes.
 pub(crate) fn choice_needs_measuring(before: &DevelopSettings, after: &DevelopSettings, names_measurement: bool) -> bool {
-    !names_measurement && before.negative.measured.is_some() && after.negative.measure_neutral != before.negative.measure_neutral
+    let (b, a) = (&before.negative, &after.negative);
+    !names_measurement && b.measured.is_some() && (a.measure_neutral != b.measure_neutral || a.measure_border != b.measure_border)
 }
 
 /// [`measure_for_choice`] for an edit known to name a measurement or not. `fit`: the edit is stored
@@ -240,7 +237,7 @@ pub(crate) fn remeasure_for_choice(
         let asked = [(id, Some(std::sync::Arc::new(fitted.clone())))];
         let (_, src) = s.sources_with(&asked, SCAN).pop().ok_or_else(|| bad(c, "no such photo"))?;
         let (src, _) = src.map_err(|e| bad(c, e))?;
-        let m = measure_scan(&src, &fitted, DEFAULT_BORDER, fitted.negative.measure_neutral, c)?;
+        let m = measure_scan(&src, &fitted, fitted.negative.measure_border, fitted.negative.measure_neutral, c)?;
         after.negative.measured = Some(m);
     }
     Ok(())
@@ -259,6 +256,7 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
     let mut n = n.sanitized();
     // (the balance choice reaches the positive only through the measurement it made, compared as stored)
     n.measure_neutral = Negative::default().measure_neutral;
+    n.measure_border = Negative::default().measure_border;
     let mut simple = n.clone();
     let d = lightcraft_develop::Negative::default();
     (simple.tone, simple.look, simple.wb) = (d.tone, d.look, d.wb);
@@ -286,7 +284,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Negative",
             [],
             None,
-            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if that fails the conversion goes on with no measurement and the result has `notMeasured`: the reason; a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
+            "{on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8, kept for the photo's later measurements; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if that fails the conversion goes on with no measurement and the result has `notMeasured`: the reason; a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
             has_active,
             |s, p| {
                 let c = "develop.negative";
@@ -301,16 +299,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let wb = choice(p, "wb", c, |n| WbPreset::parse(n).is_some())?;
                 let stated = !matches!(p.get("border"), None | Some(Value::Null));
                 // (in percent as stated: the result reports it as it came, not as a share turned back into a percent)
+                let current = s.develop_of(id).unwrap_or_default().negative.clone();
                 let border_percent = match p.get("border") {
-                    None | Some(Value::Null) => DEFAULT_BORDER * 100.0,
+                    // (the photo's own border, rounded so that a share turned back into a percent has no float noise)
+                    None | Some(Value::Null) => (current.measure_border * 1e8).round() / 1e6,
                     Some(v) => match v.as_f64() {
                         Some(b) if b.is_finite() && (0.0..=45.0).contains(&b) => b,
                         _ => return Err(bad(c, "`border` must be a number from 0 to 45 (%)")),
                     },
                 };
-                let border = if stated { border_percent / 100.0 } else { DEFAULT_BORDER };
+                let border = if stated { border_percent / 100.0 } else { current.measure_border };
                 let new_balance = balance(p, c)?;
-                let current = s.develop_of(id).unwrap_or_default().negative.clone();
                 let on = flag(p, "on", c)?.unwrap_or(true);
                 let advanced = flag(p, "advanced", c)?;
                 let remeasure = flag(p, "measure", c)?;
@@ -353,6 +352,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let n = &mut d.negative;
                 n.enabled = on;
                 n.measure_neutral = neutral;
+                if stated {
+                    n.measure_border = border;
+                }
                 if let Some(a) = advanced {
                     n.advanced = a;
                 }
@@ -427,7 +429,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // (a scan that can't be measured is still picked from: the conversion then uses the preset's levels)
                 let (mut measured, mut not_measured) = (None, None);
                 if d.negative.measured.is_none() {
-                    match try_measure_scan(&src, &d, DEFAULT_BORDER, d.negative.measure_neutral, c)? {
+                    match try_measure_scan(&src, &d, d.negative.measure_border, d.negative.measure_neutral, c)? {
                         Ok(m) => measured = Some(m),
                         Err(why) => not_measured = Some(why),
                     }
@@ -458,6 +460,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
+    use lightcraft_develop::DEFAULT_MEASURE_BORDER as DEFAULT_BORDER;
     use lightcraft_geom::Rect;
     use lightcraft_raster::Rgb32f;
 
