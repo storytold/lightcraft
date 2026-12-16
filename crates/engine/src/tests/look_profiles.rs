@@ -1146,7 +1146,7 @@ fn a_sidecar_naming_a_fixed_amount_profile_by_its_own_id_stores_full_amount() {
     s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
     let photo = s.catalog.photos().next().unwrap().id;
     let fixed =
-        look_xmp("Fixed", Some("Fixed Pack"), "F1F1F1F1", SETTINGS, false).replace(r#"crs:SupportsAmount="True""#, r#"crs:SupportsAmount="False""#);
+        look_xmp("Fixed", Some("Fixed Pack"), "F1F1F1F1", SETTINGS, None).replace(r#"crs:SupportsAmount="True""#, r#"crs:SupportsAmount="False""#);
     let f = write(&src, "fixed.xmp", &fixed);
     s.execute("profile.import", &json!({"paths": [f]})).unwrap();
     let p = the_profile(&s);
@@ -2883,7 +2883,7 @@ fn a_zip_profile_gets_one_group_however_the_zip_is_found() {
     let src = temp_dir("zipgroup");
     let pack = src.join("Film Pack");
     std::fs::create_dir_all(&pack).unwrap();
-    let bare = look_xmp("Bare Look", None, "", SETTINGS, false).replace(r#"crs:Cluster="Test Pack Cluster" "#, "").replace(r#"crs:UUID="" "#, "");
+    let bare = look_xmp("Bare Look", None, "", SETTINGS, None).replace(r#"crs:Cluster="Test Pack Cluster" "#, "").replace(r#"crs:UUID="" "#, "");
     assert!(!bare.contains("Cluster") && !bare.contains("crs:UUID"), "{bare}");
     let zip = pack.join("presets.zip");
     std::fs::write(&zip, crate::preset_import::tests::zip(&[("bare.xmp", bare.as_bytes())], true)).unwrap();
