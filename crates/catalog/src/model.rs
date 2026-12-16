@@ -217,6 +217,15 @@ pub struct Meta {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub copyright_url: String,
     pub creator: String,
+    /// What was shot on a film photo, as the photographer records it: the film stock, the camera that
+    /// exposed it and that camera's lens. They are not the Exif `camera` and `lens`, which name the device
+    /// that made the file (a scanner, or the camera that copied the negative).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub film_stock: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub film_camera: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub film_lens: String,
     pub keywords: Vec<String>,
     /// Face/pet/focus regions read from XMP (MWG-RS), on the upright (EXIF-oriented) photo.
     /// Removing or resizing one edits the catalog only; LightCraft never writes regions to XMP.

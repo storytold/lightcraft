@@ -619,9 +619,10 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
+    /// v19: `Meta.film_stock`, `film_camera` and `film_lens`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`;
+    /// v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 18;
+    const NEWEST_FIELDS: u32 = 19;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -669,6 +670,26 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+/// A film note is a field an older build would drop without saying so, so a library from before it is upgraded (and
+/// its files kept) at open, and the note a later change set is not lost.
+#[test]
+fn format_19_film_notes_survive_the_upgrade() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &catalog, ""));
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    (meta.film_stock, meta.film_camera, meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
+    files.set(LOG, format!("{}\n", encode_record(3, &Op::SetMeta { id, meta: Box::new(meta) })).into_bytes());
+
+    let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(18));
+    let m = &reopened.photo(id).unwrap().meta;
+    assert_eq!((m.film_stock.as_str(), m.film_camera.as_str(), m.film_lens.as_str()), ("Portra 400", "Pentax K1000", "SMC 50mm f/2"));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
 }
 
 #[test]

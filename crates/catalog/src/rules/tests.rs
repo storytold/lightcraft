@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ColorLabel, Flag, PhotoId, Source};
+use crate::{ColorLabel, Filter, Flag, PhotoId, Source};
 use serde_json::json;
 
 fn photo(id: u64) -> Photo {
@@ -1119,4 +1119,30 @@ fn destination_is_at_the_distance_and_unwrapped() {
     }
     let (_, lo) = destination(0.0, 179.9, 90.0, 50_000.0);
     assert!(lo > 180.0, "unwrapped: {lo}");
+}
+
+/// What was shot on film can be tested by a rule, found by the filter's fields and by the search text, and a
+/// photo with no film notes matches none of them.
+#[test]
+fn film_notes_are_found_by_rules_filter_and_search() {
+    let cat = Catalog::new();
+    let mut film = photo(1);
+    (film.meta.film_stock, film.meta.film_camera, film.meta.film_lens) = ("Kodak Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
+    let digital = photo(2);
+    let rule = |field: &str, p: &Photo| rs(json!({"rules": [{"field": field, "op": "contains", "value": "portra"}]})).matches(p, &cat);
+    assert!(rule("filmStock", &film) && !rule("filmStock", &digital));
+    let by = |field: &str, value: &str, p: &Photo| rs(json!({"rules": [{"field": field, "op": "is", "value": value}]})).matches(p, &cat);
+    assert!(by("filmCamera", "pentax k1000", &film) && !by("filmCamera", "pentax k1000", &digital));
+    assert!(by("filmLens", "smc 50mm f/2", &film) && !by("filmLens", "smc 50mm f/2", &digital));
+    for field in ["filmStock", "filmCamera", "filmLens"] {
+        assert_eq!(field_group(field), Some("Film"));
+    }
+    let q = |f: Filter, p: &Photo| f.matches(p, &cat);
+    assert!(q(Filter { film_stock: Some("PORTRA".into()), ..Default::default() }, &film));
+    assert!(!q(Filter { film_stock: Some("portra".into()), ..Default::default() }, &digital));
+    assert!(q(Filter { film_camera: Some("k1000".into()), film_lens: Some("50mm".into()), ..Default::default() }, &film));
+    assert!(!q(Filter { film_camera: Some("k1000".into()), film_lens: Some("85mm".into()), ..Default::default() }, &film));
+    assert!(q(Filter { text: "k1000".into(), ..Default::default() }, &film));
+    assert!(q(Filter { text: "film:portra".into(), ..Default::default() }, &film));
+    assert!(!q(Filter { text: "k1000".into(), ..Default::default() }, &digital));
 }

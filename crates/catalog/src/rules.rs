@@ -115,6 +115,10 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("flash", "Flash", Kind::Bool),
     ("exposureBias", "Exposure Bias", Kind::Number),
     ("cameraSerial", "Camera Serial Number", Kind::Text),
+    // Film
+    ("filmStock", "Film Stock", Kind::Text),
+    ("filmCamera", "Film Camera", Kind::Text),
+    ("filmLens", "Film Lens", Kind::Text),
     // Location
     ("location", "Location", Kind::Text),
     ("city", "City", Kind::Text),
@@ -149,6 +153,7 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Keywords & People", &["keywords", "keywordCount", "person", "personCount"]),
     ("Description", &["title", "caption", "altText", "creator", "copyright", "copyrightStatus"]),
     ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial"]),
+    ("Film", &["filmStock", "filmCamera", "filmLens"]),
     ("Location", &["location", "city", "state", "country", "hasGps", "gpsArea", "gpsRadius"]),
     ("Size", &["longEdge", "shortEdge", "aspect", "megapixels"]),
     ("Develop", &["edited", "cropped", "treatment"]),
@@ -915,7 +920,7 @@ fn lower(v: &Value) -> String {
     }
 }
 
-/// What a Text rule looks through for `p`: its file name, title, caption, camera, lens, location, city,
+/// What a Text rule looks through for `p`: its file name, title, caption, camera, lens, film stock, film camera, film lens, location, city,
 /// state, country, alt text, format, keywords, people and copy name, trimmed and lower-cased.
 pub(crate) fn rule_text(p: &Photo) -> String {
     let m = &p.meta;
@@ -925,6 +930,9 @@ pub(crate) fn rule_text(p: &Photo) -> String {
         &m.caption,
         &m.camera,
         &m.lens,
+        &m.film_stock,
+        &m.film_camera,
+        &m.film_lens,
         &m.location,
         &m.city,
         &m.state,
@@ -1326,6 +1334,9 @@ impl Rule {
             "country" => text(&m.country),
             "camera" => text(&m.camera),
             "lens" => text(&m.lens),
+            "filmStock" => text(&m.film_stock),
+            "filmCamera" => text(&m.film_camera),
+            "filmLens" => text(&m.film_lens),
             "location" => text(&[m.location.as_str(), &m.city, &m.state, &m.country].join(" ")),
             "creator" => text(&m.creator),
             "copyright" => text(&m.copyright),
@@ -1389,8 +1400,10 @@ impl Rule {
                 }),
                 "text" | "filePath" | "location" => COST_TEXT,
                 "keywords" | "person" | "personCount" | "stacked" | "copyName" | "fileName" | "extension" | "format" | "title" | "caption"
-                | "altText" | "city" | "state" | "country" | "camera" | "lens" | "creator" | "copyright" | "captureDate" | "importDate"
-                | "editDate" | "shutterSpeed" | "aspect" | "flash" | "cameraSerial" | "exposureBias" => COST_SMALL,
+                | "altText" | "city" | "state" | "country" | "camera" | "lens" | "filmStock" | "filmCamera" | "filmLens" | "creator"
+                | "copyright" | "captureDate" | "importDate" | "editDate" | "shutterSpeed" | "aspect" | "flash" | "cameraSerial" | "exposureBias" => {
+                    COST_SMALL
+                }
                 _ => COST_SCALAR,
             },
         }
