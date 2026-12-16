@@ -256,6 +256,9 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
             .show(ui, |ui| {
                 ui.add_space(2.0);
                 page(ui);
+                if salt == "import" {
+                    crate::panels::scroll_focus::reveal_focus(ui, egui::Id::unique("settings-import-focus"));
+                }
             });
         register(ui, "settings:pageRoom", area.inner_rect);
     }

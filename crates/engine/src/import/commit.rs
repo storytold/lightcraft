@@ -365,7 +365,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, backup } = *r;
+                let ReadyFile { path, stored, mut info, mut sidecar, placed: pl, backup } = *r;
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
@@ -387,6 +387,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.embedded_lens = info.embedded_lens.map(Box::new);
                 p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
+                if !opts.local {
+                    let defaults = &s.import_defaults;
+                    defaults.fill_creator(&mut info.meta, sidecar.as_mut(), opts.use_creator_rules.unwrap_or(defaults.use_creator_rules));
+                }
                 if let Some(sc) = start_from_file(
                     s,
                     &mut p,

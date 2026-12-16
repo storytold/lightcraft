@@ -457,12 +457,20 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             );
         }
     }
+    if !app.session.import_defaults.creator_rules.is_empty() {
+        let enabled = d.use_creator_rules.get_or_insert(app.session.import_defaults.use_creator_rules);
+        field(ui, "Creator", |ui| {
+            controls::check(ui, "check:importCreatorRules", "Fill from camera rules if missing", enabled);
+        });
+    }
     if d.options_skip_browsed() {
         let t = Tokens::get(ui.ctx());
         ui.label(
-            egui::RichText::new(crate::i18n::tr("Keywords and presets apply to new files only, not to photos already in Local"))
-                .color(t.text_dim)
-                .small(),
+            egui::RichText::new(crate::i18n::tr(
+                "Keywords, creator rules and presets apply only to new files. Photos already in Local keep their settings.",
+            ))
+            .color(t.text_dim)
+            .small(),
         );
     }
     if d.trashed.iter().any(|t| *t) {

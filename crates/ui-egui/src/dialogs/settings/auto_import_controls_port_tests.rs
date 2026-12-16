@@ -269,3 +269,33 @@ fn auto_import_absent_picker_disabled_controls_and_both_measurement_modes_are_in
         }
     }
 }
+
+#[test]
+fn camera_creator_rules_save_together_and_can_be_cancelled_or_removed() {
+    let mut f = Fixture::new(false, false);
+    f.click("button:creatorRuleAdd", true);
+    for (field, text) in [("Make", "Studio"), ("Model", "X2"), ("Serial", "007"), ("Name", "North Studio")] {
+        f.click(&format!("field:creatorRule{field}"), true);
+        f.frame(vec![Event::Text(text.into())], 0, true);
+    }
+    assert!(f.app.session.import_defaults.creator_rules.is_empty());
+    f.tab_to("button:creatorRuleSave");
+    f.key(Key::Enter);
+    f.frame(vec![], 0, true);
+    f.click("check:settings.useCreatorRules", true);
+    let prefs = &f.app.session.import_defaults;
+    assert!(prefs.use_creator_rules);
+    assert_eq!(prefs.creator_rules.len(), 1);
+    let rule = &prefs.creator_rules[0];
+    assert_eq!(rule.serial_number, "007");
+    assert_eq!(rule.creator, "North Studio");
+    f.saved_matches_model();
+    f.click("button:creatorRuleEdit0", true);
+    f.click("field:creatorRuleName", true);
+    f.frame(vec![Event::Text(" changed".into())], 0, true);
+    f.click("button:creatorRuleCancel", true);
+    assert_eq!(f.app.session.import_defaults.creator_rules[0].creator, "North Studio");
+    f.click("button:creatorRuleRemove0", true);
+    assert!(f.app.session.import_defaults.creator_rules.is_empty());
+    f.saved_matches_model();
+}

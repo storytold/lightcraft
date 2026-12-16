@@ -241,6 +241,9 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     if !d.preset.is_empty() {
         params["preset"] = json!(d.preset);
     }
+    if let Some(enabled) = d.use_creator_rules {
+        params["useCreatorRules"] = json!(enabled);
+    }
     if !d.metadata_preset.is_empty() {
         params["metadataPreset"] = json!(d.metadata_preset);
     }

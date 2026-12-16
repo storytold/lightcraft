@@ -1,3 +1,5 @@
+mod creator_rules;
+
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
@@ -270,6 +272,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
             });
         }
     }
+    creator_rules::show(app, ui, t, &d);
     if app.session.library.is_none() {
         hint(ui, t, crate::i18n::tr("In-memory session: these settings last until LightCraft quits."));
     }

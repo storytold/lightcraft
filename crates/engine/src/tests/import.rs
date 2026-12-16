@@ -1694,6 +1694,101 @@ fn copy_with_a_folder_template() {
     }
 }
 
+#[test]
+fn camera_creator_rules_credit_new_photos_without_overwriting_embedded_or_sidecar_creators() {
+    let dir = temp_dir("camera-creators");
+    let lib = dir.join("library");
+    let src = dir.join("images");
+    std::fs::create_dir(&src).unwrap();
+    // Original generated photos, with two bodies of one model and an unrelated model.
+    let write = |seed: u8, name: &str, model: &str, serial: &str, credit: &str| {
+        let xmp = lightcraft_meta::write_xmp(
+            &lightcraft_meta::Metadata {
+                make: Some("Studio".into()),
+                model: Some(model.into()),
+                serial_number: Some(serial.into()),
+                artist: Some(credit.into()),
+                ..Default::default()
+            },
+            None,
+        );
+        write_png_with_metadata(&src.join(name), seed, None, Some(&xmp));
+    };
+    write(1, "specific.png", "X2", "007", "  ");
+    write(2, "model.png", "X2", "7", "");
+    write(3, "embedded.png", "X2", "007", "File");
+    write(4, "sidecar.png", "X2", "007", "");
+    write(5, "other.png", "X20", "007", "");
+    write(9, "repeated.png", "STUDIO X2", "007", "");
+    write(10, "raw.png", "Studio X2", "7", "");
+    write(11, "joined.png", "StudioX2", "007", "");
+    write(12, "display.png", "Studio X3", "7", "");
+    let xmp = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { artist: Some("Sidecar".into()), ..Default::default() }, None);
+    std::fs::write(src.join("sidecar.xmp"), xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute(
+        "library.preferences",
+        &json!({"import":{
+            "creator":"Fallback", "useCreatorRules":true, "creatorRules":[
+                {"make":"Studio", "model":"Studio X2", "creator":"Raw model"},
+                {"make":"studio", "model":"X2", "creator":"Model"},
+                {"make":"Studio", "model":"X3", "creator":"Displayed model"},
+                {"make":" Studio ", "model":"x2", "serialNumber":"007", "creator":" Body "}
+            ]
+        }}),
+    )
+    .unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths":[src]})).unwrap();
+    let check = |s: &Session, name: &str, expected: &str| {
+        let photo = s.catalog.photos().find(|p| p.file_name == name).unwrap();
+        assert_eq!(photo.meta.creator, expected, "{name}");
+    };
+    for (name, expected) in
+        [("specific.png", "Body"), ("model.png", "Model"), ("embedded.png", "File"), ("sidecar.png", "Sidecar"), ("other.png", "Fallback")]
+    {
+        check(&s, name, expected);
+    }
+    // A serial match wins across spellings. At equal specificity prefer the Exif model.
+    check(&s, "repeated.png", "Body");
+    check(&s, "raw.png", "Raw model");
+    check(&s, "joined.png", "Fallback");
+    check(&s, "display.png", "Displayed model");
+    write(6, "override.png", "X2", "007", "");
+    s.execute("library.import", &json!({"paths":[src.join("override.png")],"useCreatorRules":false})).unwrap();
+    check(&s, "override.png", "Fallback");
+    write(7, "sync.png", "X2", "007", "");
+    s.execute("folder.synchronize", &json!({"path":src})).unwrap();
+    check(&s, "sync.png", "Body");
+    s.execute("library.autoImport", &json!({"folder":src})).unwrap();
+    write(8, "watched.png", "X2", "007", "");
+    for _ in 0..2 {
+        s.execute("library.autoImportScan", &json!({})).unwrap();
+    }
+    check(&s, "watched.png", "Body");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn camera_creator_rules_reject_ambiguous_or_incomplete_replacements_atomically() {
+    let mut s = Session::new();
+    let valid = json!({"make":"Studio", "model":"X2", "creator":"Camera"});
+    s.execute("library.preferences", &json!({"import":{"creatorRules":[valid]}})).unwrap();
+    let before = s.import_defaults.clone();
+    for invalid in [
+        json!({"make":"studio", "model":"X2 ", "creator":"Second"}),
+        json!({"make":"Studio", "model":"X3", "creator":" "}),
+        json!({"make":"Studio", "model":"X3", "serial":"7","creator":"Body"}),
+    ] {
+        let result = s.execute("library.preferences", &json!({"import":{"useCreatorRules":true,"creatorRules":[valid,invalid]}}));
+        assert!(result.is_err());
+        assert_eq!(s.import_defaults, before);
+    }
+}
+
 /// Auto import: files in the watched folder are added once their size held between two scans,
 /// into the named album; non-photos are tried once; the selection stays put.
 #[test]

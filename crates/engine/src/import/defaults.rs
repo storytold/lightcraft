@@ -36,6 +36,9 @@ pub struct ImportDefaults {
     pub copyright: String,
     /// Creator given to imported photos that don't name one (empty = none).
     pub creator: String,
+    /// Use camera-specific creator credits for new imports, Auto Import and folder synchronization.
+    pub use_creator_rules: bool,
+    pub creator_rules: Vec<CreatorRule>,
     /// Metadata preset applied to every imported photo (`metadata.*`; `None` = none).
     pub metadata_preset: Option<String>,
     /// Auto import: a watched folder whose new photos are added as they arrive (`None` = off),
@@ -57,7 +60,85 @@ pub struct CameraDefault {
     pub preset: Option<String>,
 }
 
+/// An Exif make and either the recorded or displayed model, optionally narrowed to a single body.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatorRule {
+    pub make: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub serial_number: String,
+    pub creator: String,
+}
+
 impl ImportDefaults {
+    /// A misspelled serial number key would assign the same credit to every body.
+    /// Check the entire replacement before changing the settings.
+    pub(crate) fn set_creator_rules(&mut self, value: &serde_json::Value) -> Result<(), String> {
+        let entries = value.as_array().ok_or("creatorRules must be an array")?;
+        let mut keys = std::collections::HashSet::new();
+        let mut rules = Vec::new();
+        for entry in entries {
+            let object = entry.as_object().ok_or("a creator rule must be an object")?;
+            if let Some(key) = object.keys().find(|k| !matches!(k.as_str(), "make" | "model" | "serialNumber" | "creator")) {
+                return Err(format!("unknown creator rule field `{key}`"));
+            }
+            let mut rule: CreatorRule = serde_json::from_value(entry.clone()).map_err(|e| format!("invalid creator rule: {e}"))?;
+            for field in [&mut rule.make, &mut rule.model, &mut rule.serial_number, &mut rule.creator] {
+                *field = field.trim().to_owned();
+            }
+            if rule.make.is_empty() || rule.model.is_empty() || rule.creator.is_empty() {
+                return Err("a creator rule needs a make, model and creator".into());
+            }
+            if !keys.insert((rule.make.to_ascii_lowercase(), rule.model.to_ascii_lowercase(), rule.serial_number.clone())) {
+                return Err("duplicate camera and serial number in creator rules".into());
+            }
+            rules.push(rule);
+        }
+        self.creator_rules = rules;
+        Ok(())
+    }
+
+    /// The catalog stores the make separately and the make and model joined by a space.
+    /// Prefer a matching serial, then the original Exif spelling, regardless of rule order.
+    fn camera_creator(&self, meta: &lightcraft_catalog::Meta) -> Option<&str> {
+        let make = meta.make.trim();
+        let model = meta.camera.strip_prefix(make)?.strip_prefix(char::is_whitespace)?.trim();
+        let displayed = meta.camera_model_name();
+        let serial = meta.serial_number.trim();
+        self.creator_rules
+            .iter()
+            .filter(|rule| {
+                rule.make.eq_ignore_ascii_case(make)
+                    && (rule.model.eq_ignore_ascii_case(model) || rule.model.eq_ignore_ascii_case(&displayed))
+                    && (rule.serial_number.is_empty() || rule.serial_number == serial)
+            })
+            .max_by_key(|rule| (!rule.serial_number.is_empty(), rule.model.eq_ignore_ascii_case(model)))
+            .map(|rule| rule.creator.as_str())
+    }
+
+    /// Fill a missing credit before the general creator default. As elsewhere, a
+    /// non-blank external sidecar wins over embedded metadata. A blank XMP
+    /// value must not erase the general default when camera rules are off.
+    pub(super) fn fill_creator(&self, meta: &mut lightcraft_catalog::Meta, sidecar: Option<&mut crate::sidecar::SidecarData>, use_rules: bool) {
+        let match_camera = use_rules && !self.creator_rules.is_empty();
+        if !match_camera && self.creator.trim().is_empty() {
+            return;
+        }
+        if let Some(sc) = sidecar {
+            if sc.creator.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                return;
+            }
+            sc.creator = None;
+        }
+        if match_camera
+            && meta.creator.trim().is_empty()
+            && let Some(creator) = self.camera_creator(meta)
+        {
+            meta.creator = creator.to_owned();
+        }
+    }
+
     /// The preset id that applies to a photo of this kind and camera, if any.
     pub fn preset_for(&self, raw: bool, camera: &str) -> Option<&str> {
         if !raw {

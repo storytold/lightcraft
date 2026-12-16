@@ -63,6 +63,8 @@ pub struct ImportOptions {
     /// `{seq:N}`, `{date:%Y%m%d}`, `{camera}`…), numbered from `rename_start`.
     pub rename: Option<String>,
     pub rename_start: usize,
+    /// Override the library's camera-to-creator setting for this import only.
+    pub use_creator_rules: Option<bool>,
     /// A metadata preset (by name) applied to every imported photo.
     pub metadata_preset: Option<String>,
     /// Copy: raws are copied as DNG (Copy as DNG).
