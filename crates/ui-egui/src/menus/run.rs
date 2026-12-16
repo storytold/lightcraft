@@ -1372,7 +1372,9 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(Value::Null)
         }
         "photo.convertNegative" => {
-            let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
+            if app.session.active().is_none() {
+                return Some(Err("no photo selected".into()));
+            }
             // (a targeted-adjustment drag in progress is finished first: its release would never be
             // seen once its tool is put away, and the conversion's edits would join its undo step)
             if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
@@ -1389,9 +1391,9 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let todo: Vec<u64> = selected.iter().filter(|photo| !ready(**photo)).map(|photo| photo.0).collect();
             // (a scan that can't be measured is converted without a measurement: the reason goes on to the result)
             let mut not_measured = None;
-            if !todo.is_empty() || !ready(id) {
-                let params = if selected.len() > 1 { json!({"photos": todo}) } else { json!({}) };
-                match app.run("develop.negative", params) {
+            // (the photos named are the ones converted: the selection can leave out the active photo)
+            if !todo.is_empty() {
+                match app.run("develop.negative", json!({"photos": todo})) {
                     Ok(v) => not_measured = v.get("notMeasured").cloned(),
                     Err(e) => return Some(Err(e)),
                 }
