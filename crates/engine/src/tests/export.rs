@@ -41,6 +41,26 @@ fn gallery_links_an_album_in_order_and_keeps_private_metadata_out_of_the_pages()
 }
 
 #[test]
+fn gallery_escapes_supplied_labels_and_refuses_an_invalid_language_before_writing() {
+    let dir = temp_dir("gallery-labels");
+    let path = dir.join("Proofs");
+    let mut s = Session::with_demo();
+    let labels = json!({"language":"en-GB","photos":"Sea & sky","photo":"View <test>","previous":"Earlier","next":"Later",
+        "download":"Get <original>","keywords":"Tags"});
+    let mut p = json!({"path":path,"ids":[s.active().unwrap()],"download":true,"labels":labels});
+    p["labels"]["language"] = json!("en\" title=\"other");
+    assert!(s.execute("gallery.export", &p).is_err());
+    assert!(!path.exists());
+    p["labels"]["language"] = json!("en-GB");
+    s.execute("gallery.export", &p).unwrap();
+    let page = std::fs::read_to_string(path.join("photo-1.html")).unwrap();
+    assert!(page.contains("lang=\"en-GB\"") && page.contains("Sea &amp; sky"));
+    assert!(page.contains("View &lt;test&gt; 1") && page.contains("Get &lt;original&gt;"));
+    assert!(!page.contains("<original>") && !page.contains("<test>"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gallery_preflights_every_photo_and_only_links_completed_exports() {
     let dir = temp_dir("gallery-preflight");
     let path = dir.join("Small");

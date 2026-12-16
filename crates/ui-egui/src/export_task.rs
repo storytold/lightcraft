@@ -475,6 +475,36 @@ mod contact_sheet_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gallery_keeps_the_language_at_submission_on_the_index_and_photo_pages() {
+        use crate::i18n::Locale;
+
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("proofs");
+        let mut session = lightcraft_engine::Session::with_demo();
+        let ids = session.visible_cloned()[..2].to_vec();
+        session.execute("photo.setMeta", &json!({"id":ids[0],"keywords":["River"]})).unwrap();
+        session.execute("export.savePreset", &json!({"name":"Proof","params":{"longEdge":96,"metadata":"none"}})).unwrap();
+        let app = LightcraftApp::new(session, crate::Services::default());
+        let mut h = crate::headless::Headless::new(app, [1100.0, 800.0], 1.0);
+        let language = Locale::De;
+        h.app.ui.language = language;
+        h.app.run("app.exportGallery", json!({"ids":ids,"path":path,"preset":"Proof","keywords":true,"download":true})).unwrap();
+        h.app.ui.language = Locale::En;
+        assert!(h.step_until(std::time::Duration::from_secs(60), |h| h.app.export.is_none()));
+        let read = |file: &str| std::fs::read_to_string(path.join(file)).unwrap();
+        let index = read("index.html");
+        let first = read("photo-1.html");
+        let last = read("photo-2.html");
+        for page in [&index, &first, &last] {
+            assert!(page.contains(&format!("lang=\"{}\"", language.code())));
+            assert!(page.contains(language.tr("Photos")));
+        }
+        assert!(index.contains(&format!("{} 1", language.tr("Photo"))));
+        assert!(first.contains(language.tr("Keywords")) && first.contains(language.tr("Download")));
+        assert!(first.contains(language.tr("Next Photo")) && last.contains(language.tr("Previous Photo")));
+    }
+
     /// `{album}` in the subfolder with no album shown: the Export dialog's background export, Export with Previous and
     /// Export with Preset each say so when they finish, and the results keep the `warning`. Nothing is written: the
     /// writer only records the paths.

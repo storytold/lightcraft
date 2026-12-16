@@ -1855,7 +1855,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 path: String::new(),
                 album: None,
                 preset: lightcraft_engine::export::gallery::DEFAULT_PRESET.into(),
-                title: crate::i18n::tr("Photo Gallery").to_owned(),
+                title: crate::i18n::tr("Photos").to_owned(),
                 description: String::new(),
                 watermark: String::new(),
                 titles: false,

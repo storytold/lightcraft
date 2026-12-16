@@ -197,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
         cmd!(query "gallery.export", "Export Web Gallery", [], None,
-            "{path: new folder, ids?: photo ids or album?: album id (default selection), preset?: name, title?, description?, titles?: bool, captions?: bool, keywords?: bool, download?: bool, watermark?: as for app.export} → {path, index, photos, warnings}",
+            "{path: new folder, ids?: photo ids or album?: album id (default selection), preset?: name, title?, description?, titles?: bool, captions?: bool, keywords?: bool, download?: bool, watermark?: as for app.export, labels?: {language, photos, photo, previous, next, download, keywords}} → {path, index, photos, warnings}",
             always, |s, p| {
                 crate::export::gallery::prepare(s, p).and_then(|gallery| gallery.run(|_, _| true)).map_err(|e| bad("gallery.export", e))
             }

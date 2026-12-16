@@ -1,17 +1,18 @@
 //! Original templates and stylesheet for the static gallery. A page per photo keeps links
 //! bookmarkable and keyboard navigation available even when scripts are disabled.
 
-use super::PhotoText;
+use super::{Labels, PhotoText};
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
-fn start(title: &str) -> String {
+fn start(labels: &Labels, title: &str) -> String {
+    let language = escape(&labels.language);
     let title = escape(title);
     format!(
         r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="{language}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title><link rel="stylesheet" href="gallery.css">
 </head><body><main>
@@ -19,8 +20,8 @@ fn start(title: &str) -> String {
     )
 }
 
-pub(super) fn index(title: &str, description: &str) -> String {
-    let mut html = start(title);
+pub(super) fn index(labels: &Labels, title: &str, description: &str) -> String {
+    let mut html = start(labels, title);
     html.push_str(&format!("<header><h1>{}</h1>", escape(title)));
     if !description.is_empty() {
         html.push_str(&format!("<p dir=\"auto\">{}</p>", escape(description)));
@@ -37,26 +38,26 @@ pub(super) fn tile(n: usize, title: &str) -> String {
     )
 }
 
-pub(super) fn photo(gallery: &str, text: &PhotoText, file: &str, n: usize, total: usize, download: bool) -> String {
-    let mut html = start(&format!("{} · {gallery}", text.title));
+pub(super) fn photo(labels: &Labels, gallery: &str, text: &PhotoText, file: &str, n: usize, total: usize, download: bool) -> String {
+    let mut html = start(labels, &format!("{} · {gallery}", text.title));
     let title = escape(&text.title);
     let gallery = escape(gallery);
-    html.push_str(&format!(r#"<nav aria-label="Gallery"><a href="index.html"><bdi>{gallery}</bdi></a><span>{n} / {total}</span>"#));
+    html.push_str(&format!(r#"<nav aria-label="{gallery}"><a href="index.html"><bdi>{gallery}</bdi></a><span>{n} / {total}</span>"#));
     if n > 1 {
-        html.push_str(&format!(r#"<a rel="prev" href="photo-{}.html">Previous</a>"#, n - 1));
+        html.push_str(&format!(r#"<a rel="prev" href="photo-{}.html">{}</a>"#, n - 1, escape(&labels.previous)));
     }
     if n < total {
-        html.push_str(&format!(r#"<a rel="next" href="photo-{}.html">Next</a>"#, n + 1));
+        html.push_str(&format!(r#"<a rel="next" href="photo-{}.html">{}</a>"#, n + 1, escape(&labels.next)));
     }
     html.push_str(&format!(r#"</nav><img class="photo" src="{file}" alt="{title}"><h1 dir="auto">{title}</h1>"#));
     if !text.caption.is_empty() {
         html.push_str(&format!("<p dir=\"auto\">{}</p>", escape(&text.caption)));
     }
     if !text.keywords.is_empty() {
-        html.push_str(&format!("<p class=\"keywords\">Keywords · <bdi>{}</bdi></p>", escape(&text.keywords)));
+        html.push_str(&format!("<p class=\"keywords\">{} · <bdi>{}</bdi></p>", escape(&labels.keywords), escape(&text.keywords)));
     }
     if download {
-        html.push_str(&format!(r#"<a class="download" href="{file}" download>Download photo</a>"#));
+        html.push_str(&format!(r#"<a class="download" href="{file}" download>{}</a>"#, escape(&labels.download)));
     }
     html.push_str("</main></body></html>\n");
     html

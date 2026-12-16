@@ -428,8 +428,20 @@ lightcraft-cli run --demo gallery.export path=Proofs ids='[1,2]' \
 ```
 
 Open `Proofs/index.html` in a browser. Keep the folder together when moving or uploading it.
-The index links to individual photo pages with Previous and Next links. Nothing is uploaded.
+The index links to individual photo pages with links to the previous and next photo. Nothing is uploaded.
 The pages use local images, a local stylesheet and system fonts. No script or server is needed.
+
+The desktop app uses the interface language at the start of the export. Standalone commands
+default to English. To supply the page language and labels yourself, pass a `labels` object
+with all seven fields. For example, these English labels change the default gallery title
+to **Proofs** and the numbered photo titles to **Image 1**, **Image 2** and so on.
+
+```json
+{"language":"en-GB","photos":"Proofs","photo":"Image","previous":"Previous image","next":"Next image","download":"Download","keywords":"Keywords"}
+```
+
+Use a language tag such as `en-GB` or `pt-BR` and nonempty text labels of at most 1,024 bytes each.
+The pages escape labels as plain text. The export keeps your own titles, descriptions and captions as written.
 
 The command takes `path`, either ordered `ids` or an `album` id (including smart albums), and
 an optional `title` and `description`. With neither photo source it uses the selection. A gallery

@@ -41,7 +41,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog)
         }
     });
     ui.label(tr("Use an SDR JPEG, PNG, WebP or AVIF preset. Its metadata settings apply to the image files."));
-    text(ui, "field:galleryTitle", "Gallery title", title, "Photo Gallery");
+    text(ui, "field:galleryTitle", "Gallery title", title, "Photos");
     text(ui, "field:galleryDescription", "Description", description, "Optional introduction");
     text(ui, "field:galleryWatermark", "Text watermark", watermark, "Leave blank to use the preset");
     ui.label(tr("Show these fields on the pages, even if the preset omits them from the image files."));
