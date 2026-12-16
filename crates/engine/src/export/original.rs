@@ -67,8 +67,17 @@ fn exif(tag: u16) -> Needs {
     }
 }
 
-fn xmp(name: &str) -> Needs {
-    match name {
+fn xmp(path: &str) -> Needs {
+    if let Some((name, fields)) = path.split_once('/') {
+        // a field of a structure goes out when the structure is one of these and has such a field
+        let known = match name {
+            "Iptc4xmpExt:LocationShown" | "Iptc4xmpExt:LocationCreated" => place_field(fields),
+            "mwg-rs:Regions" => fields.split('/').all(region_field),
+            _ => false,
+        };
+        return if known { Needs::AllExceptCamera } else { Needs::All };
+    }
+    match path {
         "tiff:ImageWidth" | "tiff:ImageLength" | "tiff:Orientation" | "tiff:XResolution" | "tiff:YResolution" | "tiff:ResolutionUnit" => {
             Needs::Nothing
         }
@@ -87,8 +96,26 @@ fn xmp(name: &str) -> Needs {
         "photoshop:City" | "photoshop:State" | "photoshop:Country" => Needs::AllExceptCamera,
         "Iptc4xmpCore:Location" | "Iptc4xmpCore:CountryCode" => Needs::AllExceptCamera,
         "Iptc4xmpExt:LocationShown" | "Iptc4xmpExt:LocationCreated" => Needs::AllExceptCamera,
-        _ if name.starts_with("exif:GPS") => Needs::AllExceptCamera,
+        _ if path.starts_with("exif:GPS") => Needs::AllExceptCamera,
         _ => Needs::All,
+    }
+}
+
+/// The fields of an IPTC Extension location.
+fn place_field(name: &str) -> bool {
+    match name.strip_prefix("Iptc4xmpExt:") {
+        Some(name) => {
+            matches!(name, "City" | "CountryCode" | "CountryName" | "LocationId" | "LocationName" | "ProvinceState" | "Sublocation" | "WorldRegion")
+        }
+        None => matches!(name, "exif:GPSLatitude" | "exif:GPSLongitude" | "exif:GPSAltitude" | "exif:GPSAltitudeRef"),
+    }
+}
+
+/// The names in the structure of face and focus regions.
+fn region_field(name: &str) -> bool {
+    match name.strip_prefix("mwg-rs:") {
+        Some(name) => matches!(name, "AppliedToDimensions" | "RegionList" | "Area" | "Name" | "Type" | "Description" | "FocusUsage" | "BarCodeValue"),
+        None => matches!(name, "stDim:w" | "stDim:h" | "stDim:unit" | "stArea:x" | "stArea:y" | "stArea:w" | "stArea:h" | "stArea:d" | "stArea:unit"),
     }
 }
 

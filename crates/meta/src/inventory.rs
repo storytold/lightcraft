@@ -4,9 +4,9 @@
 //! note, an IPTC dataset, a comment), and an export that copies it byte for byte passes all of them on. Export asks
 //! here before such a copy under a metadata setting that leaves something out.
 
-use crate::heif;
+use crate::{heif, xmp::XmpValue};
 use craft_tiff::{Ifd, ParseOptions, Tiff, Value, tags as t};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One field a file's metadata holds.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -17,7 +17,7 @@ pub enum Field {
     Gps(u16),
     /// The program or firmware that wrote the file: the Exif `Software` tag or `xmp:CreatorTool`.
     Software(String),
-    /// A top-level XMP property, `prefix:name`.
+    /// An XMP property, `prefix:name`, or a field of a structure in one, `prefix:name/prefix:field`.
     Xmp(String),
     /// An IPTC-IIM dataset: record and number.
     Iptc(u8, u8),
@@ -61,11 +61,11 @@ pub struct Inventory {
 
 /// Every metadata field of a JPEG, PNG, WebP, TIFF, PSD/PSB, HEIF/AVIF or JPEG XL file, without decoding the picture.
 /// What only describes how the picture is stored (a JFIF header, an ICC profile) is left out, and so is a text with
-/// nothing in it. Any other kind of file, and one that can't be read to its end, says so in [`Inventory::unread`].
+/// nothing in it. The fields of a JPEG thumbnail count as the file's own. Any other kind of file, and one that can't be read to its end, says so in [`Inventory::unread`].
 pub fn inventory(bytes: &[u8]) -> Inventory {
-    let mut out = Inventory::default();
-    let fields = &mut out.fields;
-    out.unread = if bytes.starts_with(&[0xff, 0xd8]) {
+    let mut found = Found::default();
+    let fields = &mut found;
+    let read = if bytes.starts_with(&[0xff, 0xd8]) {
         jpeg(bytes, fields)
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(bytes, fields)
@@ -83,9 +83,22 @@ pub fn inventory(bytes: &[u8]) -> Inventory {
         tiff(bytes, fields)
     } else {
         Err("this kind of file can't be checked")
+    };
+    Inventory { fields: found.fields, unread: read.err() }
+}
+
+/// The fields collected so far.
+#[derive(Default)]
+struct Found {
+    fields: BTreeSet<Field>,
+    /// How many thumbnails the reader is inside of.
+    depth: u8,
+}
+
+impl Found {
+    fn insert(&mut self, field: Field) {
+        self.fields.insert(field);
     }
-    .err();
-    out
 }
 
 /// `Err` says why there may be more than the fields collected so far.
@@ -96,6 +109,7 @@ const BAD_EXIF: &str = "its Exif can't be read in full";
 const BAD_XMP: &str = "its XMP can't be read in full";
 const BAD_IPTC: &str = "its IPTC data can't be read in full";
 const BAD_RESOURCES: &str = "its Photoshop image resources can't be read in full";
+const BAD_THUMBNAIL: &str = "a thumbnail in it can't be read in full";
 
 /// `len` bytes at `at`, and the position after them.
 fn take(b: &[u8], at: usize, len: usize) -> Result<(&[u8], usize), &'static str> {
@@ -107,7 +121,7 @@ fn number(big_endian: &[u8]) -> usize {
     big_endian.iter().fold(0, |n, &b| n << 8 | usize::from(b))
 }
 
-fn jpeg(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn jpeg(b: &[u8], out: &mut Found) -> Read {
     let mut at = 2;
     loop {
         // a marker: 0xFF, any number of fill bytes, the code
@@ -139,10 +153,27 @@ fn jpeg(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
     }
 }
 
-fn jpeg_segment(marker: u8, payload: &[u8], out: &mut BTreeSet<Field>) -> Read {
+/// A JPEG kept as a thumbnail, with metadata blocks of its own.
+fn thumbnail(b: &[u8], out: &mut Found) -> Read {
+    const DEEPEST: u8 = 2;
+    if !b.starts_with(&[0xff, 0xd8]) || out.depth == DEEPEST {
+        return Err(BAD_THUMBNAIL);
+    }
+    out.depth = out.depth.saturating_add(1);
+    let read = jpeg(b, out);
+    out.depth = out.depth.saturating_sub(1);
+    read.map_err(|_| BAD_THUMBNAIL)
+}
+
+fn jpeg_segment(marker: u8, payload: &[u8], out: &mut Found) -> Read {
     let known = |sig: &[u8]| payload.strip_prefix(sig);
     match marker {
-        0xe0 if known(b"JFIF\0").or(known(b"JFXX\0")).is_some() => {}
+        0xe0 if known(b"JFIF\0").is_some() => {}
+        0xe0 if known(b"JFXX\0").is_some() => match known(b"JFXX\0") {
+            Some([0x10, jpeg @ ..]) => return thumbnail(jpeg, out),
+            Some([0x11 | 0x13, ..]) => {} // pixels
+            _ => return Err(BAD_THUMBNAIL),
+        },
         0xe2 if known(b"ICC_PROFILE\0").is_some() => {}
         0xee if known(b"Adobe").is_some() => {}
         0xe1 => {
@@ -155,6 +186,7 @@ fn jpeg_segment(marker: u8, payload: &[u8], out: &mut BTreeSet<Field>) -> Read {
             let name = if known(b"http://ns.adobe.com/xmp/extension/\0").is_some() { "extended XMP" } else { "a JPEG APP1 block" };
             out.insert(Field::Block(name.into()));
         }
+        0xed if known(b"Adobe_CM\0").is_some() => {} // the colour mode of a thumbnail Photoshop made
         0xed if known(b"Photoshop 3.0\0").is_some() => return resources(known(b"Photoshop 3.0\0").unwrap_or_default(), out),
         0xe0..=0xef => {
             out.insert(Field::Block(format!("a JPEG APP{} block", marker & 0x0f)));
@@ -167,7 +199,7 @@ fn jpeg_segment(marker: u8, payload: &[u8], out: &mut BTreeSet<Field>) -> Read {
     Ok(())
 }
 
-fn png(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn png(b: &[u8], out: &mut Found) -> Read {
     const PICTURE: [&[u8]; 19] = [
         b"IHDR", b"PLTE", b"IDAT", b"tRNS", b"cHRM", b"gAMA", b"iCCP", b"sBIT", b"sRGB", b"cICP", b"mDCV", b"cLLI", b"bKGD", b"hIST", b"pHYs",
         b"sPLT", b"acTL", b"fcTL", b"fdAT",
@@ -199,7 +231,7 @@ fn png(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
     }
 }
 
-fn webp(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn webp(b: &[u8], out: &mut Found) -> Read {
     const PICTURE: [&[u8]; 7] = [b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF", b"ICCP"];
     let little = |b: &[u8]| b.iter().rev().fold(0usize, |n, &b| n << 8 | usize::from(b));
     if little(take(b, 4, 4)?.0).checked_add(8) != Some(b.len()) {
@@ -224,7 +256,7 @@ fn webp(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
 }
 
 /// The boxes of a JPEG XL container.
-fn jxl(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn jxl(b: &[u8], out: &mut Found) -> Read {
     let mut at = 0;
     while at < b.len() {
         let (short, kind_at) = take(b, at, 4)?;
@@ -257,7 +289,7 @@ fn jxl(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
     Ok(())
 }
 
-fn heif_items(bytes: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn heif_items(bytes: &[u8], out: &mut Found) -> Read {
     use craft_heif::items::{Kind, exif_tiff, scan};
     const BAD_ITEMS: &str = "its metadata items can't be read in full";
     let items = scan(bytes).map_err(|_| BAD_ITEMS)?;
@@ -274,13 +306,13 @@ fn heif_items(bytes: &[u8], out: &mut BTreeSet<Field>) -> Read {
     if complete { Ok(()) } else { Err(BAD_ITEMS) }
 }
 
-fn psd(bytes: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn psd(bytes: &[u8], out: &mut Found) -> Read {
     let head = craft_psd::Head::from_bytes(bytes).map_err(|_| BAD_RESOURCES)?;
     head.resources.iter().try_for_each(|r| resource(r.id, &r.data, out))
 }
 
 /// A stream of Photoshop image resources: a JPEG's APP13 segment, or the one a TIFF keeps in tag 34377.
-fn resources(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn resources(b: &[u8], out: &mut Found) -> Read {
     let bad = |_| BAD_RESOURCES;
     let mut at = 0;
     while b.get(at..).is_some_and(|rest| rest.iter().any(|&b| b != 0)) {
@@ -300,20 +332,24 @@ fn resources(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
     Ok(())
 }
 
-fn resource(id: u16, data: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn resource(id: u16, data: &[u8], out: &mut Found) -> Read {
     match id {
         1028 => iptc(data, out),
         1058 | 1059 => tiff(crate::strip_exif_header(data), out),
         1060 => xmp(data, out),
         _ => {
             out.insert(Field::Resource(id));
-            Ok(())
+            match (id, data) {
+                // a thumbnail: 28 bytes about it, the first four of which say whether it is a JPEG
+                (1033 | 1036, [0, 0, 0, 1, ..]) => thumbnail(data.get(28..).ok_or(BAD_THUMBNAIL)?, out),
+                _ => Ok(()),
+            }
         }
     }
 }
 
 /// IPTC-IIM datasets: 0x1C, record, number, a two-byte size (or the size of a longer size), the data.
-fn iptc(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn iptc(b: &[u8], out: &mut Found) -> Read {
     let bad = |_| BAD_IPTC;
     let mut at = 0;
     while b.get(at..).is_some_and(|rest| rest.iter().any(|&b| b != 0)) {
@@ -337,51 +373,94 @@ fn iptc(b: &[u8], out: &mut BTreeSet<Field>) -> Read {
     Ok(())
 }
 
-fn xmp(packet: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn xmp(packet: &[u8], out: &mut Found) -> Read {
     let packet = std::str::from_utf8(packet).map_err(|_| BAD_XMP)?.trim_end_matches('\0');
     let xmp = crate::xmp::parse_xmp_with(packet, &[]).map_err(|_| BAD_XMP)?;
-    for key in xmp.properties.keys().chain(xmp.values.keys()) {
-        let name = key.split('/').next().unwrap_or(key);
-        out.insert(match xmp.properties.get(name).and_then(|v| v.first()) {
-            Some(program) if name == "xmp:CreatorTool" => Field::Software(program.trim().to_string()),
-            _ => Field::Xmp(name.to_string()),
-        });
+    let mut found = BTreeMap::new();
+    let mut budget = 8 << 20;
+    xmp.values.iter().try_for_each(|(name, value)| property(name, value, &mut found, &mut budget))?;
+    for program in xmp.properties.get(CREATOR_TOOL).into_iter().flatten() {
+        out.insert(Field::Software(program.trim().to_string()));
     }
-    if xmp.properties_truncated { Err(BAD_XMP) } else { Ok(()) }
+    // `values` keeps one of a property that is stated twice, the flat list has the texts of both
+    let complete = !xmp.properties_truncated && xmp.properties.iter().all(|(path, texts)| found.get(path).copied().unwrap_or(0) == texts.len());
+    found.into_keys().filter(|path| path != CREATOR_TOOL).for_each(|path| out.insert(Field::Xmp(path)));
+    if complete { Ok(()) } else { Err(BAD_XMP) }
+}
+
+const CREATOR_TOOL: &str = "xmp:CreatorTool";
+
+/// The paths in an XMP property (its own, and those of the fields of a structure or of the structures in a list), with
+/// the number of texts or list items at each. `budget` bounds the length of all paths together.
+fn property(path: &str, value: &XmpValue, out: &mut BTreeMap<String, usize>, budget: &mut usize) -> Read {
+    let list = matches!(value, XmpValue::Array(_));
+    for item in value.items() {
+        if list || matches!(item, XmpValue::Text(_)) {
+            *budget = budget.checked_sub(path.len()).ok_or(BAD_XMP)?;
+            let count = out.entry(path.to_string()).or_default();
+            *count = count.saturating_add(1);
+        }
+        match item {
+            XmpValue::Text(_) => {}
+            XmpValue::Array(_) => property(path, item, out, budget)?,
+            XmpValue::Struct(fields) => {
+                for (name, field) in fields {
+                    *budget = budget.checked_sub(path.len().saturating_add(name.len())).ok_or(BAD_XMP)?;
+                    property(&format!("{path}/{name}"), field, out, budget)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A TIFF stream: a whole file, or the Exif block of another kind of file.
-fn tiff(data: &[u8], out: &mut BTreeSet<Field>) -> Read {
+fn tiff(data: &[u8], out: &mut Found) -> Read {
     let (parsed, complete) = Tiff::parse_with_status(data, &ParseOptions::default()).map_err(|_| BAD_EXIF)?;
-    parsed.ifds.iter().try_for_each(|ifd| directory(ifd, parsed.order, out))?;
+    parsed.ifds.iter().try_for_each(|ifd| directory(ifd, Numbers::Tiff, parsed.order, data, out))?;
     if complete { Ok(()) } else { Err(BAD_EXIF) }
 }
 
-fn directory(ifd: &Ifd, order: craft_tiff::ByteOrder, out: &mut BTreeSet<Field>) -> Read {
+/// Which tags the numbers in a directory stand for: GPS and interoperability directories have some of their own.
+#[derive(Clone, Copy)]
+enum Numbers {
+    Tiff,
+    Gps,
+    Interop,
+}
+
+/// A directory of the TIFF stream `data`, and the ones in it.
+fn directory(ifd: &Ifd, numbers: Numbers, order: craft_tiff::ByteOrder, data: &[u8], out: &mut Found) -> Read {
     for entry in &ifd.entries {
         let block = || match &entry.value {
             Value::Byte(b) | Value::Undefined(b) => b.clone(),
             other => craft_tiff::writer::encode(order, other), // IPTC is often stored as LONGs
         };
         match (entry.tag, &entry.value) {
+            (t::GPS_VERSION_ID, _) if matches!(numbers, Numbers::Gps) => {}
+            (1..=31, _) if matches!(numbers, Numbers::Gps) => out.insert(Field::Gps(entry.tag)),
+            // the rules the file follows, and the format and size of a related picture
+            (1 | 2 | 4096..=4098, _) if matches!(numbers, Numbers::Interop) => {}
             (t::SUB_IFDS | t::EXIF_IFD | t::GPS_IFD | t::INTEROP_IFD, _) => {}
             (t::XMP, _) => xmp(&block(), out)?,
             (t::IPTC_NAA, _) => iptc(&block(), out)?,
             (t::PHOTOSHOP_IMAGE_RESOURCES, _) => resources(&block(), out)?,
             (_, Value::Ascii(s)) if s.trim_matches(|c: char| c == '\0' || c.is_whitespace()).is_empty() => {}
-            (t::SOFTWARE, value) => {
-                out.insert(Field::Software(value.as_str().unwrap_or_default()));
-            }
-            (tag, _) => {
-                out.insert(Field::Exif(tag));
-            }
+            (t::SOFTWARE, Value::Ascii(_)) => entry.value.as_strings().into_iter().for_each(|name| out.insert(Field::Software(name))),
+            (tag, _) => out.insert(Field::Exif(tag)),
         }
     }
-    if let Some(gps) = &ifd.gps {
-        out.extend(gps.entries.iter().filter(|e| e.tag != t::GPS_VERSION_ID).map(|e| Field::Gps(e.tag)));
+    if ifd.contains(t::JPEG_INTERCHANGE_FORMAT) {
+        let number = |tag| ifd.u64(tag).and_then(|n| usize::try_from(n).ok()).ok_or(BAD_THUMBNAIL);
+        let (at, len) = (number(t::JPEG_INTERCHANGE_FORMAT)?, number(t::JPEG_INTERCHANGE_FORMAT_LENGTH)?);
+        if len > 0 {
+            thumbnail(take(data, at, len).map_err(|_| BAD_THUMBNAIL)?.0, out)?;
+        }
     }
-    // the interoperability directory only names the rules the file follows
-    ifd.sub_ifds.iter().chain(ifd.exif.as_deref()).try_for_each(|child| directory(child, order, out))
+    let of_its_own = [(&ifd.exif, Numbers::Tiff), (&ifd.gps, Numbers::Gps), (&ifd.interop, Numbers::Interop)];
+    let pointed_to = of_its_own.into_iter().filter_map(|(child, numbers)| Some((child.as_deref()?, numbers)));
+    let sub_ifds = ifd.sub_ifds.iter().map(|child| (child, Numbers::Tiff));
+    sub_ifds.chain(pointed_to).try_for_each(|(child, numbers)| directory(child, numbers, order, data, out))
 }
 
 #[cfg(test)]
@@ -423,7 +502,8 @@ mod tests {
     fn custom_packet(body: &str) -> String {
         format!(
             "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
-             <rdf:Description xmlns:my='http://example.com/mine/' xmlns:Iptc4xmpExt='http://iptc.org/std/Iptc4xmpExt/2008-02-29/'>\
+             <rdf:Description xmlns:my='http://example.com/mine/' xmlns:Iptc4xmpExt='http://iptc.org/std/Iptc4xmpExt/2008-02-29/' \
+             xmlns:dc='http://purl.org/dc/elements/1.1/' xmlns:tiff='http://ns.adobe.com/tiff/1.0/' xmlns:xmp='http://ns.adobe.com/xap/1.0/'>\
              {body}</rdf:Description></rdf:RDF></x:xmpmeta>"
         )
     }
@@ -477,6 +557,100 @@ mod tests {
         assert!(fields(&jpeg_of(&[blank, named("Second")])).contains(&Field::Xmp("dc:title".into())));
         let maker = Metadata { make: Some("Maker".into()), ..Default::default() };
         assert!(fields(&jpeg_of(&[exif_segment(&Metadata::default()), exif_segment(&maker)])).contains(&Field::Exif(t::MAKE)));
+    }
+
+    /// A JFXX, Exif or Photoshop thumbnail is a JPEG that can have metadata of its own (review of #1704).
+    #[test]
+    fn metadata_in_a_thumbnail_counts_as_the_files_own() {
+        let exif = |entries: craft_tiff::writer::IfdBuilder| {
+            let upright = craft_tiff::writer::IfdBuilder::new().with(t::ORIENTATION, Value::Short(vec![1]));
+            let stream = craft_tiff::writer::TiffWriter::default().write(&[upright, entries]).unwrap();
+            segment(0xe1, &[&b"Exif\0\0"[..], &stream].concat())
+        };
+        let jfxx = |jpeg: &[u8]| jpeg_of(&[segment(0xe0, &[&b"JFXX\0\x10"[..], jpeg].concat())]);
+        let in_exif = |jpeg: &[u8]| {
+            // the writer has no thumbnails: the bytes go in as an undefined tag, and the pointer to them after it
+            let built = |at: u32| {
+                craft_tiff::writer::IfdBuilder::new()
+                    .with(t::JPEG_INTERCHANGE_FORMAT, Value::Long(vec![at]))
+                    .with(t::JPEG_INTERCHANGE_FORMAT_LENGTH, Value::Long(vec![jpeg.len() as u32]))
+                    .with(60000, Value::Undefined(jpeg.to_vec()))
+            };
+            let first = exif(built(0));
+            let at = first.windows(jpeg.len()).position(|w| w == jpeg).unwrap() - 10; // after the marker, length and Exif header
+            jpeg_of(&[exif(built(at as u32))])
+        };
+        let in_photoshop = |jpeg: &[u8]| {
+            let head = [&[0, 0, 0, 1][..], &[0; 24]].concat();
+            jpeg_of(&[app13(&[image_resource(1036, &[&head, jpeg].concat())])])
+        };
+        let maker =
+            Metadata { make: Some("Maker".into()), gps: Some(crate::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
+        let (plain, named) = (jpeg_of(&[segment(0xed, b"Adobe_CM\0\x02")]), jpeg_of(&[exif_segment(&maker)]));
+        for (what, file) in [("JFXX", &jfxx as &dyn Fn(&[u8]) -> Vec<u8>), ("Exif", &in_exif), ("Photoshop", &in_photoshop)] {
+            assert!(fields(&file(&named)).contains(&Field::Exif(t::MAKE)), "{what}");
+            assert!(crate::embeds_location(&file(&named)), "{what}");
+            assert!(!fields(&file(&plain)).contains(&Field::Exif(t::MAKE)), "{what}: a thumbnail without metadata");
+            assert!(!crate::embeds_location(&file(&plain)), "{what}");
+            assert!(inventory(&file(&named[..named.len() - 2])).unread.is_some(), "{what}: a cut-off thumbnail");
+        }
+        assert_eq!(fields(&jfxx(&plain)), []);
+        assert_eq!(fields(&jpeg_of(&[segment(0xe0, b"JFXX\0\x13\x01\x01rgb")])), [], "a thumbnail of pixels");
+        assert!(inventory(&jfxx(&jfxx(&jfxx(&plain)))).unread.is_some(), "thumbnails in thumbnails have an end");
+    }
+
+    /// The GPS and interoperability directories have tags of their own; any other tag in them is read like elsewhere.
+    #[test]
+    fn a_camera_named_in_another_directory_is_listed() {
+        let maker = craft_tiff::writer::IfdBuilder::new().with(t::MAKE, Value::Ascii("Maker".into()));
+        for (pointer, usual) in [(t::INTEROP_IFD, 1), (t::GPS_IFD, t::GPS_VERSION_ID)] {
+            let file = |child: craft_tiff::writer::IfdBuilder| {
+                let mut main = craft_tiff::writer::IfdBuilder::new();
+                let mut exif = craft_tiff::writer::IfdBuilder::new();
+                exif.set_child(pointer, child.with(usual, Value::Ascii("R98".into())));
+                main.set_child(t::EXIF_IFD, exif);
+                craft_tiff::writer::TiffWriter::default().write(&[main]).unwrap()
+            };
+            assert_eq!(fields(&file(Default::default())), [], "{pointer}");
+            assert_eq!(fields(&file(maker.clone())), [Field::Exif(t::MAKE)], "{pointer}");
+        }
+    }
+
+    /// Every program is listed, not only the first (review of #1704).
+    #[test]
+    fn a_second_program_is_listed() {
+        let (ours, camera) = (Field::Software("LightCraft".into()), Field::Software("Firmware 1.0".into()));
+        let exif = craft_tiff::writer::IfdBuilder::new().with(t::SOFTWARE, Value::Ascii("LightCraft\0Firmware 1.0".into()));
+        assert_eq!(fields(&craft_tiff::writer::TiffWriter::default().write(&[exif]).unwrap()), [camera.clone(), ours.clone()]);
+        for programs in [
+            "<xmp:CreatorTool>LightCraft</xmp:CreatorTool><xmp:CreatorTool>Firmware 1.0</xmp:CreatorTool>",
+            "<xmp:CreatorTool><rdf:Seq><rdf:li>LightCraft</rdf:li><rdf:li>Firmware 1.0</rdf:li></rdf:Seq></xmp:CreatorTool>",
+        ] {
+            let found = inventory(&jpeg_of(&[xmp_segment(&custom_packet(programs))])).fields;
+            assert!(found.contains(&ours) && found.contains(&camera), "{found:?}");
+        }
+    }
+
+    /// A field of a structure keeps the property's name in front, also in a list, and a property stated twice isn't
+    /// taken for one (review of #1704).
+    #[test]
+    fn fields_of_xmp_structures_are_listed() {
+        let packet = |body: &str| inventory(&jpeg_of(&[xmp_segment(&custom_packet(body))]));
+        let is_secret = |f: &Field| matches!(f, Field::Xmp(path) if path.starts_with("tiff:Orientation/") && path.ends_with("Secret"));
+        let secret = "<my:Secret>Ann</my:Secret>";
+        for body in [
+            format!("<tiff:Orientation rdf:parseType='Resource'>{secret}</tiff:Orientation>"),
+            format!("<tiff:Orientation><rdf:Description>{secret}</rdf:Description></tiff:Orientation>"),
+            format!("<tiff:Orientation><rdf:Bag><rdf:li rdf:parseType='Resource'>{secret}</rdf:li></rdf:Bag></tiff:Orientation>"),
+            "<tiff:Orientation my:Secret='Ann'>1</tiff:Orientation>".into(),
+        ] {
+            let found = packet(&body);
+            assert!(found.fields.iter().any(is_secret), "{body}: {found:?}");
+        }
+        let list = |field: &str| format!("<tiff:Orientation><rdf:Bag><rdf:li rdf:parseType='Resource'>{field}</rdf:li></rdf:Bag></tiff:Orientation>");
+        assert!(packet(&(list("<my:Known>1</my:Known>") + &list(secret))).unread.is_some(), "the second list");
+        let whole = packet("<tiff:Orientation>1</tiff:Orientation><dc:subject><rdf:Bag/></dc:subject>");
+        assert_eq!((whole.fields.into_iter().collect(), whole.unread), (vec![Field::Xmp("tiff:Orientation".into())], None));
     }
 
     #[test]
