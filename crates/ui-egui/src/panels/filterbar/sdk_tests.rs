@@ -56,4 +56,13 @@ fn the_info_panel_offers_a_library_film_stock() {
     h.settle(std::time::Duration::from_secs(5));
     let film = |id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.film_stock.clone();
     assert_eq!((film(101), film(103)), ("Portra 400".to_string(), String::new()), "only the photo shown");
+    // the change is away from the focus: it is announced through the toast's polite live region
+    let ctx = h.view.ctx.clone();
+    ctx.enable_accesskit();
+    h.step();
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    assert!(
+        tree.nodes.iter().any(|(_, n)| n.value() == Some("Film stock set to Portra 400") && n.live() == Some(egui::accesskit::Live::Polite)),
+        "announced"
+    );
 }
