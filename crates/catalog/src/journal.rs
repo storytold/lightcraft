@@ -74,6 +74,7 @@
 //! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
+//! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -127,9 +128,11 @@ pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
+/// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
+const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -1025,7 +1028,7 @@ impl Journal {
 
     /// Older readers cannot replay these source facts, so the library needs a current snapshot.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
-        if self.behind.is_none() {
+        if !self.behind.is_some_and(|version| version < SOURCE_FACTS_FORMAT_VERSION) {
             return false;
         }
         let mut pending: Vec<_> = ops.iter().collect();

@@ -22,6 +22,9 @@ pub enum Anchor {
 #[serde(default, rename_all = "camelCase")]
 pub struct Watermark {
     pub text: String,
+    /// Expand photo information in the text. Older presets keep their literal lettering.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub photo_tags: bool,
     /// Basic Japanese vertical lettering: upright glyphs in columns from right to left.
     pub vertical: bool,
     /// Text height as a fraction of the image's short edge.
@@ -55,6 +58,7 @@ impl Default for Watermark {
     fn default() -> Self {
         Self {
             text: String::new(),
+            photo_tags: false,
             vertical: false,
             size: 0.035,
             opacity: 0.7,
@@ -72,6 +76,30 @@ impl Default for Watermark {
 }
 
 impl Watermark {
+    pub(super) fn uses_photo_tags(&self) -> bool {
+        self.photo_tags && self.image.trim().is_empty() && self.text.contains('{')
+    }
+
+    /// Resolve a per-photo copy of the export watermark. Like a slide's text overlay,
+    /// this is visible lettering, independent of which metadata is embedded in the file.
+    /// Rights overrides apply here too, without file-name sanitization.
+    pub fn expand_text(&mut self, photo: &lightcraft_catalog::Photo, rights: Option<&super::RightsOverride>) {
+        if !self.uses_photo_tags() {
+            return;
+        }
+        let mut photo = std::borrow::Cow::Borrowed(photo);
+        if let Some(rights) = rights {
+            if let Some(creator) = &rights.creator {
+                photo.to_mut().meta.creator = creator.trim().to_owned();
+            }
+            if let Some(notice) = &rights.copyright {
+                photo.to_mut().meta.copyright = notice.trim().to_owned();
+            }
+        }
+        self.text = crate::slide_overlay::expand(&self.text, &photo);
+        self.photo_tags = false;
+    }
+
     /// `rotation` in clockwise quarter turns.
     fn quarter_turns(&self) -> u8 {
         match self.rotation {

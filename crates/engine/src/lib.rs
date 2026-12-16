@@ -1966,6 +1966,15 @@ impl Session {
             if o.contains_key("channel_mixer") {
                 o.insert("channel_mixer".into(), new_json["channel_mixer"].clone());
             }
+            // The crop rectangle is defined in the frame rotated by the straighten angle, so the two go
+            // over together: a rectangle alone would land in the wrong place on a photo whose angle
+            // differs, and Constrain Crop does not refit a carried rectangle. The aspect lock and the
+            // flips stay leaf-wise.
+            if let Some(c) = o.get_mut("crop").and_then(Value::as_object_mut)
+                && c.contains_key("geometry")
+            {
+                c.insert("geometry".into(), new_json["crop"]["geometry"].clone());
+            }
             // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
             // photo's whole measurement (null when it was cleared), never the leaves that changed.
             // Switching the conversion on sends it too, also through the section eye, where the
@@ -1975,14 +1984,16 @@ impl Session {
             let switched_on =
                 !lightcraft_pipeline::negative::enabled(old) && lightcraft_pipeline::negative::enabled(new) && new.negative.measured.is_some();
             let carries = switched_on
-                || o.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured") || n.contains_key("measure_neutral"));
+                || o.get("negative")
+                    .and_then(Value::as_object)
+                    .is_some_and(|n| n.contains_key("measured") || n.contains_key("measure_neutral") || n.contains_key("measure_border"));
             if carries {
                 let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
                 if let Some(n) = n.as_object_mut() {
                     // (no measurement before or after is no change to it: only the choice goes, and
                     // a target that has a measurement keeps its choice, see `auto_sync_ops`)
                     let unmeasured = old.negative.measured.is_none() && new.negative.measured.is_none();
-                    for k in ["measured", "measure_neutral"] {
+                    for k in ["measured", "measure_neutral", "measure_border"] {
                         if k == "measured" && unmeasured {
                             continue;
                         }
@@ -2025,6 +2036,7 @@ impl Session {
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
                     synced.negative.measure_neutral = d.negative.measure_neutral;
+                    synced.negative.measure_border = d.negative.measure_border;
                 }
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);

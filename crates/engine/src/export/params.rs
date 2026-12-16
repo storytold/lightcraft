@@ -93,8 +93,22 @@ pub fn apple_photos_unsupported() -> Option<&'static str> {
 
 /// The keys of a `watermark` object ([`Watermark`], camelCase). `inset` sets `insetX` and `insetY`
 /// together (what versions before the two margins wrote); either of those, when given, wins.
-pub const WATERMARK_PARAMS: &[&str] =
-    &["text", "vertical", "size", "opacity", "anchor", "insetX", "insetY", "inset", "rotation", "color", "shadow", "image", "imageWidth"];
+pub const WATERMARK_PARAMS: &[&str] = &[
+    "text",
+    "photoTags",
+    "vertical",
+    "size",
+    "opacity",
+    "anchor",
+    "insetX",
+    "insetY",
+    "inset",
+    "rotation",
+    "color",
+    "shadow",
+    "image",
+    "imageWidth",
+];
 
 /// The keys of a `rights` object ([`RightsOverride`], camelCase).
 pub const RIGHTS_PARAMS: &[&str] = &["creator", "copyright", "copyrightStatus", "usageTerms", "copyrightUrl"];
@@ -145,6 +159,11 @@ fn whole(v: &serde_json::Value) -> Option<i64> {
 /// `insetY` is missing.
 fn watermark_from_json(v: &serde_json::Value) -> serde_json::Result<Watermark> {
     let mut v = v.clone();
+    if let Some(o) = v.as_object_mut()
+        && o.get("photoTags").is_some_and(serde_json::Value::is_null)
+    {
+        o.remove("photoTags");
+    }
     if let Some(o) = v.as_object_mut()
         && let Some(inset) = o.remove("inset")
     {
@@ -344,14 +363,16 @@ impl ExportOptions {
                 _ => return Err(bad(unknown_key("parameter", k, &known))),
             }
         }
-        // a rendered file takes its rights with the metadata: under `none` it embeds nothing, so they
-        // would silently do nothing. Original and DNG exports write the XMP packet whatever `metadata`
-        // says, so `rights` takes effect there; a format not known yet is judged when it exports.
+        // A rendered file with metadata off can still show a creator or copyright in
+        // its watermark. Original and DNG exports always write an XMP packet.
         if format.is_some_and(ExportFormat::is_rendered)
             && obj.get("metadata").and_then(Value::as_str).and_then(MetadataPolicy::parse) == Some(MetadataPolicy::None)
             && obj.get("rights").and_then(Value::as_object).is_some_and(|r| r.values().any(|v| !v.is_null()))
         {
-            return Err(bad("`rights` has no effect with `metadata` none: a rendered export then embeds no metadata (choose another `metadata` policy, or leave `rights` out; original and dng exports write `rights` to their XMP)".into()));
+            let opts = Self::from_json(p);
+            if opts.rights != opts.watermark_rights() {
+                return Err(bad("a field in `rights` has no effect with `metadata` none. Keep only creator or copyright used by a text watermark, or choose another metadata policy".into()));
+            }
         }
         // issue #1952: a depth the format doesn't have would be written at the format's own depth
         if let (Some(format), Some(depth)) = (format, obj.get("bitDepth").and_then(whole)) {
@@ -409,7 +430,7 @@ impl ExportOptions {
             Value::Object(o) => o,
             _ => {
                 return Err(bad(
-                    "`watermark` must be text or an object {text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}".into(),
+                    "`watermark` must be text or an object {text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}".into(),
                 ));
             }
         };
@@ -427,7 +448,7 @@ impl ExportOptions {
                 "text" | "image" => {
                     v.as_str().ok_or_else(|| bad(format!("`watermark.{k}` must be a string")))?;
                 }
-                "vertical" | "shadow" => {
+                "vertical" | "shadow" | "photoTags" => {
                     v.as_bool().ok_or_else(|| bad(format!("`watermark.{k}` must be true or false")))?;
                 }
                 "size" => frac(k, v, WATERMARK_SIZE_RANGE, "fraction of the short edge")?,
@@ -586,6 +607,27 @@ impl ExportOptions {
             o.retain(|_, v| !v.is_null());
         }
         v
+    }
+
+    /// Preset overrides that can still be drawn when no metadata is embedded.
+    pub fn watermark_rights(&self) -> Option<Box<RightsOverride>> {
+        use std::cell::Cell;
+        let rights = self.rights.as_deref()?;
+        let wm = self.watermark.as_ref().filter(|w| w.uses_photo_tags())?;
+        // Use the renderer's token reader for spelling, case, and the boundaries of
+        // formatted dates. A caption containing braces is never read as another tag.
+        let creator = Cell::new(None);
+        let copyright = Cell::new(None);
+        craft_naming::expand_tokens_with(&wm.text, &craft_naming::NameInput::new(""), 1, 1, &|name, _, _| {
+            match name {
+                "creator" => creator.set(rights.creator.as_ref()),
+                "copyright" => copyright.set(rights.copyright.as_ref()),
+                _ => {}
+            }
+            Some(String::new())
+        });
+        let used = RightsOverride { creator: creator.get().cloned(), copyright: copyright.get().cloned(), ..Default::default() };
+        (!used.is_empty()).then(|| Box::new(used))
     }
 
     /// Whether `p` names an output size (any of the size params, even 0 = full size).
