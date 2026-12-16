@@ -1676,6 +1676,14 @@ pub fn specs() -> Vec<CommandSpec> {
                             o.remove("negative");
                         }
                         let keys: Vec<String> = pr.settings.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+                        // (`negative` holds two groups: the preset keeps the one or both it had, not the whole object)
+                        let had: Vec<&String> =
+                            pr.settings.get("negative").and_then(Value::as_object).map(|n| n.keys().collect()).unwrap_or_default();
+                        let is_measurement = |k: &str| lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k);
+                        let (conversion, measurement) = (had.iter().any(|k| !is_measurement(k)), had.iter().any(|k| is_measurement(k)));
+                        if let Some(n) = current.get_mut("negative").and_then(Value::as_object_mut) {
+                            n.retain(|k, _| if is_measurement(k) { measurement } else { conversion });
+                        }
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }
                 };

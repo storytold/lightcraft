@@ -1968,3 +1968,38 @@ fn photos_run_without_a_selection() {
     let r = s.execute("develop.negativeRoll", &json!({"photos": ids})).unwrap();
     assert_eq!(r["measured"].as_array().map(Vec::len), Some(2), "{r}");
 }
+
+#[test]
+fn updating_a_preset_keeps_which_negative_groups_it_had() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    let keys = |s: &Session, pid: &str| -> Vec<String> {
+        let p = s.presets.iter().find(|p| p.id == pid).unwrap();
+        p.settings["negative"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
+    };
+    let measurement = |k: &String| lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k.as_str());
+    let make = |s: &mut Session, name: &str, groups: serde_json::Value| {
+        s.execute("preset.create", &json!({"name": name, "groups": groups})).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let conversion = make(&mut s, "Conversion", json!(["convertNegative"]));
+    let measuring = make(&mut s, "Measuring", json!(["negativeMeasurement"]));
+    let both = make(&mut s, "Both", json!(["convertNegative", "negativeMeasurement"]));
+    let before: Vec<_> = [&conversion, &measuring, &both].iter().map(|p| keys(&s, p)).collect();
+    // a photo with another conversion and measurement
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.negative", &json!({"preset": "Portra 400"})).unwrap();
+    for p in [&conversion, &measuring, &both] {
+        s.execute("preset.update", &json!({"id": p})).unwrap();
+    }
+    let after: Vec<_> = [&conversion, &measuring, &both].iter().map(|p| keys(&s, p)).collect();
+    assert!(!before[0].is_empty() && !before[1].is_empty() && !before[2].is_empty(), "{before:?}");
+    assert!(after[0].iter().all(|k| !measurement(k)), "the conversion preset gained a measurement: {after:?}");
+    assert!(after[1].iter().all(measurement), "the measurement preset gained the conversion: {after:?}");
+    assert!(after[2].iter().any(measurement) && after[2].iter().any(|k| !measurement(k)), "{after:?}");
+    for (b, a) in before.iter().zip(&after) {
+        let (mut b, mut a) = (b.clone(), a.clone());
+        b.sort();
+        a.sort();
+        assert_eq!(a, b, "the keys stay the same");
+    }
+}
