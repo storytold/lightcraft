@@ -495,13 +495,20 @@ fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
 /// Changes `a` to `b` (one entry under two spellings) by way of a free temporary name beside it,
 /// so each step is a real rename. When the second step fails, the file is put back under `a`; if
 /// that fails too, the error names where the file is. The temporary name is short and doesn't
-/// include `a`'s, so a name near the length limit still has room for the hop (#5847).
+/// include `a`'s, so a name near the length limit still has room for the hop (#5847). A name that another move
+/// beside it takes between the look and the rename is passed over for the next one.
 fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
-    let temp = (0..1000u32)
-        .map(|k| a.with_file_name(format!(".lc-respell-{}-{k}", std::process::id())))
-        .find(|p| !fs.exists(p))
-        .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", a.display())))?;
-    fs.rename_no_replace(a, &temp)?;
+    let mut free = (0..1000u32).map(|k| a.with_file_name(format!(".lc-respell-{}-{k}", std::process::id()))).filter(|p| !fs.exists(p));
+    let temp = loop {
+        let Some(temp) = free.next() else {
+            return Err(std::io::Error::other(format!("no free temporary name beside {}", a.display())));
+        };
+        match fs.rename_no_replace(a, &temp) {
+            Ok(()) => break temp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
     match fs.rename_no_replace(&temp, b) {
         Ok(()) => Ok(()),
         Err(e) => match fs.rename_no_replace(&temp, a) {
@@ -525,6 +532,7 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 #[cfg(all(test, unix))]
 mod open_regular_tests {
     use super::{MoveFs, RealFs, open_regular, respell_through_temp, same_contents};
+    use std::path::Path;
 
     #[test]
     fn packet_refuses_fifo_without_a_writer() -> std::io::Result<()> {
@@ -646,6 +654,56 @@ mod open_regular_tests {
         done?;
         assert_eq!(names, [format!("{stem}.jpg")]);
         assert_eq!(kept?, b"photo");
+        Ok(())
+    }
+
+    /// [`RealFs`], except that every temporary name looks free: another move took it after the look.
+    struct TakenAfterTheLook;
+
+    impl MoveFs for TakenAfterTheLook {
+        fn exists(&self, p: &Path) -> bool {
+            !p.to_string_lossy().contains(".lc-respell-") && RealFs.exists(p)
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            RealFs.is_file(p)
+        }
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            RealFs.same_file(a, b)
+        }
+        fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.rename_no_replace(a, b)
+        }
+        fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.respell(a, b)
+        }
+        fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.copy_no_replace(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(p)
+        }
+        fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+            RealFs.stem_sibling(sidecar)
+        }
+    }
+
+    /// Given the first temporary name taken by another move between the look and the rename, when a name changes
+    /// case through a temporary one, then the next name is used: the change is made and the other file is untouched.
+    #[test]
+    fn a_temporary_name_taken_after_the_look_is_passed_over() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-taken-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (a, b, taken) = (dir.join("IMG_1.JPG"), dir.join("img_1.jpg"), dir.join(format!(".lc-respell-{}-0", std::process::id())));
+        std::fs::write(&a, b"photo")?;
+        std::fs::write(&taken, b"other")?;
+        let done = respell_through_temp(&TakenAfterTheLook, &a, &b);
+        let mut names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        let (kept, other) = (std::fs::read(&b), std::fs::read(&taken));
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        assert_eq!(names, [format!(".lc-respell-{}-0", std::process::id()), "img_1.jpg".to_string()]);
+        assert_eq!((kept?, other?), (b"photo".to_vec(), b"other".to_vec()));
         Ok(())
     }
 
