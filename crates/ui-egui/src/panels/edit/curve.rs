@@ -1,7 +1,7 @@
 use super::sliders::control;
 use super::{
     Align2, Color32, DevelopSettings, Icon, LightcraftApp, Mesh, PARAM_AMOUNTS, ParametricGraph, PhotoId, Point, Pos2, Rect, RichText, Sense, Stroke,
-    Tokens, Vertex, controls, hex, json, paint, pos2, text_button, text_button_quiet, vec2,
+    Tokens, Vertex, controls, hex, json, paint, pos2, text_button_quiet, vec2,
 };
 use super::{Histogram, Slot};
 use crate::panels::detail::host;
