@@ -85,7 +85,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
             };
             note(ui, tr(why), t.text_dim);
             if status["runtime"] != false {
-                ui.add_space(gap.tight);
+                ui.add_space(gap.row);
                 let r = ui.small_button(tr("Open Settings…"));
                 register(ui, "aidefringe:settings", r.rect);
                 if r.clicked() {
@@ -120,7 +120,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
         Some("failed") => {
             egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
                 note(ui, &tr_format!("AI Defringe failed: {why}", why = photo["error"].as_str().unwrap_or("")), t.caution);
-                ui.add_space(gap.tight);
+                ui.add_space(gap.row);
                 let r = ui.small_button(tr("Try again"));
                 register(ui, "aidefringe:retry", r.rect);
                 if r.clicked() {

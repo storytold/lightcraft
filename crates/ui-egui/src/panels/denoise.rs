@@ -346,7 +346,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
             } else if amount > 0.0 {
                 egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
                     note(ui, "Its denoised picture is not made yet, and pictures are not made on their own (Settings, AI Denoise).", t.text_dim);
-                    ui.add_space(gap.tight);
+                    ui.add_space(gap.row);
                     let r = ui.small_button(crate::i18n::tr("Make it now"));
                     register(ui, "denoise:make", r.rect);
                     if r.clicked() {
@@ -375,6 +375,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
                 let color = if unsupported { t.text_dim } else { t.caution };
                 note(ui, &sentence(&why), color);
                 if !unsupported {
+                    ui.add_space(gap.row);
                     let r = ui.small_button(crate::i18n::tr("Try again"));
                     register(ui, "denoise:retry", r.rect);
                     if r.clicked() {

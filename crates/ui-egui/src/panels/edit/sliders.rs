@@ -543,7 +543,8 @@ pub(super) struct HeaderClicks {
 /// row starts the next one (long translations in a narrow panel, such as German *Zurücksetzen* beside HDR), so none
 /// covers another; Reset stays right-aligned on whichever row it lands.
 pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: &str) -> HeaderClicks {
-    let between = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let between = gap.item;
     let mut clicks = HeaderClicks::default();
     let avail = ui.available_width();
     let left = [("auto", "Auto", false), ("bw", "B&W", bw), ("hdr", "HDR", hdr)];
@@ -572,6 +573,9 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
     };
     let last = rows.len() - 1;
     for (r, row) in rows.iter().enumerate() {
+        if r > 0 {
+            ui.add_space(gap.row);
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = between;
             for &i in row {
@@ -594,6 +598,7 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
         });
     }
     if !reset_on_last {
+        ui.add_space(gap.row);
         ui.horizontal(|ui| reset(ui, &mut clicks));
     }
     clicks
