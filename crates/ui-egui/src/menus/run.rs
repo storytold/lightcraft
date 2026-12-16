@@ -207,6 +207,31 @@ fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, Strin
     }
 }
 
+fn histogram_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    const C: &str = "view.histogram";
+    use crate::state::HistogramMode;
+    let mode = match p.get("mode").filter(|v| !v.is_null()) {
+        Some(value) => Some(serde_json::from_value::<HistogramMode>(value.clone()).map_err(|_| "view.histogram: mode must be rgb or lab")?),
+        None => None,
+    };
+    let mut channels = app.ui.lab_channels;
+    let mut setting = mode.is_some();
+    for (field, key) in channels.iter_mut().zip(["l", "a", "b"]) {
+        if let Some(on) = bool_param(C, p, key)? {
+            *field = on;
+            setting = true;
+        }
+    }
+    if !channels.contains(&true) {
+        return Err("view.histogram: keep at least one Lab channel visible".into());
+    }
+    let show = bool_param(C, p, "show")?.unwrap_or(if setting { app.ui.histogram } else { !app.ui.histogram });
+    app.ui.histogram = show;
+    app.ui.histogram_mode = mode.unwrap_or(app.ui.histogram_mode);
+    app.ui.lab_channels = channels;
+    Ok(json!({"show":show,"mode":app.ui.histogram_mode,"l":channels[0],"a":channels[1],"b":channels[2]}))
+}
+
 /// An optional `space` parameter, the colour space the scopes measure in: absent or null is `None`, one of
 /// `srgb`, `displayP3`, `adobeRgb` or `rec2020` is that space, anything else is refused.
 fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engine::pipeline::OutputSpace>, String> {
@@ -1172,10 +1197,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"on": app.ui.hdr_visualize}))
         }
         "view.softProof" => view_soft_proof_command(app, id, p),
-        "view.histogram" => {
-            app.ui.histogram = !app.ui.histogram;
-            Ok(Value::Null)
-        }
+        "view.histogram" => histogram_command(app, p),
         "view.pixelValues" => {
             // {show?, format?: rgb | rgbPercent | hsl | hsb | lab}; no params toggles the strip, a
             // format alone leaves it shown or hidden; a bad value changes nothing

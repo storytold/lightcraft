@@ -20,6 +20,15 @@ pub use view::{
     THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
 };
 
+/// Distribution shown in the Edit panel's histogram.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistogramMode {
+    #[default]
+    Rgb,
+    Lab,
+}
+
 /// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
 /// once ([`ScopeStack`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -369,6 +378,9 @@ pub struct UiState {
     /// opened painted after the update (#3888). The control channel still reads and sets them.
     pub show_clipping: bool,
     pub histogram: bool,
+    pub histogram_mode: HistogramMode,
+    /// L*, a*, b*, in display order. At least one stays visible.
+    pub lab_channels: [bool; 3],
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
     /// Waveform); with two or more on they are tabs.
     pub scopes: ScopeStack,
@@ -896,6 +908,8 @@ impl Default for UiState {
             single_panel: false,
             show_clipping: false,
             histogram: true,
+            histogram_mode: HistogramMode::Rgb,
+            lab_channels: [true; 3],
             scopes: ScopeStack::default(),
             legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
@@ -1161,6 +1175,9 @@ impl UiState {
 
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
+        if !self.lab_channels.contains(&true) {
+            self.lab_channels = [true; 3];
+        }
         self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
         self.import_thumb_size = crate::import::thumb_size(self.import_thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);

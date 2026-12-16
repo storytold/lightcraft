@@ -310,6 +310,19 @@ empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"l
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
 
+### Lab histogram
+
+Right-click the Edit panel histogram or focus it and press Shift+F10 to switch
+between **RGB Histogram** and **Lab Histogram**. In Lab mode each channel
+has its own scale. The checkboxes choose which rows to show. The distribution
+uses the edited scope preview as it appears in sRGB, with D65 white, like
+Pixel Values. Use RGB mode for the exposure zones and HDR stop scale.
+
+Use `engine.execute` with `view.histogram` and
+`{"show":true,"mode":"lab","l":true,"a":false,"b":true}` for L* and b*.
+At least one Lab channel must stay selected. The choices persist across
+mode changes. With no parameters the command toggles the histogram.
+
 ## External controllers
 
 External apps can use this channel to send commands and poll the running desktop app for feedback

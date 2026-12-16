@@ -135,6 +135,12 @@ fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuer
     Ok(ScopeQuery { image: rendered.image, at, cells, space })
 }
 
+fn lab_histogram(s: &mut Session, p: &Value) -> crate::Result<Value> {
+    let ScopeQuery { image, space, .. } = scope_query(s, p, "photo.labHistogram")?;
+    let h = lightcraft_raster::scope::LabHistogram::of(&image, &space.scope_space());
+    Ok(json!({"space":space.id(),"white":"D65","total":h.total,"l":&h.l[..],"a":&h.a[..],"b":&h.b[..]}))
+}
+
 /// `photo.vectorscope`: render the photo small and measure it ([`lightcraft_raster::scope`]).
 fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
     use lightcraft_raster::scope::{SkinTones, Vectorscope, chroma_in, color_at, hue_degrees};
@@ -307,6 +313,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id?, size?: 512, at?: [x, y], cells?: false, space?: \"srgb\"} → {space, total, peak, skinShare, reach, skinTones: {centerDegrees, halfWidthDegrees, minChroma, maxChroma}, at?: {rgb, hsl, hsb, lab, cb, cr, hueDegrees, inSkinRange}, gridSize?, counts?} — the photo's colors on the BT.709 Cb/Cr plane, as the Vectorscope under the Histogram plots them (unmagnified), measured on a render whose long edge is `size` (64..=2048) in the color space `space` (srgb, displayP3, adobeRgb or rec2020; sRGB unless given; echoed back), with that space's own luma weights for Cb/Cr and its skin tone band (`skinTones.centerDegrees` is where the band sits in that space). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render (`rgb` is encoded in `space`). `skinShare` is the fraction of its colorful pixels in the skin tone range. `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it in the pixel readout and on the scope: `rgb` 0..255, `hsl` and `hsb` as [degrees, 0..1, 0..1], `lab` CIE L*a*b* (D65). `cells: true` adds the `gridSize` × `gridSize` grid of counts, row 0 at the top (+Cr)",
             always,
             vectorscope
+        ),
+        cmd!(
+            read "photo.labHistogram",
+            "Lab Histogram",
+            [],
+            None,
+            "{id?, size?: 512, space?: \"srgb\"} → {space, white, total, l, a, b}. Sample the edited photo in the chosen scope space, converted to sRGB as in Pixel Values. CIE Lab with D65 white. Counts at integer values of L* (0 to 100) and a*, b* (−128 to 127, neutral at index 128).",
+            always,
+            lab_histogram
         ),
         cmd!(
             read "photo.waveform",

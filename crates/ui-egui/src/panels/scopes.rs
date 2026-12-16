@@ -184,7 +184,7 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
 
 /// Ask for the scopes' render of `id` as the loupe shows it: cropped, soft-proofed and with hidden
 /// grading wheels hidden, a draft while a control is being dragged, in the scopes' colour space.
-fn request(app: &mut LightcraftApp, id: PhotoId) {
+pub(crate) fn request(app: &mut LightcraftApp, id: PhotoId) {
     if let Some(job) = job(app, id) {
         app.renderer.request(Slot::Scopes, job, PRIORITY);
     }
