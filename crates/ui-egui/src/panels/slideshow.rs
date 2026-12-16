@@ -91,7 +91,7 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
     app.ui.fullscreen = true;
     app.ui.zoom = crate::state::Zoom::Fit;
     app.ui.tool.clear();
-    let _ = app.session.end_interaction();
+    app.end_drag();
     Ok(out)
 }
 

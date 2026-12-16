@@ -43,7 +43,12 @@ LightCraft wrote before another app rejected the photo. Develop settings come fr
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that will be recalculated, and other
-unmapped adjustments; they do not change the source packet or become catalog edits.
+unmapped adjustments; they do not change the source packet or become catalog edits. The toast at the end of the
+import groups warnings that say the same thing about different photos into one counted line. It lists at most six
+lines and eight field names per line, each list ending in “+N more”. A counted line names no photos: every warning,
+with its photo’s path, is also written to the log (Help ▸ Open Log Folder), and `library.import`’s report lists them
+all. Pressing the toast dismisses it, and the press does not reach what is under it. Its ✕ button is reachable with
+Tab and responds to Return or Space (#3050).
 
 Manual rereading and undo leave the JPEG original unchanged. Manual rereading also leaves sidecar files unchanged,
 even with automatic XMP writing on. With automatic XMP writing off (the default), undo/redo leave sidecars unchanged;
@@ -223,7 +228,7 @@ application's renderer and is not mapped: the photo keeps LightCraft's own proce
 | `ShadowTint`, `RedHue/Saturation`, `GreenHue/Saturation`, `BlueHue/Saturation` | `calibration.shadows_tint`, `calibration.red_hue/red_sat`, … | Calibration panel, 1:1 |
 | `PerspectiveVertical/Horizontal/Rotate/Scale/Aspect/X/Y` | `geometry.vertical/horizontal/rotate/scale/aspect/offset_x/offset_y` | |
 | `PerspectiveUpright` | `geometry.upright` | 0 off, 1 auto, 2 level, 3 vertical, 4 full, 5 guided; saved `UprightTransform_*` matrices are not imported, so photo import reports that Lightroom geometry was not preserved and the selected mode will be recalculated |
-| `HasCrop`, `CropLeft/Top/Right/Bottom`, `CropAngle` | `crop.geometry` | normalized edges → rect; angle in degrees; `HasCrop="False"` → no crop |
+| `HasCrop`, `CropLeft/Top/Right/Bottom`, `CropAngle` | `crop.geometry` | normalized edges → rect; angle in degrees; `HasCrop="False"` → no crop; the output dimensions other tools write beside it (`CropHeight` / `CropWidth` in `CropUnit` units) are ignored while the crop is consumed - the edges carry the rect - and `CropUnit` / `CropUnits` are unit labels only |
 
 Values pass through our control specs, so anything outside our slider ranges gets clamped.
 Lightroom's deferred numeric value `-999999` is omitted before mapping or clamping, including in
@@ -249,6 +254,16 @@ either order. The look's embedded `Parameters` are not read.
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
 process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
 own settings). Local adjustments and spot removal are read as described below.
+
+**Reported, not applied:** the legacy leftovers (`Defringe`, `Smoothness`, the process-version 2010 channel curves
+`ToneCurveRed/Green/Blue` - the old master `ToneCurve` is read when the packet has no 2012 curve), the ACR HDR display fields (`SDRBlend` and its siblings, `HDRMaxValue`,
+`ToneMapStrength`), `ChromaticAberrationR/B`, `MoireFilter`, `ToggleStyleAmount` / `ToggleStyleDigest`, the
+lens-profile strengths away from their default (`LensProfileDistortionScale`, `LensProfileVignettingScale`,
+`LensProfileChromaticAberrationScale`), a used `PointColors` set, `LookName`, `Highlight2012`,
+`DepthBasedCorrections` / `DepthMapInfo` and a stray top-level `RangeMaskMapInfo` reach the import report as
+unmapped adjustments. The packet bookkeeping beside them
+(auto-defaults, preview cache, file handling, profile match keys, `Converter`, `What`) is ignored silently. The
+coverage test in `crates/engine/src/crs/tests.rs` keeps every field of the Adobe registry in one of those buckets.
 
 ## Spot removal
 
