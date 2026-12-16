@@ -34,6 +34,7 @@ Choose **View** > **Compare** to see two photos side by side with synced zoom an
 
 ## Good to know
 
+- Choose **View** > **Loupe Overlay** > **3×3 Composition Grid** to check the horizon or where a subject falls in the frame. The guides follow the photo in Detail and each tile in Survey. They stay out of Crop, edit history and exports.
 - **Rejected** only marks a photo for culling. It does not delete the original or remove it from the library.
 - The sidebar has **Picks** for the photos you flagged. The search box understands fields, for example `rating:>3 flag:pick`.
 - Choose **Help** > **Keyboard Shortcuts** to see every shortcut.

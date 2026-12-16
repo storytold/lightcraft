@@ -368,6 +368,8 @@ pub struct UiState {
     /// a settings file from before #3638 kept them on when they only drew a frame, and every photo
     /// opened painted after the update (#3888). The control channel still reads and sets them.
     pub show_clipping: bool,
+    /// Session-only thirds over the loupe and Survey photos, independent of Crop's guides.
+    pub composition_grid: bool,
     pub histogram: bool,
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
     /// Waveform); with two or more on they are tabs.
@@ -913,6 +915,7 @@ impl Default for UiState {
             open_flyouts: vec![],
             single_panel: false,
             show_clipping: false,
+            composition_grid: false,
             histogram: true,
             scopes: ScopeStack::default(),
             legacy_scope: None,
@@ -1192,6 +1195,7 @@ impl UiState {
         self.dialog = None;
         self.fullscreen = false;
         self.show_clipping = false;
+        self.composition_grid = false;
         // (a hand-edited settings file may name a space the scopes don't offer)
         if !SCOPE_SPACES.contains(&self.scope_space) {
             self.scope_space = lightcraft_engine::pipeline::OutputSpace::Srgb;

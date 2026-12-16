@@ -5326,6 +5326,66 @@ fn settings_dialog_by_keyboard_and_clicks() {
     h.settle(SETTLE);
 }
 
+#[test]
+fn composition_grid_tracks_the_photo_without_editing_it_or_replacing_crop_guides() {
+    // Inspect the lines themselves. A guide at one third of the *visible* area would slip
+    // across the photo when panning. A second stroke may outline a guide for contrast.
+    fn thirds(h: &Headless) -> bool {
+        let r = h.app.image_rect.unwrap();
+        let close = |a: f32, b: f32| (a - b).abs() < 2.0;
+        [1.0 / 3.0, 2.0 / 3.0].into_iter().all(|f| {
+            let q = r.min + r.size() * f;
+            let mut vertical = false;
+            let mut horizontal = false;
+            for shape in &h.view.shapes {
+                if let egui::Shape::LineSegment { points: [a, b], .. } = &shape.shape {
+                    vertical |= close(a.x, q.x) && close(b.x, q.x) && close(a.y, r.top()) && close(b.y, r.bottom());
+                    horizontal |= close(a.y, q.y) && close(b.y, q.y) && close(a.x, r.left()) && close(b.x, r.right());
+                }
+            }
+            vertical && horizontal
+        })
+    }
+
+    let mut h = demo([1100.0, 740.0]);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    h.app.run("view.detail", json!({})).unwrap();
+    h.settle(SETTLE);
+    let id = h.app.session.active().unwrap();
+    let before = h.app.session.catalog.photo(id).unwrap().clone();
+    let undo = h.app.session.undo.len();
+    let cmd = "view.compositionGrid";
+    assert!(!thirds(&h));
+    let reply = h.request("engine.execute", json!({"command": cmd}), SETTLE);
+    assert_eq!(reply["result"]["on"], true, "{reply}");
+    h.step();
+    assert!(thirds(&h));
+    assert_eq!(crate::menus::menubar::checked(&h.app, cmd), Some(true));
+    assert!(h.app.run(cmd, json!({"on": "yes"})).is_err());
+    let fit = h.app.image_rect.unwrap();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 125}, "pan": [0.42, 0.6]})).unwrap();
+    h.settle(SETTLE);
+    assert_ne!(h.app.image_rect, Some(fit));
+    assert!(thirds(&h), "the guides follow the zoomed and panned photo");
+
+    h.app.ui.crop_overlay = crate::state::CropOverlay::None;
+    h.app.run("panel.crop", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(!thirds(&h), "Crop has its own guides");
+    h.app.run("panel.crop", json!({})).unwrap();
+    h.app.run("view.survey", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(thirds(&h), "Survey draws guides on the photo inside its tile");
+    h.app.run(cmd, json!({"on": false})).unwrap();
+    h.step();
+    assert!(!thirds(&h));
+    let after = h.app.session.catalog.photo(id).unwrap();
+    assert_eq!(after.develop, before.develop);
+    assert_eq!(after.history.len(), before.history.len());
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
 /// F: full-screen preview (arrows step, I cycles the info overlay, Esc exits); ⌘I cycles the
 /// overlay in Detail; ⇧⌘F asks the host for window full screen.
 #[test]

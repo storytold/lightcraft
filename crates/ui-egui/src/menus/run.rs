@@ -1190,6 +1190,14 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.show_clipping = !app.ui.show_clipping;
             Ok(Value::Null)
         }
+        "view.compositionGrid" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.composition_grid);
+            if on != app.ui.composition_grid {
+                app.ui.composition_grid = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Composition Grid On" } else { "Composition Grid Off" }));
+            }
+            json!({"on": on})
+        }),
         "view.visualizeHdr" => {
             // {on?}; no params toggles. Shown on photos edited in HDR (see `develop.hdr`).
             app.ui.hdr_visualize = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.hdr_visualize);

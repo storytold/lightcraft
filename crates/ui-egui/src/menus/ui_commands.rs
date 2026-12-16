@@ -141,6 +141,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.importThumbSize", "Import Thumbnail Size", None, ""),
     ("view.thumbSizeDown", "Decrease Grid Thumbnail Size", Some("-"), "View"),
     ("view.clipping", "Clipping", Some("J"), "View"),
+    ("view.compositionGrid", "3×3 Composition Grid", None, "View>Loupe Overlay"),
     ("view.visualizeHdr", "Visualize HDR", None, "View"),
     // in grids S expands/collapses stacks (the engine command it shadows)
     ("view.softProof", "Soft Proofing", Some("S"), "View"),
