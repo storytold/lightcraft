@@ -39,6 +39,13 @@
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
   to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
 
+### Find Film Defects
+- On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
+  scan, where they are opaque marks against the light the film passes, and adds a Heal spot for each: a dot for a
+  speck, a stroke along a hair or scratch. A **Sensitivity** slider sets how much it takes, one run is one undo step,
+  and every spot stays editable. It finds dark marks only, and on busy scenes it can still take some thin structure,
+  so check the spots with Visualize Spots. See `docs/film-defects.md`.
+
 ### Close or group panels from their tool icons
 - Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
   Click the icon to reopen its panel at its saved place.
