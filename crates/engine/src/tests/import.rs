@@ -6422,6 +6422,12 @@ fn the_look_and_the_settings_on_different_camera_profiles_each_get_their_own_aut
     let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(own), ..Default::default() });
     assert_eq!((p.develop.profile.id.as_str(), p.import_look.as_ref().map(|l| l.profile.id.as_str())), ("dcp:b", Some("dcp:a")));
     let look = p.import_look.as_ref().unwrap().wb;
+    // (the two fake profiles have the same colour, so the two Autos are equal: this checks each against its own read
+    // and that neither is left on a preset's numbers, not that the look avoids the settings' read; see `tests::dcp`)
+    let (own_look, own_settings) =
+        (crate::tests::dcp::own_auto_with(&mut s, p.id, p.import_look.as_ref().unwrap()), crate::tests::dcp::own_auto_with(&mut s, p.id, &p.develop));
+    assert_eq!((look.temp, look.tint), (own_look.temp, own_look.tint), "the Auto on the look's profile");
+    assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own_settings.temp, own_settings.tint), "the Auto on the settings' profile");
     assert_ne!((look.temp, look.tint), (3000.0, 40.0), "the look keeps the default preset's numbers");
     assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, 40.0), "the settings keep the import preset's numbers");
     let _ = std::fs::remove_dir_all(src);
