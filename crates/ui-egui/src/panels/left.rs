@@ -103,7 +103,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 _ => None,
             };
             let spec = SideSpec::new("sources", crate::i18n::tr("Library"), app.ui.show_counts).flat().selected(chosen);
-            for event in side_list(ui, spec, sources).events {
+            let out = side_list(ui, spec, sources);
+            if out.focused_key.is_some() {
+                set_focused_folder(ui.ctx(), FocusedFolder::Leaf);
+            }
+            for event in out.events {
                 if let SideEvent::Activate(kind) = event {
                     let _ = app.run("library.source", json!({"kind": kind}));
                 }
@@ -206,12 +210,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     });
 }
 
-/// The folder row that held keyboard focus in the Library sidebar's Folders or Local tree on the
-/// last live pass.
+/// The row that held keyboard focus in the Library sidebar on the last live pass.
 #[derive(Clone, Debug)]
 pub(super) enum FocusedFolder {
     Library(String),
     Local { place: String, path: String },
+    Branch { kind: &'static str, key: String, open_id: egui::Id },
+    Leaf,
 }
 
 fn focused_folder_id() -> egui::Id {
@@ -230,8 +235,9 @@ fn focused_folder(ctx: &egui::Context) -> Option<FocusedFolder> {
     ctx.data(|d| d.get_temp::<FocusedFolder>(focused_folder_id()))
 }
 
-/// `folder.expandAll` / `folder.collapseAll {path?, kind?}`: expand or collapse the selected (or
-/// focused) folder and all of its nested subfolders in the Library pane (#3629).
+/// `folder.expandAll` / `folder.collapseAll {path?, kind?}`: expand or collapse the focused
+/// sidebar branch (falling back to the active folder when focus is outside the sidebar) and all
+/// of its nested subfolders in the Library pane (#3629).
 pub(crate) fn folder_branch_command(
     app: &mut LightcraftApp,
     ctx: &egui::Context,
@@ -283,5 +289,11 @@ pub(crate) fn folder_branch_command(
             ctx.request_repaint();
             Ok(json!({"kind": "local", "path": path, "open": open}))
         }
+        FocusedFolder::Branch { kind, key, open_id } => {
+            rows::set_tree_open_at(ctx, open_id, open, true);
+            ctx.request_repaint();
+            Ok(json!({"kind": kind, "path": key, "open": open}))
+        }
+        FocusedFolder::Leaf => Err("focused item has no subfolders".into()),
     }
 }

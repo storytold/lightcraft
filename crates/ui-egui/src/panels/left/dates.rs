@@ -181,7 +181,8 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         };
         note_count_room(ui, width);
         let mut selected = picked.cloned().map(Selection::single).unwrap_or_default();
-        List::<String>::new(crate::i18n::tr("By Date").to_owned())
+        let mut drawn_lead: Option<String> = None;
+        let out = List::<String>::new(crate::i18n::tr("By Date").to_owned())
             .id_salt("by-date-tree")
             .header(false)
             .tree(true)
@@ -192,6 +193,9 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             .columns(columns)
             .enabled(ui.is_enabled())
             .show_items(ui, &source, &mut |key, icx| {
+                if icx.row.lead {
+                    drawn_lead = Some(key.clone());
+                }
                 let item = &source.shown[source.index[key]];
                 let mut row =
                     ListRow::new(item.label.clone()).depth(item.depth).cells(icx.cells()).icon(IconSpec::svg(craft::behavior::IconId::new("clock")));
@@ -212,12 +216,13 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     row = row.cell(COUNT, item.count.to_string()).cell_muted(COUNT);
                 }
                 row
-            })
+            });
+        (out, drawn_lead)
     });
     if below > 0.0 {
         ui.add_space(below);
     }
-    let Some(out) = out else { return };
+    let Some((out, drawn_lead)) = out else { return };
     let live = ui.is_enabled()
         && ui.is_visible()
         && !ui.is_sizing_pass()
@@ -226,6 +231,23 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         && out.response.rect.intersects(ui.clip_rect());
     if !live {
         return;
+    }
+    let lead_id = egui::Id::unique(("left-list-lead", SALT));
+    let moved_lead = out.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
+        _ => None,
+    });
+    let current_lead = moved_lead.or(drawn_lead);
+    if let Some(key) = &current_lead {
+        ui.data_mut(|d| d.insert_temp(lead_id, key.clone()));
+    }
+    if out.response.has_focus()
+        && let Some(key) =
+            current_lead.or_else(|| ui.data(|d| d.get_temp::<String>(lead_id)).filter(|k| source.index.contains_key(k))).or_else(|| picked.cloned())
+    {
+        let target =
+            if key.len() < 10 { super::FocusedFolder::Branch { kind: "date", open_id: date_open_id(&key), key } } else { super::FocusedFolder::Leaf };
+        super::set_focused_folder(ui.ctx(), target);
     }
     if let Some(first) = out.shown.first() {
         super::rows::note_row_height(ui, SALT, first.rect.height());
