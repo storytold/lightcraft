@@ -519,6 +519,9 @@ fn enable(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         s.faces.enabled_seen = None;
+        if !on {
+            s.faces.reset_scan();
+        }
     }
     Ok(json!({"enabled": st.enabled}))
 }

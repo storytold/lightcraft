@@ -26,10 +26,22 @@ impl LightcraftApp {
             // File → Add from Device lists cards scanned in the background: show hot-plugs
             let repaint = ctx.clone();
             lightcraft_engine::devices::on_change(move || repaint.request_repaint());
+            // Task starts, cancellations and completions wake the main window even if it is idle.
+            let repaint = ctx.clone();
+            self.session.activity.set_wake(move || repaint.request_repaint_of(egui::ViewportId::ROOT));
             // "is the original there?" (grid, Info panel, Missing Photos) answers from a cache a
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
-            self.session.media.availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
+            let activity = self.session.activity.clone();
+            self.session.media.availability.run_in_background(std::sync::Arc::new(move || {
+                // Preparing scan jobs queues file checks too. Collect those answers on the
+                // scan's next progress frame instead of waking again for each photo.
+                if activity.any_of(&["faces"]) {
+                    repaint.request_repaint_after(crate::progress::BACKGROUND_REFRESH);
+                } else {
+                    repaint.request_repaint();
+                }
+            }));
             self.styled = true;
             self.font_language = self.ui.language;
         } else if self.font_language != self.ui.language {

@@ -331,6 +331,42 @@ fn without_a_chosen_model_recognition_says_so() {
 }
 
 #[test]
+fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
+    let d = temp("refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    for seed in 1..=8 {
+        let path = d.join(format!("photo-{seed}.png"));
+        write_photo(&path, seed);
+        let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+        let id = PhotoId(r["imported"][0].as_u64().unwrap());
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let paused = s.execute("faces.pump", &json!({"pace": "pause", "refillMs": 250})).unwrap();
+    assert_eq!(paused["inFlight"], 0, "a paused scan must not start work");
+    let short = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let long = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert_eq!(long["workers"], short["workers"]);
+    assert!(long["inFlight"].as_u64().unwrap() > short["inFlight"].as_u64().unwrap(), "{short} then {long}");
+    // Turn recognition off while the reserve is full. A new scan of the same photo ids
+    // must not lose work to late results from the old scan.
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    assert!(s.faces.in_flight.is_empty() && !s.activity.any_of(&["faces"]));
+    s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    let (wake, requests) = std::sync::mpsc::channel();
+    s.activity.set_wake(move || {
+        let _ = wake.send(());
+    });
+    let options = json!({"pace": "light", "refillMs": 250});
+    let restarted = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(restarted["inFlight"], restarted["pendingPhotos"]);
+    requests.try_recv().expect("start");
+    requests.recv_timeout(std::time::Duration::from_secs(60)).expect("the last result wakes the host");
+    assert_eq!(s.execute("faces.pump", &options).unwrap()["pendingPhotos"], 0);
+    assert_eq!(s.faces.index.len(), s.catalog.photos().count(), "each face indexed once");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn the_background_pump_indexes_by_itself_once_recognition_is_on() {
     let d = temp("pump");
     // Exercise real background embedding without unrelated full 24 MP demo renders.

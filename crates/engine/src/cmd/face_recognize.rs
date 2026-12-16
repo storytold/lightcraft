@@ -349,9 +349,7 @@ mod imp {
         };
         let cache = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-embeddings-{id}.bin")));
         s.faces.index.reset(&tag, dim, cache);
-        s.faces.queue.clear();
-        s.faces.queue_stamp = None;
-        s.faces.in_flight.clear();
+        s.faces.reset_scan();
         s.faces.embedder = Some((tag, embedder.clone()));
         Ok(embedder)
     }
@@ -420,10 +418,10 @@ mod imp {
     /// Take a finished photo into the index (ignored when it was made for another model or another library, or from
     /// a file the photo no longer has: issue #1524). Returns (embedded, failed).
     fn ingest(s: &mut Session, d: Done) -> (usize, usize) {
-        s.faces.in_flight.remove(&d.id);
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
         }
+        s.faces.in_flight.remove(&d.id);
         if s.catalog.photo(d.id).is_none_or(|p| crate::media::content_key(p) != d.content) {
             return (0, 0);
         }
@@ -658,11 +656,20 @@ mod imp {
         // and what is already running finishes
         let pace = Pace::parse(p.get("pace").and_then(Value::as_str));
         let target = target_workers(pace);
+        // A host that wakes less often needs more work in reserve between refills. Keep the
+        // old 50 ms default for other callers, and bound even an untrusted interval.
+        let refill = match p.get("refillMs") {
+            None => 50,
+            Some(ms) => ms.as_u64().ok_or_else(|| bad(C, "refillMs must be a non-negative integer"))?.clamp(50, 250),
+        };
+        let reserve = (target + PREFETCH) * refill.div_ceil(50) as usize;
         // a model that has finished downloading is installed and switched on here, whether or not recognition was on
         finish_downloads(s);
         let enabled = s.face_models_dir.clone().is_some_and(|d| enabled_cached(s, &d));
         if !enabled {
-            track(s, 0);
+            if s.faces.task.is_some() {
+                s.faces.reset_scan();
+            }
             return Ok(json!({"active": false}));
         }
         if s.faces.retry_at.is_some_and(|t| Instant::now() < t) {
@@ -694,17 +701,16 @@ mod imp {
             s.faces.queue_stamp = Some(s.catalog.revision);
         }
         if target > 0 && s.faces.worker.is_none() && !s.faces.queue.is_empty() {
-            s.faces.worker = Worker::start(max_workers());
+            s.faces.worker = Worker::start(max_workers(), s.faces.epoch);
         }
-        // the workers are allowed `target` photos at once; a couple more wait behind them, so a worker that finishes has its
-        // next photo at once instead of waiting for the next frame to hand it one
+        // Only job descriptions wait in reserve. The same worker and memory limits govern decoding.
         if let Some(w) = &s.faces.worker {
             w.allow(target, pace);
         }
         // the GPU is held back the same way: a light pace leaves it mostly free for the window's own renders
         let (runs, share) = crate::faces_worker::gpu_pace(pace);
         lightcraft_gpu::faces::set_pace(runs, share);
-        while target > 0 && s.faces.in_flight.len() < target + PREFETCH {
+        while target > 0 && s.faces.in_flight.len() < reserve {
             let Some(id) = s.faces.queue.pop() else { break };
             let Some(job) = prepare(s, id, true) else { continue };
             if s.faces.worker.as_ref().is_some_and(|w| w.submit(embedder.clone(), job)) {
@@ -715,6 +721,12 @@ mod imp {
         }
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
         let peak = track(s, pending as u64);
+        if pending > 0
+            && s.faces.queue.is_empty()
+            && let Some(worker) = &s.faces.worker
+        {
+            worker.wake_when_done(&s.activity);
+        }
         Ok(json!({
             "active": true,
             "inFlight": s.faces.in_flight.len(),
@@ -1226,7 +1238,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive until face recognition is on in Settings with a model chosen",
+            "{pace?: pause | light | normal | full, refillMs?: 50} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers} — collects finished photos and queues work until the next call (refillMs, capped at 250). Pace limits simultaneous decodes (none when paused, one when light, half the machine's threads when normal, four fifths when full). Inactive until face recognition is on in Settings with a model chosen",
             super::always,
             imp::pump
         ),

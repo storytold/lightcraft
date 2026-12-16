@@ -584,7 +584,7 @@ pub(crate) struct FacesState {
     pub queue_stamp: Option<u64>,
     /// When the index was last written to its cache file by the background pump.
     pub saved_at: Option<std::time::Instant>,
-    /// Bumped when another library is opened: what a worker was making for the old one is dropped.
+    /// Bumped when a scan is stopped or its model or library changes.
     pub epoch: u64,
     /// Photos already searched for faces.
     pub scanned: Scanned,
@@ -606,12 +606,23 @@ impl FacesState {
         self.scan_failed.clear();
         self.embedder = None;
         self.checked = None;
+        self.reset_scan();
+        self.retry_at = None;
+        self.saved_at = None;
+    }
+
+    /// Discard the reserve before any more of the old scan's files are opened. Keep the
+    /// same pool so work already running still counts towards the memory limit.
+    pub fn reset_scan(&mut self) {
         self.queue.clear();
         self.queue_stamp = None;
         self.in_flight.clear();
-        self.retry_at = None;
-        self.saved_at = None;
+        self.task = None;
+        self.peak = 0;
         self.epoch = self.epoch.wrapping_add(1);
+        if let Some(worker) = &self.worker {
+            worker.set_epoch(self.epoch);
+        }
     }
 
     /// Photo `id`'s file was replaced by other content: the faces made from the old pixels are dropped and the photo is
