@@ -494,11 +494,11 @@ fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
 
 /// Changes `a` to `b` (one entry under two spellings) by way of a free temporary name beside it,
 /// so each step is a real rename. When the second step fails, the file is put back under `a`; if
-/// that fails too, the error names where the file is.
+/// that fails too, the error names where the file is. The temporary name is short and doesn't
+/// include `a`'s, so a name near the length limit still has room for the hop (#5847).
 fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
-    let name = a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let temp = (0..1000u32)
-        .map(|k| a.with_file_name(format!(".{name}.lc-respell-{}-{k}", std::process::id())))
+        .map(|k| a.with_file_name(format!(".lc-respell-{}-{k}", std::process::id())))
         .find(|p| !fs.exists(p))
         .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", a.display())))?;
     fs.rename_no_replace(a, &temp)?;
@@ -626,6 +626,25 @@ mod open_regular_tests {
         std::fs::remove_dir_all(&dir)?;
         done?;
         assert_eq!(names, ["img_1.jpg"]);
+        assert_eq!(kept?, b"photo");
+        Ok(())
+    }
+
+    /// A name of 240 characters, well inside the 255-byte limit, still changes case through the temporary name:
+    /// the hop's name no longer adds the source name's length (#5847).
+    #[test]
+    fn a_long_name_changes_case_through_the_temporary_name() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-long-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let stem = "a".repeat(236);
+        let (a, b) = (dir.join(format!("{stem}.JPG")), dir.join(format!("{stem}.jpg")));
+        std::fs::write(&a, b"photo")?;
+        let done = respell_through_temp(&RealFs, &a, &b);
+        let names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let kept = std::fs::read(&b);
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        assert_eq!(names, [format!("{stem}.jpg")]);
         assert_eq!(kept?, b"photo");
         Ok(())
     }
