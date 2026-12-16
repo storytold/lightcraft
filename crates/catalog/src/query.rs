@@ -204,7 +204,7 @@ pub(crate) fn has_film_token(text: &str) -> bool {
     search_tokens(text)
         .filter(|t| !t.starts_with('"'))
         .filter_map(|t| t.split_once(':'))
-        .any(|(field, _)| ["film", "filmstock", "filmcamera", "filmlens"].iter().any(|f| field.eq_ignore_ascii_case(f)))
+        .any(|(field, _)| ["film", "filmstock", "filmcamera", "filmlens"].contains(&field.to_lowercase().as_str()))
 }
 
 /// `s` without the double quotes around it (a missing closing quote is allowed).
