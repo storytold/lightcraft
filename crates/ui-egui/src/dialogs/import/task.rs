@@ -34,6 +34,8 @@ pub struct ImportTask {
     pub no_backup: usize,
     /// Structured diagnostics from foreign XMP develop settings.
     pub warnings: Vec<ImportWarning>,
+    /// Why each imported photo that converts a negative has no measurement of its scan.
+    not_measured: Vec<String>,
     undo0: usize,
     first: Option<u64>,
     /// Reading a folder for the Local view: the photos stay out of the library, and nothing is
@@ -399,6 +401,11 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
                 v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()).collect();
             log_warnings(&warnings);
             task.warnings.extend(warnings);
+            for n in v["notMeasured"].as_array().into_iter().flatten() {
+                let reason = n["reason"].as_str().unwrap_or_default();
+                log::warn!("import: the scan of photo {} was not measured: {reason}", n["id"]);
+                task.not_measured.push(reason.to_string());
+            }
             for k in v["kept"].as_array().into_iter().flatten() {
                 log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
             }
@@ -607,19 +614,41 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         return;
     }
     let mut msg = import_summary(app, &task);
-    if task.warnings.is_empty() {
+    let notes = import_notes(&task);
+    if notes.is_empty() {
         app.toast(ctx, msg);
     } else {
         msg.push_str("\n\n");
-        msg.push_str(&xmp_warnings_text(&task.warnings));
+        msg.push_str(&notes);
         app.toast_for(ctx, msg, 8.0);
+    }
+}
+
+/// What an import has to warn about, one paragraph each: XMP settings that were not carried over, and scans that were
+/// converted without a measurement. Empty when there is nothing.
+fn import_notes(task: &ImportTask) -> String {
+    let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
+    warnings.into_iter().chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The toast for the photos an import converted without a measurement: the reason for one, the count for several.
+fn not_measured_text(reasons: &[String]) -> Option<String> {
+    match reasons {
+        [] => None,
+        [why] => Some(crate::i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why)),
+        _ => Some(crate::i18n::tr_format!(
+            "{count} frame{} could not be measured, so the film preset's levels are used.",
+            crate::i18n::plural_s(reasons.len()),
+            count = reasons.len()
+        )),
     }
 }
 
 /// The end of an automatic import or of one that only browses: a toast only when there is something to warn about.
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
-    if !task.warnings.is_empty() {
-        app.toast_for(ctx, xmp_warnings_text(&task.warnings), 8.0);
+    let notes = import_notes(task);
+    if !notes.is_empty() {
+        app.toast_for(ctx, notes, 8.0);
     } else if task.auto && task.imported > 0 {
         app.toast(ctx, crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported)));
     } else if !task.auto && task.failed > 0 {
