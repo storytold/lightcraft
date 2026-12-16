@@ -488,7 +488,7 @@ impl LightcraftApp {
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
             Ok(v) if id == "photo.readMetadataFromFile" => {
-                if let Some(message) = metadata_read_failures(v) {
+                if let Some(message) = metadata_read_toast(v) {
                     self.ui.toast = Some((message, self.tick_now() + ERROR_TOAST_SECONDS, None));
                 }
             }
@@ -1034,6 +1034,17 @@ pub(crate) fn detect_summary(v: &Value) -> String {
 }
 
 /// How many photos `photo.readMetadataFromFile` couldn't read, and the first one's reason; `None` when it read them all.
+/// The error toast of a Read Metadata from File whose result names photos it couldn't read (`None` when it read
+/// them all): the failure, after the photos that kept their own profile when the same read says so too (a mixed result:
+/// the failure's toast replaces the profile notice [`LightcraftApp::toast_kept_notices`] gave, so it says both).
+pub(crate) fn metadata_read_toast(v: &Value) -> Option<String> {
+    let failed = metadata_read_failures(v)?;
+    Some(match kept_own_profile_text(kept_own_profile_count(v)) {
+        Some(kept) => format!("{kept}. {failed}"),
+        None => failed,
+    })
+}
+
 fn metadata_read_failures(v: &Value) -> Option<String> {
     let failed = v["failed"].as_array()?;
     let reason = failed.first()?["error"].as_str().unwrap_or_default();

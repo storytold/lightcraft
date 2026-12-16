@@ -243,9 +243,8 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
                 if !is_xmp(ip) {
                     continue;
                 }
-                let group = ip.parent().and_then(|d| crate::preset_import::group_from_dir(&d.to_string_lossy()));
-                let group = group.or_else(|| crate::preset_import::group_from_dir(&stem(path)));
-                match read_xmp(&inner, &data, group) {
+                // (the rule `preset.import` reads a zip's profiles by, however it finds the zip)
+                match read_xmp(&inner, &data, crate::preset_import::zip_look_group(&inner, &stem(path))) {
                     Ok(Some(l)) => out.push(l),
                     Ok(None) => {}
                     Err(e) => failed.push(json!([stem(ip), e])),

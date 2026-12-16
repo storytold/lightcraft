@@ -116,6 +116,21 @@ impl Look {
         self.supports_amount
     }
 
+    /// Whether the look changed `effective` (the settings [`effective`] gave, the look applied) at strength `k` (the
+    /// fraction its profile applies it at: [`crate::imported::ImportedProfile::look_strength`]): `k` is above 0 and
+    /// something of it is in them. A look whose only part is a point curve the photo has one of its own of (which
+    /// stays: [`Self::apply`]) applied nothing.
+    pub fn applied_to(&self, effective: &DevelopSettings, k: f64) -> bool {
+        if self.is_empty() || k.is_nan() || k <= 0.0 {
+            return false;
+        }
+        if !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() {
+            return true;
+        }
+        let c = &effective.curve;
+        self.curves.iter().zip([&c.master, &c.red, &c.green, &c.blue]).any(|(theirs, mine)| theirs.as_ref().is_some_and(|t| scaled(t, k) == *mine))
+    }
+
     /// Whether the look changes anything.
     pub fn is_empty(&self) -> bool {
         self.deltas.is_empty() && !self.bw && self.curves.iter().all(Option::is_none) && self.vignette_style.is_none()
@@ -174,10 +189,15 @@ impl Look {
             if let Some(c) = theirs
                 && identity(mine)
             {
-                *mine = c.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect();
+                *mine = scaled(c, k);
             }
         }
     }
+}
+
+/// A look's point curve `c` at `k` (the Amount as a fraction, 0–2): each point moved that far from the diagonal.
+fn scaled(c: &[Point], k: f64) -> Vec<Point> {
+    c.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect()
 }
 
 /// The settings the pipeline actually renders: user settings plus the profile's look (an imported

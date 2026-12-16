@@ -437,13 +437,16 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
         && s.profile.id.starts_with("lut:")
     {
         let id = match crate::profile_refs::resolve(look, luts) {
-            crate::profile_refs::Resolved::Imported(id) if id != s.profile.id => id,
-            crate::profile_refs::Resolved::Imported(_) => return std::borrow::Cow::Borrowed(&sc.develop),
+            crate::profile_refs::Resolved::Imported(id) => id,
             // (whether or not a profile here has the id now: one imported later could be given it)
             _ => unresolved_id(look),
         };
-        // (a profile without an Amount applies fully, as a preset naming it does)
+        // (a profile without an Amount applies fully, as a preset naming it does, whether or not its id here is the
+        // one the settings name)
         let fixed = luts.iter().find(|p| p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);
+        if id == s.profile.id && (!fixed || s.profile.amount == 100.0) {
+            return std::borrow::Cow::Borrowed(&sc.develop);
+        }
         let mut s = s.clone();
         s.profile.id = id;
         if fixed {
@@ -588,7 +591,8 @@ fn file_orientation(path: &str) -> Option<lightcraft_meta::Orientation> {
 /// [`file_orientation`] with `xmp` false leaves out an orientation only the file's XMP states: the photo is shown by
 /// its Exif (a raw's decoder) alone, so that is the frame its stored pixels are in.
 fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orientation> {
-    let mut file = std::fs::File::open(path).ok()?;
+    // not `File::open`: an original that is now a FIFO would wait for a writer (#5634)
+    let mut file = crate::read_file::open_regular(path).ok()?;
     let mut head = Vec::new();
     (&mut file).take(ORIENTATION_SPAN).read_to_end(&mut head).ok()?;
     // Import takes a raw's orientation from the decoder, not from Exif IFD0 / XMP alone. Re-read and sync must do the
@@ -981,7 +985,8 @@ pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateC
 /// reference (`crs:Look`, [`with_look`]) is then LightCraft's, written when the photo's profile has one and removed
 /// when it hasn't, so a reference to a profile the photo no longer uses never stays behind (the other app would keep
 /// showing it, and LightCraft's own read would take it back, [`merge_into`]). A packet without
-/// develop settings of ours leaves another app's reference as it is.
+/// develop settings of ours leaves another app's reference as it is, and so does a save that doesn't change the
+/// profile of a photo whose reference is another app's ([`look_reference_replaced`]).
 pub const DEVELOP_OWNED: &[&str] = &["crs:Look"];
 
 /// The properties a save of `fresh` replaces in an existing sidecar: [`OWNED`], plus [`GPS_OWNED`] /
@@ -1007,6 +1012,35 @@ pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:
 /// capture time was edited in LightCraft ([`Session::captured_edited`]): an edit undone back to no
 /// capture time is removed from the sidecar, as [`GPS_OWNED`] does for the position.
 pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
+
+/// Whether a save of `fresh` over the sidecar `old` replaces (or removes) the profile reference (`crs:Look`) `old`
+/// holds. It does when `fresh` names a profile of its own, or when `old`'s reference stood beside our develop settings
+/// (`lc:settings`) and the profile was ours to name: an imported profile's (written by us, [`with_look`]), or the photo
+/// has another profile now than the one `old` records (an explicit change). Otherwise the reference is another app's,
+/// which our read never applied (a profile reference beside the other app's own settings, or carried through a save
+/// that didn't change the profile): a save that doesn't change the profile (a rating) keeps it.
+fn look_reference_replaced(old: &str, fresh: &str) -> bool {
+    let parse = |t: &str| lightcraft_meta::parse_xmp(t.strip_prefix('\u{feff}').unwrap_or(t)).ok();
+    let Some(old) = parse(old) else { return true };
+    if crate::profile_refs::look_ref(&old.properties).is_none() {
+        return true;
+    }
+    let Some(fresh) = parse(fresh) else { return true };
+    if crate::profile_refs::look_ref(&fresh.properties).is_some() {
+        return true;
+    }
+    let profile = |settings: &str| {
+        serde_json::from_str::<Value>(settings).ok().and_then(|v| v.pointer("/profile/id").and_then(Value::as_str).map(str::to_string))
+    };
+    match (old.lc_settings.as_deref().map(profile), fresh.lc_settings.as_deref().map(profile)) {
+        // (an old reference beside settings of ours: theirs only when it stayed beside the same profile, not an
+        // imported one)
+        (Some(was), Some(now)) => was != now || was.is_some_and(|id| id.starts_with("lut:")),
+        // the other app's settings and reference: ours never applied it
+        (None, _) => false,
+        (Some(_), None) => true,
+    }
+}
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -1073,11 +1107,12 @@ fn sidecar_contents(
         return Ok((fresh, false, None));
     }
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
-    if !look_owned {
+    let text = std::str::from_utf8(&bytes);
+    if !look_owned || text.is_ok_and(|old| !look_reference_replaced(old, &fresh)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
-    let why = match std::str::from_utf8(&bytes) {
+    let why = match text {
         Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
             Ok(merged) => return Ok((merged, true, None)),
             // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
@@ -1788,6 +1823,32 @@ mod tests {
         let error = read.unwrap_err();
         assert!(error.contains("photo.jpg"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An original that is now a FIFO states no orientation, and the read doesn't wait for a writer (#5634): Read
+    /// Metadata from File takes the orientation from the original even when a sidecar holds the packet.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_original_that_became_a_fifo_gives_no_orientation_without_blocking() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = crate::tests_xmp::temp_dir("orientation-fifo");
+        let fifo = dir.join("photo.jpg");
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            lightcraft_testkit::skip!(System, "no mkfifo");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let original = fifo.to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::file_orientation(&original));
+        });
+        let read = rx.recv_timeout(std::time::Duration::from_secs(20));
+        if read.is_err() {
+            // release a blocked open on regression without waiting for a reader ourselves
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read.expect("the read waits for a writer"), None);
     }
 
     /// Under the stored frame, replacing the regions replaces what describes them too: a packet with no size or

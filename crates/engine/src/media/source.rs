@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 96: the evaluated-mask limit comes from the original photo's size rather than the preview's (#5527).
 /// 95: preserve minority colours measured by the per-photo camera matrix (#4972).
 /// 94: a camera look whose matrix tinted grey keeps grey neutral (#5230).
 /// 93: a camera look is fitted and rendered without the file's baseline exposure on top (Fujifilm RAF skies stay neutral).
@@ -14,7 +15,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 95;
+pub const RENDER_CACHE_VERSION: u64 = 96;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -273,6 +274,7 @@ impl DecodedSource {
             // (the imported profiles are the job's snapshot: the decoder never has them)
             Some(info) => SourceInfo {
                 native_long: info.native_long.or(header.native_long),
+                native_size: info.native_size.or(header.native_size),
                 lens: pinned_lens(info.lens, header.lens),
                 profiles: header.profiles,
                 ..info.clone()

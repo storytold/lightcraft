@@ -977,7 +977,9 @@ impl Session {
         let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         let inner = self.take_kept_own_profile();
         let kept = inner.len();
-        {
+        // (the outermost command's photos are counted and dropped: none are kept past it, so the set never grows over a
+        // session, nor holds photo ids of a library closed since)
+        if self.depth > 1 {
             let mut held = self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *held = outer;
             if r.is_ok() {

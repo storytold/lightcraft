@@ -1098,8 +1098,8 @@ fn sidecar_look_on_disk(s: &Session, photo: lightcraft_catalog::PhotoId) -> Opti
 /// LightCraft owns a photo's develop settings in the sidecars it writes (`lc:settings`, replaced on every save), so the
 /// profile reference beside them is its own too: a photo switched from an imported look to a built-in profile has the
 /// look's reference removed at the next save, never left behind for the other app to keep showing. Another app's
-/// reference in a sidecar LightCraft takes over goes the same way; it stays only where a packet carries no develop
-/// settings of ours.
+/// reference in a sidecar LightCraft takes over goes the same way once the photo's profile is changed; a save that
+/// doesn't change it (a rating) keeps the reference ([`a_rating_save_keeps_a_foreign_look_reference`]).
 #[test]
 fn a_sidecar_drops_our_old_look_reference_when_the_profile_changes() {
     let src = temp_dir("stalelook");
@@ -1125,7 +1125,80 @@ fn a_sidecar_drops_our_old_look_reference_when_the_profile_changes() {
     let file = s.sidecar_lookup(photo).find(path).unwrap();
     std::fs::write(&file, preset_naming_mb1("FFFF").replace(r#"crs:Name="mb1 profile""#, r#"crs:Name="Their Profile""#)).unwrap();
     s.save_sidecar(photo).unwrap();
+    assert!(sidecar_look_on_disk(&s, photo).is_some(), "a save that doesn't change the profile keeps theirs");
+    s.execute("develop.profile", &json!({"id": "lc.vivid", "amount": 100})).unwrap();
+    s.save_sidecar(photo).unwrap();
     assert_eq!(sidecar_look_on_disk(&s, photo), None, "ours own the develop settings, theirs is not left beside them");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A sidecar's settings name a profile without an Amount (`SupportsAmount` off) at 40 %, by the id it has here: read
+/// back, the photo stores it at 100 %, as it does when the reference resolves to another id. Before, the same id
+/// returned the settings as they were (40 %) while another id was reset to 100 %.
+#[test]
+fn a_sidecar_naming_a_fixed_amount_profile_by_its_own_id_stores_full_amount() {
+    let src = temp_dir("fixedamount");
+    let lib = temp_dir("fixedamount-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    let fixed =
+        look_xmp("Fixed", Some("Fixed Pack"), "F1F1F1F1", SETTINGS, false).replace(r#"crs:SupportsAmount="True""#, r#"crs:SupportsAmount="False""#);
+    let f = write(&src, "fixed.xmp", &fixed);
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    let p = the_profile(&s);
+    assert!(!p.look.as_ref().unwrap().supports_amount);
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    d.profile.id = p.id.clone();
+    d.profile.amount = 40.0;
+    s.set_develop(photo, d, "Profile").unwrap();
+    let packet = s.sidecar_packet_of(s.catalog.photo(photo).unwrap());
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
+    std::fs::write(crate::sidecar::sidecar_path(path, crate::sidecar::SidecarNaming::Stem), packet).unwrap();
+    s.execute("develop.profile", &json!({"id": "lc.color", "amount": 100})).unwrap();
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    let got = s.develop_of(photo).unwrap().profile.clone();
+    assert_eq!((got.id.as_str(), got.amount), (p.id.as_str(), 100.0));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The other app's sidecar names a profile (`crs:Look`) this library hasn't imported: reading it leaves the photo's
+/// profile as it was, and a save that doesn't change the profile (a rating, with the sidecar written back) keeps the
+/// reference's name and UUID; an explicit switch to a built-in profile removes it. Before, the first save beside our
+/// develop settings removed the reference with nothing in its place.
+#[test]
+fn a_rating_save_keeps_a_foreign_look_reference() {
+    let src = temp_dir("foreignlook");
+    let lib = temp_dir("foreignlook-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let theirs = preset_naming_mb1("FEEDFACE").replace(r#"crs:Name="mb1 profile""#, r#"crs:Name="Their Profile""#);
+    std::fs::write(src.join("photo.xmp"), &theirs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    let before = s.develop_of(photo).unwrap().profile.clone();
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap().profile, before, "the reference finds no profile: the photo keeps its own");
+    s.execute("photo.increaseRating", &json!({})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let kept = sidecar_look_on_disk(&s, photo);
+    assert_eq!(kept.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "kept: {kept:?}");
+    assert_eq!(kept.as_ref().and_then(|l| l["uuid"].as_str()), Some("feedface"), "kept: {kept:?}");
+    // saved again (now beside our settings) without a profile change: still kept
+    s.execute("photo.increaseRating", &json!({})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert!(sidecar_look_on_disk(&s, photo).is_some());
+    let other = if before.id == "lc.vivid" { "lc.color" } else { "lc.vivid" };
+    s.execute("develop.profile", &json!({"id": other, "amount": 100})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, photo), None, "an explicit switch removes it");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
@@ -1838,7 +1911,10 @@ fn carrying_only_another_cameras_profile_changes_nothing() {
     for (cmd, p) in runs {
         let r = s.execute(cmd, &p).unwrap();
         assert_eq!(r["keptOwnProfile"], 1, "{cmd}: {r}");
-        if r.get("changed").is_some() {
+        // (Paste and Paste from Previous promise `changed`; a preset's result has none)
+        if cmd == "preset.apply" {
+            assert!(r.get("changed").is_none_or(|c| c == 0), "{cmd}: {r}");
+        } else {
             assert_eq!(r["changed"], 0, "{cmd}: {r}");
         }
         assert_eq!(s.catalog.photo(x2).unwrap().history.len(), history, "{cmd}: no History entry");
@@ -1880,7 +1956,10 @@ fn a_repeat_carry_of_the_photos_own_settings_is_still_an_undo_step() {
         let (undo, history, settings) = (s.undo.len(), s.catalog.photo(photo).unwrap().history.len(), s.develop_of(photo).unwrap());
         let r = s.execute(cmd, &p).unwrap();
         assert!(r.get("keptOwnProfile").is_none(), "{cmd}: {r}");
-        if r.get("changed").is_some() {
+        // (Paste and Paste from Previous promise `changed`; a preset's result has none)
+        if cmd == "preset.apply" {
+            assert!(r.get("changed").is_none_or(|c| c == 1), "{cmd}: {r}");
+        } else {
             assert_eq!(r["changed"], 1, "{cmd}: {r}");
         }
         assert_eq!(s.undo.len(), undo + 1, "{cmd}: an undo step");
@@ -2691,13 +2770,18 @@ fn a_zips_profile_whose_text_outgrows_the_limit_is_refused_on_its_own() {
 
 /// A profile named after its file (no `crs:Name`) whose file name has a character XML can't hold (U+0001) is imported
 /// without it, so the sidecar of a photo using it, which names it, stays XML. Before, the name kept the character and
-/// the sidecar's `crs:Look` carried it: a packet no XML reader accepts.
+/// the sidecar's `crs:Look` carried it: a packet no XML reader accepts. The character is in the name of the profile's
+/// entry inside a zip (whose own name is an ordinary one): Windows refuses it in a file name on disk, and a zip entry
+/// names the profile the same way a file does.
 #[test]
 fn a_profile_name_from_a_file_name_holds_only_xml_characters() {
     let src = temp_dir("xmlname");
     let unnamed = look_xmp("x", Some("Ctl\u{1}Pack"), "C0C0\u{1}", SETTINGS, None)
         .replace(r#"<crs:Name><rdf:Alt><rdf:li xml:lang="x-default">x</rdf:li></rdf:Alt></crs:Name>"#, "");
-    let f = write(&src, "bad\u{1}name.xmp", &unnamed);
+    let zip = crate::preset_import::tests::zip(&[("bad\u{1}name.xmp", unnamed.as_bytes())], true);
+    let f = src.join("ctl-pack.zip");
+    std::fs::write(&f, zip).unwrap();
+    let f = f.to_string_lossy().to_string();
     let mut s = Session::with_demo();
     let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
     let p = the_profile(&s);
@@ -2739,4 +2823,118 @@ fn a_photo_without_its_maker_recorded_takes_its_cameras_profile() {
     let ph = s.catalog.photo(photo).unwrap().clone();
     assert_ne!(s.media.camera_profile_salt(&ph, &id), 0, "a render job keeps it");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A photo that kept its own profile in one import step still has it kept after a later step (a sidecar) that changes
+/// only the raw's own local tone mapping: the retention compares the profile and its Amount, as [`kept_own_profile`]
+/// does. A later step that changes the profile or its Amount ends it. Before, any change to the profile group (the
+/// local tone included) ended it, and the import reported no profile kept.
+///
+/// [`kept_own_profile`]: crate::presets::kept_own_profile
+#[test]
+fn a_local_tone_change_keeps_the_profile_kept() {
+    use crate::presets::still_kept;
+    let own = lightcraft_develop::Profile { id: "lc.neutral".into(), amount: 80.0, camera_local_tone: false };
+    let tone = lightcraft_develop::Profile { camera_local_tone: true, ..own.clone() };
+    assert!(still_kept(true, &own, &tone, false), "a local tone change alone keeps it");
+    assert!(!still_kept(true, &own, &lightcraft_develop::Profile { id: "lc.vivid".into(), ..own.clone() }, false));
+    assert!(!still_kept(true, &own, &lightcraft_develop::Profile { amount: 50.0, ..own.clone() }, false));
+    assert!(!still_kept(false, &own, &tone, false), "nothing kept before: nothing kept after");
+}
+
+/// The photos that kept their own profile in a command are counted for it, given to the command that ran it (when it
+/// succeeded), and dropped when the outermost command ends: the session holds none of them afterwards. Before, the
+/// outermost command put them back, and every carry onto a photo of another camera stayed in the set for the session.
+#[test]
+fn kept_profile_photos_are_dropped_after_the_outermost_command() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    let (a, b) = (ids[0], ids[1]);
+    let r = s
+        .execute_fn("outer", |s| {
+            s.note_kept_own_profile(a);
+            let inner = s.execute_fn("inner", |s| {
+                s.note_kept_own_profile(b);
+                Ok(json!({}))
+            })?;
+            assert_eq!(inner["keptOwnProfile"], 1, "{inner}");
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 2, "the outer command counts the inner one's: {r}");
+    assert!(s.take_kept_own_profile().is_empty(), "nothing is held after the outermost command");
+    // a later command counts only its own
+    let r = s
+        .execute_fn("later", |s| {
+            s.note_kept_own_profile(b);
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    assert!(s.take_kept_own_profile().is_empty());
+}
+
+/// A profile without a UUID, group or cluster at the root of a zip with a generic name (`Film Pack/presets.zip`) goes to
+/// the same group whichever way the zip is found: chosen itself (either import command) or in its folder (Import
+/// Presets). A profile without a UUID is found again by its name and group, so it is one profile, not two. Before, the
+/// folder gave it `Film Pack` and the zip chosen itself `Imported`.
+#[test]
+fn a_zip_profile_gets_one_group_however_the_zip_is_found() {
+    let src = temp_dir("zipgroup");
+    let pack = src.join("Film Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    let bare = look_xmp("Bare Look", None, "", SETTINGS, false).replace(r#"crs:Cluster="Test Pack Cluster" "#, "").replace(r#"crs:UUID="" "#, "");
+    assert!(!bare.contains("Cluster") && !bare.contains("crs:UUID"), "{bare}");
+    let zip = pack.join("presets.zip");
+    std::fs::write(&zip, crate::preset_import::tests::zip(&[("bare.xmp", bare.as_bytes())], true)).unwrap();
+    let (dir, zip) = (pack.to_string_lossy().to_string(), zip.to_string_lossy().to_string());
+    let looks = |s: &Session| s.lut_profiles.iter().filter(|p| p.look.is_some()).map(|p| (p.name.clone(), p.group.clone())).collect::<Vec<_>>();
+    // the folder and the zip in it, in one Import Presets
+    let mut s = Session::with_demo();
+    let r = s.execute("preset.import", &json!({"paths": [dir, zip]})).unwrap();
+    assert_eq!(looks(&s).len(), 1, "one profile: {r}");
+    // the zip with Import Profile, then its folder with Import Presets
+    let mut t = Session::with_demo();
+    t.execute("profile.import", &json!({"paths": [zip]})).unwrap();
+    let r = t.execute("preset.import", &json!({"paths": [dir]})).unwrap();
+    assert_eq!(looks(&t).len(), 1, "one profile: {r}");
+    assert_eq!(looks(&s), looks(&t));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A preset's camera check goes by the profile the preset composes at its Amount: below half Amount that is the photo's
+/// import profile, not the preset's. At 30 % a preset naming a profile made for another camera gives the photo its
+/// import profile (which fits) and says nothing kept; a preset naming a profile that fits, whose import profile no
+/// longer does, leaves the photo its own profile, in the preview as in the commit. At 100 % the preset's profile that
+/// can't go on the photo is left out and the rest applies, as before. Before, the preset's own profile decided at
+/// every Amount.
+#[test]
+fn a_presets_camera_check_uses_the_profile_its_amount_composes() {
+    use crate::presets::apply_preset_to_photo;
+    let mut current = lightcraft_develop::DevelopSettings::default();
+    current.profile.id = "lc.neutral".into();
+    let mut original = lightcraft_develop::DevelopSettings::default();
+    original.profile.id = "lc.vivid".into();
+    let preset = |id: &str| lightcraft_develop::Preset {
+        id: "user.amount-check".into(),
+        name: "Amount check".into(),
+        group: "Test".into(),
+        settings: json!({"profile": {"id": id, "amount": 80}, "light": {"exposure": 0.5}}),
+        favorite: false,
+        builtin: false,
+    };
+    let info = lightcraft_pipeline::SourceInfo::default();
+    // the preset's profile is made for another camera; the import profile fits
+    let fits = |id: &str| id != "lut:s1-only";
+    let (d, kept) = apply_preset_to_photo(&preset("lut:s1-only"), &current, Some(&original), 0.3, &info, &fits);
+    assert_eq!((d.profile.id.as_str(), kept), ("lc.vivid", false), "30 %: the import profile, which fits");
+    let (d, kept) = apply_preset_to_photo(&preset("lut:s1-only"), &current, Some(&original), 1.0, &info, &fits);
+    assert_eq!((d.profile.id.as_str(), kept), ("lc.neutral", true), "100 %: the photo keeps its own");
+    assert_eq!(d.light.exposure, 0.5, "and takes the rest");
+    // the import profile no longer fits; the preset's does
+    let fits = |id: &str| id != "lc.vivid";
+    let (d, kept) = apply_preset_to_photo(&preset("lc.color"), &current, Some(&original), 0.3, &info, &fits);
+    assert_eq!((d.profile.id.as_str(), kept), ("lc.neutral", true), "30 %: the import profile can't go on it");
+    let (d, kept) = apply_preset_to_photo(&preset("lc.color"), &current, Some(&original), 1.0, &info, &fits);
+    assert_eq!((d.profile.id.as_str(), kept), ("lc.color", false));
 }

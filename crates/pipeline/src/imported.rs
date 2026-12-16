@@ -184,6 +184,16 @@ impl ImportedProfile {
         if k.is_nan() || k <= 0.0 { 0.0 } else { k }
     }
 
+    /// Whether the profile is in the render of `effective` (the settings [`crate::profiles::effective`] gave, its look
+    /// applied) at Amount `amount`: its LUT at an Amount above 0, its colour table where its Amount applies it, or a
+    /// look that changed them at the strength the render applied it at ([`Self::look_strength`];
+    /// [`crate::profiles::Look::applied_to`]: a look the photo's own point curve blocks whole applied nothing).
+    pub fn applied_to(&self, effective: &lightcraft_develop::DevelopSettings, amount: f64) -> bool {
+        (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0)
+            || self.table.as_ref().is_some_and(|t| t.amount_fraction(amount) > 0.0)
+            || self.look.as_ref().is_some_and(|l| l.applied_to(effective, self.look_strength(amount)))
+    }
+
     /// Whether a photo from camera `camera` (its maker and model, as the catalog has them) may use it.
     pub fn fits_camera<'a>(&self, camera: impl Into<PhotoCamera<'a>>) -> bool {
         let camera = camera.into();
@@ -241,18 +251,20 @@ pub fn camera_matches<'a>(want: &str, camera: impl Into<PhotoCamera<'a>>) -> boo
     if want.is_empty() || camera.is_empty() {
         return true;
     }
-    // (a catalog name without the maker matches a restriction with it only when it names more than a bare
-    // model number: "Synthetic S1" is "Testmaker Synthetic S1", "S1" isn't)
-    if camera == want || (camera.contains(' ') && want.ends_with(&format!(" {camera}"))) {
+    if camera == want {
         return true;
     }
     if make.is_empty() {
-        // the maker not recorded: never guessed (it may be several words), so the restriction is the end of the name
-        return camera.ends_with(&format!(" {want}"));
+        // the maker not recorded: never guessed (it may be several words), so the restriction is the end of the name,
+        // or the name the end of the restriction (a catalog name without the maker matches a restriction with it only
+        // when it names more than a bare model number: "Synthetic S1" is "Testmaker Synthetic S1", "S1" isn't)
+        return camera.ends_with(&format!(" {want}")) || (camera.contains(' ') && want.ends_with(&format!(" {camera}")));
     }
-    // the photo's model: its camera without the recorded maker (all of it when the name doesn't start with it)
+    // the maker recorded: the restriction is the photo's model, or its maker and model, exactly (a camera name that
+    // ends a restriction is not that camera when the restriction names another maker before it: "Othermaker Testmaker
+    // Mini S1" is not the "Testmaker Mini S1")
     let model = camera.strip_prefix(&make).and_then(|m| m.strip_prefix(' ')).unwrap_or(&camera);
-    model == want
+    model == want || format!("{make} {model}") == want
 }
 
 /// A session's imported profiles by id: what a render can resolve a profile id to. Cloning it is a
@@ -670,6 +682,14 @@ mod tests {
         assert!(!camera_matches("One IQ4", PhotoCamera::new("Phase One", "Phase One IQ4")));
         assert!(camera_matches("Testmaker Synthetic S1", "Synthetic S1"), "a restriction naming the maker, a catalog without it");
         assert!(camera_matches("S1", PhotoCamera::new("", "")), "a camera not recorded");
+        // the maker recorded: a restriction naming another maker before the photo's camera name is another camera
+        assert!(!camera_matches("Othermaker Testmaker Mini S1", mini));
+        assert!(!camera_matches("Acme Imaging X1", PhotoCamera::new("Imaging", "Imaging X1")));
+        assert!(camera_matches("Imaging X1", PhotoCamera::new("Imaging", "Imaging X1")));
+        assert!(camera_matches("X1", PhotoCamera::new("Imaging", "Imaging X1")));
+        assert!(camera_matches("Testmaker Synthetic S1", PhotoCamera::new("Testmaker", "Synthetic S1")), "a catalog name without the maker");
+        assert!(camera_matches("Synthetic S1", PhotoCamera::new("Testmaker", "Synthetic S1")));
+        assert!(camera_matches("Acme Imaging X1", "Imaging X1"), "the maker not recorded: the end of the restriction");
         // the catalogue's snapshot for a photo goes by the same rule
         let id = "lut:test-model-exact";
         let mut c = ImportedProfiles::default();
