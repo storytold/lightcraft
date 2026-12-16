@@ -357,7 +357,8 @@ fn quiet_button_has_no_fill_until_hovered_keeps_its_focus_ring_and_a_selected_on
 
         // Hovering fills it with the hover colour.
         frames.frame(vec![Event::PointerMoved(rect.center())], draw_with(false));
-        frames.settle(draw_with(false));
+        // (the framework fades the hover in: let it finish)
+        (0..20).for_each(|_| frames.settle(draw_with(false)));
         let t = Tokens::get(&frames.ctx);
         assert!(rects_of(&frames).iter().any(|r| r.rect == rect && r.fill == t.hover), "hovered quiet button is filled: {kind:?}");
 
