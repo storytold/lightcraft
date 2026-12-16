@@ -509,85 +509,352 @@ fn refuse_during_drag(s: &Session, ids: &[crate::PhotoId], c: &str) -> Result<()
     }
 }
 
+/// What a batch conversion or a roll checks before it writes, as it was when the command was planned: the library, the
+/// commit count (an undo moves it) and each target's settings (a live edit changes them without a commit).
+struct Unchanged {
+    library: u64,
+    commits: u64,
+    settings: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>,
+}
+
+impl Unchanged {
+    fn of(s: &Session, settings: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>) -> Unchanged {
+        Unchanged { library: s.library_generation(), commits: s.commits(), settings }
+    }
+
+    /// An error that says nothing was changed when the library, the history or a target's settings moved since the plan.
+    fn check(&self, s: &Session, c: &str) -> Result<()> {
+        let moved = self.settings.iter().any(|(id, before)| s.develop_of(*id).is_none_or(|now| now != *before));
+        if s.library_generation() != self.library || s.commits() != self.commits || moved {
+            return Err(bad(c, "the selection changed while its frames were read, so nothing was changed; try again"));
+        }
+        Ok(())
+    }
+}
+
+/// Reads the frames of `reads` a few at a time, `each(index, scan)` on every frame that loaded (the frames of a batch in
+/// parallel) and `sink(index, what each made, or why the frame has none)` on the calling thread in order. `progress(done,
+/// total)` follows each frame. Stops between frames when `cancel` is set (`None`); else the photos' facts the decoders
+/// read, for [`Session::learn_from_reads`].
+fn read_batches<T: Send>(
+    reads: &[crate::media::FrameRead],
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &(dyn Fn(u64, u64) + Sync),
+    each: impl Fn(usize, &lightcraft_raster::Rgb32f) -> T + Sync,
+    mut sink: impl FnMut(usize, std::result::Result<T, String>),
+) -> Option<Vec<(crate::PhotoId, lightcraft_pipeline::SourceInfo)>> {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let stopped = || cancel.load(Ordering::Relaxed);
+    let (total, done) = (reads.len() as u64, AtomicU64::new(0));
+    progress(0, total);
+    let mut learned = Vec::new();
+    for (n, chunk) in reads.chunks(read_batch()).enumerate() {
+        if stopped() {
+            return None;
+        }
+        let first = n * read_batch();
+        let loaded: Vec<std::result::Result<(T, Option<lightcraft_pipeline::SourceInfo>), String>> = chunk
+            .par_iter()
+            .enumerate()
+            .map(|(i, read)| {
+                if stopped() {
+                    return Err("stopped".to_string());
+                }
+                let source = read.load()?;
+                let made = each(first + i, &source.image);
+                progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
+                Ok((made, source.info.clone().filter(|_| read.learns)))
+            })
+            .collect();
+        if stopped() {
+            return None;
+        }
+        for (i, (read, got)) in chunk.iter().zip(loaded).enumerate() {
+            sink(
+                first + i,
+                got.map(|(made, info)| {
+                    learned.extend(info.map(|info| (read.id, info)));
+                    made
+                }),
+            );
+        }
+    }
+    Some(learned)
+}
+
 /// `develop.negative` for several photos: the same edit on each, the ones that have no measurement (or all, with
 /// `measure: true`) measured each on its own scan, one undo step.
 /// A frame that has no measurement and has no tonal range converts without one and is listed in `notMeasured`; one
 /// whose scan can't be read or whose crop has no pixels fails the whole edit before any edit is stored, as for one photo.
 /// A list of one photo has the result and errors of the single-photo path, with no Auto Sync to the other selected photos.
-fn convert_many(s: &mut Session, p: &Value, ids: &[crate::PhotoId]) -> Result<Value> {
-    use std::sync::Arc;
-    let c = "develop.negative";
-    let edit = Edit::parse(p, c)?;
-    refuse_during_drag(s, ids, c)?;
-    let before: Vec<(crate::PhotoId, Arc<DevelopSettings>)> =
-        ids.iter().map(|id| s.develop_of(*id).map(|d| (*id, d)).ok_or_else(|| bad(c, format!("no such photo {}", id.0)))).collect::<Result<_>>()?;
-    let plans: Vec<Plan> = before.iter().map(|(_, d)| edit.plan(&d.negative)).collect();
-    // each measuring photo is measured with the border and balance it will have
-    let asked: Vec<_> = before
-        .iter()
-        .zip(&plans)
-        .filter(|(_, plan)| plan.measuring)
-        .map(|((id, d), plan)| {
-            let mut probe = (**d).clone();
-            probe.negative.measure_border = plan.border;
-            probe.negative.measure_neutral = plan.neutral;
-            (*id, Arc::new(probe))
-        })
-        .collect();
-    let mut found = measure_each(s, &asked, c).into_iter();
-    let mut not_measured = Vec::new();
-    let mut photos = Vec::new();
-    let mut ops = Vec::new();
-    for ((id, d), plan) in before.iter().zip(&plans) {
-        let measured = if plan.measuring {
-            match found.next() {
-                Some((_, Ok(m))) => Some(m),
-                // a measurement the edit asked for fails the edit, as for one photo
-                Some((_, Err(u))) if plan.explicit || !u.flat => {
-                    if let [_] = ids {
-                        return Err(bad(c, u.why));
+///
+/// Split so that the app can read the frames on a worker thread: [`ConvertPlan::new`] (the session: checks the parameters and
+/// snapshots what the reads need), [`ConvertPlan::run`] (no session: reads and measures, stoppable, with progress) and
+/// [`ConvertRun::apply`] (the session: refuses when the selection changed meanwhile, else writes one undo step). The command
+/// does the three at once.
+pub struct ConvertPlan {
+    ids: Vec<crate::PhotoId>,
+    edit: Edit,
+    before: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>,
+    plans: Vec<Plan>,
+    /// The photos to measure, with the border and balance each will have.
+    asked: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>,
+    reads: Vec<crate::media::FrameRead>,
+    unchanged: Unchanged,
+}
+
+/// What [`ConvertPlan::run`] found.
+pub struct ConvertRun {
+    plan: ConvertPlan,
+    found: Vec<(crate::PhotoId, Found)>,
+    learned: Vec<(crate::PhotoId, lightcraft_pipeline::SourceInfo)>,
+}
+
+impl ConvertPlan {
+    /// The plan of `develop.negative` with `photos` named in `p`.
+    pub fn new(s: &mut Session, p: &Value) -> Result<ConvertPlan> {
+        use std::sync::Arc;
+        let c = "develop.negative";
+        let ids = photos_param(s, p, c)?;
+        let edit = Edit::parse(p, c)?;
+        refuse_during_drag(s, &ids, c)?;
+        let before: Vec<(crate::PhotoId, Arc<DevelopSettings>)> = ids
+            .iter()
+            .map(|id| s.develop_of(*id).map(|d| (*id, d)).ok_or_else(|| bad(c, format!("no such photo {}", id.0))))
+            .collect::<Result<_>>()?;
+        let plans: Vec<Plan> = before.iter().map(|(_, d)| edit.plan(&d.negative)).collect();
+        // each measuring photo is measured with the border and balance it will have
+        let asked: Vec<_> = before
+            .iter()
+            .zip(&plans)
+            .filter(|(_, plan)| plan.measuring)
+            .map(|((id, d), plan)| {
+                let mut probe = (**d).clone();
+                probe.negative.measure_border = plan.border;
+                probe.negative.measure_neutral = plan.neutral;
+                (*id, Arc::new(probe))
+            })
+            .collect();
+        let wanted: Vec<_> = asked.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
+        let reads = s.frame_reads(&wanted, SCAN);
+        let unchanged = Unchanged::of(s, before.clone());
+        Ok(ConvertPlan { ids, edit, before, plans, asked, reads, unchanged })
+    }
+
+    /// How many photos the command converts.
+    pub fn photos(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// How many frames [`ConvertPlan::run`] reads.
+    pub fn frames(&self) -> usize {
+        self.reads.len()
+    }
+
+    /// Reads and measures each frame that needs it on its own scan, `progress(done, total)` after each. `None` when `cancel`
+    /// was set: nothing is left to apply.
+    pub fn run(mut self, cancel: &std::sync::atomic::AtomicBool, progress: &(dyn Fn(u64, u64) + Sync)) -> Option<ConvertRun> {
+        let c = "develop.negative";
+        let reads = std::mem::take(&mut self.reads);
+        let asked = &self.asked;
+        let mut found: Vec<(crate::PhotoId, Found)> = Vec::with_capacity(reads.len());
+        let learned = read_batches(
+            &reads,
+            cancel,
+            progress,
+            |i, src| {
+                let d = &asked[i].1;
+                match try_measure_scan(src, d, d.negative.measure_border, d.negative.measure_neutral, c) {
+                    Ok(found) => found.map_err(|why| Unmeasured { why, flat: true }),
+                    Err(e) => Err(Unmeasured { why: reason(e), flat: false }),
+                }
+            },
+            |i, got| found.push((asked[i].0, got.unwrap_or_else(|why| Err(Unmeasured { why, flat: false })))),
+        )?;
+        Some(ConvertRun { plan: self, found, learned })
+    }
+}
+
+impl ConvertRun {
+    /// Writes the result as one undo step, or changes nothing and says so when the library, the history or a target's
+    /// settings moved since the plan.
+    pub fn apply(self, s: &mut Session) -> Result<Value> {
+        let c = "develop.negative";
+        let ConvertRun { plan, found, learned } = self;
+        let ConvertPlan { ids, edit, before, plans, unchanged, .. } = plan;
+        unchanged.check(s, c)?;
+        s.learn_from_reads(&learned);
+        let mut found = found.into_iter();
+        let mut not_measured = Vec::new();
+        let mut photos = Vec::new();
+        let mut ops = Vec::new();
+        for ((id, d), plan) in before.iter().zip(&plans) {
+            let measured = if plan.measuring {
+                match found.next() {
+                    Some((_, Ok(m))) => Some(m),
+                    // a measurement the edit asked for fails the edit, as for one photo
+                    Some((_, Err(u))) if plan.explicit || !u.flat => {
+                        if let [_] = ids.as_slice() {
+                            return Err(bad(c, u.why));
+                        }
+                        return Err(bad(c, format!("photo {} could not be measured: {}", id.0, u.why)));
                     }
-                    return Err(bad(c, format!("photo {} could not be measured: {}", id.0, u.why)));
+                    Some((_, Err(u))) => {
+                        not_measured.push((*id, u.why));
+                        None
+                    }
+                    None => None,
                 }
-                Some((_, Err(u))) => {
-                    not_measured.push((*id, u.why));
-                    None
-                }
-                None => None,
+            } else {
+                None
+            };
+            let mut next = (**d).clone();
+            edit.apply(&mut next, plan, measured);
+            let mut out = state(&next.negative, c)?;
+            out["id"] = json!(id.0);
+            if plan.measuring && !not_measured.iter().any(|(m, _)| m == id) {
+                out["border"] = json!(plan.percent);
             }
-        } else {
-            None
+            photos.push(out);
+            if next != **d {
+                ops.extend(s.develop_op(*id, next, "Convert Negative"));
+            }
+        }
+        if !ops.is_empty() {
+            s.commit("Convert Negative", lightcraft_catalog::Op::Batch { ops })?;
+        }
+        if let [_] = ids.as_slice() {
+            let mut out = photos.remove(0);
+            if let Some(obj) = out.as_object_mut() {
+                obj.remove("id");
+            }
+            if let Some((_, why)) = not_measured.into_iter().next() {
+                out["notMeasured"] = json!(why);
+            }
+            return Ok(out);
+        }
+        let mut out = json!({"photos": photos});
+        if !not_measured.is_empty() {
+            out["notMeasured"] = not_measured_json(&not_measured);
+        }
+        Ok(out)
+    }
+}
+
+/// `develop.negativeRoll`: the frames of a selection measured together. Split as [`ConvertPlan`] is: [`RollPlan::new`],
+/// [`RollPlan::run`], [`RollRun::apply`].
+pub struct RollPlan {
+    neutral: bool,
+    before: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>,
+    reads: Vec<crate::media::FrameRead>,
+    unchanged: Unchanged,
+}
+
+/// What [`RollPlan::run`] found: the roll's measurement, or why it has none.
+pub struct RollRun {
+    plan: RollPlan,
+    used: Vec<crate::PhotoId>,
+    skipped: Vec<(crate::PhotoId, String)>,
+    measured: Result<lightcraft_develop::NegativeMeasurement>,
+    learned: Vec<(crate::PhotoId, lightcraft_pipeline::SourceInfo)>,
+}
+
+impl RollPlan {
+    /// The plan of `develop.negativeRoll` with the photos and balance `p` names.
+    pub fn new(s: &mut Session, p: &Value) -> Result<RollPlan> {
+        let c = "develop.negativeRoll";
+        // the photos the call names (`photos`, else `ids`, else `id`), else the selection
+        let named = |k: &str| p.get(k).filter(|v| !v.is_null()).cloned();
+        let ids = match (named("photos"), named("ids"), named("id")) {
+            (Some(v), ..) | (None, Some(v), _) => photos_param(s, &json!({"photos": v}), c)?,
+            (None, None, Some(v)) => photos_param(s, &json!({"photos": [v]}), c)?,
+            _ => s.selected(),
         };
-        let mut next = (**d).clone();
-        edit.apply(&mut next, plan, measured);
-        let mut out = state(&next.negative, c)?;
-        out["id"] = json!(id.0);
-        if plan.measuring && !not_measured.iter().any(|(m, _)| m == id) {
-            out["border"] = json!(plan.percent);
-        }
-        photos.push(out);
-        if next != **d {
-            ops.extend(s.develop_op(*id, next, "Convert Negative"));
-        }
+        let first = *ids.first().ok_or_else(|| bad(c, "no photos selected"))?;
+        refuse_during_drag(s, &ids, c)?;
+        let own = |id| s.develop_of(id).map(|d| d.negative.measure_neutral);
+        let neutral = match balance(p, c)? {
+            Some(n) => n,
+            None => s.active().filter(|a| ids.contains(a)).and_then(own).or_else(|| own(first)).unwrap_or(true),
+        };
+        let before: Vec<_> = ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, d))).collect();
+        let wanted: Vec<_> = before.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
+        let reads = s.frame_reads(&wanted, SCAN);
+        let unchanged = Unchanged::of(s, before.clone());
+        Ok(RollPlan { neutral, before, reads, unchanged })
     }
-    if !ops.is_empty() {
-        s.commit("Convert Negative", lightcraft_catalog::Op::Batch { ops })?;
+
+    /// How many frames [`RollPlan::run`] reads.
+    pub fn frames(&self) -> usize {
+        self.reads.len()
     }
-    if let [_] = ids {
-        let mut out = photos.remove(0);
-        if let Some(obj) = out.as_object_mut() {
-            obj.remove("id");
+
+    /// Reads each frame as its own measurement would read it and measures them together, `progress(done, total)` after
+    /// each. `None` when `cancel` was set: nothing is left to apply.
+    pub fn run(mut self, cancel: &std::sync::atomic::AtomicBool, progress: &(dyn Fn(u64, u64) + Sync)) -> Option<RollRun> {
+        let c = "develop.negativeRoll";
+        let reads = std::mem::take(&mut self.reads);
+        let mut roll = lightcraft_pipeline::negative::RollMeasure::new(self.neutral);
+        let (mut used, mut skipped) = (Vec::new(), Vec::new());
+        let before = &self.before;
+        let learned = read_batches(
+            &reads,
+            cancel,
+            progress,
+            |i, src| {
+                // each frame as its own measurement would read it
+                let d = &before[i].1;
+                frame_scan(src, d, d.negative.measure_border, c).map_err(reason)
+            },
+            |i, got| {
+                let (id, d) = &before[i];
+                match got.and_then(|framed| framed).and_then(|f| roll.add(&f, d.negative.measure_border)) {
+                    Ok(()) => used.push(*id),
+                    Err(why) => skipped.push((*id, why)),
+                }
+            },
+        )?;
+        let measured = if used.is_empty() {
+            let why = skipped.first().map(|(_, w)| format!(": {w}")).unwrap_or_default();
+            Err(bad(c, format!("no frame has pixels to measure{why}")))
+        } else {
+            roll.finish().map_err(|e| bad(c, e))
+        };
+        Some(RollRun { plan: self, used, skipped, measured, learned })
+    }
+}
+
+impl RollRun {
+    /// Writes the measurement to the frames that contributed as one undo step, or changes nothing and says so when the
+    /// library, the history or a frame's settings moved since the plan.
+    pub fn apply(self, s: &mut Session) -> Result<Value> {
+        let c = "develop.negativeRoll";
+        let RollRun { plan, used, skipped, measured, learned } = self;
+        let RollPlan { neutral, before, unchanged, .. } = plan;
+        unchanged.check(s, c)?;
+        s.learn_from_reads(&learned);
+        let m = measured?;
+        let ops: Vec<_> = before
+            .iter()
+            .filter(|(id, _)| used.contains(id))
+            .filter_map(|(id, d)| {
+                let mut next = (**d).clone();
+                next.negative.measured = Some(m);
+                next.negative.measure_neutral = neutral;
+                (next != **d).then(|| s.develop_op(*id, next, "Measure Roll")).flatten()
+            })
+            .collect();
+        if !ops.is_empty() {
+            s.commit("Measure Roll", lightcraft_catalog::Op::Batch { ops })?;
         }
-        if let Some((_, why)) = not_measured.into_iter().next() {
-            out["notMeasured"] = json!(why);
-        }
-        return Ok(out);
+        Ok(json!({
+            "measured": used.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "skipped": not_measured_json(&skipped),
+            "measurement": m,
+            "balance": if neutral { "neutral" } else { "scene" },
+        }))
     }
-    let mut out = json!({"photos": photos});
-    if !not_measured.is_empty() {
-        out["notMeasured"] = not_measured_json(&not_measured);
-    }
-    Ok(out)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -606,7 +873,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     let ids = photos_param(s, p, c)?;
                     // a named list, even of one photo, converts those photos only: no Auto Sync to the others
                     if p.get("photos").is_some_and(|v| !v.is_null()) {
-                        return convert_many(s, p, &ids);
+                        let never = std::sync::atomic::AtomicBool::new(false);
+                        let run = ConvertPlan::new(s, p)?.run(&never, &|_, _| {}).ok_or_else(|| bad(c, "stopped"))?;
+                        return run.apply(s);
                     }
                     let id = ids[0];
                     let edit = Edit::parse(p, c)?;
@@ -655,68 +924,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 "{photos?: [photo ids] (or `ids`, or one `id`; default: the selection), balance?: \"neutral\" | \"scene\" (default: the active photo's choice when it is one of the frames, else the first frame's)} → {measured: [photo ids], skipped: [{id, reason}], measurement, balance} — measures the frames together, each inside its own crop, orientation and measurement border, and stores that one measurement (and the balance) on every frame that has pixels to contribute, in one undo step (an error while a slider drag is in progress on one of them: end or cancel it first); the conversion's other settings and whether it is on stay as they are. Fails when no frame can contribute or the pooled samples have no tonal range",
                 has_selection,
                 |s, p| {
-                    use rayon::prelude::*;
                     let c = "develop.negativeRoll";
-                    // the photos the call names (`photos`, else `ids`, else `id`), else the selection
-                    let named = |k: &str| p.get(k).filter(|v| !v.is_null()).cloned();
-                    let ids = match (named("photos"), named("ids"), named("id")) {
-                        (Some(v), ..) | (None, Some(v), _) => photos_param(s, &json!({"photos": v}), c)?,
-                        (None, None, Some(v)) => photos_param(s, &json!({"photos": [v]}), c)?,
-                        _ => s.selected(),
-                    };
-                    let first = *ids.first().ok_or_else(|| bad(c, "no photos selected"))?;
-                    refuse_during_drag(s, &ids, c)?;
-                    let own = |id| s.develop_of(id).map(|d| d.negative.measure_neutral);
-                    let neutral = match balance(p, c)? {
-                        Some(n) => n,
-                        None => s.active().filter(|a| ids.contains(a)).and_then(own).or_else(|| own(first)).unwrap_or(true),
-                    };
-                    let mut roll = lightcraft_pipeline::negative::RollMeasure::new(neutral);
-                    let (mut used, mut skipped) = (Vec::new(), Vec::new());
-                    let before: Vec<_> = ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, d))).collect();
-                    for chunk in before.chunks(read_batch()) {
-                        let wanted: Vec<_> = chunk.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
-                        let reads = s.sources_with(&wanted, SCAN);
-                        // each frame as its own measurement would read it
-                        let framed: Vec<std::result::Result<lightcraft_raster::Rgb32f, String>> = reads
-                            .into_par_iter()
-                            .zip(chunk.par_iter())
-                            .map(|((_, read), (_, d))| {
-                                let (src, _) = read?;
-                                frame_scan(&src, d, d.negative.measure_border, c).map_err(reason)
-                            })
-                            .collect();
-                        for ((id, d), frame) in chunk.iter().zip(framed) {
-                            match frame.and_then(|f| roll.add(&f, d.negative.measure_border)) {
-                                Ok(()) => used.push(*id),
-                                Err(why) => skipped.push((*id, why)),
-                            }
-                        }
-                    }
-                    if used.is_empty() {
-                        let why = skipped.first().map(|(_, w)| format!(": {w}")).unwrap_or_default();
-                        return Err(bad(c, format!("no frame has pixels to measure{why}")));
-                    }
-                    let m = roll.finish().map_err(|e| bad(c, e))?;
-                    let ops: Vec<_> = before
-                        .iter()
-                        .filter(|(id, _)| used.contains(id))
-                        .filter_map(|(id, d)| {
-                            let mut next = (**d).clone();
-                            next.negative.measured = Some(m);
-                            next.negative.measure_neutral = neutral;
-                            (next != **d).then(|| s.develop_op(*id, next, "Measure Roll")).flatten()
-                        })
-                        .collect();
-                    if !ops.is_empty() {
-                        s.commit("Measure Roll", lightcraft_catalog::Op::Batch { ops })?;
-                    }
-                    Ok(json!({
-                        "measured": used.iter().map(|id| id.0).collect::<Vec<_>>(),
-                        "skipped": not_measured_json(&skipped),
-                        "measurement": m,
-                        "balance": if neutral { "neutral" } else { "scene" },
-                    }))
+                    let never = std::sync::atomic::AtomicBool::new(false);
+                    let run = RollPlan::new(s, p)?.run(&never, &|_, _| {}).ok_or_else(|| bad(c, "stopped"))?;
+                    run.apply(s)
                 }
             )
         },

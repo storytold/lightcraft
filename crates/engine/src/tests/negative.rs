@@ -2173,3 +2173,39 @@ fn updating_a_preset_from_an_unconverted_unmeasured_photo_keeps_what_it_holds() 
     }
     assert_eq!([held(&s, &conversion), held(&s, &measuring)], before);
 }
+
+/// The split commands write nothing when a frame's settings moved after the plan, nothing when stopped, and what the
+/// command writes when they did not.
+#[test]
+fn a_planned_roll_and_a_planned_conversion_apply_only_to_the_selection_they_read() {
+    use crate::cmd::negative::{ConvertPlan, RollPlan};
+    use std::sync::atomic::AtomicBool;
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0), roll_frame(-1.0)]);
+    let (never, stop) = (AtomicBool::new(false), AtomicBool::new(true));
+    // stopped: nothing to apply
+    assert!(RollPlan::new(&mut s, &json!({"photos": ids})).unwrap().run(&stop, &|_, _| {}).is_none());
+    assert!(ConvertPlan::new(&mut s, &json!({"photos": ids})).unwrap().run(&stop, &|_, _| {}).is_none());
+    // a frame edited after the plan: refused, and the other frames are left as they were
+    let run = RollPlan::new(&mut s, &json!({"photos": ids})).unwrap().run(&never, &|_, _| {}).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let edited = s.commits();
+    assert!(run.apply(&mut s).unwrap_err().to_string().contains("changed"));
+    assert_eq!(s.commits(), edited);
+    assert!(ids.iter().all(|id| negative_of(&s, *id).measured.is_none()));
+    let run = ConvertPlan::new(&mut s, &json!({"photos": ids})).unwrap().run(&never, &|_, _| {}).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 2.0})).unwrap();
+    let edited = s.commits();
+    assert!(run.apply(&mut s).is_err());
+    assert_eq!(s.commits(), edited);
+    assert!(ids.iter().all(|id| !negative_of(&s, *id).enabled));
+    // unchanged: one undo step, as the command
+    let (mut a, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0)]);
+    let steps = a.commits();
+    let progress = std::sync::Mutex::new(Vec::new());
+    let run = ConvertPlan::new(&mut a, &json!({"photos": ids})).unwrap().run(&never, &|d, t| progress.lock().unwrap().push((d, t))).unwrap();
+    run.apply(&mut a).unwrap();
+    assert_eq!(a.commits(), steps + 1);
+    assert_eq!(progress.lock().unwrap().last(), Some(&(2, 2)));
+    assert!(ids.iter().all(|id| negative_of(&a, *id).enabled && negative_of(&a, *id).measured.is_some()));
+}
