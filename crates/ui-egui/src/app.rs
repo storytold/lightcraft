@@ -728,6 +728,13 @@ impl LightcraftApp {
         }
     }
 
+    /// Keep preparing at the light pace when the user works in another app too. The logic pass
+    /// catches hidden windows and the return to idle, the UI pass catches fresh input.
+    fn pace_previews(&self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.raw.focused && i.viewport().focused != Some(false));
+        self.session.prep.set_light(!focused || panels::faces::background_pace(self, ctx, self.tick_now()) != "normal");
+    }
+
     /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
     /// once the user is culling in the loupe, built from the photo on screen in the direction of travel.
     /// Advanced on every logic pass, the hidden ones too (a minimised window keeps preparing).
@@ -740,6 +747,7 @@ impl LightcraftApp {
         let loupe = self.ui.fullscreen || self.ui.view == state::ViewMode::Detail;
         let at = if loupe { self.session.active() } else { None };
         let backward = self.look_ahead.backward();
+        self.pace_previews(ctx);
         self.session.prep_tick(mode, at, backward);
         if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
