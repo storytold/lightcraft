@@ -770,3 +770,29 @@ fn wide_zoom_keeps_distortion_and_shading_at_both_apertures() {
         }
     }
 }
+
+/// One plane needing the reweighted fit must not leave the others on plain least squares: the planes would then
+/// differ by more than the calibrated lateral CA.
+#[test]
+fn colour_planes_share_one_warp_fit_method() {
+    let db = LensDb::parse(
+        r#"<lensdatabase><lens><maker>Testcam</maker><model>Wide zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.0261903" b="-0.1047612" c="0.087301"/>
+        <tca model="linear" focal="24" kr="1.0003" kb="0.9997"/>
+        </calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let profile = db.find_lens(None, "Wide zoom", None).unwrap();
+    let warp = profile.correction(&shot(24.0)).and_then(|lens| lens.warp).expect("distortion and lateral CA");
+    let displacement = |ch: usize, r: f64| {
+        let [k0, k1, k2, k3, ..] = warp.planes[ch];
+        let r2 = r * r;
+        r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
+    };
+    let worst = |ch: usize, scale: f64| {
+        (0..=1024).map(|i| f64::from(i) / 1024.0).map(|r| (displacement(ch, r) - scale * displacement(1, r)).abs()).fold(0.0, f64::max)
+    };
+    assert!(worst(0, 1.0003) < 0.0001, "red follows green by the calibrated CA");
+    assert!(worst(2, 0.9997) < 0.0001, "blue follows green by the calibrated CA");
+}

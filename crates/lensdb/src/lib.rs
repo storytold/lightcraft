@@ -1,8 +1,10 @@
 //! Lens correction profiles: distortion, transverse chromatic aberration (TCA) and vignetting.
 //!
-//! - [`model`]: the radial models (distortion poly3 / poly5 / PTLens, TCA linear / poly3, vignetting `pa`), and the
-//!   least-squares conversion to the DNG opcode polynomials (`WarpRectilinear`, `FixVignetteRadial`) the pipeline
-//!   already applies in its single geometry resample.
+//! - [`model`]: the radial models (distortion poly3 / poly5 / PTLens, TCA linear / poly3, vignetting `pa`), and their
+//!   conversion to the DNG opcode form the pipeline already applies in its single geometry resample: a radial warp
+//!   polynomial (`WarpRectilinear`) from a least-squares fit, reweighted toward the largest errors when the plain
+//!   fit misses [`MAX_WARP_ERROR`], and shading (`FixVignetteRadial`) as a fitted gain polynomial or, when that
+//!   misses [`MAX_VIGNETTE_ERROR`], as the measured attenuation curve whose reciprocal is taken at render time.
 //! - [`LensDb`]: profiles read from lensfun-format XML files in a directory the user supplies. The lensfun database
 //!   is CC-BY-SA; it is never bundled with the code or the binary, only read at run time from where the user put it.
 //! - [`LensDb::find_camera`] / [`LensDb::find_lens`]: identification from EXIF make / model / lens model strings,
@@ -672,7 +674,9 @@ impl Profile {
 
     /// The correction for `shot`, as the DNG opcode polynomials the pipeline applies, centred on the image.
     /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
-    /// ([`MAX_WARP_ERROR`]) or that would fold the image is left out. Strong shading can be stored as attenuation.
+    /// ([`MAX_WARP_ERROR`]) or that would fold the image is left out. The warp polynomial comes from a least-squares
+    /// fit, reweighted for all planes when any plane's plain fit misses that limit. Shading is a gain polynomial, or,
+    /// when none follows it, the attenuation curve itself (its reciprocal is taken at render time).
     /// An unknown or invalid calibration crop factor cannot be converted.
     pub fn correction(&self, shot: &Shot) -> Option<EmbeddedLens> {
         let (w, h) = (shot.width, shot.height);
@@ -690,17 +694,32 @@ impl Profile {
         let mut lens = EmbeddedLens::default();
         let has_dist = self.rectilinear && !self.distortion.is_empty();
         if has_dist || !self.tca.is_empty() {
-            let plane = |ch: usize| -> Option<[f64; 6]> {
-                let ratio = |r: f64| {
-                    let rl = r * to_dist;
-                    let d = self.distortion_ratio(f, rl);
-                    d * self.tca_ratio(f, ch, rl * d)
-                };
-                let (k, err) = model::fit_even4(ratio)?;
-                (err <= MAX_WARP_ERROR).then_some([k[0], k[1], k[2], k[3], 0.0, 0.0])
+            let ratio = |ch: usize, r: f64| {
+                let rl = r * to_dist;
+                let d = self.distortion_ratio(f, rl);
+                d * self.tca_ratio(f, ch, rl * d)
             };
-            if let (Some(r), Some(g), Some(b)) = (plane(0), plane(1), plane(2)) {
-                lens.warp = Some(EmbeddedWarp { planes: [r, g, b], center, radius });
+            // All planes use one fit method: planes fitted differently would differ by more than the
+            // calibrated lateral CA. If any plane misses the limit with plain least squares, all are reweighted.
+            let fit = |method: model::WarpFit| -> Option<[[f64; 6]; 3]> {
+                let mut planes = [[0.0; 6]; 3];
+                for (ch, plane) in planes.iter_mut().enumerate() {
+                    let (k, err) = model::fit_even4_as(&|r| ratio(ch, r), method)?;
+                    if err > MAX_WARP_ERROR {
+                        return None;
+                    }
+                    *plane = [k[0], k[1], k[2], k[3], 0.0, 0.0];
+                }
+                Some(planes)
+            };
+            let plain_fits = (0..3).map(|ch| model::fit_even4_as(&|r| ratio(ch, r), model::WarpFit::Plain)).collect::<Option<Vec<_>>>();
+            let method = match plain_fits {
+                Some(fits) if fits.iter().all(|(_, err)| *err <= MAX_WARP_ERROR) => Some(model::WarpFit::Plain),
+                Some(_) => Some(model::WarpFit::Reweighted),
+                None => None,
+            };
+            if let Some(planes) = method.and_then(fit) {
+                lens.warp = Some(EmbeddedWarp { planes, center, radius });
             }
         }
         if let Some(model) = self.vignetting_model(f, shot.aperture, shot.distance) {

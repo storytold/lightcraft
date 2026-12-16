@@ -112,6 +112,31 @@ pub(crate) fn least_squares<const N: usize>(samples: &[([f64; N], f64)]) -> Opti
 /// Fit `ratio(r) ≈ k0 + k1·r² + k2·r⁴ + k3·r⁶` over `r ∈ [0, 1]` (the DNG `WarpRectilinear` radial form).
 /// Returns the coefficients and the largest radial error `max |r·(fit − ratio)|`, in the same units as `r`.
 pub fn fit_even4(ratio: impl Fn(f64) -> f64) -> Option<([f64; 4], f64)> {
+    let (k, err) = fit_even4_as(&ratio, WarpFit::Plain)?;
+    if err > crate::MAX_WARP_ERROR {
+        // the plain fit misses the limit: keep the reweighted one when it is better
+        if let Some((weighted, weighted_err)) = fit_even4_as(&ratio, WarpFit::Reweighted)
+            && weighted_err < err
+        {
+            return Some((weighted, weighted_err));
+        }
+    }
+    Some((k, err))
+}
+
+/// Which least-squares method [`fit_even4_as`] uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WarpFit {
+    /// Plain least squares on the sampled displacement.
+    Plain,
+    /// Plain least squares, then one Lawson step weighting the largest displacement errors.
+    Reweighted,
+}
+
+/// [`fit_even4`] with the method chosen by the caller, so that several fits that must agree (the colour planes of
+/// one correction) can all use the same one. `Reweighted` returns `None` when its fit is invalid (a fold), even
+/// if the plain fit is not.
+pub fn fit_even4_as(ratio: &impl Fn(f64) -> f64, method: WarpFit) -> Option<([f64; 4], f64)> {
     let pts: Vec<f64> = (0..=SAMPLES).map(|i| i as f64 / SAMPLES as f64).collect();
     let samples: Vec<([f64; 4], f64)> = pts
         .iter()
@@ -122,28 +147,23 @@ pub fn fit_even4(ratio: impl Fn(f64) -> f64) -> Option<([f64; 4], f64)> {
         })
         .collect();
     let mut k = least_squares(&samples)?;
-    let (mut err, monotonic) = warp_error(&pts, &ratio, &k);
+    let (mut err, monotonic) = warp_error(&pts, ratio, &k);
     if !monotonic {
         return None;
     }
-    if err > crate::MAX_WARP_ERROR {
+    if method == WarpFit::Reweighted {
         // Least squares minimizes total error. One Lawson reweighting step gives the
         // largest radial displacements more weight before testing the same error limit.
         let weighted: Vec<_> = samples
             .iter()
             .map(|(basis, target)| {
                 let fit: f64 = basis.iter().zip(k).map(|(b, k)| b * k).sum();
-                let weight = ((fit - target).abs() / err).sqrt();
+                let weight = if err > 0.0 { ((fit - target).abs() / err).sqrt() } else { 1.0 };
                 (basis.map(|b| b * weight), target * weight)
             })
             .collect();
-        if let Some(candidate) = least_squares(&weighted)
-            && let Some(candidate_err) = refit_error(&ratio, candidate)
-            && candidate_err < err
-        {
-            k = candidate;
-            err = candidate_err;
-        }
+        k = least_squares(&weighted)?;
+        err = refit_error(ratio, k)?;
     }
     err.is_finite().then_some((k, err))
 }
