@@ -48,6 +48,9 @@
   in the Info panel's new Film group, also for several selected photos at once, with the values already in the library
   a click away. They are kept in the XMP sidecar, copied with the other metadata, and found by the filter bar, text
   search and smart album rules.
+- Exports carry the three fields in their XMP. The export dialog's **Film camera and lens in Exif** option, off by
+  default, writes the film camera and lens as the file's camera model and lens, keeping the scanner's own in the XMP so
+  importing the file again restores it.
 
 ### Lightroom catalogs import into libraries on exFAT drives
 - Importing a Lightroom catalog into a library on an exFAT or FAT drive (or a network share without hard links) no
