@@ -257,8 +257,8 @@ fn cmd_arrows_expand_and_collapse_all_subfolders_in_folders_and_local() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Both new folder-branch commands appear in Help ▸ Keyboard Shortcuts with their default
-/// bindings and honour rebinding via `app.setShortcut` and key recording (#3629).
+/// Both new folder-branch commands appear in Help ▸ Keyboard Shortcuts, and Expand All Subfolders
+/// rebound by key recording fires on the new chord and no longer on its default (#3629).
 #[test]
 fn folder_branch_hotkeys_appear_in_keyboard_shortcuts_and_rebind() {
     let mut h = start(library(&[
@@ -408,6 +408,61 @@ fn local_automation_selects_and_returns_overlapping_place() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["place"], base_s, "explicit place addresses the Home/base occurrence");
     assert!(h.step_until(T, |h| has(h, &raw_row)), "overlapping Pictures occurrence inside base expanded");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `folder.expandAll` / `folder.collapseAll` refuse targets no sidebar row reads and malformed
+/// parameters, find a Local row however its path is spelled, and leave alone a row that was
+/// focused in a Library panel that is no longer shown (#3629).
+#[test]
+fn folder_branch_automation_refuses_what_it_cannot_do() {
+    let base = std::env::temp_dir().join(format!("lc-refuse-local-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("shoot/RAW")).unwrap();
+    let base_s = base.to_string_lossy().to_string();
+    let outside = base.with_extension("outside").to_string_lossy().to_string();
+
+    // two folders in each year, so both years start closed and Down from 2025 lands on 2026
+    let mut h = start(library(&[
+        ("/2025/01/one.jpg", &[], "2025-01-05T10:00:00"),
+        ("/2025/02/two.jpg", &[], "2025-02-05T10:00:00"),
+        ("/2026/01/three.jpg", &[], "2026-01-05T10:00:00"),
+        ("/2026/02/four.jpg", &[], "2026-02-05T10:00:00"),
+    ]));
+    h.app.run("local.addRoot", json!({"path": base_s})).unwrap();
+    frames(&mut h);
+
+    for params in [
+        json!({"kind": "local", "path": outside}),
+        json!({"kind": "local", "path": base.join("shoot").to_string_lossy(), "place": base.parent().unwrap().join("..").to_string_lossy()}),
+        json!({"kind": "libraryFolder", "path": "/nowhere"}),
+        json!({"path": "/nowhere"}),
+        json!({"path": 5}),
+        json!({"kind": 7, "path": "/2026"}),
+        json!({"path": base_s, "place": {}}),
+        json!({"kind": "local"}),
+    ] {
+        let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": params}), T);
+        assert_eq!(r["ok"], false, "{params}: {r}");
+    }
+
+    let spelled = format!("{}/", base.join("shoot").join(".").to_string_lossy());
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"kind": "local", "path": spelled}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["path"], base.join("shoot").to_string_lossy().to_string(), "the path the row is keyed by");
+
+    // Focus 2026 with 2025 selected, then close the Library panel: the selected folder is the target again.
+    click(&mut h, "source:libfolder:/2025", false);
+    press_key(&mut h, "Down", &[]);
+    frames(&mut h);
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
+    assert_eq!(r["result"]["path"], "/2026", "{r}");
+    let r = h.request("ui.set", json!({"leftPanel": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
+    assert_eq!(r["result"]["path"], "/2025", "{r}");
 
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -236,6 +236,27 @@ fn focused_folder(ctx: &egui::Context) -> Option<FocusedFolder> {
     ctx.data(|d| d.get_temp::<FocusedFolder>(focused_folder_id()))
 }
 
+/// A parameter that is text when given: absent, `null` and `""` are not given, anything else is refused.
+fn text_param<'a>(p: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>, String> {
+    match p.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str()).filter(|s| !s.is_empty())),
+        Some(other) => Err(format!("`{key}` must be text, not {other}")),
+    }
+}
+
+/// The Folders row that stands for `path`, if there is one.
+fn library_target(app: &mut LightcraftApp, path: &str) -> Option<FocusedFolder> {
+    let tree = app.caches.folder_tree(&app.session.catalog);
+    folder_row_of(&tree, path).map(|node| FocusedFolder::Library(node.path.clone()))
+}
+
+/// The Local row that stands for `path`, in `place` or else in the most specific place holding it.
+fn local_target(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Option<&str>) -> Result<FocusedFolder, String> {
+    let (place, path) = local::row_for(app, ctx, path, place)?;
+    Ok(FocusedFolder::Local { place, path })
+}
+
 /// `folder.expandAll` / `folder.collapseAll {path?, kind?, place?}`: expand or collapse the
 /// focused sidebar branch (falling back to the active folder when focus is outside the sidebar)
 /// and all of its nested subfolders in the Library pane (#3629).
@@ -249,54 +270,43 @@ pub(crate) fn folder_branch_command(
     open: bool,
     p: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let explicit_place = p.get("place").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
-    let target = if let Some(path) = p.get("path").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
-        match p.get("kind").and_then(serde_json::Value::as_str) {
-            Some("local") => {
-                let place = match explicit_place {
-                    Some(place) => local::resolve_place(app, ctx, place, path)?,
-                    None => local::owning_place(app, ctx, path).unwrap_or_else(|| path.to_string()),
-                };
-                FocusedFolder::Local { place, path: path.to_string() }
-            }
+    let explicit_place = text_param(p, "place")?;
+    let kind = text_param(p, "kind")?;
+    let target = if let Some(path) = text_param(p, "path")? {
+        match kind {
+            Some("local") => local_target(app, ctx, path, explicit_place)?,
             Some("libraryFolder") => {
                 if explicit_place.is_some() {
                     return Err("`place` is only valid for local folders".into());
                 }
-                FocusedFolder::Library(path.to_string())
+                library_target(app, path).ok_or_else(|| format!("`{path}` is not a folder in Folders"))?
             }
             Some(other) => return Err(format!("unknown folder kind `{other}` (expected libraryFolder or local)")),
-            None => {
-                if let Some(place) = explicit_place {
-                    let place = local::resolve_place(app, ctx, place, path)?;
-                    FocusedFolder::Local { place, path: path.to_string() }
-                } else {
-                    let tree = app.caches.folder_tree(&app.session.catalog);
-                    if folder_row_of(&tree, path).is_some() {
-                        FocusedFolder::Library(path.to_string())
-                    } else if let Some(place) = local::owning_place(app, ctx, path) {
-                        FocusedFolder::Local { place, path: path.to_string() }
-                    } else {
-                        FocusedFolder::Library(path.to_string())
-                    }
-                }
-            }
+            None if explicit_place.is_some() => local_target(app, ctx, path, explicit_place)?,
+            None => match library_target(app, path) {
+                Some(target) => target,
+                None => local_target(app, ctx, path, None).map_err(|_| format!("`{path}` is not a folder in Folders or Local"))?,
+            },
         }
     } else if explicit_place.is_some() {
         return Err("`place` requires `path`".into());
-    } else if let Some(focused) = focused_folder(ctx) {
+    } else if kind.is_some() {
+        return Err("`kind` requires `path`".into());
+    } else if let Some(focused) =
+        // a panel that is not drawn keeps the row that was focused when it last was
+        focused_folder(ctx).filter(|_| !app.ui.fullscreen && crate::docking::exposed(app, crate::docking::Panel::Library))
+    {
         focused
     } else if app.session.source == LibrarySource::LibraryFolder
         && let Some(path) = app.session.library_folder.clone()
     {
-        FocusedFolder::Library(path)
+        library_target(app, &path).ok_or_else(|| crate::i18n::tr("The selected folder is not listed in Folders").to_string())?
     } else if app.session.source == LibrarySource::Folder
-        && let Some(browse) = app.session.browse.as_ref()
+        && let Some(path) = app.session.browse.as_ref().map(|b| b.path.clone())
     {
-        let place = local::owning_place(app, ctx, &browse.path).unwrap_or_else(|| browse.path.clone());
-        FocusedFolder::Local { place, path: browse.path.clone() }
+        local_target(app, ctx, &path, None).map_err(|_| crate::i18n::tr("The selected folder is not listed in Local").to_string())?
     } else {
-        return Err("no folder selected".into());
+        return Err(crate::i18n::tr("no folder selected").to_string());
     };
 
     match target {
@@ -315,6 +325,6 @@ pub(crate) fn folder_branch_command(
             ctx.request_repaint();
             Ok(json!({"kind": kind, "path": key, "open": open}))
         }
-        FocusedFolder::Leaf => Err("focused item has no subfolders".into()),
+        FocusedFolder::Leaf => Err(crate::i18n::tr("focused item has no subfolders").to_string()),
     }
 }
