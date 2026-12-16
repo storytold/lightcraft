@@ -505,17 +505,25 @@ struct Plan {
     measuring: bool,
 }
 
-/// `develop.negative` for several photos: the same edit on each, each measured on its own scan, one undo step.
+/// A batch does not run while a slider drag is open on one of its photos: ending the drag would commit it even if the
+/// batch then fails, and its setter could sync the drag's edit to photos the batch was not given.
+fn refuse_during_drag(s: &Session, ids: &[crate::PhotoId], c: &str) -> Result<()> {
+    match s.interaction.as_ref().filter(|i| ids.contains(&i.photo)) {
+        Some(i) => Err(bad(c, format!("photo {} has a slider drag in progress: end or cancel it first", i.photo.0))),
+        None => Ok(()),
+    }
+}
+
+/// `develop.negative` for several photos: the same edit on each, the ones that have no measurement (or all, with
+/// `measure: true`) measured each on its own scan, one undo step.
 /// A frame that has no measurement and has no tonal range converts without one and is listed in `notMeasured`; one
 /// whose scan can't be read or whose crop has no pixels fails the whole edit before any edit is stored, as for one photo.
+/// A list of one photo has the result and errors of the single-photo path, with no Auto Sync to the other selected photos.
 fn convert_many(s: &mut Session, p: &Value, ids: &[crate::PhotoId]) -> Result<Value> {
     use std::sync::Arc;
     let c = "develop.negative";
     let edit = Edit::parse(p, c)?;
-    // a live slider drag on one of the photos ends first, as its own undo step, so its preview is not baked into this one
-    if s.interaction.as_ref().is_some_and(|i| ids.contains(&i.photo)) {
-        s.end_interaction()?;
-    }
+    refuse_during_drag(s, ids, c)?;
     let before: Vec<(crate::PhotoId, Arc<DevelopSettings>)> =
         ids.iter().map(|id| s.develop_of(*id).map(|d| (*id, d)).ok_or_else(|| bad(c, format!("no such photo {}", id.0)))).collect::<Result<_>>()?;
     let plans: Vec<Plan> = before.iter().map(|(_, d)| edit.plan(&d.negative)).collect();
@@ -541,6 +549,9 @@ fn convert_many(s: &mut Session, p: &Value, ids: &[crate::PhotoId]) -> Result<Va
                 Some((_, Ok(m))) => Some(m),
                 // a measurement the edit asked for fails the edit, as for one photo
                 Some((_, Err(u))) if plan.explicit || !u.flat => {
+                    if let [_] = ids {
+                        return Err(bad(c, u.why));
+                    }
                     return Err(bad(c, format!("photo {} could not be measured: {}", id.0, u.why)));
                 }
                 Some((_, Err(u))) => {
@@ -567,6 +578,16 @@ fn convert_many(s: &mut Session, p: &Value, ids: &[crate::PhotoId]) -> Result<Va
     if !ops.is_empty() {
         s.commit("Convert Negative", lightcraft_catalog::Op::Batch { ops })?;
     }
+    if let [_] = ids {
+        let mut out = photos.remove(0);
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("id");
+        }
+        if let Some((_, why)) = not_measured.into_iter().next() {
+            out["notMeasured"] = json!(why);
+        }
+        return Ok(out);
+    }
     let mut out = json!({"photos": photos});
     if !not_measured.is_empty() {
         out["notMeasured"] = not_measured_json(&not_measured);
@@ -583,12 +604,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Convert Negative",
                 [],
                 None,
-                "{photos?: [photo ids] (default: the active photo; with several, each is measured on its own scan, one undo step, a live slider drag on one of them ends first as its own undo step, the result is {photos: [{id, …the conversion}], notMeasured?: [{id, reason}]} and a frame that has no measurement and no tonal range converts without one), on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8, kept for the photo's later measurements; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if the frame has no tonal range the conversion goes on with no measurement and the result has `notMeasured`: the reason; an unreadable scan, a crop with no pixels, a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
+                "{photos?: [photo ids] (default: the active photo with Auto Sync; a list, even of one photo, converts only those photos, no Auto Sync, one undo step; with several, the ones that have no measurement are measured, each on its own scan, and `measure: true` measures each again, one undo step, a slider drag in progress on one of them is an error: end or cancel it first, the result is {photos: [{id, …the conversion}], notMeasured?: [{id, reason}]} (a list of one photo returns the conversion itself) and a frame that has no measurement and no tonal range converts without one), on?: bool (default true; false changes the other choices and leaves the conversion off), advanced?: bool, preset?: film preset name, tone?, look?: names (\"\" = the preset's), wb?: name (\"\" = As Shot: presets set none), balance?: \"neutral\" (default: the measurement brings the channel medians together) | \"scene\" (the scene keeps its own colour); a change measures the scan again, also while off, measure?: bool (measure the scan again, also while off), border?: 0..45 (% of each edge the measurement leaves out, default 8, kept for the photo's later measurements; stating it measures the scan again, not with measure: false; the result's `border` is the one used), clearBase?: bool, clearGray?: bool} — the photo is a film negative, converted to a positive; switching it on measures the scan when it has no measurement yet (if the frame has no tonal range the conversion goes on with no measurement and the result has `notMeasured`: the reason; an unreadable scan, a crop with no pixels, a stated measure, border or balance still fails); an Auto white balance is worked out again on the positive → the conversion",
                 has_active,
                 |s, p| {
                     let c = "develop.negative";
                     let ids = photos_param(s, p, c)?;
-                    if ids.len() > 1 {
+                    // a named list, even of one photo, converts those photos only: no Auto Sync to the others
+                    if p.get("photos").is_some_and(|v| !v.is_null()) {
                         return convert_many(s, p, &ids);
                     }
                     let id = ids[0];
@@ -635,17 +657,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Measure Selection as a Roll",
                 [],
                 None,
-                "{photos?: [photo ids] (default: the selection), balance?: \"neutral\" | \"scene\" (default: the active photo's choice when it is one of the frames, else the first frame's)} → {measured: [photo ids], skipped: [{id, reason}], measurement, balance} — measures the frames together, each inside its own crop, orientation and measurement border, and stores that one measurement (and the balance) on every frame that has pixels to contribute, in one undo step (a live slider drag on one of them ends first, as its own undo step); the conversion's other settings and whether it is on stay as they are. Fails when no frame can contribute or the pooled samples have no tonal range",
+                "{photos?: [photo ids] (default: the selection), balance?: \"neutral\" | \"scene\" (default: the active photo's choice when it is one of the frames, else the first frame's)} → {measured: [photo ids], skipped: [{id, reason}], measurement, balance} — measures the frames together, each inside its own crop, orientation and measurement border, and stores that one measurement (and the balance) on every frame that has pixels to contribute, in one undo step (an error while a slider drag is in progress on one of them: end or cancel it first); the conversion's other settings and whether it is on stay as they are. Fails when no frame can contribute or the pooled samples have no tonal range",
                 has_selection,
                 |s, p| {
                     use rayon::prelude::*;
                     let c = "develop.negativeRoll";
                     let ids = if p.get("photos").is_some_and(|v| !v.is_null()) { photos_param(s, p, c)? } else { s.selected() };
                     let first = *ids.first().ok_or_else(|| bad(c, "no photos selected"))?;
-                    // a live slider drag on one of the frames ends first, as its own undo step
-                    if s.interaction.as_ref().is_some_and(|i| ids.contains(&i.photo)) {
-                        s.end_interaction()?;
-                    }
+                    refuse_during_drag(s, &ids, c)?;
                     let own = |id| s.develop_of(id).map(|d| d.negative.measure_neutral);
                     let neutral = match balance(p, c)? {
                         Some(n) => n,

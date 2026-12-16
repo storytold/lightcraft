@@ -1794,21 +1794,25 @@ fn measured(s: &Session, id: u64) -> lightcraft_develop::NegativeMeasurement {
     negative_of(s, id).measured.expect("a measurement")
 }
 
-/// A slider drag on a photo of the batch ends first, as its own undo step: undoing the batch does not keep the drag.
+/// A batch is refused while a slider drag is open on one of its photos: nothing changes, and cancelling the drag
+/// brings the photo back to its settings from before it.
 #[test]
-fn a_batch_ends_a_live_drag_on_one_of_its_photos() {
-    let exposure = |s: &Session, id: u64| s.develop_of(crate::PhotoId(id)).unwrap().light.exposure;
+fn a_batch_is_refused_during_a_live_drag_on_one_of_its_photos() {
     for cmd in ["develop.negative", "develop.negativeRoll"] {
         let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
-        let original = exposure(&s, ids[0]);
+        let settings = |s: &Session, id: u64| s.develop_of(crate::PhotoId(id)).unwrap();
+        let before = (settings(&s, ids[0]), settings(&s, ids[1]));
         s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
         s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.25})).unwrap();
-        assert_eq!(exposure(&s, ids[0]), 1.25, "the drag previews");
-        s.execute(cmd, &json!({"photos": ids})).unwrap();
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(exposure(&s, ids[0]), 1.25, "{cmd}: undoing the batch leaves the drag's step");
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(exposure(&s, ids[0]), original, "{cmd}: the drag is its own step");
+        let (during, undo) = (settings(&s, ids[0]), s.undo.len());
+        assert!(during != before.0, "the drag previews");
+        let e = s.execute(cmd, &json!({"photos": ids})).unwrap_err();
+        assert!(e.to_string().contains("slider drag"), "{cmd}: {e}");
+        assert!(settings(&s, ids[0]) == during && settings(&s, ids[1]) == before.1, "{cmd}: nothing changed");
+        assert_eq!(s.undo.len(), undo, "{cmd}: no undo step");
+        assert!(s.interaction.is_some(), "{cmd}: the drag is still open");
+        s.execute("develop.cancelInteraction", &json!({})).unwrap();
+        assert!(settings(&s, ids[0]) == before.0, "{cmd}: cancelling brings the photo back");
     }
 }
 
@@ -1869,6 +1873,23 @@ fn one_photo_in_photos_keeps_the_single_photo_result() {
     assert!(s.execute("develop.negative", &json!({"photos": []})).is_err());
     assert!(s.execute("develop.negative", &json!({"photos": [999_999_999]})).is_err());
     assert!(s.execute("develop.negative", &json!({"photos": "all"})).is_err());
+}
+
+/// A named list of one photo converts that photo only: Auto Sync does not carry its measurement to the other
+/// selected photos, which keep their own.
+#[test]
+fn a_list_of_one_photo_does_not_sync_its_measurement_to_the_selection() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let own = measured(&s, ids[1]);
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    let r = s.execute("develop.negative", &json!({"photos": [ids[0]]})).unwrap();
+    assert!(r.get("photos").is_none() && r["enabled"] == true, "{r}");
+    assert!(negative_of(&s, ids[0]).enabled && negative_of(&s, ids[0]).measured.is_some());
+    assert_eq!(measured(&s, ids[1]), own, "the other photo keeps its measurement");
+    assert_ne!(measured(&s, ids[0]), own, "the scans measure differently");
 }
 
 /// A frame converted and then given a conversion with `exposure` from frame `from`, copied as `groups`.
@@ -2115,6 +2136,40 @@ fn a_measurement_only_preset_from_an_unconverted_photo_keeps_its_measurement() {
     let conv = s.execute("preset.create", &json!({"name": "Conv", "groups": ["convertNegative"]})).unwrap();
     let conv = s.presets.iter().find(|p| p.id == conv["id"].as_str().unwrap()).unwrap();
     assert!(conv.settings.get("negative").is_none(), "{}", conv.settings);
+}
+
+/// A flat frame converts without a measurement: a preset made from it states none, so it does not clear one.
+fn flat_converted_pair() -> (Session, Vec<u64>) {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![roll_frame(0.0), flat]);
+    s.execute("develop.negative", &json!({"photos": [ids[0]]})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let n = negative_of(&s, ids[1]);
+    assert!(n.enabled && n.measured.is_none(), "converted, not measured: {n:?}");
+    (s, ids)
+}
+
+#[test]
+fn updating_a_measurement_preset_from_a_converted_unmeasured_photo_keeps_its_measurement() {
+    let (mut s, ids) = flat_converted_pair();
+    s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    let id = s.execute("preset.create", &json!({"name": "Measured", "groups": ["negativeMeasurement"]})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("preset.update", &json!({"id": id})).unwrap();
+    let held = s.presets.iter().find(|p| p.id == id).unwrap().settings["negative"].clone();
+    assert!(held["measured"].is_object(), "the preset keeps its measurement: {held}");
+}
+
+#[test]
+fn a_preset_from_a_converted_unmeasured_photo_leaves_the_measurement_it_is_applied_to() {
+    let (mut s, ids) = flat_converted_pair();
+    let own = measured(&s, ids[0]);
+    let both = s.execute("preset.create", &json!({"name": "Both", "groups": ["convertNegative", "negativeMeasurement"]})).unwrap();
+    let both = both["id"].as_str().unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    s.execute("preset.apply", &json!({"id": both})).unwrap();
+    assert_eq!(measured(&s, ids[0]), own, "the measurement stays");
 }
 
 /// Updating from a photo that states neither group (conversion off, no measurement) leaves the preset's own.

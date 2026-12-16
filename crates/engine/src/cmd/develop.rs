@@ -1730,8 +1730,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     // the same keys as before, with the current values
                     None => {
                         let mut current = d.to_json_for_merge();
-                        // as `preset_settings`: a conversion that is off is not the preset's to apply
-                        lightcraft_develop::presets::drop_disabled_conversion(&mut current, &d);
+                        // as `preset_settings`: a conversion that is off, or a measurement the photo has none of, is not the preset's to apply
+                        lightcraft_develop::presets::drop_unstated_negative(&mut current, &d);
                         let keys: Vec<String> = pr.settings.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
                         // (`negative` holds two groups: the preset keeps the one or both it had, not the whole object)
                         let had: Vec<&String> =
