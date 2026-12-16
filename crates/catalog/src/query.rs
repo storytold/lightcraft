@@ -62,7 +62,7 @@ pub struct Filter {
     /// A keyword; hierarchical keywords match their children too (`travel` finds `travel|italy`).
     pub keyword: Option<String>,
     /// Only photos without a value for this field (one of [`crate::rules::MISSING_FIELDS`]).
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "missing_field")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub missing: Option<String>,
     /// A person: photos with a named face region of this name (case-insensitive), as read from XMP.
     pub person: Option<String>,
@@ -85,16 +85,6 @@ pub struct Filter {
     /// Smart-album rules (all / any / none, nested groups; see [`crate::rules`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_set: Option<crate::RuleSet>,
-}
-
-fn missing_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    let field = Option::<String>::deserialize(d)?;
-    if let Some(key) = &field
-        && crate::rules::choice_label("missing", key).is_none()
-    {
-        return Err(serde::de::Error::custom(format!("unknown metadata field for missing: {key:?}")));
-    }
-    Ok(field)
 }
 
 /// A list that may be given as `null`, read as empty: agents clear `flags` the way they clear `flag`.

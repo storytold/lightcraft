@@ -75,7 +75,7 @@
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
-//! | 20 | smart albums with missing metadata | `Filter.missing` and Missing Value rules in groups |
+//! | 20 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a

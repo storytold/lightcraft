@@ -47,7 +47,15 @@ impl<'de> serde::Deserializer<'de> for CommandFilter {
 }
 
 pub(super) fn command_filter(command: &str, value: Value) -> Result<Filter> {
-    Filter::deserialize(CommandFilter(value)).map_err(|e| bad(command, e.to_string()))
+    let mut f = Filter::deserialize(CommandFilter(value)).map_err(|e| bad(command, e.to_string()))?;
+    // only commands refuse an unknown field (stored filters load whatever they hold); a known one
+    // is stored under its key, so the filter bar and chip recognise it
+    if let Some(field) = &f.missing {
+        let key =
+            lightcraft_catalog::rules::missing_key(field).ok_or_else(|| bad(command, format!("unknown metadata field for missing: {field:?}")))?;
+        f.missing = Some(key.to_owned());
+    }
+    Ok(f)
 }
 
 fn list(s: &Session) -> Value {

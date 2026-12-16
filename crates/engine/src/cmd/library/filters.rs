@@ -84,8 +84,23 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             }
             // the view as it is: a rule that no longer checks (its album was deleted) just matches
             // nothing there, and mustn't cost the filter bar's settings
+            let album_missing = base.missing.clone();
             let mut saved = merge_filter(&base, &Value::Object(patch), "").unwrap_or(base);
             saved.only_none |= no_match;
+            // `missing` holds one value: when the bar chose another, the album's own condition
+            // stays as a Missing Value rule that must match too, as it does in the view
+            if let Some(own) = album_missing
+                && saved.missing.as_deref() != Some(own.as_str())
+                && saved.missing.is_some()
+            {
+                use lightcraft_catalog::rules::{Match, Rule, RuleSet};
+                let mut rules = Vec::new();
+                if let Some(existing) = saved.rule_set.take() {
+                    rules.push(Rule::Group { group: existing });
+                }
+                rules.push(Rule::Field { field: "missing".into(), op: "is".into(), value: Value::String(own) });
+                saved.rule_set = Some(RuleSet { mode: Match::All, rules });
+            }
             saved
         }
         None => {

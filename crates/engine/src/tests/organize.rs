@@ -117,6 +117,83 @@ fn missing_metadata_filter_validates_fields_and_saves_a_live_album() {
     assert!(!s.visible_cloned().contains(&id));
 }
 
+/// Blank titles and captions in four combinations on the first four photos, so each missing
+/// condition selects some photos and not others.
+fn blank_titles_and_captions(s: &mut Session) -> Vec<lightcraft_catalog::PhotoId> {
+    let ids: Vec<_> = s.visible_cloned().into_iter().take(4).collect();
+    let fields = [("t", "c"), ("t", ""), ("", "c"), ("", "")];
+    for (id, (title, caption)) in ids.iter().zip(fields) {
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "title": title, "caption": caption})).unwrap();
+    }
+    ids
+}
+
+#[test]
+fn missing_filter_accepts_any_case_and_stores_the_key() {
+    let mut s = Session::with_demo();
+    s.execute("library.filter", &json!({"missing": " Caption "})).unwrap();
+    assert_eq!(s.filter.missing.as_deref(), Some("caption"));
+    let n = s.execute("catalog.query", &json!({"filter": {"missing": "Caption"}})).unwrap()["total"].as_u64();
+    assert_eq!(n, Some(s.visible().len() as u64));
+}
+
+#[test]
+fn editing_a_missing_metadata_album_keeps_its_condition() {
+    let mut s = Session::with_demo();
+    blank_titles_and_captions(&mut s);
+    let created = s.execute("album.createSmart", &json!({"name": "Needs a caption", "rules": {"missing": "caption"}})).unwrap();
+    let (id, count) = (created["id"].clone(), created["count"].clone());
+    assert!(count.as_u64().unwrap() > 0 && (count.as_u64().unwrap() as usize) < s.catalog.photos().filter(|p| p.in_library()).count());
+    // the edit dialog replaces the rules and renames: the condition it does not show stays
+    let edited = s.execute("album.setRules", &json!({"id": id, "replace": true, "rules": {"rating": 0}, "name": "Renamed"})).unwrap();
+    assert_eq!(edited["count"], count);
+    let rules = s.catalog.album(lightcraft_catalog::AlbumId(id.as_u64().unwrap())).unwrap().smart.clone().unwrap();
+    assert_eq!(rules.missing.as_deref(), Some("caption"));
+    // unless the call drops it
+    s.execute("album.setRules", &json!({"id": id, "replace": true, "rules": {"missing": null}})).unwrap();
+    let rules = s.catalog.album(lightcraft_catalog::AlbumId(id.as_u64().unwrap())).unwrap().smart.clone().unwrap();
+    assert_eq!(rules.missing, None);
+}
+
+#[test]
+fn saving_a_filtered_missing_metadata_album_view_keeps_both_conditions() {
+    let mut s = Session::with_demo();
+    let ids = blank_titles_and_captions(&mut s);
+    let album = s.execute("album.createSmart", &json!({"name": "No title", "rules": {"missing": "title"}})).unwrap()["id"].clone();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("library.filter", &json!({"missing": "caption"})).unwrap();
+    let mut view = s.visible_cloned();
+    view.sort();
+    assert!(view.contains(&ids[3]) && !ids[..3].iter().any(|id| view.contains(id)), "no title and no caption: {view:?}");
+    for command in ["album.createSmart", "album.setRules"] {
+        let params = if command == "album.createSmart" { json!({"name": "Both"}) } else { json!({"id": album, "fromView": true}) };
+        let saved = s.execute(command, &params).unwrap();
+        let id = if command == "album.createSmart" { saved["id"].clone() } else { album.clone() };
+        s.execute("library.clearFilter", &json!({})).unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": id})).unwrap();
+        let mut got = s.visible_cloned();
+        got.sort();
+        assert_eq!(got, view, "{command}: the saved album holds the photos of the view");
+        if command == "album.createSmart" {
+            s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+            s.execute("library.filter", &json!({"missing": "caption"})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn catalog_query_upgrades_old_album_rules_before_testing_missing_metadata() {
+    let mut s = Session::with_demo();
+    let plain = s.execute("album.create", &json!({"name": "Plain", "addSelected": false})).unwrap()["id"].clone();
+    let rule = |op: &str| json!({"field": "album", "op": op, "value": plain});
+    let ask = |s: &mut Session, filter: serde_json::Value| s.execute("catalog.query", &json!({"filter": filter}));
+    let old = ask(&mut s, json!({"ruleSet": {"rules": [rule("gte")]}})).unwrap();
+    let with_missing = ask(&mut s, json!({"missing": "caption", "ruleSet": {"rules": [rule("gte")]}})).unwrap();
+    let upgraded = ask(&mut s, json!({"missing": "caption", "ruleSet": {"rules": [rule("isNot")]}})).unwrap();
+    assert!(old["total"].as_u64().unwrap() >= with_missing["total"].as_u64().unwrap());
+    assert_eq!(with_missing["total"], upgraded["total"]);
+}
+
 #[test]
 fn smart_album_from_smart_album_view_keeps_its_rules() {
     let mut s = Session::with_demo();
