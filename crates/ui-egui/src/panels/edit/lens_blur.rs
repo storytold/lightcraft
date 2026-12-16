@@ -35,6 +35,7 @@ pub(super) fn lens_blur(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopS
             focus_shape_row(app, ui, b);
             if b.shape != lightcraft_develop::FocusShape::Auto {
                 let active = app.ui.tool == "lensBlurShape";
+                ui.add_space(gap.row);
                 let r = text_button(ui, "lensBlurEditShape", "Move & Resize", active).on_hover_text(crate::i18n::tr(
                     "Drag the shape on the photo to move it; drag its side or bottom handle to stretch it. A shape button puts it back in the middle.",
                 ));
