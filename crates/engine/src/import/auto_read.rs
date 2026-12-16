@@ -141,7 +141,7 @@ impl AutoReader {
         if !self.wanted {
             return false;
         }
-        let mut asked: Vec<(usize, SourceRef)> = Vec::new();
+        let mut asked: Vec<(usize, SourceRef, bool)> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let PreparedItem::Ready(r) = it else { continue };
             // (a sidecar that names a white balance replaces the develop settings' one, not the look's)
@@ -159,18 +159,23 @@ impl AutoReader {
                 lens: None,
                 reduced: None,
             };
-            asked.push((i, from));
+            // (the reduced image can't be used for a negative conversion: a sidecar may switch one on for this file)
+            let keep_full = self.keep_full || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative());
+            asked.push((i, from, keep_full));
         }
-        // (a read is started only when no Cancel came before it; `None`: it was not)
-        let loaded: Vec<Option<Result<DecodedSource, String>>> =
-            asked.par_iter().map(|(_, from)| (!cancel.load(Relaxed)).then(|| from.load_source())).collect();
+        // (a read is started only when no Cancel came before it; `None`: it was not). Each is reduced as soon as it is
+        // decoded, so only the reduced copies are collected: the full thumbnails alive at once are those being decoded.
+        let loaded: Vec<Option<Result<AutoRead, String>>> = asked
+            .par_iter()
+            .map(|(_, from, keep_full)| (!cancel.load(Relaxed)).then(|| from.load_source().map(|src| AutoRead::new(src, *keep_full))))
+            .collect();
         let mut cut = false;
-        for ((i, from), read) in asked.into_iter().zip(loaded) {
+        for ((i, from, _), read) in asked.into_iter().zip(loaded) {
             let Some(slot) = items.get_mut(i) else { continue };
             match read {
-                Some(Ok(src)) => {
+                Some(Ok(read)) => {
                     if let PreparedItem::Ready(r) = slot {
-                        r.auto_read = Some(AutoRead::new(src, self.keep_full));
+                        r.auto_read = Some(read);
                     }
                 }
                 Some(Err(e)) => {

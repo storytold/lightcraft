@@ -418,6 +418,16 @@ impl SidecarData {
         }
     }
 
+    /// Whether the develop settings it carries may convert a negative (a complete settings with the conversion on, or a
+    /// partial that names a `negative` object).
+    pub(crate) fn converts_negative(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(d)) => lightcraft_pipeline::negative::enabled(d),
+            Some(DevelopPatch::Partial(v)) => v.get("negative").is_some(),
+            None => false,
+        }
+    }
+
     /// Read the label through the catalog's label names: other editors write the label's name
     /// (a custom set's "To Do" as well as "Red"); unknown names clear the label.
     pub fn resolve_label(mut self, cat: &lightcraft_catalog::Catalog) -> Self {

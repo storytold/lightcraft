@@ -6234,6 +6234,29 @@ fn the_import_look_gets_its_own_auto_when_a_sidecar_names_white_balance() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// A sidecar that switches the negative conversion on needs the whole thumbnail (a conversion is not linear), though no
+/// preset converts a negative: the photo still gets its own Auto, not the Auto-only preset's numbers.
+#[test]
+fn a_sidecar_with_a_negative_conversion_keeps_its_read_whole_for_auto() {
+    use crate::import::ImportOptions;
+    use lightcraft_develop::{DevelopSettings, WbMode};
+    let src = temp_dir("auto-wb-sidecar-negative");
+    write_png_sized(&src.join("one.png"), 40, 512, 341);
+    let mut sidecar = DevelopSettings::default();
+    sidecar.negative.enabled = true;
+    let xmp = lightcraft_meta::write_xmp_lc(
+        &lightcraft_meta::Metadata { rating: Some(3), ..Default::default() },
+        &[("settings", serde_json::to_string(&sidecar).unwrap().as_str())],
+    );
+    std::fs::write(src.join("one.xmp"), &xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(auto_foreign_preset()), ..Default::default() });
+    assert!(p.develop.negative.enabled, "the sidecar's conversion");
+    assert_eq!(p.develop.wb.mode, WbMode::Auto);
+    assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (3000.0, 40.0), "the photo's own Auto, not the preset's numbers");
+    let _ = std::fs::remove_dir_all(src);
+}
+
 /// After a Cancel, a file that was to be read for its Auto is not imported with the preset's numbers: it comes back as
 /// a failure, and the batch says it was cut short. Without the Cancel the same file is imported on its own Auto.
 #[test]
