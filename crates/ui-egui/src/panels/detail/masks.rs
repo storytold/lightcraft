@@ -78,7 +78,7 @@ fn region_body_drag(
     }
     // (the release frame reports `dragged()` too, so the last position is taken before the stop)
     if body_resp.dragged() || body_resp.drag_ended() {
-        let pp = body_resp.interact_pointer_pos();
+        let pp = body_resp.drag_pos();
         let shown = ui.data(|d| d.get_temp::<(Point, lightcraft_geom::Rect)>(body_key));
         if let (Some(pp), Some((start, shown))) = (pp, shown) {
             let now = map.norm(pp);
@@ -212,7 +212,9 @@ struct Label {
 /// The box whose controls show: the one being dragged, else the one the pointer is in (the smallest, when boxes
 /// overlap), else the one it is near. The box whose controls show keeps them while the pointer is on one, even where
 /// it is also near another. A box the pointer is in wins over one it is only near, so a small box beside or inside a
-/// big one doesn't take the big one's controls from a pointer on the big one.
+/// big one doesn't take the big one's controls from a pointer on the big one. While a button is down the box keeps its
+/// controls wherever the pointer goes: a handle not drawn for a pass loses its press, and a quick pull leaves the box
+/// before the press has become a drag.
 fn hot_box(ui: &egui::Ui, boxes: &[(lightcraft_geom::Rect, Rect)], dragged: Option<usize>, pointer: Option<Pos2>, clip: Rect) -> Option<usize> {
     let key = egui::Id::unique("region-hot");
     // (the × and the strip between it and the box, so a × beside the box can be reached across the gap)
@@ -231,7 +233,8 @@ fn hot_box(ui: &egui::Ui, boxes: &[(lightcraft_geom::Rect, Rect)], dragged: Opti
     let near = |i: usize, h: Pos2| boxes[i].1.expand(8.0).contains(h) || on_controls(i, h);
     let smallest = |of: &dyn Fn(usize) -> bool| (0..boxes.len()).filter(|&i| of(i)).min_by(|&a, &b| boxes[a].1.area().total_cmp(&boxes[b].1.area()));
     let shown: Option<usize> = ui.data(|d| d.get_temp(key));
-    let hot = dragged.or_else(|| {
+    let pressed = ui.input(|i| i.pointer.any_down());
+    let hot = dragged.or_else(|| shown.filter(|&i| pressed && i < boxes.len())).or_else(|| {
         let h = pointer?;
         shown
             .filter(|&i| i < boxes.len() && on_controls(i, h))
@@ -370,7 +373,7 @@ pub(super) fn region_overlay(
                 p.rect_filled(sq, 0.0, if resp.hovered() || resp.dragged() { Color32::from_rgb(120, 190, 255) } else { Color32::WHITE });
                 p.rect_stroke(sq, 0.0, Stroke::new(1.0, Color32::from_black_alpha(220)), StrokeKind::Outside);
                 if resp.dragged()
-                    && let Some(pp) = resp.interact_pointer_pos()
+                    && let Some(pp) = resp.drag_pos()
                 {
                     // move the dragged edge(s) to the pointer, never closer than 12 px to the opposite one
                     let mut n = rect;
@@ -2009,6 +2012,41 @@ mod region_drag_tests {
             frame(&[]);
             assert!(ctx.data(|d| d.get_temp::<Drag>(egui::Id::unique("region-drag"))).is_none(), "the stale drag at {index} is dropped");
         }
+    }
+
+    /// egui drops its own drag when another button comes up (a stray secondary click) or the pointer is reported gone
+    /// for a moment, with the primary button still held: a dragged corner and a dragged body both follow the pointer to
+    /// where the drag is let go all the same. So does one nothing interrupts, whose first move already leaves the box.
+    #[test]
+    fn a_face_box_drag_goes_on_when_egui_drops_its_own() {
+        let button = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        let (primary, secondary) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+        let mut failed = Vec::new();
+        // the box is at 80..160 px on screen: its bottom-right corner, then its body
+        for start in [pos2(160.0, 160.0), pos2(120.0, 120.0)] {
+            let at = |by: f32| start + vec2(by, by);
+            let click = vec![button(at(20.0), secondary, true), button(at(20.0), secondary, false)];
+            for (what, interruption) in [("nothing", vec![]), ("secondary click", click), ("pointer gone", vec![egui::Event::PointerGone])] {
+                let (_, mut frame) = loupe(vec![lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 }]);
+                frame(&[egui::Event::PointerMoved(start)]);
+                frame(&[]);
+                frame(&[button(start, primary, true)]);
+                frame(&[egui::Event::PointerMoved(at(10.0))]);
+                frame(&[egui::Event::PointerMoved(at(20.0))]);
+                for event in interruption {
+                    frame(&[event]);
+                }
+                frame(&[egui::Event::PointerMoved(at(50.0))]);
+                frame(&[egui::Event::PointerMoved(at(80.0))]);
+                let edits = [frame(&[button(at(80.0), primary, false)]), frame(&[]), frame(&[])];
+                let moved = edits.into_iter().flatten().find_map(|e| if let RegionEdit::Resize(0, r) = e { Some(r) } else { None });
+                // 80 px on the 400 px photo
+                if !moved.is_some_and(|r| (r.x1 - 0.6).abs() < 0.02 && (r.y1 - 0.6).abs() < 0.02) {
+                    failed.push((what, start, moved));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     /// Dragging the body of a face box (not a handle) moves the whole box by the drag, keeps its
