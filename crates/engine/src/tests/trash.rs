@@ -27,6 +27,12 @@
 //! - A name many folders share costs no file checks: only the photos in the file's own folder
 //!   (and that folder reached through a link) can be the same file; before a file is erased,
 //!   photos of that name anywhere are checked, links included.
+//! - Given a raw and a JPEG that both go, beside a video that keeps their shared sidecar, then
+//!   the sidecar is counted as left once.
+//! - Given nothing can go, but one photo is on a disk without a Trash, then that is not an error:
+//!   it is named, and the photo that failed is listed beside it.
+//! - Undo when another file took the trashed file's name in the Trash: it is not put back.
+//! - A Trash whose folder name is not valid text works the same.
 //! - Photos on a disk the system says has no Trash are named before any file there is touched;
 //!   when erasing was asked for, one real attempt per folder confirms it first.
 
@@ -784,4 +790,75 @@ fn a_file_a_redo_could_not_take_is_taken_at_the_next_redo() {
     assert!(!exists(&a) && !has(&s, id));
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(exists(&a) && in_bin(&dir).is_empty());
+}
+
+#[test]
+fn a_sidecar_two_photos_leave_behind_is_counted_once() {
+    let dir = Scratch::new("left-once");
+    let (raw, jpg) = (dir.file("IMG_1.dng", "R"), dir.file("IMG_1.jpg", "J"));
+    let (_mov, shared) = (dir.file("IMG_1.mov", "V"), dir.file("IMG_1.xmp", "<xmp/>"));
+    let mut s = session(&dir);
+    let ids = [add(&mut s, &raw), add(&mut s, &jpg)];
+    let r = trash(&mut s, &ids);
+    assert_eq!(r["removed"], 2, "{r}");
+    assert!(exists(&shared), "the video may use it");
+    assert_eq!(r["sidecarsLeft"], 1, "{r}");
+}
+
+#[test]
+fn nothing_going_is_no_error_when_a_photo_is_named_for_a_disk_without_a_trash() {
+    for locked_first in [false, true] {
+        let dir = Scratch::new(if locked_first { "nothing-a" } else { "nothing-b" });
+        let (far, locked) = (dir.file("nas/b.jpg", "B"), dir.file("locked.jpg", "L"));
+        let mut s = session(&dir);
+        let (ib, il) = (add(&mut s, &far), add(&mut s, &locked));
+        let steps = s.undo.len();
+        let r = trash(&mut s, &if locked_first { [il, ib] } else { [ib, il] });
+        assert_eq!(r["removed"], 0, "{r}");
+        assert_eq!(r["noTrash"], json!([ib]), "{r}");
+        assert_eq!(r["failed"][0]["id"], il, "{r}");
+        assert!(has(&s, ib) && has(&s, il) && exists(&far) && exists(&locked));
+        assert_eq!(s.undo.len(), steps, "nothing to undo");
+    }
+}
+
+#[test]
+fn undo_does_not_put_back_another_file_that_took_the_name_in_the_trash() {
+    let dir = Scratch::new("swapped");
+    let a = dir.file("a.jpg", "A");
+    let mut s = session(&dir);
+    let ia = add(&mut s, &a);
+    trash(&mut s, &[ia]);
+    // the Trash was emptied, and a different file got the same name there
+    let name = dir.0.join("bin/1-a.jpg");
+    std::fs::remove_file(&name).unwrap();
+    std::fs::write(&name, "SOMETHING ELSE").unwrap();
+    let undone = s.execute("edit.undo", &json!({})).unwrap()["undone"].as_str().unwrap().to_string();
+    assert!(has(&s, ia), "the photo is back in the library");
+    assert!(!exists(&a), "its file is not");
+    assert_eq!(std::fs::read_to_string(&name).unwrap(), "SOMETHING ELSE", "the other file is still in the Trash");
+    assert!(undone.contains("could not be put back"), "{undone}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_trash_folder_whose_name_is_not_text_still_takes_files_and_gives_them_back() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = Scratch::new("bytes");
+    let odd = dir.0.join(std::ffi::OsString::from_vec(vec![b'b', 0xff, b'n']));
+    std::fs::create_dir_all(&odd).unwrap();
+    let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = Session::new();
+    s.trash = Arc::new(FolderBin { dir: odd, ..FolderBin::default() });
+    let ia = add(&mut s, &a);
+    let r = trash(&mut s, &[ia]);
+    assert_eq!(r["trashed"], 2, "{r}");
+    assert!(!exists(&a) && !exists(&sidecar));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(has(&s, ia) && exists(&a) && exists(&sidecar));
+    // redo, then undo again
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!has(&s, ia) && !exists(&a) && !exists(&sidecar));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(has(&s, ia) && exists(&a) && exists(&sidecar));
 }

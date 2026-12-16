@@ -323,8 +323,16 @@ impl TrashPlan {
         for path in &w.stayed {
             beside.add(path);
         }
-        let mut sidecars =
-            Sidecars { fs, bin: bin.as_ref(), beside: &beside, listings: HashMap::new(), taken: HashSet::new(), per_folder: HashMap::new(), left: 0 };
+        let mut sidecars = Sidecars {
+            fs,
+            bin: bin.as_ref(),
+            beside: &beside,
+            listings: HashMap::new(),
+            taken: HashSet::new(),
+            per_folder: HashMap::new(),
+            left: HashSet::new(),
+            broke_off: 0,
+        };
         for g in &w.gone {
             *sidecars.per_folder.entry(g.folder.clone()).or_default() += 1;
         }
@@ -332,7 +340,7 @@ impl TrashPlan {
             let mut found = Vec::new();
             if crate::guard::catch(WHAT, || sidecars.of(g, &mut found)).is_err() {
                 // (the lookup broke off: at least one sidecar may be left)
-                sidecars.left += 1;
+                sidecars.broke_off += 1;
             }
             if let Some((_, group)) = w.groups.get_mut(g.group) {
                 group.append(&mut found);
@@ -343,7 +351,7 @@ impl TrashPlan {
             groups: w.groups,
             missing: w.missing,
             shared: w.shared,
-            sidecars_left: sidecars.left,
+            sidecars_left: sidecars.left.len() + sidecars.broke_off,
             no_trash: w.no_trash,
             failed: w.failed,
             stopped: w.stopped,
@@ -473,7 +481,7 @@ impl Worker<'_> {
         match self.bin.trash(&p.file) {
             Ok(at) => {
                 self.confirmed.insert(p.folder.clone(), TrashHere::Yes);
-                self.went(p, at.map_or(Whereabouts::InTrash, |a| Whereabouts::At(a.to_string_lossy().to_string())));
+                self.went(p, Whereabouts::in_trash(at));
             }
             Err(BinError::NoTrash) => {
                 self.confirmed.insert(p.folder.clone(), TrashHere::No);
@@ -543,7 +551,10 @@ struct Sidecars<'a> {
     taken: HashSet<PathBuf>,
     /// How many originals went from each folder.
     per_folder: HashMap<PathBuf, usize>,
-    left: usize,
+    /// Sidecars left behind (a set: two gone photos may share one, which counts once).
+    left: HashSet<PathBuf>,
+    /// Lookups that broke off: each may have left a sidecar.
+    broke_off: usize,
 }
 
 impl Sidecars<'_> {
@@ -596,7 +607,7 @@ impl Sidecars<'_> {
                 continue;
             }
             if g.erased || !self.is_free(g, &sidecar) {
-                self.left += 1;
+                self.left.insert(sidecar);
                 continue;
             }
             match self.bin.trash(&sidecar) {
@@ -604,13 +615,13 @@ impl Sidecars<'_> {
                     if let (Some(entries), Some(n)) = (self.listings.get_mut(&g.folder).and_then(Option::as_mut), sidecar.file_name()) {
                         entries.retain(|(e, _)| e != n);
                     }
-                    moved.push(Trashed {
-                        from: sidecar.to_string_lossy().to_string(),
-                        now: at.map_or(Whereabouts::InTrash, |a| Whereabouts::At(a.to_string_lossy().to_string())),
-                    });
+                    moved.push(Trashed { from: sidecar.to_string_lossy().to_string(), now: Whereabouts::in_trash(at) });
+                    self.left.remove(&sidecar);
                     self.taken.insert(sidecar);
                 }
-                Err(_) => self.left += 1,
+                Err(_) => {
+                    self.left.insert(sidecar);
+                }
             }
         }
     }
@@ -675,12 +686,13 @@ impl TrashWork {
         let erased = taken.iter().filter(|t| t.now == Whereabouts::Erased).count();
         let trashed = taken.len() - erased;
         if removed.is_empty() {
-            // nothing went. A disk without a Trash, or a stop, is not an error; anything else
-            // says why
-            if failed.is_empty() {
+            // nothing went. A stop is not an error, and neither is a photo on a disk without a
+            // Trash, even beside failures: it is named in `noTrash` so the person can be asked
+            // about it. Failures alone say why
+            if failed.is_empty() || !no_trash.is_empty() {
                 return Ok(json!({
                     "removed": 0, "trashed": 0, "erased": 0, "missing": 0, "shared": 0, "sidecarsLeft": 0,
-                    "noTrash": no_trash, "failed": [], "skipped": browsed, "stopped": stopped
+                    "noTrash": no_trash, "failed": failed, "skipped": browsed, "stopped": stopped
                 }));
             }
             let why = failed.first().and_then(|f| f["why"].as_str()).unwrap_or("the files could not be moved to the Trash").to_string();

@@ -190,14 +190,53 @@ pub struct Trashed {
 /// What became of a file `photo.trashFiles` took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Whereabouts {
-    /// In the Trash, at this path: undo moves it back.
-    At(String),
+    /// In the Trash, at this path: undo moves it back. `mark` is what the file looked like
+    /// there (`None`: it could not be read, and then it is not checked).
+    At { path: PathBuf, mark: Option<FileMark> },
     /// In the Trash, the system did not say where: the person puts it back from there.
     InTrash,
     /// Erased (a disk without a Trash): it is not coming back.
     Erased,
     /// At its place: a redo could not move it to the Trash again. The next redo tries again.
     InPlace,
+}
+
+/// What tells a trashed file from another one that took its name in the Trash after it was
+/// emptied. The device number is left out: it can change when a disk is connected again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileMark {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl FileMark {
+    /// The mark of the file at `path`, if it can be read.
+    fn of(path: &Path) -> Option<FileMark> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).ok()?;
+        Some(FileMark {
+            len: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            inode: m.ino(),
+        })
+    }
+}
+
+impl Whereabouts {
+    /// Where a file went: in the Trash at `at`, or somewhere the system did not say.
+    pub(crate) fn in_trash(at: Option<PathBuf>) -> Whereabouts {
+        match at {
+            None => Whereabouts::InTrash,
+            Some(path) => {
+                let mark = FileMark::of(&path);
+                Whereabouts::At { path, mark }
+            }
+        }
+    }
 }
 
 /// The file work of an undo or redo step of `photo.trashFiles`, done with its catalog op.
@@ -227,16 +266,25 @@ impl TrashStep {
                 let mut why = None;
                 for t in list {
                     match &t.now {
-                        Whereabouts::At(at) => match bin.put_back(Path::new(at), Path::new(&t.from)) {
-                            Ok(()) => {
-                                back.push(t.from.clone());
-                                continue;
+                        Whereabouts::At { path, mark } => {
+                            // (another file under that name: not put back, the Trash is not asked)
+                            let swapped = matches!((mark, FileMark::of(path)), (Some(was), Some(now)) if *was != now);
+                            let put = if swapped {
+                                Err("another file has its name in the Trash now".to_string())
+                            } else {
+                                bin.put_back(path, Path::new(&t.from)).map_err(|e| e.to_string())
+                            };
+                            match put {
+                                Ok(()) => {
+                                    back.push(t.from.clone());
+                                    continue;
+                                }
+                                Err(e) => {
+                                    failed += 1;
+                                    why.get_or_insert(e);
+                                }
                             }
-                            Err(e) => {
-                                failed += 1;
-                                why.get_or_insert(e.to_string());
-                            }
-                        },
+                        }
                         Whereabouts::InTrash => elsewhere += 1,
                         Whereabouts::Erased => erased += 1,
                         // it never left: nothing to put back, and the next redo takes it again
@@ -265,10 +313,7 @@ impl TrashStep {
                 let (mut list, mut failed) = (still_out.clone(), 0usize);
                 for from in back {
                     match bin.trash(Path::new(from)) {
-                        Ok(at) => list.push(Trashed {
-                            from: from.clone(),
-                            now: at.map_or(Whereabouts::InTrash, |p| Whereabouts::At(p.to_string_lossy().to_string())),
-                        }),
+                        Ok(at) => list.push(Trashed { from: from.clone(), now: Whereabouts::in_trash(at) }),
                         // (never erased without being asked: the file stays where it is, and
                         // is not lost sight of)
                         Err(_) => {
@@ -1604,6 +1649,10 @@ mod tests {
         }
     }
 
+    fn at(path: &str) -> Whereabouts {
+        Whereabouts::At { path: path.into(), mark: None }
+    }
+
     fn trashed(from: &str, now: Whereabouts) -> Trashed {
         Trashed { from: from.into(), now }
     }
@@ -1614,8 +1663,8 @@ mod tests {
     fn a_put_back_and_the_redo_after_it_come_back_to_the_same_files() {
         let bin = FakeBin { stuck: vec!["/bin/b"], ..Default::default() };
         let step = TrashStep::PutBack(vec![
-            trashed("/a", Whereabouts::At("/bin/a".into())),
-            trashed("/b", Whereabouts::At("/bin/b".into())),
+            trashed("/a", at("/bin/a")),
+            trashed("/b", at("/bin/b")),
             trashed("/c", Whereabouts::InTrash),
             trashed("/d", Whereabouts::Erased),
             trashed("/e", Whereabouts::InPlace),
@@ -1629,21 +1678,18 @@ mod tests {
         );
         let TrashStep::Again { back, still_out } = &redo else { panic!("{redo:?}") };
         assert_eq!(back, &["/a".to_string(), "/e".to_string()], "what is in place again, in order");
-        assert_eq!(
-            still_out,
-            &[trashed("/b", Whereabouts::At("/bin/b".into())), trashed("/c", Whereabouts::InTrash), trashed("/d", Whereabouts::Erased)]
-        );
+        assert_eq!(still_out, &[trashed("/b", at("/bin/b")), trashed("/c", Whereabouts::InTrash), trashed("/d", Whereabouts::Erased)]);
         let (undo, note) = redo.run(&bin);
         assert_eq!(note, None);
         let TrashStep::PutBack(list) = &undo else { panic!("{undo:?}") };
         assert_eq!(
             list,
             &[
-                trashed("/b", Whereabouts::At("/bin/b".into())),
+                trashed("/b", at("/bin/b")),
                 trashed("/c", Whereabouts::InTrash),
                 trashed("/d", Whereabouts::Erased),
-                trashed("/a", Whereabouts::At("/bin/a".into())),
-                trashed("/e", Whereabouts::At("/bin/e".into())),
+                trashed("/a", at("/bin/a")),
+                trashed("/e", at("/bin/e")),
             ]
         );
         assert!(bin.calls.lock().unwrap().iter().all(|c| !c.starts_with("erase")), "{:?}", bin.calls.lock().unwrap());
@@ -1664,7 +1710,7 @@ mod tests {
                 trashed("/d", Whereabouts::InTrash),
                 trashed("/a", Whereabouts::InPlace),
                 trashed("/b", Whereabouts::InPlace),
-                trashed("/c", Whereabouts::At("/bin/c".into())),
+                trashed("/c", at("/bin/c")),
             ]
         );
         assert_eq!(*bin.calls.lock().unwrap(), ["trash /a", "trash /b", "trash /c"]);
