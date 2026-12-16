@@ -1,5 +1,9 @@
 # Library ratings, labels and flags
 
+To group photos marked with `P`, choose **View ▸ Sort ▸ Flag** or **Flag** in the bottom Sort menu.
+Descending puts picks first, followed by unflagged photos and rejects. Ascending reverses the order.
+The current selection stays in place. The command is `library.sort` with `{"key":"flag","ascending":false}`.
+
 Select photos in Photo Grid or Square Grid, then use:
 
 | Key | Action |

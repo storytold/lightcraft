@@ -76,6 +76,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let r = Rect::from_min_size(pos2(title.right() + 14.0, head.center().y - 12.0), vec2(width, 24.0));
         let back = Button::new(label)
             .id_salt("people:last")
+            .variant(craft::theme::Variant::GHOST)
             .trailing_icon(IconSpec::glyph(&super::detail::host::IconGlyph(crate::icons::Icon::ChevronRight)))
             .tooltip(crate::i18n::tr("Back to this person"))
             .show_at(ui, r);
