@@ -3,6 +3,24 @@ use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 
 mod core;
 
+/// Copy the active photo with the current draft. Leave the file export open and unchanged.
+pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &super::Dialog) {
+    use lightcraft_engine::export::ExportOptions;
+    use serde_json::json;
+
+    let super::Dialog::Export { opts, full_size, resize, photos: None, .. } = dlg else { return };
+    if !opts.format.is_rendered() {
+        return;
+    }
+    let mut params = if *full_size { json!({"longEdge": 0}) } else { ExportOptions::resize_json(Some(resize)) };
+    params["sharpen"] = json!(opts.sharpen);
+    params["sharpenAmount"] = json!(opts.sharpen_amount);
+    params["watermark"] = json!(opts.watermark);
+    if let Err(e) = app.run("app.copyPhoto", params) {
+        app.toast_error(ctx, e);
+    }
+}
+
 /// SDK export settings over the existing dialog draft. Measuring never mutates the live draft.
 pub(super) fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tokens: &Tokens, dialog: &mut super::Dialog) {
     // The host already supplies the SDK theme mode in app::shell::prepare. This legacy

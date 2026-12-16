@@ -197,23 +197,6 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     export_naming_rows(ui, opts);
     export_destination_rows(app, ui, t, opts, dir);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
-    if !cfg!(target_arch = "wasm32") && opts.format.is_rendered() && photos.is_none() {
-        field(ui, "Clipboard", |ui| {
-            ui.vertical(|ui| {
-                if button(ui, "exportClipboard", "Copy Active Photo", crate::export_task::can_copy_photo(app)) {
-                    let mut params = if *full_size { json!({"longEdge": 0}) } else { ExportOptions::resize_json(Some(resize)) };
-                    params["sharpen"] = json!(opts.sharpen);
-                    params["sharpenAmount"] = json!(opts.sharpen_amount);
-                    params["watermark"] = json!(opts.watermark);
-                    if let Err(e) = app.run("app.copyPhoto", params) {
-                        app.toast_error(ui.ctx(), e);
-                    }
-                }
-                let note = crate::i18n::tr("Uses size, sharpening and watermark. Copies 8-bit sRGB pixels without file metadata.");
-                ui.add(egui::Label::new(egui::RichText::new(note).color(t.text_dim)).wrap());
-            });
-        });
-    }
 }
 
 /// Export dialog: load a built-in or saved set of options.
