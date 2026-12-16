@@ -1727,21 +1727,25 @@ fn measured(s: &Session, id: u64) -> lightcraft_develop::NegativeMeasurement {
     negative_of(s, id).measured.expect("a measurement")
 }
 
-/// A slider drag on a photo of the batch ends first, as its own undo step: undoing the batch does not keep the drag.
+/// A batch is refused while a slider drag is open on one of its photos: nothing changes, and cancelling the drag
+/// brings the photo back to its settings from before it.
 #[test]
-fn a_batch_ends_a_live_drag_on_one_of_its_photos() {
-    let exposure = |s: &Session, id: u64| s.develop_of(crate::PhotoId(id)).unwrap().light.exposure;
+fn a_batch_is_refused_during_a_live_drag_on_one_of_its_photos() {
     for cmd in ["develop.negative", "develop.negativeRoll"] {
         let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
-        let original = exposure(&s, ids[0]);
+        let settings = |s: &Session, id: u64| s.develop_of(crate::PhotoId(id)).unwrap();
+        let before = (settings(&s, ids[0]), settings(&s, ids[1]));
         s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
         s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.25})).unwrap();
-        assert_eq!(exposure(&s, ids[0]), 1.25, "the drag previews");
-        s.execute(cmd, &json!({"photos": ids})).unwrap();
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(exposure(&s, ids[0]), 1.25, "{cmd}: undoing the batch leaves the drag's step");
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(exposure(&s, ids[0]), original, "{cmd}: the drag is its own step");
+        let (during, undo) = (settings(&s, ids[0]), s.undo.len());
+        assert!(during != before.0, "the drag previews");
+        let e = s.execute(cmd, &json!({"photos": ids})).unwrap_err();
+        assert!(e.to_string().contains("slider drag"), "{cmd}: {e}");
+        assert!(settings(&s, ids[0]) == during && settings(&s, ids[1]) == before.1, "{cmd}: nothing changed");
+        assert_eq!(s.undo.len(), undo, "{cmd}: no undo step");
+        assert!(s.interaction.is_some(), "{cmd}: the drag is still open");
+        s.execute("develop.cancelInteraction", &json!({})).unwrap();
+        assert!(settings(&s, ids[0]) == before.0, "{cmd}: cancelling brings the photo back");
     }
 }
 
