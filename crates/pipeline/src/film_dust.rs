@@ -452,6 +452,7 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32, k: f32) -> Opti
     }
     let mut depth = Vec::new();
     let mut asym = Vec::new();
+    let mut far_asym = Vec::new();
     let mut flat = Vec::new();
     let mut glow = Vec::new();
     let mut ch: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -489,7 +490,8 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32, k: f32) -> Opti
         }
         let (cm, lm, rm) = (scan.comb(c), scan.comb(fl), scan.comb(fr));
         depth.push(0.5 * (lm + rm) - cm);
-        asym.push((lm - rm).abs());
+        asym.push(lm - rm);
+        far_asym.push(scan.comb(fl2) - scan.comb(fr2));
         flat.push(lm.min(rm) - cm);
         glow.push(0.5 * (scan.comb(fl2) + scan.comb(fr2)) - 0.5 * (lm + rm));
         for j in 0..3 {
@@ -500,7 +502,10 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32, k: f32) -> Opti
         return None;
     }
     let dm = median_of(&mut depth);
-    let am = median_of(&mut asym);
+    // a steady gradient across the stroke doubles from the near flanks to the far ones; a step edge
+    // does not: what the gradient explains is removed
+    let (a1, a2) = (median_of(&mut asym), median_of(&mut far_asym));
+    let am = (2.0 * a1 - a2).abs().min(a1.abs());
     let good = flat.iter().filter(|f| **f >= 0.5 * dm).count() as f32 / flat.len() as f32;
     Some(Evidence {
         depth: dm,
