@@ -377,13 +377,18 @@ impl LightcraftApp {
     fn toast_measurements(&mut self, id: &str, r: &Result<Value, CommandError>) {
         // several frames, some of which could not be measured (a conversion of a selection, a paste or a sync)
         if matches!(id, "develop.negative" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
-            && let Some(count) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).map(Vec::len).filter(|n| *n > 0)
+            && let Some(list) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).filter(|l| !l.is_empty())
         {
-            let message = i18n::tr_format!(
-                "{count} frame{} could not be measured, so the film preset's levels are used.",
-                i18n::plural_s(count),
-                count = count
-            );
+            // one frame: the reason, as a conversion of one photo says it
+            let why = if let [one] = list.as_slice() { one.get("reason").and_then(Value::as_str) } else { None };
+            let message = match why {
+                Some(why) => i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why),
+                None => i18n::tr_format!(
+                    "{count} frame{} could not be measured, so the film preset's levels are used.",
+                    i18n::plural_s(list.len()),
+                    count = list.len()
+                ),
+            };
             let until = self.tick_now() + 6.0;
             self.ui.toast = Some((message, until, None));
         }

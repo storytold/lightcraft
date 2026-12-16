@@ -425,6 +425,8 @@ fn the_bottom_bar_paste_keeps_the_not_measured_toast() {
     click_unsettled(&mut h, "button:copySettings");
     let toast = toast_text(&h);
     assert!(toast.contains("could not be measured"), "{toast}");
+    // one frame: the reason, not a count
+    assert!(!toast.contains("1 frame"), "{toast}");
     h.settle(SETTLE);
     assert!(negative_of(&h, ids[1]).enabled, "the conversion was pasted");
 }
