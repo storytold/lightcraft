@@ -1065,7 +1065,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         let _ = app.run("view.infoOverlay", json!({}));
         return;
     }
-    if (f == "photo.delete" && delete_key(app, ctx)) || (f == "tool.brush" && brush_key(app, ctx)) || context_key_skipped(app, f, rotate_fires) {
+    if (f == "photo.delete" && delete_key(app, ctx)) || (f == "tool.brush" && brush_key(app, ctx)) || context_key_skipped(app, ctx, f, rotate_fires) {
         return;
     }
     if matches!(f, "library.up" | "library.down") {
@@ -1325,7 +1325,7 @@ fn brush_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 
 /// Keys that two bindings share, and that mean something only in one panel: whether `f` was used up (or ignored)
 /// here, so nothing else runs for it.
-fn context_key_skipped(app: &mut LightcraftApp, f: &str, rotate_fires: bool) -> bool {
+fn context_key_skipped(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) -> bool {
     use crate::state::RightPanel as R;
     let right = tool_panel(app);
     match f {
@@ -1360,7 +1360,7 @@ fn context_key_skipped(app: &mut LightcraftApp, f: &str, rotate_fires: bool) -> 
             let _ = app.run("view.cropOverlayOrientation", json!({}));
             true
         }
-        "folder.expandAll" | "folder.collapseAll" => app.ui.fullscreen || !crate::docking::exposed(app, crate::docking::Panel::Library),
+        "folder.expandAll" | "folder.collapseAll" => !folder_branch_shortcuts_live(app, ctx),
         _ => false,
     }
 }

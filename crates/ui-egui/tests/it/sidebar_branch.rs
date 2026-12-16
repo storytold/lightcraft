@@ -224,6 +224,8 @@ fn cmd_arrows_expand_and_collapse_all_subfolders_in_folders_and_local() {
     assert_eq!(r["ok"], true, "{r}");
     frames(&mut h);
     assert!(!has(&h, m01) && !has(&h, raw), "folder.collapseAll collapses via automation");
+    press_key(&mut h, "Right", &[]);
+    assert!(has(&h, m01) && !has(&h, raw) && !has(&h, exports), "reopening 2026 one level confirms nested subfolders stayed collapsed");
 
     // Local folder tree: Ctrl/Cmd+Right expands nested subfolders on disk and Ctrl/Cmd+Left collapses them.
     let root = std::env::temp_dir().join(format!("lc-keys-local-{}", std::process::id()));
@@ -246,6 +248,11 @@ fn cmd_arrows_expand_and_collapse_all_subfolders_in_folders_and_local() {
 
     press_key(&mut h, "Left", &["cmd"]);
     assert!(!has(&h, &shoot_row) && !has(&h, &raw_row), "Cmd/Ctrl+Left collapses Local folder and subfolders");
+    press_key(&mut h, "Right", &[]);
+    assert!(h.step_until(T, |h| has(h, &shoot_row)), "reopening Local root reveals immediate child");
+    h.settle(T);
+    frames(&mut h);
+    assert!(!has(&h, &raw_row), "nested Local subfolder stayed collapsed after Cmd/Ctrl+Left");
 
     let _ = std::fs::remove_dir_all(&root);
 }
