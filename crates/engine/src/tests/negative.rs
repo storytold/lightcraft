@@ -1563,3 +1563,20 @@ fn a_merge_measures_the_crop_it_stores() {
         .unwrap();
     assert_eq!(measured(&given), m);
 }
+
+/// The film preset is a look, not a record of what was shot: choosing "Portra 400" leaves the photo's film
+/// stock, film camera and film lens as the photographer set them (empty when none was).
+#[test]
+fn a_film_preset_does_not_fill_the_film_fields() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let film = |s: &Session| {
+        let m = &s.catalog.photo(id).unwrap().meta;
+        (m.film_stock.clone(), m.film_camera.clone(), m.film_lens.clone())
+    };
+    s.execute("develop.negative", &json!({"preset": "portra400"})).unwrap();
+    assert_eq!(film(&s), Default::default());
+    s.execute("photo.setMeta", &json!({"filmStock": "Ilford HP5 Plus"})).unwrap();
+    s.execute("develop.negative", &json!({"preset": "portra160"})).unwrap();
+    assert_eq!(film(&s), ("Ilford HP5 Plus".to_string(), String::new(), String::new()));
+}

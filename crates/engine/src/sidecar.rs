@@ -169,6 +169,10 @@ pub struct SidecarData {
     pub usage_terms: Option<String>,
     pub copyright_url: Option<String>,
     pub creator: Option<String>,
+    /// `lc:filmStock`, `lc:filmCamera` and `lc:filmLens`: what was shot on a film photo.
+    pub film_stock: Option<String>,
+    pub film_camera: Option<String>,
+    pub film_lens: Option<String>,
     pub location: Option<String>,
     pub city: Option<String>,
     pub state: Option<String>,
@@ -225,6 +229,9 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         usage_terms: m.usage_terms.clone(),
         copyright_url: m.copyright_url.clone(),
         creator: m.artist.clone(),
+        film_stock: lc("filmStock"),
+        film_camera: lc("filmCamera"),
+        film_lens: lc("filmLens"),
         location: lc("location").or_else(|| m.sublocation.clone()),
         city: m.city.clone(),
         state: m.state.clone(),
@@ -358,6 +365,9 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         (&sc.usage_terms, &mut m.usage_terms),
         (&sc.copyright_url, &mut m.copyright_url),
         (&sc.creator, &mut m.creator),
+        (&sc.film_stock, &mut m.film_stock),
+        (&sc.film_camera, &mut m.film_camera),
+        (&sc.film_lens, &mut m.film_lens),
         (&sc.location, &mut m.location),
         (&sc.city, &mut m.city),
         (&sc.state, &mut m.state),
@@ -449,6 +459,15 @@ impl SidecarData {
         }
         if other.creator.is_some() {
             self.creator = other.creator;
+        }
+        if other.film_stock.is_some() {
+            self.film_stock = other.film_stock;
+        }
+        if other.film_camera.is_some() {
+            self.film_camera = other.film_camera;
+        }
+        if other.film_lens.is_some() {
+            self.film_lens = other.film_lens;
         }
         if other.location.is_some() {
             self.location = other.location;
@@ -848,6 +867,11 @@ pub fn sidecar_packet_with(
     let mut lc = vec![("settings", settings.as_str()), ("flag", flag)];
     if !remove_location && !p.meta.location.trim().is_empty() {
         lc.push(("location", p.meta.location.as_str()));
+    }
+    for (key, value) in [("filmStock", &p.meta.film_stock), ("filmCamera", &p.meta.film_camera), ("filmLens", &p.meta.film_lens)] {
+        if !value.trim().is_empty() {
+            lc.push((key, value.as_str()));
+        }
     }
     lightcraft_meta::write_xmp_lc(&meta, &lc)
 }

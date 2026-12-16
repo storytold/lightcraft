@@ -26,9 +26,16 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `lc:location` |
+| Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 
 `lc:` is `http://ns.lightcraft.app/lc/1.0/`.
+
+The film fields record what exposed a scanned negative. No XMP, Exif or IPTC property for a film stock, or for the
+film camera and lens, is documented by the Exif specification or by ExifTool's tag lists, so they live in `lc:`
+and other applications do not read them. Exif `Make`, `Model` and `LensModel` keep naming the device that made the
+file (a scanner, or the camera that copied the negative). Reading a sidecar takes the three properties like any
+other field it states; clearing a field in LightCraft removes its property on the next save.
 
 Reading merges into the catalog with the **sidecar winning** for every field it states; fields it doesn't state are
 kept. The one exception is the **capture time**: a valid time embedded in the file (EXIF/IPTC) wins. Invalid EXIF
