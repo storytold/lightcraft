@@ -10,8 +10,9 @@
 //! may not leave a pixel more colourful than its neighbourhood, and keeps only the part that moves the pixel toward
 //! the colour around it. Pixels the change leaves alone keep their exact values.
 //!
-//! The picture is worked through in bands of rows, so memory stays bounded on large photos; the result is the same
-//! as working on it whole.
+//! The picture is converted to OkLab once, as a plane covering the whole picture (12 bytes a pixel, kept for the whole
+//! run). The network's output is then built in bands of rows, so only one band's blend buffers exist at a time; the
+//! result is the same as working on the picture whole.
 
 use crate::cpu::NetRunner;
 use crate::net::{Net, NetError};
@@ -102,7 +103,9 @@ impl Model {
         if rgb.iter().any(|p| p.iter().any(|v| !v.is_finite())) {
             return Err(Error::Input("the picture has non-finite values".into()));
         }
-        let pic = Padded::new(rgb, clip, w, h);
+        // Convert the whole picture to OkLab once instead of in `has_edge`, `tile_input` and `band` (#5215).
+        let lab: Vec<[f32; 3]> = rgb.par_iter().map(|&p| oklab(p)).collect();
+        let pic = Padded::new(rgb, &lab, clip, w, h);
         let ys = grid(pic.h);
         let xs = grid(pic.w);
         let tiles: Vec<(usize, usize)> = ys.iter().flat_map(|&y| xs.iter().map(move |&x| (y, x))).collect();
@@ -160,7 +163,7 @@ impl Model {
             }
             let raw: Vec<[f32; 3]> =
                 acc.iter().zip(&wsum).map(|(a, &s)| if s > 0.0 { a.map(|v| v / s.max(1e-6)) } else { [0.0, 0.0, -20.0] }).collect();
-            band(rgb, w, h, (r0, r1, e0, e1), &raw, &mut changed);
+            band(&lab, w, h, (r0, r1, e0, e1), &raw, &mut changed);
         }
         stop()?;
         progress(total, total);
@@ -189,26 +192,30 @@ fn ramp() -> [f32; TILE] {
 /// The picture, extended to at least one tile each way (colours repeated from the edge, no clip mask there).
 struct Padded<'a> {
     rgb: std::borrow::Cow<'a, [[f32; 3]]>,
+    lab: std::borrow::Cow<'a, [[f32; 3]]>,
     clip: std::borrow::Cow<'a, [bool]>,
     w: usize,
     h: usize,
 }
 
 impl<'a> Padded<'a> {
-    fn new(rgb: &'a [[f32; 3]], clip: &'a [bool], w: usize, h: usize) -> Self {
+    fn new(rgb: &'a [[f32; 3]], lab: &'a [[f32; 3]], clip: &'a [bool], w: usize, h: usize) -> Self {
         if w >= TILE && h >= TILE {
-            return Self { rgb: rgb.into(), clip: clip.into(), w, h };
+            return Self { rgb: rgb.into(), lab: lab.into(), clip: clip.into(), w, h };
         }
         let (pw, ph) = (w.max(TILE), h.max(TILE));
         let mut prgb = Vec::with_capacity(pw * ph);
+        let mut plab = Vec::with_capacity(pw * ph);
         let mut pclip = Vec::with_capacity(pw * ph);
         for y in 0..ph {
             for x in 0..pw {
-                prgb.push(rgb[y.min(h - 1) * w + x.min(w - 1)]);
+                let src = y.min(h - 1) * w + x.min(w - 1);
+                prgb.push(rgb[src]);
+                plab.push(lab[src]);
                 pclip.push(x < w && y < h && clip[y * w + x]);
             }
         }
-        Self { rgb: prgb.into(), clip: pclip.into(), w: pw, h: ph }
+        Self { rgb: prgb.into(), lab: plab.into(), clip: pclip.into(), w: pw, h: ph }
     }
 
     /// Whether lightness changes by [`EDGE`] within 7 × 7 pixels somewhere in the tile at (`ty`, `tx`).
@@ -216,7 +223,10 @@ impl<'a> Padded<'a> {
         let (y0, x0) = (ty.saturating_sub(3), tx.saturating_sub(3));
         let (y1, x1) = ((ty + TILE + 3).min(self.h), (tx + TILE + 3).min(self.w));
         let (ww, hh) = (x1 - x0, y1 - y0);
-        let l: Vec<f32> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))).map(|(y, x)| oklab(self.rgb[y * self.w + x])[0]).collect();
+        let mut l = Vec::with_capacity(ww * hh);
+        for y in y0..y1 {
+            l.extend(self.lab[y * self.w + x0..y * self.w + x1].iter().map(|p| p[0]));
+        }
         let (hi, lo) = (max_filter(&l, ww, hh, 3), min_filter(&l, ww, hh, 3));
         (ty - y0..ty - y0 + TILE).any(|y| (tx - x0..tx - x0 + TILE).any(|x| hi[y * ww + x] - lo[y * ww + x] >= EDGE))
     }
@@ -228,9 +238,8 @@ impl<'a> Padded<'a> {
         for y in 0..TILE {
             for x in 0..TILE {
                 let i = (ty + y) * self.w + tx + x;
-                let p = self.rgb[i];
-                let lab = oklab(p);
-                let planes = [lab[0], lab[1], lab[2], log_luminance(p), f32::from(u8::from(self.clip[i]))];
+                let lab = self.lab[i];
+                let planes = [lab[0], lab[1], lab[2], log_luminance(self.rgb[i]), f32::from(u8::from(self.clip[i]))];
                 let (sub, at) = ((y % 2) * 2 + x % 2, (y / 2) * S + x / 2);
                 for (c, v) in planes.into_iter().enumerate() {
                     input[(c * 4 + sub) * S * S + at] = v;
@@ -243,10 +252,10 @@ impl<'a> Padded<'a> {
 
 /// Compose rows `r0..r1` of the picture from the network's `raw` planes for rows `e0..e1` (the band and its halo),
 /// adding the pixels that change to `changed`.
-fn band(rgb: &[[f32; 3]], w: usize, h: usize, (r0, r1, e0, e1): (usize, usize, usize, usize), raw: &[[f32; 3]], changed: &mut Vec<(u32, [f32; 3])>) {
+fn band(lab: &[[f32; 3]], w: usize, h: usize, (r0, r1, e0, e1): (usize, usize, usize, usize), raw: &[[f32; 3]], changed: &mut Vec<(u32, [f32; 3])>) {
     // OkLab of rows e0 − 3 .. e1 + 3: the edge and chroma limits read 7 × 7 around each pixel
     let (l0, l1) = (e0.saturating_sub(3), (e1 + 3).min(h));
-    let lab: Vec<[f32; 3]> = rgb[l0 * w..l1 * w].par_iter().map(|&p| oklab(p)).collect();
+    let lab = &lab[l0 * w..l1 * w];
     let lrows = l1 - l0;
     let lp: Vec<f32> = lab.iter().map(|p| p[0]).collect();
     let chroma: Vec<f32> = lab.iter().map(|p| (p[1] * p[1] + p[2] * p[2] + 1e-12).sqrt()).collect();

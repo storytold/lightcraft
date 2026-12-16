@@ -524,7 +524,9 @@ pub fn album_loop_note(catalog: &lightcraft_catalog::Catalog, id: lightcraft_cat
 }
 
 /// A date group heading (`2026-09-20`, `2026-09`, `2026`) in the UI language: the grid's full
-/// form, or the date sidebar's `short` one ("Sunday, 20" / "September" / "2026"). English keeps the
+/// form, or the date sidebar's `short` one ("Sunday, 20" / "September" / "2026"; a fold of days
+/// such as `2026-09-01/2026-09-18` reads "September 2026, 1–18" in English, with the month in the
+/// language's own words elsewhere). English keeps the
 /// catalog's own wording; every other language formats it with its `*-formats.json` date
 /// patterns and weekday names. The grouping keys themselves never change.
 pub fn date_group_label(key: &str, short: bool) -> String {
@@ -541,6 +543,15 @@ pub fn date_group_label(key: &str, short: bool) -> String {
         } else {
             label
         };
+    }
+    // a fold of sparse days of one month (`2026-09-01/2026-09-18`): the month in this language, then the days
+    if key.len() == 21
+        && label != key
+        && let (Some(month), Some(from), Some(to)) =
+            (key.get(..7), key.get(8..10).and_then(|d| d.parse::<u32>().ok()), key.get(19..21).and_then(|d| d.parse::<u32>().ok()))
+    {
+        let month = date_group_label(month, short);
+        return tr_format!("{month}, {from}–{to}", month = month, from = from, to = to);
     }
     let Some(year) = key.get(..4).and_then(|y| y.parse::<u32>().ok()) else { return tr(&label).to_string() };
     if key.len() == 4 {

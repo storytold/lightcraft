@@ -20,6 +20,16 @@ pub use view::{
     THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
 };
 
+/// Which photo to show on the second display. Photo ids only apply
+/// to the open library, so a lock lives for that session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecondFollow {
+    #[default]
+    Normal,
+    Live,
+    Locked(lightcraft_catalog::PhotoId),
+}
+
 /// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
 /// once ([`ScopeStack`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -368,6 +378,8 @@ pub struct UiState {
     /// a settings file from before #3638 kept them on when they only drew a frame, and every photo
     /// opened painted after the update (#3888). The control channel still reads and sets them.
     pub show_clipping: bool,
+    /// Session-only thirds over the loupe and Survey photos, independent of Crop's guides.
+    pub composition_grid: bool,
     pub histogram: bool,
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
     /// Waveform); with two or more on they are tabs.
@@ -504,12 +516,13 @@ pub struct UiState {
     /// starts and once when the folder can be read again, and shown in Settings ▸ Import.
     #[serde(skip)]
     pub auto_import_error: Option<(String, String)>,
-    /// When the automatic XMP writes that failed were last tried again (monotonic app time), and how
-    /// many were waiting then.
+    /// When the automatic XMP writes that failed were last tried again (monotonic app time).
     #[serde(skip)]
     pub sidecar_retry_at: f64,
+    /// The library generation for which the UI reported waiting writes. A new
+    /// library's empty queue says nothing about whether those writes succeeded.
     #[serde(skip)]
-    pub sidecars_waiting: usize,
+    pub sidecars_waiting_in: Option<u64>,
     /// The cards and cameras already seen (volume roots) while Settings → Import → "Show the
     /// import review when a camera or card is connected" is on; `None` = not looked yet.
     #[serde(skip)]
@@ -650,6 +663,11 @@ pub struct UiState {
     pub lights_out: LightsOut,
     /// Window ▸ Second Window.
     pub second_window: bool,
+    #[serde(skip)]
+    pub second_follow: SecondFollow,
+    /// Grid or filmstrip thumbnail under the pointer or keyboard focus this frame.
+    #[serde(skip)]
+    pub second_hover: Option<lightcraft_catalog::PhotoId>,
     /// The keyword painter: clicking a photo in the grid toggles this keyword on it.
     #[serde(skip)]
     pub keyword_painter: Option<String>,
@@ -697,14 +715,16 @@ pub struct UiState {
     /// Compare view: (select, candidate) photo ids.
     #[serde(skip)]
     pub compare: Option<(u64, u64)>,
+    /// Keep the Select above the Candidate across Compare sessions.
+    pub compare_top_bottom: bool,
     /// Reference view: the reference photo.
     #[serde(skip)]
     pub reference: Option<u64>,
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
-    /// The "Auto white balance kept" warning a command left in the toast, with its expiry: a toast set while it shows
-    /// is put before it, not over it.
+    /// The "Auto white balance kept" warning a command left, with its expiry. It is drawn (and announced) under the
+    /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
     #[serde(skip)]
     pub kept_wb_toast: Option<(String, f64)>,
     /// The result of the last Find Missing Photos (it searches in the background).
@@ -804,8 +824,28 @@ impl UiState {
         if let Some(back) = self.untoggle() {
             return back;
         }
-        let back = self.tool_return.take().unwrap_or(RightPanel::Edit);
+        let back = self.tool_fallback();
+        self.tool_return = None;
+        back
+    }
+
+    fn tool_fallback(&self) -> RightPanel {
+        let back = self.tool_return.unwrap_or(RightPanel::Edit);
         if back.is_tool() { RightPanel::Edit } else { back }
+    }
+
+    fn recorded_panel(&self) -> Option<RightPanel> {
+        self.toggle_return.last().filter(|&&(opened, ..)| opened == self.right).map(|&(_, before, ..)| before)
+    }
+
+    /// A locked workspace may switch back to the previous tool. Refuse only a toggle that
+    /// would remove the Tools column, before consuming its return history or editing visibility.
+    pub(crate) fn refuses_panel_toggle(&mut self, p: RightPanel, exposed: bool) -> bool {
+        if self.docking.as_ref().is_none_or(|w| !w.locked) || self.right != p || !exposed {
+            return false;
+        }
+        self.note_right();
+        self.recorded_panel().unwrap_or_else(|| if p.is_tool() { self.tool_fallback() } else { RightPanel::None }) == RightPanel::None
     }
 
     /// A panel toggle (`panel.info`, `panel.masking`…) for `p`: when `p` is on show (`exposed`: not hidden behind
@@ -841,11 +881,9 @@ impl UiState {
     /// What the toggle that opened the panel on show replaced (see [`UiState::toggle_panel`]), with its own tool
     /// memory and on-canvas tool put back, or `None` when that panel wasn't opened by a toggle.
     fn untoggle(&mut self) -> Option<RightPanel> {
-        let &(opened, before, tool_return, _) = self.toggle_return.last()?;
-        if opened != self.right {
-            return None;
-        }
-        if let Some((.., Some(tool))) = self.toggle_return.pop() {
+        let before = self.recorded_panel()?;
+        let (_, _, tool_return, tool) = self.toggle_return.pop()?;
+        if let Some(tool) = tool {
             self.tool = tool;
         }
         self.tool_return = tool_return;
@@ -895,6 +933,7 @@ impl Default for UiState {
             open_flyouts: vec![],
             single_panel: false,
             show_clipping: false,
+            composition_grid: false,
             histogram: true,
             scopes: ScopeStack::default(),
             legacy_scope: None,
@@ -950,7 +989,7 @@ impl Default for UiState {
             auto_import_at: 0.0,
             auto_import_error: None,
             sidecar_retry_at: 0.0,
-            sidecars_waiting: 0,
+            sidecars_waiting_in: None,
             known_cards: None,
             search: String::new(),
             focus_search: false,
@@ -999,6 +1038,8 @@ impl Default for UiState {
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
+            second_follow: SecondFollow::Normal,
+            second_hover: None,
             keyword_painter: None,
             keyword_painter_text: String::new(),
             keywording_view: KeywordingView::default(),
@@ -1018,6 +1059,7 @@ impl Default for UiState {
             local_roots: Vec::new(),
             local_browse_root: None,
             compare: None,
+            compare_top_bottom: false,
             reference: None,
             toast: None,
             kept_wb_toast: None,
@@ -1174,6 +1216,7 @@ impl UiState {
         self.dialog = None;
         self.fullscreen = false;
         self.show_clipping = false;
+        self.composition_grid = false;
         // (a hand-edited settings file may name a space the scopes don't offer)
         if !SCOPE_SPACES.contains(&self.scope_space) {
             self.scope_space = lightcraft_engine::pipeline::OutputSpace::Srgb;
