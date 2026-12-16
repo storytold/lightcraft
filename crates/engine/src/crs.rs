@@ -211,8 +211,8 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     // set, which newer versions store too (the `…2012` ones at 0 on an older-process photo, the
     // older ones a photo had before it moved to 2012). An explicit process version decides (2012
     // is 6.6 and later); a packet without one, such as a preset, is older when it has no `…2012`
-    // fields.
-    let pv2012 = props.keys().any(|k| k.ends_with("2012"));
+    // fields of its own (a profile look's parameters, under `crs:Look/…`, don't count).
+    let pv2012 = props.keys().any(|k| !k.contains('/') && k.ends_with("2012"));
     let older = num(props, "crs:ProcessVersion").map_or(!pv2012, |v| v < 6.6);
     // the set Lightroom ignores is still read, so it isn't reported as unmapped
     let current = |o: &mut Value, crs: &str, path: &str| {

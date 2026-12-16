@@ -21,6 +21,9 @@
   its own Profile ▸ Camera local tone mapping setting over, from a Lightroom Classic catalog, an XMP sidecar or a
   preset: on when the look applies the camera's local tone map, off when the look's strength for it is 0. A strength
   between 0 and 100 comes over as on, and the import report lists it, since LightCraft's option is on or off.
+- Copying, pasting and syncing settings, and saving a preset from a photo, now carry Camera local tone mapping and
+  HDR even when they are off, so pasting onto a photo that has them on turns them off, as it already did for Remove
+  Hot Pixels and AI Defringe.
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage

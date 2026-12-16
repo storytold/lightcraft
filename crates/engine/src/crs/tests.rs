@@ -409,6 +409,14 @@ fn the_process_version_decides_which_light_sliders_are_read() {
     assert_eq!(moved, (Some(-0.6), Some(0.0), Some(-26.0), Some(0.0)), "a 2012 photo ignores the older sliders it kept");
     assert_eq!(light(both_slider_sets("", older, "")).0, Some(0.45), "no process version and no 2012 fields: older");
     assert_eq!(light(both_slider_sets("", older, current)).0, Some(-0.6), "no process version, 2012 fields: 2012");
+    // a profile look's own parameters are not the packet's fields: a `…2012` one there leaves an
+    // older preset older
+    let look = r#"<crs:Look><rdf:Description crs:Name="Apple ProRaw" crs:Amount="1">
+                   <crs:Parameters><rdf:Description crs:Exposure2012="0"/></crs:Parameters>
+                 </rdf:Description></crs:Look>"#;
+    let with_look = both_slider_sets("", older, "").replace("/>\n          </rdf:RDF>", &format!(">{look}</rdf:Description>\n          </rdf:RDF>"));
+    assert!(with_look.contains("crs:Look"), "{with_look}");
+    assert_eq!(light(with_look).0, Some(0.45), "no process version, a 2012 field only inside a look: older");
 }
 
 fn unmapped(x: &str) -> Vec<String> {

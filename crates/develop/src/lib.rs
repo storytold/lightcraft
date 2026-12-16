@@ -44,7 +44,7 @@ impl DevelopSettings {
     /// Denoise and AI Defringe, for JSON that is copied, merged, scaled or compared key by key (copy / paste,
     /// presets, Auto Sync). The stored JSON leaves them out, so settings saved before them keep their hash; a merge
     /// needs the values, or copying would not turn an option off and a preset applied at an amount would not find
-    /// its base value (a missing base read as `null` used to fail and drop the whole preset).
+    /// its base value (a field without a base was left out of the blend, so the preset silently didn't set it).
     pub fn to_json_for_merge(&self) -> Value {
         let mut v = self.to_json();
         if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {

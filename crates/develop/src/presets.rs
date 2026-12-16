@@ -184,11 +184,7 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
 /// `s` as the base an amount blends from: every group written out, also the ones serialization
 /// leaves out while at their defaults (HDR), so their numbers blend from `s`'s values too.
 fn blend_base(s: &DevelopSettings) -> Value {
-    let mut v = s.to_json_for_merge();
-    if let (Some(o), Ok(hdr)) = (v.as_object_mut(), serde_json::to_value(s.hdr)) {
-        o.entry("hdr").or_insert(hdr);
-    }
-    v
+    s.to_json_for_merge()
 }
 
 /// Top-level settings keys that hold per-photo pixel repairs: a preset's named repairs compose on
