@@ -127,12 +127,17 @@ pub(super) fn starting_colour_with(
     starting_colour_at(false, raw, fit, monochrome, dark)
 }
 
-/// The fitted look with its chroma gains capped at 1: a gain above 1 was fitted on the binned proxy and
-/// amplifies colour noise at full resolution (in midtones such as skin), as the DNG path's dropping the chroma
-/// curve avoids. Gains below 1, which remove colour, are kept.
+/// The fitted look with its chroma gains left as fitted: a gain above 1 is a real saturation boost the
+/// camera JPEG showed, so it is kept above unity (never raised past the fitted value), and gains at or
+/// below 1, which remove colour, are kept. `with_chroma` only rejects non-finite or non-positive gains,
+/// which a fitted look never has; if it ever did, log the failure instead of silently returning an uncapped
+/// look that would amplify colour noise.
 fn capped_chroma(look: CameraLook) -> CameraLook {
-    let capped = (*look.tone.chroma()).map(|k| k.min(1.0));
-    let Some(tone) = look.tone.with_chroma(capped) else { return look };
+    let chroma = *look.tone.chroma();
+    let Some(tone) = look.tone.with_chroma(chroma) else {
+        eprintln!("[colour] capped_chroma: fitted chroma {chroma:?} rejected, keeping the look as fitted");
+        return look;
+    };
     CameraLook { tone, ..look }
 }
 

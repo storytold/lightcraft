@@ -822,21 +822,95 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
     }
 }
 
-/// A chroma gain fitted above 1 on the binned proxy amplifies colour noise at full resolution, so the starting
-/// look caps it at 1 (gains below 1, which remove colour, are kept).
+/// A fitted chroma gain above 1 is a saturation boost the camera JPEG showed: the starting look
+/// keeps it above unity on the accepted, monochrome and dark paths, gains at or below 1 are
+/// unchanged, and no gain is raised past the fitted one.
 #[test]
 fn fitted_look_chroma_gain_is_capped_at_unity() {
     let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
-    let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
-    let (_, _, look) = starting_colour_with(
-        &mut raw,
-        |_, _| (Some(fitted.clone()), false),
-        |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
-        |_, _| panic!("no dark tone fit after an accepted fit"),
-    );
-    let look = look.expect("the fitted look is kept");
-    assert!(look.tone.chroma().iter().all(|k| *k <= 1.0), "chroma gains capped at 1: {:?}", look.tone.chroma());
-    assert_eq!(look.tone.chroma(), &[1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.6, 0.3][..], "gains below 1 are kept");
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    for case in 0..3 {
+        let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+        let look = match case {
+            0 => starting_colour_with(
+                &mut raw,
+                |_, _| (Some(fitted.clone()), false),
+                |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
+                |_, _| panic!("no dark tone fit after an accepted fit"),
+            )
+            .2,
+            1 => starting_colour_with(
+                &mut raw,
+                |_, _| (None, true),
+                |_, _| Some(fitted.clone()),
+                |_, _| panic!("no dark tone fit after a monochrome fit"),
+            )
+            .2,
+            _ => starting_colour_with(
+                &mut raw,
+                |_, _| (None, false),
+                |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+                |_, _| Some(fitted.clone()),
+            )
+            .2,
+        };
+        let look = look.expect("the fitted look is kept");
+        for (got, want) in look.tone.chroma().iter().zip(&original) {
+            assert!(*got <= *want, "never raised past the fitted gain: {got} > {want}");
+            if *want > 1.0 {
+                assert!(*got > 1.0, "fitted gain {want} kept above unity: {got}");
+            } else {
+                assert_eq!(got, want, "gain at or below unity changed: {got} != {want}");
+            }
+        }
+    }
+}
+
+/// A fitted chroma gain above 1 is a saturation boost the camera JPEG showed: the starting look
+/// keeps it above unity on the accepted, monochrome and dark paths, gains at or below 1 are
+/// unchanged, and no gain is raised past the fitted one.
+#[test]
+fn fitted_look_keeps_chroma_gains_above_unity() {
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    for case in 0..3 {
+        let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+        let look = match case {
+            0 => starting_colour_with(
+                &mut raw,
+                |_, _| (Some(fitted.clone()), false),
+                |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
+                |_, _| panic!("no dark tone fit after an accepted fit"),
+            )
+            .2,
+            1 => starting_colour_with(
+                &mut raw,
+                |_, _| (None, true),
+                |_, _| Some(fitted.clone()),
+                |_, _| panic!("no dark tone fit after a monochrome fit"),
+            )
+            .2,
+            _ => starting_colour_with(
+                &mut raw,
+                |_, _| (None, false),
+                |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+                |_, _| Some(fitted.clone()),
+            )
+            .2,
+        };
+        let look = look.expect("the fitted look is kept");
+        for (got, want) in look.tone.chroma().iter().zip(&original) {
+            if *want > 1.0 {
+                assert!(*got > 1.0 && *got <= *want, "case {case}: fitted gain {want} became {got}");
+            } else {
+                assert_eq!(got, want, "case {case}: gain at or below unity changed");
+            }
+        }
+    }
 }
 
 /// Step 4: when the JPEG fit fails (here: no camera JPEG at all), a model with a spectral row takes its matrices,
