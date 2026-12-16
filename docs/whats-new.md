@@ -62,6 +62,14 @@
   be written to at all (or is a link) is refused before any photo is imported, naming it, since the import index must
   be saved there; a failed import-index write now names the file instead of reporting "invalid parameters".
 
+### Optics names the camera's own lens correction on older imports
+- A raw imported before LightCraft could read its camera's own lens correction (Sony ILCE-7M3, Nikon Z 6II, Fujifilm
+  and others) rendered corrected while Develop ▸ Optics said there was no profile and greyed out Profile Distortion
+  and Profile Vignetting. The next time its file is decoded, LightCraft now records the correction, so Optics says
+  "Profile: from the file" and its sliders work. As with Reload from Disk, a photo you haven't edited also gets Enable
+  Lens Corrections turned on, as a new import would; an edited photo keeps its settings. A photo shown from a
+  preview already built is updated when its file is next decoded (an edit, a zoom, an export).
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library

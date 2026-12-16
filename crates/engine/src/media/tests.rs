@@ -319,6 +319,98 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     assert_eq!(proxy, old, "a smart preview of an existing edit changed");
 }
 
+/// A lens correction of strength `k` from `source`.
+fn test_lens(k: f64, source: lightcraft_develop::LensSource) -> lightcraft_develop::EmbeddedLens {
+    lightcraft_develop::EmbeddedLens {
+        warp: Some(lightcraft_develop::EmbeddedWarp { planes: [[1.0, k, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() }),
+        source,
+        ..Default::default()
+    }
+}
+
+/// A raw whose catalog holds the lens correction `catalog`.
+fn raw_with_lens(s: &mut crate::Session, catalog: Option<lightcraft_develop::EmbeddedLens>) -> PhotoId {
+    let id = s.catalog.alloc_photo_id();
+    let name = format!("DSC{:05}.ARW", id.0);
+    let mut p = Photo::new(id, Source::File { path: format!("/photos/{name}") }, &name, "ARW", 64, 64, "2026-01-01T00:00:00");
+    p.kind = MediaKind::Raw;
+    p.embedded_lens = catalog.map(Box::new);
+    p.develop = Arc::new(p.camera_defaults());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    id
+}
+
+/// A render of photo `id` whose file decode reads the correction `decoded` (and no white balance to learn); `None`
+/// when the render chose a kept source over the file.
+fn render_reading_lens(s: &mut crate::Session, id: PhotoId, decoded: Option<lightcraft_develop::EmbeddedLens>) -> Option<RenderResult> {
+    let mut job = s.render_job(id, 64, 64, false, true).unwrap();
+    let SourceRef::File { loader, .. } = &mut job.source else { return None };
+    let info = SourceInfo { raw: true, relative_wb: true, lens: decoded, ..Default::default() };
+    *loader = Some(Arc::new(move |_, _, _| Ok((Rgb32f::new(64, 64), info.clone()))));
+    Some(job.run())
+}
+
+fn lens_of(s: &crate::Session, id: PhotoId) -> Option<lightcraft_develop::EmbeddedLens> {
+    s.catalog.photo(id).and_then(|p| p.embedded_lens.as_deref().copied())
+}
+
+/// Issue #3764: a raw catalogued before LightCraft read its camera's in-file lens correction renders with it (the
+/// decode reads it), so the decode records it for the Optics panel: over nothing and over a lens database profile,
+/// never over a profile chosen by hand. A database profile the decode looked up itself is not taken, a decode that
+/// reads no correction takes none away, and a file correction already held stays (a reduced decode re-expresses it
+/// in other numbers). Bookkeeping, not an undo step, and the decode stays cached. As when Reload from Disk reads lens
+/// data, a photo still at its import settings gets the correction turned on and stays unedited, while an edited
+/// photo keeps its settings.
+#[test]
+fn a_decode_records_the_files_own_lens_correction() {
+    use lightcraft_develop::LensSource::{Chosen, Database, File};
+    let (file, database, chosen) = (test_lens(-0.04, File), test_lens(-0.01, Database), test_lens(-0.02, Chosen));
+    let mut s = crate::Session::new();
+    let undo = s.undo.len();
+    for (catalog, decoded, recorded, why) in [
+        (None, Some(file), Some(file), "the file's own correction is recorded"),
+        (Some(database), Some(file), Some(file), "the render uses the file's correction over a database profile"),
+        (Some(chosen), Some(file), Some(chosen), "a profile chosen by hand stays"),
+        (Some(database), Some(test_lens(-0.05, Database)), Some(database), "a database profile stays the catalog's"),
+        (Some(file), None, Some(file), "a decode that reads no correction takes none away"),
+        (Some(file), Some(test_lens(-0.041, File)), Some(file), "a file correction already held stays"),
+    ] {
+        let id = raw_with_lens(&mut s, catalog);
+        assert!(!s.catalog.photo(id).unwrap().is_edited(), "{why}: the photo starts as imported");
+        let r = render_reading_lens(&mut s, id, decoded).expect("the file is decoded");
+        s.accept(&r);
+        assert_eq!(lens_of(&s, id), recorded, "{why}");
+        assert!(s.media.has_source(id, r.level), "{why}: the decode stays cached");
+        assert!(!s.catalog.photo(id).unwrap().is_edited(), "{why}: still as imported");
+        assert!(s.develop_of(id).unwrap().optics.lens_profile, "{why}: the correction is on, as import has it");
+    }
+    assert_eq!(s.undo.len(), undo, "bookkeeping, not an undo step");
+
+    let id = raw_with_lens(&mut s, None);
+    let mut edited = (*s.develop_of(id).unwrap()).clone();
+    edited.light.exposure = 0.7;
+    s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(edited.clone()), label: "Exposure".into(), edited: None }).unwrap();
+    let r = render_reading_lens(&mut s, id, Some(file)).expect("the file is decoded");
+    s.accept(&r);
+    assert_eq!(lens_of(&s, id), Some(file), "an edited photo's correction is recorded too");
+    assert_eq!(*s.develop_of(id).unwrap(), edited, "and its settings are kept");
+}
+
+/// A read-only render (`photo.vectorscope`) of a raw whose file's own lens correction the catalog lacks records
+/// nothing and keeps no source, so the next ordinary render decodes the file again and records it.
+#[test]
+fn a_read_leaves_the_files_lens_correction_to_the_next_render() {
+    let file = test_lens(-0.04, lightcraft_develop::LensSource::File);
+    let mut s = crate::Session::new();
+    let id = raw_with_lens(&mut s, None);
+    let read = render_reading_lens(&mut s, id, Some(file)).expect("the read decodes the file");
+    s.cache_source_read_only(&read);
+    assert_eq!(lens_of(&s, id), None, "a read writes nothing");
+    let shown = render_reading_lens(&mut s, id, Some(file)).expect("the next render finds no kept source and decodes the file");
+    s.accept(&shown);
+    assert_eq!(lens_of(&s, id), Some(file), "and records the correction");
+}
+
 /// A loupe job with both caches whose original can't be read, so it renders from the Smart Preview in `dir`.
 #[cfg(not(target_arch = "wasm32"))]
 fn fallback_job(dir: &std::path::Path) -> RenderJob {

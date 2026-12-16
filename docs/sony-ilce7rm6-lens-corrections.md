@@ -12,7 +12,8 @@ ILCE-7RM4A has its own conversion, with other conventions
 The correction is on by default for new imports, as for any file with embedded lens data (`Photo::camera_defaults`).
 Photos imported before this change keep their settings: **Photo → Reload from Disk** adds the lens data and, when the
 photo is still at its import settings, turns the correction on as one undoable step; the automatic reload after an
-external editor saves the file does the same. Edited photos keep their settings. The Profile Distortion slider
+external editor saves the file does the same, and so does the next decode of the file, as bookkeeping rather than an
+undo step (issue #3764). Edited photos keep their settings. The Profile Distortion slider
 scales the warp as for DNG and RW2.
 
 ## The tables
@@ -366,7 +367,8 @@ the resampled source by the source, framing and output size, so tone, colour and
 - **Vignetting not applied** (above).
 - **DNG export** carries the warp in `OpcodeList3`, as for RW2: a DNG reader applies it like any embedded lens
   correction.
-- **Existing imports** need Photo → Reload from Disk to pick up the lens data.
+- **Existing imports** get the lens data, and the correction on when still at their import settings, the next time
+  their file is decoded or reloaded from disk. A preview already built is shown without decoding the file.
 - The camera-JPEG colour fit still matches its pairs without the correction (docs/camera-preview-colour.md).
 
 ## Sources
