@@ -44,6 +44,8 @@
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
   to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
 - The Advanced panel adds Border (how much of each edge the measurement leaves out, measured again when you release the slider), Color Separation, highlight, shadow and mid-tone tints (Hue, Amount and, for highlights and shadows, Reach) and Highlight and Shadow Roll-off. Border is `develop.negative`'s `border`; the others are `negative.*` controls. All are part of the photo's edit, and at their defaults the picture does not change.
+- The catalog format is now version 20 (the new Convert Negative controls). Once this version has opened a library,
+  older versions refuse it, as with every format change.
 
 ### Close or group panels from their tool icons
 - Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.

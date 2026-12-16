@@ -56,6 +56,15 @@ const BORDER: lightcraft_develop::ControlSpec = lightcraft_develop::ControlSpec 
 fn border_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, stored: f64) {
     let draft_key = egui::Id::unique(("negative-border-draft", id.0));
     let stored = (stored * 1e8).round() / 1e6;
+    // A draft belongs to a drag that goes on from frame to frame. When the row was not drawn in the
+    // frame before (Simple, another photo, the panel closed), that drag is over and its gesture end
+    // never reaches this row: the stored border shows.
+    let seen_key = egui::Id::unique(("negative-border-seen", id.0));
+    let frame = ui.ctx().cumulative_frame_nr();
+    if ui.data(|d| d.get_temp::<u64>(seen_key)).is_none_or(|seen| frame > seen.saturating_add(1)) {
+        ui.data_mut(|d| d.remove_temp::<f64>(draft_key));
+    }
+    ui.data_mut(|d| d.insert_temp(seen_key, frame));
     let draft = ui.data(|d| d.get_temp::<f64>(draft_key));
     let out = crate::widgets::slider_salted(ui, &BORDER, draft.unwrap_or(stored), true, None, egui::Id::unique(id.0));
     if out.cancelled {

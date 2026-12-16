@@ -110,14 +110,17 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
 }
 
 /// Film-model pre-saturation units one step of the Color Separation slider (-50..50) adds to the
-/// preset's own: the slider's full range moves it by 2 of the model's 1..5.
+/// preset's own: the slider's range reaches 2 either way (4 in total) on the model's 1..5 scale. The
+/// model clamps the sum to 1..5, so a preset near one end stops changing there.
 pub const SEPARATION_PER_STEP: f32 = 0.04;
 
 /// The film model's red, green and blue balance offsets (each -50..50, positive is more of that
 /// channel) for a toning of `hue` degrees (0 red, 120 green, 240 blue) and `amount` (0..100).
 /// The offsets are the hue's pure colour minus its channel mean, scaled so that full amount moves
 /// the dominant channel by up to 50: they sum to zero, so toning shifts colour and leaves brightness
-/// alone. Amount 0 returns zeros.
+/// alone. Amount 0 returns zeros. The offsets are added to the preset's toning and the film model
+/// clamps each channel of the sum to -50..50, so on a strongly toned preset the sum can lose part of
+/// them.
 pub fn tint_offsets(hue: f32, amount: f32) -> [f32; 3] {
     let h = if hue.is_finite() { hue.rem_euclid(360.0) / 60.0 } else { 0.0 };
     // the pure colour of the hue: a piecewise-linear hexagon ramp per channel
