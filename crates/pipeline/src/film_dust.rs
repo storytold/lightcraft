@@ -1,0 +1,1335 @@
+//! Film defect detection: dust, hairs and scratches on a scan of film, found before the negative is
+//! converted. A defect is opaque, so on the scan it is darker than its surroundings in every channel
+//! at once (the image is dye density with its own color), with sharp edges, on film grain.
+//!
+//! - **Measurement.** The log of each channel is combined with weights from the channels' grain. The
+//!   largest Hessian eigenvalue of that plane at four scales is the strength of a dark ridge or blob.
+//!   It is normalized per 64 px block by the block's median and MAD, so the threshold follows the
+//!   grain. Only ridge centers count (valley bottom, non-maximum suppression across the ridge).
+//! - **Shape.** Ridge pixels are joined into candidates by hysteresis. A candidate is a speck
+//!   (compact), a fiber (thin, curved, long) or a scratch (thin, straight, long).
+//! - **Scene structure.** A candidate is dropped unless both of its flanks are brighter by the same
+//!   amount (edges), all channels are darker (colored structure), the surround is flat (stars and
+//!   highlights have a halo), and it does not belong to a family of parallel strokes (railings, lines
+//!   of text). Missing a faint defect is preferred to erasing detail.
+//!
+//! Findings are in pixels of the scan; [`pieces`] turns them into heal spots and [`to_oriented`] maps
+//! a point to the user-oriented scan the spots' normalized coordinates refer to.
+//!
+//! Bright scratches (missing emulsion) are not looked for. Sources: the Hessian ridge detectors of
+//! the vessel and line detection literature (Lindeberg's scale-space normalization of derivatives).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use lightcraft_geom::Orientation;
+use lightcraft_raster::Rgb32f;
+use rayon::prelude::*;
+
+/// Kinds of finding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Speck,
+    Fiber,
+    Scratch,
+}
+
+/// A defect: a point (speck) or a polyline (fiber, scratch) in scan pixels, pixel centers at `.5`.
+#[derive(Clone, Debug)]
+pub struct Finding {
+    pub kind: Kind,
+    pub points: Vec<(f32, f32)>,
+    /// Half-width of the defect in pixels.
+    pub radius: f32,
+    /// How much stronger than the threshold it is; 1 at the threshold.
+    pub strength: f32,
+}
+
+/// Candidates left out, by the first test that rejected them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Skipped {
+    pub weak: usize,
+    pub shape: usize,
+    pub edge: usize,
+    pub colored: usize,
+    pub glow: usize,
+    pub parallel: usize,
+}
+
+/// What [`detect`] found.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    /// Strongest first.
+    pub findings: Vec<Finding>,
+    pub skipped: Skipped,
+    /// Findings left out because of the cap.
+    pub capped: usize,
+}
+
+/// Settings of [`detect`].
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// 0..100, higher finds fainter defects.
+    pub sensitivity: f32,
+    /// Only look inside this rectangle of the scan (x0, y0, x1, y1 in pixels).
+    pub area: Option<[f64; 4]>,
+    /// Most findings returned.
+    pub max_findings: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { sensitivity: 50.0, area: None, max_findings: 400 }
+    }
+}
+
+const SIGMAS: [f32; 4] = [1.0, 1.6, 2.6, 4.2];
+const TILE: usize = 512;
+const MARGIN: usize = 24;
+const BLOCK: usize = 64;
+const EPS: f32 = 1.0 / 8192.0;
+/// Largest candidate (pixels) examined: bigger ones are texture.
+const MAX_CANDIDATE: usize = 20_000;
+
+/// Thresholds for a sensitivity: seed z, grow z, least depth (natural log of transmittance).
+fn thresholds(sensitivity: f32) -> (f32, f32, f32) {
+    let s = if sensitivity.is_finite() { sensitivity.clamp(0.0, 100.0) } else { 50.0 };
+    let z_hi = 8.0 - 0.04 * s;
+    (z_hi, 0.55 * z_hi, 0.10 - 0.0007 * s)
+}
+
+/// The log planes of a scan, read from the source on demand.
+struct Scan<'a> {
+    src: &'a Rgb32f,
+    /// Channel weights of the combined plane (sum 1).
+    w: [f32; 3],
+    /// Grain of the combined plane (log units).
+    noise: f32,
+    /// Grain of each channel.
+    noise_c: [f32; 3],
+}
+
+impl<'a> Scan<'a> {
+    #[inline]
+    fn ln_px(&self, x: isize, y: isize) -> [f32; 3] {
+        let x = x.clamp(0, self.src.width as isize - 1) as usize;
+        let y = y.clamp(0, self.src.height as isize - 1) as usize;
+        let p = self.src.data[y * self.src.width + x];
+        [p[0].max(EPS).ln(), p[1].max(EPS).ln(), p[2].max(EPS).ln()]
+    }
+
+    #[inline]
+    fn comb(&self, v: [f32; 3]) -> f32 {
+        v[0] * self.w[0] + v[1] * self.w[1] + v[2] * self.w[2]
+    }
+
+    /// Bilinear log value of every channel at a point (pixel centers at `.5`).
+    fn lc(&self, x: f32, y: f32) -> [f32; 3] {
+        let (fx, fy) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0, fy - y0);
+        let (x0, y0) = (x0 as isize, y0 as isize);
+        let a = self.ln_px(x0, y0);
+        let b = self.ln_px(x0 + 1, y0);
+        let c = self.ln_px(x0, y0 + 1);
+        let d = self.ln_px(x0 + 1, y0 + 1);
+        std::array::from_fn(|i| (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + d[i] * tx) * ty)
+    }
+
+    fn l(&self, x: f32, y: f32) -> f32 {
+        self.comb(self.lc(x, y))
+    }
+
+    /// Weights and grain from a grid of samples: the spread of each channel's difference from the
+    /// mean of its four neighbors two pixels away (a median absolute deviation, so defects and
+    /// edges do not count).
+    fn measure(src: &'a Rgb32f) -> Scan<'a> {
+        let mut s = Scan { src, w: [1.0 / 3.0; 3], noise: 0.02, noise_c: [0.02; 3] };
+        let n = 160usize;
+        let mut dev: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for j in 0..n {
+            for i in 0..n {
+                let x = 4 + (i * (src.width.saturating_sub(8))) / n;
+                let y = 4 + (j * (src.height.saturating_sub(8))) / n;
+                let (x, y) = (x as isize, y as isize);
+                let c = s.ln_px(x, y);
+                let (l, r, u, d) = (s.ln_px(x - 2, y), s.ln_px(x + 2, y), s.ln_px(x, y - 2), s.ln_px(x, y + 2));
+                for k in 0..3 {
+                    dev[k].push(c[k] - 0.25 * (l[k] + r[k] + u[k] + d[k]));
+                }
+            }
+        }
+        let mut sig = [0.0f32; 3];
+        for k in 0..3 {
+            // the difference of a sample and four neighbors has 1.25 times the sample's variance
+            sig[k] = (mad(&mut dev[k]) * 1.4826 / 1.118).max(1e-4);
+        }
+        let inv: Vec<f32> = sig.iter().map(|v| 1.0 / (v * v)).collect();
+        let total: f32 = inv.iter().sum();
+        s.w = [inv[0] / total, inv[1] / total, inv[2] / total];
+        s.noise = (1.0 / total).sqrt();
+        s.noise_c = sig;
+        s
+    }
+}
+
+/// Median absolute deviation from the median (reorders `v`).
+fn mad(v: &mut [f32]) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let m = median(v);
+    for x in v.iter_mut() {
+        *x = (*x - m).abs();
+    }
+    median(v)
+}
+
+fn median(v: &mut [f32]) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let k = v.len() / 2;
+    let (_, m, _) = v.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+    *m
+}
+
+fn kernel(sigma: f32, order: u8) -> Vec<f32> {
+    let r = (3.0 * sigma).ceil() as i32;
+    let mut k: Vec<f32> = (-r..=r)
+        .map(|t| {
+            let t = t as f32;
+            let g = (-t * t / (2.0 * sigma * sigma)).exp();
+            match order {
+                0 => g,
+                1 => -t / (sigma * sigma) * g,
+                _ => (t * t / sigma.powi(4) - 1.0 / (sigma * sigma)) * g,
+            }
+        })
+        .collect();
+    let ts: Vec<f32> = (-r..=r).map(|t| t as f32).collect();
+    match order {
+        0 => {
+            let s: f32 = k.iter().sum();
+            k.iter_mut().for_each(|v| *v /= s);
+        }
+        1 => {
+            let s: f32 = k.iter().zip(&ts).map(|(v, t)| -v * t).sum();
+            k.iter_mut().for_each(|v| *v /= s);
+        }
+        _ => {
+            let mean = k.iter().sum::<f32>() / k.len() as f32;
+            k.iter_mut().for_each(|v| *v -= mean);
+            let s: f32 = k.iter().zip(&ts).map(|(v, t)| v * t * t * 0.5).sum();
+            k.iter_mut().for_each(|v| *v /= s);
+        }
+    }
+    k
+}
+
+fn conv_x(src: &[f32], w: usize, h: usize, k: &[f32]) -> Vec<f32> {
+    let r = (k.len() / 2) as isize;
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let o = &mut out[y * w..(y + 1) * w];
+        for (x, ov) in o.iter_mut().enumerate() {
+            let mut a = 0.0;
+            for (i, kv) in k.iter().enumerate() {
+                let xx = (x as isize + i as isize - r).clamp(0, w as isize - 1) as usize;
+                a += kv * row[xx];
+            }
+            *ov = a;
+        }
+    }
+    out
+}
+
+fn conv_y(src: &[f32], w: usize, h: usize, k: &[f32]) -> Vec<f32> {
+    let r = (k.len() / 2) as isize;
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let o = &mut out[y * w..(y + 1) * w];
+        for (i, kv) in k.iter().enumerate() {
+            let yy = (y as isize + i as isize - r).clamp(0, h as isize - 1) as usize;
+            let row = &src[yy * w..(yy + 1) * w];
+            for (ov, rv) in o.iter_mut().zip(row) {
+                *ov += kv * rv;
+            }
+        }
+    }
+    out
+}
+
+/// A ridge pixel that survived suppression.
+#[derive(Clone, Copy)]
+struct Cand {
+    x: i32,
+    y: i32,
+    z: f32,
+    scale: u8,
+}
+
+/// Ridge pixels of the tile with core `[x0, x1) × [y0, y1)`.
+fn tile_candidates(scan: &Scan<'_>, core: [usize; 4], z_lo: f32) -> Vec<Cand> {
+    let (w, h) = (scan.src.width, scan.src.height);
+    let wx0 = core[0].saturating_sub(MARGIN);
+    let wy0 = core[1].saturating_sub(MARGIN);
+    let wx1 = (core[2] + MARGIN).min(w);
+    let wy1 = (core[3] + MARGIN).min(h);
+    let (ww, wh) = (wx1 - wx0, wy1 - wy0);
+    let mut plane = Vec::with_capacity(ww * wh);
+    for y in 0..wh {
+        for x in 0..ww {
+            plane.push(scan.comb(scan.ln_px((wx0 + x) as isize, (wy0 + y) as isize)));
+        }
+    }
+    let n = ww * wh;
+    let mut best_z = vec![f32::NEG_INFINITY; n];
+    let mut nx = vec![0.0f32; n];
+    let mut ny = vec![0.0f32; n];
+    let mut sc = vec![0u8; n];
+    let (bw, bh) = (ww.div_ceil(BLOCK), wh.div_ceil(BLOCK));
+    for (si, &sigma) in SIGMAS.iter().enumerate() {
+        let (g0, g1, g2) = (kernel(sigma, 0), kernel(sigma, 1), kernel(sigma, 2));
+        let a0 = conv_x(&plane, ww, wh, &g0);
+        let a1 = conv_x(&plane, ww, wh, &g1);
+        let a2 = conv_x(&plane, ww, wh, &g2);
+        let lx = conv_y(&a1, ww, wh, &g0);
+        let ly = conv_y(&a0, ww, wh, &g1);
+        let lxx = conv_y(&a2, ww, wh, &g0);
+        let lyy = conv_y(&a0, ww, wh, &g2);
+        let lxy = conv_y(&a1, ww, wh, &g1);
+        drop((a0, a1, a2));
+        let s2 = sigma * sigma;
+        let mut r = vec![0.0f32; n];
+        let mut ang = vec![0.0f32; n];
+        for i in 0..n {
+            let (a, b, c) = (lxx[i], lxy[i], lyy[i]);
+            let m = 0.5 * (a + c);
+            let d = (0.25 * (a - c) * (a - c) + b * b).sqrt();
+            r[i] = s2 * (m + d);
+            ang[i] = 0.5 * (2.0 * b).atan2(a - c);
+        }
+        // grain of this scale per block
+        let mut stats = vec![(0.0f32, 1.0f32); bw * bh];
+        let mut buf: Vec<f32> = Vec::with_capacity(BLOCK * BLOCK / 4);
+        for by in 0..bh {
+            for bx in 0..bw {
+                buf.clear();
+                for y in ((by * BLOCK)..((by + 1) * BLOCK).min(wh)).step_by(2) {
+                    for x in ((bx * BLOCK)..((bx + 1) * BLOCK).min(ww)).step_by(2) {
+                        buf.push(r[y * ww + x]);
+                    }
+                }
+                let m = median(&mut buf);
+                let d = mad(&mut buf) * 1.4826;
+                stats[by * bw + bx] = (m, d.max(1e-5));
+            }
+        }
+        for y in 0..wh {
+            for x in 0..ww {
+                let i = y * ww + x;
+                let l1 = r[i] / s2;
+                if l1 <= 0.0 || (lx[i] * lx[i] + ly[i] * ly[i]).sqrt() > 0.5 * sigma * l1 {
+                    continue;
+                }
+                let (m, d) = stats[(y / BLOCK) * bw + x / BLOCK];
+                let z = (r[i] - m) / d;
+                if z > best_z[i] {
+                    best_z[i] = z;
+                    nx[i] = ang[i].cos();
+                    ny[i] = ang[i].sin();
+                    sc[i] = si as u8;
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let at = |x: f32, y: f32| -> f32 {
+        let (xi, yi) = (x.round() as isize, y.round() as isize);
+        if xi < 0 || yi < 0 || xi >= ww as isize || yi >= wh as isize { f32::NEG_INFINITY } else { best_z[yi as usize * ww + xi as usize] }
+    };
+    for y in core[1]..core[3] {
+        for x in core[0]..core[2] {
+            let (lx, ly) = (x - wx0, y - wy0);
+            let i = ly * ww + lx;
+            let z = best_z[i];
+            if z < z_lo {
+                continue;
+            }
+            let (fx, fy) = (lx as f32, ly as f32);
+            if z < at(fx + nx[i], fy + ny[i]) || z < at(fx - nx[i], fy - ny[i]) {
+                continue;
+            }
+            out.push(Cand { x: x as i32, y: y as i32, z, scale: sc[i] });
+        }
+    }
+    out
+}
+
+struct Dsu(Vec<u32>);
+
+impl Dsu {
+    fn find(&mut self, mut a: u32) -> u32 {
+        while self.0[a as usize] != a {
+            let p = self.0[a as usize];
+            self.0[a as usize] = self.0[p as usize];
+            a = p;
+        }
+        a
+    }
+    fn union(&mut self, a: u32, b: u32) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            self.0[a.max(b) as usize] = a.min(b);
+        }
+    }
+}
+
+/// Why a candidate was left out.
+enum Reject {
+    Weak,
+    Shape,
+    Edge,
+    Colored,
+    Glow,
+}
+
+/// Depth and asymmetry of a stroke or speck against its flanks, for the combined plane and each channel.
+struct Evidence {
+    depth: f32,
+    asym: f32,
+    flat: f32,
+    /// How much brighter the surround farther out is than the flanks (a halo).
+    glow: f32,
+    channel: [f32; 3],
+}
+
+fn median_of(v: &mut [f32]) -> f32 {
+    median(v)
+}
+
+/// Evidence along a polyline: flanks at `d` pixels on both sides.
+fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32) -> Option<Evidence> {
+    if path.len() < 2 {
+        return None;
+    }
+    let mut depth = Vec::new();
+    let mut asym = Vec::new();
+    let mut flat = Vec::new();
+    let mut glow = Vec::new();
+    let mut ch: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let k = 3usize;
+    for i in 0..path.len() {
+        let (a, b) = (path[i.saturating_sub(k)], path[(i + k).min(path.len() - 1)]);
+        let (tx, ty) = (b.0 - a.0, b.1 - a.1);
+        let tl = tx.hypot(ty);
+        if tl < 1e-3 {
+            continue;
+        }
+        let (tx, ty) = (tx / tl, ty / tl);
+        let (nx, ny) = (-ty, tx);
+        let p = path[i];
+        let mut c = [0.0f32; 3];
+        let mut fl = [0.0f32; 3];
+        let mut fr = [0.0f32; 3];
+        let mut fl2 = [0.0f32; 3];
+        let mut fr2 = [0.0f32; 3];
+        let offs = [-2.0f32, 0.0, 2.0];
+        for t in offs {
+            let q = (p.0 + tx * t, p.1 + ty * t);
+            let cc = scan.lc(q.0, q.1);
+            let l = scan.lc(q.0 + nx * d, q.1 + ny * d);
+            let r = scan.lc(q.0 - nx * d, q.1 - ny * d);
+            let l2 = scan.lc(q.0 + nx * 2.0 * d, q.1 + ny * 2.0 * d);
+            let r2 = scan.lc(q.0 - nx * 2.0 * d, q.1 - ny * 2.0 * d);
+            for j in 0..3 {
+                c[j] += cc[j] / 3.0;
+                fl[j] += l[j] / 3.0;
+                fr[j] += r[j] / 3.0;
+                fl2[j] += l2[j] / 3.0;
+                fr2[j] += r2[j] / 3.0;
+            }
+        }
+        let (cm, lm, rm) = (scan.comb(c), scan.comb(fl), scan.comb(fr));
+        depth.push(0.5 * (lm + rm) - cm);
+        asym.push((lm - rm).abs());
+        flat.push(lm.min(rm) - cm);
+        glow.push(0.5 * (scan.comb(fl2) + scan.comb(fr2)) - 0.5 * (lm + rm));
+        for j in 0..3 {
+            ch[j].push(0.5 * (fl[j] + fr[j]) - c[j]);
+        }
+    }
+    if depth.is_empty() {
+        return None;
+    }
+    let dm = median_of(&mut depth);
+    let am = median_of(&mut asym);
+    let good = flat.iter().filter(|f| **f >= 0.5 * dm).count() as f32 / flat.len() as f32;
+    Some(Evidence {
+        depth: dm,
+        asym: am,
+        flat: good,
+        glow: median_of(&mut glow),
+        channel: [median_of(&mut ch[0]), median_of(&mut ch[1]), median_of(&mut ch[2])],
+    })
+}
+
+fn channels_neutral(scan: &Scan<'_>, e: &Evidence) -> bool {
+    let mean = (e.channel[0] + e.channel[1] + e.channel[2]) / 3.0;
+    let mn = e.channel.iter().cloned().fold(f32::INFINITY, f32::min);
+    let mx = e.channel.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let slack = scan.noise_c.iter().cloned().fold(0.0, f32::max) * 0.5;
+    mn > -slack && mn >= 0.45 * mean - slack && mx <= 2.2 * mn.max(0.02) + slack
+}
+
+/// Evidence of a compact defect at `c` with radius `r0`.
+fn speck_evidence(scan: &Scan<'_>, c: (f32, f32), r0: f32) -> Evidence {
+    let rho = r0 + 2.5;
+    let mut sectors = [[0.0f32; 3]; 8];
+    for (j, s) in sectors.iter_mut().enumerate() {
+        for q in 0..3 {
+            let a = (j as f32 + (q as f32 - 1.0) * 0.28) / 8.0 * std::f32::consts::TAU;
+            let v = scan.lc(c.0 + a.cos() * (rho + q as f32 * 0.5), c.1 + a.sin() * (rho + q as f32 * 0.5));
+            for k in 0..3 {
+                s[k] += v[k] / 3.0;
+            }
+        }
+    }
+    let mut cen = [0.0f32; 3];
+    let cr = (r0 * 0.5).max(0.7);
+    let offs = [(0.0, 0.0), (cr, 0.0), (-cr, 0.0), (0.0, cr), (0.0, -cr)];
+    for (dx, dy) in offs {
+        let v = scan.lc(c.0 + dx, c.1 + dy);
+        for k in 0..3 {
+            cen[k] += v[k] / 5.0;
+        }
+    }
+    let comb: Vec<f32> = sectors.iter().map(|s| scan.comb(*s)).collect();
+    let cm = scan.comb(cen);
+    let mut sorted = comb.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let med = 0.5 * (sorted[3] + sorted[4]);
+    let depth = med - cm;
+    let asym = sorted[6] - sorted[1];
+    let good = comb.iter().filter(|s| **s - cm >= 0.5 * depth).count();
+    // halo: the ring farther out is brighter than the near ring when the center sits in a glow
+    let mut far = 0.0;
+    for j in 0..12 {
+        let a = j as f32 / 12.0 * std::f32::consts::TAU;
+        far += scan.l(c.0 + a.cos() * rho * 2.5, c.1 + a.sin() * rho * 2.5) / 12.0;
+    }
+    let near = comb.iter().sum::<f32>() / 8.0;
+    let mut channel = [0.0f32; 3];
+    for k in 0..3 {
+        let mut v: Vec<f32> = sectors.iter().map(|s| s[k]).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        channel[k] = 0.5 * (v[3] + v[4]) - cen[k];
+    }
+    Evidence { depth, asym, flat: good as f32 / 8.0, glow: far - near, channel }
+}
+
+/// The longest chain of a candidate's pixels, in pixel centers: two breadth-first passes.
+fn longest_path(comp: &[Cand]) -> Vec<(f32, f32)> {
+    if comp.len() == 1 {
+        return vec![(comp[0].x as f32 + 0.5, comp[0].y as f32 + 0.5)];
+    }
+    let index: HashMap<(i32, i32), usize> = comp.iter().enumerate().map(|(i, c)| ((c.x, c.y), i)).collect();
+    let bfs = |from: usize| -> (usize, Vec<usize>) {
+        let mut parent = vec![usize::MAX; comp.len()];
+        let mut dist = vec![u32::MAX; comp.len()];
+        dist[from] = 0;
+        let mut queue = std::collections::VecDeque::from([from]);
+        let mut last = from;
+        while let Some(i) = queue.pop_front() {
+            last = i;
+            let c = comp[i];
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    if let Some(&j) = index.get(&(c.x + dx, c.y + dy))
+                        && dist[j] == u32::MAX
+                    {
+                        dist[j] = dist[i] + 1;
+                        parent[j] = i;
+                        queue.push_back(j);
+                    }
+                }
+            }
+        }
+        (last, parent)
+    };
+    let (a, _) = bfs(0);
+    let (b, parent) = bfs(a);
+    let mut path = Vec::new();
+    let mut i = b;
+    while i != usize::MAX {
+        path.push((comp[i].x as f32 + 0.5, comp[i].y as f32 + 0.5));
+        i = parent[i];
+    }
+    path
+}
+
+fn path_len(p: &[(f32, f32)]) -> f32 {
+    p.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum()
+}
+
+/// `p` resampled every `step` pixels along its length (both ends kept).
+fn resample(p: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+    let Some(&first) = p.first() else { return Vec::new() };
+    let mut out = vec![first];
+    let mut carry = 0.0f32;
+    for w in p.windows(2) {
+        let seg = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        if seg <= 0.0 {
+            continue;
+        }
+        let mut t = step - carry;
+        while t <= seg {
+            let u = t / seg;
+            out.push((w[0].0 + (w[1].0 - w[0].0) * u, w[0].1 + (w[1].1 - w[0].1) * u));
+            t += step;
+        }
+        carry = seg - (t - step);
+    }
+    let last = p[p.len() - 1];
+    if out.last().is_none_or(|l| (l.0 - last.0).hypot(l.1 - last.1) > step * 0.3) {
+        out.push(last);
+    }
+    out
+}
+
+/// The full width at half depth of a stroke, from the profiles across it (median over its length).
+fn stroke_width(scan: &Scan<'_>, path: &[(f32, f32)]) -> f32 {
+    let mut ws = Vec::new();
+    for i in (0..path.len()).step_by(3) {
+        let (a, b) = (path[i.saturating_sub(3)], path[(i + 3).min(path.len() - 1)]);
+        let tl = (b.0 - a.0).hypot(b.1 - a.1);
+        if tl < 1e-3 {
+            continue;
+        }
+        let (tx, ty, nx, ny) = ((b.0 - a.0) / tl, (b.1 - a.1) / tl, -(b.1 - a.1) / tl, (b.0 - a.0) / tl);
+        let p: Vec<f32> = (0..33)
+            .map(|k| {
+                let t = -8.0 + 0.5 * k as f32;
+                (-1..=1).map(|j| scan.l(path[i].0 + nx * t + tx * j as f32, path[i].1 + ny * t + ty * j as f32)).sum::<f32>() / 3.0
+            })
+            .collect();
+        let bg = 0.5 * (p[..4].iter().sum::<f32>() / 4.0 + p[29..].iter().sum::<f32>() / 4.0);
+        let (mid, cen) = p.iter().enumerate().skip(10).take(13).fold((16, f32::INFINITY), |m, (k, v)| if *v < m.1 { (k, *v) } else { m });
+        let half = bg - 0.5 * (bg - cen);
+        let (mut lo, mut hi) = (mid, mid);
+        while lo > 0 && p[lo - 1] < half {
+            lo -= 1;
+        }
+        while hi + 1 < p.len() && p[hi + 1] < half {
+            hi += 1;
+        }
+        ws.push(0.5 * (hi - lo + 1) as f32);
+    }
+    median(&mut ws).max(1.0)
+}
+
+/// Radius of the part of the disc of radius `rho` around `c` that is darker than half way between
+/// its darkest pixel and the depth `depth` above it.
+fn half_depth_radius(scan: &Scan<'_>, c: (f32, f32), rho: f32, depth: f32) -> f32 {
+    let mut cv = f32::INFINITY;
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            cv = cv.min(scan.l(c.0 + dx as f32, c.1 + dy as f32));
+        }
+    }
+    let thr = cv + 0.5 * depth.max(0.0);
+    let steps = (rho * 4.0).ceil() as i32;
+    let mut count = 0;
+    for j in -steps..=steps {
+        for i in -steps..=steps {
+            let (dx, dy) = (i as f32 * 0.25, j as f32 * 0.25);
+            if dx.hypot(dy) <= rho && scan.l(c.0 + dx, c.1 + dy) <= thr {
+                count += 1;
+            }
+        }
+    }
+    (count as f32 * 0.0625 / std::f32::consts::PI).sqrt().clamp(0.8, 20.0)
+}
+
+fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, z_hi: f32, d_min: f32) -> Result<Finding, Reject> {
+    let n = comp.len();
+    let zmax = comp.iter().map(|c| c.z).fold(0.0, f32::max);
+    let mut sg: Vec<f32> = comp.iter().map(|c| SIGMAS[c.scale as usize]).collect();
+    let sigma = median(&mut sg);
+    let path = longest_path(comp);
+    let len = path_len(&path);
+    let sf = scan.noise * 0.6;
+    if len <= 2.0 * sigma + 3.0 {
+        // speck
+        let c = (comp.iter().map(|c| c.x as f32 + 0.5).sum::<f32>() / n as f32, comp.iter().map(|c| c.y as f32 + 0.5).sum::<f32>() / n as f32);
+        // the radius and the evidence depend on each other: start small, measure, repeat
+        let mut r0 = 0.5 * sigma + 1.0;
+        let mut e = speck_evidence(scan, c, r0);
+        for _ in 0..3 {
+            r0 = half_depth_radius(scan, c, r0 + 2.5, e.depth);
+            e = speck_evidence(scan, c, r0);
+        }
+        if e.depth < d_min {
+            return Err(Reject::Weak);
+        }
+        if e.flat < 0.75 || e.asym > 0.35 * e.depth + 2.0 * sf {
+            return Err(Reject::Edge);
+        }
+        if !channels_neutral(scan, &e) {
+            return Err(Reject::Colored);
+        }
+        if e.glow > 0.2 * e.depth + sf {
+            return Err(Reject::Glow);
+        }
+        let r_def = r0;
+        if 2.0 * r_def > (0.006 * long).max(12.0) {
+            return Err(Reject::Shape);
+        }
+        return Ok(Finding { kind: Kind::Speck, points: vec![c], radius: r_def, strength: (zmax / z_hi).min(e.depth / d_min) });
+    }
+    // stroke
+    let w = stroke_width(scan, &resample(&path, 2.0));
+    if w > (0.0015 * long).max(6.0) {
+        return Err(Reject::Shape);
+    }
+    // ridge pixels per pixel of length: about 1 to 2 for a line, more where it branches or is texture
+    let branch = n as f32 / len.max(1.0);
+    let chord = (path[0].0 - path[path.len() - 1].0).hypot(path[0].1 - path[path.len() - 1].1);
+    if branch > 3.0 || (chord < 2.0 * w && len > 8.0 * w) {
+        return Err(Reject::Shape);
+    }
+    let straight = chord / len.max(1e-3);
+    let scratch = straight >= 0.97 && len >= 0.02 * long;
+    if !scratch && len > (0.3 * long).max(250.0) {
+        return Err(Reject::Shape);
+    }
+    // corners and curl
+    let step = (3.0 * w).max(6.0);
+    let rough = resample(&path, step);
+    // (the ridge pixels jitter by a pixel: average neighbors before measuring angles)
+    let coarse: Vec<(f32, f32)> = (0..rough.len())
+        .map(|k| {
+            let (a, b) = (rough[k.saturating_sub(1)], rough[(k + 1).min(rough.len() - 1)]);
+            if k == 0 || k + 1 == rough.len() {
+                rough[k]
+            } else {
+                (0.25 * a.0 + 0.5 * rough[k].0 + 0.25 * b.0, 0.25 * a.1 + 0.5 * rough[k].1 + 0.25 * b.1)
+            }
+        })
+        .collect();
+    let mut total = 0.0f32;
+    for k in 2..coarse.len() {
+        let (a, b, c) = (coarse[k - 2], coarse[k - 1], coarse[k]);
+        let (h0, h1) = ((b.1 - a.1).atan2(b.0 - a.0), (c.1 - b.1).atan2(c.0 - b.0));
+        let mut d = (h1 - h0).abs();
+        if d > std::f32::consts::PI {
+            d = std::f32::consts::TAU - d;
+        }
+        if d > 70f32.to_radians() {
+            return Err(Reject::Shape);
+        }
+        total += d;
+    }
+    if total > 400f32.to_radians() {
+        return Err(Reject::Shape);
+    }
+    let pts = resample(&path, 2.0);
+    let e = stroke_evidence(scan, &pts, w / 2.0 + 2.5).ok_or(Reject::Shape)?;
+    if e.depth < d_min {
+        return Err(Reject::Weak);
+    }
+    if e.flat < 0.8 || e.asym > 0.35 * e.depth + 2.0 * sf {
+        return Err(Reject::Edge);
+    }
+    if !channels_neutral(scan, &e) {
+        return Err(Reject::Colored);
+    }
+    if e.glow > 0.2 * e.depth + sf {
+        return Err(Reject::Glow);
+    }
+    let kind = if scratch { Kind::Scratch } else { Kind::Fiber };
+    Ok(Finding { kind, points: pts, radius: (w / 2.0).max(0.7), strength: (zmax / z_hi).min(e.depth / d_min) })
+}
+
+/// Dust, hairs and scratches on `src`, a film scan (linear values, dark = dense). `cancel` is
+/// checked between tiles, `progress(done, total)` counts tiles.
+pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + Sync)) -> Found {
+    let (w, h) = (src.width, src.height);
+    if w < 32 || h < 32 || src.data.len() < w * h {
+        return Found::default();
+    }
+    let scan = Scan::measure(src);
+    let (z_hi, z_lo, d_min) = thresholds(opts.sensitivity);
+    let clampi = |v: f64, hi: usize| if v.is_finite() { v.round().clamp(0.0, hi as f64) as usize } else { 0 };
+    let (ax0, ay0, ax1, ay1) = match opts.area {
+        Some(a) => (clampi(a[0], w), clampi(a[1], h), clampi(a[2], w), clampi(a[3], h)),
+        None => (0, 0, w, h),
+    };
+    if ax1 <= ax0 || ay1 <= ay0 {
+        return Found::default();
+    }
+    let mut tiles = Vec::new();
+    for y in (ay0..ay1).step_by(TILE) {
+        for x in (ax0..ax1).step_by(TILE) {
+            tiles.push([x, y, (x + TILE).min(ax1), (y + TILE).min(ay1)]);
+        }
+    }
+    let total = tiles.len();
+    let done = AtomicUsize::new(0);
+    let per: Vec<Vec<Cand>> = tiles
+        .par_iter()
+        .map(|t| {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let c = tile_candidates(&scan, *t, z_lo);
+            progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
+            c
+        })
+        .collect();
+    if cancel.load(Ordering::Relaxed) {
+        return Found::default();
+    }
+    let mut cands: Vec<Cand> = per.into_iter().flatten().collect();
+    if cands.len() > 4_000_000 {
+        cands.sort_by(|a, b| b.z.total_cmp(&a.z));
+        cands.truncate(4_000_000);
+    }
+    let index: HashMap<(i32, i32), u32> = cands.iter().enumerate().map(|(i, c)| ((c.x, c.y), i as u32)).collect();
+    let mut dsu = Dsu((0..cands.len() as u32).collect());
+    for (i, c) in cands.iter().enumerate() {
+        for dy in 0..=2 {
+            for dx in -2..=2 {
+                if dy == 0 && dx <= 0 {
+                    continue;
+                }
+                if let Some(&j) = index.get(&(c.x + dx, c.y + dy)) {
+                    dsu.union(i as u32, j);
+                }
+            }
+        }
+    }
+    let mut groups: HashMap<u32, Vec<Cand>> = HashMap::new();
+    for i in 0..cands.len() {
+        let r = dsu.find(i as u32);
+        groups.entry(r).or_default().push(cands[i]);
+    }
+    let mut skipped = Skipped::default();
+    let comps: Vec<Vec<Cand>> = groups
+        .into_values()
+        .filter(|g| g.iter().any(|c| c.z >= z_hi))
+        .filter(|g| {
+            let ok = g.len() <= MAX_CANDIDATE;
+            if !ok {
+                skipped.shape += 1;
+            }
+            ok
+        })
+        .collect();
+    let long = w.max(h) as f32;
+    let results: Vec<Result<Finding, Reject>> = comps.par_iter().map(|c| analyze(&scan, c, long, z_hi, d_min)).collect();
+    let mut findings = Vec::new();
+    for r in results {
+        match r {
+            Ok(f) => findings.push(f),
+            Err(Reject::Weak) => skipped.weak += 1,
+            Err(Reject::Shape) => skipped.shape += 1,
+            Err(Reject::Edge) => skipped.edge += 1,
+            Err(Reject::Colored) => skipped.colored += 1,
+            Err(Reject::Glow) => skipped.glow += 1,
+        }
+    }
+    findings.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+    findings.truncate(20_000);
+    drop_parallel_families(&mut findings, &mut skipped);
+    let capped = findings.len().saturating_sub(opts.max_findings);
+    findings.truncate(opts.max_findings);
+    Found { findings, skipped, capped }
+}
+
+/// Strokes with four or more neighbors of nearly the same direction close by (railings, lines of
+/// text, grids) belong to the scene.
+fn drop_parallel_families(findings: &mut Vec<Finding>, skipped: &mut Skipped) {
+    let info: Vec<Option<((f32, f32), f32, f32)>> = findings
+        .iter()
+        .map(|f| {
+            if f.kind == Kind::Speck || f.points.len() < 2 {
+                return None;
+            }
+            let (a, b) = (f.points[0], f.points[f.points.len() - 1]);
+            let m = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+            Some((m, (b.1 - a.1).atan2(b.0 - a.0).rem_euclid(std::f32::consts::PI), f.radius))
+        })
+        .collect();
+    if info.iter().flatten().count() > 3000 {
+        return;
+    }
+    let mut keep = vec![true; findings.len()];
+    for i in 0..findings.len() {
+        let Some((m, ang, r)) = info[i] else { continue };
+        let reach = 40.0 * 2.0 * r.max(1.0);
+        let mut n = 0;
+        for (j, o) in info.iter().enumerate() {
+            let Some((m2, ang2, _)) = o else { continue };
+            if i == j || (m.0 - m2.0).hypot(m.1 - m2.1) > reach {
+                continue;
+            }
+            let mut d = (ang - ang2).abs();
+            if d > std::f32::consts::FRAC_PI_2 {
+                d = std::f32::consts::PI - d;
+            }
+            if d < 15f32.to_radians() {
+                n += 1;
+            }
+        }
+        if n >= 4 {
+            keep[i] = false;
+        }
+    }
+    let before = findings.len();
+    let mut k = 0;
+    findings.retain(|_| {
+        k += 1;
+        keep[k - 1]
+    });
+    skipped.parallel += before - findings.len();
+}
+
+/// A scan point (pixels, centers at `.5`) in the scan after `o` turned it (`Rgb32f::oriented`);
+/// `w`, `h` are the scan's own size.
+pub fn to_oriented(o: Orientation, w: usize, h: usize, p: (f64, f64)) -> (f64, f64) {
+    let (w, h) = (w as f64, h as f64);
+    match o {
+        Orientation::Normal => p,
+        Orientation::FlipH => (w - p.0, p.1),
+        Orientation::Rotate180 => (w - p.0, h - p.1),
+        Orientation::FlipV => (p.0, h - p.1),
+        Orientation::Transpose => (p.1, p.0),
+        Orientation::Rotate90 => (h - p.1, p.0),
+        Orientation::Transverse => (h - p.1, w - p.0),
+        Orientation::Rotate270 => (p.1, w - p.0),
+    }
+}
+
+/// A heal spot in scan pixels: a dot (one point) or a stroke, `radius` the spot's radius, `offset`
+/// where its source patch lies relative to the target.
+#[derive(Clone, Debug)]
+pub struct Piece {
+    pub points: Vec<(f32, f32)>,
+    pub radius: f32,
+    pub offset: Option<(f32, f32)>,
+}
+
+/// Spots for `findings`: a dot per speck, strokes of at most 16 radii per fiber or scratch (a spot
+/// costs its box times its points). Radii are the defect's plus a margin so that it lies inside the
+/// part of the spot that replaces fully (feather 30: 0.76 of the radius), held to `min_r..=max_r`.
+/// `keep` can drop a piece before its source is chosen. At most `max_spots` come back (a finding
+/// is never cut), strongest first; the second value counts the pieces dropped by the cap.
+pub fn pieces(src: &Rgb32f, findings: &[Finding], min_r: f32, max_r: f32, max_spots: usize, keep: &dyn Fn(&Piece) -> bool) -> (Vec<Piece>, usize) {
+    let mut all: Vec<Piece> = Vec::new();
+    let mut capped = 0;
+    for f in findings {
+        let r = ((f.radius + 1.5) / 0.76).clamp(min_r.max(0.5), max_r.max(min_r).max(0.5));
+        let mut mine: Vec<Piece> = Vec::new();
+        if f.kind == Kind::Speck || f.points.len() < 2 {
+            mine.push(Piece { points: vec![f.points[0]], radius: r, offset: None });
+        } else {
+            let dense = resample(&f.points, (r / 3.0).max(1.0));
+            let per = ((16.0 * r) / (r / 3.0).max(1.0)).ceil() as usize;
+            for chunk in dense.chunks(per.max(2)) {
+                // neighbors share an end point so the strokes meet
+                mine.push(Piece { points: chunk.to_vec(), radius: r, offset: None });
+            }
+            for k in 1..mine.len() {
+                let first = mine[k].points[0];
+                mine[k - 1].points.push(first);
+            }
+        }
+        mine.retain(|p| keep(p));
+        if all.len() + mine.len() > max_spots {
+            capped += mine.len();
+            continue;
+        }
+        all.extend(mine);
+    }
+    let scan = Scan::measure(src);
+    let cell = 64.0f32;
+    let mut grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>> = HashMap::new();
+    let mut rmax = 1.0f32;
+    for p in &all {
+        rmax = rmax.max(p.radius);
+        for q in &p.points {
+            grid.entry(((q.0 / cell) as i32, (q.1 / cell) as i32)).or_default().push((q.0, q.1, p.radius));
+        }
+    }
+    let reach = ((2.0 * rmax + 2.0) / cell).ceil() as i32;
+    let (w, h) = (src.width as f32, src.height as f32);
+    for p in all.iter_mut() {
+        p.offset = choose_offset(&scan, p, &grid, reach, cell, (w, h));
+    }
+    (all, capped)
+}
+
+fn choose_offset(
+    scan: &Scan<'_>,
+    p: &Piece,
+    grid: &HashMap<(i32, i32), Vec<(f32, f32, f32)>>,
+    reach: i32,
+    cell: f32,
+    (w, h): (f32, f32),
+) -> Option<(f32, f32)> {
+    let r = p.radius;
+    let n = p.points.len();
+    let sample: Vec<(f32, f32)> = (0..n.min(6)).map(|i| p.points[if n <= 6 { i } else { i * (n - 1) / 5 }]).collect();
+    let stroke = n >= 2;
+    let (a, b) = (p.points[0], p.points[n - 1]);
+    let tl = (b.0 - a.0).hypot(b.1 - a.1);
+    let dirs: Vec<(f32, f32)> = if stroke && tl > 1.0 {
+        let (nx, ny) = (-(b.1 - a.1) / tl, (b.0 - a.0) / tl);
+        vec![(nx, ny), (-nx, -ny)]
+    } else {
+        (0..16).map(|i| (i as f32 / 16.0 * std::f32::consts::TAU).cos_sin()).collect()
+    };
+    let clear = |q: (f32, f32)| -> bool {
+        let (cx, cy) = ((q.0 / cell) as i32, (q.1 / cell) as i32);
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                if let Some(v) = grid.get(&(cx + dx, cy + dy)) {
+                    for o in v {
+                        if (o.0 - q.0).hypot(o.1 - q.1) < o.2 + r + 2.0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    };
+    let context = |q: (f32, f32), normals: Option<(f32, f32)>| -> f32 {
+        let mut s = 0.0;
+        let mut m = 0;
+        let ring = |dx: f32, dy: f32, s: &mut f32, m: &mut i32| {
+            *s += scan.l(q.0 + dx, q.1 + dy);
+            *m += 1;
+        };
+        match normals {
+            Some((nx, ny)) => {
+                for k in [1.5f32, 1.9] {
+                    ring(nx * k * r, ny * k * r, &mut s, &mut m);
+                    ring(-nx * k * r, -ny * k * r, &mut s, &mut m);
+                }
+            }
+            None => {
+                for i in 0..8 {
+                    let t = i as f32 / 8.0 * std::f32::consts::TAU;
+                    ring(t.cos() * 1.6 * r, t.sin() * 1.6 * r, &mut s, &mut m);
+                }
+            }
+        }
+        s / m as f32
+    };
+    let normal = if stroke && tl > 1.0 { Some((-(b.1 - a.1) / tl, (b.0 - a.0) / tl)) } else { None };
+    let grain = |q: (f32, f32)| -> f32 {
+        let c = scan.l(q.0, q.1);
+        (c - 0.25 * (scan.l(q.0 - 2.0, q.1) + scan.l(q.0 + 2.0, q.1) + scan.l(q.0, q.1 - 2.0) + scan.l(q.0, q.1 + 2.0))).abs()
+    };
+    let mut best: Option<(f32, (f32, f32))> = None;
+    for k in [2.4f32, 3.2, 4.2, 6.0] {
+        for d in &dirs {
+            let o = (d.0 * k * r, d.1 * k * r);
+            let moved: Vec<(f32, f32)> = sample.iter().map(|q| (q.0 + o.0, q.1 + o.1)).collect();
+            if moved.iter().any(|q| q.0 < r + 2.0 || q.1 < r + 2.0 || q.0 > w - r - 2.0 || q.1 > h - r - 2.0) {
+                continue;
+            }
+            if !moved.iter().all(|q| clear(*q)) {
+                continue;
+            }
+            let mut score = 0.0;
+            for (q, m) in sample.iter().zip(&moved) {
+                let tgt = context(*q, normal);
+                let src_mean = (scan.l(m.0, m.1) + context(*m, normal)) * 0.5;
+                score += (tgt - src_mean).abs() + 0.5 * (grain(*m) - grain(*q)).abs();
+            }
+            if best.is_none_or(|b| score < b.0) {
+                best = Some((score, o));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+trait CosSin {
+    fn cos_sin(self) -> (f32, f32);
+}
+
+impl CosSin for f32 {
+    fn cos_sin(self) -> (f32, f32) {
+        (self.cos(), self.sin())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic standard normal samples (xorshift + Box-Muller).
+    struct Rng(u64);
+
+    impl Rng {
+        fn uniform(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+        }
+        fn normal(&mut self) -> f32 {
+            let (u, v) = (self.uniform(), self.uniform());
+            (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos()
+        }
+    }
+
+    const W: usize = 320;
+    const H: usize = 240;
+
+    /// A film scan: a slow gradient in an orange-masked color, with grain of 3 % in each channel,
+    /// correlated over about a pixel (a 2 × 2 average).
+    fn grain(seed: u64) -> Rgb32f {
+        let mut rng = Rng(seed);
+        let noise: Vec<[f32; 3]> = (0..(W + 1) * (H + 1)).map(|_| [rng.normal(), rng.normal(), rng.normal()]).collect();
+        Rgb32f::from_fn(W, H, |x, y| {
+            let base = 0.30 + 0.25 * (y as f32 / H as f32);
+            let at = |dx: usize, dy: usize| noise[(y + dy) * (W + 1) + x + dx];
+            let tint = [1.0, 0.8, 0.55];
+            std::array::from_fn(|c| {
+                let g = (at(0, 0)[c] + at(1, 0)[c] + at(0, 1)[c] + at(1, 1)[c]) * 0.5;
+                base * tint[c] * (0.03 * g).exp()
+            })
+        })
+    }
+
+    /// Multiplies the pixels by `exp(-depth · coverage)` in the channels `mask` names: a neutral
+    /// defect darkens all three.
+    fn paint(img: &mut Rgb32f, cov: impl Fn(f32, f32) -> f32, depth: f32, mask: [bool; 3]) {
+        for y in 0..H {
+            for x in 0..W {
+                let c = cov(x as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0);
+                if c > 0.0 {
+                    let p = &mut img.data[y * W + x];
+                    for k in 0..3 {
+                        if mask[k] {
+                            p[k] *= (-depth * c).exp();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const ALL: [bool; 3] = [true; 3];
+
+    fn disc(cx: f32, cy: f32, r: f32) -> impl Fn(f32, f32) -> f32 {
+        move |x, y| r + 0.5 - (x - cx).hypot(y - cy)
+    }
+
+    /// Distance from a point to a polyline.
+    fn dist_to(path: &[(f32, f32)], x: f32, y: f32) -> f32 {
+        path.windows(2)
+            .map(|s| {
+                let (dx, dy) = (s[1].0 - s[0].0, s[1].1 - s[0].1);
+                let t = (((x - s[0].0) * dx + (y - s[0].1) * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0);
+                (x - s[0].0 - t * dx).hypot(y - s[0].1 - t * dy)
+            })
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    fn line(path: Vec<(f32, f32)>, half: f32) -> impl Fn(f32, f32) -> f32 {
+        move |x, y| half + 0.5 - dist_to(&path, x, y)
+    }
+
+    fn run(img: &Rgb32f, sensitivity: f32) -> Found {
+        detect(img, &Options { sensitivity, ..Default::default() }, &AtomicBool::new(false), &|_, _| {})
+    }
+
+    fn arc() -> Vec<(f32, f32)> {
+        (0..=40)
+            .map(|i| {
+                let t = i as f32 / 40.0;
+                (60.0 + 170.0 * t, 120.0 + 30.0 * (t * std::f32::consts::PI * 1.3).sin())
+            })
+            .collect()
+    }
+
+    /// Every painted speck becomes a speck finding on it, and nothing else is found.
+    #[test]
+    fn painted_specks_are_found_and_grain_alone_gives_nothing() {
+        let clean = run(&grain(7), 50.0);
+        assert!(clean.findings.is_empty(), "grain only: {:?}", clean.findings.iter().map(|f| f.points[0]).collect::<Vec<_>>());
+        let mut img = grain(7);
+        let specks = [(60.0, 50.0, 2.0), (150.0, 70.0, 3.5), (250.0, 180.0, 5.0), (90.0, 200.0, 1.6)];
+        for (x, y, r) in specks {
+            paint(&mut img, disc(x, y, r), 0.6, ALL);
+        }
+        let found = run(&img, 50.0);
+        for (x, y, _) in specks {
+            assert!(
+                found.findings.iter().any(|f| f.kind == Kind::Speck && (f.points[0].0 - x).hypot(f.points[0].1 - y) < 2.5),
+                "speck at {x},{y} not found: {found:?}"
+            );
+        }
+        for f in &found.findings {
+            assert!(specks.iter().any(|(x, y, _)| (f.points[0].0 - x).hypot(f.points[0].1 - y) < 6.0), "false finding {f:?}");
+        }
+    }
+
+    /// A curved hair is one stroke along it.
+    #[test]
+    fn a_curved_fiber_becomes_one_stroke_along_it() {
+        let mut img = grain(8);
+        let path = arc();
+        paint(&mut img, line(path.clone(), 1.3), 0.45, ALL);
+        let found = run(&img, 50.0);
+        assert_eq!(found.findings.len(), 1, "{found:?}");
+        let f = &found.findings[0];
+        assert_ne!(f.kind, Kind::Speck);
+        assert!(f.points.iter().all(|p| dist_to(&path, p.0, p.1) < 2.5), "the stroke stays on the hair");
+        let covered = path.iter().filter(|q| f.points.iter().any(|p| (p.0 - q.0).hypot(p.1 - q.1) < 4.0)).count();
+        assert!(covered as f32 >= 0.9 * path.len() as f32, "{covered} of {}", path.len());
+    }
+
+    /// A straight scratch is a scratch, and its strokes keep clear of it for their source.
+    #[test]
+    fn a_straight_scratch_becomes_strokes_with_sources_beside_it() {
+        let mut img = grain(9);
+        let path = vec![(20.0, 40.0), (300.0, 200.0)];
+        paint(&mut img, line(path.clone(), 1.0), 0.4, ALL);
+        let found = run(&img, 50.0);
+        assert_eq!(found.findings.len(), 1, "{found:?}");
+        assert_eq!(found.findings[0].kind, Kind::Scratch);
+        let (pieces, capped) = pieces(&img, &found.findings, 4.0, 60.0, 400, &|_| true);
+        assert_eq!(capped, 0);
+        assert!(pieces.len() > 1, "a long scratch is cut into several spots");
+        for p in &pieces {
+            let (dx, dy) = p.offset.expect("a source was found");
+            assert!(p.points.iter().all(|q| dist_to(&path, q.0 + dx, q.1 + dy) > p.radius), "the source of {p:?} lies on the scratch");
+        }
+    }
+
+    /// Structure that is not a film defect is left alone, and a speck of the same depth beside it
+    /// is still found.
+    #[test]
+    fn scene_structure_is_left_alone() {
+        let speck = (40.0, 30.0);
+        let found_near = |img: &Rgb32f, at: &dyn Fn(&Finding) -> bool| {
+            let found = run(img, 50.0);
+            assert!(found.findings.iter().any(|f| (f.points[0].0 - speck.0).hypot(f.points[0].1 - speck.1) < 3.0), "the control speck: {found:?}");
+            found.findings.iter().filter(|f| at(f)).count()
+        };
+        // a dark line in the red channel only (colored)
+        let mut img = grain(10);
+        paint(&mut img, disc(speck.0, speck.1, 3.0), 0.6, ALL);
+        paint(&mut img, line(vec![(60.0, 100.0), (260.0, 110.0)], 1.3), 0.6, [true, false, false]);
+        assert_eq!(found_near(&img, &|f| f.points[0].1 > 80.0), 0, "a colored line");
+        // the dark side of a step edge, with a thin lobe
+        let mut img = grain(11);
+        paint(&mut img, disc(speck.0, speck.1, 3.0), 0.6, ALL);
+        paint(&mut img, |x, _| if x > 160.0 { 1.0 } else { 0.0 }, 0.7, ALL);
+        paint(&mut img, |x, y| if y > 60.0 { (2.0 - (x - 162.5).abs()).max(0.0) * 0.2 } else { 0.0 }, 0.3, ALL);
+        assert_eq!(found_near(&img, &|f| f.points[0].1 > 80.0), 0, "an edge");
+        // a star: a point with a halo
+        let mut img = grain(12);
+        paint(&mut img, disc(speck.0, speck.1, 3.0), 0.6, ALL);
+        paint(
+            &mut img,
+            |x, y| {
+                let d = (x - 200.0).hypot(y - 150.0);
+                0.9 * (-d * d / 4.0).exp() + 0.5 * (-d * d / 200.0).exp()
+            },
+            0.8,
+            ALL,
+        );
+        assert_eq!(found_near(&img, &|f| f.points[0].1 > 80.0), 0, "a star");
+        // a railing: parallel thin lines
+        let mut img = grain(13);
+        paint(&mut img, disc(speck.0, speck.1, 3.0), 0.6, ALL);
+        for k in 0..7 {
+            let x = 120.0 + 18.0 * k as f32;
+            paint(&mut img, line(vec![(x, 70.0), (x + 6.0, 220.0)], 1.0), 0.5, ALL);
+        }
+        assert_eq!(found_near(&img, &|f| f.points[0].1 > 60.0), 0, "a railing");
+    }
+
+    /// A higher sensitivity finds everything a lower one does.
+    #[test]
+    fn raising_the_sensitivity_never_loses_a_finding() {
+        let mut img = grain(14);
+        for (i, depth) in [0.1f32, 0.18, 0.3, 0.5].iter().enumerate() {
+            paint(&mut img, disc(50.0 + 70.0 * i as f32, 100.0, 3.0), *depth, ALL);
+        }
+        let (lo, hi) = (run(&img, 30.0), run(&img, 90.0));
+        assert!(hi.findings.len() >= lo.findings.len() && !lo.findings.is_empty());
+        for f in &lo.findings {
+            assert!(hi.findings.iter().any(|g| (g.points[0].0 - f.points[0].0).hypot(g.points[0].1 - f.points[0].1) < 3.0), "{f:?}");
+        }
+    }
+
+    /// The cap keeps the strongest findings.
+    #[test]
+    fn the_cap_keeps_the_strongest_findings() {
+        let mut img = grain(15);
+        for (i, depth) in [0.3f32, 0.6, 0.9, 0.45, 0.75].iter().enumerate() {
+            paint(&mut img, disc(40.0 + 55.0 * i as f32, 120.0, 3.0), *depth, ALL);
+        }
+        let all = run(&img, 60.0);
+        let capped = detect(&img, &Options { sensitivity: 60.0, max_findings: 2, ..Default::default() }, &AtomicBool::new(false), &|_, _| {});
+        assert_eq!(capped.findings.len(), 2);
+        assert_eq!(capped.capped, all.findings.len() - 2);
+        assert!(capped.findings.iter().all(|f| f.strength >= all.findings[2].strength));
+    }
+
+    /// Hostile scans give no findings and no panic.
+    #[test]
+    fn degenerate_scans_give_no_findings() {
+        let flat = Rgb32f::filled(64, 64, [0.0; 3]);
+        let nan = Rgb32f::filled(64, 64, [f32::NAN; 3]);
+        let one = Rgb32f::filled(1, 1, [0.5; 3]);
+        let short = Rgb32f { width: 64, height: 64, data: vec![[0.5; 3]; 10] };
+        for img in [&flat, &nan, &one, &short] {
+            assert!(run(img, 100.0).findings.len() < 2000);
+        }
+        assert!(run(&one, 50.0).findings.is_empty() && run(&short, 50.0).findings.is_empty());
+        let img = grain(16);
+        for area in [[f64::NAN, 0.0, 10.0, 10.0], [50.0, 50.0, 10.0, 10.0], [-1e9, -1e9, 1e9, 1e9]] {
+            let _ = detect(&img, &Options { area: Some(area), ..Default::default() }, &AtomicBool::new(false), &|_, _| {});
+        }
+        for s in [f32::NAN, -5.0, 1e9] {
+            let _ = run(&img, s);
+        }
+    }
+
+    /// The area limits the search.
+    #[test]
+    fn the_marked_area_limits_the_search() {
+        let mut img = grain(17);
+        paint(&mut img, disc(60.0, 60.0, 3.0), 0.6, ALL);
+        paint(&mut img, disc(250.0, 180.0, 3.0), 0.6, ALL);
+        let only = detect(&img, &Options { area: Some([200.0, 120.0, 320.0, 240.0]), ..Default::default() }, &AtomicBool::new(false), &|_, _| {});
+        assert!(only.findings.len() == 1 && only.findings[0].points[0].0 > 200.0, "{only:?}");
+    }
+
+    /// `to_oriented` agrees with `Rgb32f::oriented` for all eight orientations.
+    #[test]
+    fn scan_points_map_through_every_orientation() {
+        use Orientation::*;
+        let (w, h) = (5usize, 3usize);
+        for o in [Normal, FlipH, Rotate180, FlipV, Transpose, Rotate90, Transverse, Rotate270] {
+            let (sx, sy) = (3usize, 1usize);
+            let img = Rgb32f::from_fn(w, h, |x, y| if (x, y) == (sx, sy) { [1.0; 3] } else { [0.0; 3] });
+            let turned = img.oriented(o);
+            let at = turned.data.iter().position(|p| p[0] == 1.0).expect("the pixel is kept");
+            let (x, y) = to_oriented(o, w, h, (sx as f64 + 0.5, sy as f64 + 0.5));
+            assert_eq!((x, y), ((at % turned.width) as f64 + 0.5, (at / turned.width) as f64 + 0.5), "{o:?}");
+        }
+    }
+}

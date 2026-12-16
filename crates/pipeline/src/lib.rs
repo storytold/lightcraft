@@ -40,6 +40,7 @@ pub mod default_tone;
 #[rustfmt::skip]
 mod default_tone_model;
 pub mod dust;
+pub mod film_dust;
 pub mod finish;
 pub mod geometry;
 pub mod grading_stage;
