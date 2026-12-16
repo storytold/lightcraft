@@ -1557,7 +1557,22 @@ impl Session {
         self.auto_write_sidecar_ids(ids);
     }
 
-    fn auto_write_sidecar_ids(&mut self, ids: Vec<PhotoId>) {
+    /// Cancellation and an unchanged drag make no new log entry. The earlier
+    /// commit still needs its sidecar, now from the restored settings.
+    pub(super) fn write_deferred_sidecar(&mut self, id: PhotoId, deferred: bool) {
+        if deferred && self.xmp.auto_write {
+            self.auto_write_sidecar_ids(vec![id]);
+        }
+    }
+
+    fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
+        // Only the dragged photo holds a live preview. Other photos need their sidecars
+        // now, before the catalog save clears the command's ops.
+        if let Some(drag) = &mut self.interaction {
+            let before = ids.len();
+            ids.retain(|id| *id != drag.photo);
+            drag.deferred_sidecar |= ids.len() != before;
+        }
         if ids.is_empty() {
             return;
         }
@@ -1594,6 +1609,11 @@ impl Session {
         }
         let mut ready = Vec::new();
         for id in self.unsaved_sidecars.clone() {
+            // A retry reads the current settings too. Leave a live preview
+            // queued until it has been committed or cancelled.
+            if self.interaction.as_ref().is_some_and(|drag| drag.photo == id) {
+                continue;
+            }
             match self.catalog.photo(id).filter(|p| p.copy_of.is_none()).and_then(|p| file_path(p).map(str::to_owned)) {
                 None => {
                     self.unsaved_sidecars.remove(&id);

@@ -49,17 +49,18 @@ pub use source::{
     face_edge, thumb_bucket,
 };
 
-/// Inputs to the automatic film measurement besides the preview pixels. Its border is fixed.
+/// Inputs to the automatic film measurement besides the preview pixels.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct NegativeFrame {
     crop: lightcraft_develop::Crop,
     orientation: lightcraft_geom::Orientation,
     neutral: bool,
+    border: f64,
 }
 
 impl From<&DevelopSettings> for NegativeFrame {
     fn from(d: &DevelopSettings) -> Self {
-        Self { crop: d.crop, orientation: d.orientation, neutral: d.negative.measure_neutral }
+        Self { crop: d.crop, orientation: d.orientation, neutral: d.negative.measure_neutral, border: d.negative.measure_border }
     }
 }
 

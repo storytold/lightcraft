@@ -235,7 +235,8 @@ fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engin
     }
 }
 
-/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
+/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high,
+/// orientation?: "standard" | "redRight", space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
 /// turns the vectorscope on or off under the histogram (on, it comes to the front) and sets how it draws. With no
 /// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. `space` is the
 /// colour space the scopes measure in (the waveform and the pixel readout too: one setting shared by all). The
@@ -244,6 +245,11 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     const COMMAND: &str = "view.vectorscope";
     let mut set = app.ui.vectorscope;
     let mut changed = false;
+    if let Some(orientation) = p.get("orientation").filter(|v| !v.is_null()) {
+        set.orientation =
+            serde_json::from_value(orientation.clone()).map_err(|_| format!("{COMMAND}: `orientation` must be standard or redRight"))?;
+        changed = true;
+    }
     for (key, field) in [
         ("skinTones", &mut set.skin_tones),
         ("rings", &mut set.rings),
@@ -433,6 +439,17 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     // the app's own context: a toast's time comes from its clock (a fresh context's clock is at 0,
     // and a toast set by it was long over by the app's clock: it never showed)
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    if matches!(
+        id,
+        "develop.focusNextControl"
+            | "develop.focusPreviousControl"
+            | "develop.nudgeFocused"
+            | "develop.decreaseFocused"
+            | "develop.increaseFocusedLarge"
+            | "develop.decreaseFocusedLarge"
+    ) {
+        return Some(crate::panels::edit::slider_command(app, &ctx, id, p));
+    }
     const PARTS: [fn(&mut LightcraftApp, &egui::Context, &str, &Value) -> Option<Result<Value, String>>; 12] = [
         ui_commands_1,
         ui_commands_2,
@@ -525,10 +542,7 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 }
             }
         }
-        "view.secondWindow" => {
-            app.ui.second_window = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.second_window);
-            Ok(json!({"show": app.ui.second_window}))
-        }
+        "view.secondWindow" => bool_param(id, p, "show").and_then(|show| crate::panels::second::configure(app, p, show)),
         "view.photoCounts" => {
             app.ui.show_counts = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_counts);
             Ok(json!({"show": app.ui.show_counts}))
@@ -817,6 +831,14 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"reference": id}))
         }
         "compare.swap" => crate::panels::compare::swap(app),
+        "compare.topBottom" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.compare_top_bottom);
+            if app.ui.compare_top_bottom != on {
+                app.ui.compare_top_bottom = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Compare Top and Bottom" } else { "Compare Side by Side" }));
+            }
+            json!({"on": on})
+        }),
         "compare.set" => {
             let Some(id) = p.get("id").and_then(Value::as_u64) else { return Some(Err("compare.set needs `id`".into())) };
             crate::panels::compare::set_photo(app, lightcraft_catalog::PhotoId(id), p.get("side").and_then(Value::as_str))
@@ -1190,6 +1212,14 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.show_clipping = !app.ui.show_clipping;
             Ok(Value::Null)
         }
+        "view.compositionGrid" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.composition_grid);
+            if on != app.ui.composition_grid {
+                app.ui.composition_grid = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Composition Grid On" } else { "Composition Grid Off" }));
+            }
+            json!({"on": on})
+        }),
         "view.visualizeHdr" => {
             // {on?}; no params toggles. Shown on photos edited in HDR (see `develop.hdr`).
             app.ui.hdr_visualize = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.hdr_visualize);
@@ -1222,6 +1252,16 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
+        "view.maskEffects" => bool_param(id, p, "show").and_then(|show| {
+            let photo = app.mask_preview_photo().ok_or("view.maskEffects needs a photo with masks in the Masking panel")?;
+            let hidden = app.mask_effects_hidden();
+            let show = show.unwrap_or(hidden);
+            if show == hidden {
+                app.ui.masks_hidden = (!show).then(|| (photo.id, photo.develop.clone()));
+                app.toast(ctx, crate::i18n::tr(if show { "Mask adjustments shown" } else { "Mask adjustments hidden for preview" }));
+            }
+            Ok(json!({"show": show}))
+        }),
         "view.maskOverlay" => {
             // O shows or hides what is on screen now: an overlay that showed by itself (a mask
             // without settings yet) is hidden for that mask
@@ -1402,6 +1442,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
             json!({"soloSections": app.ui.single_panel})
         }),
+        "view.syncMode" => crate::sync::set_mode(app, p),
         "view.filterBar" => {
             app.ui.filter_bar = !app.ui.filter_bar;
             if app.ui.filter_bar && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {

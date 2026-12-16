@@ -159,11 +159,38 @@ fn different_adjustments_stay_separate_lines() {
 /// The list is capped with "+N more" however many distinct warnings there are (#3050).
 #[test]
 fn the_toast_is_capped() {
-    let (_, dir, text) = import("cap", &["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8"]);
+    let (h, dir, text) = import("cap", &["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8"]);
     assert!(text.contains("Import warnings (8):"), "{text}");
     assert!(text.contains("+2 more"), "8 groups in 6 lines and a count: {text}");
     assert!(!text.contains("F7") && !text.contains("F8"), "the overflow is not listed: {text}");
     let _ = std::fs::remove_dir_all(&dir);
+    check_summary(&h, "+2 more");
+}
+
+fn check_summary(h: &Headless, summary: &str) {
+    let canvas = h.app.canvas_rect.expect("photo canvas");
+    let toast = crate::control::widget_rect(&h.app, "toast").expect("warning toast");
+    let last = h.view.painted_shapes().into_iter().find_map(|shape| {
+        let egui::epaint::Shape::Text(t) = shape else { return None };
+        let row = t.galley.rows.iter().find(|row| row.text().contains(summary))?;
+        Some(row.rect().translate(t.pos.to_vec2()))
+    });
+    assert!(canvas.contains_rect(last.expect("the overflow count is painted")), "the last line stays on the canvas");
+    assert!(canvas.contains_rect(toast), "the dismiss target stays on the canvas");
+    assert!(toast.contains_rect(crate::control::widget_rect(&h.app, "toast:close").expect("Close")));
+}
+
+#[test]
+fn a_warning_taller_than_the_canvas_keeps_its_summary_and_announces_the_full_text() {
+    let mut h = detail();
+    h.view.ctx.enable_accesskit();
+    let text = format!("Import warnings\n{}\n+1 more", "Unmapped adjustments ".repeat(600));
+    h.app.toast_for(&h.view.ctx, &text, HELD_SECONDS);
+    h.step();
+    h.step();
+    check_summary(&h, "+1 more");
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    assert!(tree.nodes.iter().any(|(_, n)| n.value() == Some(text.as_str()) && n.live() == Some(egui::accesskit::Live::Polite)));
 }
 
 /// The same camera profile on several photos is one counted line naming the profile (#3050).
