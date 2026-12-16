@@ -1368,3 +1368,19 @@ fn a_library_before_chosen_lens_profiles_is_upgraded() {
         assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
     }
 }
+
+/// Given a library left at an older format because its upgrade could not be written, when a source fact is appended, then
+/// it is refused below format 18 (an older build would drop it) and accepted at 18 (which records and replays it).
+#[test]
+fn source_facts_are_refused_only_below_format_18() {
+    for (version, accepted) in [(17, false), (18, true)] {
+        let (catalog, _, _) = legacy_parts();
+        let id = catalog.photos().next().unwrap().id;
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &catalog, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+        let fact = Op::SetSourceWb { id, wb: None, relative: None };
+        assert_eq!(journal.append(&[fact]).is_ok(), accepted, "left at format {version}");
+    }
+}
