@@ -419,7 +419,8 @@ pub(crate) fn footer_button_responses(ui: &mut egui::Ui, salt: impl egui::AsIdSa
 }
 
 /// The footer of the generic dialog: Cancel and the confirm, the confirm on the right with Cancel to its left (macOS
-/// and GNOME's order), filled with the accent when it is the dialog's primary action.
+/// and GNOME's order), filled with the accent when it is the dialog's primary action. A rendered single-photo Export
+/// dialog puts Copy Active Photo before them.
 struct Footer {
     buttons: Vec<FooterSpec>,
     copy: Option<usize>,
@@ -429,7 +430,8 @@ struct Footer {
 }
 
 impl Footer {
-    /// Cancel (none in a dialog that only shows something) and the confirm (none when it has no label).
+    /// Copy Active Photo (only in a rendered single-photo Export dialog), Cancel (none in a dialog that only shows
+    /// something) and the confirm (none when it has no label).
     fn of(app: &LightcraftApp, dlg: &Dialog) -> Footer {
         let informational = is_informational(dlg);
         let sam = SamState::of(app);
@@ -552,6 +554,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // before the dialog: drawing it closes a dropdown the key or click lands outside of
     let popup_was_open = egui::Popup::is_any_open(&ctx) || popup_open(&ctx);
     let mut footer = Footer::of(app, &dlg);
+    let copying = crate::export_task::is_copying(app);
     let (informational, ok_at) = (footer.informational, footer.ok);
     // The backdrop dims the window under the dialog. Like a macOS sheet, the dialog leaves the integrated title bar
     // lit: the window buttons the OS draws over it do not dim. It is an area below the dialog's layer.
@@ -591,7 +594,9 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             }
             let (at, responses) = footer_button_responses(ui, salt, buttons);
             if let Some(button) = copy.and_then(|i| responses.get(i)) {
-                button.clone().on_hover_text(crate::i18n::tr("Uses size, sharpening and watermark. Copies 8-bit sRGB pixels without file metadata."));
+                let note = crate::i18n::tr("Uses size, sharpening and watermark. Copies 8-bit sRGB pixels without file metadata.");
+                let why = if copying { "A photo is already being copied." } else { "Select a photo to copy." };
+                button.clone().on_hover_text(note).on_disabled_hover_text(crate::i18n::tr(why));
             }
             if at.is_some() {
                 picked.set(at);

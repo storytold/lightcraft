@@ -381,24 +381,26 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 impl PreparedExport {
     /// The finished pixels for a desktop clipboard. No encoded file, sidecar or metadata
     /// leaves the renderer. Run on a worker under the same memory limit as a file export.
-    pub fn clipboard_image(self) -> Result<super::Rgba8, String> {
+    /// `None` when `cancel` was set before the render began, including while waiting for the
+    /// memory limit; a render that has begun is finished.
+    pub fn clipboard_image(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
         let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
         let RenderWork { job, opts, .. } = *work;
         if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
             return Err("the clipboard needs an 8-bit sRGB photo".into());
         }
-        let _held = crate::memory::export_gate().acquire(self.weight);
+        let Some(_held) = crate::memory::export_gate().acquire_unless(self.weight, cancel) else { return Ok(None) };
         crate::guard::catch("preparing a photo for the clipboard", || {
             let logo = opts
                 .watermark
                 .as_ref()
                 .map(|wm| wm.image.trim())
                 .filter(|path| !path.is_empty())
-                .map(|path| super::watermark_logo(path).ok_or("the graphic watermark could not be opened"))
+                .map(super::watermark::watermark_logo_checked)
                 .transpose()?;
             let mut image = job.run().rendered?.image;
             super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
-            Ok(image)
+            Ok(Some(image))
         })?
     }
 

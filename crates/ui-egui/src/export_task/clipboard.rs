@@ -12,11 +12,16 @@ use crate::LightcraftApp;
 const LABEL: &str = "Copying photo to clipboard";
 
 pub(crate) fn can_copy_photo(app: &LightcraftApp) -> bool {
-    !cfg!(target_arch = "wasm32") && app.session.active().is_some() && !app.tasks.is_running(LABEL)
+    !cfg!(target_arch = "wasm32") && app.session.active().is_some() && !is_copying(app)
 }
 
-/// The dialog and the command accept the same pixel options. Export validation
-/// rejects rights that would do nothing with file metadata turned off.
+/// Is a photo on its way to the clipboard? One copy runs at a time.
+pub(crate) fn is_copying(app: &LightcraftApp) -> bool {
+    app.tasks.is_running(LABEL)
+}
+
+/// The dialog and the command accept the same pixel options. Rights are file
+/// metadata, which the clipboard never receives, so they are not accepted.
 pub(crate) fn clipboard_option(key: &str) -> bool {
     matches!(
         key,
@@ -32,17 +37,17 @@ pub(crate) fn clipboard_option(key: &str) -> bool {
             | "sharpen"
             | "sharpenAmount"
             | "watermark"
-            | "rights"
     )
 }
 
 fn options(p: &Value) -> Result<ExportOptions, String> {
     let mut params = if p.is_null() { json!({}) } else { p.clone() };
     let fields = params.as_object_mut().ok_or("app.copyPhoto params must be an object")?;
+    // A null means "not given", as in the export validator.
+    fields.retain(|_, v| !v.is_null());
     if let Some(key) = fields.keys().find(|key| !clipboard_option(key)) {
         return Err(format!("app.copyPhoto does not accept `{key}`"));
     }
-    fields.retain(|_, v| !v.is_null());
     // Let the export parser apply dontEnlarge to the default too. An explicit
     // zero still requests full size.
     if !ExportOptions::has_size_param(&params) {
@@ -83,29 +88,31 @@ pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, St
         "export",
         cancel.clone(),
         move |_| {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            Some(item.clipboard_image().map(|img| {
-                let pixels = img.data.into_iter().map(|[r, g, b, a]| egui::Color32::from_rgba_unmultiplied(r, g, b, a)).collect();
-                egui::ColorImage::new([img.width, img.height], pixels)
-            }))
+            // None: cancelled before the render began.
+            item.clipboard_image(&stop).transpose().map(|image| {
+                image.map(|img| {
+                    let pixels = img.data.into_iter().map(|[r, g, b, a]| egui::Color32::from_rgba_unmultiplied(r, g, b, a)).collect();
+                    egui::ColorImage::new([img.width, img.height], pixels)
+                })
+            })
         },
         move |app, ctx, image| {
-            let current = library == app.session.library_generation() && !cancel.load(Ordering::Relaxed);
-            match image.filter(|_| current) {
-                Some(Ok(image)) => {
+            let cancelled = cancel.load(Ordering::Relaxed);
+            let current = library == app.session.library_generation() && !cancelled;
+            match image {
+                Some(Ok(image)) if current => {
                     // The host accepts a copy request without reporting whether the OS received it.
                     ctx.copy_image(image);
                     result["status"] = json!("sent");
                     app.toast(ctx, crate::i18n::tr("Photo sent to the clipboard"));
                 }
-                Some(Err(error)) => {
+                // A render error is reported even when the library changed meanwhile.
+                Some(Err(error)) if !cancelled => {
                     result["status"] = json!("failed");
                     result["error"] = json!(error);
                     app.toast_error(ctx, crate::i18n::tr_format!("Could not copy photo: {error}", error = error));
                 }
-                None => {
+                _ => {
                     result["status"] = json!("cancelled");
                     app.toast(ctx, crate::i18n::tr("Copy cancelled"));
                 }

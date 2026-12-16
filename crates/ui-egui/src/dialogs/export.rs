@@ -11,8 +11,7 @@ pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &sup
     if !opts.format.is_rendered() {
         return;
     }
-    // Use the dialog's policy for any visible watermark credit. The clipboard
-    // never receives file metadata, destinations or naming preferences.
+    // The clipboard never receives file metadata, destinations or naming preferences.
     let pixels = ExportOptions { metadata: MetadataPolicy::None, ..opts.clone() };
     let mut params = export_dialog_params(&pixels, *full_size, resize, 0);
     if let Some(fields) = params.as_object_mut() {
