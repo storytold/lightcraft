@@ -213,8 +213,18 @@ struct Label {
 /// overlap), else the one it is near. The box whose controls show keeps them while the pointer is on one, even where
 /// it is also near another. A box the pointer is in wins over one it is only near, so a small box beside or inside a
 /// big one doesn't take the big one's controls from a pointer on the big one.
-fn hot_box(ui: &egui::Ui, boxes: &[(lightcraft_geom::Rect, Rect)], dragged: Option<usize>, pointer: Option<Pos2>, clip: Rect) -> Option<usize> {
+fn hot_box(
+    ui: &egui::Ui,
+    photo: u64,
+    boxes: &[(lightcraft_geom::Rect, Rect)],
+    dragged: Option<usize>,
+    pointer: Option<Pos2>,
+    clip: Rect,
+) -> Option<usize> {
     let key = egui::Id::unique("region-hot");
+    // (a box wholly out of view has no controls: its × would be pulled into view, where a click would remove a face
+    // the user cannot see)
+    let seen = |i: usize| boxes[i].1.intersects(clip);
     // (the × and the strip between it and the box, so a × beside the box can be reached across the gap)
     let on_controls = |i: usize, h: Pos2| {
         let rect = boxes[i].1;
@@ -229,21 +239,22 @@ fn hot_box(ui: &egui::Ui, boxes: &[(lightcraft_geom::Rect, Rect)], dragged: Opti
         Rect::from_min_max(pos2(left, button.top()), pos2(right, button.bottom())).contains(h) || handle_rects(rect).any(|r| r.contains(h))
     };
     let near = |i: usize, h: Pos2| boxes[i].1.expand(8.0).contains(h) || on_controls(i, h);
-    let smallest = |of: &dyn Fn(usize) -> bool| (0..boxes.len()).filter(|&i| of(i)).min_by(|&a, &b| boxes[a].1.area().total_cmp(&boxes[b].1.area()));
-    let shown: Option<usize> = ui.data(|d| d.get_temp(key));
+    let smallest =
+        |of: &dyn Fn(usize) -> bool| (0..boxes.len()).filter(|&i| seen(i) && of(i)).min_by(|&a, &b| boxes[a].1.area().total_cmp(&boxes[b].1.area()));
+    // the box that had the controls last frame keeps them while the pointer is on its controls, but only the same box
+    // of the same photo: a list changed since, or another photo, may have another box at that index
+    let shown: Option<(u64, usize, lightcraft_geom::Rect)> = ui.data(|d| d.get_temp(key));
+    let shown = shown.filter(|&(p, i, norm)| p == photo && i < boxes.len() && boxes[i].0 == norm).map(|(_, i, _)| i);
     let hot = dragged.or_else(|| {
         let h = pointer?;
-        shown
-            .filter(|&i| i < boxes.len() && on_controls(i, h))
-            .or_else(|| smallest(&|i| boxes[i].1.contains(h)))
-            .or_else(|| smallest(&|i| near(i, h)))
+        shown.filter(|&i| seen(i) && on_controls(i, h)).or_else(|| smallest(&|i| boxes[i].1.contains(h))).or_else(|| smallest(&|i| near(i, h)))
     });
     ui.data_mut(|d| match hot {
         Some(i) => {
-            d.insert_temp(key, i);
+            d.insert_temp(key, (photo, i, boxes[i].0));
         }
         None => {
-            d.remove_temp::<usize>(key);
+            d.remove_temp::<(u64, usize, lightcraft_geom::Rect)>(key);
         }
     });
     hot
@@ -341,7 +352,7 @@ pub(super) fn region_overlay(
         .collect();
     // the box the pointer is on, or the one being dragged: it is drawn and laid out last, so its handles, × and
     // label are on top of a box it overlaps
-    let hot = hot_box(ui, &boxes, live.map(|(i, _)| i), pointer, clip);
+    let hot = hot_box(ui, photo.id.0, &boxes, live.map(|(i, _)| i), pointer, clip);
     let (pad, caret) = (vec2(14.0, 7.0), 5.0);
     let labels = layout_labels(p, regions, &boxes, (live.is_some(), pointer), clip, (pad, caret));
     let mut edit = None;
@@ -1780,11 +1791,57 @@ mod region_drag_tests {
             [(norm, Rect::from_min_max(pos2(80.0, 80.0), pos2(240.0, 240.0))), (norm, Rect::from_min_max(pos2(150.0, 150.0), pos2(166.0, 166.0)))];
         let mut hot = Vec::new();
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
-            hot.push(hot_box(ui, &boxes, None, Some(pos2(145.0, 158.0)), clip));
-            hot.push(hot_box(ui, &boxes, None, Some(pos2(158.0, 158.0)), clip));
+            hot.push(hot_box(ui, 1, &boxes, None, Some(pos2(145.0, 158.0)), clip));
+            hot.push(hot_box(ui, 1, &boxes, None, Some(pos2(158.0, 158.0)), clip));
         });
         output.textures_delta.clear();
         assert_eq!(hot, [Some(0), Some(1)]);
+    }
+
+    /// A box wholly out of view gets no controls, even with the pointer where its × would be pulled into view; a box
+    /// partly in view keeps them there.
+    #[test]
+    fn a_face_box_out_of_view_has_no_controls() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let norm = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.1, y1: 0.1 };
+        for (b, in_view) in [
+            (Rect::from_min_max(pos2(450.0, 100.0), pos2(520.0, 170.0)), false),
+            (Rect::from_min_max(pos2(100.0, -200.0), pos2(170.0, -130.0)), false),
+            (Rect::from_min_max(pos2(380.0, 100.0), pos2(450.0, 170.0)), true),
+        ] {
+            let x = remove_button(b, clip).center();
+            let ctx = egui::Context::default();
+            let mut hot = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                hot = hot_box(ui, 1, &[(norm, b)], None, Some(x), clip);
+            });
+            output.textures_delta.clear();
+            assert_eq!(hot.is_some(), in_view, "{b:?}, pointer on its × at {x:?}");
+        }
+    }
+
+    /// The box that had the controls keeps them while the pointer goes onto its handle inside a smaller box, but not
+    /// once another photo, or another box at its index, is shown.
+    #[test]
+    fn a_face_box_keeps_its_controls_only_while_it_is_the_same_box() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let big = Rect::from_min_max(pos2(80.0, 80.0), pos2(240.0, 240.0));
+        // (around the big box's top-middle handle)
+        let small = Rect::from_min_max(pos2(150.0, 70.0), pos2(170.0, 90.0));
+        let at = |x0: f64| lightcraft_geom::Rect { x0, y0: 0.0, x1: x0 + 0.1, y1: 0.1 };
+        let first = [(at(0.2), big), (at(0.4), small)];
+        for (photo, moved, keeps) in [(1, false, true), (2, false, false), (1, true, false)] {
+            let next = if moved { [(at(0.3), big), (at(0.4), small)] } else { first };
+            let ctx = egui::Context::default();
+            let mut hot = Vec::new();
+            for (photo, boxes, pointer) in [(1, first, pos2(100.0, 200.0)), (photo, next, pos2(160.0, 80.0))] {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                    hot.push(hot_box(ui, photo, &boxes, None, Some(pointer), clip));
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(hot, [Some(0), Some(if keeps { 0 } else { 1 })], "photo {photo}, moved {moved}");
+        }
     }
 
     /// A small box inside a bigger one keeps its controls while the pointer crosses the gap between it and its ×.
@@ -1805,7 +1862,7 @@ mod region_drag_tests {
                     loop {
                         let pointer = at;
                         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
-                            last = hot_box(ui, &boxes, None, Some(pointer), clip);
+                            last = hot_box(ui, 1, &boxes, None, Some(pointer), clip);
                         });
                         output.textures_delta.clear();
                         assert_eq!(last, Some(small_i), "size {size}, step {step}, pointer {pointer:?}");
