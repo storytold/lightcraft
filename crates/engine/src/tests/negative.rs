@@ -1808,6 +1808,23 @@ fn one_photo_in_photos_keeps_the_single_photo_result() {
     assert!(s.execute("develop.negative", &json!({"photos": "all"})).is_err());
 }
 
+/// A named list of one photo converts that photo only: Auto Sync does not carry its measurement to the other
+/// selected photos, which keep their own.
+#[test]
+fn a_list_of_one_photo_does_not_sync_its_measurement_to_the_selection() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let own = measured(&s, ids[1]);
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    let r = s.execute("develop.negative", &json!({"photos": [ids[0]]})).unwrap();
+    assert!(r.get("photos").is_none() && r["enabled"] == true, "{r}");
+    assert!(negative_of(&s, ids[0]).enabled && negative_of(&s, ids[0]).measured.is_some());
+    assert_eq!(measured(&s, ids[1]), own, "the other photo keeps its measurement");
+    assert_ne!(measured(&s, ids[0]), own, "the scans measure differently");
+}
+
 /// A frame converted and then given a conversion with `exposure` from frame `from`, copied as `groups`.
 fn copy_from(s: &mut Session, from: u64, groups: serde_json::Value) {
     s.execute("library.select", &json!({"ids": [from], "active": from})).unwrap();
