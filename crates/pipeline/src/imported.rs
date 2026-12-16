@@ -161,18 +161,20 @@ pub fn camera_matches<'a>(want: &str, camera: impl Into<PhotoCamera<'a>>) -> boo
     if want.is_empty() || camera.is_empty() {
         return true;
     }
-    // (a catalog name without the maker matches a restriction with it only when it names more than a bare
-    // model number: "Synthetic S1" is "Testmaker Synthetic S1", "S1" isn't)
-    if camera == want || (camera.contains(' ') && want.ends_with(&format!(" {camera}"))) {
+    if camera == want {
         return true;
     }
     if make.is_empty() {
-        // the maker not recorded: never guessed (it may be several words), so the restriction is the end of the name
-        return camera.ends_with(&format!(" {want}"));
+        // the maker not recorded: never guessed (it may be several words), so the restriction is the end of the name,
+        // or the name the end of the restriction (a catalog name without the maker matches a restriction with it only
+        // when it names more than a bare model number: "Synthetic S1" is "Testmaker Synthetic S1", "S1" isn't)
+        return camera.ends_with(&format!(" {want}")) || (camera.contains(' ') && want.ends_with(&format!(" {camera}")));
     }
-    // the photo's model: its camera without the recorded maker (all of it when the name doesn't start with it)
+    // the maker recorded: the restriction is the photo's model, or its maker and model, exactly (a camera name that
+    // ends a restriction is not that camera when the restriction names another maker before it: "Othermaker Testmaker
+    // Mini S1" is not the "Testmaker Mini S1")
     let model = camera.strip_prefix(&make).and_then(|m| m.strip_prefix(' ')).unwrap_or(&camera);
-    model == want
+    model == want || format!("{make} {model}") == want
 }
 
 /// A session's imported profiles by id: what a render can resolve a profile id to. Cloning it is a
@@ -471,6 +473,14 @@ mod tests {
         assert!(!camera_matches("One IQ4", PhotoCamera::new("Phase One", "Phase One IQ4")));
         assert!(camera_matches("Testmaker Synthetic S1", "Synthetic S1"), "a restriction naming the maker, a catalog without it");
         assert!(camera_matches("S1", PhotoCamera::new("", "")), "a camera not recorded");
+        // the maker recorded: a restriction naming another maker before the photo's camera name is another camera
+        assert!(!camera_matches("Othermaker Testmaker Mini S1", mini));
+        assert!(!camera_matches("Acme Imaging X1", PhotoCamera::new("Imaging", "Imaging X1")));
+        assert!(camera_matches("Imaging X1", PhotoCamera::new("Imaging", "Imaging X1")));
+        assert!(camera_matches("X1", PhotoCamera::new("Imaging", "Imaging X1")));
+        assert!(camera_matches("Testmaker Synthetic S1", PhotoCamera::new("Testmaker", "Synthetic S1")), "a catalog name without the maker");
+        assert!(camera_matches("Synthetic S1", PhotoCamera::new("Testmaker", "Synthetic S1")));
+        assert!(camera_matches("Acme Imaging X1", "Imaging X1"), "the maker not recorded: the end of the restriction");
         // the catalogue's snapshot for a photo goes by the same rule
         let id = "lut:test-model-exact";
         let mut c = ImportedProfiles::default();
