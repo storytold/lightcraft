@@ -119,6 +119,24 @@ fn albums_and_folders() {
 }
 
 #[test]
+fn sorting_by_flag_groups_picks_and_rejects_and_follows_an_updated_flag() {
+    let mut c = Catalog::new();
+    let date = "2026-03-05T12:00:00";
+    let plain = photo(&mut c, "IMG_3.jpg", date);
+    let reject = photo(&mut c, "IMG_5.jpg", date);
+    let pick = photo(&mut c, "IMG_2.jpg", date);
+    let later = photo(&mut c, "IMG_10.jpg", date);
+    c.apply(Op::SetFlag { id: reject, flag: Flag::Reject }).unwrap();
+    c.apply(Op::SetFlag { id: pick, flag: Flag::Pick }).unwrap();
+    let mut sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    assert_eq!(c.query(&Filter::default(), &sort), [pick, later, plain, reject]);
+    sort.ascending = true;
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, later, pick]);
+    c.apply(Op::SetFlag { id: later, flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, pick, later]);
+}
+
+#[test]
 fn filter_search_sort() {
     let mut c = Catalog::new();
     let a = photo(&mut c, "beach.jpg", "2026-05-01T10:00:00");
