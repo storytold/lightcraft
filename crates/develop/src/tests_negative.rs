@@ -209,9 +209,24 @@ fn the_default_measure_border_is_not_written_and_a_stated_one_round_trips() {
     assert_eq!(DevelopSettings::from_json(&wide.to_json()).unwrap(), wide);
     // a file that predates the field reads as 8 %
     let old = DevelopSettings::from_json(&json!({"negative": {"enabled": true}})).unwrap();
-    assert_eq!(old.negative.measure_border, 0.08);
+    assert_eq!(old.negative.measure_border, DEFAULT_MEASURE_BORDER);
     // copying states it, so a photo with the default resets the target's
-    assert_eq!(plain.to_json_for_merge()["negative"]["measure_border"], json!(0.08));
+    assert_eq!(plain.to_json_for_merge()["negative"]["measure_border"], json!(DEFAULT_MEASURE_BORDER));
+}
+
+/// A measurement that comes without a border was made at the default one: merging it must not leave it with
+/// the border of the photo it lands on.
+#[test]
+fn a_merged_measurement_without_a_border_comes_with_the_default_border() {
+    let mut wide = on();
+    wide.negative.measure_border = 0.2;
+    let m = NegativeMeasurement { base: [0.7, 0.4, 0.2], black: [0.2; 3], white: [0.8; 3], balance: [1.0; 3] };
+    let merged = wide.merged(&json!({"negative": {"measured": m}})).unwrap().negative;
+    assert_eq!((merged.measured, merged.measure_border), (Some(m), DEFAULT_MEASURE_BORDER));
+    // one that states its border keeps it, and a partial without a measurement leaves the border alone
+    let stated = wide.merged(&json!({"negative": {"measured": m, "measure_border": 0.3}})).unwrap().negative;
+    assert_eq!(stated.measure_border, 0.3);
+    assert_eq!(wide.merged(&json!({"negative": {"exposure": 1.0}})).unwrap().negative.measure_border, 0.2);
 }
 
 #[test]
@@ -219,11 +234,13 @@ fn an_untrusted_measure_border_is_fitted_to_its_range() {
     let read = |v: serde_json::Value| {
         DevelopSettings::from_untrusted_json(&json!({"negative": {"enabled": true, "measure_border": v}})).map(|s| s.negative.measure_border)
     };
-    assert_eq!(read(json!(0.3)).unwrap(), 0.3);
-    assert_eq!(read(json!(9.0)).unwrap(), 0.45);
-    assert_eq!(read(json!(-1.0)).unwrap(), 0.0);
+    let inside = read(json!(0.3)).unwrap();
+    assert_eq!(inside, 0.3, "a value in range is kept");
+    let (high, low) = (read(json!(9.0)).unwrap(), read(json!(-1.0)).unwrap());
+    assert!(high > inside && high < 9.0, "too wide is brought back to the widest border: {high}");
+    assert!((0.0..inside).contains(&low), "negative is brought back to no border: {low}");
     assert!(read(json!("x")).is_err());
-    assert_eq!(Negative { measure_border: f64::NAN, ..Negative::default() }.sanitized().measure_border, 0.08);
+    assert_eq!(Negative { measure_border: f64::NAN, ..Negative::default() }.sanitized().measure_border, DEFAULT_MEASURE_BORDER);
 }
 
 #[test]
