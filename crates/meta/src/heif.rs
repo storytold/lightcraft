@@ -55,7 +55,7 @@ fn exif_has_location(tiff: &[u8]) -> bool {
 /// The packet's whole location inventory (IPTC `LocationShown` / `LocationCreated`, GPS
 /// properties), not only the fields projected into [`crate::Metadata`]. A packet whose property
 /// list was cut short can't prove it has none.
-fn xmp_has_location(packet: &str) -> bool {
+pub(crate) fn xmp_has_location(packet: &str) -> bool {
     let Ok(xmp) = crate::xmp::parse_xmp_with(packet, &[]) else { return true };
     xmp.properties_truncated || xmp.has_location_metadata() || crate::parse_xmp(packet).map_or(true, |x| crate::has_location(&x.metadata))
 }
