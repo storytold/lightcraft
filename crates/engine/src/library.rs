@@ -332,8 +332,8 @@ impl Library {
     }
 }
 
-/// [`PrefsFile`]'s `prep`, read leniently (see there).
-fn lenient_prep<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::prep::PrepSettings>, D::Error> {
+/// Optional preparation settings, read leniently (see [`PrefsFile`]).
+fn lenient_prep<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> std::result::Result<Option<T>, D::Error> {
     use serde::Deserialize;
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(value).ok())
@@ -410,6 +410,9 @@ struct PrefsFile {
     /// `PrepState::prepared`). Read leniently, like `prep`.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_prepared")]
     prepared_previews: Vec<crate::prep::Prepared>,
+    /// The largest finished preview size, including builds of individual selections.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
+    retained_preview_edge: Option<usize>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -942,6 +945,7 @@ impl Session {
     }
 
     fn save_before_switch(&mut self) -> Result<()> {
+        self.finish_preview_budget();
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
         if !self.pending_log.is_empty()
             && let Err(e) = self.persist()
@@ -1073,6 +1077,8 @@ impl Session {
         self.cache_mb = prefs.cache_mb;
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
         self.prep.prepared = prefs.prepared_previews;
+        self.prep.retained_edge = prefs.retained_preview_edge.filter(|edge| (256..=8192).contains(edge));
+        self.prep.building_edge = None;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
@@ -1287,6 +1293,7 @@ impl Session {
     /// Called after every top-level command; cheap when nothing changed. Fails (with
     /// [`EngineError::NotSaved`]) only when the queued ops couldn't be written; they stay queued.
     pub fn persist(&mut self) -> Result<()> {
+        self.finish_preview_budget();
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
@@ -1655,6 +1662,7 @@ impl Session {
             cache_mb: self.cache_mb,
             prep: self.prep.library,
             prepared_previews: self.prep.prepared.clone(),
+            retained_preview_edge: self.prep.retained_edge,
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
@@ -1721,9 +1729,40 @@ impl Session {
     /// Make room for the previews being prepared and those a previous build left on disk.
     /// In particular the grid can write thumbnails before the loupe first reports its size.
     pub fn automatic_cache_bytes(&self) -> u64 {
-        let build = self.preview_build.as_ref().and_then(|b| b.cache_edge).filter(|(generation, _)| *generation == self.library_generation());
-        let edge = self.prep.prepared.iter().map(|p| p.edge).chain(build.map(|(_, edge)| edge)).fold(self.loupe_edge, usize::max);
+        let edge =
+            self.prep.prepared.iter().map(|p| p.edge).chain(self.prep.retained_edge).chain(self.prep.building_edge).fold(self.loupe_edge, usize::max);
         crate::media::disk_cache_bytes_for_edge(self.catalog.len(), crate::cmd::previews::preview_step(edge))
+    }
+
+    /// Keep a successful build's space even when a queued build replaces its status before
+    /// the next frame. Release a failed or cancelled build's reservation. Like prepared
+    /// views, a cache hint that couldn't be saved mustn't leave unsaved edits behind.
+    pub(crate) fn finish_preview_budget(&mut self) {
+        use std::sync::atomic::Ordering;
+        let Some(edge) = self.prep.building_edge else { return };
+        let Some(build) = self.preview_build.as_ref().filter(|b| b.finished.load(Ordering::Acquire)) else { return };
+        self.prep.building_edge = None;
+        if edge > self.prep.retained_edge.unwrap_or(crate::cmd::previews::STANDARD_EDGE)
+            && !build.cancel.load(Ordering::Relaxed)
+            && build.failed.load(Ordering::Relaxed) == 0
+            && build.error().is_none()
+        {
+            let previous = self.prep.retained_edge.replace(edge);
+            if self.library.as_ref().is_some_and(|l| l.on_disk)
+                && let Err(e) = self.save_prefs_or_undo(|s| s.prep.retained_edge = previous)
+            {
+                log::warn!("preview cache: {e}");
+            }
+        }
+        self.fit_disk_cache();
+    }
+
+    /// Keep the enforced limit in step with Settings even with background preparation off.
+    pub fn note_loupe_edge(&mut self, edge: usize) {
+        let previous = std::mem::replace(&mut self.loupe_edge, edge);
+        if self.cache_mb == 0 && crate::cmd::previews::preview_step(previous) != crate::cmd::previews::preview_step(edge) {
+            self.fit_disk_cache();
+        }
     }
 
     /// The preview cache budget in bytes. An explicit size always wins.

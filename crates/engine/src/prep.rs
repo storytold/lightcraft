@@ -246,6 +246,11 @@ pub struct PrepState {
     /// most [`MAX_PREPARED`]; kept in the library's `prefs.json`, so opening the library again
     /// doesn't go over its photos.
     pub prepared: Vec<Prepared>,
+    /// Largest standard size left by a completed build. A menu or CLI build doesn't
+    /// mark a whole view prepared, but its files need room after the next launch too.
+    pub(crate) retained_edge: Option<usize>,
+    /// Temporary space for the current build, cleared on a library switch.
+    pub(crate) building_edge: Option<usize>,
     /// What the running build records if it ends cleanly, with the library it was started in:
     /// (library generation, what it prepares).
     pending: Option<(u64, Prepared)>,
@@ -536,10 +541,25 @@ impl Session {
         self.prep.settings()
     }
 
+    /// The files these sizes describe have gone. A worker finishing after the clear
+    /// mustn't restore either a prepared view or its reservation.
+    pub(crate) fn forget_preview_sizes(&mut self) -> crate::Result<()> {
+        self.prep.pending = None;
+        self.prep.building_edge = None;
+        let changed = self.prep.retained_edge.take().is_some() || !self.prep.prepared.is_empty();
+        self.prep.prepared.clear();
+        self.fit_disk_cache();
+        if changed {
+            self.save_prefs()?;
+        }
+        Ok(())
+    }
+
     /// Advance the background preparation (cheap; call every frame). `mode`: what the user is doing;
     /// `at`: the photo in the loupe (`None` in the grid), `backward`: stepping back.
     pub fn prep_tick(&mut self, mode: Mode, at: Option<PhotoId>, backward: bool) {
         self.follow_library();
+        self.finish_preview_budget();
         // the ✕ of the row the plan holds: its photos are not planned any further, nor that view again
         if self.prep.plan.as_ref().is_some_and(|p| p.plan.cancelled()) {
             self.decline_plan();

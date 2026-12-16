@@ -147,29 +147,83 @@ fn the_disk_cache_default_grows_with_the_library() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// #5905: the first grid thumbnail written on reopening must not trim a 4K build to the small-screen budget.
-#[test]
-fn the_automatic_cache_keeps_room_for_prepared_views_before_the_loupe_opens() {
+fn large_library(tag: &str) -> (Session, PathBuf, PhotoId) {
     use lightcraft_catalog::{Op, Photo, Source};
-    let (mut s, root, ids) = library("diskroom-large", 1);
+    let (mut s, root, ids) = library(tag, 1);
     for i in 2..=1600 {
         let photo = Photo::new(PhotoId(i), Source::Demo { scene: 0 }, &format!("{i}.jpg"), "JPEG", 6000, 4000, "");
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
     }
+    s.close_library().unwrap();
+    drop(s);
+    (reopen(&root), root, ids[0])
+}
+
+/// #5905: the first grid thumbnail written on reopening must not trim a 4K build to the small-screen budget.
+#[test]
+fn the_automatic_cache_keeps_room_for_prepared_views_before_the_loupe_opens() {
+    let (mut s, root, _) = large_library("diskroom-large");
     let small = s.cache_bytes();
-    s.loupe_edge = 3840;
+    s.note_loupe_edge(3840);
     let large = s.cache_bytes();
     assert!(large > 2 * small, "room for the larger JPEGs as well as thumbnails");
-    s.loupe_edge = 0;
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "ordinary browsing without a build");
+    s.set_cache_mb(512).unwrap();
+    s.note_loupe_edge(0);
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), 512 << 20, "a resized loupe respects the manual limit");
+    s.set_cache_mb(0).unwrap();
     s.prep.remember(crate::prep::Prepared { view: 1, edge: 3840 });
     assert_eq!(s.cache_bytes(), large, "the saved size protects the previews at startup");
-    s.prep.prepared.clear();
-    let build = json!({"edge": 3840, "ids": [ids[0].0], "wait": true});
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A menu or CLI build has no background-prepared view, and its status can be replaced at any time.
+#[test]
+fn an_explicit_build_keeps_its_cache_space_after_a_no_op_and_restart() {
+    let (mut s, root, id) = large_library("diskroom-explicit");
+    let small = s.cache_bytes();
+    let build = json!({"edge": 3840, "ids": [id.0], "wait": true});
     let r = s.execute("library.buildPreviews", &build).unwrap();
     assert_eq!(r["failed"], 0, "{r}");
-    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "an explicit build size before opening the loupe");
+    let large = s.media.rendered.disk().unwrap().budget();
+    assert!(large > small, "an explicit build size before opening the loupe");
+    s.execute("library.buildPreviews", &json!({"ids": [], "edge": 8192, "wait": true})).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "an empty build should leave the files alone");
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "room before the first new thumbnail");
     s.set_cache_mb(512).unwrap();
     assert_eq!(s.cache_bytes(), 512 << 20, "an explicit limit still wins");
+    s.set_cache_mb(0).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large);
+    s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), small, "the discarded previews no longer need space");
+    drop(s);
+    let s = reopen(&root);
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), small);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_finished_async_preview_build_keeps_space_only_in_its_library() {
+    let (mut s, root, id) = large_library("diskroom-async");
+    let small = s.cache_bytes();
+    s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id.0]})).unwrap();
+    let b = s.preview_build.clone().unwrap();
+    assert!(wait_finished(&b));
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    let large = s.cache_bytes();
+    assert!(large > small);
+    s.open_library(root.join("other"), false).unwrap();
+    assert_eq!(s.cache_bytes(), crate::media::DISK_CACHE_BYTES, "another library has its own budget");
+    s.open_library(root.join("lib"), false).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large);
+    std::fs::remove_file(root.join("shoot/p00.png")).unwrap();
+    let r = s.execute("library.buildPreviews", &json!({"edge": 8192, "ids": [id.0], "force": true, "wait": true})).unwrap();
+    assert_eq!(r["failed"], 1, "{r}");
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "a failed rebuild releases its extra reservation");
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -20,9 +20,6 @@ pub const STANDARD_EDGE: usize = 2048;
 #[derive(Debug, Default)]
 pub struct PreviewBuild {
     pub total: usize,
-    /// Library generation and standard preview size of this build. A menu or CLI build can
-    /// request a larger size before the loupe has opened, or keep running through a resize.
-    pub cache_edge: Option<(u64, usize)>,
     pub done: AtomicUsize,
     pub failed: AtomicUsize,
     /// Shared with the build's row in the activity stack (its ✕ sets it).
@@ -249,13 +246,16 @@ impl Drop for Running {
 /// Make `state` the session's current build. A build that ended and was not announced yet ([`PreviewBuild::reported`])
 /// is kept for the frontend to announce ([`Session::take_unreported_builds`]), so that starting the next one right
 /// after it (as a build waiting in line does) does not lose its result, its failed count or its error.
-fn set_current(s: &mut Session, state: Arc<PreviewBuild>) {
+fn set_current(s: &mut Session, state: Arc<PreviewBuild>, edge: Option<usize>) -> Option<usize> {
+    s.finish_preview_budget();
+    let previous = std::mem::replace(&mut s.prep.building_edge, edge.filter(|_| state.total > 0));
     if let Some(old) = s.preview_build.replace(state)
         && old.finished.load(Ordering::Relaxed)
         && !old.reported.load(Ordering::Relaxed)
     {
         s.keep_unreported_build(old);
     }
+    previous
 }
 
 /// What a build of `ids` was asked, as it runs later (from the line): the photos written out (the selection or the
@@ -776,10 +776,9 @@ fn launch_build(
     // start leaves it running and in place: CodeRabbit on #3544)
     let previous = s.preview_build.clone();
     let order = jobs.iter().map(|j| j.0).collect();
-    let cache_edge = edge.filter(|_| !jobs.is_empty()).map(|e| (s.library_generation(), e));
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state = PreviewBuild { total: jobs.len(), cache_edge, background, order, cancel, ..Default::default() };
+    let mut build_state = PreviewBuild { total: jobs.len(), background, order, cancel, ..Default::default() };
     #[cfg(test)]
     {
         build_state.gate = launch.gate;
@@ -788,7 +787,7 @@ fn launch_build(
     if let Some((at, backward)) = from {
         state.focus_on(at, backward);
     }
-    set_current(s, state.clone());
+    let previous_edge = set_current(s, state.clone(), edge);
     s.fit_disk_cache();
     let task = match adopted_task {
         Some(task) => {
@@ -826,6 +825,7 @@ fn launch_build(
             // build it was to replace carries on
             state.finished.store(true, Ordering::Release);
             s.preview_build = previous;
+            s.prep.building_edge = previous_edge;
             s.fit_disk_cache();
             return Err(bad(C, format!("could not start: {e}")));
         }
@@ -834,7 +834,7 @@ fn launch_build(
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = previous;
+    let _ = (previous, previous_edge);
     Ok(state.json())
 }
 
@@ -1080,7 +1080,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     if background {
         let state = Arc::new(PreviewBuild { total: jobs.len(), what, ..Default::default() });
         let previous = s.preview_build.clone();
-        set_current(s, state.clone());
+        let previous_edge = set_current(s, state.clone(), None);
         // (this build always has its row)
         let run = Running { task: Some(task_for(s, &state)), state: state.clone() };
         let work = move || {
@@ -1104,8 +1104,10 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
             // (CodeRabbit on #3077)
             state.finished.store(true, Ordering::Release);
             s.preview_build = previous;
+            s.prep.building_edge = previous_edge;
             return Err(bad(C, format!("could not start: {e}")));
         }
+        s.fit_disk_cache();
         if let Some(cancel) = gives_way {
             cancel.store(true, Ordering::Relaxed);
         }
