@@ -59,7 +59,8 @@ pub(super) fn film_label(name: &str) -> String {
 pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.canvas);
-    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 4.0)), 0.0, Color32::from_gray(0x20));
+    // The top edge is a theme divider, like the other panel edges (#5595).
+    ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
     // the shared list, not a copy: a frame must not cost what the view holds (a library of millions)
     let (visible_gen, ids) = app.session.visible_shared();
     let active = app.session.selection.active;
@@ -90,6 +91,9 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
             }
             let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 16.0), Sense::hover());
             app.film_scroll = Some(vp.left());
+            app.film_hover = None;
+            // a pointer over a cell wins over the keyboard focus of another (whichever comes first)
+            let mut pointer = false;
             let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
             // the active photo's place from the look-ahead's cached index, not a search of the whole view
             if follow && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
@@ -113,6 +117,13 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                 };
                 crate::widgets::announce(&resp, spoken);
                 register(ui, format!("film:{}", id.0), cr);
+                // a cell focused from the keyboard highlights its pin too (AGENTS.md rule 21)
+                if resp.hovered() {
+                    app.film_hover = Some(id.0);
+                    pointer = true;
+                } else if resp.has_focus() && !pointer {
+                    app.film_hover = Some(id.0);
+                }
                 let state = app.session.selection.state_of(*id);
                 let p = ui.painter();
                 let label = app.session.catalog.photo(*id).and_then(|ph| ph.label);

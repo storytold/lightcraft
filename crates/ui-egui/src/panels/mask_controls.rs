@@ -47,7 +47,7 @@ struct MaskHit {
     #[common]
     common: Common,
     #[style_key]
-    accent: Color32,
+    focus: Color32,
     fill: Fill,
     selected: bool,
     drag: bool,
@@ -63,7 +63,7 @@ impl Component for MaskHit {
 
     fn style(_: &StyleCx<'_>, key: MaskHitStyleKey) -> HitStyle {
         // Inside the control, so a narrow panel's clipping never hides the keyboard focus ring.
-        HitStyle { focus: FocusLook::new(Stroke::new(1.5, key.accent), -2.0), metrics: Metrics::new() }
+        HitStyle { focus: FocusLook::new(Stroke::new(1.5, key.focus), -2.0), metrics: Metrics::new() }
     }
 
     fn sense(&self) -> Sense {
@@ -99,6 +99,7 @@ impl Component for MaskHit {
         HitOutput {
             response: cx.response.clone(),
             clicks,
+            by_key: cx.activation().is_some_and(|activation| activation.by_key),
             // egui's drag_stopped is only set while the press is still down, so the pass of the release is read from the press itself
             drag_ended: matches!(phase, PressPhase::Release { click: false, .. } | PressPhase::Cancel { .. }),
         }
@@ -113,6 +114,7 @@ impl Component for MaskHit {
 pub(in crate::panels) struct HitOutput {
     pub response: Response,
     clicks: u32,
+    by_key: bool,
     drag_ended: bool,
 }
 
@@ -125,6 +127,11 @@ impl HitOutput {
     /// egui's `drag_stopped`, which the framework's response does not report on the pass of the release.
     pub fn drag_ended(&self) -> bool {
         self.drag_ended
+    }
+
+    /// The activation was Enter, Space or a screen reader's click rather than the pointer.
+    pub fn by_key(&self) -> bool {
+        self.by_key
     }
 
     pub fn double_clicked(&self) -> bool {
@@ -216,7 +223,7 @@ impl<'a> Hit<'a> {
         let t = Tokens::get(ui.ctx());
         let hit = MaskHit {
             common: Common::new(),
-            accent: t.accent,
+            focus: t.focus,
             fill: self.fill,
             selected: self.selected,
             drag: self.drag,

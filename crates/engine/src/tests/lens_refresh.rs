@@ -265,6 +265,14 @@ fn a_preview_only_result_is_not_remembered_as_a_lookup() {
     assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().lens_checked, "1:new", "a real lookup that found nothing is remembered");
 }
 
+fn reload_file_ops(s: &mut Session, id: PhotoId, info: &crate::media::ProbeInfo, ops: &mut Vec<Op>, changed: &mut Vec<PhotoId>) {
+    let mut items = crate::cmd::reload::plan(s, &json!({"ids": [id.0]})).unwrap();
+    crate::cmd::reload::include_same_file_copies(s, items.iter_mut());
+    let item = items.first_mut().unwrap();
+    let representative = item.current_representative(s).unwrap();
+    assert!(item.read_ops(s, representative, info, ops, changed));
+}
+
 /// Reload from Disk (and the preview-only recheck) clears the stamp only when what a lookup reads of the file changed.
 #[test]
 fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
@@ -287,11 +295,11 @@ fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &same, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &same, &mut ops, &mut changed);
     assert!(ops.is_empty() && changed.is_empty(), "unchanged: nothing to bring up to date");
     let different = crate::media::ProbeInfo { content_hash: Some("the editor saved it again".into()), ..same };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &different, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &different, &mut ops, &mut changed);
     assert_eq!(changed, [PhotoId(1), PhotoId(2)], "the photo and its virtual copies");
     for op in ops {
         s.catalog.apply(op).unwrap();
@@ -320,7 +328,7 @@ fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_cont
     info.meta.camera = "Testcam TC-1".into();
     info.meta.lens = "50mm F1.8".into();
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &info, &mut ops, &mut changed);
     assert_eq!(changed, [PhotoId(1)]);
     for op in ops {
         s.catalog.apply(op).unwrap();
@@ -355,7 +363,7 @@ fn a_reload_that_brings_lens_data_clears_a_virtual_copys_stamp_too() {
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &info, &mut ops, &mut changed);
     for op in ops {
         s.catalog.apply(op).unwrap();
     }
@@ -393,7 +401,7 @@ fn a_copy_reload_that_changes_lookup_inputs_clears_a_second_copys_stamp_too() {
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(2), &info, &mut ops, &mut changed);
     for op in ops {
         s.catalog.apply(op).unwrap();
     }
@@ -473,7 +481,7 @@ fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
     info.meta.camera = "Testcam TC-1".into();
     info.meta.lens = "50mm F1.8".into();
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(1), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(1), &info, &mut ops, &mut changed);
     assert_eq!(changed, [PhotoId(1)], "the copy only lost its stamp: it is not reloaded");
     for op in ops {
         s.catalog.apply(op).unwrap();
@@ -506,7 +514,7 @@ fn an_app_version_only_recheck_keeps_the_lens_miss_stamp() {
         s.catalog.apply(Op::SetLensChecked { id, checked: "1:old".into() }).unwrap();
     }
     let ph = s.catalog.photo(PhotoId(1)).unwrap().clone();
-    let listed = crate::cmd::recheck::stale(&s.catalog, false);
+    let listed = crate::cmd::recheck::stale(&mut s, false);
     assert_eq!(listed.len(), 1, "another version checked the ORF: it is read again");
     let same = crate::media::ProbeInfo {
         width: ph.width,
@@ -558,7 +566,7 @@ fn a_copy_with_its_own_file_keeps_its_stamp_apart_from_the_originals() {
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &changed_file, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(2), &changed_file, &mut ops, &mut changed);
     for op in ops {
         s.catalog.apply(op).unwrap();
     }
@@ -710,6 +718,103 @@ fn virtual_copies_share_their_originals_search() {
     assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the original, listed once");
 }
 
+/// [`DB`] with two compacts: C1 has the lens alone and with a converter on its mount, C2 one profile.
+fn compacts() -> lightcraft_lensdb::LensDb {
+    lightcraft_lensdb::LensDb::parse(&DB.replace(
+        "</lensdatabase>",
+        r#"<camera><maker>Testcam</maker><model>Testcam Compact C1</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Testcam Compact C1 &amp; compatibles</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /></calibration></lens>
+  <lens><maker>Testcam</maker><model>Testcam Compact C1 with tele converter</model><mount>testcamC1</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="62" k1="0.01" /></calibration></lens>
+  <camera><maker>Testcam</maker><model>Compact C2</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Compact C2 &amp; compatibles</model><mount>testcamC2</mount><cropfactor>2.7</cropfactor>
+    <calibration><distortion model="poly3" focal="8.8" k1="-0.03" /></calibration></lens></lensdatabase>"#,
+    ))
+    .unwrap()
+}
+
+/// A raw of compact C1 that names no lens.
+fn compact(id: u64) -> Photo {
+    let mut p = raw(id, "", false);
+    p.meta.camera = "Testcam Compact C1".into();
+    p
+}
+
+/// A compact's raw that names no lens is looked up too, by its camera's built-in lens; a body's isn't, since any
+/// lens could have been on it (issue #3855). With the lens alone and with a converter on the compact's mount, the
+/// file's lens specification picks one when it is read, so the photo is listed.
+#[test]
+fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
+    let db = compacts();
+    let mut s = Session::new();
+    for p in [compact(1), raw(2, "", false), with_lens(compact(3), Some(lens(-0.03)), true)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the compact without a profile, not the body");
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Testcam Compact C1"));
+    // a make of several words, as the library joins EXIF make "Testcam Imaging" and model "Compact C2"
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Testcam Imaging Compact C2"));
+    // a file with no EXIF make: the library keeps the model alone
+    assert!(crate::lens_profiles::has_built_in_lens(&db, "Compact C2"));
+    assert!(!crate::lens_profiles::has_built_in_lens(&db, "Testcam TC-1") && !crate::lens_profiles::has_built_in_lens(&db, ""));
+}
+
+/// A compact's raw that names no lens and was read in vain is stamped like any other miss (#3767): the next start
+/// doesn't read it again, while the user asking, `all` and a changed database do.
+#[test]
+fn an_unnamed_compact_read_in_vain_is_not_read_at_every_start() {
+    use crate::cmd::lens_refresh::{Missing, apply, missing};
+    let ids = |v: &[Missing]| v.iter().map(|m| m.id.0).collect::<Vec<_>>();
+    let db = compacts();
+    let mut s = Session::new();
+    for p in [compact(1), compact(2)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = missing(&s.catalog, &db, None, false);
+    assert_eq!(ids(&listed), [1, 2]);
+    // photo 2's drive is offline
+    let results = listed.into_iter().map(|m| if m.id.0 == 2 { (m, Err("offline".into())) } else { (m, Ok(Default::default())) }).collect();
+    assert!(apply(&mut s, results).unwrap().is_empty());
+    assert_eq!(ids(&missing(&s.catalog, &db, None, false)), [2], "read in vain: not again; unread: tried again");
+    assert_eq!(ids(&missing(&s.catalog, &db, Some(&[PhotoId(1)]), false)), [1], "the user asked");
+    assert_eq!(ids(&missing(&s.catalog, &db, None, true)), [1, 2], "every photo");
+    let mut other = compacts();
+    other.extend(lightcraft_lensdb::LensDb::parse(DB).unwrap());
+    assert_eq!(ids(&missing(&s.catalog, &other, None, false)), [1, 2], "other data");
+}
+
+/// A compact's raw that records only its lens's specification is catalogued as "8.8-36.8 mm f/1.8-2.8". Its built-in
+/// lens's profile may be named by focal length after the camera: the file's lookup takes it, a search by name doesn't
+/// (the camera's "1" is not in the specification). The library-wide lookup lists the photo all the same, and the Optics
+/// panel names that profile.
+#[test]
+fn a_compact_that_records_only_its_lens_specification_is_looked_up() {
+    let mut db = compacts();
+    let alone = db.lenses.iter_mut().find(|l| l.models.iter().any(|m| m == "Testcam Compact C1 & compatibles")).unwrap();
+    alone.models = vec!["Testcam C1 8.8-36.8 mm f/1.8-2.8".into()];
+    let spec = [8.8, 36.8, 1.8, 2.8];
+    let name = lightcraft_meta::lens_spec_name(spec).unwrap();
+    let mut p = compact(1);
+    p.meta.lens = name.clone();
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let file = lightcraft_meta::Metadata {
+        make: Some("Testcam".into()),
+        model: Some("Testcam Compact C1".into()),
+        lens_spec: Some(spec),
+        focal_length: Some(8.8),
+        f_number: Some(1.8),
+        ..Default::default()
+    };
+    let found = crate::lens_profiles::lookup(&db, &file, 600.0, 400.0, lightcraft_geom::Orientation::Normal);
+    assert!(found.is_some(), "the file's lookup finds it");
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "so the library-wide lookup reads the file");
+    assert_eq!(crate::lens_profiles::profile_name(&db, "Testcam Compact C1", &name).as_deref(), Some("Testcam C1 8.8-36.8 mm f/1.8-2.8"));
+}
+
 fn with_lens(mut p: Photo, l: Option<EmbeddedLens>, on: bool) -> Photo {
     p.embedded_lens = l.map(Box::new);
     let mut d = (*p.develop).clone();
@@ -850,6 +955,7 @@ fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing(
     let mut s = Session::new();
     let mut copy = raw(2, "50mm F1.8", false);
     copy.copy_of = Some(PhotoId(1));
+    copy.source = raw(1, "", false).source;
     for p in [raw(1, "50mm F1.8", false), copy] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
@@ -866,7 +972,7 @@ fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing(
         ..Default::default()
     };
     let (mut ops, mut changed) = (Vec::new(), Vec::new());
-    crate::cmd::convert::reload_ops(&s.catalog, PhotoId(2), &info, &mut ops, &mut changed);
+    reload_file_ops(&mut s, PhotoId(2), &info, &mut ops, &mut changed);
     for op in ops {
         s.catalog.apply(op).unwrap();
     }

@@ -846,7 +846,9 @@ fn a_task_waiting_in_line_has_no_row_and_starts_when_the_lane_frees() {
     build.finished.store(true, Ordering::Release);
     drop(running);
     let t0 = std::time::Instant::now();
-    while h.app.session.activity.list().iter().any(|t| t.id == waiting && t.label == "Building previews") && t0.elapsed() < T {
+    while h.app.session.activity.list().iter().any(|t| t.id == waiting && t.label == "Building previews")
+        && t0.elapsed() < crate::headless::test_wait(T)
+    {
         h.step();
         let started = h.app.session.preview_build.as_ref().is_some_and(|b| !std::sync::Arc::ptr_eq(b, &build));
         if started {

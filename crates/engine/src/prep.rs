@@ -452,7 +452,7 @@ impl ViewMarker {
             .entry(Arc::as_ptr(&p.develop).addr())
             .or_insert_with(|| (p.develop.clone(), p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop)))
             .1;
-        let key = s.view_key_defringed(p, true, hash, s.aidefringe_identity(p));
+        let key = s.original_view_key(p, true, hash, s.aidefringe_identity(p));
         self.h.u64(key.0 as u64).u64((key.0 >> 64) as u64);
     }
 
