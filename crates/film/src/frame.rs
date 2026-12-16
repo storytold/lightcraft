@@ -652,32 +652,46 @@ mod tests {
         frame: [f32; 4],
         /// Film strip (frame and base), the rest is holder.
         strip: [f32; 4],
+        /// Film base colour.
+        base: [f32; 3],
+        /// How far the picture goes from the base: 1 is a negative with its full range, 0.2 a thin one.
+        contrast: f32,
+        /// Rows (normalized `v` ranges) of sprocket holes along the strip.
+        hole_rows: [[f32; 2]; 2],
     }
 
     impl Scene {
         fn new(frame: [f32; 4]) -> Self {
-            Self { frame, strip: [0.04, 0.08, 0.96, 0.92] }
+            Self { frame, strip: [0.04, 0.08, 0.96, 0.92], base: BASE, contrast: 1.0, hole_rows: [[0.11, 0.16], [0.84, 0.89]] }
+        }
+
+        /// A scene with its film base and contrast set.
+        fn with_film(mut self, base: [f32; 3], contrast: f32) -> Self {
+            self.base = base;
+            self.contrast = contrast;
+            self
         }
 
         fn sample(&self, u: f32, v: f32, (w, h): (f32, f32), seed: u64) -> [f32; 3] {
             let inside = |r: &[f32; 4]| u >= r[0] && u < r[2] && v >= r[1] && v < r[3];
-            let n = noise((u * w) as i64, (v * h) as i64, seed) * 0.01;
+            let lum = (self.base[0] + self.base[1] + self.base[2]) / 3.0;
+            let n = noise((u * w) as i64, (v * h) as i64, seed) * 0.02 * lum;
             if !inside(&self.strip) {
-                return [0.005; 3];
+                return [0.0104 * lum; 3];
             }
             if inside(&self.frame) {
                 // texture: smooth variation plus per-pixel noise, always darker than the base
                 let t = 0.5 + 0.25 * ((u * 23.0).sin() + (v * 31.0 + u * 7.0).cos());
-                let k = 0.25 + 0.4 * t;
-                return [BASE[0] * k + n, BASE[1] * (k * 0.9) + n, BASE[2] * (k * 0.8) + n];
+                let k = |tint: f32| 1.0 - self.contrast * (1.0 - (0.25 + 0.4 * t) * tint);
+                return [self.base[0] * k(1.0) + n, self.base[1] * k(0.9) + n, self.base[2] * k(0.8) + n];
             }
             // sprocket holes along the long edges of the strip
             let (pu, pv) = ((u * w / 22.0).fract(), v);
-            let hole = pu > 0.25 && pu < 0.75 && ((pv > 0.11 && pv < 0.16) || (pv > 0.84 && pv < 0.89));
+            let hole = pu > 0.25 && pu < 0.75 && self.hole_rows.iter().any(|r| pv > r[0] && pv < r[1]);
             if hole {
                 return [0.95 + n, 0.95 + n, 0.95 + n];
             }
-            [BASE[0] + n, BASE[1] + n, BASE[2] + n]
+            [self.base[0] + n, self.base[1] + n, self.base[2] + n]
         }
     }
 
@@ -748,6 +762,73 @@ mod tests {
         }
     }
 
+    /// Thin and fogged black-and-white film: the film base is 13 % to 50 % of the hole light and
+    /// the picture stays within a fifth to a third of the way to black, so no cell is far below the
+    /// base. The first look finds nothing, the second finds the frame.
+    #[test]
+    fn a_thin_low_contrast_negative_is_found_by_a_second_look() {
+        for (base, contrast) in [(0.12f32, 0.2f32), (0.3, 0.25), (0.47, 0.3)] {
+            for angle in [0.0f32, 3.0, -4.0] {
+                let scene = Scene::new([0.15, 0.22, 0.85, 0.78]).with_film([base; 3], contrast);
+                let (w, h) = (900, 600);
+                let scan = render(&scene, angle, w, h, 5);
+                let label = format!("thin base {base} contrast {contrast} at {angle}");
+                let found = find_frame(&scan, w, h, None, 0.01).unwrap_or_else(|e| panic!("{label}: {e}"));
+                check(&found, &scene, angle, (w, h), 0.9, &label);
+            }
+        }
+    }
+
+    /// A tight holder: the film fills the scan, the rebate is a strip of 4 % of the height between
+    /// the picture and sprocket holes that the scan's bottom edge cuts off. The frame stops at the
+    /// picture, not at the scan's edge.
+    #[test]
+    fn a_tight_holder_with_cut_off_holes_stops_at_the_picture() {
+        for angle in [0.0f32, 1.5, -1.5] {
+            let mut scene = Scene::new([0.1, 0.05, 0.9, 0.85]);
+            scene.strip = [0.04, -0.5, 0.96, 1.5];
+            scene.hole_rows = [[0.89, 1.2], [-1.0, -1.0]];
+            let (w, h) = (900, 600);
+            let scan = render(&scene, angle, w, h, 9);
+            let label = format!("tight holder at {angle}");
+            let found = find_frame(&scan, w, h, None, 0.01).unwrap_or_else(|e| panic!("{label}: {e}"));
+            check(&found, &scene, angle, (w, h), 0.9, &label);
+            assert!(found.rect[3] < 0.9, "{label}: the bottom edge {} is in the holes", found.rect[3]);
+        }
+    }
+
+    /// A picture that runs to the film's edge has no border of film base: the frame is the film
+    /// area inside the holder, whether the picture touches two edges of the strip or all four.
+    #[test]
+    fn a_picture_running_to_the_films_edge_is_the_film_area() {
+        for frame in [[0.04, 0.08, 0.96, 0.92], [0.04, 0.2, 0.96, 0.8]] {
+            for angle in [0.0f32, 2.0, -3.0] {
+                let scene = Scene::new(frame);
+                let (w, h) = (900, 600);
+                let scan = render(&scene, angle, w, h, 11);
+                let label = format!("edge to edge {frame:?} at {angle}");
+                let found = find_frame(&scan, w, h, None, 0.01).unwrap_or_else(|e| panic!("{label}: {e}"));
+                check(&found, &scene, angle, (w, h), 0.9, &label);
+            }
+        }
+    }
+
+    /// A picture that reaches the scan's edge on two sides, with film base for the rest, is not a
+    /// frame: the base is a flat area of the scene and the crop would be wrong. Says so.
+    #[test]
+    fn a_picture_at_the_scans_edge_without_a_border_is_refused() {
+        let (w, h) = (400, 300);
+        let scan: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+                let k = 0.3 + 0.1 * (x * 20.0).sin();
+                if x < 0.7 && y < 0.8 { [BASE[0] * k, BASE[1] * k, BASE[2] * k] } else { BASE }
+            })
+            .collect();
+        let found = find_frame(&scan, w, h, Some(BASE), 0.01);
+        assert_eq!(found, Err(NoFrame::NoBorder), "{found:?}");
+    }
+
     #[test]
     fn a_given_base_finds_the_same_frame() {
         let scene = Scene::new([0.15, 0.22, 0.85, 0.78]);
@@ -806,7 +887,7 @@ mod tests {
         assert_eq!(find_frame(&[[0.5; 3]], 1, 1, None, 0.01), Err(NoFrame::TooSmall));
         assert_eq!(find_frame(&[[0.5; 3]; 6], 3, 2, None, 0.01), Err(NoFrame::TooSmall));
         // all picture: the frame covers the whole scan
-        let scene = Scene { frame: [-1.0, -1.0, 2.0, 2.0], strip: [-1.0, -1.0, 2.0, 2.0] };
+        let scene = Scene { frame: [-1.0, -1.0, 2.0, 2.0], strip: [-1.0, -1.0, 2.0, 2.0], ..Scene::new([0.0; 4]) };
         let all = render(&scene, 0.0, 400, 300, 1);
         // (without a base the smooth picture can pass for base: no frame either way)
         assert!(find_frame(&all, 400, 300, None, 0.01).is_err());
