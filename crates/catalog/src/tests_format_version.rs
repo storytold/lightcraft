@@ -759,6 +759,46 @@ fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
     assert_eq!(reopened.photo(id).unwrap(), base.photo(id).unwrap());
 }
 
+/// Given a library left at format 18 (its snapshot can't be written yet), when a film note or a smart album rule on a
+/// film field is journaled, then the append is refused until the snapshot is durable (a format-18 build would drop the
+/// note, and ignore the rule so the album widened), and an ordinary metadata change still saves.
+#[test]
+fn film_fields_wait_for_the_format_19_snapshot() {
+    use crate::{Album, AlbumId, Filter, Rule, RuleSet};
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    let id = catalog.photos().next().unwrap().id;
+    let mut film = catalog.photo(id).unwrap().meta.clone();
+    film.film_lens = "SMC 50mm f/2".into();
+    let rule = |field: &str| {
+        let rule_set = RuleSet {
+            rules: vec![Rule::Group {
+                group: RuleSet { rules: vec![Rule::Field { field: field.into(), op: "contains".into(), value: "x".into() }], ..Default::default() },
+            }],
+            ..Default::default()
+        };
+        Filter { rule_set: Some(rule_set), ..Default::default() }
+    };
+    let refused = [
+        Op::SetMeta { id, meta: Box::new(film) },
+        Op::Batch { ops: vec![Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(rule("filmStock")) }] },
+        Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(Filter { film_camera: Some("k1000".into()), ..Default::default() }) },
+        Op::AddAlbum { album: Album { smart: Some(Box::new(rule("filmLens"))), ..Album::new(AlbumId(2), "Film") } },
+    ];
+    let before = files.get(LOG);
+    for op in &refused {
+        assert!(journal.append(std::slice::from_ref(op)).is_err(), "{op:?}");
+    }
+    assert_eq!(files.get(LOG), before);
+    let plain = Op::SetMeta { id, meta: Box::new(catalog.photo(id).unwrap().meta.clone()) };
+    journal.append(&[plain, Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(rule("camera")) }]).unwrap();
+}
+
 // ---- an upgrade keeps what it replaces
 
 /// A store whose writes of some files fail.

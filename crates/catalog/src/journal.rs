@@ -649,6 +649,22 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
     Ok((s, h.version))
 }
 
+/// Whether a photo carries a film stock, film camera or film lens, which a format-18 build drops on replay.
+fn has_film_notes(meta: &crate::Meta) -> bool {
+    !(meta.film_stock.is_empty() && meta.film_camera.is_empty() && meta.film_lens.is_empty())
+}
+
+/// Whether a smart album's filter tests a film field, which a format-18 build ignores (it would match more photos).
+fn names_film_field(filter: &crate::Filter) -> bool {
+    fn in_set(set: &crate::RuleSet) -> bool {
+        set.rules.iter().any(|rule| match rule {
+            crate::Rule::Group { group } => in_set(group),
+            crate::Rule::Field { field, .. } => matches!(field.as_str(), "filmStock" | "filmCamera" | "filmLens"),
+        })
+    }
+    filter.film_stock.is_some() || filter.film_camera.is_some() || filter.film_lens.is_some() || filter.rule_set.as_ref().is_some_and(in_set)
+}
+
 impl Journal {
     /// Open (or create) the catalog in `store`: load the snapshot, replay the log, repair a torn
     /// tail. Fails if the snapshot is unreadable or a newer LightCraft's (then nothing is
@@ -1024,7 +1040,7 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
-    /// Older readers cannot replay these source facts, so the library needs a current snapshot.
+    /// Older readers cannot replay these source facts, film notes and film rules, so the library needs a current snapshot.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         if self.behind.is_none() {
             return false;
@@ -1033,7 +1049,10 @@ impl Journal {
         while let Some(op) = pending.pop() {
             match op {
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } => return true,
-                Op::AddPhoto { photo } if photo.source_relative_wb.is_some() => return true,
+                Op::AddPhoto { photo } if photo.source_relative_wb.is_some() || has_film_notes(&photo.meta) => return true,
+                Op::SetMeta { meta, .. } if has_film_notes(meta) => return true,
+                Op::SetAlbumRules { rules, .. } if names_film_field(rules) => return true,
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(names_film_field) => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -1047,7 +1066,7 @@ impl Journal {
             return Ok(());
         }
         if self.needs_snapshot_for(ops) {
-            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts")));
+            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts or film fields")));
         }
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
