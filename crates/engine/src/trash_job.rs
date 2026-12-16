@@ -280,18 +280,25 @@ impl TrashPlan {
     /// catalog, and always returns (a panic is one photo's failure).
     pub(crate) fn work(self, survey: Survey, erase: &HashSet<PhotoId>, cancel: &AtomicBool, row: Option<&TaskHandle>, fs: &dyn MoveFs) -> TrashWork {
         let TrashPlan { named, no_file, browsed, going: _, near, far, mut beside, bin } = self;
+        // the photos named, by file name: the other photos of one file are found by it
+        let mut by_name: HashMap<&str, Vec<&Planned>> = HashMap::new();
+        for p in &named {
+            by_name.entry(p.name.as_str()).or_default().push(p);
+        }
         let mut w = Worker {
             bin: bin.as_ref(),
             fs,
             survey: &survey,
             near: &near,
             far: &far,
+            named: &by_name,
             erase,
             cancel,
             confirmed: HashMap::new(),
             canon: HashMap::new(),
             done: HashSet::new(),
             removed: no_file,
+            left: HashSet::new(),
             groups: Vec::new(),
             gone: Vec::new(),
             stayed: Vec::new(),
@@ -305,6 +312,11 @@ impl TrashPlan {
         for (i, p) in named.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 for q in named.iter().skip(i) {
+                    // (its file went with another photo's: it leaves with it)
+                    if w.done.contains(&q.file) {
+                        w.leave(q.id);
+                        continue;
+                    }
                     w.stopped += 1;
                     w.stayed.push(q.path.clone());
                 }
@@ -330,7 +342,7 @@ impl TrashPlan {
             listings: HashMap::new(),
             taken: HashSet::new(),
             per_folder: HashMap::new(),
-            left: HashSet::new(),
+            left: HashMap::new(),
             broke_off: 0,
         };
         for g in &w.gone {
@@ -351,7 +363,7 @@ impl TrashPlan {
             groups: w.groups,
             missing: w.missing,
             shared: w.shared,
-            sidecars_left: sidecars.left.len() + sidecars.broke_off,
+            sidecars_left: sidecars.left.values().map(Vec::len).sum::<usize>() + sidecars.broke_off,
             no_trash: w.no_trash,
             failed: w.failed,
             stopped: w.stopped,
@@ -377,6 +389,8 @@ struct Worker<'a> {
     survey: &'a Survey,
     near: &'a HashMap<(String, String), Vec<PathBuf>>,
     far: &'a HashMap<String, Vec<(PathBuf, String)>>,
+    /// The photos named in this call, by file name.
+    named: &'a HashMap<&'a str, Vec<&'a Planned>>,
     erase: &'a HashSet<PhotoId>,
     cancel: &'a AtomicBool,
     /// What a real attempt said about a folder's Trash this run (over the survey's hint).
@@ -386,6 +400,8 @@ struct Worker<'a> {
     /// Files that went (another photo named may be the same file).
     done: HashSet<PathBuf>,
     removed: Vec<PhotoId>,
+    /// The photos in `removed`, to ask cheaply whether one has left.
+    left: HashSet<PhotoId>,
     groups: Vec<(PhotoId, Vec<Trashed>)>,
     gone: Vec<Gone>,
     /// Paths of the photos named that stay after all: keepers for the sidecars.
@@ -399,6 +415,12 @@ struct Worker<'a> {
 }
 
 impl Worker<'_> {
+    /// Photo `id` leaves the library.
+    fn leave(&mut self, id: PhotoId) {
+        self.removed.push(id);
+        self.left.insert(id);
+    }
+
     fn fail(&mut self, p: &Planned, why: String) {
         self.failed.push(json!({"id": p.id.0, "path": p.path, "why": why}));
         self.stayed.push(p.path.clone());
@@ -409,7 +431,7 @@ impl Worker<'_> {
         self.gone.push(Gone { path: p.path.clone(), folder: p.folder.clone(), key: p.key.clone(), erased, group: self.groups.len() });
         self.groups.push((p.id, vec![Trashed { from: p.path.clone(), now }]));
         self.done.insert(p.file.clone());
-        self.removed.push(p.id);
+        self.leave(p.id);
     }
 
     fn canonical(&mut self, folder: &Path) -> Option<PathBuf> {
@@ -439,12 +461,12 @@ impl Worker<'_> {
         // folder reached through a link): it stays with it
         if self.near.get(&(p.key.clone(), p.name.clone())).is_some_and(|same| same.iter().any(|k| *k == p.file || self.fs.same_file(k, &p.file))) {
             self.shared.insert(p.id);
-            self.removed.push(p.id);
+            self.leave(p.id);
             return;
         }
         if self.done.contains(&p.file) {
             // another of the photos named is this file, which went with it
-            self.removed.push(p.id);
+            self.leave(p.id);
             return;
         }
         match std::fs::symlink_metadata(&p.file) {
@@ -460,7 +482,7 @@ impl Worker<'_> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if p.folder.is_dir() {
                     self.missing.insert(p.id);
-                    self.removed.push(p.id);
+                    self.leave(p.id);
                 } else {
                     self.fail(p, format!("{}: its folder can't be reached (is the disk connected?)", p.path));
                 }
@@ -496,11 +518,12 @@ impl Worker<'_> {
         }
     }
 
-    /// Erase one file, unless a photo of the same name elsewhere that stays is this file (its
-    /// folder leads to this one through a link): then it stays with that photo.
+    /// Erase one file, unless a photo of the same name that stays is this file (elsewhere, its
+    /// folder leading to this one through a link; or another photo named here, which erasing
+    /// was not allowed for): then it stays with that photo.
     fn erase_one(&mut self, p: &Planned) {
         let mine = self.canonical(&p.folder);
-        let far = self.far;
+        let (far, named, erase) = (self.far, self.named, self.erase);
         for (k, key) in far.get(&p.name).into_iter().flatten() {
             // (those in its own folder were asked about already)
             if *key == p.key {
@@ -514,13 +537,36 @@ impl Worker<'_> {
             let Some(parent) = k.parent() else { continue };
             if mine.is_some() && self.canonical(parent) == mine && self.fs.same_file(k, &p.file) {
                 self.shared.insert(p.id);
-                self.removed.push(p.id);
+                self.leave(p.id);
                 return;
             }
         }
+        // the other photos named that are this file: it goes only when all of them may be erased
+        let mut same: Vec<PathBuf> = Vec::new();
+        for q in named.get(p.name.as_str()).into_iter().flatten() {
+            if q.id == p.id || self.left.contains(&q.id) {
+                continue;
+            }
+            let this = q.file == p.file
+                || ((q.key == p.key || (mine.is_some() && self.canonical(&q.folder) == mine)) && self.fs.same_file(&q.file, &p.file));
+            if !this {
+                continue;
+            }
+            // (one that may be erased but stayed earlier in this run keeps its file too)
+            if !erase.contains(&q.id) || self.stayed.contains(&q.path) {
+                self.shared.insert(p.id);
+                self.leave(p.id);
+                return;
+            }
+            same.push(q.file.clone());
+        }
         match self.bin.erase(&p.file) {
             // (its sidecars stay: only the file that was asked about is erased)
-            Ok(()) => self.went(p, Whereabouts::Erased),
+            Ok(()) => {
+                self.went(p, Whereabouts::Erased);
+                // (another spelling of it goes with it)
+                self.done.extend(same);
+            }
             Err(e) => self.fail(p, format!("{}: can't be erased: {e}", p.path)),
         }
     }
@@ -551,8 +597,9 @@ struct Sidecars<'a> {
     taken: HashSet<PathBuf>,
     /// How many originals went from each folder.
     per_folder: HashMap<PathBuf, usize>,
-    /// Sidecars left behind (a set: two gone photos may share one, which counts once).
-    left: HashSet<PathBuf>,
+    /// Sidecars left behind, by their lower-cased path: spellings of one file (a disk that
+    /// ignores case) count once, two files that differ only in case count twice.
+    left: HashMap<String, Vec<PathBuf>>,
     /// Lookups that broke off: each may have left a sidecar.
     broke_off: usize,
 }
@@ -560,6 +607,28 @@ struct Sidecars<'a> {
 impl Sidecars<'_> {
     fn listing(&mut self, folder: &Path) -> Option<&mut Vec<(OsString, bool)>> {
         self.listings.entry(folder.to_path_buf()).or_insert_with(|| list(folder)).as_mut()
+    }
+
+    /// Counts `sidecar` as left behind, unless it or another spelling of it already is.
+    fn leave_behind(&mut self, sidecar: PathBuf) {
+        let fs = self.fs;
+        let list = self.left.entry(sidecar.to_string_lossy().to_lowercase()).or_default();
+        if !list.iter().any(|o| *o == sidecar || fs.same_file(o, &sidecar)) {
+            list.push(sidecar);
+        }
+    }
+
+    /// `sidecar` went to the Trash: it is not left behind, and neither is another spelling of it
+    /// that is no file now. (Nothing is asked of the disk when nothing is left under its name.)
+    fn forget_left(&mut self, sidecar: &Path) {
+        let key = sidecar.to_string_lossy().to_lowercase();
+        let fs = self.fs;
+        if let Some(list) = self.left.get_mut(&key) {
+            list.retain(|o| o != sidecar && fs.is_file(o));
+            if list.is_empty() {
+                self.left.remove(&key);
+            }
+        }
     }
 
     /// The sidecars beside `original` that are there now (`.xmp` and `.XMP` are one file on a
@@ -607,7 +676,7 @@ impl Sidecars<'_> {
                 continue;
             }
             if g.erased || !self.is_free(g, &sidecar) {
-                self.left.insert(sidecar);
+                self.leave_behind(sidecar);
                 continue;
             }
             match self.bin.trash(&sidecar) {
@@ -616,12 +685,10 @@ impl Sidecars<'_> {
                         entries.retain(|(e, _)| e != n);
                     }
                     moved.push(Trashed { from: sidecar.to_string_lossy().to_string(), now: Whereabouts::in_trash(at) });
-                    self.left.remove(&sidecar);
+                    self.forget_left(&sidecar);
                     self.taken.insert(sidecar);
                 }
-                Err(_) => {
-                    self.left.insert(sidecar);
-                }
+                Err(_) => self.leave_behind(sidecar),
             }
         }
     }

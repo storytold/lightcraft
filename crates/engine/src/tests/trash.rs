@@ -35,6 +35,12 @@
 //! - A Trash whose folder name is not valid text works the same.
 //! - Photos on a disk the system says has no Trash are named before any file there is touched;
 //!   when erasing was asked for, one real attempt per folder confirms it first.
+//! - Given two photos that are one file on a disk without a Trash, then erasing the file needs
+//!   every one of them to be allowed: while one that may not be erased stays, so does the file;
+//!   and when all are allowed, or the work is stopped after the file went, all of them leave.
+//! - Redo after the photo's file was replaced by another: the other file is left alone, now and
+//!   at the next redo; when only its sidecar was rewritten, redo takes both.
+//! - Two spellings of one sidecar that is left behind are counted once.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -864,4 +870,152 @@ fn a_trash_folder_whose_name_is_not_text_still_takes_files_and_gives_them_back()
     assert!(!has(&s, ia) && !exists(&a) && !exists(&sidecar));
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(has(&s, ia) && exists(&a) && exists(&sidecar));
+}
+
+#[test]
+fn a_file_another_photo_that_may_not_be_erased_uses_is_not_erased() {
+    for allowed_first in [true, false] {
+        let dir = Scratch::new(if allowed_first { "erase-one-a" } else { "erase-one-b" });
+        let file = dir.file("nas/a.jpg", "A");
+        let mut s = session(&dir);
+        let (one, two) = (add(&mut s, &file), add(&mut s, &file));
+        let (allowed, other) = if allowed_first { (one, two) } else { (two, one) };
+        let r = job(&mut s, &[one, two], &[allowed], &RealFs).unwrap();
+        assert_eq!((r["removed"].as_u64(), r["shared"].as_u64(), r["erased"].as_u64()), (Some(1), Some(1), Some(0)), "{r}");
+        assert!(exists(&file), "the other photo still uses the file");
+        assert!(!has(&s, allowed) && has(&s, other));
+        assert_eq!(r["noTrash"], json!([other]), "{r}");
+    }
+}
+
+#[test]
+fn a_file_all_the_photos_that_use_it_may_erase_is_erased_once() {
+    let dir = Scratch::new("erase-both");
+    let file = dir.file("nas/a.jpg", "A");
+    let mut s = session(&dir);
+    let (one, two) = (add(&mut s, &file), add(&mut s, &file));
+    let r = job(&mut s, &[one, two], &[one, two], &RealFs).unwrap();
+    assert_eq!((r["removed"].as_u64(), r["erased"].as_u64()), (Some(2), Some(1)), "{r}");
+    assert!(!exists(&file) && !has(&s, one) && !has(&s, two));
+}
+
+/// A Trash that stops the work when a file is erased.
+struct CancelOnErase {
+    inner: FolderBin,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Bin for CancelOnErase {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        self.inner.trash(path)
+    }
+    fn trash_here(&self, folder: &Path) -> TrashHere {
+        self.inner.trash_here(folder)
+    }
+    fn erase(&self, path: &Path) -> std::io::Result<()> {
+        let erased = std::fs::remove_file(path);
+        self.cancel.store(true, Ordering::Relaxed);
+        erased
+    }
+}
+
+#[test]
+fn a_stop_after_a_file_was_erased_lets_the_other_photos_of_that_file_leave() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("erase-stop");
+    let file = dir.file("nas/a.jpg", "A");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut s = Session::new();
+    s.trash = Arc::new(CancelOnErase { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone() });
+    let (one, two) = (add(&mut s, &file), add(&mut s, &file));
+    let ids = [PhotoId(one), PhotoId(two)];
+    let mut plan = TrashPlan::new(&s, &ids, C).unwrap();
+    let survey = plan.survey(&AtomicBool::new(false), None);
+    plan.resolve(&s, &survey);
+    let erase: HashSet<PhotoId> = ids.iter().copied().collect();
+    let r = plan.work(survey, &erase, &cancel, None, &RealFs).finish(&mut s, C).unwrap();
+    assert_eq!((r["removed"].as_u64(), r["erased"].as_u64(), r["stopped"].as_u64()), (Some(2), Some(1), Some(0)), "{r}");
+    assert!(!exists(&file) && !has(&s, one) && !has(&s, two));
+}
+
+/// A Trash that can't erase a file the first time it is asked.
+struct EraseFailsOnce {
+    inner: FolderBin,
+    asked: AtomicBool,
+}
+
+impl Bin for EraseFailsOnce {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        self.inner.trash(path)
+    }
+    fn erase(&self, path: &Path) -> std::io::Result<()> {
+        if self.asked.swap(true, Ordering::Relaxed) { std::fs::remove_file(path) } else { Err(std::io::Error::other("busy")) }
+    }
+}
+
+#[test]
+fn a_file_that_stayed_with_its_photo_is_not_erased_for_another_photo_of_it() {
+    let dir = Scratch::new("erase-failed");
+    let file = dir.file("nas/a.jpg", "A");
+    let mut s = Session::new();
+    s.trash = Arc::new(EraseFailsOnce { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, asked: AtomicBool::new(false) });
+    let (one, two) = (add(&mut s, &file), add(&mut s, &file));
+    let r = job(&mut s, &[one, two], &[one, two], &RealFs).unwrap();
+    assert_eq!(r["failed"][0]["id"], one, "{r}");
+    assert!(has(&s, one) && !has(&s, two) && exists(&file), "the photo that stayed still has its file: {r}");
+}
+
+#[test]
+fn redo_leaves_a_different_file_put_at_the_photo_s_place() {
+    let dir = Scratch::new("redo-swapped");
+    let a = dir.file("a.jpg", "A");
+    let mut s = session(&dir);
+    let id = add(&mut s, &a);
+    trash(&mut s, &[id]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // another file, not the photo's, is at its place now
+    std::fs::remove_file(&a).unwrap();
+    std::fs::write(&a, "ANOTHER FILE ENTIRELY").unwrap();
+    for _ in 0..2 {
+        let redone = s.execute("edit.redo", &json!({})).unwrap()["redone"].as_str().unwrap().to_string();
+        assert!(redone.contains("could not be moved to the Trash"), "{redone}");
+        assert!(!has(&s, id));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "ANOTHER FILE ENTIRELY");
+        assert!(in_bin(&dir).is_empty(), "{:?}", in_bin(&dir));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(has(&s, id));
+    }
+}
+
+#[test]
+fn redo_takes_a_file_whose_sidecar_was_rewritten_since_undo() {
+    let dir = Scratch::new("redo-sidecar");
+    let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = session(&dir);
+    let id = add(&mut s, &a);
+    trash(&mut s, &[id]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::write(&sidecar, "<xmp>rewritten by another app</xmp>").unwrap();
+    let redone = s.execute("edit.redo", &json!({})).unwrap()["redone"].as_str().unwrap().to_string();
+    assert_eq!(redone, "Move Photo's Files to Trash");
+    assert!(!has(&s, id) && !exists(&a) && !exists(&sidecar));
+    assert_eq!(in_bin(&dir).len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sidecar_left_behind_under_two_spellings_is_counted_once() {
+    let dir = Scratch::new("left-spellings");
+    let (raw, jpg) = (dir.file("IMG_1.dng", "R"), dir.file("img_1.jpg", "J"));
+    let (_mov, shared) = (dir.file("IMG_1.mov", "V"), dir.file("IMG_1.xmp", "<xmp/>"));
+    // the same file under another spelling (a disk that ignores case has it already)
+    if let Err(e) = std::fs::hard_link(&shared, dir.at("img_1.xmp")) {
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    }
+    let mut s = session(&dir);
+    let ids = [add(&mut s, &raw), add(&mut s, &jpg)];
+    let r = trash(&mut s, &ids);
+    assert_eq!(r["removed"], 2, "{r}");
+    assert!(exists(&shared), "the video may use it");
+    assert_eq!(r["sidecarsLeft"], 1, "{r}");
 }

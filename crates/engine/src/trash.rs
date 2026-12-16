@@ -197,8 +197,10 @@ pub enum Whereabouts {
     InTrash,
     /// Erased (a disk without a Trash): it is not coming back.
     Erased,
-    /// At its place: a redo could not move it to the Trash again. The next redo tries again.
-    InPlace,
+    /// At its place: a redo could not move it to the Trash again. The next redo tries again,
+    /// unless another file is there by then. `mark` is what the file looked like when undo put
+    /// it back (`None`: not checked).
+    InPlace { mark: Option<FileMark> },
 }
 
 /// What tells a trashed file from another one that took its name in the Trash after it was
@@ -224,6 +226,31 @@ impl FileMark {
             inode: m.ino(),
         })
     }
+
+    /// Whether the file at `path` is known to be another one than the one `was` marked: both
+    /// can be read, and they differ.
+    fn swapped(was: &Option<FileMark>, path: &Path) -> bool {
+        matches!((was, FileMark::of(path)), (Some(was), Some(now)) if *was != now)
+    }
+}
+
+/// A file undo put back, which a redo takes to the Trash again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Restored {
+    /// Where it is.
+    from: String,
+    /// What it looked like when it was put back (`None`: not checked, as for a sidecar).
+    mark: Option<FileMark>,
+}
+
+impl Restored {
+    /// The file just put back at `from`. A sidecar is not marked: LightCraft and other apps
+    /// rewrite sidecars, and whatever is there is still the photo's.
+    fn at(from: &str) -> Restored {
+        let path = Path::new(from);
+        let sidecar = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"));
+        Restored { from: from.to_string(), mark: if sidecar { None } else { FileMark::of(path) } }
+    }
 }
 
 impl Whereabouts {
@@ -244,9 +271,10 @@ impl Whereabouts {
 pub(crate) enum TrashStep {
     /// Undo: put these files back where they were.
     PutBack(Vec<Trashed>),
-    /// Redo: move `back` (the files undo put back) to the Trash again. `still_out` did not come
-    /// back at that undo (still in the Trash, or erased): the next undo tries them again.
-    Again { back: Vec<String>, still_out: Vec<Trashed> },
+    /// Redo: move `back` (the files undo put back) to the Trash again, except one that another
+    /// file has taken the place of since: it stays. `still_out` did not come back at that undo
+    /// (still in the Trash, or erased): the next undo tries them again.
+    Again { back: Vec<Restored>, still_out: Vec<Trashed> },
 }
 
 /// "1 file" / "3 files".
@@ -268,15 +296,14 @@ impl TrashStep {
                     match &t.now {
                         Whereabouts::At { path, mark } => {
                             // (another file under that name: not put back, the Trash is not asked)
-                            let swapped = matches!((mark, FileMark::of(path)), (Some(was), Some(now)) if *was != now);
-                            let put = if swapped {
+                            let put = if FileMark::swapped(mark, path) {
                                 Err("another file has its name in the Trash now".to_string())
                             } else {
                                 bin.put_back(path, Path::new(&t.from)).map_err(|e| e.to_string())
                             };
                             match put {
                                 Ok(()) => {
-                                    back.push(t.from.clone());
+                                    back.push(Restored::at(&t.from));
                                     continue;
                                 }
                                 Err(e) => {
@@ -287,9 +314,10 @@ impl TrashStep {
                         }
                         Whereabouts::InTrash => elsewhere += 1,
                         Whereabouts::Erased => erased += 1,
-                        // it never left: nothing to put back, and the next redo takes it again
-                        Whereabouts::InPlace => {
-                            back.push(t.from.clone());
+                        // it never left: nothing to put back, and the next redo takes it again (it
+                        // keeps its mark: the file may have been swapped while it was in place)
+                        Whereabouts::InPlace { mark } => {
+                            back.push(Restored { from: t.from.clone(), mark: mark.clone() });
                             continue;
                         }
                     }
@@ -311,14 +339,21 @@ impl TrashStep {
             }
             TrashStep::Again { back, still_out } => {
                 let (mut list, mut failed) = (still_out.clone(), 0usize);
-                for from in back {
-                    match bin.trash(Path::new(from)) {
-                        Ok(at) => list.push(Trashed { from: from.clone(), now: Whereabouts::in_trash(at) }),
+                for r in back {
+                    let in_place = || Trashed { from: r.from.clone(), now: Whereabouts::InPlace { mark: r.mark.clone() } };
+                    // (another file took the place: it is not the photo's, the Trash is not asked)
+                    if FileMark::swapped(&r.mark, Path::new(&r.from)) {
+                        failed += 1;
+                        list.push(in_place());
+                        continue;
+                    }
+                    match bin.trash(Path::new(&r.from)) {
+                        Ok(at) => list.push(Trashed { from: r.from.clone(), now: Whereabouts::in_trash(at) }),
                         // (never erased without being asked: the file stays where it is, and
                         // is not lost sight of)
                         Err(_) => {
                             failed += 1;
-                            list.push(Trashed { from: from.clone(), now: Whereabouts::InPlace });
+                            list.push(in_place());
                         }
                     }
                 }
@@ -1653,6 +1688,11 @@ mod tests {
         Whereabouts::At { path: path.into(), mark: None }
     }
 
+    /// A file put back that is not there to be read, so it carries no mark.
+    fn restored(from: &str) -> Restored {
+        Restored { from: from.into(), mark: None }
+    }
+
     fn trashed(from: &str, now: Whereabouts) -> Trashed {
         Trashed { from: from.into(), now }
     }
@@ -1667,7 +1707,7 @@ mod tests {
             trashed("/b", at("/bin/b")),
             trashed("/c", Whereabouts::InTrash),
             trashed("/d", Whereabouts::Erased),
-            trashed("/e", Whereabouts::InPlace),
+            trashed("/e", Whereabouts::InPlace { mark: None }),
         ]);
         let (redo, note) = step.run(&bin);
         assert_eq!(
@@ -1677,7 +1717,7 @@ mod tests {
             )
         );
         let TrashStep::Again { back, still_out } = &redo else { panic!("{redo:?}") };
-        assert_eq!(back, &["/a".to_string(), "/e".to_string()], "what is in place again, in order");
+        assert_eq!(back, &[restored("/a"), restored("/e")], "what is in place again, in order");
         assert_eq!(still_out, &[trashed("/b", at("/bin/b")), trashed("/c", Whereabouts::InTrash), trashed("/d", Whereabouts::Erased)]);
         let (undo, note) = redo.run(&bin);
         assert_eq!(note, None);
@@ -1700,7 +1740,8 @@ mod tests {
     #[test]
     fn a_redo_that_can_t_trash_a_file_keeps_it_in_place_and_never_erases_it() {
         let bin = FakeBin { refuse: vec!["/a"], no_trash: vec!["/b"], ..Default::default() };
-        let step = TrashStep::Again { back: vec!["/a".into(), "/b".into(), "/c".into()], still_out: vec![trashed("/d", Whereabouts::InTrash)] };
+        let step =
+            TrashStep::Again { back: vec![restored("/a"), restored("/b"), restored("/c")], still_out: vec![trashed("/d", Whereabouts::InTrash)] };
         let (undo, note) = step.run(&bin);
         assert_eq!(note.as_deref(), Some("2 files could not be moved to the Trash and stay where they were"));
         let TrashStep::PutBack(list) = &undo else { panic!("{undo:?}") };
@@ -1708,14 +1749,14 @@ mod tests {
             list,
             &[
                 trashed("/d", Whereabouts::InTrash),
-                trashed("/a", Whereabouts::InPlace),
-                trashed("/b", Whereabouts::InPlace),
+                trashed("/a", Whereabouts::InPlace { mark: None }),
+                trashed("/b", Whereabouts::InPlace { mark: None }),
                 trashed("/c", at("/bin/c")),
             ]
         );
         assert_eq!(*bin.calls.lock().unwrap(), ["trash /a", "trash /b", "trash /c"]);
         let one = FakeBin { refuse: vec!["/a"], ..Default::default() };
-        let (_, note) = TrashStep::Again { back: vec!["/a".into()], still_out: vec![] }.run(&one);
+        let (_, note) = TrashStep::Again { back: vec![restored("/a")], still_out: vec![] }.run(&one);
         assert_eq!(note.as_deref(), Some("1 file could not be moved to the Trash and stays where it was"));
     }
 }
