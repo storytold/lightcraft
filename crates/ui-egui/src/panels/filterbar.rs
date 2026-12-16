@@ -9,6 +9,7 @@ mod actions_external155_tests;
 mod sdk_tests;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timeline;
 
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
@@ -28,7 +29,7 @@ use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
 /// Bar width (points) below which the controls take two rows.
-const WIDE: f32 = 1240.0;
+const WIDE: f32 = 1280.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -314,6 +315,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut row2 = row(ui, 1.0);
     let ui = &mut row1;
 
+    if toggle(
+        ui,
+        "timeline",
+        app.ui.timeline.is_some(),
+        "Capture Date Timeline",
+        FilterGlyph::Icon { icon: Icon::Calendar, tint: Color32::TRANSPARENT },
+    ) {
+        let _ = app.run("view.timeline", json!({}));
+    }
     // rating: operator + stars
     caption(ui, "Rating");
     let op_label = match f.rating_op {

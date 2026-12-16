@@ -12,6 +12,31 @@ fn photo(c: &mut Catalog, name: &str, date: &str) -> PhotoId {
     id
 }
 
+#[test]
+fn capture_histogram_skips_bad_dates_and_keeps_leap_days_in_the_cameras_month() {
+    let mut c = Catalog::new();
+    let last = photo(&mut c, "last.jpg", "2023-12-31T23:59:59");
+    let first = photo(&mut c, "first.jpg", "2024-01-01T00:00:00");
+    let leap = photo(&mut c, "leap.jpg", "2024-02-29T23:59:59-05:00");
+    let morning = photo(&mut c, "morning.jpg", "2024-02-29T00:00:00.250");
+    let invalid = photo(&mut c, "invalid.jpg", "2023-02-29T12:00:00");
+    let short = photo(&mut c, "short.jpg", "2024-02-日");
+    let bad_time = photo(&mut c, "bad-time.jpg", "2024-01-01T33:00:00");
+    let unknown = c.alloc_photo_id();
+    let p = Photo::new(unknown, Source::Demo { scene: 1 }, "unknown.jpg", "JPEG", 80, 60, "2024-03-01T00:00:00");
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ids = [leap, last, first, unknown, invalid, morning, short, bad_time];
+    let years = c.date_histogram(&ids, GroupBy::Year);
+    assert_eq!(years.undated, 4);
+    assert_eq!(years.counts["2023"], 1);
+    assert_eq!(years.counts["2024"], 3);
+    let mut months = c.date_histogram(&ids[..3], GroupBy::Month);
+    months.extend(&c, &ids[3..]);
+    assert_eq!(months.counts["2024-02"], 2);
+    assert_eq!(months.counts.len(), 3);
+    assert_eq!(c.date_histogram(&[morning, leap], GroupBy::Day).counts["2024-02-29"], 2);
+}
+
 /// ORF probes record both supported and preview-only outcomes, without changing other formats.
 #[test]
 fn orf_support_checks_keep_a_stamp_even_when_sensor_data_decodes() {

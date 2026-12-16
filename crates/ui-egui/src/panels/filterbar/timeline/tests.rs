@@ -1,0 +1,100 @@
+use crate::headless::Headless;
+use crate::tests_fixtures::SyntheticLibrary;
+use lightcraft_catalog::Op;
+use serde_json::json;
+use std::time::Duration;
+
+const T: Duration = Duration::from_secs(20);
+
+fn click(h: &mut Headless, widget: &str) {
+    let response = h.request("ui.clickWidget", json!({"id":widget}), T);
+    assert_eq!(response["ok"], true, "{response}");
+    h.step();
+    h.step();
+}
+
+#[test]
+fn timeline_keeps_the_start_of_a_range_when_paging_to_another_month() {
+    let library = SyntheticLibrary::with_photos("timeline-pages", 26);
+    let mut app = library.app();
+    let ids = app.session.visible_cloned();
+    for (i, &id) in ids.iter().enumerate() {
+        let month = if i < ids.len() / 2 { "01" } else { "02" };
+        let date = format!("2024-{month}-{:02}T00:00:00", i + 1);
+        app.session.catalog.apply(Op::SetCaptured { id, captured: Some(date) }).unwrap();
+    }
+    let mut h = Headless::new(app, [1500.0, 900.0], 1.0);
+    h.app.run("view.timeline", json!({"by":"day"})).unwrap();
+    h.step();
+    h.step();
+    let last = "timeline:2024-02-26";
+    let shown = |h: &Headless, name: &str| h.app.widgets.iter().any(|(id, _)| id == name);
+    assert!(!shown(&h, last));
+    let r = h.request("ui.clickWidget", json!({"id":"timeline:2024-01-02","shift":true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    for _ in 0..ids.len() {
+        if shown(&h, last) {
+            break;
+        }
+        click(&mut h, "button:timelineNext");
+        assert!(shown(&h, "button:timelineCancel"));
+    }
+    click(&mut h, last);
+    assert_eq!(h.app.session.filter.date_from.as_deref(), Some("2024-01-02"));
+    assert_eq!(h.app.session.filter.date_to.as_deref(), Some("2024-02-26"));
+    assert_eq!(h.app.session.visible().len(), ids.len() - 1);
+}
+
+#[test]
+fn timeline_filters_the_grid_by_range_then_drills_from_year_to_day() {
+    let library = SyntheticLibrary::with_photos("timeline-grid", 5);
+    let mut app = library.app();
+    let ids = app.session.visible_cloned();
+    for (id, day) in ids.into_iter().zip(["2022-05-01", "2023-08-03", "2024-02-29", "2024-03-01", "2025-01-01"]) {
+        app.session.catalog.apply(Op::SetCaptured { id, captured: Some(format!("{day}T08:30:00")) }).unwrap();
+    }
+    let mut h = Headless::new(app, [1500.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.timeline", json!({"on":true})).unwrap();
+    h.step();
+    h.step();
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label().is_some_and(|s| s.starts_with("2024,"))));
+    let center = |key: &str| h.app.widgets.iter().find(|(id, _)| id == key).unwrap().1.center();
+    let (a, b) = (center("timeline:2024"), center("timeline:2023"));
+    let r = h.request("ui.drag", json!({"x":a.x,"y":a.y,"toX":b.x,"toY":b.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.visible().len(), 3, "a backwards drag includes both ends");
+    click(&mut h, "timeline:2024");
+    assert_eq!(h.app.session.visible().len(), 2);
+    click(&mut h, "timeline:2024-02");
+    click(&mut h, "timeline:2024-02-29");
+    assert_eq!(h.app.session.filter.date.as_deref(), Some("2024-02-29"));
+    assert_eq!(h.app.session.visible().len(), 1);
+    click(&mut h, "button:timelineAll");
+    assert_eq!(h.app.session.visible().len(), 5);
+    // The same inclusive range is available without a pointer drag.
+    use craft::ui::runtime::focus::{self, FocusTarget};
+    let target = |h: &Headless, name: &str| h.app.widget_hits.iter().find(|(id, _)| id == name).unwrap().1.id;
+    assert!(focus::request(&h.view.ctx, FocusTarget::Id(target(&h, "timeline:2022"))));
+    h.step();
+    let key = |h: &mut Headless, key: &str, shift: bool| {
+        let r = h.request("ui.key", json!({"key":key,"shift":shift}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+    };
+    key(&mut h, "Enter", true);
+    assert!(h.app.widgets.iter().any(|(id, _)| id == "button:timelineCancel"), "the first activation chooses a start");
+    key(&mut h, "Tab", false);
+    assert_eq!(focus::focused_rec(&h.view.ctx).map(|f| f.stop.id), Some(target(&h, "timeline:2023")));
+    key(&mut h, "Enter", false);
+    assert_eq!(h.app.session.visible().len(), 2);
+    assert_eq!(h.app.session.filter.date_from.as_deref(), Some("2022"));
+    assert_eq!(h.app.session.filter.date_to.as_deref(), Some("2023"));
+    click(&mut h, "filter:timeline");
+    assert!(h.app.ui.timeline.is_none() && h.app.ui.filter_bar);
+}
