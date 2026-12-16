@@ -159,6 +159,8 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                         if tx.send(done).is_err() {
                             break;
                         }
+                        // free the slot now, so a job queued for it doesn't wait for the host's wake
+                        drop(_free);
                         // after the send, so the result is there when the host wakes; the lock is
                         // released before the call
                         let wake = shared.wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
