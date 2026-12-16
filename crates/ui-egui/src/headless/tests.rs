@@ -728,6 +728,43 @@ fn naming_a_face_in_the_loupe() {
     assert!(h.app.ui.name_edit.is_none());
 }
 
+/// A face box too small to hold its × still has one, beside it, and it removes the box; of two overlapping boxes,
+/// the one the pointer is on (the smaller) is the one its controls act on.
+#[test]
+fn a_small_or_covered_face_box_can_be_removed() {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let id = h.app.session.active().unwrap();
+    let face = |x0, y0, x1, y1, name: &str| lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0, y0, x1, y1 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: Some(name.into()),
+        description: None,
+    };
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    // a big box, a tiny one inside it, and a tiny one on its own
+    meta.regions = vec![face(0.2, 0.2, 0.6, 0.7, "Big"), face(0.40, 0.40, 0.41, 0.41, "Inside"), face(0.80, 0.30, 0.81, 0.31, "Small")];
+    h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    h.app.ui.face_boxes = true;
+    h.settle(SETTLE);
+    let names =
+        |h: &Headless| -> Vec<String> { h.app.session.catalog.photo(id).unwrap().meta.regions.iter().filter_map(|r| r.name.clone()).collect() };
+    for (x, y, gone) in [(0.805, 0.305, "Small"), (0.405, 0.405, "Inside")] {
+        h.request("ui.pointer", json!({"events": [{"kind": "move", "x": x, "y": y}]}), t);
+        h.step();
+        h.step();
+        let index = names(&h).iter().position(|n| n == gone).unwrap();
+        let r = h.request("ui.clickWidget", json!({"id": format!("regionRemove:{index}")}), t);
+        assert_eq!(r["ok"], true, "{gone}: {r}");
+        h.step();
+        h.step();
+        assert!(!names(&h).iter().any(|n| n == gone), "{gone} is still there: {:?}", names(&h));
+    }
+    assert_eq!(names(&h), ["Big"]);
+}
+
 /// Adding a face model: the dialog shows the file's terms, the model is installed only once they are
 /// accepted, and a file LightCraft cannot use only says why.
 #[test]
@@ -1080,7 +1117,7 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     let page = crate::panels::person::PersonPage {
         name: "Jane Doe".into(),
         total: 1,
-        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }],
+        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }].into(),
         more: ids[1..6]
             .iter()
             .zip([0.95, 0.80, 0.80, 0.80, 0.60])
@@ -1088,9 +1125,11 @@ fn person_more_confirms_all_above_with_one_undo_step() {
             .collect(),
         ready: true,
         pending: 0,
+        ..Default::default()
     };
     let set_page = |h: &mut Headless| {
-        h.app.caches.person_page = Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.caches.faces_indexed, 0.0, Arc::new(page.clone())));
+        h.app.caches.person_page =
+            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page.clone())));
         h.step();
     };
     h.app.ui.dismissed_faces.insert((ids[4].0, 0));
@@ -1448,6 +1487,107 @@ fn hovering_the_applied_profile_drops_the_last_hover() {
     h.request("ui.hoverWidget", json!({"id": "profileCell:lc.vivid"}), t);
     h.step();
     assert!(h.app.hover_preview.is_none(), "the applied profile is shown, not the last hovered one");
+}
+
+/// A film pack of hundreds of imported LUTs: the browser builds only the cells in view (and
+/// raises the variant-texture budget for them), not a tile for every profile every frame.
+#[test]
+fn profile_browser_with_a_large_lut_pack_builds_only_visible_cells() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    const PACK: &str = "VSCO Film";
+    for i in 0..200 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:vsco-{i:03}"),
+            name: format!("Portra {i:03}"),
+            group: PACK.into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    let r = h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    assert_eq!(r["result"]["open"], true, "{r}");
+    h.settle(SETTLE);
+    h.step();
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    let first = cells(&h);
+    // built-in groups plus a window of rows, never the whole 200
+    assert!(!first.is_empty(), "the browser builds cells");
+    assert!(first.len() < 80, "{} cells built (not the whole pack)", first.len());
+    assert!(h.app.renderer.variant_textures() < 80, "{} thumbnails", h.app.renderer.variant_textures());
+    // scrolling brings the pack (and later pack rows) into view
+    let r = h.request("ui.hoverWidget", json!({"id": first.first().cloned().unwrap_or_default()}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..40 {
+        h.request("ui.scroll", json!({"dy": -600}), t);
+        h.step();
+    }
+    h.step();
+    let later = cells(&h);
+    assert!(later.iter().any(|w| w.starts_with("profileCell:lut:vsco-")), "the pack is listed after scrolling: {later:?}");
+    let deep = later.iter().filter_map(|w| w.strip_prefix("profileCell:lut:vsco-")).filter_map(|n| n.parse::<usize>().ok()).max();
+    assert!(deep.is_some_and(|n| n > 50), "scrolled pack rows: {deep:?}");
+    assert!(later.len() < 80, "{} cells still built after scrolling", later.len());
+    h.settle(SETTLE);
+}
+
+/// A focused profile cell stays built after it is scrolled far out of view, so keyboard focus
+/// and its accessibility node are not dropped (the Keyword List's pattern).
+#[test]
+fn a_focused_profile_cell_stays_built_when_scrolled_out_of_view() {
+    let mut h = demo([1400.0, 700.0]);
+    let t = Duration::from_secs(10);
+    for i in 0..60 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:pack-{i:03}"),
+            name: format!("Look {i:03}"),
+            group: "Film Pack".into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    let target = "profileCell:lc.color".to_string();
+    let before = cells(&h);
+    assert!(before.contains(&target), "built-in cell is in view: {before:?}");
+    assert!(!before.iter().any(|w| w.starts_with("profileCell:lut:")), "the pack is still below the fold: {before:?}");
+    crate::panels::profiles::Held::hold_for_test(&h.view.ctx, "", "lc.color");
+    h.step();
+    assert!(cells(&h).contains(&target), "still built while in view after hold: {:?}", cells(&h));
+    // ui.scroll is a wheel at the pointer: hover the browser so the right panel takes it
+    let r = h.request("ui.hoverWidget", json!({"id": target.clone()}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let mut after = Vec::new();
+    for _ in 0..50 {
+        h.request("ui.scroll", json!({"dy": -800}), t);
+        h.step();
+        after = cells(&h);
+        // pack cells only appear once the wheel has actually moved the band
+        if after.iter().any(|w| w.starts_with("profileCell:lut:")) {
+            break;
+        }
+    }
+    assert!(after.iter().any(|w| w.starts_with("profileCell:lut:")), "the scroll reached the pack (the wheel hit the browser): {after:?}");
+    // "Still built" only proves `Held` retention if the target is *outside* the expanded band
+    // (`clip_rect` expanded by the 48 pt overscan in `visible`). The panel body is the scroll
+    // viewport stand-in: keep scrolling until the registered rect clears it by that overscan.
+    let rect = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == &target).map(|(_, r)| *r);
+    let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
+    for _ in 0..50 {
+        let Some(tr) = rect(&h) else { break };
+        if tr.bottom() <= panel.top() - 48.0 {
+            break;
+        }
+        h.request("ui.scroll", json!({"dy": -800}), t);
+        h.step();
+        after = cells(&h);
+    }
+    let tr = rect(&h).expect("the focused cell is still registered (Held)");
+    assert!(tr.bottom() <= panel.top() - 48.0, "the target row is outside the expanded band (48 pt overscan): {tr:?} panel {panel:?}");
+    assert!(after.contains(&target), "the focused cell is still built after scrolling out of view: {target}; cells: {after:?}");
 }
 
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
@@ -1863,7 +2003,7 @@ fn return_confirms_the_one_field_dialogs() {
         }
         assert_eq!(h.app.ui.dialog, None, "Return confirmed the dialog ({typed})");
     };
-    confirm(&mut h, Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true }, "Weddings");
+    confirm(&mut h, Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None }, "Weddings");
     assert!(album(&h, "Weddings").is_some(), "New Album");
     confirm(&mut h, Dialog::RenameAlbum { id: garden, name: "Garden".into() }, "Flowers");
     assert_eq!(album(&h, "Flowers"), Some(garden), "Rename Album");
@@ -5126,6 +5266,7 @@ fn settings_dialog_by_keyboard_and_clicks() {
     for _ in 0..4 {
         h.step();
     }
+    h.app.ui.settings.film_names = true; // not the default: the click turns it off
     h.request("ui.clickWidget", json!({"id": "check:settings.filmNames"}), t);
     assert!(!h.app.ui.settings.film_names);
     h.request("ui.clickWidget", json!({"id": "button:settingsGridBadges-1"}), t);
@@ -5156,7 +5297,8 @@ fn settings_dialog_by_keyboard_and_clicks() {
         assert_eq!(budget(), 1024 << 20, "applied through app.memoryBudget");
         h.request("ui.clickWidget", json!({"id": "button:settingsMemory-0"}), t);
         h.step();
-        let automatic = (default_budget() >> 20) << 20;
+        // automatic sends `mb: 0`: the engine's own default, not rounded to a whole MB (#3072)
+        let automatic = default_budget();
         assert_eq!(h.app.session.media.budget(), cache_share(automatic), "back to automatic");
         assert_eq!(budget(), automatic, "back to automatic");
     }
