@@ -71,14 +71,17 @@ if [[ "$SKIP_BUILD" = 0 ]]; then
   prepare_fonts
   (cd "$ROOT" && cargo build --release --locked -p lightcraft -p lightcraft-cli --features lightcraft/heif,lightcraft-cli/heif \
     ${CROSS_TARGET:+--target "$CROSS_TARGET"})
-  # The man-and-completions example writes lightcraft-cli's man pages and shell completions below. It is
-  # built in its own cargo run (built with the binaries, its dev-dependencies' features would be unified
-  # into them) and for the host, since a cross build cannot run it.
-  (cd "$ROOT" && cargo build --release --locked -p lightcraft-cli --example man-and-completions)
 fi
 BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}release"
 # Host-built: the example is run here, so a cross build finds it in the host's release directory.
 HOST_BIN="$CARGO_TARGET_DIR/release"
+# The man-and-completions example writes lightcraft-cli's man pages and shell completions below. It is
+# built in its own cargo run (built with the binaries, its dev-dependencies' features would be unified
+# into them) and for the host, since a cross build cannot run it. A --skip-build run builds it only when
+# it is missing, so a job that built the binaries itself does not need to build it again.
+if [[ "$SKIP_BUILD" = 0 || ! -x "$HOST_BIN/examples/man-and-completions" ]]; then
+  (cd "$ROOT" && cargo build --release --locked -p lightcraft-cli --example man-and-completions)
+fi
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
