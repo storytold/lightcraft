@@ -93,3 +93,59 @@ fn fullscreen_preview_hides_idle_cursor_and_restores_on_move_and_exit() {
     }
     assert_ne!(h.last_cursor, egui::CursorIcon::None, "cursor does not auto-hide outside full-screen preview");
 }
+
+#[test]
+fn fullscreen_preview_cursor_wakes_on_wheel_scroll_and_pinch() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("fullscreen-cursor-scroll", 2);
+    let mut app = lib.app();
+    app.ui.settings.gpu = false;
+    app.services.local_places = Some(Vec::new());
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+
+    let center = h.app.image_rect.expect("image shown").center();
+    h.app.synthetic.push(Event::PointerMoved(center));
+    h.step();
+    key(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen);
+
+    for (label, event) in [
+        (
+            "notched wheel zoom",
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ),
+        (
+            "trackpad point scroll",
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 24.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ),
+        ("pinch zoom", Event::Zoom(1.1)),
+    ] {
+        for _ in 0..IDLE_FRAMES {
+            h.step();
+        }
+        assert_eq!(h.last_cursor, egui::CursorIcon::None, "{label}: cursor hid before gesture");
+
+        h.app.synthetic.push(event);
+        h.step();
+        assert_ne!(h.last_cursor, egui::CursorIcon::None, "{label}: wakes the hidden cursor");
+    }
+
+    for _ in 0..IDLE_FRAMES {
+        h.step();
+    }
+    assert_eq!(h.last_cursor, egui::CursorIcon::None, "cursor hides again once gestures stop");
+}
