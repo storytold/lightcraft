@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Double-click back to the grid
+- View ▸ Loupe Overlay ▸ Double-Click Returns to Grid: with it on, a double-click on the photo in the loupe goes back to the grid (or
+  to the person's page the photo was opened from), as Esc does, so the grid and the loupe swap with the mouse as in
+  Lightroom. A single click still zooms, a moment later, once it is clear that no second click follows, so a
+  double-click never zooms in on the way. Off by default: a double-click toggles the zoom as before.
+
 ### Exposure no longer burns out JPEGs (process 22)
 - Raising Exposure on a JPEG, PNG or TIFF used to turn every tone it lifted past white flat white, so a small
   move could ruin the highlights. It now brightens the shadows and midtones by the full amount and eases the
