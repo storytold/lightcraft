@@ -378,6 +378,9 @@ mod imp {
     fn prepare(s: &mut Session, id: PhotoId, search: bool) -> Option<Prepared> {
         let tag = s.faces.index.tag.clone();
         let photo = s.catalog.photo(id)?.clone();
+        if search && !photo.in_library() {
+            return None;
+        }
         let todo: Vec<Rect> =
             photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face && s.faces.index.needs(id.0, &r.rect)).map(|r| r.rect).collect();
         // finding faces needs the detector the user may not have downloaded: such a photo is left unsearched, not marked as searched
@@ -425,8 +428,7 @@ mod imp {
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
         }
-        s.faces.in_flight.remove(&d.id);
-        if s.catalog.photo(d.id).is_none_or(|p| crate::media::content_key(p) != d.content) {
+        if s.catalog.photo(d.id).is_none_or(|p| !p.in_library() || crate::media::content_key(p) != d.content) {
             return (0, 0);
         }
         if d.detect_wanted {
@@ -460,6 +462,11 @@ mod imp {
     fn collect(s: &mut Session) -> (usize, usize) {
         let finished = s.faces.worker.as_ref().map(Worker::finished).unwrap_or_default();
         finished.into_iter().fold((0, 0), |(e, f), d| {
+            // A synchronous faces.index may have worked on this photo too. Only the
+            // worker that took a slot in this reserve can give it back.
+            if d.epoch == s.faces.epoch {
+                s.faces.in_flight.remove(&d.id);
+            }
             let (de, df) = ingest(s, d);
             (e + de, f + df)
         })
@@ -663,7 +670,7 @@ mod imp {
         // A host that wakes less often needs more work in reserve between refills. Keep the
         // old 50 ms default for other callers, and bound even an untrusted interval.
         let refill = match p.get("refillMs") {
-            None => 50,
+            None | Some(Value::Null) => 50,
             Some(ms) => ms.as_u64().ok_or_else(|| bad(C, "refillMs must be a non-negative integer"))?.clamp(50, 250),
         };
         let reserve = (target + PREFETCH) * refill.div_ceil(50) as usize;
@@ -709,13 +716,18 @@ mod imp {
         if target > 0 && s.faces.worker.is_none() && !s.faces.queue.is_empty() {
             s.faces.worker = Worker::start(max_workers(), s.faces.epoch);
         }
-        // Only job descriptions wait in reserve. The same worker and memory limits govern decoding.
+        // A prepared job can share the preview already in memory. The same worker and
+        // memory limits govern new decodes, even with a longer refill interval.
         if let Some(w) = &s.faces.worker {
             w.allow(target, pace);
         }
         // the GPU is held back the same way: a light pace leaves it mostly free for the window's own renders
         let (runs, share) = crate::faces_worker::gpu_pace(pace);
         lightcraft_gpu::faces::set_pace(runs, share);
+        // File checks for these jobs can wait for the next progress wake. A visible
+        // request for the same path will still wake the window as soon as it is ready.
+        let prefetch = s.media.availability.for_prefetch();
+        let visible = std::mem::replace(&mut s.media.availability, prefetch);
         while target > 0 && s.faces.in_flight.len() < reserve {
             let Some(id) = s.faces.queue.pop() else { break };
             let Some(job) = prepare(s, id, true) else { continue };
@@ -725,6 +737,7 @@ mod imp {
                 break;
             }
         }
+        s.media.availability = visible;
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
         let peak = track(s, pending as u64);
         if pending > 0
@@ -1244,7 +1257,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full, refillMs?: 50} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers} — collects finished photos and queues work until the next call (refillMs, capped at 250). Pace limits simultaneous decodes (none when paused, one when light, half the machine's threads when normal, four fifths when full). Inactive until face recognition is on in Settings with a model chosen",
+            "{pace?: pause | light | normal | full, refillMs?: 50} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers} — collects finished photos and queues work until the next call (refillMs defaults to 50 and is limited to 50–250 ms). Pace limits simultaneous decodes (none when paused, one when light, half the machine's threads when normal, four fifths when full). Inactive until face recognition is on in Settings with a model chosen",
             super::always,
             imp::pump
         ),

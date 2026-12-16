@@ -818,8 +818,8 @@ pub fn pump_ui_input(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
 pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     watch_downloads(app, ctx);
     let (pace, in_front) = scan_pace(app, ctx, now);
-    // Let input change the worker limit straight away, even between scheduled refills.
-    if now < app.caches.faces_next_pump && pace == app.caches.faces_pace {
+    // Let input change the worker limit and collect the last result straight away.
+    if now < app.caches.faces_next_pump && pace == app.caches.faces_pace && !app.session.face_scan_drained() {
         schedule_scan(app, ctx);
         return;
     }
@@ -832,14 +832,11 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     // the progress bar's whole: the most photos that were left at once since the scan last finished (the engine keeps
     // it, so Settings and the activity stack agree)
     app.caches.faces_peak = v["peak"].as_u64().unwrap_or(0);
-    // Take results sooner when something else is already drawing frames. Once every
-    // remaining photo is with a worker, accept the final wake even within this interval.
-    let in_flight = v["inFlight"].as_u64().unwrap_or(0);
+    // Take results sooner when something else is already drawing frames, including
+    // while the last batch is still running.
     app.caches.faces_next_pump = now
-        + if app.caches.faces_pending > in_flight {
+        + if app.caches.faces_pending > 0 {
             0.05
-        } else if in_flight > 0 {
-            0.0
         } else if app.caches.faces_active {
             1.0
         } else {

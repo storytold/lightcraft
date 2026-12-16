@@ -386,6 +386,103 @@ fn losing_the_model_on_disk_stops_the_reserve_when_the_scan_goes_inactive() {
 }
 
 #[test]
+fn a_reserved_scan_follows_renames_and_leaves_deleted_photos_alone() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    let d = temp("scan-moves");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (renamed, deleted, unchanged) = import_three_photos(&mut s, &d);
+    let face = region(0.1, None);
+    for id in [renamed, deleted, unchanged] {
+        set_regions(&mut s, id, vec![face.clone()]);
+    }
+    // Let the scan take the old paths, but hold the first read until both edits are committed.
+    let load = s.media.file_loader.clone().unwrap();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    s.media.file_loader = Some(Arc::new(move |path, edge, spec| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        load(path, edge, spec)
+    }));
+    let options = json!({"pace": "light", "refillMs": 250});
+    let started = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(started["inFlight"], s.catalog.len());
+    s.execute("photo.rename", &json!({"ids": [renamed.0], "template": "moved"})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [deleted.0]})).unwrap();
+    release.send(()).unwrap();
+    let finish = |s: &mut Session| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.execute("faces.pump", &options).unwrap()["pendingPhotos"] != 0 {
+            assert!(Instant::now() < deadline, "the scan did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    finish(&mut s);
+    assert!(s.faces.index.contains(renamed.0, &face.rect), "retry the new path");
+    assert!(s.faces.index.contains(unchanged.0, &face.rect));
+    assert!(!s.faces.index.contains(deleted.0, &face.rect), "skip Recently Deleted");
+    s.execute("edit.undo", &json!({})).unwrap();
+    finish(&mut s);
+    assert!(s.faces.index.contains(deleted.0, &face.rect), "restoring it makes it eligible again");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn scan_file_checks_wake_only_for_answers_the_window_needs() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let d = temp("scan-wake");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, b, c) = import_three_photos(&mut s, &d);
+    for id in [a, b, c] {
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let (events, next) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    let wake = events.clone();
+    s.media.availability.run_in_background(Arc::new(move || wake.send("wake".to_owned()).unwrap()));
+    s.media.availability.set_probe(Arc::new(move |path| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            events.send(path.to_owned()).unwrap();
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        if path == "grid" {
+            events.send(path.to_owned()).unwrap();
+        }
+        false
+    }));
+    s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    let event = || next.recv_timeout(Duration::from_secs(60)).unwrap();
+    let first = event();
+    assert!(s.media.availability.pending() > 0);
+    // The grid asks about one file already being checked and another behind the scan.
+    assert_eq!(s.media.availability.exists(&first), None);
+    assert_eq!(s.media.availability.exists("grid"), None);
+    release.send(()).unwrap();
+    assert_eq!(event(), "wake", "promote the check shared with the grid");
+    assert_eq!(event(), "grid", "answers used only for the scan should stay quiet");
+    assert_eq!(event(), "wake", "a separate visible request wakes immediately");
+    drop(s);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn an_omitted_or_null_refill_uses_the_same_scan_limit() {
+    let d = temp("null-refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    let omitted = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let explicit = s.execute("faces.pump", &json!({"pace": "light", "refillMs": null})).unwrap();
+    assert_eq!(explicit, omitted);
+    assert!(s.execute("faces.pump", &json!({"refillMs": -1})).is_err());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
 fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
     let d = temp("refill");
     let (mut s, _) = fresh_library(&d, 64);
@@ -416,7 +513,9 @@ fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
     assert_eq!(restarted["inFlight"], restarted["pendingPhotos"]);
     requests.try_recv().expect("start");
     requests.recv_timeout(std::time::Duration::from_secs(60)).expect("the last result wakes the host");
+    assert!(s.face_scan_drained(), "the final wake should bypass the ordinary refill interval");
     assert_eq!(s.execute("faces.pump", &options).unwrap()["pendingPhotos"], 0);
+    assert!(!s.face_scan_drained(), "only until the results have been collected");
     assert_eq!(s.faces.index.len(), s.catalog.photos().count(), "each face indexed once");
     let _ = std::fs::remove_dir_all(&d);
 }

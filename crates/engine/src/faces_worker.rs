@@ -433,6 +433,10 @@ impl Worker {
         self.limit.set_epoch(Some(epoch));
     }
 
+    pub fn drained(&self) -> bool {
+        self.limit.slots.lock().unwrap_or_else(PoisonError::into_inner).outstanding == 0
+    }
+
     pub fn submit(&self, embedder: Arc<Embedder>, prepared: Prepared) -> bool {
         let mut slots = self.limit.slots.lock().unwrap_or_else(PoisonError::into_inner);
         if self.jobs.send((embedder, prepared)).is_err() {

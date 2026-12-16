@@ -32,16 +32,7 @@ impl LightcraftApp {
             // "is the original there?" (grid, Info panel, Missing Photos) answers from a cache a
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
-            let activity = self.session.activity.clone();
-            self.session.media.availability.run_in_background(std::sync::Arc::new(move || {
-                // Preparing scan jobs queues file checks too. Collect those answers on the
-                // scan's next progress frame instead of waking again for each photo.
-                if activity.any_of(&["faces"]) {
-                    repaint.request_repaint_after(crate::progress::BACKGROUND_REFRESH);
-                } else {
-                    repaint.request_repaint();
-                }
-            }));
+            self.session.media.availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             self.styled = true;
             self.font_language = self.ui.language;
         } else if self.font_language != self.ui.language {

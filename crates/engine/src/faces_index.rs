@@ -584,7 +584,7 @@ pub(crate) struct FacesState {
     pub queue_stamp: Option<u64>,
     /// When the index was last written to its cache file by the background pump.
     pub saved_at: Option<std::time::Instant>,
-    /// Bumped when a scan is stopped or its model or library changes.
+    /// Bumped when prepared jobs no longer belong to the current scan.
     pub epoch: u64,
     /// Photos already searched for faces.
     pub scanned: Scanned,
@@ -626,6 +626,17 @@ impl FacesState {
         self.in_flight.clear();
         self.task = None;
         self.peak = 0;
+        self.invalidate_jobs();
+    }
+
+    /// An edit moved a reserved file or changed its library membership. Rebuild just the
+    /// bounded reserve from the new catalog, keeping the backlog and the progress row.
+    pub fn requeue_reserve(&mut self) {
+        self.queue.extend(self.in_flight.drain());
+        self.invalidate_jobs();
+    }
+
+    fn invalidate_jobs(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(worker) = &self.worker {
             worker.set_epoch(self.epoch);
