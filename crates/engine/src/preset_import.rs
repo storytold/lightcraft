@@ -533,6 +533,15 @@ pub fn group_from_dir(dir: &str) -> Option<String> {
     dir.split(['/', '\\']).rev().find(|p| !p.is_empty() && !generic(p) && !bundle(p)).map(str::to_string)
 }
 
+/// The group a profile (a Look) at `inner` in a zip named `zip_stem` goes to when it names none: the group of the
+/// entry's folder in the zip, else of the zip's name ([`group_from_dir`]), else none (the profile's `Imported`). It
+/// depends on the zip alone, never on how the import found it (the zip chosen itself, or a folder holding it), so both
+/// import commands and both ways of finding a zip give the same profile (a profile without a UUID is found again by
+/// its name and group). A preset in the zip still falls back to the folder the zip was found in.
+pub fn zip_look_group(inner: &str, zip_stem: &str) -> Option<String> {
+    inner.rsplit_once('/').and_then(|(d, _)| group_from_dir(d)).or_else(|| group_from_dir(zip_stem))
+}
+
 /// The group a file found in imported folder `top` goes to when it names none: [`group_from_dir`] of the path from
 /// `top` (inclusive) to the file's folder. Both import commands group a folder's files by it, so a profile file without
 /// a group of its own lands in the same group (and is the same profile) whichever one reads it.
@@ -616,14 +625,17 @@ pub struct ReadFile {
 pub fn read_presets_and_profiles(name: &str, bytes: &[u8], group: Option<String>) -> ReadFile {
     let mut profiles = Vec::new();
     let mut entry_errors = Vec::new();
-    let presets = read(name, bytes, group, &mut profiles, &mut entry_errors);
+    let presets = read(name, bytes, group.clone(), group, &mut profiles, &mut entry_errors);
     ReadFile { presets, profiles, entry_errors }
 }
 
+/// `look_group`: the group a profile (a Look) read here goes to when it names none; `group` the one a preset does.
+/// They differ inside a zip ([`zip_look_group`]).
 fn read(
     name: &str,
     bytes: &[u8],
     group: Option<String>,
+    look_group: Option<String>,
     profiles: &mut Vec<crate::look_profiles::LookFile>,
     entry_errors: &mut Vec<(String, String)>,
 ) -> Result<Vec<Imported>, String> {
@@ -654,7 +666,7 @@ fn read(
                     crate::preset_luminar::read_mplumpack_within(&inner, &data, &mut budget)
                 } else {
                     // (zips inside are passed over above: no entry errors come from below)
-                    read(&inner, &data, dir_group, profiles, &mut Vec::new())
+                    read(&inner, &data, dir_group, zip_look_group(&inner, &stem), profiles, &mut Vec::new())
                 };
                 match read {
                     Ok(v) => out.extend(v),
@@ -689,7 +701,7 @@ fn read(
             if crate::look_profiles::is_look(props) {
                 // (a profile whose copy is larger than the library can read back is this file's failure: a zip's other
                 // entries are still read)
-                profiles.push(crate::look_profiles::from_props(props, &d.values, &stem, group, text.trim_start_matches('\u{feff}'))?);
+                profiles.push(crate::look_profiles::from_props(props, &d.values, &stem, look_group, text.trim_start_matches('\u{feff}'))?);
                 return Ok(Vec::new());
             }
             let name = props.get("crs:Name").and_then(|v| v.first()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or(stem);

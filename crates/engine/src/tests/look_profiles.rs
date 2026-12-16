@@ -2536,3 +2536,31 @@ fn kept_profile_photos_are_dropped_after_the_outermost_command() {
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
     assert!(s.take_kept_own_profile().is_empty());
 }
+
+/// A profile without a UUID, group or cluster at the root of a zip with a generic name (`Film Pack/presets.zip`) goes to
+/// the same group whichever way the zip is found: chosen itself (either import command) or in its folder (Import
+/// Presets). A profile without a UUID is found again by its name and group, so it is one profile, not two. Before, the
+/// folder gave it `Film Pack` and the zip chosen itself `Imported`.
+#[test]
+fn a_zip_profile_gets_one_group_however_the_zip_is_found() {
+    let src = temp_dir("zipgroup");
+    let pack = src.join("Film Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    let bare = look_xmp("Bare Look", None, "", SETTINGS, false).replace(r#"crs:Cluster="Test Pack Cluster" "#, "").replace(r#"crs:UUID="" "#, "");
+    assert!(!bare.contains("Cluster") && !bare.contains("crs:UUID"), "{bare}");
+    let zip = pack.join("presets.zip");
+    std::fs::write(&zip, crate::preset_import::tests::zip(&[("bare.xmp", bare.as_bytes())], true)).unwrap();
+    let (dir, zip) = (pack.to_string_lossy().to_string(), zip.to_string_lossy().to_string());
+    let looks = |s: &Session| s.lut_profiles.iter().filter(|p| p.look.is_some()).map(|p| (p.name.clone(), p.group.clone())).collect::<Vec<_>>();
+    // the folder and the zip in it, in one Import Presets
+    let mut s = Session::with_demo();
+    let r = s.execute("preset.import", &json!({"paths": [dir, zip]})).unwrap();
+    assert_eq!(looks(&s).len(), 1, "one profile: {r}");
+    // the zip with Import Profile, then its folder with Import Presets
+    let mut t = Session::with_demo();
+    t.execute("profile.import", &json!({"paths": [zip]})).unwrap();
+    let r = t.execute("preset.import", &json!({"paths": [dir]})).unwrap();
+    assert_eq!(looks(&t).len(), 1, "one profile: {r}");
+    assert_eq!(looks(&s), looks(&t));
+    let _ = std::fs::remove_dir_all(&src);
+}
