@@ -185,6 +185,7 @@ pub fn format(m: Modifiers, k: Key) -> Option<String> {
         Key::CloseBracket => "]",
         Key::Quote => "'",
         Key::Comma => ",",
+        Key::Period => ".",
         Key::Backtick => "`",
         k => k.name(),
     };
@@ -285,6 +286,7 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
                             "]" => Some(Key::CloseBracket),
                             "'" => Some(Key::Quote),
                             "," => Some(Key::Comma),
+                            "." => Some(Key::Period),
                             _ => None,
                         })
                         .filter(|k| !is_modifier(*k))?,
@@ -510,13 +512,29 @@ fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id
     if keymap.iter().any(|(other, sc)| other != id && find_bindable(other).is_some() && parse(sc) == Some(shortcut)) { None } else { Some(command) }
 }
 
-/// Whether the Map view takes `sc`, the key of menu command `id`, for its own command (Cmd+1 picks a
+/// The default thumbnail keys have no grid to size in Detail. Keep custom bindings independent
+/// and leave the plus alias and the native menu in sync with the regular shortcut pass.
+fn edit_key_command(app: &LightcraftApp, id: &'static str, key: (Modifiers, Key)) -> &'static str {
+    if tool_panel(app) != crate::state::RightPanel::Edit {
+        return id;
+    }
+    let target = match (id, key) {
+        ("view.thumbSizeUp", (m, Key::Equals | Key::Plus)) if m == Modifiers::NONE => "develop.nudgeFocused",
+        ("view.thumbSizeUp", (m, Key::Plus)) if m == Modifiers::SHIFT => "develop.increaseFocusedLarge",
+        ("view.thumbSizeDown", (m, Key::Minus)) if m == Modifiers::NONE => "develop.decreaseFocused",
+        _ => return id,
+    };
+    if app.ui.settings.keymap.contains_key(target) { id } else { target }
+}
+
+/// Whether the current view takes `sc`, the key of menu command `id`, for its own command (Cmd+1 picks a
 /// map style there, not the Light section): the menus then don't show it on `id`, so the macOS menu
 /// bar doesn't claim the key before the Map view sees it.
 pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
     let (Some(b), Some(key)) = (find_bindable(id), parse(sc)) else { return false };
-    app.ui.view == crate::state::ViewMode::Map
-        && grid_key_command(&app.ui.settings.keymap, false, true, app.ui.fullscreen, b.id, key).is_some_and(|c| c != b.id)
+    edit_key_command(app, b.id, key) != b.id
+        || (app.ui.view == crate::state::ViewMode::Map
+            && grid_key_command(&app.ui.settings.keymap, false, true, app.ui.fullscreen, b.id, key).is_some_and(|c| c != b.id))
 }
 
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
@@ -827,7 +845,7 @@ fn pressed_in(
                         aliased.push(("view.zoomToggle", json!({})));
                     }
                 } else {
-                    fire.push(id.to_string());
+                    fire.push(edit_key_command(app, id, (m, k)).to_string());
                 }
             }
         }
@@ -838,7 +856,7 @@ fn pressed_in(
                 && !taken.contains(&(m, k))
                 && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
             {
-                aliased.push((id, serde_json::from_str(params).unwrap_or_default()));
+                aliased.push((edit_key_command(app, id, (m, k)), serde_json::from_str(params).unwrap_or_default()));
             }
         }
         fixed_photo_keys(i, &native, &taken, grid_navigation, &mut fire);
