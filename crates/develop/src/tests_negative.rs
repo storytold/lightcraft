@@ -254,3 +254,13 @@ fn the_old_group_name_means_both_new_ones() {
     assert!(SettingsGroup::default_copy().contains(&SettingsGroup::ConvertNegative));
     assert!(SettingsGroup::default_copy().contains(&SettingsGroup::NegativeMeasurement));
 }
+
+#[test]
+fn a_preset_from_an_unconverted_photo_keeps_its_measurement_and_no_conversion() {
+    let mut s = on();
+    s.negative.enabled = false;
+    let measured = crate::presets::preset_settings(&s, &[SettingsGroup::NegativeMeasurement]);
+    let keys: Vec<&str> = measured["negative"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert!(keys.contains(&"measured") && !keys.contains(&"enabled"), "{keys:?}");
+    assert!(crate::presets::preset_settings(&s, &[SettingsGroup::ConvertNegative]).get("negative").is_none());
+}

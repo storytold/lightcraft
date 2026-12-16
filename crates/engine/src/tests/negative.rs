@@ -2003,3 +2003,31 @@ fn updating_a_preset_keeps_which_negative_groups_it_had() {
         assert_eq!(a, b, "the keys stay the same");
     }
 }
+
+/// A preset made from a photo whose conversion is off (a roll measurement leaves it off) keeps the measurement when
+/// that is what was asked for, and never carries the conversion.
+#[test]
+fn a_measurement_only_preset_from_an_unconverted_photo_keeps_its_measurement() {
+    let (mut s, _) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    s.execute("develop.negativeRoll", &json!({})).unwrap();
+    assert!(!negative(&s).enabled && negative(&s).measured.is_some(), "measured, not converted");
+    let created = s.execute("preset.create", &json!({"name": "Roll", "groups": ["negativeMeasurement"]})).unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    let negative_of_preset = |s: &Session| s.presets.iter().find(|p| p.id == id).unwrap().settings["negative"].clone();
+    let n = negative_of_preset(&s);
+    let keys = |n: &serde_json::Value| -> Vec<String> { n.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default() };
+    for k in ["measured", "measure_neutral", "measure_border"] {
+        assert!(keys(&n).contains(&k.to_string()), "{k} in {n}");
+    }
+    assert!(!keys(&n).contains(&"enabled".to_string()), "{n}");
+    // updating it from the same photo, by its groups or by its own keys, keeps them
+    for update in [json!({"id": id}), json!({"id": id, "groups": ["negativeMeasurement"]})] {
+        s.execute("preset.update", &update).unwrap();
+        let n = negative_of_preset(&s);
+        assert!(keys(&n).contains(&"measured".to_string()) && !keys(&n).contains(&"enabled".to_string()), "{update}: {n}");
+    }
+    // a conversion-only preset from that photo has no conversion to carry
+    let conv = s.execute("preset.create", &json!({"name": "Conv", "groups": ["convertNegative"]})).unwrap();
+    let conv = s.presets.iter().find(|p| p.id == conv["id"].as_str().unwrap()).unwrap();
+    assert!(conv.settings.get("negative").is_none(), "{}", conv.settings);
+}

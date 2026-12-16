@@ -200,16 +200,28 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     Value::Object(out)
 }
 
+/// Take from `settings` (the settings of a photo `s` as JSON, or a part of them) what a preset made from `s` can't
+/// carry when its conversion is off: the conversion keys of `negative`, and its measurement too unless `s` has one (an
+/// unset measurement would clear the one of the photo the preset is applied to). The object goes when nothing is left.
+pub fn drop_disabled_conversion(settings: &mut Value, s: &DevelopSettings) {
+    if s.negative.enabled {
+        return;
+    }
+    let Some(o) = settings.as_object_mut() else { return };
+    if let Some(Value::Object(n)) = o.get_mut("negative") {
+        n.retain(|k, _| s.negative.measured.is_some() && MEASUREMENT_KEYS.contains(&k.as_str()));
+        if n.is_empty() {
+            o.remove("negative");
+        }
+    }
+}
+
 /// [`extract_groups`] for a preset made from a photo: without the negative conversion when the
-/// photo's is switched off, so applying the preset to a negative leaves its conversion alone.
-/// Copy / paste and sync still state the whole conversion.
+/// photo's is switched off (its measurement stays when it has one), so applying the preset to a
+/// negative leaves its conversion alone. Copy / paste and sync still state the whole conversion.
 pub fn preset_settings(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     let mut out = extract_groups(s, groups);
-    if !s.negative.enabled
-        && let Some(o) = out.as_object_mut()
-    {
-        o.remove("negative");
-    }
+    drop_disabled_conversion(&mut out, s);
     out
 }
 
