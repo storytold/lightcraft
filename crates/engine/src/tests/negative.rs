@@ -1799,7 +1799,7 @@ fn crop_to_frame_holder_declines_where_only_the_picture_method_finds_a_frame() {
     assert_eq!(s.develop_of(id).unwrap(), before, "a declined frame changes nothing");
     let r = s.execute("crop.toFilmFrame", &json!({"method": "picture"})).unwrap();
     assert_eq!(r["method"], "picture", "{r}");
-    assert!(r["format"].is_null() && r["confidence"].is_null(), "{r}");
+    assert!(r.get("format").is_none() && r.get("confidence").is_none(), "{r}");
     // auto tries the holder, finds no film structure and reports the picture method
     s.execute("edit.undo", &json!({})).unwrap();
     let r = s.execute("crop.toFilmFrame", &json!({})).unwrap();
@@ -1821,11 +1821,11 @@ fn crop_to_frame_reports_the_holder_method_and_the_picture_method_ignores_the_ge
     let e = s.execute("crop.toFilmFrame", &json!({"format": "6x6"})).unwrap_err().to_string();
     assert!(e.contains("format"), "{e}");
     // the picture method does not read the format or the geometry
-    let r = s.execute("crop.toFilmFrame", &json!({"method": "picture", "format": "6x6"}));
-    if let Ok(r) = r {
-        assert_eq!(r["method"], "picture", "{r}");
-        assert!(r["format"].is_null(), "{r}");
-    }
+    // (on this scan the frame is under 30 % of it, which the picture method refuses, whatever the format says)
+    let with = s.execute("crop.toFilmFrame", &json!({"method": "picture", "format": "6x6"})).unwrap_err().to_string();
+    let without = s.execute("crop.toFilmFrame", &json!({"method": "picture"})).unwrap_err().to_string();
+    assert!(with.contains("method tried: picture") && !with.contains("film holder"), "{with}");
+    assert_eq!(with, without, "the format is read by the holder method only");
 }
 
 #[test]

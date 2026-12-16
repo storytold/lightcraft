@@ -396,7 +396,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop to Frame",
             [],
             None,
-            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1), method?: auto|holder|picture (default auto), format?: auto|35mm|half|pano|6x4.5|6x6|6x7|6x8|6x9 (default auto)} — finds the exposed frame of the film scan (turned by up to 10°) and crops to it, setting the crop and the straighten angle. holder reads the film's geometry (strip edges, sprocket holes, the format's frame size, so it needs the holder and film border in view) and declines when unsure; picture reads the picture against the film base (for scans with no film structure, such as a flatbed scan of one frame); auto tries holder, then picture when holder finds no film structure (also a 120 strip whose edges it finds but whose frame size it can't establish); a strip whose frames holder places but can't choose between, or whose nearest frame is blank, is declined. format states the film format for holder (auto detects it). With Convert Negative on, the scan is measured again inside the new crop in the same step. Only the active photo changes, with Auto Sync on too. An error while a slider drag is open on the photo (develop.endInteraction or develop.cancelInteraction first). No clear frame: an error naming the method tried, nothing changes → {rect, angle, measured, method: holder|picture, format?, confidence?}",
+            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1), method?: auto|holder|picture (default auto), format?: auto|35mm|half|pano|6x4.5|6x6|6x7|6x8|6x9 (default auto)} — finds the exposed frame of the film scan (turned by up to 10°) and crops to it, setting the crop and the straighten angle. holder reads the film's geometry (strip edges, sprocket holes, the format's frame size, so it needs the holder and film border in view) and declines when unsure; picture reads the picture against the film base (for scans with no film structure, such as a flatbed scan of one frame); auto tries holder, then picture when holder finds no film structure (also a 120 strip whose edges it finds but whose frame size it can't establish); a strip whose frames holder places but can't choose between, or whose nearest frame is blank, is declined. format states the film format for holder (auto detects it). With Convert Negative on, the scan is measured again inside the new crop in the same step. Only the active photo changes, with Auto Sync on too. An error while a slider drag is open on the photo (develop.endInteraction or develop.cancelInteraction first). A picked film base that finds no frame is dropped for the base estimated from the scan (`note` says so). A crop that can't be measured keeps the frame found (`notMeasured`: the reason). No clear frame: an error naming the method tried, nothing changes → {rect, angle, measured, method: holder|picture, format?, confidence?, notMeasured?, note?}",
             has_active,
             |s, p| {
                 let c = "crop.toFilmFrame";
@@ -438,19 +438,37 @@ pub fn specs() -> Vec<CommandSpec> {
                 let known = d.negative.base.map(|b| b.map(|v| v as f32));
                 let margin = (margin / 100.0) as f32;
                 let find = |base| lightcraft_pipeline::negative::film::find_frame(&pixels, o.width, o.height, base, margin, format, method);
-                let frame = known
-                    .and_then(|b| find(Some(b)).ok())
-                    .map_or_else(|| find(None), Ok)
-                    .map_err(|e| bad(c, format!("{e} (method tried: {})", method.name())))?;
+                // A base that finds no frame is not the end: the scan's own base is tried, and the result says so.
+                let mut note = None;
+                let frame = match known.map(|b| find(Some(b))) {
+                    Some(Ok(f)) => f,
+                    Some(Err(picked)) => match find(None) {
+                        Ok(f) => {
+                            note = Some(format!("the picked film base found no frame ({picked}): the base estimated from the scan was used"));
+                            f
+                        }
+                        Err(e) => {
+                            return Err(bad(c, format!("{e} (method tried: {}; with the picked film base: {picked})", method.name())));
+                        }
+                    },
+                    None => find(None).map_err(|e| bad(c, format!("{e} (method tried: {})", method.name())))?,
+                };
                 let (w, h) = (o.width as f64, o.height as f64);
                 let [x0, y0, x1, y1] = frame.rect.map(f64::from);
                 let angle = (f64::from(frame.angle) * 100.0).round() / 100.0;
                 d.crop.geometry = CropGeometry { rect: lightcraft_geom::Rect::new(x0, y0, x1, y1), angle }.constrained(w, h);
                 let mut measured = false;
+                let mut not_measured = None;
                 if lightcraft_pipeline::negative::enabled(&d) {
                     // (the crop is stored with this measurement, so one undo step takes back both)
-                    d.negative.measured = Some(measure_scan(&src, &d, d.negative.measure_border, d.negative.measure_neutral, c)?);
-                    measured = true;
+                    // A crop that can't be measured keeps the frame found, as when the conversion is switched on.
+                    match try_measure_scan(&src, &d, d.negative.measure_border, d.negative.measure_neutral, c)? {
+                        Ok(m) => {
+                            d.negative.measured = Some(m);
+                            measured = true;
+                        }
+                        Err(why) => not_measured = Some(why),
+                    }
                 }
                 let r = d.crop.geometry.rect;
                 // A detected frame belongs to this scan: it goes to this photo only (the explicit-target path), not to the
@@ -458,10 +476,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(op) = s.develop_op(id, d, "Crop to Frame") {
                     s.commit("Crop to Frame", op)?;
                 }
-                Ok(json!({
-                    "rect": [r.x0, r.y0, r.x1, r.y1], "angle": angle, "measured": measured,
-                    "method": frame.method.name(), "format": frame.format.map(Format::name), "confidence": frame.confidence,
-                }))
+                let mut out = json!({ "rect": [r.x0, r.y0, r.x1, r.y1], "angle": angle, "measured": measured, "method": frame.method.name() });
+                if let Some(f) = frame.format {
+                    out["format"] = json!(f.name());
+                }
+                if let Some(q) = frame.confidence {
+                    out["confidence"] = json!(q);
+                }
+                if let Some(why) = not_measured {
+                    out["notMeasured"] = json!(why);
+                }
+                if let Some(note) = note {
+                    out["note"] = json!(note);
+                }
+                Ok(out)
             }
         ),
         cmd!(

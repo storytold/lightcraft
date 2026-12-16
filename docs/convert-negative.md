@@ -45,8 +45,10 @@ saved in a preset and undone, and previews and exports convert with the same num
    the same undo step (off, it only crops). Thin or light-leaked film, where the picture stays close to the
    base, gets a second look at a lower threshold; a picture with no film border (it reaches the scan's edge
    on two or more sides) is refused instead of cropped wrongly. When there is no clear frame (a flat scan, no
-   distinct edges, a picture that fills the scan, no border around it, or a frame under 30 % of the scan's
-   area) it says so and changes nothing.
+   distinct edges, no film structure the holder method can read, a blank frame, a picture that fills the scan,
+   no border around it, a picture-method frame under 30 % of the scan's area, or a margin that leaves no
+   frame) it says why and changes nothing. The holder method does not apply the 30 % limit: a half frame
+   covers about 12 % of a scan, and it refuses only a frame left under 4 % of the scan.
    Crop by hand instead, or adjust the result with the crop tool, when the edges are faint.
    **Measure Again** after cropping by hand (or when the first measurement took in the holder).
    **Done** (or Return) goes back to the panel the Convert Negative panel replaced when Photo ▸
@@ -108,8 +110,9 @@ function of the scan's pixels (film is a layer 1 crate) with two detectors, chos
   a search along the strip: the frames of a format (36, 18 and 65 mm on 35 mm film; 41.5, 56, 69, 76 and 84 mm on
   120 film) sit on a lattice, and the format, gap and phase with the most step evidence at the lattice's edges, and
   unexposed gaps between them, win. The complete frame nearest the scan's centre is the result, so a faded edge
-  is placed from its neighbors. A confidence from that evidence, the hole periodicity and the format's geometry
-  must reach 0.55, else the detector declines. It never falls back.
+  is placed from its neighbors. A confidence from the lattice's score and its margin over the next best, and the
+  evidence of the long edges, scaled by how well the scale is known (the holes' pitch, the film's width or one
+  edge), must reach 0.55, else the detector declines. It never falls back.
 - **Picture** reads the picture against the film base, for scans with no film structure visible, such as a flatbed
   scan of one frame. It sorts the cells into holder, film base or light, and picture, keeps the largest connected
   picture area, picks the angle within ±10° that makes its row and column profiles sharpest, and takes the longest
@@ -135,7 +138,7 @@ are their makers' trademarks and only say which stock a recipe takes after.
 | `photo.convertNegative` | Photo ▸ Convert Negative: switches the conversion on (measuring it if it has no measurement) and opens the panel. No photo selected: an error. A scan with no tonal range to measure (a flat frame) is converted without a measurement, with the reason in `notMeasured` (the app shows it as a toast). A photo that can't be read, or a crop with no scan pixels, is still an error. |
 | `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). Switching on a photo with no measurement whose scan has no tonal range to measure (a flat frame) still converts, with no measurement, and `notMeasured` holds the reason (a photo that can't be read, or a crop with no scan pixels, is still an error); a stated `measure: true`, `border` or `balance` change is an error instead. |
 | `develop.negativePick` | `{x, y, target?}`: the film base (`target: "base"`, the default) or the gray point (`"gray"`) from the scan at a normalized point (outside 0 … 1: the nearest edge). Switches the conversion on and to Advanced, and measures it first if it has no measurement. If the scan has no tonal range to measure, the pick is kept with no measurement and `notMeasured` holds the reason. A photo that can't be read, or a crop with no scan pixels, is still an error. |
-| `crop.toFilmFrame` | Crop to Frame: `{margin?, method?, format?}`. `margin` is 0 … 10 % of the shorter side (default 1). `method` is `auto` (default: the holder method, then the picture method when the holder method finds no film structure), `holder` (the film's geometry only, declines when unsure) or `picture` (the picture's content only). `format` is `auto` (default), `35mm`, `half`, `pano`, `6x4.5`, `6x6`, `6x7`, `6x8` or `6x9` and applies to the holder detector. Finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. It changes the active photo only, also with Auto Sync on (the frame belongs to one scan). Returns `rect` (normalized in the straightened frame), `angle` (degrees), `measured`, `method` (`holder` or `picture`: the detector that found the frame), and `format` and `confidence` (0 … 1) when the holder detector found it. No clear frame: an error that names the method tried, nothing changes. An unknown `method` or `format` is an error. |
+| `crop.toFilmFrame` | Crop to Frame: `{margin?, method?, format?}`. `margin` is 0 … 10 % of the shorter side (default 1). `method` is `auto` (default: the holder method, then the picture method when the holder method finds no film structure), `holder` (the film's geometry only, declines when unsure) or `picture` (the picture's content only). `format` is `auto` (default), `35mm`, `half`, `pano`, `6x4.5`, `6x6`, `6x7`, `6x8` or `6x9` and applies to the holder detector. Finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. It changes the active photo only, also with Auto Sync on (the frame belongs to one scan). Returns `rect` (normalized in the straightened frame), `angle` (degrees), `measured`, `method` (`holder` or `picture`: the detector that found the frame), and `format` and `confidence` (0 … 1) when the holder detector found it (the keys are left out otherwise). A picked film base that finds no frame is dropped for the base the scan shows, and `note` says so. A crop that can't be measured keeps the frame found, with `notMeasured` giving the reason. No clear frame: an error that names the method tried, nothing changes. An unknown `method` or `format` is an error. |
 | `develop.set` | The sliders above, by id. |
 
 `develop.negative` parameters (each optional; an unknown name or a wrong type is an error, and then

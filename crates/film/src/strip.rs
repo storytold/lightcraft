@@ -276,8 +276,14 @@ fn strip_edges(film: &[bool], w: usize, h: usize) -> Option<StripEdges> {
         centre = near.iter().sum::<f32>() / near.len().max(1) as f32;
     }
     let (rise, fall, _) = eval(centre);
-    // film must lie between a rise above and a fall below
-    let (lo, hi) = match (rise, fall) {
+    let (lo, hi) = ordered_edges(rise, fall);
+    Some(StripEdges { angle: centre, lo, hi })
+}
+
+/// The strip's two edges from the strongest rise and fall: film must lie between a rise above and
+/// a fall below. In the wrong order only the stronger of the two is kept.
+fn ordered_edges(rise: Option<Step>, fall: Option<Step>) -> (Option<Step>, Option<Step>) {
+    match (rise, fall) {
         (Some(r), Some(f)) if f.pos < r.pos => {
             if r.size >= f.size {
                 (Some(r), None)
@@ -286,8 +292,7 @@ fn strip_edges(film: &[bool], w: usize, h: usize) -> Option<StripEdges> {
             }
         }
         other => other,
-    };
-    Some(StripEdges { angle: centre, lo, hi })
+    }
 }
 
 // ---- sprocket holes ----------------------------------------------------------------------------
@@ -1030,7 +1035,7 @@ fn analyze(r: &Raster, lay: &Layout, c: f32, hint: Option<Format>, fallback: [f3
     // the frame nearest the center is the result or nothing: with no picture in it the neighbors' evidence
     // places an empty frame, which is declined, not replaced by another frame
     if !has_picture(r, (a0, a0 + len), (vt, vb), s, fallback) {
-        return Err(Outcome::Declined(NoFrame::Uncertain));
+        return Err(Outcome::Declined(NoFrame::Blank));
     }
     let place = |ev_of: &[f32], raw: &[f32], p: f32| {
         let (ev, _) = near_max(ev_of, p, 0.6 * s);
@@ -1066,10 +1071,7 @@ fn read_plane(p: &Plane, base: [f32; 3], hint: Option<Format>) -> Outcome {
     let r = straighten(p, angle);
     let (pf, valid) = film_profile(&film, p.w, p.h, angle);
     let (rise, fall) = strongest_steps(&pf, &valid);
-    let (lo, hi) = match (rise, fall) {
-        (Some(a), Some(b)) if b.pos < a.pos => (None, None),
-        other => other,
-    };
+    let (lo, hi) = ordered_edges(rise, fall);
     let bands = hole_bands(&r);
     let lay = match decide(lo, hi, &bands, hint) {
         Ok(l) => l,
@@ -1164,6 +1166,8 @@ mod tests {
         end_after: Option<f32>,
         /// The frame at `start` has no picture: unexposed film.
         blank: bool,
+        /// Light that fogs the film (picture, rebate and holes alike) between these columns.
+        leak: Option<(f32, f32)>,
     }
 
     impl Strip {
@@ -1185,6 +1189,7 @@ mod tests {
                 print: false,
                 end_after: None,
                 blank: false,
+                leak: None,
             }
         }
 
@@ -1255,6 +1260,9 @@ mod tests {
                             }
                             px = if self.blank && idx == 0.0 { BASE } else { s.picture(fa, fb, x, y) };
                         }
+                    }
+                    if self.leak.is_some_and(|(a, b)| t.abs() <= self.film * k / 2.0 && (a..b).contains(&u)) {
+                        px = px.map(|c| c * 1.5 + 0.25);
                     }
                     let g = 1.0 - self.falloff * ((x as f32 / self.w as f32).powi(2) + (y as f32 / self.h as f32).powi(2)) / 2.0;
                     out.push(px.map(|c| (c * g + 0.004 * noise(y, x)).max(0.0)));
@@ -1335,8 +1343,20 @@ mod tests {
         finds(&exposed, Format::Mm35, "all exposed");
         let blank = Strip { blank: true, ..exposed };
         for method in [Method::Holder, Method::Auto] {
-            assert_eq!(find(&blank, method, None), Err(NoFrame::Uncertain), "{method:?}");
+            assert_eq!(find(&blank, method, None), Err(NoFrame::Blank), "{method:?}");
         }
+    }
+
+    #[test]
+    fn a_light_leak_over_the_film_does_not_move_the_frame() {
+        // fog across the frame's start and the gap before it, over the picture, the rebate and the holes
+        let s = Strip { angle: 1.5, leak: Some((90.0, 190.0)), ..Strip::mm35(36.0) };
+        finds(&s, Format::Mm35, "light leak");
+    }
+
+    #[test]
+    fn a_panoramic_frame_is_told_from_a_full_frame() {
+        finds(&Strip { angle: -1.5, k: 5.0, start: 78.0, ..Strip::mm35(65.0) }, Format::Pano, "panoramic");
     }
 
     #[test]
@@ -1346,7 +1366,7 @@ mod tests {
 
     #[test]
     fn every_120_size_is_found_and_named() {
-        for (len, format) in [(41.5f32, Format::F645), (56.0, Format::F66), (69.0, Format::F67), (84.0, Format::F69)] {
+        for (len, format) in [(41.5f32, Format::F645), (56.0, Format::F66), (69.0, Format::F67), (76.0, Format::F68), (84.0, Format::F69)] {
             let s = Strip { angle: 2.5, start: (240.0 - len * 3.8 / 2.0).max(40.0), ..Strip::mm120(len) };
             finds(&s, format, &format!("120 {len}"));
         }

@@ -131,8 +131,12 @@ pub enum NoFrame {
     NoImage,
     /// The picture reaches every edge: nothing to crop away.
     FillsScan,
-    /// The frame found is under 30 % of the scan's area.
+    /// The picture detector's frame is under 30 % of the scan's area.
     Unclear,
+    /// The margin is not a number.
+    BadMargin,
+    /// The frame found is too small once the margin is taken off and it is fitted to the scan.
+    Inset,
     /// The picture has no border on at least two sides: there is no film border or holder to
     /// tell the frame from the scan, as when the picture runs to the film's edge.
     NoBorder,
@@ -142,6 +146,8 @@ pub enum NoFrame {
     FormatMismatch,
     /// The film's geometry is there but the frame's edges do not agree with the format.
     Uncertain,
+    /// The frame the holder detector chose has no picture in it.
+    Blank,
 }
 
 impl fmt::Display for NoFrame {
@@ -153,7 +159,10 @@ impl fmt::Display for NoFrame {
             NoFrame::NoBorder => "no frame found: the picture reaches the edge of the scan on several sides, with no film border or holder around it",
             NoFrame::NoStructure => "no frame found from the film holder: no film edges or sprocket holes that fit a film format",
             NoFrame::FormatMismatch => "no frame found from the film holder: the film's holes or width do not fit the format asked for",
-            NoFrame::Uncertain => "no frame found from the film holder: the frame's edges do not agree with the format's size",
+            NoFrame::Uncertain => "no frame found from the film holder: the frame's edges could not be placed from the film's geometry (they do not agree with the format's size, or too little of the film is in view)",
+            NoFrame::Blank => "no frame found from the film holder: the frame nearest the center has no picture in it",
+            NoFrame::BadMargin => "the margin is not a number",
+            NoFrame::Inset => "no frame found: the frame left after the margin is taken off is too small to crop to",
             NoFrame::Unclear => "no clear frame found: the edges are not distinct enough (the frame would be under 30 % of the scan)",
         })
     }
@@ -574,7 +583,7 @@ fn rebate_base(pixels: &[[f32; 3]], w: usize, h: usize, found: &Located) -> Opti
     let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
     let wide = (nx1 - nx0) * w as f32 >= (ny1 - ny0) * h as f32;
     let short = w.min(h) as f32;
-    // the bands, as normalized distances beyond the frame's long edges
+    // the bands, as pixel distances beyond the frame's long edges
     let (skip, depth) = (0.004 * short, 0.08 * short);
     let step = ((w * h) as f32 / 200_000.0).sqrt().ceil().max(1.0) as usize;
     let mut samples: Vec<([f32; 3], f32)> = Vec::new();
@@ -727,7 +736,7 @@ pub fn find_frame(
     }
     // a margin that is not a number has no clamp: refuse it before it reaches the rectangle
     if !margin.is_finite() {
-        return Err(NoFrame::Unclear);
+        return Err(NoFrame::BadMargin);
     }
     match method {
         Method::Holder => by_holder(pixels, w, h, base, margin, format),
@@ -751,7 +760,7 @@ fn inset(angle: f32, [nx0, ny0, nx1, ny1]: [f32; 4], margin: f32, (gw, gh): (usi
     let m = margin.clamp(0.0, 0.1) * gw.min(gh) as f32;
     let (rx0, ry0, rx1, ry1) = (x0 + m, y0 + m, x1 - m, y1 - m);
     if rx1 <= rx0 || ry1 <= ry0 {
-        return Err(NoFrame::Unclear);
+        return Err(NoFrame::Inset);
     }
     let (sin, cos) = angle.to_radians().sin_cos();
     // (relative to the grid center from here on)
@@ -777,7 +786,7 @@ fn inset(angle: f32, [nx0, ny0, nx1, ny1]: [f32; 4], margin: f32, (gw, gh): (usi
     let (gwf, ghf) = (gw as f32, gh as f32);
     let rect = [(cx - hw + gwf / 2.0) / gwf, (cy - hh + ghf / 2.0) / ghf, (cx + hw + gwf / 2.0) / gwf, (cy + hh + ghf / 2.0) / ghf];
     if (rect[2] - rect[0]) * (rect[3] - rect[1]) < min_area {
-        return Err(NoFrame::Unclear);
+        return Err(NoFrame::Inset);
     }
     Ok(rect)
 }
