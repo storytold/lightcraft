@@ -72,8 +72,8 @@ pub struct ExportOptions {
     /// File name template with the batch-rename tokens ([`crate::rename::expand_tokens`]): `{name}`
     /// (original stem), `{seq}` (zero-padded to 3, counting from `start_number`; `{seq:N}` for N
     /// digits), `{date}` (capture date, YYYYMMDD; `{date:%Y-%m-%d}`…), `{num}`, `{folder}`,
-    /// `{camera}`, `{lens}`, `{iso}`, `{rating}`, `{title}`, `{creator}`, `{ext}`; the output
-    /// extension is appended.
+    /// `{camera}`, `{lens}`, `{iso}`, `{rating}`, `{title}`, `{creator}`, `{copy}` (a space and the
+    /// virtual copy name; nothing for an original), `{ext}`; the output extension is appended.
     pub naming: String,
     /// First `{seq}` value.
     pub start_number: u32,

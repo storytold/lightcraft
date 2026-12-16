@@ -2085,7 +2085,7 @@ dependencies = [
 [[package]]
 name = "craft-naming"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=5f82a8131760d1ba737aa519436e14e346518ec3#5f82a8131760d1ba737aa519436e14e346518ec3"
+source = "git+https://github.com/storytold/craft-libs?rev=3df89703968fa9ecbc0f85221c4b282944e70c35#3df89703968fa9ecbc0f85221c4b282944e70c35"
 dependencies = [
  "serde",
 ]

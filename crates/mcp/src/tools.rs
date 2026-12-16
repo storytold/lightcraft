@@ -267,7 +267,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "limitKb": {"type": "integer", "description": "JPEG: largest quality that fits this many KB"},
                     "sharpen": {"type": "string", "enum": ["none", "screen", "matte", "glossy"]},
                     "sharpenAmount": {"type": "string", "enum": ["low", "standard", "high"]},
-                    "naming": {"type": "string", "description": "File-name template, e.g. {name}-{seq} or {date:%Y-%m-%d}_{title}_{seq:2} (tokens: {name} {num} {seq} {seq:N} {date} {date:%…} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext})"},
+                    "naming": {"type": "string", "description": "File-name template, e.g. {name}-{seq} or {date:%Y-%m-%d}_{title}_{seq:2} (tokens: {name} {num} {seq} {seq:N} {date} {date:%…} {folder} {camera} {lens} {iso} {rating} {title} {creator} {copy} {ext})"},
                     "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
                     "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "none"]},
                     "removeLocation": {"type": "boolean"},

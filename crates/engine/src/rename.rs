@@ -5,9 +5,9 @@
 //! without extension), `{num}` (the number at the end of the name: `IMG_0042` → `0042`), `{seq}` /
 //! `{seq:3}` (sequence number, zero-padded to 3 digits), `{date}` / `{date:%Y%m%d}` (capture date;
 //! `%Y %y %m %B %b %d %H %M %S`), `{folder}` (the original's folder name), `{camera}`, `{lens}`, `{iso}`,
-//! `{rating}`, `{title}`, `{creator}`, `{ext}` (extension, without the dot). Unknown tokens stay as
-//! typed. Characters that aren't allowed in file names become `-`. The original extension is always
-//! kept.
+//! `{rating}`, `{title}`, `{creator}`, `{copy}` (a space and a virtual copy's name; nothing for an
+//! original), `{ext}` (extension, without the dot). Unknown tokens stay as typed. Characters that
+//! aren't allowed in file names become `-`. The original extension is always kept.
 //!
 //! Safety:
 //! - a target that exists on disk, or that another photo in the batch gets, receives a `-1`, `-2`…
