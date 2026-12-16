@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Saturated colours keep their depth with imported camera profiles (process 23)
+- A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour
+  channel instead of to brightness alone, the way the profile was made to be applied. Saturated colours under a
+  contrasty profile, such as red fruit in flash light, no longer come out paler and lighter than intended. This is
+  rendering process 23: photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
+
 ### Exposure no longer burns out JPEGs (process 22)
 - Raising Exposure on a JPEG, PNG or TIFF used to turn every tone it lifted past white flat white, so a small
   move could ruin the highlights. It now brightens the shadows and midtones by the full amount and eases the
