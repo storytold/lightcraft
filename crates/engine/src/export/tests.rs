@@ -2271,8 +2271,8 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
 fn film_notes_are_embedded_and_the_film_camera_replaces_the_scanner_only_when_asked() {
     use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
     let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
-    p.meta.camera = "Epson V600".into();
-    p.meta.lens = "Scanner lens".into();
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.lens_make, p.meta.lens) = ("Optik".into(), "Scanner lens".into());
     (p.meta.film_stock, p.meta.film_camera, p.meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
     let embedded = |o: &ExportOptions| {
         let m = export_metadata(&p, &Catalog::new(), o).unwrap();
@@ -2282,7 +2282,7 @@ fn film_notes_are_embedded_and_the_film_camera_replaces_the_scanner_only_when_as
     };
 
     let (exif, film, _) = embedded(&ExportOptions::default());
-    assert_eq!((exif.model.as_deref(), exif.lens_model.as_deref()), (Some("Epson V600"), Some("Scanner lens")));
+    assert_eq!((exif.make.as_deref(), exif.model.as_deref(), exif.lens_model.as_deref()), (Some("Epson"), Some("V600"), Some("Scanner lens")));
     assert_eq!(
         (film.stock.as_deref(), film.camera.as_deref(), film.lens.as_deref()),
         (Some("Portra 400"), Some("Pentax K1000"), Some("SMC 50mm f/2"))
@@ -2303,11 +2303,11 @@ fn film_notes_are_embedded_and_the_film_camera_replaces_the_scanner_only_when_as
 
     // read back, as an import does: the file's Exif now says Pentax K1000, the packet says what it replaced
     let mut back = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
-    back.meta.camera = "Pentax K1000".into();
-    back.meta.lens = "SMC 50mm f/2".into();
+    (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
     let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
     crate::sidecar::merge_into(&mut back, &sc, "now");
-    assert_eq!((back.meta.camera.as_str(), back.meta.lens.as_str()), ("Epson V600", "Scanner lens"));
+    assert_eq!((back.meta.make.as_str(), back.meta.camera.as_str()), ("Epson", "Epson V600"), "camera and its make come back as they were");
+    assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), ("Optik", "Scanner lens"));
     assert_eq!((back.meta.film_camera.as_str(), back.meta.film_stock.as_str()), ("Pentax K1000", "Portra 400"));
 }
 

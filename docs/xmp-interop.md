@@ -41,8 +41,9 @@ Exports embed the three properties in the file's XMP under the metadata policies
 (the film stock only). Exif `Make`, `Model` and `LensModel` are not changed, unless the export option
 `filmCameraAsExif` is on (Export dialog: Write film camera and lens as camera model; default off, only with All).
 Then `Model` and `LensModel` carry the film camera and film lens (`Make` and `LensMake` are left out), and the
-device they replace is written to `lc:scanCamera` and `lc:scanLens`. Reading such a file puts those two back as the
-photo's camera and lens and takes the film camera and lens from `lc:filmCamera` and `lc:filmLens`. No documentation
+device they replace is written to `lc:scanCamera` and `lc:scanLens` (the names as the catalog keeps them, maker
+included) with the makers apart in `lc:scanMake` and `lc:scanLensMake`. Reading such a file puts those two back as the
+photo's camera, lens and their makers, exactly as they were before the export, and takes the film camera and lens from `lc:filmCamera` and `lc:filmLens`. No documentation
 of another application's handling of Make and Model for scanned film was found.
 
 Reading merges into the catalog with the **sidecar winning** for every field it states; fields it doesn't state are

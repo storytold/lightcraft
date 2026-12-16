@@ -137,6 +137,8 @@ pub(crate) fn xmp_from_craft(d: craft_metadata::XmpData) -> XmpData {
         lens: lc("filmLens"),
         scan_camera: lc("scanCamera"),
         scan_lens: lc("scanLens"),
+        scan_make: lc("scanMake"),
+        scan_lens_make: lc("scanLensMake"),
     };
     let mut metadata = from_craft(d.metadata);
     metadata.film = film;

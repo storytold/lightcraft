@@ -108,6 +108,9 @@ pub struct FilmNotes {
     pub lens: Option<String>,
     pub scan_camera: Option<String>,
     pub scan_lens: Option<String>,
+    /// The makers of the replaced camera and lens (`lc:scanMake`, `lc:scanLensMake`), kept apart as the catalog keeps them.
+    pub scan_make: Option<String>,
+    pub scan_lens_make: Option<String>,
 }
 
 impl FilmNotes {
@@ -119,6 +122,8 @@ impl FilmNotes {
             ("filmLens", &self.lens),
             ("scanCamera", &self.scan_camera),
             ("scanLens", &self.scan_lens),
+            ("scanMake", &self.scan_make),
+            ("scanLensMake", &self.scan_lens_make),
         ]
         .into_iter()
         .filter_map(|(name, text)| text.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (name, t)))

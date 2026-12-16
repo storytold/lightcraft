@@ -383,10 +383,12 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         if o.film_camera_as_exif {
             // the scanner (or the camera that copied the negative) goes to `lc:`, so the file still names it
             if let Some(camera) = text(&m.film_camera) {
-                (out.film.scan_camera, out.make, out.model) = (text(&m.camera), None, Some(camera));
+                (out.film.scan_camera, out.film.scan_make) = (text(&m.camera), text(&m.make));
+                (out.make, out.model) = (None, Some(camera));
             }
             if let Some(lens) = text(&m.film_lens) {
-                (out.film.scan_lens, out.lens_make, out.lens_model) = (text(&m.lens), None, Some(lens));
+                (out.film.scan_lens, out.film.scan_lens_make) = (text(&m.lens), text(&m.lens_make));
+                (out.lens_make, out.lens_model) = (None, Some(lens));
             }
         }
     }

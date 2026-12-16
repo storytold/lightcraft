@@ -177,6 +177,9 @@ pub struct SidecarData {
     /// in its place as Exif `Model` and `LensModel`. [`merge_into`] puts them back as the photo's camera and lens.
     pub scan_camera: Option<String>,
     pub scan_lens: Option<String>,
+    /// `lc:scanMake`, `lc:scanLensMake`: the makers of those, as the catalog keeps them apart from the names.
+    pub scan_make: Option<String>,
+    pub scan_lens_make: Option<String>,
     pub location: Option<String>,
     pub city: Option<String>,
     pub state: Option<String>,
@@ -238,6 +241,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         film_lens: lc("filmLens"),
         scan_camera: lc("scanCamera"),
         scan_lens: lc("scanLens"),
+        scan_make: lc("scanMake"),
+        scan_lens_make: lc("scanLensMake"),
         location: lc("location").or_else(|| m.sublocation.clone()),
         city: m.city.clone(),
         state: m.state.clone(),
@@ -388,11 +393,11 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     // the file names the film camera as its camera: the device it replaced is the photo's camera and lens
     if let Some(camera) = sc.scan_camera.as_deref().filter(|c| !c.trim().is_empty()) {
         m.camera = camera.to_string();
-        m.make.clear();
+        m.make = sc.scan_make.clone().unwrap_or_default();
     }
     if let Some(lens) = sc.scan_lens.as_deref().filter(|l| !l.trim().is_empty()) {
         m.lens = lens.to_string();
-        m.lens_make.clear();
+        m.lens_make = sc.scan_lens_make.clone().unwrap_or_default();
     }
     if let Some(marked) = sc.copyright_marked {
         m.copyright_status = lightcraft_catalog::CopyrightStatus::from_marked(Some(marked));
@@ -489,6 +494,12 @@ impl SidecarData {
         }
         if other.scan_lens.is_some() {
             self.scan_lens = other.scan_lens;
+        }
+        if other.scan_make.is_some() {
+            self.scan_make = other.scan_make;
+        }
+        if other.scan_lens_make.is_some() {
+            self.scan_lens_make = other.scan_lens_make;
         }
         if other.location.is_some() {
             self.location = other.location;
