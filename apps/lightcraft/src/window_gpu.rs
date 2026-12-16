@@ -58,12 +58,23 @@ impl Files {
         self.dir.as_ref().map(|d| d.join("window-renderer"))
     }
     fn read(p: Option<PathBuf>) -> Option<WindowRenderer> {
-        std::fs::read_to_string(p?).ok().as_deref().and_then(WindowRenderer::parse)
+        let p = p?;
+        match std::fs::read_to_string(&p) {
+            Ok(text) => WindowRenderer::parse(&text),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("window: could not read {}: {e}", p.display());
+                }
+                None
+            }
+        }
     }
     fn write(p: Option<PathBuf>, r: WindowRenderer) {
         let Some(p) = p else { return };
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+        if let Some(d) = p.parent()
+            && let Err(e) = std::fs::create_dir_all(d)
+        {
+            log::warn!("window: could not create {}: {e}", d.display());
         }
         // on disk before the driver is touched: a driver fault can take the machine down with it
         let written = std::fs::File::create(&p).and_then(|mut f| {
@@ -80,7 +91,15 @@ impl Files {
     pub fn take_failed(&self) -> Option<WindowRenderer> {
         let m = self.marker()?;
         // a marker that can't be written is still read (and `clear` deletes it if it can't be emptied)
-        let mut f = OpenOptions::new().read(true).write(true).open(&m).or_else(|_| File::open(&m)).ok()?;
+        let mut f = match OpenOptions::new().read(true).write(true).open(&m).or_else(|_| File::open(&m)) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("window: could not read {}: {e}", m.display());
+                }
+                return None;
+            }
+        };
         match f.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return None,
@@ -89,7 +108,9 @@ impl Files {
         }
         // through the locked handle: on Windows a lock refuses reads through any other
         let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut f, &mut text);
+        if let Err(e) = std::io::Read::read_to_string(&mut f, &mut text) {
+            log::warn!("window: could not read {}: {e}", m.display());
+        }
         if !text.is_empty() {
             Self::clear(&f, Some(m));
         }
@@ -101,7 +122,11 @@ impl Files {
         if f.set_len(0).is_err()
             && let Some(p) = path
         {
-            let _ = std::fs::remove_file(p);
+            if let Err(e) = std::fs::remove_file(&p)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("window: could not remove {}: {e}", p.display());
+            }
         }
     }
     /// Before the window opens: record what is being started, holding the marker's lock until
@@ -110,8 +135,10 @@ impl Files {
         let Some(p) = self.marker() else { return };
         let mut held = self.held();
         if held.is_none() {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
+            if let Some(d) = p.parent()
+                && let Err(e) = std::fs::create_dir_all(d)
+            {
+                log::warn!("window: could not create {}: {e}", d.display());
             }
             let f = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p) {
                 Ok(f) => f,
