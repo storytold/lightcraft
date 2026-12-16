@@ -130,7 +130,7 @@ const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
 /// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
 const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
-/// The format that records and replays film notes and film rules.
+/// The format that records and replays film notes, film rules and film search tokens.
 const FILM_FORMAT_VERSION: u32 = 19;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
@@ -666,7 +666,11 @@ fn names_film_field(filter: &crate::Filter) -> bool {
             crate::Rule::Field { field, .. } => matches!(field.as_str(), "filmStock" | "filmCamera" | "filmLens"),
         })
     }
-    filter.film_stock.is_some() || filter.film_camera.is_some() || filter.film_lens.is_some() || filter.rule_set.as_ref().is_some_and(in_set)
+    filter.film_stock.is_some()
+        || filter.film_camera.is_some()
+        || filter.film_lens.is_some()
+        || filter.rule_set.as_ref().is_some_and(in_set)
+        || crate::query::has_film_token(&filter.text)
 }
 
 impl Journal {

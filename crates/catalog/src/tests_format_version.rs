@@ -1424,3 +1424,25 @@ fn source_facts_are_refused_only_below_format_18() {
         assert_eq!(journal.append(&[fact]).is_ok(), accepted, "left at format {version}");
     }
 }
+
+/// Given a library left at format 18, when a smart album's text holds a film search token (`film:portra`, a constraint here
+/// and plain text to a format-18 build), then the append is refused; a quoted phrase and an ordinary search are literal text
+/// in both and save, in a rule set group or not.
+#[test]
+fn film_search_tokens_wait_for_the_format_19_snapshot() {
+    use crate::{Album, AlbumId, Filter};
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, _) = Journal::open(Box::new(blocked)).unwrap();
+    let text = |t: &str| Filter { text: t.into(), ..Default::default() };
+    for (search, accepted) in [("film:portra", false), ("rating:3 filmlens:\"smc 50\"", false), ("\"film:portra\"", true), ("portra 400", true)] {
+        let set = Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(text(search)) };
+        let add = Op::AddAlbum { album: Album { smart: Some(Box::new(text(search))), ..Album::new(AlbumId(2), "Film") } };
+        for op in [set, Op::Batch { ops: vec![add] }] {
+            assert_eq!(journal.append(&[op]).is_ok(), accepted, "{search:?}");
+        }
+    }
+}

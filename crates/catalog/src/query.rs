@@ -198,6 +198,15 @@ fn search_tokens(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether a search text has a film token (`film:`, `filmstock:`, `filmcamera:` or `filmlens:`), which this build reads as a
+/// film constraint. A quoted phrase is literal text, as in [`token_matches`].
+pub(crate) fn has_film_token(text: &str) -> bool {
+    search_tokens(text)
+        .filter(|t| !t.starts_with('"'))
+        .filter_map(|t| t.split_once(':'))
+        .any(|(field, _)| ["film", "filmstock", "filmcamera", "filmlens"].iter().any(|f| field.eq_ignore_ascii_case(f)))
+}
+
 /// `s` without the double quotes around it (a missing closing quote is allowed).
 fn unquote(s: &str) -> &str {
     s.strip_prefix('"').map_or(s, |inner| inner.strip_suffix('"').unwrap_or(inner))
