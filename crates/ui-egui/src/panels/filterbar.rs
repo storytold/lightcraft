@@ -303,11 +303,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // one row when there is room, else the metadata pickers and actions go to a second row
     let two_rows = ui.available_width() < WIDE;
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), if two_rows { 2.0 * HEIGHT - 8.0 } else { HEIGHT }), Sense::hover());
+    let f = app.session.filter.clone();
+    let values = app.caches.filter_values(&app.session.catalog);
+    // the film pickers appear once the library holds a film note to pick (or a film filter is set), and take a row of their own
+    let film_shown = !values.film_stocks.is_empty()
+        || !values.film_cameras.is_empty()
+        || !values.film_lenses.is_empty()
+        || f.film_stock.is_some()
+        || f.film_camera.is_some()
+        || f.film_lens.is_some();
+    let rows = if two_rows { 2.0 } else { 1.0 } + if film_shown { 1.0 } else { 0.0 };
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), rows * (HEIGHT - 8.0) + 8.0), Sense::hover());
     ui.painter().rect_filled(bar, 0.0, t.chrome);
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.divider));
     register(ui, "filterbar", bar);
-    let f = app.session.filter.clone();
     let row = |ui: &mut egui::Ui, i: f32| {
         let r = Rect::from_min_size(bar.min + vec2(16.0, 4.0 + i * (HEIGHT - 8.0)), vec2(bar.width() - 32.0, HEIGHT - 8.0));
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -316,6 +325,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     let mut row1 = row(ui, 0.0);
     let mut row2 = row(ui, 1.0);
+    // the last row, holding the film pickers
+    let mut film_row = row(ui, rows - 1.0);
     let ui = &mut row1;
 
     // rating: operator + stars
@@ -440,7 +451,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
     // metadata pickers
     let ui: &mut egui::Ui = if two_rows { &mut row2 } else { &mut row1 };
-    let values = app.caches.filter_values(&app.session.catalog);
     for (id, key, all_label, current, values) in [
         ("camera", "camera", "Camera", f.camera.clone(), values.cameras.clone()),
         ("lens", "lens", "Lens", f.lens.clone(), values.lenses.clone()),
@@ -449,15 +459,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ("filmCamera", "filmCamera", "Film camera", f.film_camera.clone(), values.film_cameras.clone()),
         ("filmLens", "filmLens", "Film lens", f.film_lens.clone(), values.film_lenses.clone()),
     ] {
-        // the film pickers appear once the library holds a film note to pick
-        if values.is_empty() && current.is_none() && id.starts_with("film") {
+        let film = id.starts_with("film");
+        // a film picker is shown once the library holds a film note to pick
+        if film && values.is_empty() && current.is_none() {
             continue;
         }
         let mut items = vec![(format!("Any {}", all_label.to_lowercase()), json!({key: Value::Null}), current.is_none())];
         items.extend(values.into_iter().map(|v| (v.clone(), json!({key: v.clone()}), current.as_deref() == Some(v.as_str()))));
         let shown = current.clone().unwrap_or_else(|| all_label.to_string());
         let shown = if shown.chars().count() > 22 { format!("{}…", shown.chars().take(21).collect::<String>()) } else { shown };
-        picker(app, ui, id, &shown, current.is_some(), items);
+        picker(app, if film { &mut film_row } else { &mut *ui }, id, &shown, current.is_some(), items);
     }
 
     // save / clear

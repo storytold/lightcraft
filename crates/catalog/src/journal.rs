@@ -50,8 +50,9 @@
 //! no header of its own, and is appended to under a snapshot of this build's format. (Except
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
-//! except the ops that carry source facts, which an older build cannot replay: those are refused
-//! until a snapshot of this build's format is written.)
+//! except the ops that carry source facts or film fields (film notes, film rules and film search
+//! tokens), which an older build cannot replay: those are refused until a snapshot of this
+//! build's format is written.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -852,8 +853,8 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Appends are not refused meanwhile, except the ops that carry source facts
-            // ([`Journal::needs_snapshot_for`]; they wait for a snapshot): refusing every append would
+            // again). Appends are not refused meanwhile, except the ops that carry source facts or film
+            // fields ([`Journal::needs_snapshot_for`]; they wait for a snapshot): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.

@@ -1448,7 +1448,7 @@ fn source_facts_are_refused_only_below_format_18() {
 
 /// Given a library left at format 19, when a smart album's text holds a film search token (`film:portra`, a constraint here
 /// and plain text to a format-19 build), then the append is refused; a quoted phrase and an ordinary search are literal text
-/// in both and save, in a rule set group or not.
+/// in both and save, whether the op sets an album's rules or adds a smart album inside a batch.
 #[test]
 fn film_search_tokens_wait_for_the_format_20_snapshot() {
     use crate::{Album, AlbumId, Filter};

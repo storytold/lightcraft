@@ -180,6 +180,8 @@ pub(crate) struct Prepared {
     tokens: Vec<String>,
     /// [`Filter::lens`] lower-cased, once per pass rather than once per photo.
     lens: Option<String>,
+    /// [`Filter::film_stock`], [`Filter::film_camera`] and [`Filter::film_lens`] lower-cased, once per pass.
+    film: [Option<String>; 3],
     /// A pass over the library, which makes the text kept for each photo when it isn't ([`Catalog::search_text`]).
     whole: bool,
     /// [`Filter::rule_set`] with its rules in the order to test them ([`crate::RuleSet::by_cost`]);
@@ -463,7 +465,15 @@ impl Filter {
         self.matches_in(
             p,
             cat,
-            &Prepared { root: self.library_root(), only: None, tokens: self.tokens(), lens: self.lens_lowered(), whole: false, rules: None },
+            &Prepared {
+                root: self.library_root(),
+                only: None,
+                tokens: self.tokens(),
+                lens: self.lens_lowered(),
+                film: self.film_lowered(),
+                whole: false,
+                rules: None,
+            },
         )
     }
 
@@ -475,6 +485,7 @@ impl Filter {
             only: None,
             tokens: self.tokens(),
             lens: self.lens_lowered(),
+            film: self.film_lowered(),
             whole: false,
             rules: self.ordered_rules(cat),
         }
@@ -499,6 +510,7 @@ impl Filter {
             only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()),
             tokens: self.tokens(),
             lens: self.lens_lowered(),
+            film: self.film_lowered(),
             whole: true,
             rules: self.ordered_rules(cat),
         }
@@ -507,6 +519,11 @@ impl Filter {
     /// [`Filter::lens`] lower-cased (once per pass, see [`Prepared`]).
     fn lens_lowered(&self) -> Option<String> {
         self.lens.as_deref().map(str::to_lowercase)
+    }
+
+    /// The film stock, camera and lens filters, lower-cased (once per pass, see [`Prepared`]).
+    fn film_lowered(&self) -> [Option<String>; 3] {
+        [&self.film_stock, &self.film_camera, &self.film_lens].map(|w| w.as_deref().map(str::to_lowercase))
     }
 
     /// The search words ([`search_tokens`]), lower-cased (as `str::to_lowercase` does, once per query, not once per photo).
@@ -606,9 +623,9 @@ impl Filter {
         {
             return false;
         }
-        for (want, have) in [(&self.film_stock, &p.meta.film_stock), (&self.film_camera, &p.meta.film_camera), (&self.film_lens, &p.meta.film_lens)] {
+        for (want, have) in prepared.film.iter().zip([&p.meta.film_stock, &p.meta.film_camera, &p.meta.film_lens]) {
             if let Some(w) = want
-                && !contains_lowered(have, &w.to_lowercase())
+                && !contains_lowered(have, w)
             {
                 return false;
             }

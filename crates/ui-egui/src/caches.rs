@@ -74,6 +74,9 @@ const READS_META: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRE
 const READS_KEYWORDS: lightcraft_catalog::Aspects =
     lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::KEYWORDS).with(lightcraft_catalog::Aspects::KEYWORD_LIST);
 
+/// The pick lists: the cameras, lenses and film notes of the photos in the library (their metadata), and the keyword list.
+const READS_FILTER_VALUES: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::KEYWORD_LIST);
+
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
 const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
@@ -273,12 +276,16 @@ impl Caches {
     /// Cameras, lenses, keywords and film notes in the library (filter bar pickers, Info panel menus).
     pub fn filter_values(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<FilterValues> {
         match &self.filter_values {
-            Some((r, v)) if *r == cat.revision => v.clone(),
+            Some((r, v)) if still_right(cat, *r, READS_FILTER_VALUES) => {
+                let v = v.clone();
+                self.filter_values = Some((cat.revision, v.clone()));
+                v
+            }
             _ => {
                 let distinct = |mut v: Vec<String>| {
                     v.retain(|s| !s.trim().is_empty());
                     // by lowercase, then exact spelling: case variants stay together and exact duplicates are adjacent for dedup
-                    v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+                    v.sort_by_cached_key(|s| (s.to_lowercase(), s.clone()));
                     v.dedup();
                     v
                 };
