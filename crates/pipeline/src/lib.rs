@@ -510,7 +510,7 @@ struct CacheEntry {
     lin: Option<(u64, Arc<Rgb32f>)>,
     /// The joint colour NR's noise model of the whole frame ([`colour_noise`]), keyed by [`Plan::noise_key`].
     colour_noise: Option<(u64, nrc_joint::JointNoise)>,
-    /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::noise_key`] too.
+    /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::black_key`].
     black_noise: Option<(u64, Option<f32>)>,
     planes: local::Planes,
 }
@@ -549,6 +549,9 @@ pub struct Plan<'a> {
     /// Key of the whole frame's noise model for the joint colour NR ([`colour_noise`]): what it is
     /// measured after (everything before the colour NR), not the colour NR's own settings.
     pub noise_key: u64,
+    /// Key of the whole frame's noise at black ([`black_noise`]): what it is measured after, everything before
+    /// noise reduction. Unlike [`Self::noise_key`] it leaves out the luminance NR settings, which it doesn't read.
+    pub black_key: u64,
     /// Red eye / pet eye corrections with their detected pupils, in output pixels.
     pub eyes: Vec<redeye::EyeK>,
     /// The whole frame's dehaze airlight, for a windowed render (which can't see the whole frame).
@@ -693,6 +696,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     ));
     let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
+    let black_key = hash_of((pre_nr_key, detail_scale.to_bits()));
     Plan {
         settings,
         frame,
@@ -707,6 +711,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         lin_key,
         pre_nr_key,
         noise_key,
+        black_key,
         eyes,
         fixed_air,
         hs_range,
@@ -974,13 +979,13 @@ fn prepare_cpu(
     lap("sample", t);
 
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
-    let mut black = cached.as_ref().and_then(|e| e.black_noise).filter(|(k, _)| *k == plan.noise_key);
+    let mut black = cached.as_ref().and_then(|e| e.black_noise).filter(|(k, _)| *k == plan.black_key);
     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
         Some((_, img)) => img,
         None => {
             // Without a cache the resampled buffer is ours: work on it in place.
             let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-            let (_, b) = *black.get_or_insert_with(|| (plan.noise_key, black_noise(src_img, info, plan)));
+            let (_, b) = *black.get_or_insert_with(|| (plan.black_key, black_noise(src_img, info, plan)));
             lin_cpu(&mut img, info, plan, b);
             if colour_noise.is_none() {
                 colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
