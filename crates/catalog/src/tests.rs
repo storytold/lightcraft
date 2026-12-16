@@ -119,6 +119,24 @@ fn albums_and_folders() {
 }
 
 #[test]
+fn sorting_by_flag_groups_picks_and_rejects_and_follows_an_updated_flag() {
+    let mut c = Catalog::new();
+    let date = "2026-03-05T12:00:00";
+    let plain = photo(&mut c, "IMG_3.jpg", date);
+    let reject = photo(&mut c, "IMG_5.jpg", date);
+    let pick = photo(&mut c, "IMG_2.jpg", date);
+    let later = photo(&mut c, "IMG_10.jpg", date);
+    c.apply(Op::SetFlag { id: reject, flag: Flag::Reject }).unwrap();
+    c.apply(Op::SetFlag { id: pick, flag: Flag::Pick }).unwrap();
+    let mut sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    assert_eq!(c.query(&Filter::default(), &sort), [pick, later, plain, reject]);
+    sort.ascending = true;
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, later, pick]);
+    c.apply(Op::SetFlag { id: later, flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, pick, later]);
+}
+
+#[test]
 fn filter_search_sort() {
     let mut c = Catalog::new();
     let a = photo(&mut c, "beach.jpg", "2026-05-01T10:00:00");
@@ -1004,6 +1022,29 @@ proptest::proptest! {
         if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
             proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
         }
+    }
+}
+
+#[test]
+fn synonym_search_observes_phrases_and_keeps_unrelated_fields_and_tags_separate() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "One.jpg", "2026-01-29");
+    let other = photo(&mut c, "Two.jpg", "2026-01-29");
+    for (id, tag) in [(id, "Street|A7"), (other, "More|A7")] {
+        let mut meta = c.photo(id).unwrap().meta.clone();
+        meta.keywords = vec![tag.into()];
+        c.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let info = keywords::KeywordInfo { synonyms: vec!["Zebra Crossing".into(), "Île".into()], ..Default::default() };
+    c.apply(Op::SetKeyword { path: "Street|a7".into(), info: Some(info) }).unwrap();
+    let filter = |text: &str| Filter { text: text.into(), ..Default::default() };
+    for query in ["zEb", "île Zebra", "keyword:Zebra Crossing", r#"kw:"Zebra crossing""#, r#""Zebra Crossing" file:one"#] {
+        let f = filter(query);
+        assert_eq!(c.query(&f, &Sort::default()), [id], "{query}");
+        assert!(f.matches(c.photo(id).unwrap(), &c));
+    }
+    for query in ["camera:zebra", "file:zebra", r#"kw:"Zebra""#, r#""Crossing Île""#] {
+        assert!(c.query(&filter(query), &Sort::default()).is_empty(), "{query}");
     }
 }
 

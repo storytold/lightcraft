@@ -144,6 +144,15 @@ and Space, and the app's other shortcuts still work.
   with the arrows, and turns into a spot of the brush's size when you press Return.
 - Masking: the four edges and the rotation handle of a radial gradient, the start and end of a
   linear one, and each mask pin (moving one selects its mask).
+- Point pickers (`crates/ui-egui/src/panels/detail/point_pick.rs`, tests in
+  `tests/point_pick_keys.rs`): while the White Balance selector, the Channel Mixer's Neutral pick, Point Color's
+  sampler or Convert Negative's Film Base or Gray Point selector is armed, one cursor ("White Balance selector point", "x 50%, y 50%")
+  starts at the center of the photo; Tab reaches it, the arrows move it, and Return picks there
+  through the code a click uses. Esc puts the picker away as before. After a pick or Esc, the focus
+  goes back to the button that armed the picker (once Return or Space is released). A pick that fails
+  shows its error as a toast. The cursor is on the After view in a Before / After layout. The
+  Film Base and Gray Point selectors act only with the Convert Negative panel open. The Color
+  Range eyedropper in Masking is still pointer-only.
 
 Focus order: the audit now also counts any widget that takes the focus or a click, whatever its
 role. That found about 50 hand-drawn icons, tiles and rows with no name: top-bar icons, flags and

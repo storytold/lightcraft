@@ -407,6 +407,35 @@ fn filters_are_not_restored_when_a_library_reopens() {
 }
 
 #[test]
+fn unknown_filter_fields_cannot_broaden_a_query_or_overwrite_a_view() {
+    let dir = temp_dir("filter-fields");
+    let mut s = open(&dir);
+    assert!(!s.visible().is_empty());
+    let absent = json!({"camera":"nonexistent-model"});
+    assert_eq!(s.execute("library.filter", &absent).unwrap()["count"], 0);
+    let before = s.filter.clone();
+    for (command, params) in [
+        ("catalog.query", json!({"filter":{"cameraModel":"nonexistent-model"}})),
+        ("library.filter", json!({"camera":null, "cameraModel":"nonexistent-model"})),
+        ("album.createSmart", json!({"name":"Unintended", "rules":{"cameraModel":"nonexistent-model"}})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("`cameraModel`") && error.contains("`camera`"), "{error}");
+    }
+    assert_eq!(s.filter, before);
+    assert!(s.visible().is_empty());
+    assert_eq!(s.execute("catalog.query", &json!({"filter":absent})).unwrap()["total"], 0);
+    // A field skipped when serializing defaults must still be recognized.
+    s.execute("library.filter", &json!({"camera":null, "flags":["pick"]})).unwrap();
+    assert_eq!(s.filter.flags, vec![Flag::Pick]);
+    // The command check must not make an older reader discard a preset written by a newer one.
+    let preset: crate::cmd::filters::FilterPreset =
+        serde_json::from_value(json!({"name":"Future", "filter":{"camera":"A", "futureField":true}})).unwrap();
+    assert_eq!(preset.filter.camera.as_deref(), Some("A"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn filter_chips_clear_one_filter_and_total_ignores_the_filter() {
     let dir = temp_dir("chips");
     let mut s = open(&dir);
