@@ -1485,3 +1485,47 @@ fn denoise_toggle_mid_interaction_does_not_carry_the_stale_preview() {
     drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
 }
+
+/// A successful job clears an earlier failure for the same photo, so the failure cannot outlive
+/// the product that replaced it.
+#[test]
+fn a_successful_job_clears_an_earlier_failure_for_the_photo() {
+    use std::sync::{Mutex, mpsc};
+    let timeout = denoise_ready_timeout();
+    let mut x = setup("recover-clears-failure", true);
+    let id = photo(&x.s);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    *x.s.denoise.active.as_ref().unwrap().model.lock().unwrap() = None;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let runs = x.runs.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker_calls = calls.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        if worker_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            entered_tx.send(()).map_err(|e| e.to_string())?;
+            release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
+            // The cancelled job was already loading: its failure is recorded, then the queued
+            // successor succeeds.
+            return Err("the cancelled job's model failed to load".into());
+        }
+        Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
+    });
+    let finished = watch_next_denoise_outcome(&mut x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    entered_rx.recv_timeout(timeout).unwrap();
+    // cancel and re-enable while the running job is blocked: the successor waits in the queue
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": false})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    release_tx.send(()).unwrap();
+    finished.recv_timeout(timeout).expect("cancelled worker did not report its outcome");
+    // the next pump records the failure, then starts and finishes the successor
+    pump_until_ready(&mut x.s, 1);
+    // with the picture gone again, the photo is Idle: the success cleared the earlier failure
+    x.s.media.denoise.remove(id);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle, "the success clears the earlier failure");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}

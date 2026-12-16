@@ -410,6 +410,8 @@ impl Session {
         match outcome {
             Outcome::Done => {
                 self.denoise.made += 1;
+                // the picture is current again: an earlier failure for this photo no longer stands
+                self.denoise.failed.remove(&r.photo);
                 self.denoise_check_photo(r.photo);
                 self.denoise_evict(Some(&r.product));
             }
