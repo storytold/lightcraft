@@ -1,5 +1,5 @@
 //! SDK-only locator contract; portable physical-input tests stay in `tests.rs`.
-use super::tests::{ask, fixture, visible};
+use super::tests::{ask, fixture, fixture_in, visible};
 use serde_json::json;
 
 #[test]
@@ -46,7 +46,8 @@ fn the_film_stock_picker_lists_the_library_s_stocks_and_filters() {
 /// The Info panel's film menus offer the stocks the library holds and set the chosen one on the photo shown.
 #[test]
 fn the_info_panel_offers_a_library_film_stock() {
-    let mut h = fixture(1900.0);
+    // tall enough for the Film group, which follows the location fields
+    let mut h = fixture_in([1900.0, 1800.0]);
     ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [102], "filmStock": "Portra 400"}}));
     ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [101]}}));
     ask(&mut h, "ui.set", json!({"view": "detail", "right": "info"}));
@@ -71,7 +72,8 @@ fn the_info_panel_offers_a_library_film_stock() {
 /// value, and a row picked goes to every selected photo.
 #[test]
 fn the_info_panel_library_menu_marks_no_stock_while_the_selection_differs() {
-    let mut h = fixture(1900.0);
+    // tall enough for the Film group, which follows the location fields
+    let mut h = fixture_in([1900.0, 1800.0]);
     ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [101], "filmStock": "Kodak Gold 200"}}));
     ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [102], "filmStock": "Portra 400"}}));
     ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [101, 102]}}));
