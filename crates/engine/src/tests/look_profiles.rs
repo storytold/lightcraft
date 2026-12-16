@@ -1605,7 +1605,10 @@ fn carrying_only_another_cameras_profile_changes_nothing() {
     for (cmd, p) in runs {
         let r = s.execute(cmd, &p).unwrap();
         assert_eq!(r["keptOwnProfile"], 1, "{cmd}: {r}");
-        if r.get("changed").is_some() {
+        // (Paste and Paste from Previous promise `changed`; a preset's result has none)
+        if cmd == "preset.apply" {
+            assert!(r.get("changed").is_none_or(|c| c == 0), "{cmd}: {r}");
+        } else {
             assert_eq!(r["changed"], 0, "{cmd}: {r}");
         }
         assert_eq!(s.catalog.photo(x2).unwrap().history.len(), history, "{cmd}: no History entry");
@@ -1647,7 +1650,10 @@ fn a_repeat_carry_of_the_photos_own_settings_is_still_an_undo_step() {
         let (undo, history, settings) = (s.undo.len(), s.catalog.photo(photo).unwrap().history.len(), s.develop_of(photo).unwrap());
         let r = s.execute(cmd, &p).unwrap();
         assert!(r.get("keptOwnProfile").is_none(), "{cmd}: {r}");
-        if r.get("changed").is_some() {
+        // (Paste and Paste from Previous promise `changed`; a preset's result has none)
+        if cmd == "preset.apply" {
+            assert!(r.get("changed").is_none_or(|c| c == 1), "{cmd}: {r}");
+        } else {
             assert_eq!(r["changed"], 1, "{cmd}: {r}");
         }
         assert_eq!(s.undo.len(), undo + 1, "{cmd}: an undo step");
