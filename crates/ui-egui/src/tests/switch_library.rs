@@ -66,11 +66,11 @@ fn switching_libraries_dismisses_the_previous_lightroom_result() {
         first: Some(1),
     };
     app.ui.dialog = Some(result());
-    app.lightroom_result = Some(result());
+    app.lightroom_results.push(result());
     app.lightroom_last = Some(json!({"imported": 1}));
     app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Second"})).unwrap();
     assert!(app.ui.dialog.is_none(), "the old destination and photo ID must not act on the new library");
-    assert!(app.lightroom_result.is_none());
+    assert!(app.lightroom_results.is_empty());
     assert!(app.lightroom_last.is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -84,6 +84,20 @@ fn switching_libraries_restarts_the_brief_info_overlay() {
     app.ui.brief_info = crate::state::BriefInfo { photo: Some(lightcraft_catalog::PhotoId(1)), since: 5.0, shown: true };
     app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Second"})).unwrap();
     assert_eq!(app.ui.brief_info, crate::state::BriefInfo::default());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Masks hidden with O are keyed by photo and mask ID, both local to a library: a mask in the new
+/// library with the same IDs is not hidden by them.
+#[test]
+fn switching_libraries_forgets_the_masks_hidden_with_o() {
+    let dir = temp("switch-hidden-masks");
+    let mut app = app_in(&dir);
+    app.ui.mask_overlay_hidden = vec![(lightcraft_catalog::PhotoId(1), 1)];
+    app.ui.mask_hover = Some((lightcraft_catalog::PhotoId(1), 1));
+    app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Second"})).unwrap();
+    assert!(app.ui.mask_overlay_hidden.is_empty());
+    assert_eq!(app.ui.mask_hover, None);
     let _ = std::fs::remove_dir_all(dir);
 }
 

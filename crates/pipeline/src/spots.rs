@@ -1,8 +1,11 @@
 //! Remove / Heal / Clone spots, rendered at output resolution in scene-linear light.
 //!
 //! - **Clone** copies the source patch with a feathered edge.
-//! - **Heal** copies the source's *detail* and keeps the target's *tone*: result = src + blur(target − src)
-//!   (frequency separation — a fast, stable approximation of gradient-domain healing).
+//! - **Heal** copies the source's *detail* and keeps the target's *tone*. How depends on the photo's
+//!   process ([`HealMethod`]): from V14 the patch is pinned to the photo on the spot's edge by a membrane
+//!   fill of the log ratio, with the source's fine detail matched to its surroundings ([`pinned`]);
+//!   before V14 it is src + blur(target − src), a Gaussian-weighted average of the difference around the
+//!   spot (frequency separation).
 //! - **Remove** is Heal with an automatically chosen source: candidate offsets on rings around the
 //!   spot are scored by how well the source's surrounding annulus matches the target's.
 //! - **Fill** (content-aware) rebuilds the spot from patches of its surroundings instead of one
@@ -10,11 +13,34 @@
 //!   structure is chosen at a scale set by the spot's size (the same at preview and export size).
 //!   Deterministic; the source offset is ignored.
 
-use lightcraft_develop::{Spot, SpotMode};
+use lightcraft_develop::{DevelopSettings, Process, Spot, SpotMode};
 use lightcraft_geom::Point;
 use lightcraft_raster::Rgb32f;
 
 use crate::geometry::Frame;
+
+mod pinned;
+
+/// How Heal and Remove spots blend their source in, and how every spot reads it: chosen by the
+/// photo's process (`docs/process-versions.md`), so a photo keeps its look until it is updated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HealMethod {
+    /// V1 to V13: the source plus a Gaussian-weighted average of the difference around the spot
+    /// (not pinned to the spot's edge, added in linear light), the source read where its offset
+    /// lands, between pixels.
+    Averaged,
+    /// V14 on: pinned to the photo on the spot's edge in log space, the source's fine detail matched
+    /// to its surroundings ([`pinned`]), and every spot (Clone too) reads its source at whole pixels,
+    /// so the grain isn't averaged away.
+    Pinned,
+}
+
+impl HealMethod {
+    /// The method `s`'s process renders spots with.
+    pub fn of(s: &DevelopSettings) -> HealMethod {
+        if s.process.process() >= Process::V14 { HealMethod::Pinned } else { HealMethod::Averaged }
+    }
+}
 
 #[inline]
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
@@ -138,23 +164,45 @@ pub fn pick_source(
     spot: &Spot,
     avoid: Option<Point>,
 ) -> Option<Point> {
-    let frame = crate::frame_for(src, info, s, true);
-    let (w, h) = frame.fit(512, 512);
-    if w == 0 || h == 0 {
-        return None;
+    SourceProxy::new(src, info, s)?.pick(spot, avoid)
+}
+
+/// The small render of a photo that sources are picked on, made once for all of its spots.
+pub(crate) struct SourceProxy {
+    img: Rgb32f,
+    frame: Frame,
+}
+
+impl SourceProxy {
+    /// `None` when there is nothing to render.
+    pub(crate) fn new(src: &Rgb32f, info: &crate::SourceInfo, s: &DevelopSettings) -> Option<SourceProxy> {
+        let frame = crate::frame_for(src, info, s, true);
+        let (w, h) = frame.fit(512, 512);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut img = frame.sample(src, w, h);
+        // the spot renders on the positive, so its source is chosen there
+        crate::negative::apply_in(&mut img, s, Some(&frame));
+        Some(SourceProxy { img, frame })
     }
-    let img = frame.sample(src, w, h);
-    let (to_out, to_norm) = (frame.norm_to_out(w, h), frame.out_to_norm(w, h));
-    let t = to_out.apply(*spot.points.first()?);
-    let r = radius_px(spot.size, frame.px_per_long(w)) as f32;
-    let avoid = avoid.map(|o| {
-        let (a, b) = (to_out.apply(Point::new(0.0, 0.0)), to_out.apply(o));
-        ((b.x - a.x) as f32, (b.y - a.y) as f32)
-    });
-    let far = |d: &(f32, f32)| avoid.is_none_or(|a| ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt() > r);
-    let d = ranked_sources(&img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
-    let (n0, n1) = (to_norm.apply(t), to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
-    Some(Point::new(n1.x - n0.x, n1.y - n0.y))
+
+    /// [`pick_source`] on this render.
+    pub(crate) fn pick(&self, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
+        let (img, frame) = (&self.img, &self.frame);
+        let (w, h) = (img.width, img.height);
+        let (to_out, to_norm) = (frame.norm_to_out(w, h), frame.out_to_norm(w, h));
+        let t = to_out.apply(*spot.points.first()?);
+        let r = radius_px(spot.size, frame.px_per_long(w)) as f32;
+        let avoid = avoid.map(|o| {
+            let (a, b) = (to_out.apply(Point::new(0.0, 0.0)), to_out.apply(o));
+            ((b.x - a.x) as f32, (b.y - a.y) as f32)
+        });
+        let far = |d: &(f32, f32)| avoid.is_none_or(|a| ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt() > r);
+        let d = ranked_sources(img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
+        let (n0, n1) = (to_norm.apply(t), to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
+        Some(Point::new(n1.x - n0.x, n1.y - n0.y))
+    }
 }
 
 /// The most a window grows to take in the spots that touch it.
@@ -207,28 +255,30 @@ pub fn window_for_reads_checked(
     if spots.is_empty() && autos.is_empty() {
         return Some(win);
     }
-    let to_out = frame.norm_to_out(full_w, full_h);
-    let origin = to_out.apply(Point::new(0.0, 0.0));
-    // (target box, source box) of each spot, in output pixels: [x0, y0, x1, y1]
+    let method = HealMethod::of(s);
+    // (target box, source box) of each spot, in output pixels: [x0, y0, x1, y1), the pixels
+    // `apply` reads with a weight, worked out as it lays the spot out (a pixel more would refuse a
+    // window that fits at the span limit, a pixel less would read the window's edge instead)
     let boxes: Vec<([f64; 4], [f64; 4])> = spots
         .iter()
         .filter_map(|spot| {
-            let r = radius_px(spot.size, ppl);
-            let pts: Vec<_> = spot.points.iter().map(|p| to_out.apply(*p)).collect();
-            let first = pts.first()?;
-            let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
-            for p in &pts {
-                (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
-            }
-            // the box `apply` works in: the stroke plus a radius, plus a radius of padding
-            let t = [x0 - 2.0 * r, y0 - 2.0 * r, x1 + 2.0 * r, y1 + 2.0 * r];
-            let s = match spot.source_offset {
-                Some(o) => {
-                    let b = to_out.apply(o);
-                    let (dx, dy) = (b.x - origin.x, b.y - origin.y);
-                    [t[0] + dx, t[1] + dy, t[2] + dx, t[3] + dy]
+            let l = layout(spot, frame, full_w, full_h, ppl)?;
+            let t = [l.bx, l.by, l.bx + l.bw, l.by + l.bh].map(|v| v as f64);
+            let s = match l.offset {
+                // whole pixels from V14; before, the bilinear neighbour too unless the offset is whole
+                Some((dx, dy)) => {
+                    let reach = |d: f32| match method {
+                        HealMethod::Pinned => (d.round(), d.round()),
+                        HealMethod::Averaged => (d.floor(), d.ceil()),
+                    };
+                    let ((x0, x1), (y0, y1)) = (reach(dx), reach(dy));
+                    [t[0] + f64::from(x0), t[1] + f64::from(y0), t[2] + f64::from(x1), t[3] + f64::from(y1)]
                 }
-                None => [t[0] - 4.2 * r, t[1] - 4.2 * r, t[2] + 4.2 * r, t[3] + 4.2 * r],
+                // the source is chosen as the spot renders, up to 4.2 radii away
+                None => {
+                    let d = 4.2 * f64::from(l.r) + 1.0;
+                    [t[0] - d, t[1] - d, t[2] + d, t[3] + d]
+                }
             };
             Some((t, s)).filter(|(t, s)| t.iter().chain(s).all(|v| v.is_finite()))
         })
@@ -297,7 +347,7 @@ pub struct SpotLayout {
     /// The stroke's points.
     pub pts: Vec<(f32, f32)>,
     /// Where the patch is read from, relative to the target; `None`: chosen automatically
-    /// ([`auto_source`] around the first point, on the image as the earlier spots left it).
+    /// ([`auto_source`] around the first point, on the pre-spot snapshot).
     pub offset: Option<(f32, f32)>,
     /// The box the spot works in: left, top, width, height (inside the image, never empty).
     pub bx: usize,
@@ -353,7 +403,8 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
     if bx1 <= bx0 || by1 <= by0 {
         return None;
     }
-    let feather = (spot.feather / 100.0).clamp(0.0, 1.0) as f32;
+    let feather = if spot.feather.is_finite() { (spot.feather / 100.0).clamp(0.0, 1.0) } else { 0.0 } as f32;
+    let opacity = if spot.opacity.is_finite() { (spot.opacity / 100.0).clamp(0.0, 1.0) } else { 0.0 };
     Some(SpotLayout {
         r,
         pts,
@@ -363,7 +414,7 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
         bw: bx1 - bx0,
         bh: by1 - by0,
         inner: r * (1.0 - feather * 0.8),
-        opacity: (spot.opacity / 100.0).clamp(0.0, 1.0) as f32,
+        opacity: opacity as f32,
         heal: matches!(spot.mode, SpotMode::Remove | SpotMode::Heal),
         fill,
     })
@@ -383,74 +434,291 @@ fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], bw: usize, bh
     }
 }
 
-/// Apply all spots to `img` (output resolution). `ppl` = output pixels per long-edge unit.
-pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64) {
+/// How far from the target, in radii, an automatic source ([`candidates`]) can lie.
+const AUTO_REACH: f32 = 4.2;
+
+/// Bytes of a pixel in the copies a spot reads from (RGB f32).
+const PIXEL_BYTES: usize = 12;
+
+/// The layouts of the spots of `spots` that change pixels of a `w × h` output, in order: a spot
+/// whose box misses the image, or whose opacity is zero, changes none and is left out.
+fn effective(spots: &[Spot], frame: &Frame, w: usize, h: usize, ppl: f64) -> Vec<SpotLayout> {
+    spots.iter().filter_map(|spot| layout(spot, frame, w, h, ppl)).filter(|l| l.opacity > 0.0).collect()
+}
+
+/// A spot's box as `[x0, y0, x1, y1)`: the pixels it writes (and reads as its target).
+fn box_of(l: &SpotLayout) -> [usize; 4] {
+    [l.bx, l.by, l.bx + l.bw, l.by + l.bh]
+}
+
+/// The pixels `[x0, y0, x1, y1)` of a `w × h` image the source patch of the spot laid out as `l`
+/// can read: its box moved by the offset, a pixel wider on each side (it is sampled bilinearly,
+/// and a sample past the edge reads the edge). An automatic source lies at most [`AUTO_REACH`]
+/// radii away; an offset that is not a finite number may read anywhere.
+fn source_reads(l: &SpotLayout, w: usize, h: usize) -> [usize; 4] {
+    let (dx0, dy0, dx1, dy1) = match l.offset {
+        Some((x, y)) => (x, y, x, y),
+        None => {
+            let m = AUTO_REACH * l.r;
+            (-m, -m, m, m)
+        }
+    };
+    let [bx0, by0, bx1, by1] = box_of(l).map(|v| v as f32);
+    let r = [bx0 + dx0 - 1.0, by0 + dy0 - 1.0, bx1 + dx1 + 1.0, by1 + dy1 + 1.0];
+    if !r.iter().all(|v| v.is_finite()) {
+        return [0, 0, w, h];
+    }
+    // at least one pixel inside the image: the edge, for a patch wholly past it
+    let span = |a: f32, b: f32, n: usize| {
+        let lo = (a.floor().max(0.0) as usize).min(n.saturating_sub(1));
+        (lo, (b.ceil().max(1.0) as usize).min(n).max(lo + 1))
+    };
+    let ((x0, x1), (y0, y1)) = (span(r[0], r[2], w), span(r[1], r[3], h));
+    [x0, y0, x1, y1]
+}
+
+fn overlaps(a: &[usize; 4], b: &[usize; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// What [`apply_signed`] copies from the image before any spot runs, so that every spot reads the
+/// image as it was then: the source and target patches of the spots that read pixels an earlier
+/// spot writes (the others read the image itself, untouched where they read), or the whole image
+/// when those patches together would take more.
+struct SnapshotPlan {
+    /// For each effective spot: whether its patches are copied.
+    copied: Vec<bool>,
+    /// Copy the whole image instead of patches.
+    whole: bool,
+    /// Bytes the copy holds.
+    bytes: usize,
+}
+
+fn snapshot_plan(ls: &[SpotLayout], w: usize, h: usize) -> SnapshotPlan {
+    let copied: Vec<bool> = ls
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let (tgt, src) = (box_of(l), source_reads(l, w, h));
+            ls[..i].iter().map(box_of).any(|b| overlaps(&b, &tgt) || overlaps(&b, &src))
+        })
+        .collect();
+    // a source and a target patch per copied spot
+    let patches =
+        ls.iter().zip(&copied).filter(|(_, c)| **c).fold(0usize, |n, (l, _)| n.saturating_add((l.bw * l.bh).saturating_mul(2 * PIXEL_BYTES)));
+    let frame = w.saturating_mul(h).saturating_mul(PIXEL_BYTES);
+    let whole = patches > frame;
+    SnapshotPlan { copied, whole, bytes: if whole { frame } else { patches } }
+}
+
+/// Bytes [`apply`] holds, while it runs on a `w × h` image, in copies of what its spots read from
+/// the image as it was before any of them ran: 0 when no spot reads pixels an earlier one writes.
+/// A render that budgets its memory counts them.
+pub fn snapshot_bytes(spots: &[Spot], frame: &Frame, w: usize, h: usize, ppl: f64) -> usize {
+    snapshot_plan(&effective(spots, frame, w, h, ppl), w, h).bytes
+}
+
+/// The source offset a spot reads with: whole pixels under [`HealMethod::Pinned`] (V14 reads whole
+/// pixels: between them, bilinear sampling averages the source's grain away).
+fn read_offset(offset: (f32, f32), method: HealMethod) -> (f32, f32) {
+    if method == HealMethod::Pinned { (offset.0.round(), offset.1.round()) } else { offset }
+}
+
+/// The source patch and the target of the spot laid out as `l` with source `offset` (resolved: see
+/// [`apply_spot`]), read from `img`, a crop of the output whose pixel (0, 0) is output pixel `origin`.
+pub fn read_patches(img: &Rgb32f, origin: (usize, usize), l: &SpotLayout, offset: (f32, f32), method: HealMethod) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let offset = read_offset(offset, method);
+    let (ox, oy) = origin;
+    let (mut src, mut tgt) = (Vec::with_capacity(l.bw * l.bh), Vec::with_capacity(l.bw * l.bh));
+    for y in l.by..l.by + l.bh {
+        for x in l.bx..l.bx + l.bw {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            src.push(img.sample_bilinear(px + offset.0 - ox as f32, py + offset.1 - oy as f32));
+            tgt.push(img.get(x - ox, y - oy));
+        }
+    }
+    (src, tgt)
+}
+
+/// The distance from the pixel centre (`px`, `py`) to the nearest of the stroke's points.
+fn distance(pts: &[(f32, f32)], px: f32, py: f32) -> f32 {
+    pts.iter().map(|p| ((px - p.0).powi(2) + (py - p.1).powi(2)).sqrt()).fold(f32::MAX, f32::min)
+}
+
+/// Each pixel's distance to the stroke over `l`'s box, which only the pinned heal reads; empty (nothing
+/// allocated) unless `l` is a Heal or Remove spot under [`HealMethod::Pinned`] whose box fits the
+/// pinned heal's working memory ([`pinned::fits`]).
+fn pinned_distances(l: &SpotLayout, method: HealMethod) -> Vec<f32> {
+    if !l.heal || method != HealMethod::Pinned || !pinned::fits(l.bw, l.bh) {
+        return Vec::new();
+    }
+    let mut d = Vec::with_capacity(l.bw * l.bh);
+    for y in 0..l.bh {
+        for x in 0..l.bw {
+            d.push(distance(&l.pts, (l.bx + x) as f32 + 0.5, (l.by + y) as f32 + 0.5));
+        }
+    }
+    d
+}
+
+/// Apply all spots to `img` (output resolution). `ppl` = output pixels per long-edge unit; `method`
+/// is [`HealMethod::of`] the photo's settings.
+pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: HealMethod) {
+    apply_signed(img, spots, frame, ppl, method, None);
+}
+
+/// [`apply`] on an image that keeps signed sensor noise until colour noise reduction (process V19,
+/// [`crate::Plan::signed_nr`]) when `black` is its noise at black ([`crate::black_noise`]): the
+/// spots keep the sign of what they copy, so a spot in a deep shadow averages like the shadow around
+/// it instead of carrying noise clamped to black.
+pub fn apply_signed(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, method: HealMethod, black: Option<f32>) {
     let (w, h) = (img.width, img.height);
-    for spot in spots {
-        let Some(SpotLayout { r, pts, offset, bx: bx0, by: by0, bw, bh, inner, opacity, heal, fill }) = layout(spot, frame, w, h, ppl) else {
-            continue;
-        };
-        let Some(&first) = pts.first() else { continue };
-        let offset = offset.unwrap_or_else(|| auto_source(img, first, r));
-        // alpha of the stroke and source patch in the box
-        let mut alpha = vec![0.0f32; bw * bh];
-        let mut src = vec![[0.0f32; 3]; bw * bh];
-        let mut tgt = vec![[0.0f32; 3]; bw * bh];
-        for y in 0..bh {
-            for x in 0..bw {
-                let (px, py) = ((bx0 + x) as f32 + 0.5, (by0 + y) as f32 + 0.5);
-                let d = pts.iter().map(|p| ((px - p.0).powi(2) + (py - p.1).powi(2)).sqrt()).fold(f32::MAX, f32::min);
-                alpha[y * bw + x] = (1.0 - smooth(inner, r, d)) * opacity;
-                src[y * bw + x] = img.sample_bilinear(px + offset.0, py + offset.1);
-                tgt[y * bw + x] = img.get(bx0 + x, by0 + y);
-            }
+    let ls = effective(spots, frame, w, h, ppl);
+    if ls.is_empty() {
+        return;
+    }
+    // Every spot reads its source patch, its target tone and its automatic source from the
+    // image as it was before any spot was applied, so a spot never copies pixels another spot
+    // already wrote and its source does not depend on spot order: automatic sources are chosen
+    // before anything is written, and what a spot reads where an earlier spot writes is copied
+    // then too ([`SnapshotPlan`]). Each spot's correction is blended against the current output
+    // pixel, so overlapping spots preserve earlier corrections instead of resetting the pixel to
+    // the original. Writes accumulate in `img`.
+    let plan = snapshot_plan(&ls, w, h);
+    let offsets: Vec<(f32, f32)> = ls
+        .iter()
+        .map(|l| l.offset.unwrap_or_else(|| l.pts.first().map_or_else(|| fallback_source(l.r), |&first| auto_source(img, first, l.r))))
+        .collect();
+    let whole = plan.whole.then(|| img.clone());
+    let copies: Vec<_> = ls
+        .iter()
+        .zip(&offsets)
+        .zip(&plan.copied)
+        .map(|((l, &o), &c)| (c && whole.is_none()).then(|| read_patches(img, (0, 0), l, o, method)))
+        .collect();
+    for ((l, offset), copy) in ls.into_iter().zip(offsets).zip(copies) {
+        let patches = copy.unwrap_or_else(|| read_patches(whole.as_ref().unwrap_or(img), (0, 0), &l, offset, method));
+        write_spot(img, (0, 0), l, patches, method, black);
+    }
+}
+
+/// The pixels [`apply_spot`] reads for `l` with source `offset` in a `w × h` output: the spot's box
+/// and its source patch (whole pixels under [`HealMethod::Pinned`], also the bilinear neighbour
+/// otherwise), clamped to the image, as [x0, y0, x1, y1). A source past the image's edge reads the
+/// edge pixel, which the clamped rectangle holds, so a crop of it renders as the whole image does.
+pub fn spot_reads(l: &SpotLayout, offset: (f32, f32), method: HealMethod, w: usize, h: usize) -> [usize; 4] {
+    let whole = [0, 0, w, h];
+    let t = [l.bx, l.by, l.bx + l.bw, l.by + l.bh].map(|v| v as f64);
+    let reach = |d: f32| {
+        let d = f64::from(d);
+        match method {
+            HealMethod::Pinned => (d.round(), d.round()),
+            HealMethod::Averaged => (d.floor(), d.ceil() + 1.0),
         }
-        if fill {
-            fill_box(&mut src, &tgt, &alpha, bw, bh);
+    };
+    let ((x0, x1), (y0, y1)) = (reach(offset.0), reach(offset.1));
+    let s = [t[0] + x0, t[1] + y0, t[2] + x1, t[3] + y1];
+    if !s.iter().all(|v| v.is_finite()) {
+        return whole;
+    }
+    // (a pixel more on every side)
+    let r = [t[0].min(s[0]) - 1.0, t[1].min(s[1]) - 1.0, t[2].max(s[2]) + 1.0, t[3].max(s[3]) + 1.0];
+    // Where the source lies past the image's edge, this clamps to the edge itself: `sample_bilinear`
+    // clamps its coordinate to the image and reads the edge pixel there, and so does a crop that
+    // starts or ends on that edge.
+    let clamp = |v: f64, hi: usize| v.clamp(0.0, hi as f64) as usize;
+    [clamp(r[0], w), clamp(r[1], h), clamp(r[2], w), clamp(r[3], h)]
+}
+
+/// One spot of [`apply`] on `img`, a crop of the output whose pixel (0, 0) is output pixel `origin`;
+/// `l` is in output pixels and `offset` is the resolved source offset (auto-chosen already when the
+/// spot's is `None`). The crop must hold [`spot_reads`] of the spot. The spot reads its source and
+/// target from `img` and writes to it; `black`: see [`apply_signed`].
+pub fn apply_spot(img: &mut Rgb32f, origin: (usize, usize), l: SpotLayout, offset: (f32, f32), method: HealMethod, black: Option<f32>) {
+    let patches = read_patches(img, origin, &l, offset, method);
+    write_spot(img, origin, l, patches, method, black);
+}
+
+/// [`apply_spot`] with the spot's source patch and target tone (`patches`, from [`read_patches`])
+/// read beforehand, possibly from another image than `img`: the corrected tone is blended against
+/// the pixels `img` holds now. `img` must hold the spot's box.
+pub fn write_spot(
+    img: &mut Rgb32f,
+    origin: (usize, usize),
+    l: SpotLayout,
+    patches: (Vec<[f32; 3]>, Vec<[f32; 3]>),
+    method: HealMethod,
+    black: Option<f32>,
+) {
+    // (empty unless the pinned heal will use it: a box too big for its working memory gets the
+    // averaged heal without the plane being built)
+    let dist = pinned_distances(&l, method);
+    let pinned_heal = !dist.is_empty();
+    let SpotLayout { r, pts, bx: bx0, by: by0, bw, bh, inner, opacity, heal, fill, .. } = l;
+    let (ox, oy) = origin;
+    let (mut src, tgt) = patches;
+    // alpha of the stroke in the box
+    let mut alpha = vec![0.0f32; bw * bh];
+    for y in 0..bh {
+        for x in 0..bw {
+            let (px, py) = ((bx0 + x) as f32 + 0.5, (by0 + y) as f32 + 0.5);
+            let d = dist.get(y * bw + x).copied().unwrap_or_else(|| distance(&pts, px, py));
+            alpha[y * bw + x] = (1.0 - smooth(inner, r, d)) * opacity;
         }
-        let low = if heal {
-            // Tone correction from the spot's *surroundings* only: normalized convolution of
-            // (target − source) over pixels outside the stroke (a membrane-like interpolation).
-            let outside: Vec<f32> = alpha.iter().map(|a| if *a < 0.02 { 1.0 } else { 0.0 }).collect();
-            let diff = Rgb32f {
-                width: bw,
-                height: bh,
-                data: tgt.iter().zip(&src).zip(&outside).map(|((t, s), m)| [(t[0] - s[0]) * m, (t[1] - s[1]) * m, (t[2] - s[2]) * m]).collect(),
-            };
-            let wts = lightcraft_raster::Plane { width: bw, height: bh, data: outside };
-            let sigma = (r * 0.6).max(1.0);
-            let (bd, bm) = (lightcraft_raster::blur::gaussian(&diff, sigma), lightcraft_raster::blur::gaussian(&wts, sigma));
-            Some(Rgb32f {
-                width: bw,
-                height: bh,
-                data: bd
-                    .data
-                    .iter()
-                    .zip(&bm.data)
-                    .map(|(d, m)| {
-                        let m = m.max(1e-4);
-                        [d[0] / m, d[1] / m, d[2] / m]
-                    })
-                    .collect(),
-            })
-        } else {
-            None
+    }
+    if fill {
+        fill_box(&mut src, &tgt, &alpha, bw, bh);
+    }
+    let log = black.map_or(pinned::LogSpace::Floor, pinned::LogSpace::signed);
+    let healed = if pinned_heal { pinned::heal(&pinned::Patch { w: bw, h: bh, src: &src, tgt: &tgt, dist: &dist, r, log }) } else { None };
+    let pinned_here = healed.is_some();
+    if let Some(healed) = healed {
+        src = healed;
+    }
+    let low = if heal && !pinned_here {
+        // Tone correction from the spot's *surroundings* only: normalized convolution of
+        // (target − source) over pixels outside the stroke (a membrane-like interpolation).
+        let outside: Vec<f32> = alpha.iter().map(|a| if *a < 0.02 { 1.0 } else { 0.0 }).collect();
+        let diff = Rgb32f {
+            width: bw,
+            height: bh,
+            data: tgt.iter().zip(&src).zip(&outside).map(|((t, s), m)| [(t[0] - s[0]) * m, (t[1] - s[1]) * m, (t[2] - s[2]) * m]).collect(),
         };
-        for y in 0..bh {
-            for x in 0..bw {
-                let i = y * bw + x;
-                let a = alpha[i];
-                if a <= 0.0 {
-                    continue;
-                }
-                let mut v = src[i];
-                if let Some(l) = &low {
-                    let d = l.data[i];
-                    v = [v[0] + d[0], v[1] + d[1], v[2] + d[2]];
-                }
-                let t = tgt[i];
-                img.set(bx0 + x, by0 + y, [t[0] + (v[0] - t[0]) * a, t[1] + (v[1] - t[1]) * a, t[2] + (v[2] - t[2]) * a].map(|c| c.max(0.0)));
+        let wts = lightcraft_raster::Plane { width: bw, height: bh, data: outside };
+        let sigma = (r * 0.6).max(1.0);
+        let (bd, bm) = (lightcraft_raster::blur::gaussian(&diff, sigma), lightcraft_raster::blur::gaussian(&wts, sigma));
+        Some(Rgb32f {
+            width: bw,
+            height: bh,
+            data: bd
+                .data
+                .iter()
+                .zip(&bm.data)
+                .map(|(d, m)| {
+                    let m = m.max(1e-4);
+                    [d[0] / m, d[1] / m, d[2] / m]
+                })
+                .collect(),
+        })
+    } else {
+        None
+    };
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = y * bw + x;
+            let a = alpha[i];
+            if a <= 0.0 {
+                continue;
             }
+            let mut v = src[i];
+            if let Some(l) = &low {
+                let d = l.data[i];
+                v = [v[0] + d[0], v[1] + d[1], v[2] + d[2]];
+            }
+            let t = img.get(bx0 + x - ox, by0 + y - oy);
+            let o = [t[0] + (v[0] - t[0]) * a, t[1] + (v[1] - t[1]) * a, t[2] + (v[2] - t[2]) * a];
+            // (signed: the render clamps after colour noise reduction)
+            img.set(bx0 + x - ox, by0 + y - oy, if black.is_some() { o } else { o.map(|c| c.max(0.0)) });
         }
     }
 }
@@ -458,11 +726,15 @@ pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightcraft_develop::DevelopSettings;
 
+    /// Both processes' spot rendering (before and from V14).
+    const BOTH: [HealMethod; 2] = [HealMethod::Averaged, HealMethod::Pinned];
+
+    /// A hard-edged spot of every mode at opacity 0, in the middle and at a corner, leaves every
+    /// pixel as it was, with either heal.
     #[test]
     fn hard_edge_spots_at_zero_opacity_leave_every_pixel_unchanged() {
-        for mode in [SpotMode::Clone, SpotMode::Heal, SpotMode::Remove, SpotMode::Fill] {
+        for (mode, method) in [SpotMode::Clone, SpotMode::Heal, SpotMode::Remove, SpotMode::Fill].into_iter().flat_map(|m| BOTH.map(|h| (m, h))) {
             for (cx, cy) in [(32.5, 24.5), (0.5, 0.5)] {
                 let original = Rgb32f::from_fn(64, 48, |x, y| [0.2 + x as f32 / 128.0, 0.3 + y as f32 / 128.0, 0.4]);
                 let mut img = original.clone();
@@ -475,17 +747,21 @@ mod tests {
                     opacity: 0.0,
                     source_offset: Some(Point::new(8.0 / 64.0, 0.0)),
                 };
-                apply(&mut img, &[spot], &frame, frame.px_per_long(64));
+                apply(&mut img, &[spot], &frame, frame.px_per_long(64), method);
                 for (i, (actual, expected)) in img.data.iter().zip(&original.data).enumerate() {
-                    assert_eq!(actual, expected, "zero-opacity {mode:?} at ({cx}, {cy}), pixel {i}");
+                    assert_eq!(actual, expected, "zero-opacity {mode:?} ({method:?}) at ({cx}, {cy}), pixel {i}");
                 }
             }
         }
     }
 
+    /// A hard-edged Clone copies the source inside its radius and leaves the pixels on the radius
+    /// unchanged, at two output sizes and with either heal.
     #[test]
     fn hard_edge_clone_copies_inside_and_preserves_pixels_on_the_radius() {
-        for (w, h, cx, cy, radius) in [(64, 48, 32.5, 24.5, 5.0), (128, 96, 64.5, 48.5, 10.0)] {
+        for ((w, h, cx, cy, radius), method) in
+            [(64, 48, 32.5, 24.5, 5.0), (128, 96, 64.5, 48.5, 10.0)].into_iter().flat_map(|c| BOTH.map(|m| (c, m)))
+        {
             let original = Rgb32f::from_fn(w, h, |x, y| [0.2 + x as f32 / w as f32, y as f32 / h as f32, 0.4]);
             let mut img = original.clone();
             let frame = Frame::new(w, h, &DevelopSettings::default(), true);
@@ -497,7 +773,7 @@ mod tests {
                 opacity: 100.0,
                 source_offset: Some(Point::new(0.125, 0.0)),
             };
-            apply(&mut img, &[spot], &frame, frame.px_per_long(w));
+            apply(&mut img, &[spot], &frame, frame.px_per_long(w), method);
             let (x, y) = (cx as usize, cy as usize);
             assert_eq!(img.get(x, y), original.get(x + w / 8, y), "inside copies the source at {w}px");
             assert_eq!(img.get(x + radius as usize, y), original.get(x + radius as usize, y), "radius stays unchanged at {w}px");
@@ -505,20 +781,95 @@ mod tests {
         }
     }
 
+    /// Remove with an automatic source erases a black dot on a gentle gradient, with either heal.
     #[test]
     fn remove_erases_a_dot() {
-        // flat grey with a gentle gradient and a black dot in the middle
-        let mut img = Rgb32f::from_fn(120, 80, |x, _| [0.2 + x as f32 * 0.001; 3]);
-        for y in 36..44 {
-            for x in 56..64 {
-                img.set(x, y, [0.0; 3]);
+        for method in BOTH {
+            // flat grey with a gentle gradient and a black dot in the middle
+            let mut img = Rgb32f::from_fn(120, 80, |x, _| [0.2 + x as f32 * 0.001; 3]);
+            for y in 36..44 {
+                for x in 56..64 {
+                    img.set(x, y, [0.0; 3]);
+                }
+            }
+            let frame = Frame::new(120, 80, &DevelopSettings::default(), true);
+            let spot = Spot { points: vec![Point::new(0.5, 0.5)], size: 8.0 / 120.0, feather: 30.0, ..Default::default() };
+            apply(&mut img, &[spot], &frame, frame.px_per_long(120), method);
+            let c = img.get(60, 40);
+            assert!((c[0] - 0.26).abs() < 0.03, "{method:?}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn a_negatives_source_is_chosen_on_the_positive() {
+        use crate::negative::{positive, scan_of};
+        // grey around the spot; further out the left side differs in red and the right in blue: the
+        // right is nearer on the scan, the left once converted
+        let (around, left, right) = (scan_of([0.5; 3]), scan_of([0.7, 0.5, 0.5]), scan_of([0.5, 0.5, 0.78]));
+        let scan = Rgb32f::from_fn(512, 384, |x, y| {
+            if (x as f32 + 0.5 - 256.0).hypot(y as f32 + 0.5 - 192.0) < 41.0 {
+                around
+            } else if x < 256 {
+                left
+            } else {
+                right
+            }
+        });
+        let spot = Spot { points: vec![Point::new(0.5, 0.5)], size: 24.0 / 512.0, ..Default::default() };
+        let off = DevelopSettings::default();
+        let mut on = off.clone();
+        on.negative.enabled = true;
+        let pick = |img: &Rgb32f, s: &DevelopSettings| pick_source(img, &crate::SourceInfo::default(), s, &spot, None).unwrap();
+        let (of_scan, of_positive) = (pick(&scan, &off), pick(&positive(&scan, &on), &off));
+        assert!(of_scan.x > 0.0 && of_positive.x < 0.0, "the fixture tells the scan from the positive: {of_scan:?} {of_positive:?}");
+        let got = pick(&scan, &on);
+        assert!(got.x < 0.0, "{got:?}, on the positive {of_positive:?}");
+    }
+
+    /// Each spot on a crop of what [`spot_reads`] says it reads gives the same pixels in its box as
+    /// [`apply`] on the whole image: Heal and Clone, either heal, and a spot cut by the edge whose
+    /// source lies past it.
+    #[test]
+    fn a_spot_on_its_reads_matches_the_whole_image() {
+        let (w, h) = (96, 64);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(w);
+        let spot = |mode, x: f64, y: f64, off: (f64, f64)| Spot {
+            mode,
+            points: vec![Point::new(x, y)],
+            size: 6.0 / w as f64,
+            feather: 50.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(off.0, off.1)),
+        };
+        let spots = [
+            spot(SpotMode::Heal, 0.5, 0.5, (0.17, 0.06)),
+            spot(SpotMode::Clone, 0.3, 0.4, (-0.11, 0.13)),
+            spot(SpotMode::Heal, 0.99, 0.02, (-0.2, 0.2)),
+            spot(SpotMode::Heal, 0.03, 0.9, (-0.4, 0.3)),
+        ];
+        for method in BOTH {
+            for spot in &spots {
+                let original = Rgb32f::from_fn(w, h, |x, y| {
+                    [0.2 + (x * 7 % 13) as f32 / 40.0, 0.1 + (y * 5 % 11) as f32 / 30.0, 0.3 + ((x + y) % 5) as f32 / 20.0]
+                });
+                let mut whole = original.clone();
+                apply(&mut whole, std::slice::from_ref(spot), &frame, ppl, method);
+                let l = layout(spot, &frame, w, h, ppl).expect("on the image");
+                let offset = l.offset.expect("manual source");
+                let [x0, y0, x1, y1] = spot_reads(&l, offset, method, w, h);
+                let mut crop = Rgb32f::from_fn(x1 - x0, y1 - y0, |x, y| original.get(x0 + x, y0 + y));
+                let (bx, by, bw, bh) = (l.bx, l.by, l.bw, l.bh);
+                apply_spot(&mut crop, (x0, y0), l, offset, method, None);
+                let mut pasted = original.clone();
+                for y in by..by + bh {
+                    for x in bx..bx + bw {
+                        pasted.set(x, y, crop.get(x - x0, y - y0));
+                    }
+                }
+                assert_eq!(pasted.data, whole.data, "{:?} spot at {:?} ({method:?})", spot.mode, spot.points[0]);
             }
         }
-        let frame = Frame::new(120, 80, &DevelopSettings::default(), true);
-        let spot = Spot { points: vec![Point::new(0.5, 0.5)], size: 8.0 / 120.0, feather: 30.0, ..Default::default() };
-        apply(&mut img, &[spot], &frame, frame.px_per_long(120));
-        let c = img.get(60, 40);
-        assert!((c[0] - 0.26).abs() < 0.03, "{c:?}");
     }
 
     /// Vertical stripes (period `period` px) with a black blot over the middle.
@@ -547,12 +898,13 @@ mod tests {
         }
     }
 
+    /// Fill rebuilds the stripes through the blot it covers, and renders the same twice.
     #[test]
     fn fill_rebuilds_structure_deterministically() {
         let (w, h) = (200, 160);
         let mut img = striped_with_blot(w, h, 8);
         let frame = Frame::new(w, h, &DevelopSettings::default(), true);
-        apply(&mut img, &[fill_spot()], &frame, frame.px_per_long(w));
+        apply(&mut img, &[fill_spot()], &frame, frame.px_per_long(w), HealMethod::Pinned);
         // the blot is gone and the stripes continue through it
         let mut err = 0.0f32;
         for x in 90..110 {
@@ -561,17 +913,18 @@ mod tests {
         }
         assert!(err / 20.0 < 0.12, "mean error {}", err / 20.0);
         let mut again = striped_with_blot(w, h, 8);
-        apply(&mut again, &[fill_spot()], &frame, frame.px_per_long(w));
+        apply(&mut again, &[fill_spot()], &frame, frame.px_per_long(w), HealMethod::Pinned);
         assert_eq!(img.data, again.data);
     }
 
+    /// Fill at half size matches the full-size fill box-downscaled (resolution independence).
     #[test]
     fn fill_matches_between_preview_and_export_size() {
         // the same photo at two sizes: the half-size fill matches the full-size one, downsampled
         let (mut big, mut small) = (striped_with_blot(320, 240, 16), striped_with_blot(160, 120, 8));
         let (fb, fs) = (Frame::new(320, 240, &DevelopSettings::default(), true), Frame::new(160, 120, &DevelopSettings::default(), true));
-        apply(&mut big, &[fill_spot()], &fb, fb.px_per_long(320));
-        apply(&mut small, &[fill_spot()], &fs, fs.px_per_long(160));
+        apply(&mut big, &[fill_spot()], &fb, fb.px_per_long(320), HealMethod::Pinned);
+        apply(&mut small, &[fill_spot()], &fs, fs.px_per_long(160), HealMethod::Pinned);
         let (mut err, mut n) = (0.0f32, 0);
         for y in 50..70 {
             for x in 70..90 {
@@ -583,32 +936,136 @@ mod tests {
         assert!(err / n as f32 <= 0.08, "mean difference {}", err / n as f32);
     }
 
+    /// Fill spots off the image, of size 0, 2 or infinity, or at a NaN position render finite pixels.
     #[test]
     fn fill_survives_hostile_spots() {
         let frame = Frame::new(40, 30, &DevelopSettings::default(), true);
         for (p, size) in [((0.0, 0.0), 2.0), ((-5.0, 9.0), 0.1), ((0.5, 0.5), 0.0), ((f64::NAN, 0.5), 0.1), ((0.5, 0.5), f64::INFINITY)] {
             let mut img = Rgb32f::from_fn(40, 30, |x, _| [x as f32 / 40.0; 3]);
             let spot = Spot { mode: SpotMode::Fill, points: vec![Point::new(p.0, p.1)], size, ..Default::default() };
-            apply(&mut img, &[spot], &frame, frame.px_per_long(40));
+            apply(&mut img, &[spot], &frame, frame.px_per_long(40), HealMethod::Pinned);
             assert!(img.data.iter().flatten().all(|v| v.is_finite()));
         }
     }
 
+    /// Clone copies the bright source half into a spot on the dark half and leaves pixels away from
+    /// the spot alone, with either heal.
     #[test]
     fn clone_copies_source() {
-        let mut img = Rgb32f::from_fn(100, 100, |x, _| if x < 50 { [0.1; 3] } else { [0.9; 3] });
+        for method in BOTH {
+            let mut img = Rgb32f::from_fn(100, 100, |x, _| if x < 50 { [0.1; 3] } else { [0.9; 3] });
+            let frame = Frame::new(100, 100, &DevelopSettings::default(), true);
+            let spot = Spot {
+                mode: SpotMode::Clone,
+                points: vec![Point::new(0.25, 0.5)],
+                size: 0.05,
+                feather: 0.0,
+                source_offset: Some(Point::new(0.5, 0.0)),
+                ..Default::default()
+            };
+            apply(&mut img, &[spot], &frame, frame.px_per_long(100), method);
+            assert!(img.get(25, 50)[0] > 0.8, "{method:?}");
+            assert!(img.get(5, 50)[0] < 0.2, "{method:?}");
+        }
+    }
+
+    #[test]
+    fn spots_do_not_read_each_others_output() {
+        // spot 1 copies bright columns onto the left side; spot 2's source patch
+        // overlaps the pixels spot 1 wrote. Each spot must read from the original
+        // image, so the result must not depend on spot order.
+        let mut base = Rgb32f::from_fn(100, 100, |_, _| [0.1; 3]);
+        for x in 68..72 {
+            for y in 0..100 {
+                base.set(x, y, [0.9; 3]);
+            }
+        }
         let frame = Frame::new(100, 100, &DevelopSettings::default(), true);
-        let spot = Spot {
+        let ppl = frame.px_per_long(100);
+        let spot1 = Spot {
             mode: SpotMode::Clone,
-            points: vec![Point::new(0.25, 0.5)],
-            size: 0.05,
+            points: vec![Point::new(0.30, 0.50)],
+            size: 4.0 / 100.0,
             feather: 0.0,
-            source_offset: Some(Point::new(0.5, 0.0)),
-            ..Default::default()
+            opacity: 100.0,
+            source_offset: Some(Point::new(0.40, 0.0)),
         };
-        apply(&mut img, &[spot], &frame, frame.px_per_long(100));
-        assert!(img.get(25, 50)[0] > 0.8);
-        assert!(img.get(5, 50)[0] < 0.2);
+        let spot2 = Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(0.60, 0.50)],
+            size: 4.0 / 100.0,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(-0.30, 0.0)),
+        };
+        let mut first = base.clone();
+        apply(&mut first, &[spot1.clone(), spot2.clone()], &frame, ppl, HealMethod::Pinned);
+        let mut second = base.clone();
+        apply(&mut second, &[spot2.clone(), spot1.clone()], &frame, ppl, HealMethod::Pinned);
+        assert!(first.get(30, 50)[0] > 0.5, "spot 1 copied the bright columns");
+        assert_eq!(first.data, second.data, "spot 2 read spot 1's output when spot 1 ran first");
+    }
+
+    #[test]
+    fn spots_that_change_nothing_copy_nothing() {
+        // a nonempty list whose spots are all outside the window or have zero opacity
+        let base = Rgb32f::from_fn(100, 100, |x, y| [x as f32 / 100.0, y as f32 / 100.0, 0.4]);
+        let frame = Frame::new(100, 100, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(100);
+        let spot = |x: f64, opacity: f64, source_offset| Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(x, 0.5)],
+            size: 4.0 / 100.0,
+            feather: 0.0,
+            opacity,
+            source_offset,
+        };
+        let idle = [
+            spot(3.0, 100.0, Some(Point::new(-2.7, 0.0))),
+            spot(0.5, 0.0, Some(Point::new(0.2, 0.0))),
+            spot(0.52, f64::NAN, None),
+            spot(-2.0, 100.0, None),
+        ];
+        let mut img = base.clone();
+        apply(&mut img, &idle, &frame, ppl, HealMethod::Pinned);
+        assert_eq!(img.data, base.data, "spots that change nothing changed the image");
+        assert_eq!(snapshot_bytes(&idle, &frame, 100, 100, ppl), 0, "spots that change nothing copied the image");
+    }
+
+    #[test]
+    fn auto_source_reads_the_pre_spot_snapshot() {
+        // spot 1 copies bright columns onto the left side; spot 2's auto source
+        // must choose from the original image, not from pixels spot 1 wrote, so
+        // the result must not depend on spot order.
+        let mut base = Rgb32f::from_fn(100, 100, |_, _| [0.1; 3]);
+        for x in 68..72 {
+            for y in 0..100 {
+                base.set(x, y, [0.9; 3]);
+            }
+        }
+        let frame = Frame::new(100, 100, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(100);
+        let spot1 = Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(0.30, 0.50)],
+            size: 4.0 / 100.0,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(0.40, 0.0)),
+        };
+        let spot2 = Spot {
+            mode: SpotMode::Remove,
+            points: vec![Point::new(0.60, 0.50)],
+            size: 4.0 / 100.0,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: None,
+        };
+        let mut first = base.clone();
+        apply(&mut first, &[spot1.clone(), spot2.clone()], &frame, ppl, HealMethod::Pinned);
+        let mut second = base.clone();
+        apply(&mut second, &[spot2.clone(), spot1.clone()], &frame, ppl, HealMethod::Pinned);
+        assert_eq!(first.data, second.data, "auto source read spot 1's output when spot 1 ran first");
     }
 
     fn with_spots(spots: Vec<Spot>) -> DevelopSettings {
@@ -686,6 +1143,73 @@ mod tests {
         assert_eq!(window_for_reads(&hidden, &frame, 4000, 3000, ppl, win), win);
     }
 
+    /// A window holds exactly the pixels [`apply`] reads with a weight, whatever the spot's sub-pixel
+    /// position and offset: the whole pixels V14 rounds the offset to, and the bilinear neighbours before it.
+    /// One pixel short, the window's edge pixel was read instead and a tile differed from the whole
+    /// render; one pixel more refused windows that fit at the span limit.
+    #[test]
+    fn a_window_holds_every_source_pixel_a_spot_reads() {
+        use crate::PixelWindow;
+        let (fw, fh) = (4000, 3000);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        // whole pixels read along one axis from box start `b`, length `n`, offset `o`
+        let reads = |b: usize, n: usize, o: f32, method: HealMethod| -> (i64, i64) {
+            let at = |i: usize| (b + i) as f32 + o;
+            match method {
+                HealMethod::Pinned => (b as i64 + o.round() as i64, (b + n - 1) as i64 + o.round() as i64),
+                HealMethod::Averaged => {
+                    let last = at(n - 1);
+                    (at(0).floor() as i64, last.floor() as i64 + i64::from(last.fract() > 0.0))
+                }
+            }
+        };
+        for i in 0..40 {
+            let f = f64::from(i) / 40.0;
+            let (cx, cy) = (2000.0 + 7.0 * f, 1500.0 + 3.0 * f);
+            let (ox, oy) = (300.0 + 11.0 * f, -200.0 - 5.0 * f);
+            let spot = spot_at(cx / 4000.0, cy / 3000.0, 12.3 / 4000.0, Some(Point::new(ox / 4000.0, oy / 3000.0)));
+            let win = PixelWindow { x: 1995, y: 1495, w: 10, h: 10 };
+            let l = layout(&spot, &frame, fw, fh, ppl).expect("a spot inside the image");
+            let (dx, dy) = l.offset.expect("an explicit source");
+            for process in [Process::V13, Process::V14] {
+                let s = DevelopSettings { process: process.version(), ..with_spots(vec![spot.clone()]) };
+                let method = HealMethod::of(&s);
+                let g = window_for_reads(&s, &frame, fw, fh, ppl, win);
+                let ((x0, x1), (y0, y1)) = (reads(l.bx, l.bw, dx, method), reads(l.by, l.bh, dy, method));
+                // the target box and the pixels its source is read from, and nothing more
+                let want = (l.bx.min(x0 as usize), l.by.min(y0 as usize), (l.bx + l.bw).max(x1 as usize + 1), (l.by + l.bh).max(y1 as usize + 1));
+                assert_eq!((g.x, g.y, g.x + g.w, g.y + g.h), want, "{process:?}, step {i}: reads x {x0}..={x1}, y {y0}..={y1}");
+            }
+        }
+    }
+
+    // Given a Heal box too big for the pinned heal's working memory, `apply` builds no distance plane
+    // for it (the averaged heal, which it falls back to, doesn't read one)
+    #[test]
+    fn an_oversized_heal_box_builds_no_distance_plane() {
+        let l = |bw, bh, heal| SpotLayout {
+            r: 4.0,
+            pts: vec![(2.0, 2.0)],
+            offset: Some((8.0, 0.0)),
+            bx: 0,
+            by: 0,
+            bw,
+            bh,
+            inner: 2.0,
+            opacity: 1.0,
+            heal,
+            fill: false,
+        };
+        for (bw, bh) in [(MAX_SPOT_SPAN, MAX_SPOT_SPAN), (usize::MAX, 2)] {
+            assert_eq!(pinned_distances(&l(bw, bh, true), HealMethod::Pinned).capacity(), 0, "{bw} × {bh}");
+        }
+        // a box that fits gets one, for the pinned heal only
+        assert_eq!(pinned_distances(&l(16, 8, true), HealMethod::Pinned).len(), 16 * 8);
+        assert_eq!(pinned_distances(&l(16, 8, true), HealMethod::Averaged).capacity(), 0);
+        assert_eq!(pinned_distances(&l(16, 8, false), HealMethod::Pinned).capacity(), 0);
+    }
+
     // Given a window that would have to grow past the cap, there is no answer (never a wrong one)
     #[test]
     fn a_window_that_cannot_hold_what_it_reads_is_refused() {
@@ -700,5 +1224,110 @@ mod tests {
         // a spot that doesn't touch the window is no business of it, however far it reads
         let elsewhere = with_spots(vec![spot_at(0.9, 0.9, 0.01, Some(Point::new(-0.8, 0.0)))]);
         assert_eq!(window_for_reads_checked(&elsewhere, &frame, 40_000, 30_000, ppl, win), Some(win));
+    }
+
+    #[test]
+    fn overlapping_spots_preserve_earlier_correction() {
+        // Two overlapping clone spots at the same target: the first paints it
+        // bright, the second paints it half-dark. Blending against the pre-spot
+        // snapshot resets the pixel to the original (the last spot wins); blending
+        // against the current output preserves the earlier correction.
+        let mut img = Rgb32f::from_fn(100, 100, |_, _| [0.1; 3]);
+        for y in 60..62 {
+            for x in 60..62 {
+                img.set(x, y, [0.9; 3]);
+            }
+        }
+        let frame = Frame::new(100, 100, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(100);
+        let spot1 = Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 10.0 / 100.0,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(0.1, 0.1)),
+        };
+        let spot2 = Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 10.0 / 100.0,
+            feather: 0.0,
+            opacity: 50.0,
+            source_offset: Some(Point::new(0.0, 0.0)),
+        };
+        apply(&mut img, &[spot1, spot2], &frame, ppl, HealMethod::Pinned);
+        let c = img.get(50, 50);
+        assert!(c[0] > 0.4, "second spot should blend against the current output, preserving the first correction: {c:?}");
+    }
+
+    #[test]
+    fn overlapping_spot_reads_source_from_snapshot_not_prior_output() {
+        // Spot 1 copies bright columns onto the left quarter. Spot 2's source patch
+        // overlaps the pixels spot 1 wrote. Spot 2 must read from the pre-spot
+        // snapshot, so its source is the original dark pixels, not spot 1's output.
+        let base = Rgb32f::from_fn(100, 100, |x, _| if x < 50 { [0.1; 3] } else { [0.9; 3] });
+        let frame = Frame::new(100, 100, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(100);
+        let spot1 = Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(0.30, 0.50)],
+            size: 10.0 / 100.0,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(0.30, 0.0)),
+        };
+        let spot2 = Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(0.40, 0.50)],
+            size: 10.0 / 100.0,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(-0.10, 0.0)),
+        };
+        let mut img = base.clone();
+        apply(&mut img, &[spot1.clone(), spot2.clone()], &frame, ppl, HealMethod::Pinned);
+        // Spot 2's target covers x in [30, 50]. Its source reads from x in [20, 40]
+        // (offset -10). Those pixels were overwritten by spot 1 with bright values,
+        // but spot 2 must read from the snapshot, so they are dark (original x < 50).
+        let c = img.get(35, 50);
+        assert!(c[0] < 0.5, "spot 2 read spot 1's output instead of the snapshot: {c:?}");
+    }
+
+    #[test]
+    fn overlapping_spots_with_auto_source_are_order_independent() {
+        // Spot 1 copies bright columns onto the left side. Spot 2 is a Remove spot
+        // whose automatic source must be chosen from the pre-spot snapshot, so its
+        // result (and the preserved earlier correction) must not depend on order.
+        let mut base = Rgb32f::from_fn(100, 100, |_, _| [0.1; 3]);
+        for x in 68..72 {
+            for y in 0..100 {
+                base.set(x, y, [0.9; 3]);
+            }
+        }
+        let frame = Frame::new(100, 100, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(100);
+        let spot1 = Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(0.30, 0.50)],
+            size: 4.0 / 100.0,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(0.40, 0.0)),
+        };
+        let spot2 = Spot {
+            mode: SpotMode::Remove,
+            points: vec![Point::new(0.60, 0.50)],
+            size: 4.0 / 100.0,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: None,
+        };
+        let mut first = base.clone();
+        apply(&mut first, &[spot1.clone(), spot2.clone()], &frame, ppl, HealMethod::Pinned);
+        let mut second = base.clone();
+        apply(&mut second, &[spot2.clone(), spot1.clone()], &frame, ppl, HealMethod::Pinned);
+        assert_eq!(first.data, second.data, "overlapping spots with auto source depended on order");
+        assert!(first.get(30, 50)[0] > 0.5, "earlier clone correction was lost: {:?}", first.get(30, 50));
     }
 }
