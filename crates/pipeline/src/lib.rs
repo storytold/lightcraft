@@ -156,6 +156,9 @@ pub struct SourceInfo {
     /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), so a
     /// preview looks like the full-size render scaled down (issue #960).
     pub native_long: Option<usize>,
+    /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
+    /// limits match the original export without aspect-ratio rounding, #5527).
+    pub native_size: Option<(usize, usize)>,
     /// The imported creative profiles a render can resolve a profile id to: the session's
     /// catalogue as it was when the render job was built ([`imported`]). The render reads an
     /// imported profile's LUT and look only from here, so what the session holds later (another
@@ -179,6 +182,7 @@ impl Default for SourceInfo {
             local_tone: None,
             proraw: None,
             native_long: None,
+            native_size: None,
             profiles: Default::default(),
         }
     }
@@ -380,6 +384,12 @@ pub fn native_output_size(src_w: usize, src_h: usize, s: &DevelopSettings) -> (f
 /// The geometric frame `render` uses for `src` (lens data, automatic CA estimate included).
 pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_crop: bool) -> geometry::Frame {
     let mut frame = geometry::Frame::with_lens(src.width, src.height, s, apply_crop, info.lens.as_ref());
+    frame.native_size = info.native_size.or_else(|| {
+        let src_long = src.width.max(src.height);
+        let nl = info.native_long.filter(|&n| n > src_long && src_long > 0)?;
+        let scale = nl as f64 / src_long as f64;
+        Some((((src.width as f64 * scale).round() as usize).max(1), ((src.height as f64 * scale).round() as usize).max(1)))
+    });
     if s.optics.remove_ca && s.section_enabled("optics") {
         frame.add_lateral_ca(optics::estimate_lateral_ca(src));
         if apply_crop {
@@ -517,7 +527,7 @@ struct CacheEntry {
     lin: Option<(u64, Arc<Rgb32f>)>,
     /// The joint colour NR's noise model of the whole frame ([`colour_noise`]), keyed by [`Plan::noise_key`].
     colour_noise: Option<(u64, nrc_joint::JointNoise)>,
-    /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::noise_key`] too.
+    /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::black_key`].
     black_noise: Option<(u64, Option<f32>)>,
     planes: local::Planes,
 }
@@ -556,6 +566,9 @@ pub struct Plan<'a> {
     /// Key of the whole frame's noise model for the joint colour NR ([`colour_noise`]): what it is
     /// measured after (everything before the colour NR), not the colour NR's own settings.
     pub noise_key: u64,
+    /// Key of the whole frame's noise at black ([`black_noise`]): what it is measured after, everything before
+    /// noise reduction. Unlike [`Self::noise_key`] it leaves out the luminance NR settings, which it doesn't read.
+    pub black_key: u64,
     /// Red eye / pet eye corrections with their detected pupils, in output pixels.
     pub eyes: Vec<redeye::EyeK>,
     /// The whole frame's dehaze airlight, for a windowed render (which can't see the whole frame).
@@ -643,7 +656,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // (spots grow the rendered window of 8-bit renders, the lens blur that of every
             // render; a grown window is cut back to the request)
             let work = if req.depth == OutputDepth::U8 { spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win) } else { win };
-            let mut work = lens_blur::window_for_reads(s, full_w, full_h, px_per_long, work);
+            let mut work = lens_blur::window_for_reads(s, masks::max_masks(&frame, full_w, full_h), full_w, full_h, px_per_long, work);
             if local::joint_colour_nr(s)
                 && let Some(params) = local::nrc_params(s, detail_scale)
             {
@@ -700,6 +713,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     ));
     let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
+    let black_key = hash_of((pre_nr_key, detail_scale.to_bits()));
     Plan {
         settings,
         frame,
@@ -714,6 +728,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         lin_key,
         pre_nr_key,
         noise_key,
+        black_key,
         eyes,
         fixed_air,
         hs_range,
@@ -981,13 +996,13 @@ fn prepare_cpu(
     lap("sample", t);
 
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
-    let mut black = cached.as_ref().and_then(|e| e.black_noise).filter(|(k, _)| *k == plan.noise_key);
+    let mut black = cached.as_ref().and_then(|e| e.black_noise).filter(|(k, _)| *k == plan.black_key);
     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
         Some((_, img)) => img,
         None => {
             // Without a cache the resampled buffer is ours: work on it in place.
             let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-            let (_, b) = *black.get_or_insert_with(|| (plan.noise_key, black_noise(src_img, info, plan)));
+            let (_, b) = *black.get_or_insert_with(|| (plan.black_key, black_noise(src_img, info, plan)));
             lin_cpu(&mut img, info, plan, b);
             if colour_noise.is_none() {
                 colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
