@@ -40,8 +40,11 @@ saved in a preset and undone, and previews and exports convert with the same num
    crops to it, turned by up to 10° (the crop's straighten angle), inset 1 % of the shorter side so no border line
    remains. It reads the oriented scan whatever the current crop is, uses the picked film base if there is one
    (else the base the scan shows), and with the conversion on it measures the scan again inside the new crop in
-   the same undo step (off, it only crops). When there is no clear frame (a flat scan, no distinct edges, a
-   picture that fills the scan, or a frame under 30 % of the scan's area) it says so and changes nothing.
+   the same undo step (off, it only crops). Thin or light-leaked film, where the picture stays close to the
+   base, gets a second look at a lower threshold; a picture with no film border (it reaches the scan's edge
+   on two or more sides) is refused instead of cropped wrongly. When there is no clear frame (a flat scan, no
+   distinct edges, a picture that fills the scan, no border around it, or a frame under 30 % of the scan's
+   area) it says so and changes nothing.
    Crop by hand instead, or adjust the result with the crop tool, when the edges are faint.
    **Measure Again** after cropping by hand (or when the first measurement took in the holder).
    **Done** (or Return) goes back to the panel the Convert Negative panel replaced when Photo ▸
@@ -93,7 +96,10 @@ Crop to Frame is `lightcraft_film::find_frame` ([`crates/film/src/frame.rs`](../
 function of the scan's pixels (film is a layer 1 crate). It reduces the scan to about 320 cells on the long side,
 sorts them into holder, film base or light, and picture, keeps the largest connected picture area, picks the angle
 within ±10° that makes its row and column profiles sharpest, and takes the longest run of rows and columns in which
-most cells are picture.
+most cells are picture. When that finds nothing it classifies again closer to the film base (thin film). The base
+it estimates from the reduced scan is read again from the pixels of the rebate beyond the frame's long edges, and a
+frame with a border on fewer than three sides is refused. Where a holder surrounds the film but there is no base
+to tell the picture from, the frame is the film area inside the holder.
 
 The film presets are starting points built from the stocks' published characteristics; the film names
 are their makers' trademarks and only say which stock a recipe takes after.

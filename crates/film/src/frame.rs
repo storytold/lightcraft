@@ -8,6 +8,18 @@
 //! makes its row and column profiles sharpest is searched within [`MAX_ANGLE`], and the rectangle
 //! is the longest run of rows and of columns in which most cells are picture.
 //!
+//! Three more steps handle scans that the first pass reads wrongly:
+//! - Thin or fogged film stays close to the base. When the first pass finds no frame, the cells
+//!   are classified again with a picture threshold closer to the base and a lower texture threshold.
+//! - The base estimated from the reduced scan mixes in hole light and picture. When it was not
+//!   given, it is read again from the scan's own pixels in the rebate beyond the frame's long edges
+//!   (the bright, flat band between the picture and the holder or holes), and the cells are
+//!   classified again with it.
+//! - A frame needs a border (the scan's edge at least 1.5 % away) on three sides: a flat area of
+//!   the picture can pass for film base, and a picture running to the scan's edge has no frame to
+//!   find. With a holder around the film but no base to tell the picture from, the frame is the
+//!   film area inside the holder.
+//!
 //! The result uses the convention of a crop: the straightened frame is the scan turned `angle`
 //! degrees about its center (`x' = x cos a - y sin a`, `y' = x sin a + y cos a`, y down), and `rect`
 //! is normalized in that frame.
@@ -48,6 +60,9 @@ pub enum NoFrame {
     FillsScan,
     /// The frame found is under 30 % of the scan's area.
     Unclear,
+    /// The picture has no border on at least two sides: there is no film border or holder to
+    /// tell the frame from the scan, as when the picture runs to the film's edge.
+    NoBorder,
 }
 
 impl fmt::Display for NoFrame {
@@ -56,6 +71,7 @@ impl fmt::Display for NoFrame {
             NoFrame::TooSmall => "the scan is too small to find a frame in",
             NoFrame::NoImage => "no frame found: the scan has no exposed area apart from the film base and holder",
             NoFrame::FillsScan => "no frame found: the picture fills the whole scan",
+            NoFrame::NoBorder => "no frame found: the picture reaches the edge of the scan on several sides, with no film border or holder around it",
             NoFrame::Unclear => "no clear frame found: the edges are not distinct enough (the frame would be under 30 % of the scan)",
         })
     }
@@ -142,8 +158,11 @@ fn estimate_base(c: &Cells, tex: &[f32]) -> [f32; 3] {
     if flat.is_empty() || top <= 0.0 {
         return [0, 1, 2].map(|ch| quantile(&c.rgb.iter().map(|p| p[ch]).collect::<Vec<_>>(), 0.98));
     }
-    const BINS: usize = 48;
-    let bin = |l: f32| (((l / top) * BINS as f32) as usize).min(BINS - 1);
+    // log-spaced bins from a tenth of the reference to the top, about 2.4 % wide: a smooth picture
+    // that stays within a few percent of the base falls in the bins next to it, not in its bin
+    const BINS: usize = 96;
+    let floor = 0.1 * reference.min(top);
+    let bin = |l: f32| (((l / floor).max(1.0).ln() / (top / floor).max(1.0 + 1e-6).ln()) * BINS as f32).clamp(0.0, BINS as f32 - 1.0) as usize;
     let mut count = [0usize; BINS];
     for &i in &flat {
         if let Some(l) = c.luma.get(i)
@@ -341,37 +360,69 @@ fn longest_run(p: &[f32]) -> Option<(usize, usize)> {
     best
 }
 
-/// Finds the exposed frame of a `w x h` scan (row-major linear or encoded samples, any positive
-/// scale). `base` is the film base colour in the same values when known (a picked or measured one),
-/// else it is estimated from the brightest large flat area. `margin` is the inset from the frame's
-/// edges as a share of the scan's short side (0.01 = 1 %), clamped to `0..=0.1`.
-pub fn find_frame(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, margin: f32) -> Result<FilmFrame, NoFrame> {
-    if w < MIN_SIDE || h < MIN_SIDE || pixels.len() < w.saturating_mul(h) {
-        return Err(NoFrame::TooSmall);
-    }
-    // a margin that is not a number has no clamp: refuse it before it reaches the rectangle
-    if !margin.is_finite() {
-        return Err(NoFrame::Unclear);
-    }
-    let cells = reduce(pixels, w, h);
-    let (gw, gh) = (cells.w, cells.h);
-    let tex = texture(&cells);
-    let base = base.filter(|b| b.iter().all(|v| v.is_finite() && *v > 0.0)).unwrap_or_else(|| estimate_base(&cells, &tex));
+/// Thresholds of one classification pass, relative to the film base.
+#[derive(Clone, Copy)]
+struct Pass {
+    /// A flat cell is picture when some channel is below this share of the base.
+    ratio: f32,
+    /// A cell is flat when its texture is below this share of the base's luma.
+    flat: f32,
+}
+
+/// The first look: contrast typical of a negative.
+const STRICT: Pass = Pass { ratio: 0.8, flat: 0.03 };
+
+/// The second look, for thin or fogged film whose picture stays close to the base.
+const LOOSE: Pass = Pass { ratio: 0.94, flat: 0.012 };
+
+/// A side of the frame has a border when the frame is at least this share of the scan's side away
+/// from the scan's edge. A frame with a border on fewer than [`MIN_SIDES`] sides is a flat area of
+/// the picture taken for film base, or a picture running to the film's edge.
+const BORDER: f32 = 0.015;
+
+/// The least share of the scan that is holder for the film area inside it to be the frame.
+const MIN_HOLDER: f32 = 0.02;
+
+/// Sides of the frame that must have a border.
+const MIN_SIDES: usize = 3;
+
+/// The frame found by one pass: the turn and the rectangle normalized in the straightened frame,
+/// before the margin.
+struct Located {
+    angle: f32,
+    rect: [f32; 4],
+}
+
+/// Picture cells under `pass`: not holder, and either darker than the base or textured.
+fn classify(cells: &Cells, tex: &[f32], base: [f32; 3], base_luma: f32, pass: Pass) -> Vec<bool> {
     // every threshold below is relative to the base, so the scan's scale does not matter
-    let base_luma = (base[0] + base[1] + base[2]) / 3.0;
-    if !(base_luma.is_finite() && base_luma > 0.0) {
-        return Err(NoFrame::NoImage);
-    }
-    let flat_below = 0.03 * base_luma;
-    let picture: Vec<bool> = (0..cells.luma.len())
+    let flat_below = pass.flat * base_luma;
+    (0..cells.luma.len())
         .map(|i| {
             let (Some(c), Some(&l), Some(&t)) = (cells.rgb.get(i), cells.luma.get(i), tex.get(i)) else { return false };
             let flat = t < flat_below;
             let holder = l < 0.1 * base_luma && flat;
             let ratio = (0..3).map(|ch| if base[ch] > 0.0 { c[ch] / base[ch] } else { f32::INFINITY }).fold(f32::INFINITY, f32::min);
-            !holder && (ratio < 0.8 || !flat)
+            !holder && (ratio < pass.ratio || !flat)
         })
+        .collect()
+}
+
+/// The film area inside the holder, for a scan with no film base to tell the picture from: every
+/// cell that is not holder, a flat area under a twentieth of the brightest light in the scan.
+/// Returns the mask and the share of cells that are holder.
+fn film_area(cells: &Cells, tex: &[f32]) -> (Vec<bool>, f32) {
+    let reference = quantile(&cells.luma, 0.99);
+    let holder: Vec<bool> = (0..cells.luma.len())
+        .map(|i| cells.luma.get(i).is_some_and(|&l| l < 0.05 * reference) && tex.get(i).is_some_and(|&t| t < 0.01 * reference))
         .collect();
+    let share = holder.iter().filter(|&&h| h).count() as f32 / holder.len().max(1) as f32;
+    (holder.iter().map(|&h| !h).collect(), share)
+}
+
+/// Cleans the picture mask and fits the frame to it.
+fn fit(cells: &Cells, picture: Vec<bool>) -> Result<Located, NoFrame> {
+    let (gw, gh) = (cells.w, cells.h);
     let mut mask = picture;
     for _ in 0..2 {
         mask = morph(&mask, gw, gh, true);
@@ -395,13 +446,153 @@ pub fn find_frame(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]
     let (rows, _) = profiles(&pts, angle, (gw, gh), |x, _| (x + pw) >= c0 as f32 && (x + pw) < c1 as f32);
     let (r0, r1) = longest_run(&rows).ok_or(NoFrame::NoImage)?;
 
-    // grid units of the straightened frame
-    let (x0, x1) = (c0 as f32 - pw, c1 as f32 - pw);
-    let (y0, y1) = (r0 as f32 - ph, r1 as f32 - ph);
-    let (fw, fh) = ((x1 - x0) / gw as f32, (y1 - y0) / gh as f32);
-    if fw >= FILLS && fh >= FILLS {
+    // normalized in the straightened frame
+    let (gwf, ghf) = (gw as f32, gh as f32);
+    let rect = [(c0 as f32 - pw) / gwf, (r0 as f32 - ph) / ghf, (c1 as f32 - pw) / gwf, (r1 as f32 - ph) / ghf];
+    if rect[2] - rect[0] >= FILLS && rect[3] - rect[1] >= FILLS {
         return Err(NoFrame::FillsScan);
     }
+    if (rect[2] - rect[0]) * (rect[3] - rect[1]) < MIN_AREA {
+        return Err(NoFrame::Unclear);
+    }
+    let sides = [rect[0], rect[1], 1.0 - rect[2], 1.0 - rect[3]].iter().filter(|&&m| m >= BORDER).count();
+    if sides < MIN_SIDES {
+        return Err(NoFrame::NoBorder);
+    }
+    Ok(Located { angle, rect })
+}
+
+/// The film base from the rebate along the film's long edges, read from the scan's own pixels: the
+/// bright, flat band between the frame and the holder or the sprocket holes. The film runs along the
+/// frame's longer side, so the rebate lies beyond its longer edges. Takes the pixels of two bands
+/// just outside them (skipping a thin strip at the frame's edge, where the picture bleeds), drops the
+/// holder (dark) and returns the mean of the fullest brightness group, which is the rebate (the hole
+/// light is brighter but covers less of the band).
+fn rebate_base(pixels: &[[f32; 3]], w: usize, h: usize, found: &Located) -> Option<[f32; 3]> {
+    let [nx0, ny0, nx1, ny1] = found.rect;
+    let (sin, cos) = found.angle.to_radians().sin_cos();
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let wide = (nx1 - nx0) * w as f32 >= (ny1 - ny0) * h as f32;
+    let short = w.min(h) as f32;
+    // the bands, as normalized distances beyond the frame's long edges
+    let (skip, depth) = (0.004 * short, 0.08 * short);
+    let step = ((w * h) as f32 / 200_000.0).sqrt().ceil().max(1.0) as usize;
+    let mut samples: Vec<([f32; 3], f32)> = Vec::new();
+    for y in (0..h).step_by(step) {
+        for x in (0..w).step_by(step) {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            // straightened position in pixels (the straightened frame is the scan turned by the angle)
+            let (u, v) = (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+            let (along, across, lo, hi, a0, a1) = if wide {
+                (u, v, ny0 * h as f32, ny1 * h as f32, nx0 * w as f32, nx1 * w as f32)
+            } else {
+                (v, u, nx0 * w as f32, nx1 * w as f32, ny0 * h as f32, ny1 * h as f32)
+            };
+            let beyond = if across < lo {
+                lo - across
+            } else if across > hi {
+                across - hi
+            } else {
+                continue;
+            };
+            if along < a0 || along > a1 || beyond < skip || beyond > depth {
+                continue;
+            }
+            let Some(p) = pixels.get(y * w + x) else { continue };
+            if p.iter().all(|c| c.is_finite() && *c >= 0.0) {
+                samples.push((*p, (p[0] + p[1] + p[2]) / 3.0));
+            }
+        }
+    }
+    if samples.len() < 64 {
+        return None;
+    }
+    let top = samples.iter().map(|s| s.1).fold(0.0f32, f32::max);
+    if top <= 0.0 {
+        return None;
+    }
+    // 64 bins on the log scale of the band's own range, the holder dropped below a tenth of the top
+    const BINS: usize = 64;
+    let floor = 0.1 * top;
+    let bin = |l: f32| (((l / floor).ln() / (top / floor).ln()) * BINS as f32).clamp(0.0, BINS as f32 - 1.0) as usize;
+    let mut count = [0usize; BINS];
+    for s in samples.iter().filter(|s| s.1 > floor) {
+        if let Some(n) = count.get_mut(bin(s.1)) {
+            *n += 1;
+        }
+    }
+    // the rebate fills more of the band than the hole light, which is brighter
+    let fullest = count.iter().copied().max().unwrap_or(0);
+    let chosen = (0..BINS).rev().find(|&b| count.get(b).is_some_and(|&n| n == fullest && n > 0))?;
+    let mut acc = [0.0f32; 3];
+    let mut n = 0.0f32;
+    for s in samples.iter().filter(|s| s.1 > floor && bin(s.1).abs_diff(chosen) <= 1) {
+        for (a, v) in acc.iter_mut().zip(&s.0) {
+            *a += v;
+        }
+        n += 1.0;
+    }
+    (n > 0.0).then(|| acc.map(|a| a / n))
+}
+
+/// Finds the exposed frame of a `w x h` scan (row-major linear or encoded samples, any positive
+/// scale). `base` is the film base colour in the same values when known (a picked or measured one),
+/// else it is estimated from the brightest large flat area. `margin` is the inset from the frame's
+/// edges as a share of the scan's short side (0.01 = 1 %), clamped to `0..=0.1`.
+pub fn find_frame(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, margin: f32) -> Result<FilmFrame, NoFrame> {
+    if w < MIN_SIDE || h < MIN_SIDE || pixels.len() < w.saturating_mul(h) {
+        return Err(NoFrame::TooSmall);
+    }
+    // a margin that is not a number has no clamp: refuse it before it reaches the rectangle
+    if !margin.is_finite() {
+        return Err(NoFrame::Unclear);
+    }
+    let cells = reduce(pixels, w, h);
+    let (gw, gh) = (cells.w, cells.h);
+    let tex = texture(&cells);
+    let given = base.filter(|b| b.iter().all(|v| v.is_finite() && *v > 0.0));
+    let base = given.unwrap_or_else(|| estimate_base(&cells, &tex));
+    let base_luma = (base[0] + base[1] + base[2]) / 3.0;
+    if !(base_luma.is_finite() && base_luma > 0.0) {
+        return Err(NoFrame::NoImage);
+    }
+    let locate = |base: [f32; 3], luma: f32, pass: Pass| fit(&cells, classify(&cells, &tex, base, luma, pass));
+    let look = |base: [f32; 3], luma: f32| match locate(base, luma, STRICT) {
+        // a picture that never leaves the base far behind: look again closer to the base
+        Err(first @ (NoFrame::NoImage | NoFrame::Unclear | NoFrame::NoBorder)) => locate(base, luma, LOOSE).map(|f| (f, LOOSE)).map_err(|_| first),
+        other => other.map(|f| (f, STRICT)),
+    };
+    let found = match look(base, base_luma) {
+        Ok((mut found, pass)) => {
+            if given.is_none()
+                && let Some(refined) = rebate_base(pixels, w, h, &found)
+            {
+                let luma = (refined[0] + refined[1] + refined[2]) / 3.0;
+                if luma > 0.0 && (luma - base_luma).abs() > 0.02 * base_luma {
+                    // the rebate along the film's long edges, read from the pixels, is a better base
+                    // than the one from the reduced scan: classify again with it, keeping the first
+                    // frame if that fails
+                    if let Ok(again) = locate(refined, luma, pass) {
+                        found = again;
+                    }
+                }
+            }
+            found
+        }
+        // no film border to tell the picture from: the film area inside a holder, if there is one
+        Err(first @ (NoFrame::NoImage | NoFrame::Unclear | NoFrame::NoBorder)) => {
+            let (mask, holder) = film_area(&cells, &tex);
+            if holder < MIN_HOLDER {
+                return Err(first);
+            }
+            fit(&cells, mask).map_err(|_| first)?
+        }
+        Err(e) => return Err(e),
+    };
+    let (angle, [nx0, ny0, nx1, ny1]) = (found.angle, found.rect);
+    // grid units of the straightened frame
+    let (x0, x1) = (nx0 * gw as f32, nx1 * gw as f32);
+    let (y0, y1) = (ny0 * gh as f32, ny1 * gh as f32);
     // inset by the margin (a share of the short side, in cells), then shrink toward the center
     // until the turned corners are on the scan
     let m = margin.clamp(0.0, 0.1) * gw.min(gh) as f32;
