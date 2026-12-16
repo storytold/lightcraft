@@ -298,7 +298,8 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
         }
     }
     if let Some(c) = p.get("channels").filter(|v| !v.is_null()) {
-        set.channels = serde_json::from_value(c.clone()).map_err(|_| format!("{COMMAND}: `channels` must be luma, rgb, parade, red, green or blue"))?;
+        set.channels =
+            serde_json::from_value(c.clone()).map_err(|_| format!("{COMMAND}: `channels` must be luma, rgb, parade, red, green or blue"))?;
         changed = true;
     }
     if let Some(g) = p.get("gain").filter(|v| !v.is_null()) {

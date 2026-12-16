@@ -52,14 +52,8 @@ const MAX_HEIGHT: f32 = 150.0;
 const LEVELS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
 /// The channels on offer, in the menu's order.
-const MODES: [WaveformChannels; 6] = [
-    WaveformChannels::Luma,
-    WaveformChannels::Rgb,
-    WaveformChannels::Parade,
-    WaveformChannels::Red,
-    WaveformChannels::Green,
-    WaveformChannels::Blue,
-];
+const MODES: [WaveformChannels; 6] =
+    [WaveformChannels::Luma, WaveformChannels::Rgb, WaveformChannels::Parade, WaveformChannels::Red, WaveformChannels::Green, WaveformChannels::Blue];
 
 /// The parade's channels, left to right.
 const PARADE: [WaveformChannels; 3] = [WaveformChannels::Red, WaveformChannels::Green, WaveformChannels::Blue];
@@ -707,9 +701,8 @@ mod tests {
         let image = density_image(&scope, size, Look { channels: WaveformChannels::Parade, ..look(1.0) });
         let [w, h] = image.size;
         assert_eq!(image.size, size, "the parade keeps the plot's size");
-        let rows_in = |k: usize| -> Vec<usize> {
-            (0..h).filter(|&y| (k * w / 3..(k + 1) * w / 3).any(|x| image.pixels[y * w + x].a() > 0)).collect()
-        };
+        let rows_in =
+            |k: usize| -> Vec<usize> { (0..h).filter(|&y| (k * w / 3..(k + 1) * w / 3).any(|x| image.pixels[y * w + x].a() > 0)).collect() };
         let (red, green, blue) = (rows_in(0), rows_in(1), rows_in(2));
         assert!(!red.is_empty() && red.iter().all(|&r| r < h / 2), "red is high in the left third: {red:?}");
         assert!(!green.is_empty() && green.iter().all(|&r| r == h - 1), "green is at 0 in the middle third: {green:?}");
