@@ -55,6 +55,9 @@ use sections::{SECTION_GAP, missing_count, pinned_header, section, section_drag,
 /// Draw the My Photos sidebar: title and open-library name, the scrollable sources, albums,
 /// folders and sections, with the section visibility menu on the title.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if !rows::measuring(ui) {
+        clear_focused_folder(ui.ctx());
+    }
     let t = Tokens::get(ui.ctx());
     // the drags of sections and albums are the framework's: the app's state follows them
     sections::adopt_drags(app, ui);
@@ -202,4 +205,84 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             sections::adopt_drags(app, ui);
         });
     });
+}
+
+/// The folder row that held keyboard focus in the Library sidebar's Folders or Local tree on the
+/// last live pass.
+#[derive(Clone, Debug)]
+pub(super) enum FocusedFolder {
+    Library(String),
+    Local { place: String, path: String },
+}
+
+fn focused_folder_id() -> egui::Id {
+    egui::Id::unique("left-focused-folder")
+}
+
+fn clear_focused_folder(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<FocusedFolder>(focused_folder_id()));
+}
+
+pub(super) fn set_focused_folder(ctx: &egui::Context, target: FocusedFolder) {
+    ctx.data_mut(|d| d.insert_temp(focused_folder_id(), target));
+}
+
+fn focused_folder(ctx: &egui::Context) -> Option<FocusedFolder> {
+    ctx.data(|d| d.get_temp::<FocusedFolder>(focused_folder_id()))
+}
+
+/// `folder.expandAll` / `folder.collapseAll {path?, kind?}`: expand or collapse the selected (or
+/// focused) folder and all of its nested subfolders in the Library pane (#3629).
+pub(crate) fn folder_branch_command(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    open: bool,
+    p: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let target = if let Some(path) = p.get("path").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+        match p.get("kind").and_then(serde_json::Value::as_str) {
+            Some("local") => {
+                let place = local::owning_place(app, ctx, path).unwrap_or_else(|| path.to_string());
+                FocusedFolder::Local { place, path: path.to_string() }
+            }
+            Some("libraryFolder") => FocusedFolder::Library(path.to_string()),
+            Some(other) => return Err(format!("unknown folder kind `{other}` (expected libraryFolder or local)")),
+            None => {
+                let tree = app.caches.folder_tree(&app.session.catalog);
+                if folder_row_of(&tree, path).is_some() {
+                    FocusedFolder::Library(path.to_string())
+                } else if let Some(place) = local::owning_place(app, ctx, path) {
+                    FocusedFolder::Local { place, path: path.to_string() }
+                } else {
+                    FocusedFolder::Library(path.to_string())
+                }
+            }
+        }
+    } else if let Some(focused) = focused_folder(ctx) {
+        focused
+    } else if app.session.source == LibrarySource::LibraryFolder
+        && let Some(path) = app.session.library_folder.clone()
+    {
+        FocusedFolder::Library(path)
+    } else if app.session.source == LibrarySource::Folder
+        && let Some(browse) = app.session.browse.as_ref()
+    {
+        let place = local::owning_place(app, ctx, &browse.path).unwrap_or_else(|| browse.path.clone());
+        FocusedFolder::Local { place, path: browse.path.clone() }
+    } else {
+        return Err("no folder selected".into());
+    };
+
+    match target {
+        FocusedFolder::Library(path) => {
+            rows::set_tree_open_at(ctx, folders::open_id_for(&path), open, true);
+            ctx.request_repaint();
+            Ok(json!({"kind": "libraryFolder", "path": path, "open": open}))
+        }
+        FocusedFolder::Local { place, path } => {
+            rows::set_tree_open_at(ctx, local::open_key(&place, &path), open, true);
+            ctx.request_repaint();
+            Ok(json!({"kind": "local", "path": path, "open": open}))
+        }
+    }
 }

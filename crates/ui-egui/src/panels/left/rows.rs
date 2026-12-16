@@ -55,6 +55,12 @@ pub(crate) struct Said {
     at: u64,
 }
 
+impl Said {
+    pub(super) fn is_open(self) -> bool {
+        self.open
+    }
+}
+
 /// The later of two sayings.
 fn newest(a: Option<Said>, b: Option<Said>) -> Option<Said> {
     match (a, b) {
@@ -69,8 +75,8 @@ fn inside_key(key: egui::Id) -> egui::Id {
 }
 
 /// Say `open` of the tree row `key` (and of the rows inside it, when `with_inside`) from now on.
-fn say(ui: &egui::Ui, key: egui::Id, open: bool, with_inside: bool) {
-    ui.data_mut(|d| {
+fn say_at(ctx: &egui::Context, key: egui::Id, open: bool, with_inside: bool) {
+    ctx.data_mut(|d| {
         let now = d.get_temp_mut_or_default::<u64>(egui::Id::unique("tree-said"));
         *now += 1;
         let said = Said { open, at: *now };
@@ -106,13 +112,18 @@ pub(super) fn tree_inside_at(ctx: &egui::Context, key: egui::Id, above: Option<S
 
 /// Open or close the tree row `key` from now on.
 pub(super) fn set_tree_open(ui: &egui::Ui, key: egui::Id, open: bool) {
-    say(ui, key, open, false);
+    say_at(ui.ctx(), key, open, false);
 }
 
 /// Open or close the tree row `key` from now on, and with it every row inside it when `with_inside` (the All-click a
 /// disclosure triangle takes with Option (Alt) held): each row inside checks it as it is drawn ([`tree_inside`]).
 pub(super) fn set_tree_open_with(ui: &egui::Ui, key: egui::Id, open: bool, with_inside: bool) {
-    say(ui, key, open, with_inside);
+    say_at(ui.ctx(), key, open, with_inside);
+}
+
+/// The same tree state change invoked without a drawing `Ui` (e.g. from keyboard shortcuts or automation commands).
+pub(super) fn set_tree_open_at(ctx: &egui::Context, key: egui::Id, open: bool, with_inside: bool) {
+    say_at(ctx, key, open, with_inside);
 }
 
 /// The row (its widget id, lower-case) the sidebar is asked to scroll to this frame
@@ -753,6 +764,8 @@ pub(super) struct SideOut {
     pub events: Vec<SideEvent>,
     /// The list's own response, which a menu hangs from.
     pub response: Option<egui::Response>,
+    /// The focused lead row's key when this list holds keyboard focus.
+    pub focused_key: Option<String>,
 }
 
 impl SideOut {
@@ -1047,7 +1060,22 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
             }
         }
     }
-    SideOut { shown, events, response: Some(out.response.clone()) }
+    let focused_key = out
+        .response
+        .has_focus()
+        .then(|| {
+            out.events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
+                    _ => None,
+                })
+                .or_else(|| chosen.lead.clone())
+                .or_else(|| selected.map(str::to_owned))
+        })
+        .flatten();
+    SideOut { shown, events, response: Some(out.response.clone()), focused_key }
 }
 
 /// The rows the list showed, listed under the names the control channel knows them by (and the

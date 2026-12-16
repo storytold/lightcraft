@@ -165,3 +165,134 @@ fn option_click_in_local_folds_everything_and_opens_one_row() {
     assert!(has(&h, &a) && !has(&h, &b), "and what was inside it is folded too");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn press_key(h: &mut Headless, key: &str, mods: &[&str]) {
+    let mut params = serde_json::Map::new();
+    params.insert("key".into(), json!(key));
+    for &m in mods {
+        params.insert(m.into(), json!(true));
+    }
+    let r = h.request("ui.key", serde_json::Value::Object(params), T);
+    assert_eq!(r["ok"], true, "{key} {mods:?}: {r}");
+    frames(h);
+}
+
+/// Selecting a folder in the Library pane and pressing Ctrl/Cmd+Right expands the folder and
+/// every nested subfolder; Ctrl/Cmd+Left collapses the folder and all nested subfolders, leaving
+/// unmodified Right Arrow to expand only one level (#3629).
+#[test]
+fn cmd_arrows_expand_and_collapse_all_subfolders_in_folders_and_local() {
+    let mut h = start(library(&[
+        ("/2026/01/RAW/one.jpg", &[], "2026-01-05T10:00:00"),
+        ("/2026/01/Selects/two.jpg", &[], "2026-01-06T10:00:00"),
+        ("/2026/02/Exports/three.jpg", &[], "2026-02-07T10:00:00"),
+        ("/2025/01/four.jpg", &[], "2025-01-01T10:00:00"),
+        ("/2025/02/five.jpg", &[], "2025-02-01T10:00:00"),
+    ]));
+
+    let y2026 = "source:libfolder:/2026";
+    let m01 = "source:libfolder:/2026/01";
+    let raw = "source:libfolder:/2026/01/RAW";
+    let exports = "source:libfolder:/2026/02/Exports";
+    let y2025_child = "source:libfolder:/2025/01";
+
+    assert!(has(&h, y2026), "2026 folder is visible");
+    assert!(!has(&h, raw) && !has(&h, exports) && !has(&h, y2025_child), "nested subfolders start collapsed");
+
+    // Click 2026 (selects it and focuses the Folders tree), then press Ctrl/Cmd+Right.
+    click(&mut h, y2026, false);
+    press_key(&mut h, "Right", &["cmd"]);
+    assert!(has(&h, m01) && has(&h, raw) && has(&h, exports), "Cmd/Ctrl+Right expands all nested subfolders of 2026");
+    assert!(!has(&h, y2025_child), "sibling branch 2025 stays untouched");
+
+    // Ctrl/Cmd+Left collapses 2026 and all of its nested subfolders.
+    press_key(&mut h, "Left", &["cmd"]);
+    assert!(!has(&h, m01) && !has(&h, raw) && !has(&h, exports), "Cmd/Ctrl+Left collapses 2026 and all nested subfolders");
+
+    // Unmodified Right Arrow expands only the immediate level (months), not the nested RAW/Exports folders.
+    press_key(&mut h, "Right", &[]);
+    assert!(has(&h, m01), "plain Right Arrow expands one level");
+    assert!(!has(&h, raw) && !has(&h, exports), "plain Right Arrow keeps deeper subfolders collapsed");
+
+    // Automation commands work directly without the keyboard too.
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"path": "/2026"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+    assert!(has(&h, raw) && has(&h, exports), "folder.expandAll expands via automation");
+
+    let r = h.request("engine.execute", json!({"command": "folder.collapseAll", "params": {"path": "/2026"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+    assert!(!has(&h, m01) && !has(&h, raw), "folder.collapseAll collapses via automation");
+
+    // Local folder tree: Ctrl/Cmd+Right expands nested subfolders on disk and Ctrl/Cmd+Left collapses them.
+    let root = std::env::temp_dir().join(format!("lc-keys-local-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("shoot/RAW")).unwrap();
+    let root_s = root.to_string_lossy().to_string();
+    let shoot_s = root.join("shoot").to_string_lossy().to_string();
+    let raw_s = root.join("shoot/RAW").to_string_lossy().to_string();
+    h.app.run("local.addRoot", json!({"path": root_s})).unwrap();
+    frames(&mut h);
+
+    let root_row = format!("source:local:{root_s}");
+    let shoot_row = format!("source:local:{shoot_s}");
+    let raw_row = format!("source:local:{raw_s}");
+    assert!(has(&h, &root_row), "Local root listed");
+    click(&mut h, &root_row, false);
+    press_key(&mut h, "Right", &["cmd"]);
+    assert!(h.step_until(T, |h| has(h, &raw_row)), "Cmd/Ctrl+Right expands nested Local subfolders");
+    assert!(has(&h, &shoot_row));
+
+    press_key(&mut h, "Left", &["cmd"]);
+    assert!(!has(&h, &shoot_row) && !has(&h, &raw_row), "Cmd/Ctrl+Left collapses Local folder and subfolders");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Both new folder-branch commands appear in Help ▸ Keyboard Shortcuts with their default
+/// bindings and honour rebinding via `app.setShortcut` and key recording (#3629).
+#[test]
+fn folder_branch_hotkeys_appear_in_keyboard_shortcuts_and_rebind() {
+    let mut h = start(library(&[
+        ("/lc-keymap/a/b/c/one.jpg", &[], "2026-01-05T10:00:00"),
+        ("/lc-keymap/a/d/two.jpg", &[], "2026-01-06T10:00:00"),
+        ("/lc-keymap/e/three.jpg", &[], "2026-01-07T10:00:00"),
+    ]));
+    let r = h.request("engine.execute", json!({"command": "app.shortcuts"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+
+    // Filter the shortcuts list so both rows are in view and searchable.
+    click(&mut h, "field:shortcutsSearch", false);
+    let r = h.request("ui.text", json!({"text": "Subfolders"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+
+    assert!(has(&h, "button:shortcut-folder.expandAll"), "Expand All Subfolders listed in Keyboard Shortcuts");
+    assert!(has(&h, "button:shortcut-folder.collapseAll"), "Collapse All Subfolders listed in Keyboard Shortcuts");
+    let text = h.painted_text();
+    assert!(text.iter().any(|t| t.contains("Expand All Subfolders")), "Expand All Subfolders label shown: {text:?}");
+    assert!(text.iter().any(|t| t.contains("Collapse All Subfolders")), "Collapse All Subfolders label shown: {text:?}");
+
+    // Rebinding works by recording a modified arrow key directly in the dialog.
+    click(&mut h, "button:shortcut-folder.expandAll", false);
+    press_key(&mut h, "Right", &["alt"]);
+    assert_eq!(
+        lightcraft_ui_egui::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "folder.expandAll"),
+        Some("Alt+Right"),
+        "recording Alt+Right updates folder.expandAll"
+    );
+
+    // Close the shortcuts dialog and verify the rebound shortcut expands all subfolders while the old one does not.
+    h.app.ui.dialog = None;
+    frames(&mut h);
+    let top = "source:libfolder:/lc-keymap";
+    let deepest = "source:libfolder:/lc-keymap/a/b/c";
+    click(&mut h, top, false);
+    assert!(!has(&h, deepest), "deepest subfolder starts collapsed");
+    press_key(&mut h, "Right", &["cmd"]);
+    assert!(!has(&h, deepest), "old default shortcut no longer fires after rebinding");
+    press_key(&mut h, "Right", &["alt"]);
+    assert!(has(&h, deepest), "rebound Alt+Right expands all subfolders");
+}

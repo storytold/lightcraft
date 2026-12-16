@@ -187,6 +187,10 @@ pub fn format(m: Modifiers, k: Key) -> Option<String> {
         Key::Comma => ",",
         Key::Period => ".",
         Key::Backtick => "`",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
         k => k.name(),
     };
     let mut s = String::new();
@@ -615,6 +619,53 @@ pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Commands that expand or collapse an entire folder branch in the Library sidebar (#3629).
+const FOLDER_BRANCH_COMMANDS: [&str; 2] = ["folder.expandAll", "folder.collapseAll"];
+
+fn folder_branch_owner() -> egui::Id {
+    egui::Id::unique("lc-folder-branch-shortcuts")
+}
+
+fn to_craft_chord(ctx: &egui::Context, m: Modifiers, k: Key) -> Option<craft::keymap::Chord> {
+    let key = craft::keymap::Key::from_egui(k)?;
+    let mods = craft::keymap::Mods::from_egui(&m, craft::keymap::Platform::of_egui(ctx.os()));
+    Some(craft::keymap::Chord { mods, key })
+}
+
+fn folder_branch_shortcuts_live(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    !app.ui.fullscreen
+        && app.ui.dialog.is_none()
+        && app.ui.name_edit.is_none()
+        && app.recording_shortcut.is_none()
+        && !crate::panels::notices::blocks_input(app)
+        && !crate::panels::library_problem::blocks_dialog_input(app)
+        && !popup_open(app, ctx)
+        && !crate::text_field::typing(ctx)
+        && !crate::panels::map::locations::row_has_focus(ctx)
+        && !crate::widgets::slider_has_focus(ctx)
+        && !crate::canvas_keys::has_focus(ctx)
+        && crate::docking::exposed(app, crate::docking::Panel::Library)
+}
+
+/// Holds the active modified shortcuts for `folder.expandAll` and `folder.collapseAll` so the
+/// framework's sidebar tree does not turn `Ctrl`/`Cmd` + Left/Right into horizontal move intents
+/// before app shortcuts run (#3629). Yields to text fields, dialogs, popups, and plain arrow keys.
+pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Context) {
+    if !folder_branch_shortcuts_live(app, ctx) {
+        return;
+    }
+    for id in FOLDER_BRANCH_COMMANDS {
+        if let Some(sc) = shortcut_of(&app.ui.settings.keymap, id)
+            && !app.native_shortcuts.contains(sc)
+            && let Some((m, k)) = parse(sc)
+            && (m.command || m.mac_cmd || m.ctrl || m.alt)
+            && let Some(chord) = to_craft_chord(ctx, m, k)
+        {
+            craft::ui::runtime::keys::capture(ctx, folder_branch_owner(), chord);
+        }
+    }
+}
+
 /// Dispatch the global shortcut pass. It yields while a dialog, prompt, blocking library window,
 /// text field, name edit or shortcut recording owns input, then fires saved command bindings,
 /// aliases and fixed photo keys, respecting native menu ownership and open popups.
@@ -631,6 +682,16 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
         {
             let modifiers = Modifiers { alt: true, ..Modifiers::NONE };
             ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }));
+        }
+    }
+    let mut claimed_branch: Vec<&'static str> = Vec::new();
+    for id in FOLDER_BRANCH_COMMANDS {
+        if let Some(sc) = shortcut_of(&app.ui.settings.keymap, id)
+            && let Some((m, k)) = parse(sc)
+            && let Some(chord) = to_craft_chord(ctx, m, k)
+            && craft::ui::runtime::keys::take_claimed(ctx, folder_branch_owner(), chord)
+        {
+            claimed_branch.push(id);
         }
     }
     // Space held over a tool ends when the key is up, whoever has the keyboard by then
@@ -651,6 +712,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // frame, not only its shield pass; its own list keys are consumed earlier by
     // `library_problem::logic`, and its buttons remain reachable through the control channel.
     if app.ui.dialog.is_some() || crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
+        return;
+    }
+    if !claimed_branch.is_empty() && folder_branch_shortcuts_live(app, ctx) {
+        for id in claimed_branch {
+            let _ = app.run(id, json!({}));
+        }
         return;
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
@@ -1293,6 +1360,7 @@ fn context_key_skipped(app: &mut LightcraftApp, f: &str, rotate_fires: bool) -> 
             let _ = app.run("view.cropOverlayOrientation", json!({}));
             true
         }
+        "folder.expandAll" | "folder.collapseAll" => app.ui.fullscreen || !crate::docking::exposed(app, crate::docking::Panel::Library),
         _ => false,
     }
 }

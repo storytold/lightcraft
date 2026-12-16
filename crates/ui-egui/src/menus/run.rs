@@ -456,6 +456,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     ) {
         return Some(crate::panels::edit::slider_command(app, &ctx, id, p));
     }
+    if matches!(id, "folder.expandAll" | "folder.collapseAll") {
+        return Some(crate::panels::left::folder_branch_command(app, &ctx, id == "folder.expandAll", p));
+    }
     const PARTS: [fn(&mut LightcraftApp, &egui::Context, &str, &Value) -> Option<Result<Value, String>>; 12] = [
         ui_commands_1,
         ui_commands_2,
