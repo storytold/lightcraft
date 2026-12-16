@@ -75,6 +75,7 @@
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
+//! | 20 | film toning controls kept per photo | `Negative.separation`, `highlight_hue`, `highlight_amount`, `highlight_reach`, `shadow_hue`, `shadow_amount`, `shadow_reach`, `mid_hue`, `mid_amount`, `highlight_rolloff`, `shadow_rolloff` (develop settings) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -132,7 +133,7 @@ const DENOISER_FORMAT_VERSION: u32 = 15;
 const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
