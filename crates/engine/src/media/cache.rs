@@ -245,6 +245,14 @@ impl MediaCache {
         self.previews.iter().any(|entry| entry.0 == id && entry.3 == Some(frame))
     }
 
+    /// Drop the failed measurement of photo `id`'s preview: the conversion went on or off, so the next
+    /// automatic measurement is a new attempt.
+    pub(crate) fn forget_unmeasurable(&mut self, id: PhotoId) {
+        for entry in self.previews.iter_mut().filter(|e| e.0 == id) {
+            entry.3 = None;
+        }
+    }
+
     pub(crate) fn remember_unmeasurable(&mut self, id: PhotoId, image: &Arc<Rgb32f>, frame: super::NegativeFrame) {
         if let Some(entry) = self.previews.iter_mut().find(|e| e.0 == id && Arc::ptr_eq(&e.1.image, image)) {
             entry.3 = Some(frame);
@@ -259,8 +267,13 @@ impl MediaCache {
                 self.thumbs.insert(id, img, cost);
             }
             SourceLevel::Preview => {
-                // source_now reinserts even a cache hit. Only the very same pixels keep the result.
-                let failed = self.previews.iter().find(|e| e.0 == id && Arc::ptr_eq(&e.1.image, &img.image)).and_then(|e| e.3);
+                // source_now reinserts even a cache hit, and a decode of the same file gives equal pixels in a new
+                // allocation. Only those pixels keep the result (the same allocation needs no comparison).
+                let failed = self
+                    .previews
+                    .iter()
+                    .find(|e| e.0 == id && (Arc::ptr_eq(&e.1.image, &img.image) || (e.3.is_some() && *e.1.image == *img.image)))
+                    .and_then(|e| e.3);
                 self.previews.retain(|e| e.0 != id);
                 self.previews.push((id, img, tick, failed));
                 let cap = if self.preview_capacity == 0 { 4 } else { self.preview_capacity };

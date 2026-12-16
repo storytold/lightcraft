@@ -1663,3 +1663,38 @@ fn a_flat_pick_does_not_prevent_measuring_a_different_crop_or_source() {
     s.execute("develop.negative", &json!({})).unwrap();
     assert!(negative(&s).measured.is_some(), "the replacement scan has a tonal range");
 }
+
+#[test]
+fn decoding_the_same_flat_scan_again_keeps_the_failed_measurement() {
+    use crate::media::SourceLevel;
+    let mut s = flat_frame();
+    let first = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    let id = s.active().unwrap();
+    // a decode of the same pixels in a new allocation (a render job's, a smart preview's)
+    let same = s.media.get(id, SourceLevel::Preview).map(|a| std::sync::Arc::new((*a).clone())).unwrap();
+    s.media.insert(id, SourceLevel::Preview, same);
+    let edit = s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    assert!(edit.get("notMeasured").is_none(), "{edit}");
+}
+
+#[test]
+fn switching_the_conversion_on_again_by_the_eye_or_undo_retries_a_failed_measurement() {
+    let section = |s: &mut Session, enabled: bool| s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": enabled})).unwrap();
+    // the eye
+    let mut s = flat_frame();
+    s.execute("develop.negative", &json!({})).unwrap();
+    section(&mut s, false);
+    section(&mut s, true);
+    let retry = s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    assert!(retry["notMeasured"].is_string(), "{retry}");
+    let again = s.execute("develop.negative", &json!({"preset": "Portra 400"})).unwrap();
+    assert!(again.get("notMeasured").is_none(), "{again}");
+    // Undo of a switch off
+    let mut s = flat_frame();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let retry = s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    assert!(retry["notMeasured"].is_string(), "{retry}");
+}

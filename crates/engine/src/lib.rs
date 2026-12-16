@@ -1126,6 +1126,8 @@ impl Session {
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
         let mut denoise_changed = Vec::new();
+        // photos whose Convert Negative goes on or off (the eye, Undo, a paste)
+        let mut conversion_toggled = Vec::new();
         let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
@@ -1142,10 +1144,16 @@ impl Session {
                         replaced.push(*id);
                     }
                 }
-                Op::SetDevelop { id, settings, .. }
-                    if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
-                {
-                    denoise_changed.push(*id);
+                Op::SetDevelop { id, settings, .. } => {
+                    if let Some(p) = self.catalog.photo(*id) {
+                        if p.develop.enhance.denoise_model != settings.enhance.denoise_model {
+                            denoise_changed.push(*id);
+                        }
+                        // a failed film measurement is held for as long as the conversion stays as it is
+                        if lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
+                            conversion_toggled.push(*id);
+                        }
+                    }
                 }
                 Op::Relink { id, kind, .. } => {
                     invalidated.push((*id, true));
@@ -1196,6 +1204,9 @@ impl Session {
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
+        }
+        for id in conversion_toggled {
+            self.media.forget_unmeasurable(id);
         }
         for id in reads_only {
             self.reload_tickets.invalidate(id);
