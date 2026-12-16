@@ -95,6 +95,38 @@ pub fn start(
     Ok(json!({"background": true, "total": total}))
 }
 
+/// Write a static gallery on a worker. Cancellation can leave partial files but no entry page.
+pub fn start_gallery(app: &mut LightcraftApp, params: &Value) -> Result<Value, String> {
+    if app.export.is_some() {
+        return Err(crate::i18n::tr("An export is already running.").to_owned());
+    }
+    let prepared = lightcraft_engine::export::gallery::prepare(&mut app.session, params)?;
+    let total = prepared.count();
+    let progress = Arc::new(Mutex::new((0, String::new())));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (p, c) = (progress.clone(), cancel.clone());
+    let (tx, rx) = channel();
+    let work = move || {
+        let result = prepared.run(|done, name| {
+            if let Ok(mut g) = p.lock() {
+                *g = (done, name.to_owned());
+            }
+            !c.load(Ordering::Relaxed)
+        });
+        let cancelled = result.is_err() && c.load(Ordering::Relaxed);
+        let outcome = result.unwrap_or_else(|e| json!({"error": e}));
+        let _ = tx.send(Ok((vec![outcome], None, cancelled)));
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::Builder::new().name("web-gallery".into()).spawn(work).map_err(|e| e.to_string())?;
+    #[cfg(target_arch = "wasm32")]
+    work();
+    let guard = app.session.activity.start("export", "Exporting web gallery", Cancel::Flag(cancel.clone()));
+    guard.progress(0, total as u64);
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard, warning: None });
+    Ok(json!({"background": true, "total": total}))
+}
+
 /// Export a single paginated PDF with the same activity row and cancellation as image exports.
 pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Value, String> {
     if app.export.is_some() {
@@ -242,8 +274,25 @@ pub fn poll_photos(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 pub fn poll_photos(_: &mut LightcraftApp, _: &egui::Context) {}
 
+/// A completed gallery has one entry page for the entire selection.
+fn gallery_summary(gallery: &Value) -> Option<String> {
+    let index = gallery.get("index")?.as_str()?;
+    gallery.get("photos")?.as_u64()?;
+    let mut summary = crate::i18n::tr_format!("Exported web gallery · {index}", index = index);
+    if let Some(warnings) = gallery["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(Value::as_str) {
+            summary += " · ";
+            summary += crate::i18n::tr(warning);
+        }
+    }
+    Some(summary)
+}
+
 /// What a finished export says: how many files were written, skipped or failed, and the Apple Photos note.
 fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool) -> String {
+    if let Some(summary) = files.first().and_then(gallery_summary) {
+        return summary;
+    }
     let sheet = files.first().filter(|f| f["contactSheet"] == true);
     let ok = files.iter().filter(|f| f.get("path").is_some()).count();
     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();

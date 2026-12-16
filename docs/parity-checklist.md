@@ -424,7 +424,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 |---|---|---|---|---|---|
 | LR-SHARE-LINK | Web share link | OOS | 🚫 | | |
 | LR-SHARE-INVITE | Invite collaborators | OOS | 🚫 | | |
-| LR-SHARE-WEBGALLERY | Web galleries | OOS | 🚫 | | |
+| LR-SHARE-WEBGALLERY | Web galleries | OOS | 🚫 | `cmd:gallery.export`, `cmd:dialog.gallery` | #5235 adds a local static folder export. Hosting, sharing services and site design remain outside the parity target. |
 | LR-SHARE-COMMUNITY | Community edits | OOS | 🚫 | | |
 
 ## U. Map & location (MAP)

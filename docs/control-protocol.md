@@ -382,6 +382,12 @@ For MCP, use `lightcraft-cli mcp --connect 127.0.0.1:7980`: `command_run` reache
 `lightcraft://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine
 session; use connect mode for feedback from edits in the desktop app.
 
+Use `dialog.gallery` for the desktop gallery dialog. `app.exportGallery` accepts the
+[gallery export parameters](mcp.md#export-an-offline-photo-gallery) and starts a cancellable
+background export. Follow its progress with `activity.list` and `ui.inspect`. The first
+item of `export.last.files` reports the index path or an error. For a synchronous
+result use `gallery.export`. Web gallery export needs the desktop application or CLI.
+
 The import review's **Thumbnail size** slider is `slider:importThumbSize` in `ui.widgets`.
 `engine.execute {command: "view.importThumbSize", params: {size: 240}}` sets its size in points
 (80–320, clamped); omitting `size` reads it. Both return `{size}`. Non-numeric or non-finite

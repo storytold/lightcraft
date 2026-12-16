@@ -379,6 +379,33 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// A client gallery must not silently omit a requested watermark. Check
+    /// on the export worker, where reading a large logo won't stall the UI.
+    pub(super) fn check_gallery_watermark(&self) -> Result<(), String> {
+        let Work::Render(work) = &self.work else { return Err("a gallery needs rendered photos".into()) };
+        if let Some(mark) = &work.opts.watermark {
+            let path = mark.image.trim();
+            if !path.is_empty() && super::watermark_logo(path).is_none() {
+                return Err(format!("cannot load the gallery watermark image: {path}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// One render for both sizes of a gallery photo, under the same memory budget as a batch.
+    pub(super) fn gallery_picture(self) -> Result<super::gallery::Picture, String> {
+        let Work::Render(work) = self.work else { return Err("a gallery needs rendered photos".into()) };
+        let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *work;
+        if hdr_job.is_some() {
+            return Err("choose an SDR export preset for the gallery".into());
+        }
+        let _held = crate::memory::export_gate().acquire(self.weight);
+        let result = job.run();
+        let (image, thumb) = super::encoding::gallery_images(&result.rendered?, &opts, meta.as_ref())?;
+        let warnings = result.gpu_fallback.into_iter().chain(locations_unknown.map(str::to_owned)).collect();
+        Ok(super::gallery::Picture { image, thumb, warnings })
+    }
+
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {

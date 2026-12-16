@@ -196,6 +196,12 @@ fn photos_imports(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
+        cmd!(query "gallery.export", "Export Web Gallery", [], None,
+            "{path: new folder, ids?: photo ids or album?: album id (default selection), preset?: name, title?, description?, titles?: bool, captions?: bool, keywords?: bool, download?: bool, watermark?: as for app.export} → {path, index, photos, warnings}",
+            always, |s, p| {
+                crate::export::gallery::prepare(s, p).and_then(|gallery| gallery.run(|_, _| true)).map_err(|e| bad("gallery.export", e))
+            }
+        ),
         cmd!(query "export.contactSheet", "Export Contact Sheet PDF", [], None,
             "{path, ids?: photo ids (default selection), paper?: a4|letter, landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes}; replaces an existing output, never an original",
             always, |s, p| {
