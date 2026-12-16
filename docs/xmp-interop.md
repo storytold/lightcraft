@@ -39,7 +39,7 @@ other field it states; clearing a field in LightCraft removes its property on th
 
 Exports embed the three properties in the file's XMP under the metadata policies All (all three) and No camera
 (the film stock only); Copyright and None write none. The XMP sidecar of an Original export and the XMP embedded in a DNG export follow the same policy for the film fields. Exif `Make`, `Model` and `LensModel` are not changed, unless the export option
-`filmCameraAsExif` is on (Export dialog: Write film camera and lens as camera model; default off, only with All, and not for AVIF).
+`filmCameraAsExif` is on (Export dialog: Write film camera and lens as camera model; default off, only with All). It applies to the rendered formats except AVIF (JPEG, PNG, TIFF, PSD, WebP, JPEG XL and `rendereddng`). `original` and `dng` copy the source file's own Exif and do not use it; an AVIF file has no XMP to keep the replaced device in.
 Then `Model` and `LensModel` carry the film camera and film lens (`Make` and `LensMake` are left out), and the
 device they replace is written to `lc:scanCamera` and `lc:scanLens` (the names as the catalog keeps them, maker
 included) with the makers apart in `lc:scanMake` and `lc:scanLensMake`. Reading such a file puts those two back as the
