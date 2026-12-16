@@ -14,6 +14,27 @@ const SETTLE: Duration = Duration::from_secs(120);
 const ROW: &str = "histogramMenu:vectorscope";
 
 #[test]
+fn histogram_settings_preserve_a_visible_channel_and_never_toggle_on_replay() {
+    let mut h = edit_panel();
+    let r = h.request("ui.set", json!({"histogramMode":"lab", "labChannels":[false,true,false]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"histogramMode":"rgb", "labChannels":[false,false,false]}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(h.app.ui.histogram_mode, crate::state::HistogramMode::Lab);
+    assert_eq!(h.app.ui.lab_channels, [false, true, false]);
+
+    let settings = json!({"show":true, "mode":"rgb", "b":true});
+    let first = h.app.run("view.setHistogram", settings.clone()).unwrap();
+    assert_eq!(h.app.run("view.setHistogram", settings).unwrap(), first);
+    assert_eq!(h.app.run("view.setHistogram", json!({})).unwrap(), first);
+    assert!(h.app.ui.histogram);
+    assert_eq!(h.app.ui.histogram_mode, crate::state::HistogramMode::Rgb);
+    assert_eq!(h.app.ui.lab_channels, [false, true, true]);
+    h.app.run("view.histogram", json!({})).unwrap();
+    assert!(!h.app.ui.histogram);
+}
+
+#[test]
 fn lab_histogram_follows_edits_and_shares_the_scope_preview() {
     use crate::state::{HistogramMode, Scope};
     let mut h = edit_panel();

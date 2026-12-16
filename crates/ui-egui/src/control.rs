@@ -444,6 +444,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             lightcraft_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
+                    if !u.lab_channels.contains(&true) {
+                        return err("ui.set: keep at least one Lab channel visible".to_string());
+                    }
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
                     }

@@ -1781,6 +1781,11 @@ impl Renderer {
         self.scope_measuring.is_some()
     }
 
+    /// Undo can reuse a frame without a new render to clear a later edit's error.
+    pub(crate) fn scope_render_failed(&self, key: u64) -> bool {
+        self.failed.get(&Slot::Scopes).is_some_and(|f| f.0 == key) && !self.is_pending(Slot::Scopes)
+    }
+
     /// Whether measuring the newest scope frame for the scope in front failed.
     pub fn scope_measure_failed(&self) -> bool {
         self.scope_frame.as_ref().zip(self.scope_request()).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
@@ -2483,6 +2488,33 @@ fn abandoned_line(slot: Slot, request: Option<&Requested>, why: &str) -> String 
 
 #[cfg(test)]
 mod thumbnail_tests;
+
+#[test]
+fn lab_histogram_recovers_when_undo_reuses_a_good_frame() {
+    use crate::{LightcraftApp, Services, headless::Headless};
+    use serde_json::json;
+    use std::time::Duration;
+
+    let app = LightcraftApp::new(Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let r = h.request("ui.set", json!({"view":"detail","right":"edit","histogramMode":"lab"}), Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(Duration::from_secs(120));
+    let frame = h.app.renderer.scope_frame.as_ref().unwrap();
+    let (photo, key) = (frame.photo, frame.key);
+    let measured = |h: &Headless| {
+        h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.description().is_some_and(|d| d.contains("L*") && d.contains("a*")))
+    };
+    assert!(measured(&h));
+
+    // A failed edit leaves the previous frame in place. Undo can reuse that frame
+    // without another successful render to displace the error.
+    let renderer = &mut h.app.renderer;
+    renderer.failed.insert(Slot::Scopes, (key.wrapping_add(1), "failed edit".into(), renderer.catalog_rev, photo));
+    h.step();
+    assert!(measured(&h), "the cached edit still has a valid Lab measurement");
+}
 
 #[cfg(test)]
 mod stage_budget_tests {

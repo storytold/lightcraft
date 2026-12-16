@@ -75,7 +75,7 @@ fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if crate::panels::detail::host::live(ui) {
             crate::widgets::register_response(widget, item.response.rect, &item.response);
             if item.ran {
-                let _ = app.run("view.histogram", json!({"mode":mode}));
+                let _ = app.run("view.setHistogram", json!({"mode":mode}));
                 app.toast(ui.ctx(), crate::i18n::tr(label));
             }
         }

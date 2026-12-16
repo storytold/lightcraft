@@ -98,8 +98,14 @@ fn scope_space_arg(p: &Value, cmd: &str) -> crate::Result<lightcraft_pipeline::O
     }
 }
 
+enum ScopeInput {
+    InMemory,
+    AllowDecode,
+}
+
 /// Read a scope query's `id`, `size`, `at`, `cells` and `space` and render the photo for it.
-fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuery> {
+fn scope_query(s: &mut Session, p: &Value, cmd: &str, input: ScopeInput) -> crate::Result<ScopeQuery> {
+    use crate::media::SourceRef;
     if !p.is_object() {
         return Err(bad(cmd, "parameters must be an object"));
     }
@@ -129,6 +135,9 @@ fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuer
     // (not through `render_now`, which also records what the decode learned in the catalog: a
     // read changes nothing, and keeps the decoded file only when that leaves nothing unlearned)
     let job = s.render_job(id, size, size, false, true).ok_or_else(|| bad(cmd, "no such photo"))?.with_space(space);
+    if matches!(input, ScopeInput::InMemory) && !matches!(&job.source, SourceRef::Demo { .. } | SourceRef::Loaded(_) | SourceRef::Fit { .. }) {
+        return Err(bad(cmd, "the requested preview is not decoded in memory"));
+    }
     let result = job.run();
     s.cache_source_read_only(&result);
     let rendered = result.rendered.map_err(|e| bad(cmd, e))?;
@@ -136,7 +145,7 @@ fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuer
 }
 
 fn lab_histogram(s: &mut Session, p: &Value) -> crate::Result<Value> {
-    let ScopeQuery { image, space, .. } = scope_query(s, p, "photo.labHistogram")?;
+    let ScopeQuery { image, space, .. } = scope_query(s, p, "photo.labHistogram", ScopeInput::InMemory)?;
     let h = lightcraft_raster::scope::LabHistogram::of(&image, &space.scope_space());
     Ok(json!({"space":space.id(),"white":"D65","total":h.total,"l":&h.l[..],"a":&h.a[..],"b":&h.b[..]}))
 }
@@ -145,7 +154,7 @@ fn lab_histogram(s: &mut Session, p: &Value) -> crate::Result<Value> {
 fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
     use lightcraft_raster::scope::{SkinTones, Vectorscope, chroma_in, color_at, hue_degrees};
     const CMD: &str = "photo.vectorscope";
-    let ScopeQuery { image, at, cells, space } = scope_query(s, p, CMD)?;
+    let ScopeQuery { image, at, cells, space } = scope_query(s, p, CMD, ScopeInput::AllowDecode)?;
     let scope_space = space.scope_space();
     let scope = Vectorscope::of(&image, &scope_space);
     let mut out = json!({
@@ -189,7 +198,7 @@ fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
 fn waveform(s: &mut Session, p: &Value) -> crate::Result<Value> {
     use lightcraft_raster::scope::{Waveform, color_at, luma_in};
     const CMD: &str = "photo.waveform";
-    let ScopeQuery { image, at, cells, space } = scope_query(s, p, CMD)?;
+    let ScopeQuery { image, at, cells, space } = scope_query(s, p, CMD, ScopeInput::AllowDecode)?;
     let scope_space = space.scope_space();
     let scope = Waveform::of(&image, &scope_space);
     let mut out = json!({
@@ -319,7 +328,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Lab Histogram",
             [],
             None,
-            "{id?, size?: 512, space?: \"srgb\"} → {space, white, total, l, a, b}. Sample the edited photo in the chosen scope space, converted to sRGB as in Pixel Values. CIE Lab with D65 white. Counts at integer values of L* (0 to 100) and a*, b* (−128 to 127, neutral at index 128).",
+            "{id?, size?: 512, space?: \"srgb\"} → {space, white, total, l, a, b}. Sample a demo or an edited preview already decoded in memory. Uses the chosen scope space, converted to sRGB as in Pixel Values. CIE Lab with D65 white. Counts at integer values of L* (0 to 100) and a*, b* (−128 to 127, neutral at index 128).",
             always,
             lab_histogram
         ),

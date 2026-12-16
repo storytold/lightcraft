@@ -1,5 +1,5 @@
 //! CIE Lab on the same display-referred preview that Pixel Values reads.
-use super::{LightcraftApp, PhotoId, Rect, Slot, Tokens, pos2, vec2};
+use super::{LightcraftApp, PhotoId, Rect, Tokens, pos2, vec2};
 use crate::i18n::tr;
 use crate::panels::detail::host;
 use crate::widgets::{announce_live, register_response};
@@ -12,9 +12,7 @@ const CHANNELS: [(&str, &str, &str); 3] =
 
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let live = host::live(ui);
-    if live {
-        crate::panels::scopes::request(app, id);
-    }
+    let key = if live { crate::panels::scopes::request(app, id) } else { None };
     ui.horizontal_wrapped(|ui| {
         ui.strong(tr("Lab · D65"));
         for ((key, label, tip), on) in CHANNELS.into_iter().zip(app.ui.lab_channels) {
@@ -25,7 +23,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 register_response(format!("histogram:lab:{key}"), shown.response.interact_rect, &shown.response);
                 shown.response.on_hover_text(tr(tip));
                 if enabled && value != on {
-                    let _ = app.run("view.histogram", json!({(key):value}));
+                    let _ = app.run("view.setHistogram", json!({(key):value}));
                 }
             }
         }
@@ -40,7 +38,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let target = host::target(ui, ("edit-histogram", id), plot, host::Target::new(title));
     register_response("histogram", plot, &target.response);
     host::context_menu(ui, &target.response, title, |ui| super::scope_menu(app, ui));
-    let unavailable = (app.renderer.failure_of(Slot::Scopes, id).is_some() && !app.renderer.is_pending(Slot::Scopes))
+    let unavailable = key.is_none_or(|key| app.renderer.scope_render_failed(key))
         || app.renderer.scope_measure_failed()
         || app.session.catalog.photo(id).is_some_and(|p| p.is_video());
     let data = app

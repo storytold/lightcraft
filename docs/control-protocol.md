@@ -318,10 +318,13 @@ has its own scale. The checkboxes choose which rows to show. The distribution
 uses the edited scope preview as it appears in sRGB, with D65 white, like
 Pixel Values. Use RGB mode for the exposure zones and HDR stop scale.
 
-Use `engine.execute` with `view.histogram` and
+Use `engine.execute` with `view.setHistogram` and
 `{"show":true,"mode":"lab","l":true,"a":false,"b":true}` for L* and b*.
 At least one Lab channel must stay selected. The choices persist across
-mode changes. With no parameters the command toggles the histogram.
+mode changes. Omitted settings stay as they are. An empty object returns
+the current settings. Check for `view.setHistogram` in `engine.commands`
+before configuring an older window. Use `view.histogram` with no arguments
+to toggle visibility.
 
 ## External controllers
 
