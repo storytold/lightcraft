@@ -295,3 +295,24 @@ fn arming_a_selector_mid_drag_finishes_the_targeted_adjustment() {
         assert_eq!(h.app.ui.tool, tool);
     }
 }
+
+/// A blank frame of film base has no tonal range to measure: the menu entry still converts it and
+/// opens the panel, and says why there is no measurement.
+#[test]
+fn the_menu_entry_converts_a_flat_frame_and_toasts_that_it_was_not_measured() {
+    use lightcraft_engine::media::SourceLevel;
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    let img = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(48, 32, |_, _| [0.8, 0.5, 0.3]));
+    h.app.session.media.insert(id, SourceLevel::Thumb, img.clone());
+    h.app.session.media.insert(id, SourceLevel::Preview, img);
+    let r = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // (read before settling: the toast expires on the app clock that settling moves on)
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("could not be measured"), "{toast}");
+    h.settle(SETTLE);
+    assert_eq!((h.app.ui.right, h.app.ui.view), (RightPanel::Negative, ViewMode::Detail));
+    let n = negative(&h);
+    assert!(n.enabled && n.measured.is_none(), "{n:?}");
+}
