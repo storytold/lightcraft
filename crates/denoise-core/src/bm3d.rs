@@ -366,20 +366,23 @@ fn match_blocks(plane: &[f32], t: usize, p: &Params, tau: f32) -> Vec<Vec<u32>> 
     groups
 }
 
-/// The noise of a plane, read from the median absolute difference of neighbouring cells (a median, so edges and
-/// texture do not raise it; a neighbour difference has `√2` times the noise of one cell). Both directions are
-/// read and the smaller is taken, so texture that varies in only one direction (for example horizontal colour
-/// texture, which varies along a row but not down a column) does not raise the estimate. 0 for a plane with no
-/// neighbours, no finite difference, or no measurable difference.
+/// The noise of a plane, read from the median absolute difference of cells a few cells apart (a median, so edges do
+/// not raise it; a difference of two cells has `√2` times the noise of one cell). Fine texture raises the difference
+/// of direct neighbours as noise does, but white noise reads the same at every distance and texture cancels at a
+/// multiple of its period, so every distance up to 16 cells (and a quarter of the tile) is read, in both directions,
+/// and the smallest is taken. Texture without such a period cannot be told from noise and still raises the estimate.
+/// 0 for a plane with no neighbours, no finite difference, or no measurable difference.
 fn plane_noise(plane: &[f32], t: usize) -> f32 {
     if t < 2 {
         return 0.0;
     }
-    let median = |vertical: bool| -> f32 {
-        let mut diffs = Vec::with_capacity(t * (t - 1));
-        for row in 0..t {
-            for col in 0..t - 1 {
-                let (i, j) = if vertical { (col * t + row, (col + 1) * t + row) } else { (row * t + col, row * t + col + 1) };
+    // a large tile has differences to spare: about 64 of its lines give a steady median
+    let stride = (t / 64).max(1);
+    let median = |vertical: bool, lag: usize| -> f32 {
+        let mut diffs = Vec::with_capacity(t.div_ceil(stride) * (t - lag));
+        for row in (0..t).step_by(stride) {
+            for col in 0..t - lag {
+                let (i, j) = if vertical { (col * t + row, (col + lag) * t + row) } else { (row * t + col, row * t + col + lag) };
                 if let (Some(&a), Some(&b)) = (plane.get(i), plane.get(j)) {
                     let d = (a - b).abs();
                     if d.is_finite() {
@@ -396,7 +399,7 @@ fn plane_noise(plane: &[f32], t: usize) -> f32 {
         // the median of |N(0, √2 σ)| is 0.6745 · √2 σ, so σ is the median times 1 / (0.6745 · √2)
         diffs.get(mid).copied().unwrap_or(0.0) * 1.048_358
     };
-    median(false).min(median(true))
+    (1..=(t / 4).clamp(1, 16)).map(|lag| median(false, lag).min(median(true, lag))).fold(f32::INFINITY, f32::min)
 }
 
 /// The ratio of a plane's noise to the reference plane's, at least 1 and at most 4: a near-zero reference estimate
@@ -806,6 +809,28 @@ mod tests {
         let chroma = spread(out.get(1..).unwrap_or_default(), 5.0);
         assert!(chroma > 0.5 * before, "chroma {chroma} before {before}");
         assert!(out.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    /// Fine colour texture, whose direct neighbours differ by the texture and not only by the noise, is not read as
+    /// noise: a checker that cancels in the brightness plane keeps its amplitude in the planes that carry it.
+    #[test]
+    fn fine_chroma_texture_is_not_thresholded_as_noise() {
+        let t = 64;
+        for (amplitude, cell) in [(1.5f32, 1usize), (3.0, 1), (3.0, 2), (3.0, 3), (6.0, 4)] {
+            let sign = |i: usize| if (i % t / cell + i / t / cell).is_multiple_of(2) { 1.0f32 } else { -1.0 };
+            let mut planes = noisy(t, 5.0, 19);
+            // red up and blue down: the brightness plane is unchanged and rotated planes 1 and 2 carry the checker
+            for (plane, side) in planes.iter_mut().zip([1.0f32, 0.0, 0.0, -1.0]) {
+                for (i, v) in plane.iter_mut().enumerate() {
+                    *v += side * amplitude * sign(i);
+                }
+            }
+            let out = hadamard(&filter(&planes, t, &Params::default(), 0.0152));
+            for (c, plane) in out.iter().enumerate().skip(1).take(2) {
+                let kept = plane.iter().enumerate().map(|(i, v)| v * sign(i)).sum::<f32>() / (amplitude * (t * t) as f32);
+                assert!(kept > 0.85, "amplitude {amplitude}, cells of {cell}: plane {c} kept {kept} of the checker");
+            }
+        }
     }
 
     /// Textured colour-difference planes keep their detail: the checker differs
