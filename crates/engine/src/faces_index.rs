@@ -598,17 +598,24 @@ pub(crate) struct FacesState {
 
 impl FacesState {
     /// Another library is being opened: what was learned about the old one is saved, and nothing of it is kept (photo
-    /// ids are only unique within a library). The loaded model stays; the index is reloaded for the new library.
+    /// ids are only unique within a library). The index is reloaded for the new library.
     pub fn library_changed(&mut self) {
         self.suggestions = None;
         self.index.reset("", 0, None);
         self.scanned.reset(None);
         self.scan_failed.clear();
+        self.model_changed();
+        self.saved_at = None;
+    }
+
+    /// Stop using the old recogniser immediately. The next pump must check the new choice
+    /// even if it just checked the old one or was waiting to retry a missing model.
+    pub fn model_changed(&mut self) {
         self.embedder = None;
         self.checked = None;
-        self.reset_scan();
+        self.enabled_seen = None;
         self.retry_at = None;
-        self.saved_at = None;
+        self.reset_scan();
     }
 
     /// Discard the reserve before any more of the old scan's files are opened. Keep the

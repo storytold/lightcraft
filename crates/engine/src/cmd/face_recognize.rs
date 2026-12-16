@@ -347,8 +347,12 @@ mod imp {
             lightcraft_faces::OutputSpec::Embedding { dim } => dim as usize,
             _ => return Err(bad(cmd, "the chosen model is not a recognition model")),
         };
-        let cache = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-embeddings-{id}.bin")));
-        s.faces.index.reset(&tag, dim, cache);
+        // Clearing the choice unloads the model. Choosing it again can reuse its index,
+        // including a session's in-memory entries that have no file to reload them from.
+        if s.faces.index.tag != tag || s.faces.index.dim != dim {
+            let cache = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-embeddings-{id}.bin")));
+            s.faces.index.reset(&tag, dim, cache);
+        }
         s.faces.reset_scan();
         s.faces.embedder = Some((tag, embedder.clone()));
         Ok(embedder)
@@ -678,8 +682,10 @@ mod imp {
         }
         let Ok(embedder) = current_with(s, C, false) else {
             // the chosen model is gone or broken: look again in a few seconds, not every frame
+            if s.faces.embedder.is_some() || s.faces.task.is_some() {
+                s.faces.model_changed();
+            }
             s.faces.retry_at = Some(Instant::now() + Duration::from_secs(3));
-            track(s, 0);
             return Ok(json!({"active": false}));
         };
         s.faces.retry_at = None;

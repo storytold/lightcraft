@@ -330,6 +330,61 @@ fn without_a_chosen_model_recognition_says_so() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A scan with jobs handed to the workers but no results collected yet.
+fn scan_in_progress(d: &std::path::Path) -> (Session, String) {
+    let (mut s, _) = fresh_library(d, 64);
+    let (a, b, c) = import_three_photos(&mut s, d);
+    for photo in [a, b, c] {
+        set_regions(&mut s, photo, vec![region(0.1, None)]);
+    }
+    let id = s.execute("faces.models.list", &json!({})).unwrap()["embedder"].as_str().unwrap().to_string();
+    let scan = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert!(scan["inFlight"].as_u64().unwrap() > scan["workers"].as_u64().unwrap(), "{scan}");
+    (s, id)
+}
+
+#[test]
+fn clearing_the_recogniser_stops_the_reserve_and_reselecting_it_restarts_immediately() {
+    let d = temp("clear-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert!(!s.activity.any_of(&["faces"]), "the old scan should stop at the selection change");
+    let paused = json!({"pace": "pause"});
+    assert_eq!(s.execute("faces.pump", &paused).unwrap()["active"], false);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let again = s.execute("faces.pump", &paused).unwrap();
+    assert_eq!(again["pendingPhotos"], s.catalog.len(), "no old results and no delay after choosing a model: {again}");
+    assert_eq!(again["inFlight"], 0, "the fresh scan is paused");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn choosing_the_same_recogniser_again_keeps_faces_without_a_disk_cache() {
+    let d = temp("return-to-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let (photo, _) = two_photos(&s);
+    set_regions(&mut s, photo, vec![region(0.1, None)]);
+    let before = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    assert!(before["indexedFaces"].as_u64().unwrap() > 0);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let after = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(after["indexedFaces"], before["indexedFaces"]);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn losing_the_model_on_disk_stops_the_reserve_when_the_scan_goes_inactive() {
+    let d = temp("lost-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    std::fs::rename(d.join("models").join(id), d.join("moved")).unwrap();
+    s.faces.checked = None; // force the next periodic check without sleeping
+    let r = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    assert_eq!(r["active"], false);
+    assert!(s.faces.in_flight.is_empty(), "inactive must also release the queued work");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
     let d = temp("refill");
