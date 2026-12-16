@@ -46,7 +46,9 @@ pub(crate) trait MoveFs {
         read_listed(p).unwrap_or(true)
     }
     /// [`Self::listed`], or `None` when the folder couldn't be read: for a caller that learns from the answer, where
-    /// "can't tell" isn't "listed" (issue #5849). An override of `listed` that reads a real folder overrides this too.
+    /// "can't tell" isn't "listed" (issue #5849). The default only wraps `listed`, so it cannot tell an unreadable
+    /// folder from a listed name (`listed` answers `true` for both): an implementor whose `listed` reads a real
+    /// folder overrides this too, to return `None` there.
     fn listed_seen(&self, p: &Path) -> Option<bool> {
         Some(self.listed(p))
     }
@@ -296,7 +298,14 @@ const LIST_ENTRIES_AT_MOST: usize = crate::walk::MAX_ENTRIES;
 /// listed whole, and its names are all ASCII (a file system may treat other names alike in other
 /// cases), and the name is a plain one ([`crate::sync::plain_name`], no device names). A name the
 /// listing holds (in any case), a folder not listed or not listed whole, and every other question
-/// go to `inner` as before. A sidecar a move or copy brings into a listed folder is added to its names.
+/// go to `inner` as before. A sidecar a move or copy brings into a listed folder is added to its names, and one that
+/// a move or removal takes out of it leaves them.
+///
+/// Two more questions are answered from the batch's own record (issue #5849): [`MoveFs::listed`] and
+/// [`MoveFs::listed_seen`] for a plain ASCII `.xmp` name in a folder listed whole are answered from the exact
+/// spellings kept in `spelled` (updated by `rename_no_replace`, `copy_no_replace`, `remove_file` and `respell`),
+/// and [`MoveFs::respell`] skips the listing that checks the new spelling in a folder where one respelling was
+/// already seen to take in one rename. A folder where a respelling failed has its exact spellings dropped.
 pub(super) struct ListedSources<'a> {
     inner: &'a dyn MoveFs,
     /// folder → the `.xmp` names in it, lower-cased.
@@ -440,12 +449,12 @@ impl MoveFs for ListedSources<'_> {
         let moved = match (seen, dir) {
             (Some(true), _) => self.inner.respell_unchecked(a, b),
             (Some(false), _) | (None, None) => respell_checked(self.inner, a, b).map(|_| ()),
-            // (one rename counts as taking only when the folder was seen to list `a` before and `b` after: a
-            // destination already spelled so, or a folder that couldn't be read, says nothing about the volume)
+            // (one rename counts as taking only when the folder was seen not to list `b` before and to list it
+            // after: a destination already spelled so, or a folder that couldn't be read, says nothing about the volume)
             (None, Some(d)) => {
-                let was_listed = self.inner.listed_seen(a) == Some(true);
+                let b_was_absent = self.inner.listed_seen(b) == Some(false);
                 respell_checked(self.inner, a, b).map(|after| {
-                    if let Some(in_place) = after.filter(|took| was_listed || !took) {
+                    if let Some(in_place) = after.filter(|took| b_was_absent || !took) {
                         self.respells_in_place.borrow_mut().insert(d, in_place);
                     }
                 })
@@ -454,6 +463,10 @@ impl MoveFs for ListedSources<'_> {
         if moved.is_ok() {
             self.left(a, true);
             self.arrived(b);
+        } else if let Some(dir) = a.parent() {
+            // (a respelling that failed part-way may have left the file under a temporary name: what the folder
+            // holds isn't known any more, so its exact spellings are read from the disk again)
+            self.spelled.borrow_mut().remove(dir);
         }
         moved
     }
