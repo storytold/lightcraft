@@ -3644,6 +3644,77 @@ fn shift_up_over_a_slider_value_is_five_nudges_in_one_undo_step() {
     assert_eq!(h.app.session.undo.len(), undo0 + 1);
 }
 
+#[test]
+fn focusing_the_previous_slider_from_the_photo_reveals_the_last_open_control() {
+    let mut h = demo([1280.0, 620.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids":[photo]})).unwrap();
+    assert_eq!(h.request("ui.set", json!({"view":"detail","right":"edit"}), t)["ok"], true);
+    h.settle(SETTLE);
+    let response = h.app.run("develop.focusPreviousControl", json!({})).unwrap();
+    let name = format!("slider:{}", response["control"].as_str().unwrap());
+    let hit = |h: &Headless| h.app.widget_hits.iter().find(|(id, _)| id == &name).unwrap().1;
+    let before = hit(&h);
+    assert!(!before.interact_rect.is_positive(), "{name} starts below the visible panel");
+    h.settle(SETTLE);
+    let now = hit(&h);
+    assert!(now.interact_rect.is_positive(), "{name} should scroll into view");
+    let focused = craft::ui::runtime::focus::focused_rec(&h.view.ctx).expect("a real focus stop");
+    assert_eq!(focused.stop.id, now.id);
+    assert_eq!(h.app.session.active(), Some(photo));
+}
+
+#[test]
+fn focused_slider_keys_follow_real_focus_instead_of_the_hovered_value() {
+    use egui::{Key, Modifiers};
+    let press = |h: &mut Headless, key, modifiers| {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+        h.step();
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers });
+        h.step();
+    };
+    let focused = |h: &Headless, name: &str| {
+        let rec = craft::ui::runtime::focus::focused_rec(&h.view.ctx).expect("focused control");
+        assert!(!rec.stop.text);
+        assert!(h.app.widget_hits.iter().any(|(id, hit)| id == name && hit.id == rec.stop.id), "{name}");
+    };
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
+    let light = |h: &Headless| h.app.session.develop_of(photo).unwrap().light;
+    let before = light(&h);
+    let undo = h.app.session.undo.len();
+    press(&mut h, Key::Period, Modifiers::NONE);
+    focused(&h, "slider:light.contrast");
+    press(&mut h, Key::Plus, Modifiers::NONE);
+    let small = light(&h).contrast - before.contrast;
+    assert!(small > 0.0);
+    press(&mut h, Key::Minus, Modifiers::SHIFT);
+    assert!(light(&h).contrast < before.contrast);
+    assert_eq!(light(&h).exposure, before.exposure);
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(light(&h).contrast, before.contrast + small);
+    press(&mut h, Key::Comma, Modifiers::NONE);
+    focused(&h, "slider:light.exposure");
+    assert!(h.app.run("develop.nudgeFocused", json!({"delta": 0.5})).is_err());
+    let r = h.request("engine.execute", json!({"command": "develop.nudgeFocused", "params": {"delta": -2}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(light(&h).exposure < before.exposure);
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "develop.focusNextControl", Some("Shift+K")).unwrap();
+    press(&mut h, Key::Period, Modifiers::NONE);
+    focused(&h, "slider:light.exposure");
+    press(&mut h, Key::K, Modifiers::SHIFT);
+    focused(&h, "slider:light.contrast");
+}
+
 /// With no value hovered, a selected slider keeps Left/Right: it changes and the photo does not.
 #[test]
 fn a_focused_slider_keeps_left_right_when_no_value_is_hovered() {

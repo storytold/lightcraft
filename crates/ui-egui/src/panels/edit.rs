@@ -31,7 +31,7 @@ mod light_controls;
 mod mixer;
 mod sliders;
 mod value_keys;
-pub(crate) use value_keys::take_horizontal;
+pub(crate) use value_keys::{slider_command, take_horizontal};
 
 /// The Edit panel's key hooks over host input, in the order that keeps one arrow press from nudging twice: the
 /// hovered value readout takes its keys first, then the Light and Color rows' hovered-or-focused ones.

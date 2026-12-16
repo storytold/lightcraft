@@ -392,6 +392,17 @@ For MCP, use `lightcraft-cli mcp --connect 127.0.0.1:7980`: `command_run` reache
 `lightcraft://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine
 session; use connect mode for feedback from edits in the desktop app.
 
+In Detail with Edit open, `develop.focusNextControl` and `develop.focusPreviousControl`
+move keyboard focus between enabled slider tracks in expanded sections and return the
+`control` name. Press `.` or `,` to move, or click a track to start there. Use `=` or `+`
+to increase and `-` to decrease. Shift multiplies the step by five. These keys leave
+text entry alone. Grid thumbnail sizing and map zoom keep their usual keys.
+`develop.nudgeFocused {delta: -2}` queues two steps down on the focused track and returns
+the `control` and signed step count `queued`. Omit `delta` for one step up. A step uses
+the slider's display scale and stops at its limit. The row applies the edit on the next
+draw, so read back the active photo after the frame. Use `develop.adjust` for edits
+without an open panel.
+
 The import review's **Thumbnail size** slider is `slider:importThumbSize` in `ui.widgets`.
 `engine.execute {command: "view.importThumbSize", params: {size: 240}}` sets its size in points
 (80–320, clamped); omitting `size` reads it. Both return `{size}`. Non-numeric or non-finite

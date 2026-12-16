@@ -433,6 +433,17 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     // the app's own context: a toast's time comes from its clock (a fresh context's clock is at 0,
     // and a toast set by it was long over by the app's clock: it never showed)
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    if matches!(
+        id,
+        "develop.focusNextControl"
+            | "develop.focusPreviousControl"
+            | "develop.nudgeFocused"
+            | "develop.decreaseFocused"
+            | "develop.increaseFocusedLarge"
+            | "develop.decreaseFocusedLarge"
+    ) {
+        return Some(crate::panels::edit::slider_command(app, &ctx, id, p));
+    }
     const PARTS: [fn(&mut LightcraftApp, &egui::Context, &str, &Value) -> Option<Result<Value, String>>; 12] = [
         ui_commands_1,
         ui_commands_2,
