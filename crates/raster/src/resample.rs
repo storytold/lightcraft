@@ -42,7 +42,9 @@ impl Filter {
                 }
             }
             Filter::Lanczos3 => {
-                if x < 1e-6 {
+                if x == 1.0 || x == 2.0 {
+                    0.0
+                } else if x < 1e-6 {
                     1.0
                 } else if x < 3.0 {
                     let px = std::f32::consts::PI * x;
@@ -154,6 +156,7 @@ fn vertical<T: Pixel>(img: &Image<T>, h: usize, filter: Filter) -> Image<T> {
     let mut out = Image::<T>::new(w, h);
     par_rows(&mut out.data, w, |y, row| {
         let (lo, ws) = &wy[y];
+        row.fill(T::zero());
         for (k, wt) in ws.iter().enumerate() {
             let src = img.row(lo + k);
             for (o, s) in row.iter_mut().zip(src) {
@@ -202,6 +205,39 @@ mod tests {
         let out = resize(&strip, 4000, 8, Filter::Mitchell);
         assert_eq!((out.width, out.height), (4000, 8));
         assert!(out.data.iter().all(|p| (p[1] - 0.5).abs() < 1e-3), "a flat strip stays flat");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct OffsetPixel(f32);
+
+    impl Default for OffsetPixel {
+        fn default() -> Self {
+            Self(1.0)
+        }
+    }
+
+    impl Pixel for OffsetPixel {
+        fn zero() -> Self {
+            Self(0.0)
+        }
+        fn madd(self, o: Self, w: f32) -> Self {
+            Self(self.0 + o.0 * w)
+        }
+    }
+
+    #[test]
+    fn vertical_accumulator_uses_pixel_zero_not_default() {
+        let img = Image { width: 1, height: 2, data: vec![OffsetPixel(3.0), OffsetPixel(7.0)] };
+        let out = vertical(&img, 1, Filter::Box);
+        assert_eq!(out.data, vec![OffsetPixel(5.0)]);
+    }
+
+    #[test]
+    fn lanczos_is_zero_at_integer_distances_one_and_two() {
+        assert_eq!(Filter::Lanczos3.eval(1.0), 0.0);
+        assert_eq!(Filter::Lanczos3.eval(2.0), 0.0);
+        let weights = weights(5, 5, Filter::Lanczos3);
+        assert!(weights.iter().all(|(_, ws)| ws.iter().filter(|w| **w != 0.0).count() == 1));
     }
 
     #[test]

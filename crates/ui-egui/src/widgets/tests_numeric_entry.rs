@@ -15,10 +15,13 @@ struct Harness {
 }
 impl Harness {
     fn new() -> Self {
+        Self::on("light.exposure", 0.71)
+    }
+    fn on(control: &str, value: f64) -> Self {
         let mut h = Self {
             view: HeadlessView::new(),
-            spec: *controls::find("light.exposure").unwrap(),
-            value: 0.71,
+            spec: *controls::find(control).unwrap(),
+            value,
             enabled: true,
             time: 0.0,
             rect: Rect::NOTHING,
@@ -62,6 +65,9 @@ fn opening_release_honors_return_and_escape_immediately() {
             Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
         ]);
         assert_eq!(out.value, (key == Key::Enter).then_some(2.0));
+        // The key came in the pass that opened the field, before the field had the keyboard; it gives it back on the
+        // next pass (no hand presses another key within that frame).
+        assert_eq!(h.frame(vec![]).value, None, "the empty frame applies nothing");
         assert!(!h.view.ctx.egui_wants_keyboard_input());
         assert!(h.key(Key::Enter).value.is_none(), "no retired draft can commit later");
     }
@@ -99,6 +105,25 @@ fn typing_after_a_released_click_still_edits() {
     assert!(h.view.ctx.egui_wants_keyboard_input(), "the field keeps the keyboard after the click");
     h.frame(vec![Event::Text("2".into())]);
     assert_eq!(h.key(Key::Enter).value, Some(2.0));
+}
+
+#[test]
+fn escape_after_typing_restores_the_value_and_gives_the_keyboard_back() {
+    // a click, a typed value, then Escape on a frame of its own: the old value stays and the readout shows it again
+    let mut h = Harness::new();
+    let pos = h.rect.center();
+    let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.frame(vec![Event::PointerMoved(pos)]);
+    h.frame(vec![button(true)]);
+    h.frame(vec![button(false)]);
+    h.frame(vec![]);
+    assert!(h.view.ctx.egui_wants_keyboard_input(), "the click opens the field");
+    h.frame(vec![Event::Text("2".into())]);
+    assert_eq!(h.key(Key::Escape).value, None, "Escape keeps the old value");
+    h.frame(vec![]);
+    assert_eq!(h.value, 0.71);
+    assert!(!h.view.ctx.egui_wants_keyboard_input(), "Escape gives the keyboard back");
+    assert!(h.key(Key::Enter).value.is_none(), "no retired draft can commit later");
 }
 
 impl Harness {
@@ -150,6 +175,24 @@ fn scrubbing_back_and_with_shift() {
     h.scrub(width / 5.0, 10, true);
     assert!((h.value - 0.91).abs() < 0.015, "fine scrub to {}", h.value);
     assert!(((h.value / 0.01).round() * 0.01 - h.value).abs() < 1e-9, "on the 0.01 steps");
+}
+
+#[test]
+fn scrubbing_the_temperature_moves_it_about_as_far_as_the_thumb() {
+    // the Kelvin track is not linear: near daylight the thumb moves 100 K per 1 % of the track, far less than the
+    // 2000–50000 K range over the track's width, and in the logarithmic right half it moves far more
+    for from in [6500.0, 30000.0] {
+        let mut h = Harness::on("wb.temp", from);
+        let width = h.track_width();
+        let outs = h.scrub(width / 20.0, 5, false);
+        let thumb = h.spec.value_at(h.spec.position(from) + 1.0 / 20.0) - from;
+        // the release, with the pointer where the last move left it, keeps the value the drag showed
+        let dragged = outs[..outs.len() - 2].iter().rev().find_map(|out| out.value);
+        assert_eq!(dragged, Some(h.value), "from {from} K, the release moved the value");
+        let scrubbed = h.value - from;
+        assert!(scrubbed >= thumb * 0.7, "from {from} K, a scrub of {scrubbed} K where the thumb moves {thumb} K");
+        assert!(scrubbed <= thumb * 1.1, "from {from} K, a scrub of {scrubbed} K where the thumb moves {thumb} K");
+    }
 }
 
 #[test]
@@ -272,6 +315,8 @@ fn leaving_the_row_during_a_drag_keeps_dragging_but_release_disarms_the_wheel() 
     h.frame(vec![button(inside, true)]);
     let initial = h.value;
     h.frame(vec![Event::PointerMoved(outside)]);
+    // the framework's drag begins on the pass the pointer first moves and proposes from the next one
+    h.frame(vec![]);
     assert!(h.value > initial, "an owned drag keeps editing outside the row");
     h.frame(vec![button(outside, false)]);
     let released = h.value;
