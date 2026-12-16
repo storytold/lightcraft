@@ -1563,8 +1563,8 @@ fn assert_polish_counts() {
         assert_eq!(tr_format!("Imported {} photo{}", n, s), format!("Zaimportowane zdjęcia: {n}"));
         for (one, many, noun) in [
             ("photo waiting", "photos waiting", "Oczekujące zdjęcia"),
-            ("cached picture", "cached pictures", "Obrazy w pamięci podręcznej"),
-            ("photo has its denoised picture.", "photos have their denoised picture.", "Zdjęcia z odszumioną wersją"),
+            ("denoised photo", "denoised photos", "Obrazy w pamięci podręcznej"),
+            ("photo denoised.", "photos denoised.", "Zdjęcia z odszumioną wersją"),
         ] {
             assert_eq!(tr_format!("{n} {noun}", n = n, noun = tr(if n == 1 { one } else { many })), format!("{noun}: {n}"));
         }
