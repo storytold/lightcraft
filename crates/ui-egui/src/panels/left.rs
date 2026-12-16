@@ -236,34 +236,54 @@ fn focused_folder(ctx: &egui::Context) -> Option<FocusedFolder> {
     ctx.data(|d| d.get_temp::<FocusedFolder>(focused_folder_id()))
 }
 
-/// `folder.expandAll` / `folder.collapseAll {path?, kind?}`: expand or collapse the focused
-/// sidebar branch (falling back to the active folder when focus is outside the sidebar) and all
-/// of its nested subfolders in the Library pane (#3629).
+/// `folder.expandAll` / `folder.collapseAll {path?, kind?, place?}`: expand or collapse the
+/// focused sidebar branch (falling back to the active folder when focus is outside the sidebar)
+/// and all of its nested subfolders in the Library pane (#3629).
+///
+/// For Local folders, `place` selects which top-level place occurrence to change when a folder
+/// appears under overlapping places (for example, `Pictures` at top level vs. inside `Home`); when
+/// omitted, the most specific containing place is used. The chosen `place` is returned in the result.
 pub(crate) fn folder_branch_command(
     app: &mut LightcraftApp,
     ctx: &egui::Context,
     open: bool,
     p: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let explicit_place = p.get("place").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
     let target = if let Some(path) = p.get("path").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
         match p.get("kind").and_then(serde_json::Value::as_str) {
             Some("local") => {
-                let place = local::owning_place(app, ctx, path).unwrap_or_else(|| path.to_string());
+                let place = match explicit_place {
+                    Some(place) => local::resolve_place(app, ctx, place, path)?,
+                    None => local::owning_place(app, ctx, path).unwrap_or_else(|| path.to_string()),
+                };
                 FocusedFolder::Local { place, path: path.to_string() }
             }
-            Some("libraryFolder") => FocusedFolder::Library(path.to_string()),
+            Some("libraryFolder") => {
+                if explicit_place.is_some() {
+                    return Err("`place` is only valid for local folders".into());
+                }
+                FocusedFolder::Library(path.to_string())
+            }
             Some(other) => return Err(format!("unknown folder kind `{other}` (expected libraryFolder or local)")),
             None => {
-                let tree = app.caches.folder_tree(&app.session.catalog);
-                if folder_row_of(&tree, path).is_some() {
-                    FocusedFolder::Library(path.to_string())
-                } else if let Some(place) = local::owning_place(app, ctx, path) {
+                if let Some(place) = explicit_place {
+                    let place = local::resolve_place(app, ctx, place, path)?;
                     FocusedFolder::Local { place, path: path.to_string() }
                 } else {
-                    FocusedFolder::Library(path.to_string())
+                    let tree = app.caches.folder_tree(&app.session.catalog);
+                    if folder_row_of(&tree, path).is_some() {
+                        FocusedFolder::Library(path.to_string())
+                    } else if let Some(place) = local::owning_place(app, ctx, path) {
+                        FocusedFolder::Local { place, path: path.to_string() }
+                    } else {
+                        FocusedFolder::Library(path.to_string())
+                    }
                 }
             }
         }
+    } else if explicit_place.is_some() {
+        return Err("`place` requires `path`".into());
     } else if let Some(focused) = focused_folder(ctx) {
         focused
     } else if app.session.source == LibrarySource::LibraryFolder
@@ -288,7 +308,7 @@ pub(crate) fn folder_branch_command(
         FocusedFolder::Local { place, path } => {
             rows::set_tree_open_at(ctx, local::open_key(&place, &path), open, true);
             ctx.request_repaint();
-            Ok(json!({"kind": "local", "path": path, "open": open}))
+            Ok(json!({"kind": "local", "place": place, "path": path, "open": open}))
         }
         FocusedFolder::Branch { kind, key, open_id } => {
             rows::set_tree_open_at(ctx, open_id, open, true);

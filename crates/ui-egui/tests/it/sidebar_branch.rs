@@ -367,3 +367,47 @@ fn cmd_arrows_operate_on_focused_item_not_selected_item() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// When a folder appears under overlapping Local places (e.g. Pictures at top level and inside
+/// Home), `folder.expandAll` / `folder.collapseAll` accepts an explicit `place` to address a
+/// specific occurrence, defaults to the most specific containing place, and returns the chosen
+/// `place` in the result (#3629).
+#[test]
+fn local_automation_selects_and_returns_overlapping_place() {
+    let base = std::env::temp_dir().join(format!("lc-overlap-local-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let pics = base.join("Pictures");
+    let raw = pics.join("2026/RAW");
+    std::fs::create_dir_all(&raw).unwrap();
+    let base_s = base.to_string_lossy().to_string();
+    let pics_s = pics.to_string_lossy().to_string();
+    let raw_s = raw.to_string_lossy().to_string();
+
+    let mut h = start(Session::new());
+    h.app.run("local.addRoot", json!({"path": base_s})).unwrap();
+    h.app.run("local.addRoot", json!({"path": pics_s})).unwrap();
+    frames(&mut h);
+
+    // Default (no `place`): targets the most specific containing place (`Pictures` at top level).
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"kind": "local", "path": pics_s}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["place"], pics_s, "defaults to most specific containing place");
+    let raw_row = format!("source:local:{raw_s}");
+    assert!(h.step_until(T, |h| has(h, &raw_row)), "top-level Pictures occurrence expanded");
+
+    // Collapse the top-level occurrence, then expand only the overlapping occurrence inside `base`.
+    let r = h.request("engine.execute", json!({"command": "folder.collapseAll", "params": {"kind": "local", "path": pics_s}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+    assert!(!has(&h, &raw_row), "top-level Pictures occurrence collapsed");
+
+    // Open `base` one level so `Pictures` inside `base` is drawn, then expand that occurrence via `place: base_s`.
+    click(&mut h, &toggle("folder", &base_s), false);
+    assert!(h.step_until(T, |h| h.app.widgets.iter().filter(|(w, _)| w == &format!("source:local:{pics_s}")).count() == 2));
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"kind": "local", "path": pics_s, "place": base_s}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["place"], base_s, "explicit place addresses the Home/base occurrence");
+    assert!(h.step_until(T, |h| has(h, &raw_row)), "overlapping Pictures occurrence inside base expanded");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
