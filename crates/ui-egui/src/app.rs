@@ -2,11 +2,11 @@ use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
 use super::{
-    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp, MAX_PENDING_GESTURES,
-    MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver, SCREEN_PROFILE,
-    SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session, ShotGeometry,
-    TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import, lightroom_import, menus,
-    merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
+    MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
+    SCREEN_PROFILE, SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session,
+    ShotGeometry, TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import,
+    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
 
@@ -153,6 +153,7 @@ impl LightcraftApp {
             after_pane: None,
             grid_scroll: None,
             film_scroll: None,
+            film_hover: None,
             map_drawn: Default::default(),
             map_points: Default::default(),
             mini_map: None,
@@ -336,7 +337,21 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        // after each command, not at the next frame: the next command of the same frame (a script) must not find
+        // a way back left over from a loupe since left
+        self.forget_person_from_outside_loupe();
         r
+    }
+
+    /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
+    /// view forgets it (People does so itself), so a later Escape doesn't jump to People.
+    fn forget_person_from_outside_loupe(&mut self) {
+        if !matches!(
+            self.ui.view,
+            state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
+        ) {
+            self.ui.person_from = None;
+        }
     }
 
     /// How many times the selection has been seen to change, counting a change to other photos and
@@ -348,6 +363,33 @@ impl LightcraftApp {
             self.selection_seen = (key, self.selection_seen.1.wrapping_add(1));
         }
         self.selection_seen.1
+    }
+
+    /// The notices a command's result `r` carries for photos it left partly as they were (`run_command`).
+    fn toast_kept_notices(&mut self, r: Option<&Value>) {
+        // an edit carried to photos (Sync, Paste, Auto Sync, a preset) that some of them couldn't take whole: their
+        // profile is made for another camera, so they kept their own. Said, not passed over as a full success
+        let kept_profile = r.and_then(|v| kept_own_profile_text(kept_own_profile_count(v)));
+        if let Some(text) = &kept_profile {
+            // (an earlier command's warning that a photo's pixels couldn't be read stays while it shows, as with any
+            // other toast)
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.set_toast_before_warning(text.clone(), until, true);
+        }
+        // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged (after the
+        // kept profiles when the same command kept both: one toast with both notices, neither replacing the other)
+        let kept = r.and_then(|v| v.get("autoWbKept")).and_then(Value::as_array).map_or(0, Vec::len);
+        if kept > 0 {
+            let message =
+                i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.kept_wb_toast = Some((message.clone(), until));
+            let shown = match &kept_profile {
+                Some(profile) => format!("{profile}. {message}"),
+                None => message,
+            };
+            self.ui.toast = Some((shown, until, None));
+        }
     }
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
@@ -420,29 +462,7 @@ impl LightcraftApp {
                 self.set_toast_before_warning(message, until, true);
             }
         }
-        // an edit carried to photos (Sync, Paste, Auto Sync, a preset) that some of them couldn't take whole: their
-        // profile is made for another camera, so they kept their own. Said, not passed over as a full success
-        let kept_profile = r.as_ref().ok().and_then(|v| kept_own_profile_text(kept_own_profile_count(v)));
-        if let Some(text) = &kept_profile {
-            // (an earlier command's warning that a photo's pixels couldn't be read stays while it shows, as with any
-            // other toast)
-            let until = self.tick_now() + TOAST_SECONDS;
-            self.set_toast_before_warning(text.clone(), until, true);
-        }
-        // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged (after the
-        // kept profiles when the same command kept both: one toast with both notices, neither replacing the other)
-        let kept = r.as_ref().ok().and_then(|v| v.get("autoWbKept")).and_then(Value::as_array).map_or(0, Vec::len);
-        if kept > 0 {
-            let message =
-                i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
-            let until = self.tick_now() + TOAST_SECONDS;
-            self.ui.kept_wb_toast = Some((message.clone(), until));
-            let shown = match &kept_profile {
-                Some(profile) => format!("{profile}. {message}"),
-                None => message,
-            };
-            self.ui.toast = Some((shown, until, None));
-        }
+        self.toast_kept_notices(r.as_ref().ok());
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");
@@ -467,6 +487,11 @@ impl LightcraftApp {
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
+            Ok(v) if id == "photo.readMetadataFromFile" => {
+                if let Some(message) = metadata_read_failures(v) {
+                    self.ui.toast = Some((message, self.tick_now() + ERROR_TOAST_SECONDS, None));
+                }
+            }
             Ok(v) if id == "faces.renamePerson" => {
                 let to = v["to"].as_str().unwrap_or("").to_string();
                 let from = params.get("from").and_then(Value::as_str).unwrap_or("");
@@ -822,9 +847,9 @@ impl LightcraftApp {
         }
     }
 
-    /// A toast for an error the user has to read and act on (stays 6 s).
+    /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
-        let until = self.tick_now() + 6.0;
+        let until = self.tick_now() + ERROR_TOAST_SECONDS;
         self.set_toast_before_warning(text.into(), until, false);
     }
 
@@ -877,6 +902,8 @@ impl LightcraftApp {
         // then draws with the new visuals. `ui` keeps its own call for a settings change made by
         // a command during the same pass; it is a no-op when the theme already matches.
         self.sync_theme(ctx);
+        // (also here, for a view changed without a command)
+        self.forget_person_from_outside_loupe();
         self.logic_background(ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }
@@ -1004,6 +1031,14 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// How many photos `photo.readMetadataFromFile` couldn't read, and the first one's reason; `None` when it read them all.
+fn metadata_read_failures(v: &Value) -> Option<String> {
+    let failed = v["failed"].as_array()?;
+    let reason = failed.first()?["error"].as_str().unwrap_or_default();
+    let n = failed.len();
+    Some(i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", i18n::plural_s(n), n = n, reason = reason))
 }
 
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is

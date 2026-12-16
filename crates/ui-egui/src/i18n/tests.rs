@@ -1410,6 +1410,20 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
         "Imported Photos",
     ]);
     labels.extend(crate::panels::keyword_list::VARIABLE_LABELS);
+    // the notice headings reach `tr` through a variable
+    labels.extend([
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        crate::panels::notices::SETTINGS_NOT_SAVED,
+        crate::panels::notices::LIBRARY_UPGRADED,
+        crate::panels::notices::LIBRARY_NOT_LOCKED,
+        crate::panels::notices::LIBRARY_NOT_OPENED,
+        crate::panels::notices::NOT_IMPORTED,
+        crate::panels::notices::DRIVE_ALMOST_FULL,
+        crate::panels::notices::GRAPHICS_PROBLEM,
+        crate::panels::notices::CLOSED_UNEXPECTEDLY,
+        crate::panels::notices::CRASH_REPORTING_UNAVAILABLE,
+        crate::panels::notices::MAP_SOURCE_UNAVAILABLE,
+    ]);
     let contextual = format!("{BOOL_CONTEXT}|");
     Locale::ALL
         .iter()

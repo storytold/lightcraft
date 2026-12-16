@@ -282,7 +282,11 @@ fn launch_arguments_never_walk_a_drive_or_the_home_folder() {
     assert_eq!(library, None);
     assert_eq!(files, [home.join("Trip").to_string_lossy().to_string()]);
     assert_eq!(notices.len(), 2, "{notices:?}");
-    assert!(notices.iter().all(|n| n.contains("was not imported")), "{notices:?}");
+    // (headed as an import that was refused, not as a library that wasn't opened: CodeRabbit on #5706)
+    assert!(
+        notices.iter().all(|n| n.text.contains("was not imported") && n.heading == lightcraft_ui_egui::panels::notices::NOT_IMPORTED),
+        "{notices:?}"
+    );
     // the working folder is a drive root (a launcher's choice): `.` is never the whole drive
     let root = home.ancestors().last().unwrap().to_path_buf();
     let LaunchArgs { files, notices, .. } = launch_imports_in(&[".".to_string()], Some(&root), None);
