@@ -902,7 +902,8 @@ fn a_sidecar_naming_a_fixed_amount_profile_by_its_own_id_stores_full_amount() {
     s.open_library(&lib, false).unwrap();
     s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
     let photo = s.catalog.photos().next().unwrap().id;
-    let fixed = look_xmp("Fixed", Some("Fixed Pack"), "F1F1F1F1", SETTINGS, false).replace(r#"crs:SupportsAmount="True""#, r#"crs:SupportsAmount="False""#);
+    let fixed =
+        look_xmp("Fixed", Some("Fixed Pack"), "F1F1F1F1", SETTINGS, false).replace(r#"crs:SupportsAmount="True""#, r#"crs:SupportsAmount="False""#);
     let f = write(&src, "fixed.xmp", &fixed);
     s.execute("profile.import", &json!({"paths": [f]})).unwrap();
     let p = the_profile(&s);
