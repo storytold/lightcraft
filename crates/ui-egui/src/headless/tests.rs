@@ -5266,6 +5266,7 @@ fn settings_dialog_by_keyboard_and_clicks() {
     for _ in 0..4 {
         h.step();
     }
+    h.app.ui.settings.film_names = true; // not the default: the click turns it off
     h.request("ui.clickWidget", json!({"id": "check:settings.filmNames"}), t);
     assert!(!h.app.ui.settings.film_names);
     h.request("ui.clickWidget", json!({"id": "button:settingsGridBadges-1"}), t);
