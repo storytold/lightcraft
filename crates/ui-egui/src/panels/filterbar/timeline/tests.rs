@@ -76,6 +76,35 @@ fn timeline_keeps_months_for_a_range_of_months_and_survives_an_edit_of_another_a
 }
 
 #[test]
+fn timeline_shows_the_whole_range_chosen_from_a_later_page() {
+    let library = SyntheticLibrary::with_photos("timeline-range-page", 26);
+    let mut app = library.app();
+    let ids = app.session.visible_cloned();
+    for (i, &id) in ids.iter().enumerate() {
+        app.session.catalog.apply(Op::SetCaptured { id, captured: Some(format!("2024-01-{:02}T08:30:00", i + 1)) }).unwrap();
+    }
+    let mut h = Headless::new(app, [1500.0, 900.0], 1.0);
+    h.app.run("view.timeline", json!({"by":"day"})).unwrap();
+    h.step();
+    h.step();
+    let bars = |h: &Headless| {
+        let mut keys: Vec<String> = h.app.widgets.iter().filter_map(|(id, _)| id.strip_prefix("timeline:")).map(str::to_owned).collect();
+        keys.sort();
+        keys
+    };
+    assert!(bars(&h).len() < ids.len(), "the days do not fit one page");
+    click(&mut h, "button:timelineNext");
+    let page = bars(&h);
+    assert!(page.len() >= 4, "{page:?}");
+    let r = h.request("ui.clickWidget", json!({"id":format!("timeline:{}", page[1]),"shift":true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    click(&mut h, &format!("timeline:{}", page[3]));
+    assert_eq!(h.app.session.filter.date_from.as_deref(), Some(page[1].as_str()));
+    assert_eq!(bars(&h), page[1..=3], "every bar of the range shows, from the first page");
+}
+
+#[test]
 fn timeline_filters_the_grid_by_range_then_drills_from_year_to_day() {
     let library = SyntheticLibrary::with_photos("timeline-grid", 5);
     let mut app = library.app();
