@@ -808,6 +808,18 @@ fn an_auto_preset_with_a_camera_profile_gets_the_auto_of_the_profiles_pixels() {
     assert_eq!((imported.temp, imported.tint), (own.temp, own.tint));
 }
 
+/// The Auto `settings` give photo `id`, worked out on a thumbnail read with the camera profile `settings` name.
+pub(crate) fn own_auto_with(
+    s: &mut Session,
+    id: lightcraft_catalog::PhotoId,
+    settings: &lightcraft_develop::DevelopSettings,
+) -> lightcraft_develop::WhiteBalance {
+    let (src, info) = s.sources_with(&[(id, Some(std::sync::Arc::new(settings.clone())))], crate::media::SourceLevel::Thumb).remove(0).1.unwrap();
+    let mut d = settings.clone();
+    crate::work_out_auto_wb(&src, &info, &mut d);
+    d.wb
+}
+
 /// The import look (a default preset's) may name another camera profile than the photo's settings do: it is measured
 /// on a read made with its own profile, not on the settings' read and not left on the preset's numbers.
 #[test]
@@ -820,6 +832,9 @@ fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
     assert_eq!(p.develop.profile.id, "lc.vivid");
     let look = p.import_look.as_ref().expect("the default preset's look");
     assert_eq!(look.profile.id, dcp_id);
-    assert_ne!((look.wb.temp, look.wb.tint), (3000.0, 40.0), "the look's own Auto, read with its profile");
+    let (own_look, own_settings) = (own_auto_with(&mut s, p.id, look), own_auto_with(&mut s, p.id, &p.develop));
+    assert_eq!((look.wb.temp, look.wb.tint), (own_look.temp, own_look.tint), "the Auto on a read made with the look's profile");
+    assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own_settings.temp, own_settings.tint), "the Auto on the settings' profile");
+    assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "the profiles differ: so do the Autos");
     assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, -10.0), "the settings' own Auto");
 }
