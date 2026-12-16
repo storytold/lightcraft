@@ -3,7 +3,7 @@
 
 use super::{
     Color32, ControlSpec, Icon, LightcraftApp, Pos2, Rect, RichText, Section, Sense, Stroke, Tokens, Track, control, paint, pos2, slider, sub_title,
-    text_button, vec2,
+    text_button, text_button_quiet, vec2,
 };
 use lightcraft_develop::DevelopSettings;
 use serde_json::json;
@@ -296,7 +296,7 @@ fn lens_blur_brush(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_de
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let painted = !b.focus_strokes.is_empty() || !b.blur_strokes.is_empty();
-                    if text_button(ui, "lensBlurBrushReset", "Reset", false)
+                    if text_button_quiet(ui, "lensBlurBrushReset", "Reset", false)
                         .on_hover_text(crate::i18n::tr("Remove the strokes of both brushes"))
                         .clicked()
                         && painted
