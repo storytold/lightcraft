@@ -113,7 +113,7 @@ impl LightcraftApp {
                     gesture.resolved_pass.is_none()
                         && gesture.method == "ui.clipboard"
                         && gesture.params.get("action").and_then(Value::as_str) == Some("paste")
-                        && gesture.params.get("text").and_then(Value::as_str).is_none()
+                        && gesture.params.get("text").is_none()
                 })
                 .map(|gesture| {
                     (
