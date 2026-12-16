@@ -349,3 +349,18 @@ fn the_listing_follows_a_sidecar_that_moves_under_its_other_spelling() {
         assert_eq!(listed.listed(&p), fs.fs.listed(&p), "{name}: {:?}", fs.fs.listing());
     }
 }
+
+/// Given a case-insensitive volume where every photo's sidecar is spelled `.XMP`, when a case-only batch runs (each
+/// sidecar moving under one spelling, then again under the other), then the folder is still read a few times in
+/// all: a sidecar moving under its alias drops only that name's spellings from the listing.
+#[test]
+fn uppercase_sidecars_moving_under_their_alias_keep_the_folder_reads_bounded() {
+    let (fs, moves) = case_only_batch(false);
+    for i in 0..moves.len() {
+        spelled_on_disk(&fs, &format!("/m/IMG_{i:02}.xmp"), &format!("/m/IMG_{i:02}.XMP"));
+    }
+    move_all(&fs, &moves).unwrap();
+    let listing = fs.fs.listing();
+    assert!(listing.iter().all(|(p, _)| p.starts_with("/m/img_")), "every photo and sidecar took the new spelling: {listing:?}");
+    assert!(fs.reads.get() < moves.len() / 4, "{} folder reads for {} photos", fs.reads.get(), moves.len());
+}

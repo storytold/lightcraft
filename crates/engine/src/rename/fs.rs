@@ -364,13 +364,19 @@ impl<'a> ListedSources<'a> {
     }
 
     /// A file left `p`: its `.xmp` name leaves its folder's spellings. When the folder has the name only in another
-    /// case, the entry left under an alias (a case-insensitive volume) and which spelling it had isn't known: the
+    /// case, the entry left under an alias and which spelling it had isn't known: with `one_entry` (a respelling,
+    /// where both names were one entry, so the volume folds case) every spelling of the name goes; otherwise the
     /// folder's spellings are dropped, and its names are read from the folder again.
-    fn left(&self, p: &Path) {
+    fn left(&self, p: &Path, one_entry: bool) {
         let Some((dir, name)) = self.listed_name(p) else { return };
         let mut spelled = self.spelled.borrow_mut();
         let Some(names) = spelled.get_mut(&dir) else { return };
-        if !names.remove(name) && names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        if names.remove(name) || !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            return;
+        }
+        if one_entry {
+            names.retain(|n| !n.eq_ignore_ascii_case(name));
+        } else {
             spelled.remove(&dir);
         }
     }
@@ -422,7 +428,7 @@ impl MoveFs for ListedSources<'_> {
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         let moved = self.inner.rename_no_replace(a, b);
         if moved.is_ok() {
-            self.left(a);
+            self.left(a, false);
             self.arrived(b);
         }
         moved
@@ -446,7 +452,7 @@ impl MoveFs for ListedSources<'_> {
             }
         };
         if moved.is_ok() {
-            self.left(a);
+            self.left(a, true);
             self.arrived(b);
         }
         moved
@@ -461,7 +467,7 @@ impl MoveFs for ListedSources<'_> {
     fn remove_file(&self, p: &Path) -> std::io::Result<()> {
         let removed = self.inner.remove_file(p);
         if removed.is_ok() {
-            self.left(p);
+            self.left(p, false);
         }
         removed
     }
