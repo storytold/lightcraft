@@ -88,8 +88,9 @@ count for several.
 
 A linear scan has to carry its encoding. A TIFF or PNG with an embedded matrix and curve ICC profile whose curve is a
 gamma of 1.0 reaches the conversion with its channels as scanned (16-bit values go through the profile's
-per-value table, which is the identity for gamma 1.0). An integer file with no profile is read as sRGB, so its values
-are linearized with the sRGB curve, which a scan that is already linear does not need and which darkens it. A
+per-value table, which is the identity for gamma 1.0). An integer file with no encoding information at all (no ICC profile and, for a PNG, no
+gamma tag) is read as sRGB, so its values are linearized with the sRGB curve, which a scan that is already linear does not
+need and which darkens it. A PNG's gamma tag is honored: `gAMA` of 1.0 without a profile is read as linear. A
 profile the decoder can't use is read as sRGB as well. A floating-point file with no profile is read as linear.
 
 ### Sliders
