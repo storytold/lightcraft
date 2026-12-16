@@ -267,7 +267,7 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
 | `command_run {id, params?}` | Run any command by id |
 | `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the tags) |
-| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`). Use `{"filter":{"missing":"caption"}}` to find blank captions. Other choices are `gps`, `keywords`, `title`, `camera`, `lens`, `creator`, `copyright`, `rating`, `flag` and `label`. |
+| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`) |
 | `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
 | `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
@@ -329,6 +329,16 @@ sequence in a folder, or an AV1 video (no audio). It runs in the background and 
 `cmd_activity_list` shows its progress, `cmd_activity_cancel {id: taskId}` stops it (nothing is left on disk) and
 `cmd_slideshow_exportStatus` gives the result (`pages`, `files`, or `frames` / `samples` / `seconds` for video) or the
 error. With `wait: true` the call blocks and replies with the result.
+
+### Find photos with missing metadata
+
+Pass `{"filter":{"missing":"caption"}}` to `query_photos` to find blank captions.
+Other choices are `gps`, `keywords`, `title`, `camera`, `lens`, `creator`, `copyright`,
+`rating`, `flag` and `label`. You can combine this with other filters.
+
+In Connect mode the app must confirm `missingMetadataApplied: true` on each
+`catalog.query` page that uses this filter or a Missing Value rule. If an older app
+omits the confirmation, the MCP server returns a tool error and withholds the photo IDs.
 
 ### Preview-only raws after an update
 

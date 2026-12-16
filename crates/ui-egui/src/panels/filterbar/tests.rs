@@ -61,6 +61,8 @@ fn pick_from(h: &mut Headless, dropdown: &str, text: &str) {
 #[test]
 fn missing_metadata_picker_combines_with_the_rating_and_clears_just_itself() {
     let mut h = fixture(1400.0);
+    h.app.ui.language = crate::i18n::Locale::En;
+    h.view.ctx.enable_accesskit();
     ask(&mut h, "engine.execute", json!({"command":"library.select","params":{"ids":[101]}}));
     ask(&mut h, "engine.execute", json!({"command":"photo.setMeta","params":{"ids":[101],"caption":"A hill"}}));
     ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":4}}));
@@ -68,6 +70,20 @@ fn missing_metadata_picker_combines_with_the_rating_and_clears_just_itself() {
     assert_eq!(before.len(), 2);
     pick_from(&mut h, "dropdown:filter-missing", "Caption");
     assert_eq!(visible(&mut h), vec![102]);
+    let opener = h.app.widgets.iter().find(|(id, _)| id == "dropdown:filter-missing").unwrap().1;
+    assert!(h.view.painted_shapes().iter().any(|s| matches!(s,
+        egui::Shape::Text(t) if t.galley.job.text == "Missing Caption" && opener.contains(t.pos + t.galley.rect.center().to_vec2())
+    )));
+    let names: Vec<_> = h
+        .view
+        .accesskit
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().filter(|label| label.starts_with("Missing")).map(|label| (n.role(), label)))
+        .collect();
+    assert!(names.iter().any(|(role, name)| *role == egui::accesskit::Role::Button && name.starts_with("Missing Caption")), "{names:?}");
     pick_from(&mut h, "dropdown:filter-missing", "Any photo");
     assert_eq!(visible(&mut h), before);
 }

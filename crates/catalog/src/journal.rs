@@ -74,7 +74,7 @@
 //! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
-//! | 19 | smart albums with missing metadata | `Filter.missing` |
+//! | 19 | smart albums with missing metadata | `Filter.missing` and Missing Value rules in groups |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -1035,8 +1035,8 @@ impl Journal {
             match op {
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } => return true,
                 Op::AddPhoto { photo } if photo.source_relative_wb.is_some() => return true,
-                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| f.missing.is_some()) => return true,
-                Op::SetAlbumRules { rules, .. } if rules.missing.is_some() => return true,
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(crate::Filter::tests_missing_metadata) => return true,
+                Op::SetAlbumRules { rules, .. } if rules.tests_missing_metadata() => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }

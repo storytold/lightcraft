@@ -904,6 +904,34 @@ fn missing_metadata_smart_albums_wait_for_a_current_snapshot() {
     assert_eq!(reopened.album(id).unwrap().smart.as_ref().unwrap().missing.as_deref(), Some("caption"));
 }
 
+#[test]
+fn nested_missing_rules_wait_for_the_upgrade_but_older_rules_still_append() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let grouped = |field: &str, value: &str| -> Box<Filter> {
+        serde_json::from_value(serde_json::json!({"ruleSet":{"rules":[
+            {"group":{"match":"none","rules":[{"field":field, "op":"is", "value":value}]}}
+        ]}}))
+        .unwrap()
+    };
+    let id = c.alloc_album_id();
+    let mut album = Album::new(id, "With caption");
+    album.smart = Some(grouped("missing", "caption"));
+    let before = files.get(LOG);
+    assert!(journal.append(&[Op::AddAlbum { album: album.clone() }]).is_err());
+    assert_eq!(files.get(LOG), before);
+    album.smart = Some(grouped("flag", "pick"));
+    journal.append(&[Op::AddAlbum { album }]).unwrap();
+    let before = files.get(LOG);
+    let edit = Op::SetAlbumRules { id, rules: grouped("missing", "caption") };
+    assert!(journal.append(&[Op::Batch { ops: vec![edit] }]).is_err());
+    assert_eq!(files.get(LOG), before);
+}
+
 /// Given an older library whose upgrade can't be written, when it is opened, then it opens as it
 /// was, with no copy of it left lying about: there is nothing to go back from.
 #[test]

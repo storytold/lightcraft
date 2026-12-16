@@ -83,6 +83,7 @@ fn missing_metadata_filter_validates_fields_and_saves_a_live_album() {
     s.execute("library.filter", &json!({"missing":"caption"})).unwrap();
     for (command, params) in [
         ("catalog.query", json!({"filter":{"missing":"captin"}})),
+        ("catalog.query", json!({"filter":{"ruleSet":{"rules":[{"field":"missing","op":"is","value":"captin"}]}}})),
         ("library.filter", json!({"missing":"captin"})),
         ("library.filter", json!({"ruleSet":{"rules":[{"field":"missing","op":"is","value":"captin"}]}})),
     ] {
