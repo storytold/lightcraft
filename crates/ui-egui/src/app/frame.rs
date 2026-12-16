@@ -204,7 +204,9 @@ impl LightcraftApp {
                 ctx.request_repaint_after(std::time::Duration::from_secs(10));
             }
             let waiting = self.session.unsaved_sidecars();
-            if waiting > 0 && self.ui.sidecars_waiting == 0 {
+            let library = self.session.library_generation();
+            let was_waiting = self.ui.sidecars_waiting_in == Some(library);
+            if waiting > 0 && !was_waiting {
                 self.toast_for(
                     ctx,
                     crate::i18n::tr_format!(
@@ -213,10 +215,10 @@ impl LightcraftApp {
                     ),
                     8.0,
                 );
-            } else if waiting == 0 && self.ui.sidecars_waiting > 0 {
+            } else if waiting == 0 && was_waiting {
                 self.toast(ctx, crate::i18n::tr("Wrote the XMP sidecars that were waiting"));
             }
-            self.ui.sidecars_waiting = waiting;
+            self.ui.sidecars_waiting_in = (waiting > 0).then_some(library);
         }
         // Settings → Import: open the import review when a camera or card is connected
         #[cfg(not(target_arch = "wasm32"))]
@@ -356,6 +358,7 @@ impl LightcraftApp {
             crate::find_similar::library_changed(self);
             self.ui.scope_region = Default::default();
             self.renderer.scope_region = Default::default();
+            self.ui.second_follow = crate::state::SecondFollow::Normal;
         }
         self.shown_library = Some(generation);
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {
@@ -499,6 +502,7 @@ impl LightcraftApp {
         self.library_changed(&ctx);
         // (a tool panel opened some other way still remembers the panel it took the place of)
         self.ui.note_right();
+        self.ui.second_hover = None;
         // panels set it again this frame while the pointer rests on a preset or profile
         self.hover_preview = None;
         // (and the mask pin or component row under the pointer: the overlay shows that mask)

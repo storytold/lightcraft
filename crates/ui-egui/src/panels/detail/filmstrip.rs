@@ -52,8 +52,9 @@ pub(super) fn film_label(name: &str) -> String {
 }
 
 /// Draw the horizontal filmstrip in `r`: selectable thumbnail cells with names and format when
-/// film names are on, badges when film badges are on, and stack counts, following the active
-/// photo and scrolling sideways with the wheel. Clicks select: Command toggles and Shift extends
+/// film names are on (else only under the pointer or with the keyboard focus), badges when film
+/// badges are on, and stack counts, following the active photo and scrolling sideways with the
+/// wheel. Clicks select: Command toggles and Shift extends
 /// the range; in Compare they adjust the pair's selection, and a plain click replaces the active
 /// side.
 pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
@@ -117,6 +118,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                 };
                 crate::widgets::announce(&resp, spoken);
                 register(ui, format!("film:{}", id.0), cr);
+                crate::panels::second::thumbnail(app, *id, &resp);
                 // a cell focused from the keyboard highlights its pin too (AGENTS.md rule 21)
                 if resp.hovered() {
                     app.film_hover = Some(id.0);
@@ -136,7 +138,9 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     t.canvas
                 };
                 p.rect_filled(cr, 0.0, crate::theme::label_background(base, label, selected));
-                let names = app.ui.settings.film_names;
+                // contains_pointer, not hovered: the stack badge and failure mark sit on the cell and take its
+                // hover, and the labels must not blink off there
+                let names = app.ui.settings.film_names || resp.contains_pointer() || resp.has_focus();
                 if let Some(ph) = app.session.catalog.photo(*id).filter(|_| names) {
                     let name = ph.file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&ph.file_name);
                     p.text(pos2(cr.left() + 8.0, cr.top() + 10.0), Align2::LEFT_CENTER, film_label(name), t.font(10.0), t.text_dim);
