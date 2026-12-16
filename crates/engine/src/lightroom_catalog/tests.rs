@@ -2963,4 +2963,37 @@ fn a_catalog_photo_keeping_its_own_profile_is_reported() {
     let r = apply(&mut s, data, true).unwrap();
     assert_eq!((r["mapping"]["1"].as_u64(), r["mapping"]["9001"].as_u64()), (Some(other.0), Some(other.0)), "{r}");
     assert_eq!(r["keptOwnProfile"], 1, "one photo kept its own profile: {r}");
+    // the second row names no profile (no XMP, no settings): the photo still kept its own over the first row's. Before,
+    // the second row started over and the import said nothing kept
+    let twin_of = |s: &crate::Session, xmp: String| {
+        let mut data = data_naming(s);
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid, twin.xmp, twin.settings) = (9002, "a-twin-without-a-profile".into(), xmp, String::new());
+        data.photos.push(twin);
+        data
+    };
+    let library = || {
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(restricted());
+        let other = library_photo(&mut s, "/missing/test.ARW", |p| {
+            p.format = "ARW".into();
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+            p.meta.camera = "Testmaker Synthetic X2".into();
+        });
+        (s, other)
+    };
+    let (mut s, other) = library();
+    let data = twin_of(&s, String::new());
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(r["mapping"]["9002"].as_u64(), Some(other.0), "{r}");
+    assert_eq!(r["keptOwnProfile"], 1, "the first row's retention stays: {r}");
+    // the second row gives it another profile, which fits: nothing kept
+    let (mut s, _) = library();
+    let mut vivid = Photo::new(PhotoId(0), lightcraft_catalog::Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lc.vivid".into();
+    vivid.develop = Arc::new(d);
+    let data = twin_of(&s, crate::sidecar::sidecar_packet(&vivid, &s.catalog));
+    let r = apply(&mut s, data, true).unwrap();
+    assert!(r.get("keptOwnProfile").is_none(), "another profile that fits: {r}");
 }

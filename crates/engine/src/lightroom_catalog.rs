@@ -1418,7 +1418,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`. A photo this
         // import's file step made starts from what that step gave it: its default preset or sidecar may have named a
         // profile made for another camera, which the steps below keep unless the catalogue gives it another)
-        let from_file_step = existing_id.is_some_and(|id| files.kept_own_profile_photos.contains(&id.0));
+        // (an earlier row of this import that resolved to the same photo is where this one starts from: what it kept
+        // stays kept unless this row changes the profile)
+        let from_file_step = existing_id
+            .and_then(|id| kept_own_profile.get(&id).copied())
+            .unwrap_or_else(|| existing_id.is_some_and(|id| files.kept_own_profile_photos.contains(&id.0)));
         let mut kept = from_file_step;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
