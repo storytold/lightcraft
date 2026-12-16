@@ -1,4 +1,4 @@
-use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button};
+use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button, text_button_quiet};
 
 use crate::icons::Icon;
 use craft::ui::choice::Checkbox;
@@ -218,7 +218,7 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
 /// Overlay dropdown (with Flip Overlay for Triangle and Spiral) and the Upright dropdown, where
 /// Guided starts drawing guides on the photo and any other mode stops it.
 pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    use crate::widgets::button::{Button, Size};
+    use crate::widgets::button::Size;
 
     let d = app.session.develop_of(id).unwrap_or_default();
     header(ui, "Crop");
@@ -280,7 +280,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if text_button(ui, "cropSwapAspect", crate::i18n::tr("Swap Aspect (X)"), false).clicked() {
                 let _ = app.run("crop.rotateAspect", json!({}));
             }
-            if Button::new(crate::i18n::tr("Reset")).small().ghost().widget("button:cropReset").show(ui).clicked() {
+            if text_button_quiet(ui, "cropReset", crate::i18n::tr("Reset"), false).clicked() {
                 let _ = app.run("crop.reset", json!({}));
             }
         });
@@ -477,7 +477,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 if text_button(ui, "uprightDraw", crate::i18n::tr("Draw Guides"), drawing).clicked() {
                     app.ui.tool = if drawing { String::new() } else { "guidedUpright".into() };
                 }
-                if !d.geometry.guides.is_empty() && text_button(ui, "uprightClear", crate::i18n::tr("Clear Guides"), false).clicked() {
+                if !d.geometry.guides.is_empty() && text_button_quiet(ui, "uprightClear", crate::i18n::tr("Clear Guides"), false).clicked() {
                     let _ = app.run("geometry.guides", json!({"guides": []}));
                 }
             }
@@ -976,7 +976,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 }
 
 /// Upright that found nothing to correct says why, as a note over the photo.
-fn upright_note(app: &mut LightcraftApp, ctx: &egui::Context, result: Option<&serde_json::Value>) {
+pub(crate) fn upright_note(app: &mut LightcraftApp, ctx: &egui::Context, result: Option<&serde_json::Value>) {
     if let Some(note) = result.and_then(|r| r.get("note")).and_then(serde_json::Value::as_str) {
         app.toast_for(ctx, note.to_string(), 8.0);
     }

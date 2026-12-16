@@ -905,7 +905,9 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         ui.label(egui::RichText::new(crate::i18n::tr("Saved Locations")).strong().color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
-            let b = ui.button("+").on_hover_text(crate::i18n::tr("New saved location: around the selected photos, or at the map's centre"));
+            let b = ui
+                .add(egui::Button::new("+").frame_when_inactive(false))
+                .on_hover_text(crate::i18n::tr("New saved location: around the selected photos, or at the map's centre"));
             crate::widgets::register(ui, "map:location:new", b.rect);
             if b.clicked() {
                 new_location(app, ui.ctx(), m, *center);
