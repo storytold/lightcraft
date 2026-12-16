@@ -26,6 +26,14 @@ const FIELDS: &[(&str, usize)] = &[
     ("STAGE", 1),
     ("STAGE_OFF", 1),
     ("STAGE_REFINE", 1),
+    ("MSTAGE", 1),
+    ("MSTAGE_OFF", 1),
+    ("MGRADE", 1),
+    ("MGRADE_OFF", 1),
+    ("RGB_TONE", 1),
+    ("HS_RANGE", 1),
+    ("HS_RANGE_LO", 1),
+    ("HS_RANGE_HI", 1),
     ("STAGE_WHITES", 1),
     ("GAIN", 1),
     ("EV", 1),
@@ -110,6 +118,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("PROOF_DISP_WARN", 1),
     // first row of a band dispatch (the kernel runs over rows Y0.., see `render`)
     ("Y0", 1),
+    ("GRID_GROUPS", 1),
+    ("GRID_DONE", 1),
     // process V4's calibrated Contrast, Blacks (`FinishParams::light`): the number of active
     // operators (0 = none), each one's mode (`light_v3::Mode::code`) and mix weight, and the offset
     // of their tables in `aux` (LIGHT_N entries each, in order)
@@ -290,7 +300,7 @@ fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
 ///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
-pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Present, deep: bool) -> (Vec<u32>, Vec<f32>) {
+pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Present, deep: bool, grid_groups: u32) -> (Vec<u32>, Vec<f32>) {
     let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
         Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
         None => (fp.tone.lut(), fp.tone.chroma_lut()),
@@ -317,6 +327,24 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
             return (Vec::new(), aux);
         }
         aux.extend_from_slice(&l.v);
+    }
+    // process V18's mixer stage: its 9 chroma and 3 lightness keys, then its table
+    let mstage_off = aux.len();
+    if let Some(cs) = &fp.mixer_stage {
+        aux.extend(cs.chroma.iter().flatten());
+        aux.extend_from_slice(&cs.light);
+        aux.extend_from_slice(&cs.table[..]);
+    }
+    // process V18's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
+    let mgrade_off = aux.len();
+    let mgrade = fp.ops.measured_grading.as_ref();
+    if let Some(g) = mgrade {
+        aux.extend_from_slice(&g.lum);
+        for w in &g.wheels {
+            aux.extend_from_slice(&w.tint);
+            aux.extend(w.damping.iter().flatten());
+            aux.extend_from_slice(&w.profile);
+        }
     }
     let mask_off = aux.len();
     for m in masks {
@@ -357,6 +385,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.fs("LIGHT_W", &light.iter().map(|op| op.weight).collect::<Vec<f32>>());
     p.f("PEAK", fp.peak);
     p.b("DEEP", deep);
+    p.u("GRID_GROUPS", grid_groups);
     p.u("W", fp.w as u32);
     p.u("H", fp.h as u32);
     p.u("NMASK", masks.len() as u32);
@@ -367,6 +396,15 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.b("STAGE", fp.curve_stage.is_some());
     p.u("STAGE_OFF", stage_off as u32);
     p.f("STAGE_REFINE", fp.curve_stage.as_ref().map_or(1.0, |c| c.refine));
+    p.b("MSTAGE", fp.mixer_stage.is_some());
+    p.u("MSTAGE_OFF", mstage_off as u32);
+    // 0: off, else 1 + the number of wheels with a tint
+    p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
+    p.u("MGRADE_OFF", mgrade_off as u32);
+    p.b("RGB_TONE", fp.rgb_tone);
+    p.b("HS_RANGE", fp.hs_range.is_some());
+    p.f("HS_RANGE_LO", fp.hs_range.map_or(0.0, |r| r.lo));
+    p.f("HS_RANGE_HI", fp.hs_range.map_or(0.0, |r| r.hi));
     p.b("STAGE_WHITES", fp.curve_stage.as_ref().is_some_and(|c| c.whites.is_some()));
     p.f("REFINE_SAT", fp.refine_sat);
     p.f("GAIN", fp.gain);

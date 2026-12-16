@@ -8,10 +8,23 @@ fn picker_alive(tool: &str) -> bool {
     matches!(tool, "wbPicker" | "mixerPicker")
 }
 
-fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) {
+/// Whether the workspace is locked: its panels cannot be closed.
+fn workspace_locked(app: &LightcraftApp) -> bool {
+    app.ui.docking.as_ref().is_some_and(|workspace| workspace.locked)
+}
+
+/// What a command that would close a panel answers in a locked workspace.
+fn locked_close_error() -> String {
+    crate::i18n::tr("Unlock the workspace to close panels").into()
+}
+
+fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) -> Result<Value, String> {
     // toggled off: back to exactly what the right column showed before (in the same frame: no flash, no jump),
     // closed when it was closed (note 21)
     let exposed = crate::docking::exposed(app, crate::docking::Panel::Tools);
+    if app.ui.refuses_panel_toggle(p, exposed) {
+        return Err(locked_close_error());
+    }
     let tool_before = app.ui.tool.clone();
     let on = app.ui.toggle_panel(p, exposed);
     // toggled off: the panel put back brings its own tool back (Masking's Brush, Remove's Heal or Clone)
@@ -29,6 +42,7 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
     }
     app.ui.note_right();
     app.end_drag();
+    Ok(Value::Null)
 }
 
 /// What a command that needs a file (or folder) dialog says on a host that has none, such as the
@@ -419,6 +433,17 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     // the app's own context: a toast's time comes from its clock (a fresh context's clock is at 0,
     // and a toast set by it was long over by the app's clock: it never showed)
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    if matches!(
+        id,
+        "develop.focusNextControl"
+            | "develop.focusPreviousControl"
+            | "develop.nudgeFocused"
+            | "develop.decreaseFocused"
+            | "develop.increaseFocusedLarge"
+            | "develop.decreaseFocusedLarge"
+    ) {
+        return Some(crate::panels::edit::slider_command(app, &ctx, id, p));
+    }
     const PARTS: [fn(&mut LightcraftApp, &egui::Context, &str, &Value) -> Option<Result<Value, String>>; 12] = [
         ui_commands_1,
         ui_commands_2,
@@ -511,10 +536,7 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 }
             }
         }
-        "view.secondWindow" => {
-            app.ui.second_window = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.second_window);
-            Ok(json!({"show": app.ui.second_window}))
-        }
+        "view.secondWindow" => bool_param(id, p, "show").and_then(|show| crate::panels::second::configure(app, p, show)),
         "view.photoCounts" => {
             app.ui.show_counts = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_counts);
             Ok(json!({"show": app.ui.show_counts}))
@@ -803,6 +825,14 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"reference": id}))
         }
         "compare.swap" => crate::panels::compare::swap(app),
+        "compare.topBottom" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.compare_top_bottom);
+            if app.ui.compare_top_bottom != on {
+                app.ui.compare_top_bottom = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Compare Top and Bottom" } else { "Compare Side by Side" }));
+            }
+            json!({"on": on})
+        }),
         "compare.set" => {
             let Some(id) = p.get("id").and_then(Value::as_u64) else { return Some(Err("compare.set needs `id`".into())) };
             crate::panels::compare::set_photo(app, lightcraft_catalog::PhotoId(id), p.get("side").and_then(Value::as_str))
@@ -977,6 +1007,9 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(json!({"show": app.ui.frame_rate}))
         }
         "view.leftPanel" => {
+            if app.ui.left_panel && workspace_locked(app) {
+                return Some(Err(locked_close_error()));
+            }
             app.ui.left_panel = !app.ui.left_panel;
             Ok(Value::Null)
         }
@@ -984,6 +1017,9 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             // Classic's F8: hide the right panel, and bring back the same one next time (Edit when
             // none was hidden). Hiding a tool ends it, as closing its panel does.
             if app.ui.right != RightPanel::None && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+                if workspace_locked(app) {
+                    return Some(Err(locked_close_error()));
+                }
                 hide_right_panel(app);
             } else if app.ui.right == RightPanel::None {
                 show_right_panel(app, true);
@@ -1007,6 +1043,10 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             let u = &app.ui;
             let hide = forced.unwrap_or(!(u.all_panels_hidden() || u.no_panel_shown() && u.hidden_panels.is_none()));
             if hide {
+                // a locked workspace keeps its panels: nothing is hidden, not even the filmstrip
+                if workspace_locked(app) && (app.ui.left_panel || app.ui.presets || app.ui.right != RightPanel::None) {
+                    return Some(Err(locked_close_error()));
+                }
                 if !app.ui.no_panel_shown() {
                     let u = &mut app.ui;
                     u.hidden_panels =
@@ -1166,6 +1206,14 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.show_clipping = !app.ui.show_clipping;
             Ok(Value::Null)
         }
+        "view.compositionGrid" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.composition_grid);
+            if on != app.ui.composition_grid {
+                app.ui.composition_grid = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Composition Grid On" } else { "Composition Grid Off" }));
+            }
+            json!({"on": on})
+        }),
         "view.visualizeHdr" => {
             // {on?}; no params toggles. Shown on photos edited in HDR (see `develop.hdr`).
             app.ui.hdr_visualize = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.hdr_visualize);
@@ -1378,6 +1426,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
             json!({"soloSections": app.ui.single_panel})
         }),
+        "view.syncMode" => crate::sync::set_mode(app, p),
         "view.filterBar" => {
             app.ui.filter_bar = !app.ui.filter_bar;
             if app.ui.filter_bar && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
@@ -1385,10 +1434,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             Ok(json!({"filterBar": app.ui.filter_bar}))
         }
-        "panel.edit" => {
-            panel(app, ctx, RightPanel::Edit, "Edit");
-            Ok(Value::Null)
-        }
+        "panel.edit" => panel(app, ctx, RightPanel::Edit, "Edit"),
         "panel.profiles" => {
             // toggles between the profile browser and the Edit panel it belongs to
             app.ui.right = if app.ui.right == RightPanel::Profiles && crate::docking::exposed(app, crate::docking::Panel::Tools) {
@@ -1401,27 +1447,17 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             Ok(json!({"open": app.ui.right == RightPanel::Profiles}))
         }
-        "panel.crop" => {
-            panel(app, ctx, RightPanel::Crop, "Crop, Rotate, Geometry");
-            Ok(Value::Null)
-        }
+        "panel.crop" => panel(app, ctx, RightPanel::Crop, "Crop, Rotate, Geometry"),
         "panel.remove" => {
-            panel(app, ctx, RightPanel::Remove, "Remove");
-            remove_brush(app);
-            Ok(Value::Null)
+            let shown = panel(app, ctx, RightPanel::Remove, "Remove");
+            if shown.is_ok() {
+                remove_brush(app);
+            }
+            shown
         }
-        "panel.masking" => {
-            panel(app, ctx, RightPanel::Masking, "Masking");
-            Ok(Value::Null)
-        }
-        "panel.redeye" => {
-            panel(app, ctx, RightPanel::RedEye, "Red Eye");
-            Ok(Value::Null)
-        }
-        "panel.negative" => {
-            panel(app, ctx, RightPanel::Negative, "Convert Negative");
-            Ok(Value::Null)
-        }
+        "panel.masking" => panel(app, ctx, RightPanel::Masking, "Masking"),
+        "panel.redeye" => panel(app, ctx, RightPanel::RedEye, "Red Eye"),
+        "panel.negative" => panel(app, ctx, RightPanel::Negative, "Convert Negative"),
         "photo.convertNegative" => {
             let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
             // (a targeted-adjustment drag in progress is finished first: its release would never be
@@ -1434,8 +1470,13 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             // measurement yet (a pasted or old conversion)
             let ready =
                 app.session.develop_of(id).is_some_and(|d| d.negative.enabled && d.section_enabled("negative") && d.negative.measured.is_some());
-            if !ready && let Err(e) = app.run("develop.negative", json!({})) {
-                return Some(Err(e));
+            // (a scan that can't be measured is converted without a measurement: the reason goes on to the result)
+            let mut not_measured = None;
+            if !ready {
+                match app.run("develop.negative", json!({})) {
+                    Ok(v) => not_measured = v.get("notMeasured").cloned(),
+                    Err(e) => return Some(Err(e)),
+                }
             }
             app.ui.right = RightPanel::Negative;
             app.ui.view = ViewMode::Detail;
@@ -1447,34 +1488,33 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
             }
-            Ok(json!({"converted": true}))
+            let mut out = json!({"converted": true});
+            if let Some(why) = not_measured {
+                out["notMeasured"] = why;
+            }
+            Ok(out)
         }
-        "panel.info" => {
-            panel(app, ctx, RightPanel::Info, "Info");
-            Ok(Value::Null)
-        }
-        "panel.keywords" => {
-            panel(app, ctx, RightPanel::Keywords, "Keywords");
-            Ok(Value::Null)
-        }
+        "panel.info" => panel(app, ctx, RightPanel::Info, "Info"),
+        "panel.keywords" => panel(app, ctx, RightPanel::Keywords, "Keywords"),
         "panel.addKeywords" => {
             // opens Keywording when it is folded shut; the panel stays open when pressed again
-            if app.ui.right != RightPanel::Keywords {
-                panel(app, ctx, RightPanel::Keywords, "Keywords");
+            if app.ui.right != RightPanel::Keywords
+                && let Err(e) = panel(app, ctx, RightPanel::Keywords, "Keywords")
+            {
+                return Some(Err(e));
             }
             app.ui.folded_sections.retain(|s| s != "keywording");
             app.ui.focus_keywords = Some(ctx.cumulative_pass_nr());
             Ok(Value::Null)
         }
-        "panel.versions" => {
-            panel(app, ctx, RightPanel::Versions, "Versions");
-            Ok(Value::Null)
-        }
+        "panel.versions" => panel(app, ctx, RightPanel::Versions, "Versions"),
         "panel.editKeywords" => {
             // the Keywords panel with its Keyword List open; the keyword picked there opens in
             // Edit Keyword Tag (with none picked, no dialog opens)
-            if app.ui.right != RightPanel::Keywords {
-                panel(app, ctx, RightPanel::Keywords, "Keywords");
+            if app.ui.right != RightPanel::Keywords
+                && let Err(e) = panel(app, ctx, RightPanel::Keywords, "Keywords")
+            {
+                return Some(Err(e));
             }
             app.ui.folded_sections.retain(|s| s != "keywordList");
             if let Some(k) = app.ui.keyword_list_selected.clone().filter(|k| app.session.catalog.has_keyword(k)) {
@@ -1482,16 +1522,14 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             }
             Ok(Value::Null)
         }
-        "panel.activity" => {
-            panel(app, ctx, RightPanel::Activity, "History");
-            Ok(Value::Null)
-        }
-        "panel.bursts" => {
-            panel(app, ctx, RightPanel::Bursts, "Bursts");
-            Ok(Value::Null)
-        }
+        "panel.activity" => panel(app, ctx, RightPanel::Activity, "History"),
+        "panel.bursts" => panel(app, ctx, RightPanel::Bursts, "Bursts"),
         "panel.presets" => {
-            app.ui.presets = !app.ui.presets || !crate::docking::exposed(app, crate::docking::Panel::Presets);
+            let closing = app.ui.presets && crate::docking::exposed(app, crate::docking::Panel::Presets);
+            if closing && workspace_locked(app) {
+                return Some(Err(locked_close_error()));
+            }
+            app.ui.presets = !closing;
             if app.ui.presets && app.ui.view != ViewMode::Detail {
                 app.ui.view = ViewMode::Detail;
             }
@@ -1501,6 +1539,10 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             // Return commits a tool panel (crop, remove, red eye, masking): back to the panel before it
             use RightPanel::*;
             if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking | Negative) {
+                // (nothing to go back to would close the Tools panel, which a locked workspace keeps)
+                if app.ui.refuses_panel_toggle(app.ui.right, true) {
+                    return Some(Err(locked_close_error()));
+                }
                 if app.ui.right == Crop {
                     app.apply_crop_preview();
                 }
@@ -1513,6 +1555,9 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.colorMixer" => color_mixer_layout(app, p),
         "panel.close" => {
+            if (app.ui.right != RightPanel::None || app.ui.presets) && workspace_locked(app) {
+                return Some(Err(locked_close_error()));
+            }
             crate::panels::negative::put_selector_away(app);
             app.ui.right = RightPanel::None;
             app.ui.presets = false;
@@ -2271,7 +2316,7 @@ fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Val
         app.ui.tool.clear();
     } else if app.ui.right == RightPanel::Crop && app.ui.view == ViewMode::Detail {
         // Esc leaves the crop tool (the crop stays), as C does; the next Esc goes back
-        panel(app, ctx, RightPanel::Crop, "Crop, Rotate, Geometry");
+        panel(app, ctx, RightPanel::Crop, "Crop, Rotate, Geometry")?;
     } else if app.ui.view == ViewMode::People && app.ui.person_page.is_some() {
         app.ui.person_page = None;
     } else if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey | ViewMode::Reference) {
