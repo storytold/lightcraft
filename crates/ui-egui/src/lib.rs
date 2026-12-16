@@ -18,6 +18,7 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod brush_live;
+pub mod camera_import;
 pub mod canvas_keys;
 pub mod channel;
 mod command_error;
@@ -374,6 +375,8 @@ pub struct LightcraftApp {
     pub(crate) scans_stopping: import::StoppingScans,
     /// Files that waited for a library and wait for the running import or Synchronize Folder too.
     pub waiting_import: panels::library_problem::WaitingImport,
+    /// A camera being read for File → Import from Device (`camera_import`).
+    pub camera: Option<camera_import::CameraTask>,
     /// The folders the scan of the review on screen listed, for the import that review starts (and no other).
     pub review_listed: Option<lightcraft_engine::import::ListedFolders>,
     /// A Synchronize Folder scan in progress (feeds its dialog).

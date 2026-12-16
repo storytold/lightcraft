@@ -66,7 +66,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 LightCraft is a clean-room, open-source, pure-Rust photo library and non-destructive raw developer, native on macOS, Windows and Linux, and on the web through WASM. Sibling projects: pdfcraft, photocraft, vectorcraft, filmcraft.
 
 ### Layout
-L0 `geom`, `color`, `raster`, `fetch`, `sysmem`, `wincolor` -> L1 `raw`, `codecs`, `meta`, `develop`, `denoise-core`, `denoise`, `film`, `inpaint`, `faces`, `geocode`, `slideshow`, `scenes` (demo photos) -> L2 `pipeline`, `lensdb` -> L3 `catalog`, `gpu`, `preview`, `merge`, `segment` -> L4 `engine` -> L5 `ui-egui`, `mcp` -> apps `lightcraft` (desktop), `lightcraft-cli` (render, commands, MCP) and `lightcraft-web`. `testkit` holds test helpers, `xtask` holds the tooling. Nothing below L5 depends on egui, eframe, winit or rfd. Commands live in `crates/engine`; UI-only commands in `crates/ui-egui/src/menus.rs`. Export goes through `lightcraft_engine::export`. Text boxes use `TextField` (`crates/ui-egui/src/widgets/text_field.rs`).
+L0 `geom`, `color`, `raster`, `fetch`, `sysmem`, `wincolor`, `cameras` -> L1 `raw`, `codecs`, `meta`, `develop`, `denoise-core`, `denoise`, `film`, `inpaint`, `faces`, `geocode`, `slideshow`, `scenes` (demo photos) -> L2 `pipeline`, `lensdb` -> L3 `catalog`, `gpu`, `preview`, `merge`, `segment` -> L4 `engine` -> L5 `ui-egui`, `mcp` -> apps `lightcraft` (desktop), `lightcraft-cli` (render, commands, MCP) and `lightcraft-web`. `testkit` holds test helpers, `xtask` holds the tooling. Nothing below L5 depends on egui, eframe, winit or rfd. Commands live in `crates/engine`; UI-only commands in `crates/ui-egui/src/menus.rs`. Export goes through `lightcraft_engine::export`. Text boxes use `TextField` (`crates/ui-egui/src/widgets/text_field.rs`).
 
 ### Checks
 - `cargo xtask ci --quick` runs fmt, clippy and the tests of the packages your branch changed, plus layers, assets, parity and the wasm check when they apply. `cargo xtask ci` is the full run; `cargo xtask layers`, `assets`, `parity`, `roots` and `wasm` run one check.
@@ -76,7 +76,7 @@ L0 `geom`, `color`, `raster`, `fetch`, `sysmem`, `wincolor` -> L1 `raw`, `codecs
 - `cargo xtask roots` checks the `#![deny(clippy::unwrap_used, ...)]` and `#![forbid(unsafe_code)]` crate-root attributes; crates use `[lints] workspace = true`.
 
 ### Paths and conventions
-- `unsafe` is allowed only in `crates/sysmem` and `crates/wincolor`.
+- `unsafe` is allowed only in `crates/sysmem`, `crates/wincolor` and `crates/cameras` (the PTP/MTP camera drivers: Windows Portable Devices COM, macOS ImageCaptureCore).
 - Attribution file: `assets/ATTRIBUTION.md`; `cargo xtask assets` checks it. Brand files in `docs/brand/` are trademarks under `docs/brand/LICENSE-brand.txt`.
 - Fonts come from storytold/craft-fonts through `CRAFT_FONTS_DIR`; Inter in `assets/fonts/` is the one font kept here. Releases set `CRAFT_FONTS_REQUIRED=1`.
 - Test corpora: `cargo xtask corpus --download` into the gitignored `corpus/`; shared PSDs are in storytold/photocraft-corpus.
