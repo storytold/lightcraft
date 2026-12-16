@@ -1086,7 +1086,7 @@ fn find_missing_undo_restores_a_content_claim_before_a_name_only_relink() {
     let revision = s.catalog.revision;
     let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
     assert_eq!(result["found"], json!([]), "the stale name match took A's file: {result}");
-    assert_eq!(result["missing"], 1);
+    assert_eq!((result["missing"].as_u64(), result["stale"].as_u64()), (Some(0), Some(1)), "found, but out of date: {result}");
     assert_eq!(s.catalog.revision, revision, "a skipped plan does not create an undo step");
     let retry = search(&s);
     assert_eq!(retry.found.len(), 1);
@@ -1135,13 +1135,39 @@ fn find_missing_rechecks_only_unverified_matches_after_file_changes() {
     let plan = search(&s);
     s.execute("photo.relink", &json!({"id": b.id.0, "path": b.to})).unwrap();
     let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
-    assert_eq!(r["found"].as_array().unwrap().len(), 1, "{r}");
-    assert_eq!(r["found"][0]["id"], a.id.0, "{r}");
-    assert_eq!(r["missing"], 1, "{r}");
-    assert_eq!(s.catalog.photo(c.id).unwrap().library_file(), Some(c.from.as_str()));
+    // b's change does not touch c: c's name match is still relinked, nothing is stale
+    let ids: std::collections::HashSet<u64> = r["found"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, std::collections::HashSet::from([a.id.0, c.id.0]), "{r}");
+    assert_eq!(r["missing"], 0, "{r}");
+    assert_eq!(r["stale"], 0, "{r}");
+    assert_eq!(s.catalog.photo(c.id).unwrap().library_file(), Some(c.to.as_str()));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(a.id).unwrap().library_file(), Some(a.from.as_str()));
+    assert_eq!(s.catalog.photo(c.id).unwrap().library_file(), Some(c.from.as_str()));
     assert_eq!(s.catalog.photo(b.id).unwrap().library_file(), Some(b.to.as_str()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A name-only match whose photo changed during the search is not relinked, and is reported as stale
+/// (found, but out of date), not as still missing. The other matches are relinked.
+#[test]
+fn find_missing_reports_a_stale_name_match_apart_from_missing() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use lightcraft_catalog::{Op, Source};
+
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-stale");
+    let moved = dir.join("moved");
+    std::fs::remove_file(moved.join("real/c.png")).unwrap();
+    let plan = plan_find_missing(&find_candidates(&s), &moved.to_string_lossy()).unwrap();
+    let c = plan.found.iter().find(|f| f.from.ends_with("c.png")).unwrap();
+    assert!(!c.verified);
+    let file_name = s.catalog.photo(c.id).unwrap().file_name.clone();
+    s.commit("Touch", Op::SetFile { id: c.id, file_name, source: Source::File { path: c.from.clone() } }).unwrap();
+    let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(r["found"].as_array().unwrap().len(), plan.found.len() - 1, "{r}");
+    assert_eq!(r["stale"], 1, "{r}");
+    assert_eq!(r["missing"], plan.missing, "a stale match is not counted as missing: {r}");
+    assert_eq!(s.catalog.photo(c.id).unwrap().library_file(), Some(c.from.as_str()));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1190,7 +1216,7 @@ fn find_missing_verified_hit_must_still_match_the_recorded_content() {
     s.commit("Reload", op).unwrap();
     let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
     assert_eq!(result["found"].as_array().unwrap().len(), 1, "{result}");
-    assert_eq!(result["missing"], 2);
+    assert_eq!((result["missing"].as_u64(), result["stale"].as_u64()), (Some(1), Some(1)), "{result}");
     assert_eq!(s.catalog.photo(a.id).unwrap().library_file(), Some(a.from.as_str()));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1230,7 +1256,10 @@ fn find_missing_keeps_legacy_lists_and_rejects_damaged_worker_stamps() {
     let hit = &plan.found[0];
     let legacy = json!({"found":[{"id":hit.id.0,"from":hit.from,"to":hit.to,"by":"name"}]});
     let result = s.execute("library.findMissing", &legacy).unwrap();
-    assert_eq!(result, json!({"found":[{"id":hit.id.0,"from":hit.from,"to":hit.to,"by":"name","verified":false}],"missing":0,"ambiguous":[]}));
+    assert_eq!(
+        result,
+        json!({"found":[{"id":hit.id.0,"from":hit.from,"to":hit.to,"by":"name","verified":false}],"missing":0,"stale":0,"ambiguous":[]})
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
