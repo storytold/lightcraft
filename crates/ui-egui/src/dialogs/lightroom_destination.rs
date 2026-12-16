@@ -36,6 +36,16 @@ pub struct FileTypePicker {
     /// The count just ended: the button that started it is gone, so focus goes to what replaced it.
     #[serde(skip)]
     refocus: bool,
+    /// The button that started the count: focus it held may move on, focus anywhere else may not.
+    #[serde(skip)]
+    starter: Option<egui::Id>,
+}
+
+/// Whether the chooser may take keyboard focus: nothing has it, or the button that started the
+/// count did (and is gone). A field the user is typing in keeps it.
+fn focus_is_free(ui: &egui::Ui, starter: Option<egui::Id>) -> bool {
+    let focused = ui.memory(|m| m.focused());
+    focused.is_none() || focused == starter
 }
 
 impl FileTypePicker {
@@ -72,13 +82,14 @@ impl FileTypePicker {
         if self.counts.is_empty() {
             let choose = Button::new(tr("Choose File Types…").to_owned()).id_salt("lightroomFileTypes").show(ui);
             register(ui, "button:lightroomFileTypes", &choose.response);
-            if !measuring(ui) && std::mem::take(&mut self.refocus) {
+            if !measuring(ui) && std::mem::take(&mut self.refocus) && focus_is_free(ui, self.starter) {
                 choose.response.request_focus();
             }
             if !measuring(ui) && choose.clicked() {
                 match crate::lightroom_import::count_file_types(app, path) {
                     Ok(count) => {
                         self.count = count;
+                        self.starter = Some(choose.response.id);
                         self.error = None;
                         self.loading = true;
                     }
@@ -102,7 +113,7 @@ impl FileTypePicker {
         }
         let Some(selected) = &mut self.selected else { return };
         crate::widgets::announce_live(&ui.label(tr("File types to import (originals)")));
-        let mut refocus = !measuring(ui) && std::mem::take(&mut self.refocus);
+        let mut refocus = !measuring(ui) && std::mem::take(&mut self.refocus) && focus_is_free(ui, self.starter);
         egui::ScrollArea::vertical().id_salt("lightroomTypes").max_height(ui.spacing().interact_size.y * 5.0).show(ui, |ui| {
             for (ext, count) in &self.counts {
                 let mut include = selected.contains(ext);
@@ -279,8 +290,8 @@ pub fn import(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Valu
 
 /// Make the new library (`app.newLibrary {path: location, name}`: its rules, its errors), open it
 /// and import the catalog there. The catalog is checked first (that it is there and, with
-/// `fileTypes`, that some original matches), so a mistyped path or a filter that matches nothing
-/// doesn't leave an empty library behind.
+/// `fileTypes`, that some original matches: read on a worker, the library follows when it does), so a
+/// mistyped path or a filter that matches nothing doesn't leave an empty library behind.
 fn into_new_library(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Value, String> {
     busy(app)?;
     if !Path::new(path).is_file() {
@@ -294,12 +305,17 @@ fn into_new_library(app: &mut LightcraftApp, path: &str, req: &Request) -> Resul
     if !location.is_absolute() {
         return Err(format!("file.importLightroom: {}: the location must be a full folder path", location.display()));
     }
-    // a filter that matches no original would fail the import after the library exists: refuse it first
-    if let Some(types) = &req.file_types {
-        let temp = lightcraft_engine::lightroom_catalog::backup_temp_root(&app.session);
-        lightcraft_engine::lightroom_catalog::ensure_types_match(Path::new(path), temp.as_deref(), types)?;
-    }
     let name = req.name.clone().unwrap_or_else(|| default_name(Path::new(path), Some(&location)));
+    if req.file_types.is_some() {
+        // a filter that matches no original would fail the import after the library exists: count the
+        // catalog's types on a worker first, and make the library only when something matches
+        return crate::lightroom_import::check_types_then_new_library(app, path, req, &location, &name);
+    }
+    create_and_import(app, path, req, &location, &name)
+}
+
+/// Make the library `name` in `location`, open it and start the import there.
+pub(crate) fn create_and_import(app: &mut LightcraftApp, path: &str, req: &Request, location: &Path, name: &str) -> Result<Value, String> {
     let library = app.run("app.newLibrary", json!({"path": location.to_string_lossy(), "name": name}))?;
     let mut started = app.run("library.importLightroom", req.import_params(path))?;
     if let Some(o) = started.as_object_mut() {

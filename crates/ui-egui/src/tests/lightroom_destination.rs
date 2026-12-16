@@ -219,6 +219,22 @@ fn failed_file_type_inspection_leaves_the_library_and_destination_untouched() {
     assert!(!f.root.join("Travel").exists());
 }
 
+/// A new library for a filtered import waits for the catalog's type counts, read on a worker: the
+/// command returns at once, and a catalog that cannot be counted makes no library.
+#[test]
+fn a_filtered_import_into_a_new_library_checks_the_catalog_in_the_background_first() {
+    let f = Fixture::new("types-new-check");
+    let mut h = f.app(false);
+    let r = h.app.run("file.importLightroom", json!({"path": f.lrcat(), "into": "new", "name": "Travel", "fileTypes": ["arw"]})).unwrap();
+    assert_eq!(r["checking"], "fileTypes", "{r}");
+    assert!(r.get("library").is_none(), "no library is made before the check ends: {r}");
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+    let report = import_ends(&mut h, &f.lrcat);
+    assert!(report["error"].is_string(), "{report}");
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+    assert!(!f.root.join("Travel").exists());
+}
+
 #[test]
 fn a_connected_catalog_command_keeps_its_filter_when_the_destination_window_opens() {
     let f = Fixture::new("types-connected");

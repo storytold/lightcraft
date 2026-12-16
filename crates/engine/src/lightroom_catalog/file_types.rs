@@ -3,7 +3,6 @@ use super::{CatalogImport, CatalogPhoto, number};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// File extensions selected for this import. Omission imports all supported files.
 pub type FileTypes = BTreeSet<String>;
@@ -34,14 +33,6 @@ pub fn parse_file_types(params: &Value) -> Result<Option<FileTypes>, String> {
         return Err("select at least one file type".into());
     }
     Ok(Some(types))
-}
-
-/// Read the catalog and refuse a filter that no original matches, so a caller can say so before it
-/// creates anything for the import. Only the catalog's own rows are read, never the originals.
-pub fn ensure_types_match(path: &Path, temp_root: Option<&Path>, types: &FileTypes) -> Result<(), String> {
-    let (cancel, total, done) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
-    let data = super::read_source(path, temp_root, &cancel, &total, &done)?;
-    data.selected_masters(types).map(|_| ())
 }
 
 fn extension(photo: &CatalogPhoto) -> String {

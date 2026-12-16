@@ -36,11 +36,22 @@ enum Phase {
 /// A count belongs to one chooser, even if another task finishes before it paints again.
 pub(crate) type FileTypeCount = Arc<std::sync::OnceLock<Value>>;
 
+/// A filtered import into a new library, waiting for the catalog's type counts: the library is made
+/// only when some original matches the filter.
+struct NewLibraryImport {
+    req: crate::lightroom_destination::Request,
+    location: PathBuf,
+    name: String,
+    generation: u64,
+}
+
 /// A Lightroom task in flight.  The receiver is polled from the egui owner thread; the activity stack shows it.
 pub struct LightroomTask {
     kind: Kind,
     /// The chooser that asked; once it is dropped (its window closed) nobody wants the count.
     count: Option<std::sync::Weak<std::sync::OnceLock<Value>>>,
+    /// Set on a type count that decides whether a new library is made for a filtered import.
+    new_library: Option<Box<NewLibraryImport>>,
     path: PathBuf,
     cancel: Arc<AtomicBool>,
     progress: LightroomProgress,
@@ -65,7 +76,7 @@ impl LightroomTask {
             Kind::Import => "Importing Lightroom catalog",
         };
         let guard = s.activity.start("lightroom", label, Cancel::Flag(cancel.clone()));
-        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard, count: None };
+        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard, count: None, new_library: None };
         task.refresh();
         task
     }
@@ -320,9 +331,8 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
         show_result(app);
     }
     let imported = matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) && value.get("error").is_none();
-    store_result(app, task, value);
-    app.lightroom = None;
-    app.toast_for(ctx, message, 6.0);
+    // a count that only decides whether a new library is made goes on to the import when an original matches
+    settle(app, ctx, task, value, message);
     // several catalogs chosen: the next one merges into the library this one went into; a cancelled or failed
     // import, or another library open by now, ends the batch. Only the end of the import the batch follows moves it.
     let batch = if matches!(kind, Kind::Import) { app.lightroom_queue.take_if(|b| std::path::Path::new(&b.after) == task.path) } else { None };
@@ -336,6 +346,77 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
             }
         }
     }
+}
+
+/// Whether the counted originals (`fileTypes` of a types-only inspection) hold one of the wanted types.
+fn some_original_matches(counts: &Value, req: &crate::lightroom_destination::Request) -> bool {
+    match (counts.get("fileTypes").and_then(Value::as_object), &req.file_types) {
+        (Some(counts), Some(types)) => types.iter().any(|ext| counts.contains_key(ext)),
+        _ => true,
+    }
+}
+
+/// Free the catalog slot and report the result. A type count that decides whether a new library is
+/// made reports nothing when it finds a match: the library and its import follow.
+fn settle(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value, mut message: String) {
+    let proceed = new_library_next(task, &mut value, &mut message);
+    if proceed.is_none() {
+        store_result(app, task, value);
+    }
+    app.lightroom = None;
+    if proceed.is_none() {
+        app.toast_for(ctx, message, 6.0);
+    }
+    if let Some(next) = proceed {
+        start_new_library(app, ctx, &task.path, next);
+    }
+}
+
+/// The new library a finished type count leads to: `None` when this was no such count, it failed or
+/// was cancelled, or no original matches (then `value` and `message` become that refusal).
+fn new_library_next<'a>(task: &'a LightroomTask, value: &mut Value, message: &mut String) -> Option<&'a NewLibraryImport> {
+    let next = task.new_library.as_deref().filter(|_| value.get("error").is_none() && value.get("cancelled") != Some(&Value::Bool(true)))?;
+    if some_original_matches(value, &next.req) {
+        return Some(next);
+    }
+    let why = "no originals in the catalog match the selected file types";
+    *value = json!({"error": why, "path": task.path});
+    *message = crate::i18n::tr_format!("Lightroom import failed: {e}{warning}", e = why, warning = "");
+    None
+}
+
+/// Make the library and start the import once the type count has found a match.
+fn start_new_library(app: &mut LightcraftApp, ctx: &egui::Context, catalog: &std::path::Path, next: &NewLibraryImport) {
+    let path = catalog.to_string_lossy().into_owned();
+    let started = if next.generation == app.session.library_generation() {
+        crate::lightroom_destination::create_and_import(app, &path, &next.req, &next.location, &next.name)
+    } else {
+        Err(crate::i18n::tr("Another library was opened: the catalog was not imported").to_owned())
+    };
+    if let Err(e) = started {
+        app.lightroom_last = Some(json!({"error": e, "path": catalog}));
+        app.toast_for(ctx, crate::i18n::tr_format!("{next} was not imported: {e}", next = path, e = e), 6.0);
+    }
+}
+
+/// `into: "new"` with a type filter: count the catalog's types on the worker first, and make the new
+/// library, open it and import only when an original matches (see [`terminal`]). Reading the catalog
+/// can take long, so it must not stall the window; its activity row can stop it.
+pub(crate) fn check_types_then_new_library(
+    app: &mut LightcraftApp,
+    path: &str,
+    req: &crate::lightroom_destination::Request,
+    location: &std::path::Path,
+    name: &str,
+) -> Result<Value, String> {
+    let mut started = app.run("library.inspectLightroom", json!({"path": path, "typesOnly": true}))?;
+    let generation = app.session.library_generation();
+    let task = app.lightroom.as_mut().ok_or_else(|| crate::i18n::tr("The file types could not be read.").to_owned())?;
+    task.new_library = Some(Box::new(NewLibraryImport { req: req.clone(), location: location.to_path_buf(), name: name.to_owned(), generation }));
+    if let Some(o) = started.as_object_mut() {
+        o.insert("checking".into(), json!("fileTypes"));
+    }
+    Ok(started)
 }
 
 /// Catalogs chosen together, waiting for the import of `after` to end: then the first of `rest` is imported into
