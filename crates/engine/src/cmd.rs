@@ -21,6 +21,7 @@ mod export;
 pub(crate) mod face_detect;
 mod face_models;
 mod face_recognize;
+pub mod film_defects;
 pub mod filters;
 mod focus;
 pub mod geocode;
@@ -174,6 +175,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(color::specs());
         v.extend(curves::specs());
         v.extend(masks::specs());
+        v.extend(film_defects::specs());
         v.extend(organize::specs());
         v.extend(keywords::specs());
         v.extend(manage::specs());

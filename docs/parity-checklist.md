@@ -39,7 +39,7 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | F. Edit panel — global adjustments (EDIT) | 42 | 7 | 2 | 1 | 25/28 (89%) | 13/15 (87%) |
 | G. Profiles (PROF) | 7 | 1 | 3 | 0 | 3/4 (75%) | 3/3 (100%) |
 | H. Crop & rotate (CROP) | 10 | 1 | 0 | 1 | 8/8 (100%) | 2/3 (67%) |
-| I. Remove / healing (REM) | 8 | 1 | 2 | 2 | 4/4 (100%) | 2/3 (67%) |
+| I. Remove / healing (REM) | 9 | 1 | 2 | 2 | 4/4 (100%) | 2/3 (67%) |
 | J. Red eye (EYE) | 2 | 0 | 0 | 0 | — | 1/1 (100%) |
 | K. Masking (MASK) | 15 | 5 | 5 | 0 | 7/8 (88%) | 7/7 (100%) |
 | L. Presets (PRE) | 6 | 0 | 1 | 1 | 2/2 (100%) | 2/2 (100%) |
@@ -58,9 +58,9 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | Y. Menus | 88 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 427 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
+| **Total** | 428 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 552 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.8% of 185.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.2%** of 553 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 61.0% of 186.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -284,6 +284,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-REM-PEOPLE | Remove people (generative) | OOS | 🚫 | | |
 | LR-REM-REFLECT | Remove reflections | P2 | ⬜ | | |
 | LR-REM-DUST | Dust detection | P2 | ✅ | `cmd:spot.findDust`, `crates/pipeline/src/dust.rs` | Remove panel ▸ Find Dust Spots: small, soft, round dark spots on smooth areas become heal spots (sensitivity; one undo step); Visualize Spots for checking by eye |
+| LR-REM-FILM | Find dust, hairs and scratches on film scans without infrared (beyond Lightroom) | P2 | ✅ | `cmd:spot.findFilmDefects`, `crates/pipeline/src/film_dust.rs`, `docs/film-defects.md` | A dot for each speck and a stroke along each hair or scratch that is dark in every channel on the unconverted scan, found at the scan's full size (sensitivity 0–100, optional area, at most 400 spots, one undo step, a second run adds nothing). Dark marks only; bright scratches (missing emulsion) are not looked for. Not a Lightroom feature |
 | LR-REM-BLEMISH | Find blemishes on faces (beyond Lightroom) | P2 | ✅ | `cmd:spot.findBlemishes`, `crates/pipeline/src/blemish.rs`, `crates/engine/src/cmd/face_detect.rs` | Remove panel ▸ Find Blemishes: with the YuNet detector installed, small darker-or-redder round spots on each face's skin (eyes, brows, nostrils and mouth cut out around the landmarks) become heal spots (one undo step); faces under 160 px and faces with more than 12 candidates (stubble, freckles) get none, at most 6 per face; sensitivity 0–100. Classical, no learned model beyond the detector; not a Lightroom feature |
 | LR-REM-SYNC | Sync spots | P1 | ✅ | `cmd:develop.copy` (`groups`), `crates/develop/src/presets.rs` | |
 

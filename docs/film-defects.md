@@ -1,0 +1,59 @@
+# Film defects
+
+`spot.findFilmDefects` finds the dust, hairs and scratches on a scan of film that has no infrared pass and
+adds a Heal spot for each: a dot for a speck, brushed strokes along a hair or scratch. Spots are ordinary
+Remove spots (editable, deletable, one undo step per run), healed on the positive after the negative is
+converted. It reads the unconverted scan at its full size, so a 6400 dpi frame (about 54 megapixels) is
+decoded once and not kept in the preview cache.
+
+## What it looks for
+
+A defect is opaque. On the scan it is darker than its surroundings in every channel by the same amount,
+while the image is dye density with its own color. Its edges are sharp and it sits on grain.
+
+1. The log of the three channels is combined with weights from each channel's grain. The largest Hessian
+   eigenvalue of that plane at six scales (1.0, 1.6, 2.6, 4.2, 7 and 11 px) measures how much a dark ridge or
+   blob there is. A 64 px block's median and median absolute deviation normalize it, so the threshold
+   follows the grain. Only ridge centers count (the gradient is small there and the strength is a local
+   maximum across the ridge), so the dark side of an edge is not a candidate.
+2. Ridge pixels are joined by hysteresis. A candidate is a speck (compact), a fiber (thin, curved,
+   up to 30 % of the long edge, no corners, not a closed loop) or a scratch (thin, straight, long).
+3. A candidate is dropped when its flanks are not equally brighter (edges), when its channels do not all
+   darken (colored structure), when its edge is wider than a defect's (the 20 to 80 % rise of its
+   cross profile, in pixels, in proportion to its own width), when the surround farther out is brighter
+   (the halo of a star or a highlight), or when four or more strokes of nearly the same direction lie
+   close by (railings, text). Strokes need 1.5 times the depth of a speck and cleaner flanks. Missing a
+   faint defect is preferred to erasing detail.
+
+Sensitivity is 0 to 100 (default 50, 75 for an area). It sets the seed strength (10.5 to 5.5 grain
+units), the least depth (0.12 to 0.04 in the natural log of the transmittance ratio) and the widest edge
+(4 to 8 px of 20 to 80 % rise). Higher finds fainter defects and never fewer. The values were fitted on
+six frames of one 6400 dpi roll of color negatives (pixels of 4 µm) and checked on five others. The
+edge width limit is in scan pixels, so it is tuned to that resolution.
+
+## The command
+
+`spot.findFilmDefects {sensitivity?, add?, area?}`
+
+- `area`: `{x0, y0, x1, y1}` (or an array of four) in the coordinates spots use (the oriented, uncropped
+  photo, 0 to 1). Only that rectangle is searched.
+- `add: false` only reports.
+- At most 400 spots per run. Findings inside an existing spot are left out, so a second run adds
+  nothing. A stroke longer than 16 radii is cut into several spots.
+- Each spot has its source chosen on the scan, beside the defect and clear of every other finding.
+- Result: `{spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow,
+  soft, parallel, duplicate}, capped}`.
+
+## Limits
+
+- Dark marks only. Bright scratches (missing emulsion) are not looked for.
+- A neutral feature of the scene (a white wire on a negative, a specular highlight, a dark bar next to
+  a sharp edge) is not separated by color. The flank, edge width, halo and parallel-stroke tests leave
+  most of them, not all: in a check of the twelve largest changes on one frame, nine were hairs removed
+  cleanly and three altered scene structure.
+- A spot's smallest size is 0.1 % of the long edge, so a 2 px speck on a 9000 px scan gets a heal of
+  9 px radius.
+- The scan is read at its full size (a 54 megapixel frame takes 2 GB while it runs).
+- At the default sensitivity, about 1 in 4 or 5 findings is not on an infrared-marked defect (some of
+  those are real defects the infrared pass misses), and faint defects (under 10 % transmittance change)
+  are mostly left.

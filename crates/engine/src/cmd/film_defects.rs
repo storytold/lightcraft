@@ -1,0 +1,232 @@
+//! Find Film Defects (`spot.findFilmDefects`): dust, hairs and scratches on a film scan, healed as
+//! ordinary Remove spots. The detector (`lightcraft_pipeline::film_dust`) reads the scan at its full
+//! size before any conversion, so the work is split as the other long jobs are: [`plan`] reads what
+//! the job needs from the session, [`run`] needs no session and can run on a worker thread, and
+//! [`apply`] writes the spots as one undo step.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use lightcraft_develop::{DevelopSettings, Spot, SpotMode};
+use lightcraft_geom::{Orientation, Point};
+use lightcraft_pipeline::SourceInfo;
+use lightcraft_pipeline::film_dust;
+use serde_json::{Value, json};
+
+use super::masks::SPOT_SIZE;
+use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active};
+use crate::media::{SourceLevel, SourceRef};
+use crate::{PhotoId, Result, Session};
+
+/// Most spots one run adds.
+pub const MAX_SPOTS: usize = 400;
+
+/// Feather of the spots a run adds: the defect lies inside the 0.76 of the radius that replaces fully.
+const FEATHER: f64 = 30.0;
+
+/// What a run needs from the session.
+pub struct Plan {
+    pub id: PhotoId,
+    pub settings: Arc<DevelopSettings>,
+    pub source: SourceRef,
+    pub info: SourceInfo,
+    pub sensitivity: f32,
+    /// The marked area, normalized as spots are (oriented, uncropped).
+    pub area: Option<[f64; 4]>,
+    pub add: bool,
+    pub library: u64,
+    pub commits: u64,
+}
+
+/// One spot to add.
+pub struct Planned {
+    pub points: Vec<Point>,
+    pub size: f64,
+    pub source: Option<Point>,
+}
+
+/// What a run found.
+pub struct Detected {
+    pub spots: Vec<Planned>,
+    pub findings: usize,
+    pub skipped: film_dust::Skipped,
+    pub capped: usize,
+    pub duplicates: usize,
+}
+
+fn area_param(p: &Value, c: &str) -> Result<Option<[f64; 4]>> {
+    let Some(a) = p.get("area").filter(|a| !a.is_null()) else { return Ok(None) };
+    let get = |k: &str, i: usize| a.get(k).and_then(Value::as_f64).or_else(|| a.get(i).and_then(Value::as_f64));
+    let v = [get("x0", 0), get("y0", 1), get("x1", 2), get("y1", 3)];
+    let [Some(x0), Some(y0), Some(x1), Some(y1)] = v else { return Err(bad(c, "area must be {x0, y0, x1, y1} (numbers, 0..1)")) };
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        return Err(bad(c, "area must be finite numbers"));
+    }
+    let r = [x0.min(x1).clamp(0.0, 1.0), y0.min(y1).clamp(0.0, 1.0), x0.max(x1).clamp(0.0, 1.0), y0.max(y1).clamp(0.0, 1.0)];
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return Err(bad(c, "area is empty"));
+    }
+    Ok(Some(r))
+}
+
+/// Reads what the job needs for photo `id` (the active one when `None`).
+pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
+    let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?.clone();
+    let area = area_param(p, c)?;
+    let sensitivity = f64_or(p, "sensitivity", if area.is_some() { 75.0 } else { 50.0 });
+    let sensitivity = if sensitivity.is_finite() { sensitivity.clamp(0.0, 100.0) as f32 } else { 50.0 };
+    Ok(Plan {
+        id,
+        settings: s.develop_of(id).unwrap_or_default(),
+        source: s.media.source_ref(&photo, SourceLevel::Full),
+        info: s.source_info(id),
+        sensitivity,
+        area,
+        add: bool_or(p, "add", true),
+        library: s.library_generation(),
+        commits: s.commits(),
+    })
+}
+
+/// The inverse of the orientation `o`.
+fn inverse(o: Orientation) -> Orientation {
+    match o {
+        Orientation::Rotate90 => Orientation::Rotate270,
+        Orientation::Rotate270 => Orientation::Rotate90,
+        o => o,
+    }
+}
+
+/// Finds the defects of the scan the plan names. Needs no session.
+pub fn run(plan: &Plan, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + Sync)) -> std::result::Result<Detected, String> {
+    let loaded = plan.source.load_source()?;
+    let img = &loaded.image;
+    let info = loaded.info_or(plan.info.clone());
+    let o = plan.settings.orientation;
+    let (w, h) = (img.width, img.height);
+    let (ow, oh) = if o.swaps_axes() { (h, w) } else { (w, h) };
+    let (ow, oh) = (ow as f64, oh as f64);
+    // the marked area as a rectangle of the scan (the bounding box of its corners)
+    let area = plan.area.map(|a| {
+        let corners = [(a[0], a[1]), (a[2], a[1]), (a[0], a[3]), (a[2], a[3])]
+            .map(|(x, y)| film_dust::to_oriented(inverse(o), ow as usize, oh as usize, (x * ow, y * oh)));
+        let xs = corners.map(|c| c.0);
+        let ys = corners.map(|c| c.1);
+        [
+            xs.iter().cloned().fold(f64::INFINITY, f64::min),
+            ys.iter().cloned().fold(f64::INFINITY, f64::min),
+            xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+            ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        ]
+    });
+    let options = film_dust::Options { sensitivity: plan.sensitivity, area, max_findings: MAX_SPOTS };
+    let found = film_dust::detect(img, &options, cancel, progress);
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    // scan pixels -> the spots' normalized coordinates: orientation, then the lens and perspective warp
+    let frame = lightcraft_pipeline::geometry::Frame::with_lens(w, h, &plan.settings, false, info.lens.as_ref());
+    let warp = frame.warp.as_ref().filter(|wp| wp.moves_pixels());
+    let norm = |q: (f32, f32)| -> Point {
+        let (x, y) = film_dust::to_oriented(o, w, h, (f64::from(q.0), f64::from(q.1)));
+        let (x, y) = match warp.and_then(|wp| wp.from_source(Point::new(x, y))) {
+            Some(t) => (t.x, t.y),
+            None => (x, y),
+        };
+        Point::new(x / ow, y / oh)
+    };
+    let long = ow.max(oh);
+    // a piece inside an existing spot's footprint is left out, so a second run adds nothing
+    let existing: Vec<(Vec<Point>, f64)> = plan.settings.spots.iter().map(|sp| (sp.points.clone(), sp.size * long)).collect();
+    let duplicates = std::cell::Cell::new(0usize);
+    let keep = |piece: &film_dust::Piece| {
+        let inside = piece
+            .points
+            .iter()
+            .filter(|q| {
+                let n = norm(**q);
+                existing.iter().any(|(pts, r)| pts.iter().any(|e| ((e.x - n.x) * ow).hypot((e.y - n.y) * oh) < *r))
+            })
+            .count();
+        // (a piece that only touches its neighbor's end is new)
+        let covered = inside * 10 >= piece.points.len() * 6;
+        if covered {
+            duplicates.set(duplicates.get() + 1);
+        }
+        !covered
+    };
+    let (pieces, capped) = film_dust::pieces(img, &found.findings, (SPOT_SIZE.0 * long) as f32, (SPOT_SIZE.1 * long) as f32, MAX_SPOTS, &keep);
+    let spots = pieces
+        .iter()
+        .map(|piece| {
+            let points: Vec<Point> = piece.points.iter().map(|q| norm(*q)).collect();
+            let source = piece.offset.map(|d| {
+                let q = piece.points[0];
+                let (a, b) = (norm(q), norm((q.0 + d.0, q.1 + d.1)));
+                Point::new(b.x - a.x, b.y - a.y)
+            });
+            Planned { points, size: f64::from(piece.radius) / long, source }
+        })
+        .collect();
+    Ok(Detected { spots, findings: found.findings.len(), skipped: found.skipped, capped: capped + found.capped, duplicates: duplicates.get() })
+}
+
+/// The report of a run, and the spots it adds when `plan.add`: one undo step.
+pub fn apply(s: &mut Session, plan: &Plan, d: Detected) -> Result<Value> {
+    let c = "spot.findFilmDefects";
+    let out: Vec<Value> = d
+        .spots
+        .iter()
+        .map(|sp| {
+            let first = sp.points.first().copied().unwrap_or(Point::new(0.0, 0.0));
+            let mut v = json!({"x": first.x, "y": first.y, "size": sp.size, "kind": if sp.points.len() > 1 { "stroke" } else { "dot" }});
+            if sp.points.len() > 1 {
+                v["points"] = sp.points.iter().map(|q| json!([q.x, q.y])).collect::<Vec<_>>().into();
+            }
+            v
+        })
+        .collect();
+    let skipped = json!({
+        "weak": d.skipped.weak, "shape": d.skipped.shape, "edge": d.skipped.edge, "colored": d.skipped.colored,
+        "glow": d.skipped.glow, "soft": d.skipped.soft, "parallel": d.skipped.parallel, "duplicate": d.duplicates,
+    });
+    if !plan.add || d.spots.is_empty() {
+        return Ok(json!({"spots": out, "added": 0, "skipped": skipped, "capped": d.capped}));
+    }
+    let mut dd = (*s.develop_of(plan.id).ok_or_else(|| bad(c, "no photo"))?).clone();
+    for sp in &d.spots {
+        let mut spot = Spot {
+            mode: SpotMode::Heal,
+            points: sp.points.clone(),
+            size: sp.size.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
+            feather: FEATHER,
+            opacity: 100.0,
+            source_offset: sp.source,
+        };
+        if spot.source_offset.is_none() {
+            spot.source_offset = super::masks::pick_source(s, plan.id, &dd, &spot, None);
+        }
+        dd.spots.push(spot);
+    }
+    s.set_develop(plan.id, dd, "Find Film Defects")?;
+    Ok(json!({"spots": out, "added": d.spots.len(), "skipped": skipped, "capped": d.capped}))
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![cmd!(
+        "spot.findFilmDefects",
+        "Find Film Defects",
+        [],
+        None,
+        "{sensitivity?: 0..100 (50; 75 with an area), add?: bool (true), area?: {x0, y0, x1, y1} (normalized, as spots; search only there)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, parallel, duplicate}, capped}",
+        has_active,
+        |s, p| {
+            let c = "spot.findFilmDefects";
+            let plan = plan(s, p, c)?;
+            let cancel = AtomicBool::new(false);
+            let found = run(&plan, &cancel, &|_, _| {}).map_err(|e| bad(c, e))?;
+            apply(s, &plan, found)
+        }
+    )]
+}
