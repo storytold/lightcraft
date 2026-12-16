@@ -407,6 +407,19 @@ mod tests {
     }
 
     #[test]
+    fn a_mid_tone_tint_colours_a_monochrome_conversion() {
+        let plain = Negative { preset: "Monochrome".into(), ..advanced() };
+        let at = |n: &Negative| positive_of(n, [0.5; 3]);
+        let grey = at(&plain);
+        assert!(grey[0] == grey[1] && grey[1] == grey[2], "{grey:?}");
+        let tinted = |hue: f64| at(&Negative { mid_hue: hue, mid_amount: 100.0, ..plain.clone() });
+        let (red, green, blue) = (tinted(0.0), tinted(120.0), tinted(240.0));
+        assert!(red[0] > red[1] && red[0] > red[2], "{red:?}");
+        assert!(green[1] > green[0] && green[1] > green[2], "{green:?}");
+        assert!(blue[2] > blue[0] && blue[2] > blue[1], "{blue:?}");
+    }
+
+    #[test]
     fn roll_offs_flatten_the_curve_into_black_and_into_white() {
         let plain = advanced();
         let soft_lows = Negative { shadow_rolloff: 100.0, ..plain.clone() };
