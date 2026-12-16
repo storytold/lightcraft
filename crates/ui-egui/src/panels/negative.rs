@@ -161,7 +161,7 @@ pub fn put_selector_away(app: &mut LightcraftApp) {
 }
 
 /// Film formats Crop to Frame can be told (value for `crop.toFilmFrame`'s `format`, label).
-const FORMATS: [(&str, &str); 9] = [
+pub(crate) const FORMATS: [(&str, &str); 9] = [
     ("auto", "Auto"),
     ("35mm", "35 mm"),
     ("half", "Half frame"),
@@ -174,7 +174,15 @@ const FORMATS: [(&str, &str); 9] = [
 ];
 
 /// The detectors Crop to Frame can use (value for `crop.toFilmFrame`'s `method`, label).
-const METHODS: [(&str, &str); 3] = [("auto", "Auto"), ("holder", "Film holder"), ("picture", "Picture")];
+pub(crate) const METHODS: [(&str, &str); 3] = [("auto", "Auto"), ("holder", "Film holder"), ("picture", "Picture")];
+
+/// The labels of the two Crop to Frame choices.
+pub(crate) const FORMAT_LABEL: &str = "Film format";
+pub(crate) const METHOD_LABEL: &str = "Method";
+
+/// The messages after Crop to Frame, by the method that found the frame.
+pub(crate) const CROPPED_FROM_HOLDER: &str = "Cropped to the frame found from the film holder";
+pub(crate) const CROPPED_FROM_PICTURE: &str = "Cropped to the frame found from the picture";
 
 /// The saved choice `value` when `options` has it, else the first (Auto): a settings file from
 /// another version may hold a name this one does not know.
@@ -185,7 +193,7 @@ fn known<'a>(value: &'a str, options: &[(&'a str, &str)]) -> &'a str {
 /// The Film format and Method choices for Crop to Frame, remembered in the settings.
 fn frame_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    for (key, label, options) in [("negative-frameFormat", "Film format", &FORMATS[..]), ("negative-frameMethod", "Method", &METHODS[..])] {
+    for (key, label, options) in [("negative-frameFormat", FORMAT_LABEL, &FORMATS[..]), ("negative-frameMethod", METHOD_LABEL, &METHODS[..])] {
         let current =
             known(if key == "negative-frameFormat" { &app.ui.settings.film_format } else { &app.ui.settings.frame_method }, options).to_string();
         let items: Vec<(&str, &str, &str)> = options.iter().map(|(v, name)| (*v, *name, *v)).collect();
@@ -210,8 +218,8 @@ fn crop_to_frame_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         match app.run("crop.toFilmFrame", json!({"format": format, "method": method})) {
             Ok(r) => {
                 let text = match r.get("method").and_then(Value::as_str) {
-                    Some("holder") => "Cropped to the frame found from the film holder",
-                    _ => "Cropped to the frame found from the picture",
+                    Some("holder") => CROPPED_FROM_HOLDER,
+                    _ => CROPPED_FROM_PICTURE,
                 };
                 app.toast(ui.ctx(), crate::i18n::tr(text));
             }
