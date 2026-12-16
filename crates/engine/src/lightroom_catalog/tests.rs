@@ -1501,11 +1501,30 @@ fn legacy_brush_keeps_feather_flow_radius_density() {
     let stroke = &partial["masks"][0]["components"][0]["shape"]["strokes"][0];
     assert!(matches!(partial["masks"][0]["components"][0]["shape"]["kind"].as_str(), Some("brush")), "{partial}");
     assert_eq!(stroke["points"], json!([{"x": 0.1, "y": 0.2}, {"x": 0.3, "y": 0.6}]), "{partial}");
-    assert_eq!(
-        (stroke["size"].as_f64(), stroke["feather"].as_f64(), stroke["flow"].as_f64(), stroke["density"].as_f64()),
-        (Some(0.08), Some(20.0), Some(40.0), Some(60.0)),
-        "{partial}"
-    );
+    let near = |v: &serde_json::Value, want: f64| (v.as_f64().unwrap() - want).abs() < 1e-9;
+    assert!(near(&stroke["size"], 0.08) && near(&stroke["flow"], 40.0) && near(&stroke["density"], 60.0), "{partial}");
+    assert!(near(&stroke["feather"], 20.0), "BrushFeather is a feather, stored as hardness 1 - 0.2: {partial}");
+}
+
+#[test]
+fn brush_center_weight_is_hardness_not_feather_on_import() {
+    // #4892: CenterWeight 0 is a fully soft brush (feather 100), 1 a fully hard one (feather 0); a
+    // missing one is a 50 feather. An erase stroke (MaskValue 0) keeps its flow at full density.
+    let brush = |fields: &str| {
+        let s = format!(
+            r#"s = {{ PaintBasedCorrections = {{ {{ What = "Correction", CorrectionAmount = 1, LocalExposure2012 = 0.25,
+            CorrectionMasks = {{ {{ What = "Mask/Paint", Radius = 0.05, {fields} Dabs = {{ "d 0.1 0.2" }} }} }} }} }} }}"#
+        );
+        let (partial, _) = mapped_settings(&s, crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
+        partial["masks"][0]["components"][0]["shape"]["strokes"][0].clone()
+    };
+    let feather = |s: &serde_json::Value| s["feather"].as_f64().unwrap();
+    let soft = brush("CenterWeight = 0, Flow = 0.4, MaskValue = 1,");
+    assert_eq!((feather(&soft), soft["flow"].as_f64(), soft["erase"].as_bool()), (100.0, Some(40.0), Some(false)), "{soft}");
+    assert_eq!(feather(&brush("CenterWeight = 1, MaskValue = 1,")), 0.0);
+    assert_eq!(feather(&brush("MaskValue = 1,")), 50.0);
+    let erase = brush("CenterWeight = 0.5, Flow = 0.7, MaskValue = 0,");
+    assert_eq!((erase["erase"].as_bool(), erase["density"].as_f64(), erase["flow"].as_f64()), (Some(true), Some(100.0), Some(70.0)), "{erase}");
 }
 
 #[test]

@@ -1010,8 +1010,9 @@ fn alias_catalog_inverted(v: &mut lightcraft_meta::XmpValue) {
 }
 
 /// Rename legacy LR4 brush fields to modern `Mask/Paint` names (see [`mapped_settings`]).
-/// Modern names already present win. `BrushFeather` maps to `CenterWeight`, which the mask
-/// reader uses directly as the feather fraction (`crs_masks` multiplies it by 100).
+/// Modern names already present win. `BrushFeather` is a feather fraction, while `CenterWeight`
+/// (which the mask reader turns into the feather) is the brush's hardness, so it is stored as
+/// `1 - feather`; a value that is not a number is dropped, leaving the default feather.
 fn alias_legacy_brush(v: &mut lightcraft_meta::XmpValue) {
     use lightcraft_meta::XmpValue;
     match v {
@@ -1028,7 +1029,13 @@ fn alias_legacy_brush(v: &mut lightcraft_meta::XmpValue) {
                 if let Some(value) = map.remove(legacy)
                     && !map.contains_key(modern)
                 {
-                    map.insert(modern.into(), value);
+                    if legacy == "crs:BrushFeather" {
+                        if let Some(f) = value.text().and_then(crate::crs::parse_num) {
+                            map.insert(modern.into(), XmpValue::Text((1.0 - f).to_string()));
+                        }
+                    } else {
+                        map.insert(modern.into(), value);
+                    }
                 }
             }
             map.values_mut().for_each(alias_legacy_brush);
