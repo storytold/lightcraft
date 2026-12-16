@@ -169,7 +169,10 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
 }
 
 /// Apply the same file-size policy to ordinary JPEGs and complete HDR gain map JPEGs: the file and,
-/// with `o.limit_kb`, the quality it was written at (the highest up to `o.quality` that fits).
+/// with `o.limit_kb`, the quality it was written at: a bisection up to `o.quality` for the highest
+/// that fits. It assumes the size grows with the quality, which holds but for slight dips (a few
+/// bytes, up to about 24 in measurements), so the result can be a little below the true highest. The
+/// quality returned is always that of the file returned.
 fn encode_jpeg_with_limit(o: &ExportOptions, jpeg: impl Fn(u8) -> lightcraft_codecs::Result<Vec<u8>>) -> Result<(Vec<u8>, Option<u8>), String> {
     let Some(kb) = o.limit_kb else { return jpeg(o.quality).map(|b| (b, None)).map_err(|e| e.to_string()) };
     let limit = u64::from(kb) * 1024;

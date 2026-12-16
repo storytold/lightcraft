@@ -551,7 +551,7 @@ mod tests {
         let r = app.run("app.export", json!({"preset": "Album folders", "dir": dir.to_string_lossy(), "background": true})).unwrap();
         assert!(r.get("background").is_none(), "ran here: {r}");
         let warning = r["warning"].as_str().expect("the export says it").to_string();
-        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r));
+        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r), None);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains(crate::i18n::tr(&warning)), "{toast}");
         assert_eq!(written.lock().unwrap().len(), 1);
