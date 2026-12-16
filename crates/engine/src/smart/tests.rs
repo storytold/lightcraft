@@ -613,3 +613,19 @@ fn a_tail_with_too_many_mattes_is_not_trusted() {
     over.extend_from_slice(&new_tail);
     assert!(decode(&over).unwrap().2.is_none(), "a tail with more than the limit of mattes is not trusted");
 }
+
+/// A raw's proxy records the camera's default curve offset (#5064) under a key builds before version 5 don't read: they
+/// take `default_tone` as the photo's own fact and would put every offline raw on the default curve.
+#[test]
+fn the_default_curve_offset_is_stored_where_older_builds_do_not_apply_it() {
+    let ev = Some(-0.1);
+    let info = SourceInfo { raw: true, default_tone: ev, ..Default::default() };
+    let bytes = encode(&Rgb32f::new(8, 8), Some(&info)).unwrap();
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    let t = &bytes[bytes.len() - head["tail"].as_u64().unwrap() as usize..];
+    let n = u32::from_le_bytes(t[..4].try_into().unwrap()) as usize;
+    let facts: serde_json::Value = serde_json::from_slice(&t[4..4 + n]).unwrap();
+    assert!(facts.get("default_tone").is_none_or(serde_json::Value::is_null), "{facts}");
+    assert_eq!(decode(&bytes).unwrap().2.unwrap().default_tone, ev, "this build reads it back");
+}

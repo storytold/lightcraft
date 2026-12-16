@@ -242,6 +242,9 @@ impl MediaCache {
     }
 
     pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
+        // (a smart preview is kept without the default curve offset one read gave it: each read that takes it from here
+        // gets its own, `source_ref_plain`, and the facts read straight from here have none, as without a profile)
+        let img = img.read_with(None);
         let tick = lightcraft_preview::next_tick();
         match level {
             SourceLevel::Thumb => {
@@ -347,13 +350,14 @@ impl MediaCache {
         let lens = chosen_lens(p);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
         // has no camera profile, so a cached proxy source only stands in while the original is offline —
-        // both profiles being none is not a match)
+        // both profiles being none is not a match — with its facts for this read's profile)
+        let read_profile = wanted.as_ref().map(|(_, d)| d.as_ref());
         if cached
             && let Some(a) = self
                 .get_source(p.id, level)
                 .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
         {
-            return SourceRef::Loaded(Box::new(a));
+            return SourceRef::Loaded(Box::new(a.read_with(read_profile)));
         }
         // a thumbnail of a photo whose preview or full source is decoded (the one in the loupe) is cut from it; not
         // with a denoised picture, which the thumbnail would lose, nor from one decoded with another camera profile
@@ -365,7 +369,7 @@ impl MediaCache {
                     .filter(|b| b.fits_outliers(outliers) && b.fits_lens(lens.as_deref()) && self.cached_source_stands_in(b, p, wanted.as_ref()))
             })
         {
-            return SourceRef::Fit { from: Box::new(big), max_edge: level.max_edge() };
+            return SourceRef::Fit { from: Box::new(big.read_with(read_profile)), max_edge: level.max_edge() };
         }
         // Procedural scenes have a nominal size: "full" is that size, not unbounded.
         let max_edge = level.max_edge().min(match (&p.source, level) {
@@ -383,7 +387,7 @@ impl MediaCache {
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
             if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp };
+                return SourceRef::Smart { path: sp, profile: wanted.map(|(_, d)| d) };
             }
             let mut r = self.origin_ref(&p.source, max_edge);
             if let SourceRef::File { fallback, camera_profile, outliers: o, lens: l, .. } = &mut r {
@@ -463,6 +467,7 @@ impl MediaCache {
                         fallback: None,
                         denoise: None,
                         camera_profile: None,
+                        record_default_tone: false,
                         outliers: false,
                         lens: None,
                         reduced: None,
@@ -476,6 +481,7 @@ impl MediaCache {
                 fallback: None,
                 denoise: None,
                 camera_profile: None,
+                record_default_tone: false,
                 outliers: false,
                 lens: None,
                 reduced: None,

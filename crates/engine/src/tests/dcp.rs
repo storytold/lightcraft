@@ -391,6 +391,58 @@ fn smart_previews_are_built_without_the_imported_camera_profile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Process V18 offline (#5064): a smart preview records the camera's offset on the default base curve, and a read
+/// applies it only when made with a camera profile without a tone curve, as a decode of the original does. So with its
+/// original offline a photo keeps the base tone it has online, through a read with another profile and a change of
+/// profile, with the proxy already in memory. Before, offline it fell back to its camera tone with every profile.
+#[test]
+fn an_offline_read_has_the_base_tone_of_its_camera_profile() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    let dir = temp_dir("smart-default-tone");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    let plain_id = DevelopSettings::default().profile.id;
+    let v18 = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    // the base tone of a read of the photo at `level` with camera profile `profile` (none: its own settings)
+    let base_tone_at = |s: &mut Session, profile: Option<&str>, level| {
+        let settings = profile.map(|p| {
+            let mut d = (*s.develop_of(id).unwrap()).clone();
+            d.profile.id = p.into();
+            std::sync::Arc::new(d)
+        });
+        let (_, info) = s.sources_with(&[(id, settings)], level).remove(0).1.unwrap();
+        (lightcraft_pipeline::finish::base_tone(&v18, &info, 1.0), info.default_tone)
+    };
+    let base_tone = |s: &mut Session, profile: Option<&str>| base_tone_at(s, profile, crate::media::SourceLevel::Preview);
+    let (online, ev) = base_tone(&mut s, None);
+    let curve = lightcraft_pipeline::default_tone::curve(ev.expect("online: the profile has no tone curve")).unwrap();
+    assert!((online.apply(0.18) - curve.apply(0.18)).abs() < 0.01, "online: the default curve");
+    let (plain_online, _) = base_tone(&mut s, Some(&plain_id));
+    assert!((plain_online.apply(0.18) - online.apply(0.18)).abs() > 0.01, "online, the built-in profile keeps the camera tone");
+    s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap();
+    std::fs::rename(dir.join("files"), dir.join("files-offline")).unwrap();
+    s.media.forget(id);
+    let same = |got: &lightcraft_pipeline::tone::ToneMap, want: &lightcraft_pipeline::tone::ToneMap, what: &str| {
+        for x in [0.02, 0.18, 0.5, 0.9] {
+            assert!((got.apply(x) - want.apply(x)).abs() < 1e-4, "{what} at {x}: offline {} vs online {}", got.apply(x), want.apply(x));
+        }
+    };
+    // (not known yet to be gone: the read tries the original and falls back to the proxy)
+    s.media.availability.set_probe(std::sync::Arc::new(|_: &str| true));
+    same(&base_tone(&mut s, None).0, &online, "the proxy a read of the missing original falls back to");
+    s.media.availability.set_probe(std::sync::Arc::new(|path: &str| std::path::Path::new(path).exists()));
+    s.media.forget(id);
+    assert_eq!(s.execute("photo.smartPreview", &json!({})).unwrap()["originalOnline"], false);
+    same(&base_tone(&mut s, None).0, &online, "the photo's profile");
+    same(&base_tone_at(&mut s, None, crate::media::SourceLevel::Thumb).0, &online, "a thumbnail cut from the proxy");
+    same(&base_tone(&mut s, Some(&plain_id)).0, &plain_online, "a read with the built-in profile");
+    s.execute("develop.profile", &json!({"id": plain_id})).unwrap();
+    assert_eq!(s.source_info(id).default_tone, None, "the photo's facts don't keep the offset an earlier read had");
+    same(&base_tone(&mut s, None).0, &plain_online, "changed to the built-in profile");
+    s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
+    same(&base_tone(&mut s, None).0, &online, "back to the imported profile");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A read made with settings that change the camera profile isn't served from a smart preview, which keeps the file's
 /// own colour: its pixels aren't what the profile gives. A read with the photo's profile or none still is.
 #[test]
