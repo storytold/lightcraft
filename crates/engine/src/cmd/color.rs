@@ -219,7 +219,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Targeted Adjustment",
             [],
             None,
-            "{target: curve|hue|sat|lum, x, y (normalized image coords), delta (slider units; point curves: output levels 0..255), channel?: parametric|master|red|green|blue (curve)} — adjusts the curve region / colour-mixer bands under the point; returns the changed controls",
+            "{target: curve|hue|sat|lum, x, y (normalized image coords), delta (slider units; point curves: output levels 0..255), channel?: parametric|master|red|green|blue (curve), interaction?: number} — adjusts the curve region / colour-mixer bands under the point; returns the changed controls",
             has_active,
             targeted
         ),

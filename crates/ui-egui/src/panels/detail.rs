@@ -23,6 +23,7 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
+mod point_pick;
 pub(crate) use masks::{gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod window;
@@ -346,7 +347,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if app.ui.soft_proof && !fullscreen {
         proof_surround(app, &p, &t, canvas);
     }
-    let shown;
+    let (shown, painted);
     // the Before label's pill, painted once the window renders are down (they would cover it)
     let mut before_badge: Option<(Rect, std::sync::Arc<egui::Galley>)> = None;
     // below what else lives in the canvas' top-left corner: the filter pill, the info overlay
@@ -357,10 +358,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // other view's margins with its whole-frame render, magnified and blurred)
         let br = before_img;
         draw(Slot::Before, br, areas[0]);
-        shown = draw(Slot::Main, img_rect, main_area);
+        (shown, painted) = draw(Slot::Main, img_rect, main_area);
         split_labels(&p, &t, [(br, areas[0]), (img_rect, main_area)]);
     } else if show_before {
-        shown = draw(Slot::Before, img_rect, canvas);
+        (shown, painted) = draw(Slot::Before, img_rect, canvas);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
         let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), t.font(12.0), Color32::WHITE);
@@ -368,13 +369,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
     {
-        draw(Slot::Hover, img_rect, canvas);
+        (_, painted) = draw(Slot::Hover, img_rect, canvas);
         let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
         let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), canvas, g.size(), badge_top_inset);
         paint_badge(&p, bg, g);
         shown = "hover";
     } else {
-        shown = draw(Slot::Main, img_rect, canvas);
+        (shown, painted) = draw(Slot::Main, img_rect, canvas);
         if shown == "none" {
             none_message(app, &p, &t, canvas, id);
         }
@@ -391,6 +392,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // frame (clipped to their pane, or their side of the line).
     let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split));
     let shown = shown_after_windows(shown, camera_drawn.is_some(), drawn);
+    let grid = app.ui.composition_grid && !crop_tool && !split && !split_view && shown != "none";
+    let grid_rect = grid.then(|| {
+        // A whole-frame stand-in can have a different aspect. Window renders and the full-size
+        // camera preview instead use the loupe's image coordinates.
+        if drawn.any || camera_drawn.is_some() { img_rect } else { painted }
+    });
+    composition_grid(&p, &t, grid_rect);
     app.loupe_shown = Some((id, shown));
     app.loupe_timing.observe(id, shown, now);
     // the camera's own JPEG is on screen, not LightCraft's rendering of the raw: say so (once), so
@@ -509,6 +517,27 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
+}
+
+/// Place the thirds on the full image before clipping to the viewport. The opposing theme
+/// colours keep the single-pixel line visible across both bright and dark parts of the photo.
+pub(super) fn composition_grid(p: &egui::Painter, t: &Tokens, img: Option<Rect>) {
+    let Some(img) = img else { return };
+    let p = p.with_clip_rect(img);
+    if !p.clip_rect().is_positive() {
+        return;
+    }
+    let pixel = 1.0 / p.pixels_per_point();
+    let edge = Stroke::new(3.0 * pixel, t.ring_inner.gamma_multiply(0.55));
+    let line = Stroke::new(pixel, t.ring_active);
+    let at = |(u, v)| img.min + vec2(img.width() * u, img.height() * v);
+    for path in super::crop_overlay::paths(crate::state::CropOverlay::Thirds, 0, img.width(), img.height()) {
+        if let &[a, b] = path.as_slice() {
+            let points = [at(a), at(b)];
+            p.line_segment(points, edge);
+            p.line_segment(points, line);
+        }
+    }
 }
 
 /// A fine grid while a transform (geometry) slider is dragged, to judge verticals.
@@ -898,9 +927,22 @@ struct ToolView<'a> {
     aspect: f32,
 }
 
+/// Whether `tool_interaction` hands the photo to `general_interaction` (and so to the point pickers)
+/// for this panel and tool.
+fn general_route(right: RightPanel, tool: &str) -> bool {
+    match right {
+        RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye => false,
+        RightPanel::Edit => !tool.starts_with("lensBlur"),
+        _ => true,
+    }
+}
+
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    if !general_route(tv.right, &app.ui.tool) {
+        point_pick::forget_focus(ui);
+    }
     if brush_drag(app, ui, resp, tv.right, map) {
         return;
     }
@@ -921,7 +963,8 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
                 (true, Some(before), Some(q)) if before.contains(q) => (CanvasMap::new(tv.frame, v.before_img), v.before_img, *before),
                 _ => (CanvasMap::new(tv.frame, v.img_rect), v.img_rect, v.main_area),
             };
-            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect })
+            let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area));
+            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect }, &keys_view)
         }
     }
 }
@@ -1224,8 +1267,8 @@ struct SlotDraw {
 }
 
 /// What a view slot shows, else the stand-ins. Returns what it drew.
-fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> &'static str {
-    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return "none" };
+fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> (&'static str, Rect) {
+    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return ("none", v.r) };
     let image_rect = snap_fit_rect(fit_texture_rect(v.r, tex.size), tex.size, ppp);
     let painter = p.with_clip_rect(v.clip);
     match v.turn.filter(|_| turns_texture(what, tex.look)) {
@@ -1235,7 +1278,7 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
             painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
-    what
+    (what, image_rect)
 }
 
 /// The outline of the photo as it is seen: `r` moved by the pan and turned by the angle (degrees)
@@ -1621,89 +1664,33 @@ struct PhotoPlacement {
     aspect: f32,
 }
 
-fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, placement: &PhotoPlacement) {
+fn general_interaction(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    placement: &PhotoPlacement,
+    keys_view: &(CanvasMap, Rect),
+) {
     let PhotoPlacement { img, canvas, native, aspect } = *placement;
-    if app.ui.tool == "wbPicker" {
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            // the selector samples the photo's own pixels, so the point clicked goes back through
-            // lens and perspective correction to the pixel shown under the pointer
-            let n = map.photo_point(q);
-            let _ = app.run("develop.wbPick", json!({"x": n.x, "y": n.y}));
-            app.ui.tool.clear();
-        }
+    // (the Film Base and Gray Point selectors belong to the Convert Negative panel's Advanced rows:
+    // anywhere else a click would switch the shown photo's conversion on)
+    if matches!(app.ui.tool.as_str(), "negBase" | "negGray") && (app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app)) {
+        app.ui.tool.clear();
         return;
     }
-    if app.ui.tool == "mixerPicker" {
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            // the pick samples the photo's own pixels, so the point clicked goes back through lens
-            // and perspective correction to the pixel shown under the pointer
-            let n = map.photo_point(q);
-            // a spot the maths refuses (too dark, too saturated) says why; a mixer scaled down to
-            // fit the sliders left the photo darker, and says by how much (Exposure is the
-            // photographer's: the picker never changes it)
-            let mut pick_again = false;
-            match app.run_typed("develop.mixerNeutralPick", json!({"x": n.x, "y": n.y})) {
-                Ok(r) => {
-                    let darker = r["darker"].as_f64().unwrap_or(0.0);
-                    if darker >= 0.05 {
-                        app.toast(
-                            ui.ctx(),
-                            crate::i18n::tr_format!("Darker by {ev:.1} EV to fit the mix in range: raise Exposure if needed", ev = darker),
-                        );
-                    }
-                }
-                Err(e) => {
-                    // the maths' refusals (bad parameters) show the picker's advice — a mixer no
-                    // spot can fix its own, spot-dependent one the plain advice; anything else (a
-                    // source that could not be loaded) says its own message
-                    if e.kind == lightcraft_engine::ErrorKind::BadParams {
-                        if e.message.contains(lightcraft_engine::pipeline::colorops::MIXER_IMPOSSIBLE_ERROR) {
-                            app.toast_error(
-                                ui.ctx(),
-                                crate::i18n::tr(
-                                    "The Channel Mixer's current mix can't be made neutral at any spot: change or reset the mixer, then pick again",
-                                ),
-                            );
-                        } else {
-                            app.toast_error(ui.ctx(), crate::i18n::tr("This spot can't be made neutral: pick a brighter, less saturated area"));
-                            // the advice is to pick another spot: the eyedropper stays armed for it
-                            pick_again = true;
-                        }
-                    } else {
-                        app.toast_error(ui.ctx(), e.message);
-                    }
-                }
-            }
-            if !pick_again {
-                app.ui.tool.clear();
-            }
-        }
-        return;
+    if !point_pick::is_picker(&app.ui.tool) {
+        point_pick::restore_focus(app, ui);
     }
-    if let Some(target) = match app.ui.tool.as_str() {
-        "negBase" => Some("base"),
-        "negGray" => Some("gray"),
-        _ => None,
-    } {
-        // (the selector belongs to the Convert Negative panel's Advanced rows: anywhere else a click would
-        // switch the shown photo's conversion on)
-        if app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app) {
-            app.ui.tool.clear();
-            return;
-        }
+    if point_pick::is_picker(&app.ui.tool) {
+        // the keyboard cursor is on the After view, whatever view the pointer hovers; a click picks
+        // in the view clicked
+        let (keys_map, keys_visible) = keys_view;
+        point_pick::cursor(app, ui, keys_map, *keys_visible);
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
-            // (a point of the scan itself, before a lens or perspective warp moved it)
-            let n = map.for_mask(true).norm(q);
-            if let Err(e) = app.run("develop.negativePick", json!({"x": n.x, "y": n.y, "target": target})) {
-                app.toast(ui.ctx(), e);
-            }
-            app.ui.tool.clear();
+            point_pick::pick_at(app, ui, map, q);
         }
         return;
     }
@@ -1713,18 +1700,6 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
     }
     if app.ui.tool == "colorRange" {
         color_range_pick(app, ui, resp, map);
-        return;
-    }
-    if app.ui.tool == "pointColor" {
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let n = map.norm(q);
-            if let Ok(r) = app.run("pointColor.pick", json!({"x": n.x, "y": n.y})) {
-                app.ui.point_color = r["index"].as_u64().unwrap_or(0) as usize;
-            }
-            app.ui.tool.clear();
-        }
         return;
     }
     click_zoom_and_pan(app, resp, img, canvas);

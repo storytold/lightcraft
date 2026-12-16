@@ -13,6 +13,15 @@ other tools), and let LightCraft pick up edits made elsewhere.
 | Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
 | Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
 
+During a slider drag, automatic writes and retries for that photo wait until the preview ends.
+If you cancel or return the slider to its starting value, a rating or other edit committed during
+the drag still reaches XMP with the restored settings. Edits and retries for other photos
+continue during the drag, even when one command changes several photos.
+
+When switching libraries, LightCraft retries waiting writes against the previous library.
+If any still fail, it reports them and stops retrying. Reopen that library and use
+**Save Metadata to File** when the folder is writable.
+
 What we write (standard namespaces, so other tools can read the metadata):
 
 | Field | XMP property |
@@ -43,7 +52,12 @@ LightCraft wrote before another app rejected the photo. Develop settings come fr
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that will be recalculated, and other
-unmapped adjustments; they do not change the source packet or become catalog edits.
+unmapped adjustments; they do not change the source packet or become catalog edits. The toast at the end of the
+import groups warnings that say the same thing about different photos into one counted line. It lists at most six
+lines and eight field names per line, each list ending in “+N more”. A counted line names no photos: every warning,
+with its photo’s path, is also written to the log (Help ▸ Open Log Folder), and `library.import`’s report lists them
+all. Pressing the toast dismisses it, and the press does not reach what is under it. Its ✕ button is reachable with
+Tab and responds to Return or Space (#3050).
 
 Manual rereading and undo leave the JPEG original unchanged. Manual rereading also leaves sidecar files unchanged,
 even with automatic XMP writing on. With automatic XMP writing off (the default), undo/redo leave sidecars unchanged;

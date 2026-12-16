@@ -10,7 +10,7 @@ use craft::ui::contract::{
 };
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
-use craft::ui::list::{List, ListRow, TreeIndent, TreeLeaves};
+use craft::ui::list::{List, ListRow, ThumbSize, TreeIndent, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{Env, ThemeScope, with_env};
@@ -244,6 +244,11 @@ pub(super) fn heading_gutter(ui: &egui::Ui) -> f32 {
     let heading = center(&StyleCx::of_env(ui.ctx(), &env));
     let list = StyleCx::with_root_scoped(ui.ctx(), &library_row_scope(ui.ctx()), center);
     (list - heading).max(0.0)
+}
+
+/// How tall the list row of a section's heading is.
+pub(super) fn heading_height(ui: &egui::Ui) -> f32 {
+    ListRow::row_height(&StyleCx::of_env(ui.ctx(), &Env::of(ui)), ThumbSize::None, false)
 }
 
 /// The exact laid-out target, passed to the outer ScrollArea only once its children have drawn.

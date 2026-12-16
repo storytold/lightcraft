@@ -184,10 +184,24 @@ impl Session {
     /// (all or nothing), then commit one undoable op, labelled `label(count)`, that points the
     /// photos (and their virtual copies) at the new paths. Undo moves the files back.
     pub(crate) fn apply_file_plans(&mut self, fs: &dyn MoveFs, plans: &[RenamePlan], label: &dyn Fn(usize) -> String) -> Result<usize> {
+        // Never move a path from an obsolete preview. It may already belong to another photo.
+        let mut sources = HashSet::new();
+        for plan in plans {
+            if let Some(from) = &plan.from_path
+                && (!sources.insert(Path::new(from))
+                    || plan.to_path.is_none()
+                    || !matches!(self.catalog.photo(PhotoId(plan.id)).map(|p| &p.source), Some(Source::File { path }) if path == from))
+            {
+                return Err(EngineError::Other(format!("The rename plan for {from} is no longer valid. Plan the rename again.")));
+            }
+        }
         // A partly completed rename can already have the requested photo name. Repair
         // its sidecars before treating that empty move list as a successful retry.
         self.repair_sidecars_with(fs)?;
         let mut ops = Vec::new();
+        // The catalog consumes the batch. Keep only ids and borrowed targets
+        // for compensation, including any copies that share a physical move.
+        let mut targets = Vec::new();
         let by_path: HashMap<&str, &RenamePlan> = plans.iter().filter_map(|p| p.from_path.as_deref().map(|f| (f, p))).collect();
         for p in self.catalog.photos() {
             let plan = match &p.source {
@@ -201,6 +215,9 @@ impl Session {
                 None => p.source.clone(),
             };
             if plan.to != p.file_name || source != p.source {
+                if let Some(to) = plan.to_path.as_deref() {
+                    targets.push((p.id, to, plan.to.clone()));
+                }
                 ops.push(Op::SetFile { id: p.id, file_name: plan.to.clone(), source });
             }
         }
@@ -223,31 +240,28 @@ impl Session {
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
         {
-            let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-            let moved_back = move_all_shared(fs, &back, &shares);
+            let partial = matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }));
+            let (moved_back, corrections) = self.move_back_after_rejection(fs, &moves, &shares, targets, !partial);
             // (a step left by a partly applied batch finishes its rollback on undo: the moves it makes follow these
             // decisions; a step that was not committed is not there to take them)
-            self.keep_stem_shares(steps, shares);
-            if matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }))
-                && let Some(rest) = self.undo.last().map(|step| step.op.clone())
-            {
+            if partial && let Some(rest) = self.undo.last().map(|step| step.op.clone()) {
                 // (what is left of the rollback must follow the files as far as they went back, not move them again)
-                let rest = rest_after_move_back(rest, &moved_back);
+                let rest = rest_after_move_back(rest, &moved_back, corrections);
                 if let Some(step) = self.undo.last_mut() {
                     step.op = rest;
                 }
             }
+            self.keep_stem_shares(steps, shares);
             if let Err(e) = moved_back {
                 // sidecars left apart from their photo are repaired later: with the partial step (undo retries them) or,
                 // when the catalog changed nothing, with the next rename
-                if matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }))
-                    && let Some(step) = self.undo.last_mut()
-                {
+                if partial && let Some(step) = self.undo.last_mut() {
                     step.retry_sidecars.extend(e.pending_sidecars);
                 } else {
                     self.pending_sidecar_repairs.extend(e.pending_sidecars);
                 }
-                return Err(EngineError::Other(format!("{err}; the renamed files could not all be moved back: {}", e.message)));
+                let moved = if e.files_back { e.message } else { format!("the renamed files could not all be moved back: {}", e.message) };
+                return Err(EngineError::Other(format!("{err}; {moved}")));
             }
             return Err(err);
         }
@@ -262,8 +276,99 @@ impl Session {
         if self.commits() != steps
             && let Some(entry) = self.undo.last_mut()
         {
+            super::moves::repair_inverse_names(&mut entry.op);
             entry.stem_shares = shares;
         }
+    }
+
+    /// The catalog rejected a batch after all forward moves succeeded. In a
+    /// failed *reverse* batch, `stuck` means successfully restored originals.
+    /// The complement is still at the forward destination, including moves
+    /// never attempted. Compare both outcomes with the actual catalog paths.
+    /// A new command with no partial step needs its own undo entry. Otherwise
+    /// the existing recovery step takes the inverses of the logged corrections.
+    pub(crate) fn move_back_after_rejection(
+        &mut self,
+        fs: &dyn MoveFs,
+        moves: &[(String, String)],
+        shares: &StemShares,
+        targets: Vec<(PhotoId, impl AsRef<str>, impl AsRef<str>)>,
+        undoable: bool,
+    ) -> (std::result::Result<(), BatchMoveError>, Vec<Op>) {
+        let back: Vec<_> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
+        let mut result = move_all_shared(fs, &back, shares);
+        let returned = result.as_ref().err().map(|e| e.stuck.iter().map(|(to, _)| to.as_str()).collect::<HashSet<_>>());
+        let origins: HashMap<_, _> = moves.iter().map(|(from, to)| (to.as_str(), from.as_str())).collect();
+        let mut fixes = Vec::new();
+        for (id, to, planned_name) in targets {
+            let to = to.as_ref();
+            let Some(&from) = origins.get(to) else { continue };
+            let Some(photo) = self.catalog.photo(id) else { continue };
+            let Source::File { path } = &photo.source else { continue };
+            let back = returned.as_ref().is_none_or(|paths| paths.contains(to));
+            let actual = if back { from } else { to };
+            if path == actual {
+                continue;
+            }
+            // A file that stays at its destination keeps the display name the plan gave the photo (a
+            // Move to Folder plan leaves it as it was, and it can differ from the file's name). A
+            // file that went back, or a blank name (which the catalog rejects), takes the spelling
+            // from the physical move.
+            let planned_name = planned_name.as_ref();
+            let file_name = if back || planned_name.trim().is_empty() {
+                let Some(name) = Path::new(actual).file_name() else { continue };
+                name.to_string_lossy().into_owned()
+            } else {
+                planned_name.to_owned()
+            };
+            let source = Source::File { path: actual.to_owned() };
+            fixes.push(if back { Op::Relink { id, file_name, source, format: None, kind: None } } else { Op::SetFile { id, file_name, source } });
+        }
+        if fixes.is_empty() {
+            return (result, Vec::new());
+        }
+        let label = format!("Rename {} Photo{} (partly)", fixes.len(), if fixes.len() == 1 { "" } else { "s" });
+        let corrections = match self.record_file_correction(Op::Batch { ops: fixes }, undoable.then_some(&label)) {
+            Ok(mut ops) => {
+                // A returned file already has its catalog-only restoration
+                // in the remaining rollback. Never point it back at a path
+                // it has left. Only stranded files need extra physical moves.
+                ops.retain(|op| matches!(op, Op::SetFile { .. }));
+                ops
+            }
+            Err(err) => {
+                let reason = format!("the library could not follow the files ({err})");
+                match &mut result {
+                    Err(failure) => failure.message.push_str(&format!("; {reason}")),
+                    Ok(()) => result = Err(BatchMoveError { message: reason, stuck: back, pending_sidecars: Vec::new(), files_back: true }),
+                }
+                Vec::new()
+            }
+        };
+        (result, corrections)
+    }
+
+    fn record_file_correction(&mut self, fix: Op, label: Option<&str>) -> Result<Vec<Op>> {
+        if let Some(label) = label {
+            self.commit(label, fix)?;
+            return Ok(Vec::new());
+        }
+        let mut inverse = match self.apply_catalog(fix.clone()) {
+            Ok(inverse) => inverse,
+            Err(err) => {
+                if matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. })) {
+                    // the correction changed the catalog in part: the journal has to say so
+                    self.pending_log.push(fix);
+                }
+                return Err(err);
+            }
+        };
+        super::moves::repair_inverse_names(&mut inverse);
+        self.pending_log.push(fix);
+        Ok(match inverse {
+            Op::Batch { ops } => ops,
+            op => vec![op],
+        })
     }
 
     /// After a failed batch of moves for `op`: point the photos whose files stayed moved at
@@ -279,31 +384,21 @@ impl Session {
         let to: HashSet<&str> = e.stuck.iter().map(|m| m.1.as_str()).collect();
         let mut keep = Vec::new();
         set_file_ops_to(op, &to, &mut keep);
+        for op in &mut keep {
+            super::moves::repair_inverse_names(op);
+        }
         let list: Vec<String> = e.stuck.iter().map(|(a, b)| format!("{a} → {b}")).collect();
         let n = e.stuck.len();
         let s = if n == 1 { "" } else { "s" };
         let fix = Op::Batch { ops: keep };
+        let label = if n == 0 { "Repair Rename Sidecars".to_string() } else { format!("Rename {n} Photo{s} (partly)") };
         let mut inverses = Vec::new();
-        let applied = if undoable {
-            let label = if n == 0 { "Repair Rename Sidecars".to_string() } else { format!("Rename {n} Photo{s} (partly)") };
-            self.commit(&label, fix).map(|()| {
-                if let Some(entry) = self.undo.last_mut() {
-                    entry.retry_sidecars.extend(pending_sidecars);
-                }
-            })
-        } else {
-            match self.apply_catalog(fix.clone()) {
-                Ok(inv) => {
-                    inverses = match inv {
-                        Op::Batch { ops } => ops,
-                        op => vec![op],
-                    };
-                    self.pending_log.push(fix);
-                    Ok(())
-                }
-                Err(e) => Err(e),
+        let applied = self.record_file_correction(fix, undoable.then_some(&label)).map(|ops| {
+            inverses = ops;
+            if undoable && let Some(entry) = self.undo.last_mut() {
+                entry.retry_sidecars.extend(pending_sidecars);
             }
-        };
+        });
         match applied {
             Ok(()) if n > 0 => msg
                 .push_str(&format!(". {n} file{s} could not be moved back and kept the new name; the library now points there: {}", list.join(", "))),
@@ -404,23 +499,24 @@ impl Session {
 }
 
 /// The file path each photo ends at after `op` (nested batches included: the last `SetFile` of a
-/// photo), in the order photos first appear: what [`Session::file_moves`] moves them to.
-pub(crate) fn file_sources(op: &Op) -> Vec<(PhotoId, String)> {
+/// photo), in the order photos first appear: what [`Session::file_moves`] moves them to, with the
+/// display name that `SetFile` gives.
+pub(crate) fn file_sources(op: &Op) -> Vec<(PhotoId, String, String)> {
     let mut pending = vec![op];
     let mut order = Vec::new();
-    let mut last: HashMap<PhotoId, &Source> = HashMap::new();
+    let mut last: HashMap<PhotoId, (&Source, &str)> = HashMap::new();
     while let Some(op) = pending.pop() {
         match op {
             Op::Batch { ops } => pending.extend(ops.iter().rev()),
             // (the insert runs for every `SetFile`: the last one stays)
-            Op::SetFile { id, source, .. } if last.insert(*id, source).is_none() => order.push(*id),
+            Op::SetFile { id, source, file_name } if last.insert(*id, (source, file_name.as_str())).is_none() => order.push(*id),
             _ => {}
         }
     }
     order
         .into_iter()
         .filter_map(|id| match last.get(&id) {
-            Some(Source::File { path }) => Some((id, path.clone())),
+            Some((Source::File { path }, name)) => Some((id, path.clone(), (*name).to_owned())),
             _ => None,
         })
         .collect()
