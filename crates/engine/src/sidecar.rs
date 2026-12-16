@@ -966,26 +966,48 @@ fn sidecar_contents(
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((fresh, false, None));
     }
-    let owned: Vec<&str> =
-        OWNED.iter().chain(if gps_owned { GPS_OWNED } else { &[] }).chain(if captured_owned { CAPTURED_OWNED } else { &[] }).copied().collect();
-    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match std::str::from_utf8(&bytes) {
-        Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
-            Ok(merged) => return Ok((merged, true, None)),
-            // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
-            // that is valid but over the parser's complexity limits: fail the save and keep the file
-            // as it is, rather than replace metadata that could be read
-            // (text with no `rdf:RDF` element parses as empty metadata but holds nothing to keep: it is replaced
-            // after a backup, as any sidecar that is not XMP)
-            Err(why)
-                if why == lightcraft_meta::XmpError::TooComplex
-                    || (lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
-                        && !matches!(&why, lightcraft_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
-            {
-                return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
+        Ok(old) => {
+            // When an existing sidecar holds a `xmpRights:WebStatement` that LightCraft rejects
+            // (#5198), keep it untouched unless the catalog holds a valid URL to write in its place.
+            let keep_web_statement = old.contains("WebStatement")
+                && lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).ok().is_some_and(|d| {
+                    d.metadata.copyright_url.as_deref().is_some_and(|raw| crate::cmd::metadata::validate_url(raw).is_err())
+                        || d.properties
+                            .get("xmpRights:WebStatement")
+                            .into_iter()
+                            .flatten()
+                            .any(|raw| crate::cmd::metadata::validate_url(raw).is_err())
+                });
+            let owned: Vec<&str> = OWNED
+                .iter()
+                .copied()
+                .filter(|&prop| !keep_web_statement || prop != "xmpRights:WebStatement")
+                .chain(if gps_owned { GPS_OWNED } else { &[] }.iter().copied())
+                .chain(if captured_owned { CAPTURED_OWNED } else { &[] }.iter().copied())
+                .collect();
+            let mut owned_if_present: Vec<&str> = OWNED_IF_STATED.to_vec();
+            if keep_web_statement {
+                owned_if_present.push("xmpRights:WebStatement");
             }
-            Err(why) => why.to_string(),
-        },
+            let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: &owned_if_present };
+            match lightcraft_meta::merge_xmp(old, &fresh, rules) {
+                Ok(merged) => return Ok((merged, true, None)),
+                // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
+                // that is valid but over the parser's complexity limits: fail the save and keep the file
+                // as it is, rather than replace metadata that could be read
+                // (text with no `rdf:RDF` element parses as empty metadata but holds nothing to keep: it is replaced
+                // after a backup, as any sidecar that is not XMP)
+                Err(why)
+                    if why == lightcraft_meta::XmpError::TooComplex
+                        || (lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
+                            && !matches!(&why, lightcraft_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
+                {
+                    return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
+                }
+                Err(why) => why.to_string(),
+            }
+        }
         Err(why) => why.to_string(),
     };
     let b = backup(path, stamp)?;

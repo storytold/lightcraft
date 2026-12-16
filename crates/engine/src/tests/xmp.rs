@@ -2972,6 +2972,81 @@ fn copyright_url_validation_across_commands_sidecars_and_presets() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Saving a sidecar (manual or auto-write) keeps an existing rejected `xmpRights:WebStatement`
+/// intact while the catalog has no valid URL, and replaces it only when the user sets a valid URL
+/// (#5198).
+#[test]
+fn sidecar_save_keeps_rejected_external_copyright_url_until_replaced() {
+    let src = temp_dir("url-keep-src");
+    let lib = temp_dir("url-keep-lib");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    let attr_xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/"
+    xmpRights:WebStatement="javascript:x"/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    let elem_xmp = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/">
+   <xmpRights:WebStatement>javascript:alert(1)</xmpRights:WebStatement>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    std::fs::write(src.join("a.xmp"), attr_xmp).unwrap();
+    std::fs::write(src.join("b.xmp"), elem_xmp).unwrap();
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (a, b) = (id(&s, "a.png"), id(&s, "b.png"));
+    assert!(s.catalog.photo(a).unwrap().meta.copyright_url.is_empty());
+    assert!(s.catalog.photo(b).unwrap().meta.copyright_url.is_empty());
+
+    // Unrelated metadata edit + manual save preserves the external rejected WebStatement.
+    s.execute("photo.setMeta", &json!({"ids": [a.0], "title": "Edited"})).unwrap();
+    let saved_res = s.execute("photo.saveMetadataToFile", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(saved_res["failed"], json!([]), "{saved_res}");
+    assert_eq!(saved_res["backups"], json!([]), "{saved_res}");
+    let a_xmp = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    let a_parsed = lightcraft_meta::parse_xmp(&a_xmp).unwrap().metadata;
+    assert_eq!(a_parsed.title.as_deref(), Some("Edited"));
+    assert_eq!(a_parsed.copyright_url.as_deref(), Some("javascript:x"), "rejected WebStatement must survive unrelated save: {a_xmp}");
+    assert!(s.catalog.photo(a).unwrap().meta.copyright_url.is_empty());
+
+    // Unrelated metadata edit with auto-write on preserves it too.
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [b.0], "caption": "Auto"})).unwrap();
+    let b_xmp = std::fs::read_to_string(src.join("b.xmp")).unwrap();
+    let b_parsed = lightcraft_meta::parse_xmp(&b_xmp).unwrap().metadata;
+    assert_eq!(b_parsed.caption.as_deref(), Some("Auto"));
+    assert_eq!(b_parsed.copyright_url.as_deref(), Some("javascript:alert(1)"), "auto-write must preserve rejected WebStatement: {b_xmp}");
+    assert!(s.catalog.photo(b).unwrap().meta.copyright_url.is_empty());
+
+    // Setting a valid catalog URL replaces the sidecar's WebStatement, and clearing it afterwards removes it.
+    s.execute("photo.setMeta", &json!({"ids": [a.0], "copyrightUrl": "https://example.com/rights"})).unwrap();
+    let a_replaced = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert_eq!(lightcraft_meta::parse_xmp(&a_replaced).unwrap().metadata.copyright_url.as_deref(), Some("https://example.com/rights"));
+    assert!(!a_replaced.contains("javascript:x"), "{a_replaced}");
+
+    s.execute("photo.setMeta", &json!({"ids": [a.0], "copyrightUrl": ""})).unwrap();
+    let a_cleared = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert_eq!(lightcraft_meta::parse_xmp(&a_cleared).unwrap().metadata.copyright_url, None);
+    assert!(!a_cleared.contains("WebStatement"), "{a_cleared}");
+
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A sidecar another raw developer wrote: develop settings in attributes and elements, a
 /// structured edit history, an unknown namespace.
 const OTHER_APP_SIDECAR: &str = r#"<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>

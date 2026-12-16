@@ -160,8 +160,9 @@ impl ExportOptions {
     /// `rights`. [`ExportOptions::validate`] is strict about what a caller types; settings saved on
     /// disk are not the caller's typo, and refusing them would make a preset or Export with Previous
     /// fail for good after an update. A `bitDepth` the stored format doesn't have (written at the
-    /// format's own depth before issue #1952) and an invalid `rights.copyrightUrl` (written before
-    /// issue #5198) are dropped too.
+    /// format's own depth before issue #1952) is dropped, and an invalid `rights.copyrightUrl`
+    /// (written before issue #5198) is turned into `""` so the export omits the URL instead of
+    /// falling back to the catalog's.
     pub fn known_keys_only(p: &serde_json::Value) -> serde_json::Value {
         let mut p = Self::known_keys(p);
         Self::drop_unfit_depth(&mut p, ExportFormat::default());
@@ -181,8 +182,8 @@ impl ExportOptions {
             if let Some(r) = o.get_mut("rights").and_then(serde_json::Value::as_object_mut) {
                 r.retain(|k, _| RIGHTS_PARAMS.contains(&k.as_str()));
                 // Stored presets and `lastExport` from before #5198 may hold a non-http(s) URL;
-                // drop that one field with a warning so stored settings still export and keep the
-                // other rights fields.
+                // turn an invalid string override into the explicit empty override ("") so the
+                // export still omits the catalog's URL instead of falling back to it.
                 if let Some(url) = r.get("copyrightUrl")
                     && !url.is_null()
                 {
@@ -190,8 +191,7 @@ impl ExportOptions {
                         Some(Ok(_)) => {}
                         Some(Err(why)) => {
                             log::warn!("export settings: ignoring invalid rights.copyrightUrl ({why})");
-                            r.remove("copyrightUrl");
-                            drop_empty_rights = r.is_empty();
+                            r.insert("copyrightUrl".into(), serde_json::Value::String(String::new()));
                         }
                         None => {
                             log::warn!("export settings: ignoring non-string rights.copyrightUrl");

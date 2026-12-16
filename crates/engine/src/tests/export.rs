@@ -144,10 +144,11 @@ fn a_preset_saved_from_the_previous_export_drops_its_unfit_depth() {
 }
 
 /// Stored export settings (a saved preset or `lastExport` for Export with Previous) that carry an
-/// invalid `rights.copyrightUrl` from before #5198 drop that one field with a warning and keep the
-/// other rights fields, while newly supplied command values are still refused strictly.
+/// invalid `rights.copyrightUrl` from before #5198 turn that override into `""` (omit) with a
+/// warning so the export never falls back to the photo's catalog URL, while newly supplied command
+/// values are still refused strictly.
 #[test]
-fn stored_export_settings_drop_invalid_copyright_url_with_warning() {
+fn stored_export_settings_omit_invalid_copyright_url_with_warning() {
     use crate::export::ExportPreset;
     use std::sync::Mutex;
 
@@ -179,6 +180,8 @@ fn stored_export_settings_drop_invalid_copyright_url_with_warning() {
 
     let mut s = Session::with_demo();
     let id = s.active().unwrap();
+    // Give the photo a valid catalog URL so falling back to it on a rejected preset override would leak.
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "copyrightUrl": "https://example.com/catalog"})).unwrap();
     s.export_presets.push(ExportPreset {
         name: "Legacy".into(),
         params: json!({
@@ -187,12 +190,13 @@ fn stored_export_settings_drop_invalid_copyright_url_with_warning() {
             "rights": {
                 "creator": "Studio X",
                 "copyright": "© Studio X",
-                "copyrightUrl": "ftp://example.com/license"
+                "copyrightUrl": "javascript:alert(1)"
             }
         }),
     });
 
-    // Stored preset with ftp://... exports with the URL dropped, other rights kept, and a warning.
+    // Stored preset with javascript:alert(1) turns the override into "" (omit), keeps other rights, warns,
+    // and writes no WebStatement despite the photo's valid catalog URL.
     let mut expanded = serde_json::Value::Null;
     let warnings = capture_warns(&mut || {
         expanded = s.export_params(&json!({"preset": "Legacy"})).unwrap();
@@ -201,20 +205,23 @@ fn stored_export_settings_drop_invalid_copyright_url_with_warning() {
         warnings.iter().any(|w| w.contains("rights.copyrightUrl")),
         "expected a warning about invalid stored rights.copyrightUrl, got {warnings:?}"
     );
+    assert_eq!(expanded["rights"]["copyrightUrl"], json!(""));
     let opts = ExportOptions::from_params(&expanded).unwrap();
     let rights = opts.rights.as_ref().expect("other rights fields must be kept");
     assert_eq!(rights.creator.as_deref(), Some("Studio X"));
     assert_eq!(rights.copyright.as_deref(), Some("© Studio X"));
-    assert_eq!(rights.copyright_url, None);
+    assert_eq!(rights.copyright_url.as_deref(), Some(""));
+    assert_eq!(opts.to_json()["rights"]["copyrightUrl"], json!(""));
     let exported = export_photo(&mut s, id, &opts, 1).unwrap();
     let back = lightcraft_meta::extract(&exported.bytes);
     assert_eq!(back.artist.as_deref(), Some("Studio X"));
     assert_eq!(back.copyright.as_deref(), Some("© Studio X"));
-    assert_eq!(back.copyright_url, None);
+    assert_eq!(back.copyright_url, None, "rejected preset override must omit, not inherit the catalog URL");
 
-    // Export with Previous (`known_keys_only`) and saving a preset from `last_export` behave the same.
+    // Export with Previous (`known_keys_only`) and saving a preset from `last_export` keep the "" omit override.
     let prev = json!({
         "format": "jpeg",
+        "longEdge": 64,
         "rights": {"copyright": "© Prev", "copyrightUrl": "ftp://example.com/license"}
     });
     let mut cleaned = serde_json::Value::Null;
@@ -222,23 +229,35 @@ fn stored_export_settings_drop_invalid_copyright_url_with_warning() {
         cleaned = ExportOptions::known_keys_only(&prev);
     });
     assert!(prev_warnings.iter().any(|w| w.contains("rights.copyrightUrl")), "expected a warning for Export with Previous, got {prev_warnings:?}");
+    assert_eq!(cleaned["rights"]["copyrightUrl"], json!(""));
     let prev_opts = ExportOptions::from_params(&cleaned).unwrap();
     assert_eq!(prev_opts.rights.as_ref().and_then(|r| r.copyright.as_deref()), Some("© Prev"));
-    assert_eq!(prev_opts.rights.as_ref().and_then(|r| r.copyright_url.as_deref()), None);
+    assert_eq!(prev_opts.rights.as_ref().and_then(|r| r.copyright_url.as_deref()), Some(""));
+    let prev_exported = export_photo(&mut s, id, &prev_opts, 1).unwrap();
+    assert_eq!(lightcraft_meta::extract(&prev_exported.bytes).copyright_url, None);
 
     s.last_export = Some(prev);
     s.execute("export.savePreset", &json!({"name": "FromLast"})).unwrap();
     let saved = s.export_presets.iter().find(|p| p.name == "FromLast").unwrap();
-    assert_eq!(saved.params["rights"], json!({"copyright": "© Prev"}));
+    assert_eq!(saved.params["rights"], json!({"copyright": "© Prev", "copyrightUrl": ""}));
 
-    // A stored preset with only an invalid copyrightUrl drops the empty rights object cleanly.
+    // A stored preset with only an invalid copyrightUrl keeps {"copyrightUrl": ""} so it still omits the catalog URL.
     s.export_presets.push(ExportPreset {
         name: "OnlyBadUrl".into(),
-        params: json!({"format": "jpeg", "metadata": "none", "rights": {"copyrightUrl": "ftp://example.com/license"}}),
+        params: json!({"format": "jpeg", "longEdge": 64, "rights": {"copyrightUrl": "javascript:alert(1)"}}),
     });
     let only_bad = s.export_params(&json!({"preset": "OnlyBadUrl"})).unwrap();
-    assert!(only_bad.get("rights").is_none());
-    assert!(ExportOptions::from_params(&only_bad).is_ok());
+    assert_eq!(only_bad["rights"], json!({"copyrightUrl": ""}));
+    let only_bad_opts = ExportOptions::from_params(&only_bad).unwrap();
+    let only_bad_exported = export_photo(&mut s, id, &only_bad_opts, 1).unwrap();
+    assert_eq!(lightcraft_meta::extract(&only_bad_exported.bytes).copyright_url, None);
+
+    // A stored preset with only a non-string copyrightUrl drops the empty rights object cleanly.
+    s.export_presets
+        .push(ExportPreset { name: "NonStringUrl".into(), params: json!({"format": "jpeg", "metadata": "none", "rights": {"copyrightUrl": 123}}) });
+    let non_string = s.export_params(&json!({"preset": "NonStringUrl"})).unwrap();
+    assert!(non_string.get("rights").is_none());
+    assert!(ExportOptions::from_params(&non_string).is_ok());
 
     // A valid https:// URL in a stored preset is kept without warning.
     s.export_presets
