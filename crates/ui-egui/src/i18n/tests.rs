@@ -1413,6 +1413,18 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
         "Imported Photos",
     ]);
     labels.extend(crate::panels::keyword_list::VARIABLE_LABELS);
+    // the scopes' selected area: its labels and help reach `tr` through a variable
+    labels.extend([
+        "Done",
+        "Select Area…",
+        "Whole Photo",
+        "Left",
+        "Top",
+        "Right",
+        "Bottom",
+        "Drag across the photo or set the edges in percent.",
+        "Set the edges in percent, or open a single edited photo to draw the area.",
+    ]);
     // the notice headings reach `tr` through a variable
     labels.extend([
         crate::panels::notices::SETTINGS_FILE_PROBLEM,

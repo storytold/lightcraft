@@ -333,7 +333,9 @@ library without asking.
 the edited photo's width and height, measured from its top left after cropping. Both intervals
 must increase and stay in the range 0 to 1. For example, `{"area":[0.25,0.25,0.75,0.75]}`
 measures the centre quarter of the picture. Counts include pixels touched by the rectangle.
-`at` still takes photo coordinates. A point outside the rectangle returns `null`.
+The result echoes the rectangle as `area` when one was given, and its counts (`total`, `peak`, `columns`
+and the cells) are of that rectangle only. `at` still takes photo coordinates. A point outside the
+rectangle returns `null`.
 
 The same `area` on `view.vectorscope` or `view.waveform` sets the shared rectangle on the active
 photo. Omit it to keep the current measurement or use `area: null` for the whole photo.

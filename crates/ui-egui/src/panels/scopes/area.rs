@@ -17,13 +17,20 @@ use crate::state::{BeforeAfter, RightPanel, ViewMode};
 use crate::theme::Tokens;
 use crate::widgets::register_response;
 
-fn button(ui: &mut Ui, id: &str, name: &str) -> bool {
+/// A small button: whether it was clicked, and its egui id (to move the focus to it).
+fn button(ui: &mut Ui, id: &str, name: &str) -> (bool, egui::Id) {
     let b = Button::new(tr(name).to_owned()).id_salt(id).size(craft::theme::ControlSize::Sm).show(ui);
     if !live(ui) {
-        return false;
+        return (false, b.response.id);
     }
     register_response(id.to_owned(), b.response.rect, &b.response);
-    b.clicked()
+    (b.clicked(), b.response.id)
+}
+
+/// What a screen reader says of the selected `area`.
+fn describe(area: ScopeArea) -> String {
+    let [l, t, r, b] = area.bounds().map(|edge| (edge * 100.0).round() as u32);
+    tr_format!("Selected area {left}–{right}% across, {top}–{bottom}% down", left = l, right = r, top = t, bottom = b)
 }
 
 fn edge(ui: &mut Ui, id: &str, name: &str, value: f32, range: std::ops::RangeInclusive<f64>) -> Option<f32> {
@@ -46,18 +53,35 @@ fn can_draw(app: &LightcraftApp) -> bool {
 pub(super) fn controls(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, command: &str) {
     let region = app.ui.scope_region.for_photo(Some(id));
     ui.horizontal_wrapped(|ui| {
-        if button(ui, "button:scopeSelectArea", if region.selecting { "Done" } else { "Select Area…" }) {
+        let (toggled, select) = button(ui, "button:scopeSelectArea", if region.selecting { "Done" } else { "Select Area…" });
+        if toggled {
             let _ = app.run(command, json!({"selectArea": !region.selecting}));
         }
-        if region.area.is_some() && button(ui, "button:scopeWhole", "Whole Photo") {
+        // Whole Photo leaves with its click: the focus goes to the button that selects an area again
+        if region.area.is_some() && button(ui, "button:scopeWhole", "Whole Photo").0 {
             let _ = app.run(command, json!({"area":null, "selectArea":false}));
+            ui.memory_mut(|m| m.request_focus(select));
         }
     });
     if let Some(area) = region.area {
-        let [l, t, r, b] = area.bounds().map(|edge| (edge * 100.0).round() as u32);
-        let description = tr_format!("Selected area {left}–{right}% across, {top}–{bottom}% down", left = l, right = r, top = t, bottom = b);
-        let status = ui.label(egui::RichText::new(description).color(Tokens::get(ui.ctx()).text_label).small());
-        crate::widgets::announce_live(&status);
+        let description = describe(area);
+        ui.label(egui::RichText::new(description.clone()).color(Tokens::get(ui.ctx()).text_label).small());
+        // a polite live region says the area once a drag has ended, not each range the drag passes through
+        let said = egui::Id::unique("lc-scope-area-said");
+        let dragging = region.selecting && ui.input(|i| i.pointer.any_down());
+        let text = if dragging {
+            ui.data(|d| d.get_temp::<String>(said))
+        } else {
+            ui.data_mut(|d| d.insert_temp(said, description.clone()));
+            Some(description)
+        };
+        if let Some(text) = text {
+            let says = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
+            says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
+            crate::widgets::announce_live(&says);
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<String>(egui::Id::unique("lc-scope-area-said")));
     }
     if !region.selecting {
         return;
@@ -130,6 +154,10 @@ pub(crate) fn select(app: &mut LightcraftApp, ui: &Ui, response: &Response, imag
             painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
         }
         crate::widgets::register_geometry(ui.ctx(), "canvas:scopeArea", rect);
+        // a node for screen readers (no Tab stop, no input: the percent fields are the keyboard way to set it)
+        let node = ui.interact(rect, egui::Id::unique("lc-scope-area-overlay"), egui::Sense::hover());
+        let name = describe(area);
+        node.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name.clone()));
     }
     true
 }

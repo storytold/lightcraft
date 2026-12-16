@@ -72,6 +72,43 @@ fn selected_area_drag_remeasures_the_same_frame_for_both_scopes_and_resets() {
     assert!(h.app.ui.scope_region.area.is_none());
 }
 
+/// While a selection is dragged each frame has a new area, and the measurement of an older one is still drawn
+/// rather than a wait; once the pointer stops, the plot is of the final area.
+#[test]
+fn the_scope_keeps_its_plot_while_a_selected_area_is_dragged() {
+    let mut h = edit_panel();
+    let ask = |h: &mut Headless, method, params| {
+        let reply = h.request(method, params, T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(SETTLE);
+    };
+    ask(&mut h, "engine.execute", json!({"command":"view.vectorscope","params":{"show":true}}));
+    let id = h.app.session.active().unwrap();
+    assert!(crate::panels::scopes::measured_now(&h.app, id));
+    ask(&mut h, "ui.clickWidget", json!({"id":"button:scopeSelectArea"}));
+    let photo = h.app.image_rect.unwrap();
+    let from = photo.center() + photo.size() * 0.25;
+    let to = photo.center() - photo.size() * 0.25;
+    let rx = h.send("ui.drag", json!({"x":from.x,"y":from.y,"toX":to.x,"toY":to.y,"steps":10})).unwrap();
+    let (mut frames, mut with_area) = (0, 0);
+    let mut seen = std::collections::BTreeSet::new();
+    while (!h.app.synthetic.is_empty() || rx.try_recv().is_err() || frames < 3) && frames < 200 {
+        h.step();
+        frames += 1;
+        if let Some(area) = h.app.ui.scope_region.area {
+            with_area += 1;
+            seen.insert(area.bounds().map(f32::to_bits));
+            assert!(crate::panels::scopes::measured_now(&h.app, id), "a plot, not a wait, in frame {frames}");
+        }
+    }
+    assert!(with_area > 2 && seen.len() > 2, "the area changed during the drag: {seen:?}");
+    h.settle(SETTLE);
+    let area = h.app.ui.scope_region.area;
+    assert!(area.is_some());
+    let measured = h.app.renderer.scope_measurement(Scope::Vectorscope).unwrap();
+    assert_eq!(measured.area, area, "the plot is of the final area");
+}
+
 /// Off, it is not drawn and its render is never asked for; on, it sits under the histogram and
 /// measures the active photo; off again, it is gone.
 #[test]

@@ -1767,10 +1767,13 @@ impl Renderer {
     }
 
     fn scope_key(&self, frame: &ScopeFrame) -> u64 {
-        self.scope_region
-            .for_photo(Some(frame.photo))
-            .area
-            .map_or(frame.key, |area| egui::Id::unique(("scope-area", frame.key, area.bounds().map(f32::to_bits))).value())
+        use std::hash::{Hash, Hasher};
+        // (a plain hash: an egui id would keep a debug-name entry for every area a drag passes through)
+        self.scope_region.for_photo(Some(frame.photo)).area.map_or(frame.key, |area| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ("scope-area", frame.key, area.bounds().map(f32::to_bits)).hash(&mut h);
+            h.finish()
+        })
     }
 
     /// Whether measuring the newest scope frame for the scope in front failed.

@@ -11,9 +11,14 @@
 //! in its own module; a further scope joins as a [`Scope`] variant, a module here and
 //! a measurement in `lightcraft_raster::scope`, reading the same frame.
 //!
+//! A plot measures the whole photo, or only an area the user selected ([`area`], shared by both scopes and kept
+//! in photo coordinates). The plot keeps the last measurement while one of a new area is made.
+//!
 //! Hovering the photo marks the colour under the pointer on the scope, and the pixel readout under
 //! the histogram ([`crate::panels::pixel_values`]) writes it out: both read it from the scopes'
-//! frame at the same place in the cropped photo ([`hovered_color`]).
+//! frame at the same place in the cropped photo. The readout goes through [`hovered_color`], the scope's marker
+//! through `marker`, which also applies the selected area (no marker outside it) and reads the colour with
+//! `color_at` itself.
 
 use egui::{Pos2, Rect};
 use lightcraft_catalog::PhotoId;
@@ -226,26 +231,24 @@ enum State<'a> {
 
 fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
     let area = app.ui.scope_region.for_photo(Some(id)).area;
-    let measured = app
-        .ui
-        .scopes
-        .front()
-        .and_then(|s| app.renderer.scope_measurement(s))
-        .filter(|m| m.photo == id && m.space == app.ui.scope_space && m.area == area);
-    if let Some(m) = measured {
+    // the last measurement of this photo in this space, of whichever area
+    let last = app.ui.scopes.front().and_then(|s| app.renderer.scope_measurement(s)).filter(|m| m.photo == id && m.space == app.ui.scope_space);
+    if let Some(m) = last.filter(|m| m.area == area) {
         return State::Measured(m);
     }
+    // while the area changes (a drag, a field edit) the last measurement stays until the next one arrives
+    let meanwhile = || last.map_or(State::Measuring, |m| State::Measured(m));
     // the last render of this photo for the scopes failed, and none is on its way
     let failed = app.renderer.failure_of(Slot::Scopes, id).is_some() && !app.renderer.is_pending(Slot::Scopes);
     match frame(app, id) {
         Some(_) if app.renderer.scope_measure_failed() => State::Unavailable,
         // a frame of another space is never measured for this one: only the render in this space could be
         Some(f) if f.space != app.ui.scope_space && failed => State::Unavailable,
-        Some(_) => State::Measuring,
+        Some(_) => meanwhile(),
         None if failed => State::Unavailable,
         // a video has no render to measure
         None if app.session.catalog.photo(id).is_some_and(|p| p.is_video()) => State::Unavailable,
-        None => State::Measuring,
+        None => meanwhile(),
     }
 }
 

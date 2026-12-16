@@ -256,11 +256,13 @@ fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engin
     }
 }
 
-/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
+/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020", area?: [left, top, right, bottom] | null, selectArea?: bool}`:
 /// turns the vectorscope on or off under the histogram (on, it comes to the front) and sets how it draws. With no
 /// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. `space` is the
-/// colour space the scopes measure in (the waveform and the pixel readout too: one setting shared by all). The
-/// result says `show` (on), `front` (in front) and `space`.
+/// colour space the scopes measure in (the waveform and the pixel readout too: one setting shared by all). `area`
+/// (fractions 0 to 1 of the cropped photo, increasing; null for the whole photo) limits both scopes to a rectangle
+/// of the active photo, and `selectArea` opens or closes the controls that edit it. The result says `show` (on),
+/// `front` (in front), `space`, `area` (null for the whole photo) and `selectArea`.
 fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.vectorscope";
     let mut set = app.ui.vectorscope;
@@ -300,10 +302,11 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
-/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`: shows or hides the waveform
+/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020", area?: [left, top, right, bottom] | null, selectArea?: bool}`: shows or hides the waveform
 /// under the histogram and sets how it draws, as `view.vectorscope` does: with no params it toggles, a setting alone
 /// leaves it on or off as it is, and a bad value changes nothing. `space` is the one colour space all the scopes
-/// measure in, as for `view.vectorscope`. It and the vectorscope can be on together.
+/// measure in, and `area` and `selectArea` are the one rectangle both scopes share, as for `view.vectorscope`. It
+/// and the vectorscope can be on together.
 fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.waveform";
     let mut set = app.ui.waveform;
@@ -353,8 +356,9 @@ fn scope_set(app: &mut LightcraftApp, scope: crate::state::Scope, show: bool) {
     }
 }
 
-/// A scope command's result: its settings, whether it is on (`show`), whether it is in front (`front`) and the
-/// colour space the scopes measure in (`space`).
+/// A scope command's result: its settings, whether it is on (`show`), whether it is in front (`front`), the
+/// colour space the scopes measure in (`space`), and the shared rectangle (`area`, null for the whole photo) and
+/// whether its controls are open (`selectArea`).
 fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde::Serialize) -> Value {
     let mut out = serde_json::to_value(set).unwrap_or_default();
     if let Some(o) = out.as_object_mut() {
