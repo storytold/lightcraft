@@ -77,8 +77,8 @@ pub(super) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -
     }
     let read = match read {
         Some(read) if read.inputs == ScanInputs::of(&p.develop) && read.decoded_with == decoded_with(s, &read.inputs) => read,
-        Some(_) => return Some(CHANGED.into()),
-        None => return Some("the scan was not read".into()),
+        // (no read: none was asked for, the worker predicted settings that don't convert)
+        Some(_) | None => return Some(CHANGED.into()),
     };
     let m = match read.found {
         Ok(m) => m,

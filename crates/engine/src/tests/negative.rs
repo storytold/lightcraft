@@ -2241,6 +2241,19 @@ fn updating_a_preset_from_an_unconverted_unmeasured_photo_keeps_what_it_holds() 
     assert_eq!([held(&s, &conversion), held(&s, &measuring)], before);
 }
 
+/// A preset that holds no conversion key gets none from an update from an unconverted photo: no empty `negative`.
+#[test]
+fn updating_a_preset_that_holds_no_negative_keys_from_an_unconverted_photo_adds_no_negative_object() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    let id = s.execute("preset.create", &json!({"name": "Light", "groups": ["light"]})).unwrap()["id"].as_str().unwrap().to_string();
+    assert!(s.presets.iter().find(|p| p.id == id).unwrap().settings.get("negative").is_none());
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    assert!(!negative_of(&s, ids[1]).enabled);
+    s.execute("preset.update", &json!({"id": id, "groups": ["light", "convertNegative", "negativeMeasurement"]})).unwrap();
+    let settings = &s.presets.iter().find(|p| p.id == id).unwrap().settings;
+    assert!(settings.get("negative").is_none(), "{settings}");
+}
+
 /// The split commands write nothing when a frame's settings moved after the plan, nothing when stopped, and what the
 /// command writes when they did not.
 #[test]
@@ -2273,6 +2286,8 @@ fn a_planned_roll_and_a_planned_conversion_apply_only_to_the_selection_they_read
     let run = ConvertPlan::new(&mut a, &json!({"photos": ids})).unwrap().run(&never, &|d, t| progress.lock().unwrap().push((d, t))).unwrap();
     run.apply(&mut a).unwrap();
     assert_eq!(a.commits(), steps + 1);
-    assert_eq!(progress.lock().unwrap().last(), Some(&(2, 2)));
+    let counted = progress.lock().unwrap().clone();
+    assert_eq!(counted.last(), Some(&(2, 2)));
+    assert!(counted.windows(2).all(|w| w[0].0 <= w[1].0), "the counts arrive in order: {counted:?}");
     assert!(ids.iter().all(|id| negative_of(&a, *id).enabled && negative_of(&a, *id).measured.is_some()));
 }

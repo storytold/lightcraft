@@ -278,4 +278,6 @@ fn update_to_current_process_checks_named_photos_not_the_selection() {
     }
     // `ids: null` names nothing: the selection decides (and there is none)
     assert!(matches!(s.execute("develop.updateProcess", &json!({"ids": null})), Err(EngineError::Disabled(..))));
+    // `photos` is read by the negative commands only: here it names nothing, the selection decides
+    assert!(matches!(s.execute("develop.updateProcess", &json!({"photos": [current.0]})), Err(EngineError::Disabled(..))));
 }

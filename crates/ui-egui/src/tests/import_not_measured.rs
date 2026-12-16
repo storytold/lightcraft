@@ -43,8 +43,9 @@ fn import(tag: &str, make: impl Fn(&std::path::Path)) -> String {
         h.step();
     }
     assert!(h.app.import.is_none(), "the import finished");
-    h.settle(SETTLE);
+    // (read before the window settles: the toast runs out on the clock the steps advance)
     let toast = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+    h.settle(SETTLE);
     let _ = std::fs::remove_dir_all(&dir);
     toast
 }

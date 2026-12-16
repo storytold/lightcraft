@@ -15,8 +15,9 @@ use lightcraft_raw::dcp::DcpProfile;
 /// What a new photo's file gave for its Auto white balance: the thumbnail source it decodes to, or the Autos measured on
 /// it, one for each conversion of a negative the photo's settings may end with. Auto depends on the pixels, the decoder's facts and the conversion of a negative alone
 /// ([`lightcraft_pipeline::negative::positive`] reads nothing else), so the pixels are dropped as soon as it is measured
-/// and a file holds a few bytes instead of the thumbnail's 3 MiB. Only a file that is read before the settings it may
-/// end with are known keeps its pixels until it is measured.
+/// and a file holds a few bytes instead of the thumbnail's 3 MiB. A file that may convert a negative is read by
+/// [`ScanReader`](super::negative_read::ScanReader), which knows its measurement; none of the import's reads keeps its
+/// pixels (only a decode that gave no facts does).
 pub(super) struct AutoRead {
     /// The decode. When `measured`, its image is empty and its facts are the ones Auto uses.
     src: DecodedSource,
@@ -139,9 +140,9 @@ pub(super) struct AutoReader {
     wanted: bool,
     /// The import's own preset names Auto: it applies to every file, whatever its sidecar says.
     own_preset: bool,
-    /// The import's own preset converts a negative: every read is kept whole.
+    /// The import's own preset converts a negative: every file is read by `ScanReader`, not here.
     own_negative: bool,
-    /// The default presets that convert a negative (by id): a file they apply to keeps its read whole.
+    /// The default presets that convert a negative (by id): a file they apply to is read by `ScanReader`, not here.
     negative_defaults: std::collections::HashSet<String>,
     /// The camera profile the import's own preset names.
     own_profile: Option<String>,

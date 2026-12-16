@@ -118,7 +118,7 @@ pub(super) struct ReadyFile {
     /// backup copy this import made (not a backup that was already there). A Move's photo is `placed`.
     pub(super) written: Vec<crate::import_move::Written>,
     /// The file's thumbnail source, read for the Auto white balance of a preset ([`super::auto_read`]); `None` when
-    /// no preset of the import names Auto, or the file did not decode.
+    /// no preset of the import names Auto and the file's sidecar does not select Auto alone, or the file did not decode.
     pub(super) auto_read: Option<super::auto_read::AutoRead>,
     /// The measurement of the scan, when the settings the file is predicted to end with convert a negative without one
     /// ([`super::negative_read`]).

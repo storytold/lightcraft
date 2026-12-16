@@ -411,7 +411,9 @@ impl Written {
 pub(crate) fn remove_written(files: &[Written]) {
     for w in files {
         if FileId::of(&w.path).as_ref() == Some(&w.made) {
-            let _ = fs::remove_file(&w.path);
+            if let Err(e) = fs::remove_file(&w.path) {
+                log::warn!("import: {} could not be removed after the cancel: {e}", w.path.display());
+            }
         } else {
             log::warn!("import: {} is not the file written there any more: left in place", w.path.display());
         }

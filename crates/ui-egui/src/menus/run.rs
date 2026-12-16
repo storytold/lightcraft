@@ -1490,9 +1490,12 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let todo: Vec<u64> = selected.iter().filter(|photo| !ready(**photo)).map(|photo| photo.0).collect();
             // (a scan that can't be measured is converted without a measurement: the reason goes on to the result)
             let mut not_measured = None;
+            // (several photos are read in the background: the reply says so, and the conversion is not done yet)
+            let mut pending = None;
             // (the photos named are the ones converted: the selection can leave out the active photo)
             if !todo.is_empty() {
                 match app.run("develop.negative", json!({"photos": todo})) {
+                    Ok(v) if v.get("pending").and_then(Value::as_bool) == Some(true) => pending = Some(v),
                     Ok(v) => not_measured = v.get("notMeasured").cloned(),
                     Err(e) => return Some(Err(e)),
                 }
@@ -1506,6 +1509,16 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.fullscreen = false;
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
+            }
+            if let Some(job) = pending {
+                // (what is not measured is toasted when the job ends; `activity.list` shows the job)
+                let mut out = json!({"converted": false, "pending": true});
+                for key in ["photos", "frames"] {
+                    if let Some(v) = job.get(key) {
+                        out[key] = v.clone();
+                    }
+                }
+                return Some(Ok(out));
             }
             let mut out = json!({"converted": true});
             if let Some(why) = not_measured {

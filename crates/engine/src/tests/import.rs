@@ -5976,7 +5976,7 @@ fn preset_apply_of_an_auto_white_balance_preset_on_an_imported_photo() {
 }
 
 /// Two imported photos whose own Auto white balances differ from each other and from (3000 K, +40), with an Auto preset
-/// carrying those numbers; the first is on Auto, the second is not.
+/// carrying those numbers, both imported with no preset (neither is on Auto).
 fn two_photos_for_auto_wb(tag: &str) -> (Session, std::path::PathBuf, [lightcraft_catalog::PhotoId; 2], lightcraft_develop::Preset) {
     let dir = temp_dir(tag);
     write_png(&dir.join("one.png"), 40);
@@ -6285,7 +6285,7 @@ fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
     let _ = std::fs::remove_dir_all(src);
 }
 
-/// A synchronous import is one prepare and one commit: one Undo step however many files it lists, and a JPEG listed
+/// A synchronous import is one prepare and one commit: one Undo step however many files it lists, and a TIFF listed
 /// before the raw of its name does not take the raw's stem sidecar, however far apart they are in the list.
 #[test]
 fn a_long_import_is_one_undo_step_and_the_raw_keeps_its_stem_sidecar() {
@@ -6363,7 +6363,7 @@ fn converting_preset(id: &str, extra: serde_json::Value) -> lightcraft_develop::
     lightcraft_develop::Preset { id: id.into(), name: id.into(), group: "User Presets".into(), settings, favorite: false, builtin: false }
 }
 
-/// A PNG with a tonal range in every channel (a scan can be measured), distinct per seed.
+/// A PNG with a tonal range in every channel (a scan can be measured); its blue channel's offset is `seed % 40`.
 fn write_scan_png(path: &Path, seed: u8, w: usize, h: usize) {
     let data: Vec<[u8; 4]> = (0..w * h)
         .map(|i| {
@@ -6718,9 +6718,10 @@ fn a_sidecar_that_selects_auto_without_numbers_gets_the_photos_own_auto() {
 }
 
 /// The import look of a default Auto preset and the settings an import's own Auto preset gives may develop with different
-/// camera profiles: each is given the Auto of a read made with its own profile, not left on the preset's numbers.
+/// camera profiles: neither is left on its preset's numbers, each is given the Auto of its own read (a PNG
+/// looks the same under both fake profiles; that the look is read on its own profile is `tests::dcp`'s to show).
 #[test]
-fn the_look_and_the_settings_on_different_camera_profiles_each_get_their_own_auto() {
+fn the_look_and_the_settings_on_different_camera_profiles_neither_keep_their_presets_numbers() {
     use crate::import::ImportOptions;
     let src = temp_dir("auto-wb-two-profiles");
     write_png(&src.join("one.png"), 40);
@@ -6742,8 +6743,9 @@ fn the_look_and_the_settings_on_different_camera_profiles_each_get_their_own_aut
     let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(own), ..Default::default() });
     assert_eq!((p.develop.profile.id.as_str(), p.import_look.as_ref().map(|l| l.profile.id.as_str())), ("dcp:b", Some("dcp:a")));
     let look = p.import_look.as_ref().unwrap().wb;
-    // (the two fake profiles have the same colour, so the two Autos are equal: this checks each against its own read
-    // and that neither is left on a preset's numbers, not that the look avoids the settings' read; see `tests::dcp`)
+    // (a PNG does not change with a camera profile and the two fake profiles have the same colour, so the two Autos are
+    // equal: this checks that each is the Auto of its own read and neither is left on a preset's numbers; that the look
+    // is read on its own profile is `tests::dcp`'s)
     let (own_look, own_settings) =
         (crate::tests::dcp::own_auto_with(&mut s, p.id, p.import_look.as_ref().unwrap()), crate::tests::dcp::own_auto_with(&mut s, p.id, &p.develop));
     assert_eq!((look.temp, look.tint), (own_look.temp, own_look.tint), "the Auto on the look's profile");

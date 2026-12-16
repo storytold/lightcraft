@@ -93,10 +93,15 @@ fn keep_own_negative(current: &mut Value, own_settings: &Value, conversion: bool
         if !held || stated {
             continue;
         }
+        let add: Vec<(String, Value)> = own.iter().filter(|(k, _)| is_measurement(k) == is_m).map(|(k, v)| (k.clone(), v.clone())).collect();
+        // (no `negative` object for a preset that has no key of this group)
+        if add.is_empty() {
+            continue;
+        }
         if let Some(o) = current.as_object_mut() {
             let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
             if let Some(n) = n.as_object_mut() {
-                n.extend(own.iter().filter(|(k, _)| is_measurement(k) == is_m).map(|(k, v)| (k.clone(), v.clone())));
+                n.extend(add);
             }
         }
     }
