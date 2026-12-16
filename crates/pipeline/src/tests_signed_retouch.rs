@@ -254,3 +254,31 @@ fn luminance_nr_on_nonnegative_pixels_is_unchanged() {
         assert!(ours.data == shared.data, "Luminance {lum}: the filter changed on nonnegative pixels");
     }
 }
+
+/// The noise at black is measured before noise reduction, so moving only Luminance NR keeps the measurement a render
+/// cached, while the white balance it is measured after does not (#5637).
+#[test]
+fn luminance_nr_alone_keeps_the_noise_at_black() {
+    let src = scene();
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(N, N);
+    let mut s = DevelopSettings { spots: vec![spot(SpotMode::Heal)], ..settings() };
+    s.detail.nr_luminance = 20.0;
+    let before = plan(&src, &info, &s, &req);
+    assert!(before.signed_nr && crate::black_noise(&src, &info, &before).is_some(), "the heal works in the noise at black");
+
+    for (control, change) in [("nr_luminance", 60.0), ("nr_detail", 80.0), ("nr_contrast", 40.0)] {
+        let mut moved = s.clone();
+        match control {
+            "nr_luminance" => moved.detail.nr_luminance = change,
+            "nr_detail" => moved.detail.nr_detail = change,
+            _ => moved.detail.nr_contrast = change,
+        }
+        let after = plan(&src, &info, &moved, &req);
+        assert_ne!(after.lin_key, before.lin_key, "{control}: the image is rendered again");
+        assert_eq!(after.black_key, before.black_key, "{control}: the noise at black is kept");
+    }
+    let mut tungsten = s.clone();
+    tungsten.wb.mode = lightcraft_develop::WbMode::Tungsten;
+    assert_ne!(plan(&src, &info, &tungsten, &req).black_key, before.black_key, "the white balance is measured through");
+}
