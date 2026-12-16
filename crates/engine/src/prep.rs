@@ -406,7 +406,7 @@ pub fn background_lanes() -> usize {
 
 /// One worker while the user is busy, half the machine at rest. The lanes and sessions share
 /// each pool. Only hold the lock while getting the pool, and retry a failed start on a later build.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
 pub(crate) fn render_pool(light: bool) -> Result<Arc<rayon::ThreadPool>, String> {
     use std::sync::Mutex;
     static LIGHT: Mutex<Option<Arc<rayon::ThreadPool>>> = Mutex::new(None);
@@ -416,16 +416,26 @@ pub(crate) fn render_pool(light: bool) -> Result<Arc<rayon::ThreadPool>, String>
     if let Some(pool) = &*slot {
         return Ok(pool.clone());
     }
+    let pool = new_render_pool(light)?;
+    *slot = Some(pool.clone());
+    Ok(pool)
+}
+
+/// A new pool of the size the process-wide one has: one worker while the user is busy, else half the machine.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_render_pool(light: bool) -> Result<Arc<rayon::ThreadPool>, String> {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let threads = if light { 1 } else { (cores / 2).clamp(1, 32) };
-    let pool = rayon::ThreadPoolBuilder::new()
+    // (tests: every build has pools of its own, and many builds run at once: a few workers each show
+    // that the pace changes, as a wide pool per build would only make them crowd each other out)
+    #[cfg(test)]
+    let threads = threads.min(4);
+    rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(move |i| format!("lc-previews-{threads}-{i}"))
         .build()
-        .map_err(|e| format!("could not start background preview workers: {e}"))?;
-    let pool = Arc::new(pool);
-    *slot = Some(pool.clone());
-    Ok(pool)
+        .map(Arc::new)
+        .map_err(|e| format!("could not start background preview workers: {e}"))
 }
 
 /// A cheap identity of the photos a build prepares: a build is started once per view. `scope`

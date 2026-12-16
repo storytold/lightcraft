@@ -52,6 +52,9 @@ pub struct PreviewBuild {
     /// [`test_gate`]). Captured by `build` on the calling thread; production builds never have one.
     #[cfg(test)]
     pub(crate) gate: Option<Arc<test_gate::PreviewGate>>,
+    /// Test-only: this build's render pools, at rest and light ([`Self::pool`]).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) pools: std::sync::Mutex<[Option<Arc<rayon::ThreadPool>>; 2]>,
 }
 
 impl PreviewBuild {
@@ -100,6 +103,27 @@ impl PreviewBuild {
         self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// The pool this build renders on: the process-wide one ([`crate::prep::render_pool`]).
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    fn pool(&self, light: bool) -> std::result::Result<Arc<rayon::ThreadPool>, String> {
+        crate::prep::render_pool(light)
+    }
+
+    /// Tests: a pool of this build's own, as wide as the process-wide one. Tests run many builds at once in
+    /// one process; on a shared pool a worker waiting in a nested call picks up another test's whole
+    /// render (one that may wait for its test to release it), so builds would stall past the tests' waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn pool(&self, light: bool) -> std::result::Result<Arc<rayon::ThreadPool>, String> {
+        let mut pools = self.pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = &mut pools[usize::from(light)];
+        if let Some(pool) = slot {
+            return Ok(pool.clone());
+        }
+        let pool = crate::prep::new_render_pool(light)?;
+        *slot = Some(pool.clone());
+        Ok(pool)
+    }
+
     /// Only the render belongs on the pool. Queue, foreground and shared-photo waits stay on
     /// the lane. As in the face scan, decodes count at the memory gate but must never wait there:
     /// a worker doing nested parallel work may pick up a second job while holding a permit.
@@ -107,7 +131,7 @@ impl PreviewBuild {
         let render = || run_photo_cancellable(jobs, Some(&self.cancel), force);
         #[cfg(not(target_arch = "wasm32"))]
         if self.background {
-            return match crate::prep::render_pool(light.load(Ordering::Relaxed)) {
+            return match self.pool(light.load(Ordering::Relaxed)) {
                 Ok(pool) => pool.install(render),
                 Err(e) => {
                     *self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
