@@ -12,7 +12,8 @@
 //! 3. tone map — contrast / whites / blacks filmic curve on luminance, highlight desaturation
 //! 4. colour — colour mixer, Point Color, vibrance, saturation, local hue, B&W, colour grading (OkLCh)
 //! 5. display — gamut map to the output space (sRGB unless [`RenderRequest::space`] says otherwise), encode, tone curves (parametric + point), vignette, grain
-//!    (from process V18 the tone curves and Whites run between 3 and 4 instead: [`curve_stage`])
+//!    (from process V18 the colour mixer, then the tone curves and Whites, run between 3 and 4 instead:
+//!    [`mixer_stage`], [`curve_stage`])
 //!
 //! Spatial parameters are specified relative to the image's long edge, so a 400 px preview and a
 //! 60 MP export look alike.
@@ -35,9 +36,16 @@ pub mod curve_input;
 pub mod curve_stage;
 #[rustfmt::skip]
 mod curve_stage_model;
+pub mod default_tone;
+#[rustfmt::skip]
+mod default_tone_model;
 pub mod dust;
 pub mod finish;
 pub mod geometry;
+pub mod grading_stage;
+#[rustfmt::skip]
+mod grading_stage_model;
+pub mod hs_range;
 pub mod lens_blur;
 pub mod light_v3;
 // generated (`light_v3_params.rs`), kept in its own compact layout
@@ -48,6 +56,9 @@ pub mod local_tone;
 pub mod lut;
 pub mod mask_space;
 pub mod masks;
+pub mod mixer_stage;
+#[rustfmt::skip]
+mod mixer_stage_model;
 pub mod negative;
 pub mod nrc_joint;
 pub mod optics;
@@ -126,6 +137,11 @@ pub struct SourceInfo {
     /// the developed pixels (Bradford, linear Rec.2020).
     pub camera_color: Option<Arc<CameraColor>>,
     pub camera_tone: Option<tone::CameraTone>,
+    /// The raw is rendered through a camera profile without a tone curve of its own (a DCP without
+    /// `ProfileToneCurve`, such as Adobe Standard): from process V18 its base tone is the fitted default curve,
+    /// with the scene shifted by this many stops, the camera's measured exposure offset
+    /// ([`default_tone`]; 0 for a camera not measured). `None`: the profile has its own curve, or no profile.
+    pub default_tone: Option<f32>,
     /// Segmentation mattes stored in the file (DNG semantic masks): AI masks use them.
     pub mattes: Option<Arc<masks::Mattes>>,
     /// The raw's own local tone mapping (DNG `ProfileGainTableMap`), rendered only when the
@@ -139,6 +155,9 @@ pub struct SourceInfo {
     /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), so a
     /// preview looks like the full-size render scaled down (issue #960).
     pub native_long: Option<usize>,
+    /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
+    /// limits match the original export without aspect-ratio rounding, #5527).
+    pub native_size: Option<(usize, usize)>,
 }
 
 impl Default for SourceInfo {
@@ -152,10 +171,12 @@ impl Default for SourceInfo {
             legacy_relative_wb: false,
             camera_color: None,
             camera_tone: None,
+            default_tone: None,
             mattes: None,
             local_tone: None,
             proraw: None,
             native_long: None,
+            native_size: None,
         }
     }
 }
@@ -335,6 +356,8 @@ pub(crate) struct Prepared {
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
     pub air: f32,
+    /// The whole frame's tonal range for process V18's Highlights (before exposure; [`Plan::hs_range`]).
+    pub hs_range: Option<hs_range::FrameRange>,
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
     pub px_per_long: f64,
@@ -354,6 +377,12 @@ pub fn native_output_size(src_w: usize, src_h: usize, s: &DevelopSettings) -> (f
 /// The geometric frame `render` uses for `src` (lens data, automatic CA estimate included).
 pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_crop: bool) -> geometry::Frame {
     let mut frame = geometry::Frame::with_lens(src.width, src.height, s, apply_crop, info.lens.as_ref());
+    frame.native_size = info.native_size.or_else(|| {
+        let src_long = src.width.max(src.height);
+        let nl = info.native_long.filter(|&n| n > src_long && src_long > 0)?;
+        let scale = nl as f64 / src_long as f64;
+        Some((((src.width as f64 * scale).round() as usize).max(1), ((src.height as f64 * scale).round() as usize).max(1)))
+    });
     if s.optics.remove_ca && s.section_enabled("optics") {
         frame.add_lateral_ca(optics::estimate_lateral_ca(src));
         if apply_crop {
@@ -491,7 +520,7 @@ struct CacheEntry {
     lin: Option<(u64, Arc<Rgb32f>)>,
     /// The joint colour NR's noise model of the whole frame ([`colour_noise`]), keyed by [`Plan::noise_key`].
     colour_noise: Option<(u64, nrc_joint::JointNoise)>,
-    /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::noise_key`] too.
+    /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::black_key`].
     black_noise: Option<(u64, Option<f32>)>,
     planes: local::Planes,
 }
@@ -530,10 +559,16 @@ pub struct Plan<'a> {
     /// Key of the whole frame's noise model for the joint colour NR ([`colour_noise`]): what it is
     /// measured after (everything before the colour NR), not the colour NR's own settings.
     pub noise_key: u64,
+    /// Key of the whole frame's noise at black ([`black_noise`]): what it is measured after, everything before
+    /// noise reduction. Unlike [`Self::noise_key`] it leaves out the luminance NR settings, which it doesn't read.
+    pub black_key: u64,
     /// Red eye / pet eye corrections with their detected pupils, in output pixels.
     pub eyes: Vec<redeye::EyeK>,
     /// The whole frame's dehaze airlight, for a windowed render (which can't see the whole frame).
     pub fixed_air: Option<f32>,
+    /// Process V18 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
+    /// every render of the photo (a window, a preview, an export) shares it.
+    pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
     /// the result is cut to.
@@ -589,6 +624,12 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let mut fixed_air = None;
     let mut frame_context = None;
     let mut keep = None;
+    // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
+    let hs_range = hs_range::wanted(s).then(|| {
+        let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(&frame);
+        local::frame_range(src, info, s, &frame, pw.max(1), ph.max(1))
+    });
+    let hs_range = hs_range.flatten();
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {
@@ -608,7 +649,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // (spots grow the rendered window of 8-bit renders, the lens blur that of every
             // render; a grown window is cut back to the request)
             let work = if req.depth == OutputDepth::U8 { spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win) } else { win };
-            let mut work = lens_blur::window_for_reads(s, full_w, full_h, px_per_long, work);
+            let mut work = lens_blur::window_for_reads(s, masks::max_masks(&frame, full_w, full_h), full_w, full_h, px_per_long, work);
             if local::joint_colour_nr(s)
                 && let Some(params) = local::nrc_params(s, detail_scale)
             {
@@ -665,6 +706,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     ));
     let lens_subject = lens_blur::subject_estimate(src, s, info.mattes.as_deref()).map(Arc::new);
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
+    let black_key = hash_of((pre_nr_key, detail_scale.to_bits()));
     Plan {
         settings,
         frame,
@@ -679,8 +721,10 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         lin_key,
         pre_nr_key,
         noise_key,
+        black_key,
         eyes,
         fixed_air,
+        hs_range,
         keep,
         mattes: info.mattes.clone(),
         lens_subject,
@@ -721,6 +765,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                 h: t.h,
                 eyes: Vec::new(),
                 fixed_air: None,
+                hs_range: None,
                 keep: None,
                 mattes: None,
                 lens_subject: None,
@@ -944,13 +989,13 @@ fn prepare_cpu(
     lap("sample", t);
 
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
-    let mut black = cached.as_ref().and_then(|e| e.black_noise).filter(|(k, _)| *k == plan.noise_key);
+    let mut black = cached.as_ref().and_then(|e| e.black_noise).filter(|(k, _)| *k == plan.black_key);
     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
         Some((_, img)) => img,
         None => {
             // Without a cache the resampled buffer is ours: work on it in place.
             let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-            let (_, b) = *black.get_or_insert_with(|| (plan.noise_key, black_noise(src_img, info, plan)));
+            let (_, b) = *black.get_or_insert_with(|| (plan.black_key, black_noise(src_img, info, plan)));
             lin_cpu(&mut img, info, plan, b);
             if colour_noise.is_none() {
                 colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
@@ -977,6 +1022,7 @@ fn prepare_cpu(
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
+    prep.hs_range = plan.hs_range;
     lap("prepare", t);
     if let Some((a, c)) = shared {
         c.put(CacheEntry { src: Arc::downgrade(a), geo, sampled, lin: Some((lin_key, lin)), colour_noise, black_noise: black, planes });
