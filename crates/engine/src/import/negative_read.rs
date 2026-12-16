@@ -181,7 +181,7 @@ impl ScanReader {
     /// measured): a file keeps the Auto and what it was worked out on, never the pixels.
     ///
     /// A Cancel stops the reading. A file that was to be read and was not is not imported without: it comes back as a
-    /// failure (its copy, if a Move placed one, is rolled back), and the result is `true`: the batch is cut short.
+    /// failure (what the import wrote for it, a copy or a Move's placed file and its backup, is removed), and the result is `true`: the batch is cut short.
     pub(super) fn read(&self, auto: &AutoReader, items: &mut [PreparedItem], cancel: &std::sync::atomic::AtomicBool) -> bool {
         use rayon::prelude::*;
         use std::sync::atomic::Ordering::Relaxed;
@@ -271,9 +271,7 @@ impl ScanReader {
                             None => ("read", "cancelled before its Auto white balance was read"),
                         };
                         if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Failed(String::new(), String::new())) {
-                            if let Some(pl) = &r.placed {
-                                crate::import_move::rollback(pl);
-                            }
+                            r.undo_disk();
                             log::info!("import: {} was not {what}: cancelled", r.stored);
                             *slot = PreparedItem::Failed(r.path, reason.into());
                         }

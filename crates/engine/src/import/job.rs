@@ -166,6 +166,11 @@ impl Prepared {
         job.auto_reader.read(&mut self.items, cancel)
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_scans(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        job.scan_reader.read(&job.auto_reader, &mut self.items, cancel)
+    }
+
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
     /// Move (their sources were never touched). Copies stay, like copies of a failed commit.
     pub fn rollback(&self) {
