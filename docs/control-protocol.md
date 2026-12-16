@@ -295,7 +295,18 @@ places (`EngineError::LightroomCatalog`, so `lightcraft-cli --library` and `mcp 
 
 ### Import Lightroom Catalog: where the catalog goes
 
-`file.importLightroom {path?, into?, name?, location?}` (File ▸ Import Lightroom Catalog…, issue #2672). With `into`
+For one catalog, **Choose File Types…** (`button:lightroomFileTypes`) lists the original count for each
+extension. Uncheck a type with `check:lightroomType-psd`, for example. All types start checked.
+Virtual copies follow their original. The list includes videos and offline originals.
+
+`library.inspectLightroom {path, typesOnly: true}` returns `fileTypes` (for example `{"arw": 4, "mov": 2}`)
+from the catalog without checking the originals. Omit `typesOnly` to also get the `missing` list.
+Both import commands accept `fileTypes`, a nonempty array of extensions such as `["arw","mov"]`.
+Case and a leading dot are optional. The job skips excluded originals before any original file checks,
+reports the number of skipped image records (including copies) as `excludedImages`, and fails if
+no original matches. Omit `fileTypes` to import every supported type. Multi-catalog imports take all types.
+
+`file.importLightroom {path?, into?, name?, location?, fileTypes?}` (File ▸ Import Lightroom Catalog…, issue #2672). With `into`
 it acts without asking: `"open"` imports into the library open now (`library.importLightroom`); `"new"` creates the
 library `name` (default: the catalog's file name without `.lrcat`, or `Travel 2`… when taken) in the folder
 `location` (a full path; default: the open library's parent folder) under `app.newLibrary`'s rules, opens it and

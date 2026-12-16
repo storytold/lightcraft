@@ -79,6 +79,7 @@ impl LightroomLibraryToken {
 
 /// Filesystem-free result of catalog preparation.
 pub struct PreparedLightroom {
+    excluded_images: usize,
     pub(crate) data: CatalogImport,
     pub(crate) normal: Prepared,
     pub(crate) index: ImportIndex,
@@ -208,6 +209,7 @@ impl LightroomProgress {
 
 /// A Lightroom import detached from the owner thread.
 pub struct LightroomJob {
+    file_types: Option<lightroom_catalog::FileTypes>,
     path: PathBuf,
     update_existing: bool,
     import: ImportJob,
@@ -235,6 +237,7 @@ impl LightroomJob {
             ..LightroomProgress::default()
         };
         Ok(Self {
+            file_types: None,
             path,
             update_existing,
             import,
@@ -243,6 +246,12 @@ impl LightroomJob {
             progress,
             placeholder: crate::cloud_files::path_is_placeholder,
         })
+    }
+
+    /// Restrict this job to the chosen original formats, before any original is probed.
+    pub fn with_file_types(mut self, types: Option<lightroom_catalog::FileTypes>) -> Self {
+        self.file_types = types;
+        self
     }
 
     /// Tests: tell online-only placeholders by `placeholder` (a test can't make a real one).
@@ -281,6 +290,10 @@ impl LightroomJob {
         )
         .map_err(|e| if cancel.load(Ordering::Relaxed) { cancelled() } else { error(e) })?;
         lightroom_catalog::validate_for_job(&data).map_err(error)?;
+        let excluded_images = match &self.file_types {
+            Some(types) => data.keep_file_types(types).map_err(error)?,
+            None => 0,
+        };
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
@@ -300,6 +313,7 @@ impl LightroomJob {
         let index_path = self.archive_dir.as_ref().map(|dir| dir.join("lightroom-index.json"));
         let index = lightroom_catalog::load_index(index_path.as_deref())?;
         Ok(PreparedLightroom {
+            excluded_images,
             data,
             normal,
             index,
@@ -379,6 +393,7 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
     };
     let mut report = applied.report;
     if let Some(o) = report.as_object_mut() {
+        o.insert("excludedImages".into(), serde_json::json!(prepared.excluded_images));
         o.insert("cloudOnly".into(), serde_json::json!(prepared.cloud_only.len()));
     }
     let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
@@ -455,6 +470,7 @@ mod tests {
             token: LightroomLibraryToken::capture(s),
             missing_sources: HashSet::new(),
             cloud_only: HashSet::new(),
+            excluded_images: 0,
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: true,
@@ -498,6 +514,7 @@ mod tests {
             token: LightroomLibraryToken::capture(s),
             missing_sources: [normalize(path)].into_iter().collect(),
             cloud_only: HashSet::new(),
+            excluded_images: 0,
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: false,
@@ -649,6 +666,7 @@ mod tests {
                 token,
                 missing_sources: HashSet::new(),
                 cloud_only: HashSet::new(),
+                excluded_images: 0,
                 update_existing: false,
                 now: "2026-01-01T00:00:00".into(),
                 cancelled: false,

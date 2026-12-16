@@ -40,6 +40,30 @@ fn sample() -> CatalogImport {
         skipped: Vec::new(),
     }
 }
+#[test]
+fn file_type_counts_include_video_once_and_virtual_copies_stay_with_their_master() {
+    let mut data = sample();
+    let mut video = data.photos[1].clone();
+    video.source_id = 3;
+    video.uuid = "clip".into();
+    video.path = "/missing/clip.MoV".into();
+    video.image = row(json!({"id_local":3,"fileFormat":"VIDEO"}));
+    data.photos.push(video);
+    refuse_non_media(&mut data);
+    let info = data.inspection(true);
+    assert_eq!(info["fileTypes"], json!({"arw":1, "mov":1}));
+    assert!(info.get("missing").is_none());
+    let mut stills = data.clone();
+    stills.keep_file_types(&FileTypes::from(["arw".into()])).unwrap();
+    assert_eq!(stills.photos.len(), 2);
+    assert_eq!(stills.members, data.members);
+    validate(&stills).unwrap();
+    data.keep_file_types(&FileTypes::from(["mov".into()])).unwrap();
+    assert!(data.members.is_empty());
+    assert_eq!(data.photos.len(), 1);
+    assert!(is_catalog_video(&data.photos[0]));
+}
+
 /// A crafted `.lrcat` that names a program as a photo's original gets no record for it, so
 /// Photo ▸ Edit In ▸ Open Original has nothing to hand the system opener (#2135). Its virtual
 /// copies go with it; the catalog's real photos still import.
@@ -1928,6 +1952,37 @@ fn catalog_with_files(path: &Path, photos: &Path, names: &[&str]) {
     }
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, native_catalog_rows(&tables, None)).unwrap();
+}
+
+#[test]
+fn excluded_file_types_are_never_probed_or_imported() {
+    let root = std::env::temp_dir().join(format!("lightcraft-lrcat-file-types-{}", std::process::id()));
+    let catalog = root.join("Travel.lrcat");
+    catalog_with_files(&catalog, &root, &["photo.ArW", "edit.PSD"]);
+    let mut s = crate::Session::new().with_fs();
+    assert!(s.execute("library.inspectLightroom", &json!({"path":catalog, "typesOnly":"yes"})).is_err());
+    let request = json!({"path":catalog, "fileTypes":[".ARW"]});
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, catalog.clone(), false)
+        .unwrap()
+        .with_file_types(parse_file_types(&request).unwrap())
+        .with_placeholder_check(|path| {
+            assert!(path.ends_with("photo.ArW"), "probed excluded original: {path:?}");
+            true
+        });
+    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+    assert_eq!(prepared.cloud_only.len(), 1);
+    assert_eq!(prepared.photo_count(), 1);
+    for bad in [json!([]), json!("arw"), json!(["*.arw"]), json!(["tif"])] {
+        assert!(s.execute("library.importLightroom", &json!({"path": catalog, "fileTypes":bad})).is_err());
+        assert!(s.catalog.is_empty());
+    }
+    // Missing originals are normally added as offline photos. Exclusions apply to these too.
+    std::fs::remove_dir_all(root.join("Photos")).unwrap();
+    let report = s.execute("library.importLightroom", &request).unwrap();
+    assert_eq!(report["excludedImages"], 1);
+    assert_eq!(s.catalog.len(), 1);
+    assert_eq!(album_named(&s, "Keepers").photos.len(), 1);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A failed import leaves the photos its file step touched as they were: the one it added is gone, the one browsed in

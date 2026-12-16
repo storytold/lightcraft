@@ -200,6 +200,25 @@ fn cancel_does_nothing() {
     assert!(!f.root.join("Travel").exists());
 }
 
+/// A failed type lookup must not silently retry an unfiltered import and create an empty library.
+#[test]
+fn failed_file_type_inspection_leaves_the_library_and_destination_untouched() {
+    let f = Fixture::new("types-failed");
+    let mut h = f.app(false);
+    h.app.run("file.importLightroom", json!({"path": f.lrcat()})).unwrap();
+    h.step();
+    h.step();
+    click(&mut h, "button:lightroomFileTypes");
+    let report = import_ends(&mut h, &f.lrcat);
+    assert!(report["error"].is_string());
+    h.step();
+    click(&mut h, "button:dialogOk");
+    assert!(destination(&h).is_some());
+    assert!(h.app.lightroom.is_none());
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+    assert!(!f.root.join("Travel").exists());
+}
+
 /// An empty library has nothing to merge with: the window opens on Merge.
 #[test]
 fn an_empty_library_opens_the_window_on_merge() {
@@ -617,7 +636,18 @@ fn the_destination_window_keeps_the_other_catalogs_only_when_it_starts_an_import
     let Some(Dialog::LightroomDestination { catalog, library, photos, name, location, generation, then, .. }) = h.app.ui.dialog.clone() else {
         panic!("no destination window")
     };
-    let merge = Dialog::LightroomDestination { catalog, library, photos, new_library: false, name, location, dont_ask: false, generation, then };
+    let merge = Dialog::LightroomDestination {
+        catalog,
+        library,
+        photos,
+        new_library: false,
+        name,
+        location,
+        dont_ask: false,
+        generation,
+        then,
+        file_types: Default::default(),
+    };
     crate::lightroom_destination::confirm(&mut h.app, &merge).unwrap();
     assert!(h.app.lightroom.is_some(), "the first catalog is importing");
     assert_eq!(queued(&h), Some((f.lrcat(), vec![second])), "the second follows it, bound to its import");

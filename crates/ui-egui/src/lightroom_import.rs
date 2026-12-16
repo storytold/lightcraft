@@ -180,6 +180,7 @@ fn busy(app: &LightcraftApp) -> Result<(), String> {
 fn spawn_inspect(
     path: PathBuf,
     temp: Option<PathBuf>,
+    types_only: bool,
     cancel: Arc<AtomicBool>,
     progress: LightroomProgress,
     tx: mpsc::Sender<Message>,
@@ -191,7 +192,7 @@ fn spawn_inspect(
             let result = lightcraft_engine::guard::catch("Lightroom inspect", || {
                 lightcraft_engine::lightroom_catalog::read_source(&path, temp.as_deref(), &cancel, &progress.catalog_total, &progress.catalog_done)
             })
-            .and_then(|r| r.map(inspect_report));
+            .and_then(|r| r.map(|data| data.inspection(types_only)));
             let _ = tx.send(Message::Inspected(result));
             ctx.request_repaint();
         })
@@ -249,19 +250,6 @@ fn spawn_finalize(
     unsupported_wasm().map(|_| ())
 }
 
-/// What `status` and the result window show for an inspected catalog: counts, missing originals,
-/// warnings and skipped images.
-#[cfg(not(target_arch = "wasm32"))]
-fn inspect_report(data: lightcraft_engine::lightroom_catalog::CatalogImport) -> Value {
-    json!({
-        "photos": data.photos.len(),
-        "collections": data.collections.iter().filter(|r| r.get("systemOnly").and_then(Value::as_f64).unwrap_or(0.0) == 0.0).count(),
-        "missing": data.photos.iter().filter(|p| !p.original_is_file()).map(|p| &p.path).collect::<Vec<_>>(),
-        "warnings": data.warnings,
-        "skipped": data.skipped,
-    })
-}
-
 /// The task is over: keep its result (with the catalog's `path`) for `status` and say how it went.
 fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value) {
     let kind = task.kind;
@@ -280,6 +268,8 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
         }
     } else if value.get("cancelled").and_then(Value::as_bool).unwrap_or(false) {
         crate::i18n::tr(if matches!(kind, Kind::Inspect) { "Lightroom inspection cancelled" } else { "Lightroom import cancelled" }).into()
+    } else if matches!(kind, Kind::Inspect) && value.get("missing").is_none() {
+        crate::i18n::tr("File types counted without checking the originals.").to_owned()
     } else if matches!(kind, Kind::Inspect) {
         let photos = value["photos"].as_u64().unwrap_or(0);
         let collections = value["collections"].as_u64().unwrap_or(0);
@@ -348,6 +338,9 @@ pub(crate) fn import_batch(
     rest: &[String],
     req: &crate::lightroom_destination::Request,
 ) -> Result<Value, String> {
+    if !rest.is_empty() && req.file_types.is_some() {
+        return Err(crate::i18n::tr("Choose one catalog at a time to filter by file type.").to_owned());
+    }
     let r = crate::lightroom_destination::import(app, first, req)?;
     if !rest.is_empty() {
         if app.lightroom.as_ref().is_some_and(|t| t.path == std::path::Path::new(first)) {
@@ -430,22 +423,26 @@ fn result_dialog(value: &Value, summary: &str, catalog: &lightcraft_catalog::Cat
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start_inspect(app: &mut LightcraftApp, path: PathBuf, ctx: &egui::Context) -> Result<Value, String> {
+fn start_inspect(app: &mut LightcraftApp, path: PathBuf, types_only: bool, ctx: &egui::Context) -> Result<Value, String> {
     busy(app)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let progress = LightroomProgress::default();
     let (tx, rx) = mpsc::channel();
     let temp = lightcraft_engine::lightroom_catalog::backup_temp_root(&app.session);
-    spawn_inspect(path.clone(), temp, cancel.clone(), progress.clone(), tx, ctx.clone())?;
+    spawn_inspect(path.clone(), temp, types_only, cancel.clone(), progress.clone(), tx, ctx.clone())?;
     app.lightroom_last = None;
     app.lightroom = Some(LightroomTask::new(&app.session, Kind::Inspect, path.clone(), cancel, progress, rx));
     Ok(json!({"running": true, "kind": "inspect", "path": path}))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start_import(app: &mut LightcraftApp, path: PathBuf, update_existing: bool, ctx: &egui::Context) -> Result<Value, String> {
+fn start_import(app: &mut LightcraftApp, path: PathBuf, params: &Value, ctx: &egui::Context) -> Result<Value, String> {
     busy(app)?;
-    let job = lightcraft_engine::lightroom_job::LightroomJob::new(&mut app.session, path.clone(), update_existing).map_err(|e| e.to_string())?;
+    let update_existing = params.get("updateExisting").and_then(Value::as_bool).unwrap_or(false);
+    let types = lightcraft_engine::lightroom_catalog::parse_file_types(params)?;
+    let job = lightcraft_engine::lightroom_job::LightroomJob::new(&mut app.session, path.clone(), update_existing)
+        .map_err(|e| e.to_string())?
+        .with_file_types(types);
     let cancel = Arc::new(AtomicBool::new(false));
     let progress = job.progress();
     let (tx, rx) = mpsc::channel();
@@ -480,9 +477,9 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value, ctx: &egui::Context
         }
         let Some(path) = path else { return Err("missing `path`".into()) };
         let result = if id == "library.inspectLightroom" {
-            start_inspect(app, path, ctx)
+            start_inspect(app, path, lightcraft_engine::lightroom_catalog::types_only(p)?, ctx)
         } else {
-            start_import(app, path, p.get("updateExisting").and_then(Value::as_bool).unwrap_or(false), ctx)
+            start_import(app, path, p, ctx)
         }?;
         if wait {
             return wait_for(app, ctx, std::time::Duration::from_secs(600));
@@ -924,7 +921,7 @@ mod tests {
 
     #[test]
     fn inspect_report_keeps_empty_catalog_shape() {
-        let report = inspect_report(CatalogImport {
+        let report = CatalogImport {
             source: "synthetic.lrcat".into(),
             catalog_id: None,
             catalog_path: None,
@@ -934,7 +931,8 @@ mod tests {
             collection_content: Vec::new(),
             warnings: vec!["warning".into()],
             skipped: Vec::new(),
-        });
+        }
+        .inspection(false);
         assert_eq!(report["photos"], 0);
         assert_eq!(report["collections"], 0);
         assert_eq!(report["missing"], serde_json::json!([]));
