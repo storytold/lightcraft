@@ -380,7 +380,8 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         out.iso = m.iso;
         out.film.camera = text(&m.film_camera);
         out.film.lens = text(&m.film_lens);
-        if o.film_camera_as_exif {
+        // a format without XMP would lose the scanner with the substitution (nothing records it), so its Exif stays the scanner's
+        if o.film_camera_as_exif && o.format.carries_xmp() {
             // the scanner (or the camera that copied the negative) goes to `lc:`, so the file still names it
             if let Some(camera) = text(&m.film_camera) {
                 // a blank field is recorded as blank (`Some("")`), so a re-import does not read the film camera as the device

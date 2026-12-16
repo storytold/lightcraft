@@ -2335,3 +2335,23 @@ fn film_camera_as_exif_is_an_off_by_default_boolean_option() {
     assert!(ExportOptions::from_json(&json!({"filmCameraAsExif": true})).film_camera_as_exif);
     assert!(ExportOptions::from_params(&json!({"filmCameraAsExif": "yes"})).is_err());
 }
+
+/// `filmCameraAsExif` replaces the scanner in Exif only where the file keeps it in XMP: an AVIF has no XMP, so its Exif
+/// keeps the scanner's Make and Model, while a JPEG gets the film camera.
+#[test]
+fn film_camera_as_exif_keeps_the_scanner_in_a_format_without_xmp() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.film_camera, p.meta.film_lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let exif_of = |format| {
+        let o = ExportOptions { format, film_camera_as_exif: true, ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let file = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        lightcraft_meta::extract(&file)
+    };
+    let avif = exif_of(ExportFormat::Avif);
+    assert_eq!((avif.make.as_deref(), avif.model.as_deref()), (Some("Epson"), Some("V600")));
+    let jpeg = exif_of(ExportFormat::Jpeg);
+    assert_eq!((jpeg.make, jpeg.model.as_deref()), (None, Some("Pentax K1000")));
+}
