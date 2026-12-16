@@ -100,9 +100,10 @@
 //!   later snapshot (compaction, or closing), which first keeps the files as they were at open
 //!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
 //!   files stay even if that snapshot then fails and the library is still in its old format.
-//!   Until the new snapshot is written, ops carrying a denoiser pin, or an album with a Custom Order
-//!   (`Op::AddAlbum`, alone or in a batch), use a journal tag older builds refuse. Otherwise they
-//!   would accept the op and silently drop the new field.
+//!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older builds
+//!   refuse, and an album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that
+//!   format-15 builds refuse too (the denoiser tag is one they know). Otherwise they would accept
+//!   the op and silently drop the new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -321,12 +322,15 @@ fn record(seq: u64, body: String) -> String {
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
 }
 
-/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin or an album's
-/// Custom Order.
+/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin
+/// (`PinnedDenoise`, known since format 15) or an album's Custom Order (`PinnedAlbumOrder`, new in
+/// format 16, so format-15 builds refuse it too: they would parse a `PinnedDenoise` op, keep the
+/// album and drop its order).
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ProtectedOp<T> {
     PinnedDenoise { change: T },
+    PinnedAlbumOrder { change: T },
 }
 
 fn has_denoiser_pin(op: &Op) -> bool {
@@ -336,9 +340,16 @@ fn has_denoiser_pin(op: &Op) -> bool {
         Op::SetVersions { versions, .. } => versions.iter().any(|v| v.settings.enhance.denoise_model.is_some()),
         Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
         Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
-        // an older build would keep the album and drop its Custom Order
-        Op::AddAlbum { album } => !album.photo_order.is_empty(),
         Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        _ => false,
+    }
+}
+
+/// An album with a Custom Order: an older build would keep the album and drop its order.
+fn has_album_order(op: &Op) -> bool {
+    match op {
+        Op::AddAlbum { album } => !album.photo_order.is_empty(),
+        Op::Batch { ops } => ops.iter().any(has_album_order),
         _ => false,
     }
 }
@@ -374,7 +385,10 @@ fn decode_line(line: &str) -> Line {
     if crc32fast::hash(body.as_bytes()) != crc {
         return Line::Bad;
     }
-    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(|ProtectedOp::PinnedDenoise { change }| change)) {
+    let protected = |p: ProtectedOp<Op>| match p {
+        ProtectedOp::PinnedDenoise { change } | ProtectedOp::PinnedAlbumOrder { change } => change,
+    };
+    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(protected)) {
         Ok(op) => Line::Record(seq, op),
         Err(_) => Line::Newer(seq),
     }
@@ -1030,7 +1044,9 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some() && has_denoiser_pin(op) {
+            let line = if self.behind.is_some() && has_album_order(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
+            } else if self.behind.is_some() && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
             } else {
                 encode_record(seq, op)

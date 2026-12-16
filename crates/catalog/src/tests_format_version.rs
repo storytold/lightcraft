@@ -597,6 +597,14 @@ fn an_album_with_a_custom_order_is_protected_while_the_library_is_in_its_old_for
         assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
         let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
         assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+        // what a format-15 build knows: a plain op, or the denoiser tag around one
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "op", rename_all = "camelCase")]
+        enum Format15 {
+            PinnedDenoise { change: Op },
+        }
+        let format15 = serde_json::from_str(body).map(|Format15::PinnedDenoise { change }| change);
+        assert!(format15.is_err(), "a format-15 build refuses it too");
     }
 }
 
