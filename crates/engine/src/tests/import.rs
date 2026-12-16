@@ -6257,6 +6257,51 @@ fn a_sidecar_with_a_negative_conversion_keeps_its_read_whole_for_auto() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// A default preset that converts a negative keeps whole the reads of the files it applies to, not of every file: a
+/// rendered image takes the other default preset, which does not.
+#[test]
+fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
+    use crate::import::{ImportJob, ImportOptions};
+    let src = temp_dir("auto-wb-negative-default");
+    write_png_sized(&src.join("one.png"), 40, 512, 341);
+    let negative = lightcraft_develop::Preset {
+        id: "user.1.negative".into(),
+        settings: json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}, "negative": {"enabled": true}}),
+        ..auto_foreign_preset()
+    };
+    let reduced_with = |raw: &str, other: &str| {
+        let mut s = Session::new().with_fs();
+        s.presets.extend([auto_foreign_preset(), negative.clone()]);
+        s.import_defaults.raw_preset = Some(raw.into());
+        s.import_defaults.other_preset = Some(other.into());
+        let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+        let path = src.join("one.png").to_string_lossy().into_owned();
+        job.prepare(&[path], &std::sync::atomic::AtomicBool::new(false)).auto_reads_reduced()
+    };
+    assert_eq!(reduced_with("user.1.negative", "user.0.auto-foreign"), [true], "the raw default's negative is not this file's");
+    assert_eq!(reduced_with("user.0.auto-foreign", "user.1.negative"), [false], "this file's default converts a negative");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// More files than one group are imported in groups, with the report and the photos of one pass.
+#[test]
+fn import_with_over_several_groups_imports_every_file_in_order() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-groups");
+    let names: Vec<String> = (0..70).map(|i| format!("p{i:02}.png")).collect();
+    for (i, n) in names.iter().enumerate() {
+        write_png(&src.join(n), 20 + 2 * i as u8);
+    }
+    let mut s = Session::new().with_fs();
+    let paths: Vec<String> = names.iter().map(|n| src.join(n).to_string_lossy().into_owned()).collect();
+    let report = crate::import::import_with(&mut s, &paths, &ImportOptions { preset: Some(auto_foreign_preset()), ..Default::default() }).unwrap();
+    assert_eq!((report.scanned, report.imported.len(), report.failed.len()), (70, 70, 0), "{:?}", report.failed);
+    let order: Vec<String> = report.imported.iter().map(|id| s.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap().file_name.clone()).collect();
+    assert_eq!(order, names);
+    assert!(s.catalog.photos().all(|p| p.develop.wb.mode == lightcraft_develop::WbMode::Auto && p.develop.wb.temp != 3000.0));
+    let _ = std::fs::remove_dir_all(src);
+}
+
 /// After a Cancel, a file that was to be read for its Auto is not imported with the preset's numbers: it comes back as
 /// a failure, and the batch says it was cut short. Without the Cancel the same file is imported on its own Auto.
 #[test]

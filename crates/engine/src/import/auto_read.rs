@@ -32,6 +32,11 @@ impl std::fmt::Debug for AutoRead {
 }
 
 impl AutoRead {
+    #[cfg(test)]
+    pub(super) fn is_reduced(&self) -> bool {
+        self.reduced
+    }
+
     /// `src` as Auto measures it: reduced as [`lightcraft_pipeline::auto::auto_wb`] would reduce it, unless `keep_full`
     /// (a negative conversion may come first).
     fn new(src: DecodedSource, keep_full: bool) -> Self {
@@ -62,8 +67,10 @@ pub(super) struct AutoReader {
     wanted: bool,
     /// The import's own preset names Auto: it applies to every file, whatever its sidecar says.
     own_preset: bool,
-    /// Some preset in play converts a negative: the reads are kept whole.
-    keep_full: bool,
+    /// The import's own preset converts a negative: every read is kept whole.
+    own_negative: bool,
+    /// The default presets that convert a negative (by id): a file they apply to keeps its read whole.
+    negative_defaults: std::collections::HashSet<String>,
     /// The camera profile the import's own preset names.
     own_profile: Option<String>,
     /// The default presets ([`super::ImportDefaults::preset_for`]) and the camera profile each names.
@@ -88,7 +95,8 @@ impl AutoReader {
         let mut reader = AutoReader {
             wanted,
             own_preset,
-            keep_full: false,
+            own_negative: false,
+            negative_defaults: Default::default(),
             own_profile: None,
             defaults: super::ImportDefaults::default(),
             auto_defaults: Default::default(),
@@ -104,7 +112,8 @@ impl AutoReader {
             [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
         let in_play: Vec<&lightcraft_develop::Preset> =
             opts.preset.iter().chain(default_ids.filter_map(|id| s.presets.iter().find(|p| p.id == id))).collect();
-        reader.keep_full = in_play.iter().any(|p| p.settings.get("negative").is_some());
+        reader.own_negative = opts.preset.as_ref().is_some_and(|p| p.settings.get("negative").is_some());
+        reader.negative_defaults = in_play.iter().filter(|p| p.settings.get("negative").is_some()).map(|p| p.id.clone()).collect();
         reader.own_profile = opts.preset.as_ref().and_then(profile_named);
         reader.defaults = d.clone();
         reader.auto_defaults = in_play.iter().filter(|p| preset_brings_auto_wb(p)).map(|p| p.id.clone()).collect();
@@ -121,7 +130,7 @@ impl AutoReader {
     /// default preset's. A sidecar naming another one leaves the read unused for it.
     fn profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
         let id = self.own_profile.as_deref().or_else(|| {
-            let preset = self.defaults.preset_for(r.info.kind == lightcraft_catalog::MediaKind::Raw, &r.info.meta.camera)?;
+            let preset = self.default_for(r)?;
             self.default_profiles.get(preset).map(String::as_str)
         })?;
         self.profiles.get(id).cloned()
@@ -159,8 +168,11 @@ impl AutoReader {
                 lens: None,
                 reduced: None,
             };
-            // (the reduced image can't be used for a negative conversion: a sidecar may switch one on for this file)
-            let keep_full = self.keep_full || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative());
+            // (the reduced image can't be used for a negative conversion: the settings this file ends with may have one, from
+            // the import's preset, the default preset that applies to it, or its sidecar)
+            let keep_full = self.own_negative
+                || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))
+                || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative());
             asked.push((i, from, keep_full));
         }
         // (a read is started only when no Cancel came before it; `None`: it was not). Each is reduced as soon as it is
@@ -200,9 +212,12 @@ impl AutoReader {
     /// Whether the default preset's look on a new photo like `r` names Auto: its Auto is worked out on the photo's
     /// pixels also when a sidecar has the settings' white balance.
     fn look_may_need_read(&self, r: &super::job::ReadyFile) -> bool {
-        self.defaults
-            .preset_for(r.info.kind == lightcraft_catalog::MediaKind::Raw, &r.info.meta.camera)
-            .is_some_and(|id| self.auto_defaults.contains(id))
+        self.default_for(r).is_some_and(|id| self.auto_defaults.contains(id))
+    }
+
+    /// The default preset that applies to the new photo `r` (its kind and camera).
+    fn default_for(&self, r: &super::job::ReadyFile) -> Option<&str> {
+        self.defaults.preset_for(r.info.kind == lightcraft_catalog::MediaKind::Raw, &r.info.meta.camera)
     }
 }
 

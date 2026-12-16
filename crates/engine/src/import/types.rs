@@ -246,6 +246,25 @@ pub struct ImportReport {
     pub warnings: Vec<ImportWarning>,
 }
 
+impl ImportReport {
+    /// Add the report of the group of files after this one's.
+    pub(super) fn append(&mut self, next: ImportReport) {
+        self.imported.extend(next.imported);
+        self.duplicates.extend(next.duplicates);
+        self.restored.extend(next.restored);
+        self.moved.extend(next.moved);
+        self.kept.extend(next.kept);
+        self.failed.extend(next.failed);
+        self.backups.extend(next.backups);
+        self.backup_failed.extend(next.backup_failed);
+        self.scanned += next.scanned;
+        self.sidecars += next.sidecars;
+        self.skipped.unreadable += next.skipped.unreadable;
+        self.skipped.unsupported += next.skipped.unsupported;
+        self.warnings.extend(next.warnings);
+    }
+}
+
 /// A structured diagnostic from foreign XMP develop settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
