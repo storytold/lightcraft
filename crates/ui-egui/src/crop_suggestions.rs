@@ -20,12 +20,34 @@ enum Display {
 
 pub(crate) struct State {
     owner: Weak<Photo>,
+    aspect: Option<f64>,
     result: Result<Display, String>,
 }
 
-fn start(app: &mut LightcraftApp, photo: &Arc<Photo>) -> Result<(), String> {
+/// An untouched photo can show a remembered crop without storing an edit yet.
+fn preview_aspect(app: &LightcraftApp, photo: &Photo) -> Option<f64> {
+    let preview = app.crop_tool_preview()?;
+    let (w, h) = (f64::from(photo.width.max(1)), f64::from(photo.height.max(1)));
+    let (w, h) = if photo.develop.orientation.swaps_axes() { (h, w) } else { (w, h) };
+    Some(preview.rect_px(w, h).aspect())
+}
+
+/// Start the same undo transaction as a crop drag, including its initial lock.
+fn apply(app: &mut LightcraftApp, rect: [f64; 4]) -> Result<(), String> {
+    app.run("develop.beginInteraction", serde_json::json!({"label":"Crop"}))?;
+    let result = app
+        .begin_crop()
+        .and_then(|()| app.run("crop.set", serde_json::json!({"rect":rect})))
+        .and_then(|_| app.run("develop.endInteraction", serde_json::json!({})));
+    if result.is_err() {
+        let _ = app.session.cancel_interaction();
+    }
+    result.map(|_| ())
+}
+
+fn start(app: &mut LightcraftApp, photo: &Arc<Photo>, aspect: Option<f64>) -> Result<(), String> {
     let owner = Arc::downgrade(photo);
-    let job = Job::prepare(&mut app.session, photo.id, None, DEFAULT_MAX_TRIM)?;
+    let job = Job::prepare(&mut app.session, photo.id, aspect, DEFAULT_MAX_TRIM)?;
     let cancel = Arc::new(AtomicBool::new(false));
     crate::tasks::spawn_tracked(
         app,
@@ -51,7 +73,7 @@ fn start(app: &mut LightcraftApp, photo: &Arc<Photo>) -> Result<(), String> {
                     let pixels = crate::render::color_image(&r.preview);
                     Display::Choices(ctx.load_texture("crop-suggestions", pixels, egui::TextureOptions::LINEAR), r.choices)
                 });
-                app.caches.crop_suggestions = Some(State { owner, result });
+                app.caches.crop_suggestions = Some(State { owner, aspect, result });
             }
         },
     )
@@ -65,7 +87,8 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
     }
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let owner = Arc::downgrade(&photo);
-    let cached = app.caches.crop_suggestions.as_ref().filter(|s| s.owner.ptr_eq(&owner)).map(|s| &s.result);
+    let aspect = preview_aspect(app, &photo);
+    let cached = app.caches.crop_suggestions.as_ref().filter(|s| s.owner.ptr_eq(&owner) && s.aspect == aspect).map(|s| &s.result);
     let title = match cached {
         Some(Ok(Display::Choices(_, choices))) => tr_format!("Crop Suggestions ({})", choices.len()),
         _ => tr(LABEL).to_owned(),
@@ -88,7 +111,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
         }
         Some(Ok(Display::Choices(texture, choices))) => {
             if let Some(rect) = thumbnails(&mut child, row, id, texture, choices)
-                && let Err(error) = app.run("crop.set", serde_json::json!({"rect":rect}))
+                && let Err(error) = apply(app, rect)
             {
                 app.toast_error(ui.ctx(), error);
             }
@@ -102,9 +125,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
         None => {
             announce_live(&child.label(tr("Finding crops…")));
             if !app.tasks.is_running(LABEL)
-                && let Err(error) = start(app, &photo)
+                && let Err(error) = start(app, &photo, aspect)
             {
-                app.caches.crop_suggestions = Some(State { owner, result: Err(error) });
+                app.caches.crop_suggestions = Some(State { owner, aspect, result: Err(error) });
             }
         }
     }

@@ -3668,6 +3668,29 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
 }
 
 #[test]
+fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
+    let mut h = detail("panel.crop");
+    h.settle(SETTLE);
+    let before = develop(&h);
+    h.app.ui.crop_default_aspect = Some(json!([1.0, 1.0]));
+    h.step();
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    assert_eq!(develop(&h), before);
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap();
+    let edited = develop(&h);
+    assert!(edited.crop.aspect.is_some());
+    let ratio = edited.crop.geometry.rect_px(f64::from(p.width), f64::from(p.height)).aspect();
+    assert!((ratio - 1.0).abs() < 1e-6);
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h), before);
+    h.settle(SETTLE);
+}
+
+#[test]
 fn crop_suggestions_are_accessible_and_only_apply_the_chosen_rectangle() {
     let mut h = detail("panel.crop");
     h.view.ctx.enable_accesskit();
