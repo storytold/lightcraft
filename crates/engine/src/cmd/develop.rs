@@ -982,6 +982,33 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         }),
         // ---- crop & rotate
+        cmd!(
+            read "crop.suggest",
+            "Suggest Crops",
+            [],
+            None,
+            "{aspect?: [width, height] (default: current crop), maxTrim?: fraction 0..0.8 (default: 0.45)} → {suggestions: [{rect, kept}], faces, reason?}. The active photo's recorded faces are kept. Pass a rect to crop.set.",
+            has_active,
+            |s, p| {
+                const CMD: &str = "crop.suggest";
+                let id = active(s, CMD)?;
+                let aspect = match p.get("aspect") {
+                    None => None,
+                    Some(v) => {
+                        let [x, y]: [f64; 2] = serde_json::from_value(v.clone()).map_err(|_| bad(CMD, "aspect needs [width, height]"))?;
+                        aspect_tuple(CMD, x, y)?;
+                        Some(x/y)
+                    }
+                };
+                let limit = match p.get("maxTrim") {
+                    None => crate::crop_suggest::DEFAULT_MAX_TRIM,
+                    Some(v) => v.as_f64().ok_or_else(|| bad(CMD, "maxTrim needs a number"))?,
+                };
+                let job = crate::crop_suggest::Job::prepare(s, id, aspect, limit).map_err(|e| bad(CMD,e))?;
+                let result = job.run().map_err(crate::EngineError::Other)?;
+                Ok(json!({"suggestions": result.choices, "faces":result.faces, "reason":result.reason}))
+            }
+        ),
         cmd!("crop.set", "Set Crop", [], None, "{rect?: [x0,y0,x1,y1] normalized in the straightened frame, angle?: degrees}", has_active, |s, p| {
             let id = active(s, "crop.set")?;
             let (w, h) = crop_dims(s, id);

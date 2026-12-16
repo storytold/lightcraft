@@ -1,0 +1,269 @@
+//! Crop suggestions from a small uncropped preview. Suggestions are in the straightened
+//! frame used by crop.set. The outlines go back onto the preview, including its flips.
+use std::sync::Arc;
+
+use lightcraft_catalog::{Photo, PhotoId};
+use lightcraft_geom::{Affine, CropGeometry, Point, Rect, crop_fit_angle};
+use lightcraft_meta::RegionKind;
+use lightcraft_pipeline::geometry::Frame;
+use lightcraft_raster::Rgba8;
+
+use crate::{Session, media::RenderJob};
+
+const PREVIEW: usize = 320;
+/// By default a suggestion keeps at least 55% of the entire picture.
+pub const DEFAULT_MAX_TRIM: f64 = 0.45;
+
+pub struct Job {
+    render: RenderJob,
+    photo: Arc<Photo>,
+    aspect: f64,
+    keep: f64,
+}
+
+pub struct Suggestions {
+    pub preview: Rgba8,
+    pub choices: Vec<Choice>,
+    pub faces: usize,
+    /// Why there are no safe choices.
+    pub reason: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Choice {
+    pub rect: [f64; 4],
+    pub kept: f64,
+    #[serde(skip)]
+    pub outline: [[f32; 2]; 4],
+}
+
+impl Job {
+    pub fn prepare(s: &mut Session, id: PhotoId, aspect: Option<f64>, max_trim: f64) -> Result<Self, String> {
+        if !(0.0..=0.8).contains(&max_trim) {
+            return Err("maxTrim must be a fraction from 0 to 0.8".into());
+        }
+        let photo = s.catalog.photo(id).cloned().ok_or("Photo unavailable")?;
+        if photo.is_video() {
+            return Err("Crop suggestions need a still photo".into());
+        }
+        let (mut w, mut h) = (photo.width.max(1) as f64, photo.height.max(1) as f64);
+        if photo.develop.orientation.swaps_axes() {
+            std::mem::swap(&mut w, &mut h);
+        }
+        let aspect = aspect.unwrap_or_else(|| photo.develop.crop.geometry.bounded(w, h).rect_px(w, h).aspect());
+        if !(1.0 / lightcraft_geom::MAX_RATIO..=lightcraft_geom::MAX_RATIO).contains(&aspect) {
+            return Err("Crop suggestions need an aspect ratio between 1:20 and 20:1".into());
+        }
+        let render = s.render_job(id, PREVIEW, PREVIEW, false, false).ok_or("Cannot prepare the photo preview")?;
+        Ok(Self { render, photo, aspect, keep: 1.0 - max_trim })
+    }
+
+    pub fn run(self) -> Result<Suggestions, String> {
+        let photo = self.photo;
+        let img = self.render.run().rendered?.image;
+        let d = &photo.develop;
+        let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, false, photo.embedded_lens.as_deref());
+        let (w, h) = (frame.ow, frame.oh);
+        let current = d.crop.geometry.bounded(w, h);
+        let angle = current.angle;
+        let base = CropGeometry { rect: Rect::UNIT, angle };
+        let straight = base.output_to_source(w, h, 1.0, 1.0).inverse().ok_or("Invalid photo dimensions")? * frame.out_to_oriented(1, 1);
+        let preview = straight.inverse().ok_or("Invalid crop transform")?;
+        let faces = face_bounds(&photo, &frame, straight)?;
+        let detail = Detail::measure(&img, straight);
+        let mut choices = Vec::new();
+        let best = crop_fit_angle(w, h, angle, Some(self.aspect));
+        let reason = if best.rect.area() + 1e-9 < self.keep {
+            Some("This aspect ratio would remove too much of the photo.")
+        } else if detail.cells.is_empty() && faces.is_none() {
+            Some("No detail or face regions to frame.")
+        } else {
+            let candidates = detail.rank(best, (w, h), self.keep, faces);
+            let mut corrected = frame.warp.is_some().then(|| (**d).clone());
+            for rect in candidates {
+                if similar(rect, current.rect) || choices.iter().any(|c: &Choice| similar(rect, as_rect(c.rect))) {
+                    continue;
+                }
+                // A lens correction or constrained perspective can shrink a crop again
+                // during export. Only offer a rectangle the renderer can actually keep.
+                if let Some(trial) = corrected.as_mut() {
+                    trial.crop.geometry.rect = rect;
+                    let actual = Frame::with_lens(frame.src_w, frame.src_h, trial, true, photo.embedded_lens.as_deref()).crop.rect;
+                    if (actual.area() - rect.area()).abs() > 1e-8 {
+                        continue;
+                    }
+                }
+                let outline = rect.corners().map(|p| {
+                    let p = preview.apply(p);
+                    [p.x as f32, p.y as f32]
+                });
+                choices.push(Choice { rect: [rect.x0, rect.y0, rect.x1, rect.y1], kept: rect.area(), outline });
+                if choices.len() == 3 {
+                    break;
+                }
+            }
+            choices.is_empty().then_some("No other crop keeps the subject and enough of the photo.")
+        };
+        let faces = photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face).count();
+        Ok(Suggestions { preview: img, choices, faces, reason })
+    }
+}
+
+fn as_rect([x0, y0, x1, y1]: [f64; 4]) -> Rect {
+    Rect::new(x0, y0, x1, y1)
+}
+
+fn similar(a: Rect, b: Rect) -> bool {
+    let both = a.intersect(&b).area();
+    both > 0.89 * (a.area() + b.area() - both)
+}
+
+/// Honor existing face regions, including those recorded by faces.detect. Map
+/// the perimeter through any lens and perspective correction as well as rotation.
+fn face_bounds(photo: &Photo, frame: &Frame, straight: Affine) -> Result<Option<Rect>, String> {
+    let map = frame.for_mask(true).mask_to_out(1, 1);
+    let mut bounds: Option<Rect> = None;
+    for face in photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face) {
+        let corners = frame.orient.map_norm_rect(face.rect).corners();
+        for (i, p) in corners.iter().enumerate() {
+            for j in 0..8 {
+                let v = p.lerp(corners[(i + 1) % 4], f64::from(j) / 8.0);
+                let out = map(v).ok_or("Cannot map the face regions to this view")?;
+                let q = straight.apply(out);
+                let r = Rect::new(q.x, q.y, q.x, q.y);
+                bounds = Some(bounds.map_or(r, |b| b.union(&r)));
+            }
+        }
+    }
+    Ok(bounds)
+}
+
+#[derive(Default)]
+struct Detail {
+    cells: Vec<(Point, f64)>,
+    compact: Option<Rect>,
+}
+
+impl Detail {
+    /// Accumulate local RGB contrast in small tiles. Broad low-contrast areas
+    /// should not pull the subject away from the busiest part of the picture.
+    fn measure(img: &Rgba8, straight: Affine) -> Self {
+        const GRID: usize = 32;
+        let (w, h) = (img.width, img.height);
+        let mut tiles = vec![(0.0, 0.0, 0.0); GRID * GRID];
+        let mut bounds: Option<Rect> = None;
+        for y in 1..h {
+            for x in 1..w {
+                let p = img.get(x, y);
+                let left = img.get(x - 1, y);
+                let up = img.get(x, y - 1);
+                if p[3] == 0 || up[3] == 0 || left[3] == 0 {
+                    continue;
+                }
+                let contrast: u32 = (0..3).map(|k| u32::from(p[k].abs_diff(left[k])) + u32::from(p[k].abs_diff(up[k]))).sum();
+                if contrast <= 24 {
+                    continue;
+                }
+                let weight = f64::from(contrast - 24);
+                let q = straight.apply(Point::new(x as f64 / w as f64, y as f64 / h as f64));
+                let tile = &mut tiles[(y * GRID / h) * GRID + x * GRID / w];
+                tile.0 += q.x * weight;
+                tile.1 += q.y * weight;
+                tile.2 += weight;
+                let b = Rect::new(q.x, q.y, q.x, q.y);
+                bounds = Some(bounds.map_or(b, |r| r.union(&b)));
+            }
+        }
+        let cells = tiles.into_iter().filter(|v| v.2 > 0.0).map(|(x, y, m)| (Point::new(x / m, y / m), m)).collect();
+        Self { cells, compact: bounds.filter(|r| r.width() <= 0.5 && r.height() <= 0.5) }
+    }
+
+    /// Sample several sizes and positions. Protect faces and a localized detail
+    /// patch, prefer retaining detail, then bring the subject close to a third.
+    fn rank(&self, best: CropGeometry, (w, h): (f64, f64), keep: f64, faces: Option<Rect>) -> Vec<Rect> {
+        let mass = self.cells.iter().map(|(_, m)| *m).sum::<f64>().max(1.0);
+        let subject = faces.map(|r| r.center()).unwrap_or_else(|| {
+            let x = self.cells.iter().map(|(p, m)| p.x * m).sum::<f64>() / mass;
+            let y = self.cells.iter().map(|(p, m)| p.y * m).sum::<f64>() / mass;
+            Point::new(x, y)
+        });
+        let required = [faces, self.compact].into_iter().flatten().reduce(|a, b| a.union(&b));
+        let mut ranked = Vec::new();
+        let min = (keep / best.rect.area()).sqrt().min(1.0);
+        for size in 0..=6 {
+            let scale = min + (1.0 - min) * f64::from(size) / 6.0;
+            let (cw, ch) = (best.rect.width() * scale, best.rect.height() * scale);
+            for x in 0..=12 {
+                for y in 0..=12 {
+                    let left = (1.0 - cw) * f64::from(x) / 12.0;
+                    let top = (1.0 - ch) * f64::from(y) / 12.0;
+                    let r = Rect::new(left, top, left + cw, top + ch);
+                    if required.is_some_and(|b| r.x0 > b.x0 || r.y0 > b.y0 || r.x1 < b.x1 || r.y1 < b.y1)
+                        || !(CropGeometry { rect: r, ..best }).is_within_image(w, h)
+                    {
+                        continue;
+                    }
+                    let lost = self.cells.iter().filter(|(p, _)| !r.contains(*p)).map(|(_, m)| *m).sum::<f64>() / mass;
+                    let third = |t: f64| ((t - 0.5).abs() - 1.0 / 6.0).abs();
+                    let distance = third((subject.x - left) / cw) + third((subject.y - top) / ch);
+                    ranked.push((lost * 3.0 + distance + 0.12 * r.area(), r));
+                }
+            }
+        }
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ranked.into_iter().map(|(_, r)| r).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn crop_suggestions_keep_an_off_centre_patch_at_the_requested_ratio() {
+        // Original synthetic pattern with detail confined to a single object.
+        let img = Rgba8::from_fn(160, 120, |x, y| {
+            if (117..138).contains(&x) && (25..48).contains(&y) && (x + y) % 2 == 0 { [255, 170, 30, 255] } else { [24, 24, 24, 255] }
+        });
+        let detail = Detail::measure(&img, Affine::IDENTITY);
+        let best = crop_fit_angle(160.0, 120.0, 0.0, Some(1.0));
+        let choices = detail.rank(best, (160.0, 120.0), 0.55, None);
+        assert!(!choices.is_empty());
+        for rect in choices {
+            let px = rect.scale(160.0, 120.0);
+            assert!(px.contains(Point::new(117.0, 25.0)) && px.contains(Point::new(137.0, 47.0)));
+            assert!((px.aspect() - 1.0).abs() < 1e-8);
+            assert!(rect.area() >= 0.55 - 1e-8 && rect.intersect(&Rect::UNIT) == rect);
+        }
+    }
+
+    #[test]
+    fn crop_suggestions_protect_recorded_faces_after_rotation_and_never_change_edits() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let face = Rect::new(0.73, 0.20, 0.84, 0.43);
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.regions = vec![lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None }];
+        s.commit("setup", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        s.execute("photo.rotateRight", &json!({})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        let saved = s.undo.len();
+        let result = s.execute("crop.suggest", &json!({"aspect":[1.0,1.0], "maxTrim":0.65})).unwrap();
+        let choices = result["suggestions"].as_array().unwrap();
+        assert!(!choices.is_empty(), "{result}");
+        let protected = d.orientation.map_norm_rect(face);
+        for c in choices {
+            let rect = as_rect(serde_json::from_value(c["rect"].clone()).unwrap());
+            assert_eq!(rect.intersect(&protected), protected);
+            assert!(rect.area() >= 0.35 - 1e-8);
+        }
+        let no_fit = s.execute("crop.suggest", &json!({"aspect":[8,1],"maxTrim":0.1})).unwrap();
+        assert!(no_fit["suggestions"].as_array().unwrap().is_empty() && no_fit["reason"].is_string());
+        for p in [json!({"aspect":[0,1]}), json!({"aspect":"round"}), json!({"maxTrim":-0.1})] {
+            assert!(s.execute("crop.suggest", &p).is_err());
+        }
+        assert_eq!(s.develop_of(id).unwrap(), d);
+        assert_eq!(s.undo.len(), saved);
+    }
+}

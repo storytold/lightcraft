@@ -28,6 +28,7 @@ pub mod cloud_files;
 pub mod cmd;
 pub mod config;
 pub mod contact_sheet;
+pub mod crop_suggest;
 pub mod crs;
 pub mod crs_masks;
 pub mod demo;

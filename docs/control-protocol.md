@@ -310,6 +310,23 @@ empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"l
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
 
+## Crop suggestions
+
+`crop.suggest` reads the active photo and returns up to three suggestions. It uses the current
+crop's shape by default. Pass `{"aspect":[4,3],"maxTrim":0.4}` to request a width-to-height
+ratio of 4 to 3 while keeping at least 60% of the original area. The maximum fraction removed
+defaults to 0.45 and may range from 0 to 0.8.
+
+Each entry in `suggestions` contains a normalized `rect` accepted by `crop.set` and the
+fraction `kept`. The top-level `faces` count refers to face regions already recorded on
+the photo, including results of `faces.detect`. Suggestions use the preview and leave edits
+and face regions intact. An empty list includes a `reason`, for example when the requested
+aspect ratio would remove too much of the picture.
+
+On desktop, **Crop Suggestions** in the Crop panel shows the outlines. Click one or focus it
+and press Enter to apply it. Drag the handles to refine it or use Undo to return to the
+previous crop. The desktop preview runs in the background.
+
 ## External controllers
 
 External apps can use this channel to send commands and poll the running desktop app for feedback

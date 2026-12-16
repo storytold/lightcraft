@@ -3666,3 +3666,27 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     let last = h.app.widgets.iter().find(|(w, _)| w == "slider:lens_blur_transition").map(|(_, r)| *r).expect("the Transition slider is drawn");
     assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
 }
+
+#[test]
+fn crop_suggestions_are_accessible_and_only_apply_the_chosen_rectangle() {
+    let mut h = detail("panel.crop");
+    h.view.ctx.enable_accesskit();
+    let before = develop(&h);
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    h.step();
+    assert_eq!(develop(&h), before);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label().is_some_and(|s| s.starts_with("Crop 1"))));
+    let target = h.app.widget_hits.iter().find(|(key, _)| key == first).unwrap().1.id;
+    use craft::ui::runtime::focus::{self, FocusTarget};
+    assert!(focus::request(&h.view.ctx, FocusTarget::Id(target)));
+    h.step();
+    let result = h.request("ui.key", json!({"key":"Enter"}), T);
+    assert_eq!(result["ok"], true, "{result}");
+    h.step();
+    assert!(develop(&h).crop.geometry.rect.area() < before.crop.geometry.rect.area());
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h), before);
+    h.settle(SETTLE);
+}
