@@ -1689,7 +1689,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Preset with Current Settings",
             [],
             None,
-            "{id, groups?: [settingsGroup] (default: the groups the preset already sets)} — from the active photo",
+            "{id, groups?: [settingsGroup] (default: the groups the preset already sets)} — from the active photo; a Convert Negative group the photo has nothing to state (conversion off, no measurement) keeps the preset's own values",
             has_active,
             |s, p| {
                 let c = "preset.update";
@@ -1714,6 +1714,22 @@ pub fn specs() -> Vec<CommandSpec> {
                         let (conversion, measurement) = (had.iter().any(|k| !is_measurement(k)), had.iter().any(|k| is_measurement(k)));
                         if let Some(n) = current.get_mut("negative").and_then(Value::as_object_mut) {
                             n.retain(|k, _| if is_measurement(k) { measurement } else { conversion });
+                        }
+                        // a group the photo has nothing to state for (its conversion is off, or it has no measurement) keeps
+                        // the preset's own values, so a later update from a photo that has them can still bring them back
+                        let own = pr.settings.get("negative").and_then(Value::as_object).cloned().unwrap_or_default();
+                        for (is_m, held) in [(false, conversion), (true, measurement)] {
+                            let stated =
+                                current.get("negative").and_then(Value::as_object).is_some_and(|n| n.keys().any(|k| is_measurement(k) == is_m));
+                            if !held || stated {
+                                continue;
+                            }
+                            if let Some(o) = current.as_object_mut() {
+                                let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
+                                if let Some(n) = n.as_object_mut() {
+                                    n.extend(own.iter().filter(|(k, _)| is_measurement(k) == is_m).map(|(k, v)| (k.clone(), v.clone())));
+                                }
+                            }
                         }
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }

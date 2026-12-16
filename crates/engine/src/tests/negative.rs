@@ -2049,3 +2049,25 @@ fn a_measurement_only_preset_from_an_unconverted_photo_keeps_its_measurement() {
     let conv = s.presets.iter().find(|p| p.id == conv["id"].as_str().unwrap()).unwrap();
     assert!(conv.settings.get("negative").is_none(), "{}", conv.settings);
 }
+
+/// Updating from a photo that states neither group (conversion off, no measurement) leaves the preset's own.
+#[test]
+fn updating_a_preset_from_an_unconverted_unmeasured_photo_keeps_what_it_holds() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    let make = |s: &mut Session, name: &str, group: &str| {
+        s.execute("preset.create", &json!({"name": name, "groups": [group]})).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let conversion = make(&mut s, "Conversion", "convertNegative");
+    let measuring = make(&mut s, "Measuring", "negativeMeasurement");
+    let held = |s: &Session, pid: &str| s.presets.iter().find(|p| p.id == pid).unwrap().settings["negative"].clone();
+    let before = [held(&s, &conversion), held(&s, &measuring)];
+    assert!(before.iter().all(|n| n.as_object().is_some_and(|o| !o.is_empty())), "{before:?}");
+    // the second frame has no conversion and no measurement
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    assert_eq!(negative(&s), lightcraft_develop::Negative::default());
+    for p in [&conversion, &measuring] {
+        s.execute("preset.update", &json!({"id": p})).unwrap();
+    }
+    assert_eq!([held(&s, &conversion), held(&s, &measuring)], before);
+}
