@@ -49,11 +49,20 @@ pub enum SettingsGroup {
     /// an infrared photo leaves that photo's red/blue swap and picked gains alone (issue #2158).
     ChannelMixer,
     Calibration,
+    /// Everything in a negative conversion but its measurement: the film, tone, sliders and picks.
+    ConvertNegative,
+    /// What the scan measured: the levels, how they balance colour and the border they were measured inside.
+    NegativeMeasurement,
+    /// The one group Convert Negative was before the two above: a saved selection or a command that names
+    /// it means both. Not in [`SettingsGroup::ALL`]; [`SettingsGroup::expanded`] turns it into them.
     Negative,
 }
 
+/// The keys of `negative` that hold a scan's measurement.
+pub const MEASUREMENT_KEYS: [&str; 3] = ["measured", "measure_neutral", "measure_border"];
+
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 22] = [
+    pub const ALL: [SettingsGroup; 23] = [
         SettingsGroup::Profile,
         SettingsGroup::Treatment,
         SettingsGroup::WhiteBalance,
@@ -75,8 +84,24 @@ impl SettingsGroup {
         SettingsGroup::LensBlur,
         SettingsGroup::ChannelMixer,
         SettingsGroup::Calibration,
-        SettingsGroup::Negative,
+        SettingsGroup::ConvertNegative,
+        SettingsGroup::NegativeMeasurement,
     ];
+
+    /// `groups` with the old single Convert Negative group replaced by the two that came out of it, each once.
+    pub fn expanded(groups: &[SettingsGroup]) -> Vec<SettingsGroup> {
+        let mut out: Vec<SettingsGroup> = Vec::with_capacity(groups.len() + 1);
+        for g in groups {
+            let parts: &[SettingsGroup] =
+                if *g == SettingsGroup::Negative { &[SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement] } else { &[*g] };
+            for p in parts {
+                if !out.contains(p) {
+                    out.push(*p);
+                }
+            }
+        }
+        out
+    }
 
     /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default). Lens Blur is
     /// left out too: its focus area, brushes and focus mask belong to the photo they were set on.
@@ -112,7 +137,8 @@ impl SettingsGroup {
             SettingsGroup::LensBlur => "Lens Blur",
             SettingsGroup::ChannelMixer => "Channel Mixer",
             SettingsGroup::Calibration => "Calibration",
-            SettingsGroup::Negative => "Convert Negative",
+            SettingsGroup::ConvertNegative | SettingsGroup::Negative => "Convert Negative",
+            SettingsGroup::NegativeMeasurement => "Negative Measurement",
         }
     }
 
@@ -140,7 +166,7 @@ impl SettingsGroup {
             SettingsGroup::LensBlur => &["lens_blur"],
             SettingsGroup::ChannelMixer => &["channel_mixer"],
             SettingsGroup::Calibration => &["calibration"],
-            SettingsGroup::Negative => &["negative"],
+            SettingsGroup::ConvertNegative | SettingsGroup::NegativeMeasurement | SettingsGroup::Negative => &["negative"],
         }
     }
 }
@@ -148,27 +174,52 @@ impl SettingsGroup {
 /// The subset of `s` covering `groups`, as a partial JSON object.
 pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     let full = s.to_json_for_merge();
+    let groups = SettingsGroup::expanded(groups);
     let mut out = Map::new();
-    for g in groups {
+    for g in &groups {
         for k in g.keys() {
-            if let Some(v) = full.get(*k) {
+            // (`negative` is shared by two groups: each takes its own keys, below)
+            if *k != "negative"
+                && let Some(v) = full.get(*k)
+            {
                 out.insert((*k).to_string(), v.clone());
             }
+        }
+    }
+    let (conversion, measurement) = (groups.contains(&SettingsGroup::ConvertNegative), groups.contains(&SettingsGroup::NegativeMeasurement));
+    if let Some(Value::Object(n)) = full.get("negative").filter(|_| conversion || measurement) {
+        let part: Map<String, Value> = n
+            .iter()
+            .filter(|(k, _)| if MEASUREMENT_KEYS.contains(&k.as_str()) { measurement } else { conversion })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !part.is_empty() {
+            out.insert("negative".to_string(), Value::Object(part));
         }
     }
     Value::Object(out)
 }
 
-/// [`extract_groups`] for a preset made from a photo: without the negative conversion when the
-/// photo's is switched off, so applying the preset to a negative leaves its conversion alone.
-/// Copy / paste and sync still state the whole conversion.
+/// Take from `settings` (the settings of a photo `s` as JSON, or a part of them) what a preset made from `s` can't
+/// state: the conversion keys of `negative` when its conversion is off, and the measurement keys when `s` has no
+/// measurement, whether or not the conversion is on (an unset measurement would clear the one of the photo the preset
+/// is applied to, or the preset's own). The object goes when nothing is left.
+pub fn drop_unstated_negative(settings: &mut Value, s: &DevelopSettings) {
+    let Some(o) = settings.as_object_mut() else { return };
+    if let Some(Value::Object(n)) = o.get_mut("negative") {
+        n.retain(|k, _| if MEASUREMENT_KEYS.contains(&k.as_str()) { s.negative.measured.is_some() } else { s.negative.enabled });
+        if n.is_empty() {
+            o.remove("negative");
+        }
+    }
+}
+
+/// [`extract_groups`] for a preset made from a photo: without the negative conversion when the photo's is switched off
+/// and without the measurement when it has none, so applying the preset to a negative leaves what the photo does not
+/// state alone. Copy / paste and sync still state the whole conversion.
 pub fn preset_settings(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     let mut out = extract_groups(s, groups);
-    if !s.negative.enabled
-        && let Some(o) = out.as_object_mut()
-    {
-        o.remove("negative");
-    }
+    drop_unstated_negative(&mut out, s);
     out
 }
 
@@ -275,7 +326,7 @@ fn merged_or_keep(current: &DevelopSettings, patch: &Value) -> (DevelopSettings,
 
 /// `settings` with the border its negative's measurement was made with: a measurement made at the default
 /// border leaves the border out of the JSON, and the photo's own border must not stay with another measurement.
-fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
+pub(crate) fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
     let needs = settings
         .get("negative")
         .and_then(Value::as_object)

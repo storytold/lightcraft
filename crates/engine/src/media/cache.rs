@@ -253,6 +253,14 @@ impl MediaCache {
         }
     }
 
+    /// [`Self::remember_unmeasurable`] for a failure found on a read that did not go through the cache: it marks the
+    /// photo's cached preview, if it has one (the same file gives the same pixels).
+    pub(crate) fn remember_unmeasurable_frame(&mut self, id: PhotoId, frame: super::NegativeFrame) {
+        if let Some(entry) = self.previews.iter_mut().find(|e| e.0 == id) {
+            entry.3 = Some(frame);
+        }
+    }
+
     pub(crate) fn remember_unmeasurable(&mut self, id: PhotoId, image: &Arc<Rgb32f>, frame: super::NegativeFrame) {
         if let Some(entry) = self.previews.iter_mut().find(|e| e.0 == id && Arc::ptr_eq(&e.1.image, image)) {
             entry.3 = Some(frame);
