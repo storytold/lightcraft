@@ -33,6 +33,14 @@ pub fn has_focus(ctx: &egui::Context) -> bool {
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<Id>(focused_key()))
 }
 
+/// Shortcuts run before the next canvas pass. Transfer ownership together with
+/// focus so that even a key repeat in that first frame stays on the overlay.
+pub fn focus_box(ctx: &egui::Context, id: Id) {
+    ctx.memory_mut(|m| m.request_focus(id));
+    mark_focused(ctx, id);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("lc-box-delete"), id));
+}
+
 /// A focused box owns Delete and Backspace. Other handles leave the photo shortcuts alone.
 pub fn box_delete(ui: &Ui, id: Id) -> bool {
     ui.data_mut(|d| d.insert_temp(Id::unique("lc-box-delete"), id));

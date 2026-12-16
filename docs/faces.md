@@ -241,8 +241,13 @@ Open a single photo and turn on **View ▸ Loupe Overlay ▸ Face Boxes**. Leave
 crop, mask, removal or red-eye tool. Press **Tab** to focus a face box. The arrow keys move
 the box in the direction you see on screen, even after rotating the photo. **Shift** with
 Left or Right adjusts the right edge, and **Shift** with Up or Down adjusts the bottom edge.
-Press **Enter** to name the face or **Delete** to remove its box. Each change can be undone
-separately. Moving, resizing and removing boxes leave the sidecar untouched.
+Press **Enter** to name the face. Confirming with **Enter** or cancelling with **Esc**
+returns focus to that box. **Delete** or **Backspace** removes the focused box.
+Focus then moves to the face overlay, where pressing Delete again leaves the photo
+and other boxes alone. **Tab** moves on to the next control.
+
+Each change can be undone separately. Moving, resizing and removing boxes leave
+the sidecar untouched.
 
 ## Suggesting who is in a photo
 
