@@ -30,12 +30,17 @@ pub struct FileTypePicker {
     selected: Option<FileTypes>,
     counts: std::collections::BTreeMap<String, usize>,
     loading: bool,
+    #[serde(skip)]
+    count: crate::lightroom_import::FileTypeCount,
     error: Option<String>,
 }
 
 impl FileTypePicker {
     fn finish(&mut self, result: Option<&Value>, path: &str) -> Result<(), String> {
         let report = result.filter(|r| r["path"] == path);
+        if report.is_some_and(|r| r["cancelled"] == true) {
+            return Ok(());
+        }
         let Some(counts) = report.and_then(|r| r.get("fileTypes")).and_then(Value::as_object) else {
             let why = report.and_then(|r| r["error"].as_str()).unwrap_or_else(|| crate::i18n::tr("The file types could not be read."));
             return Err(why.to_owned());
@@ -51,9 +56,10 @@ impl FileTypePicker {
 
     fn show(&mut self, app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
         let tr = crate::i18n::tr;
-        if self.loading && app.lightroom.is_none() {
+        if self.loading && (self.count.get().is_some() || app.lightroom.is_none()) {
             self.loading = false;
-            self.error = self.finish(app.lightroom_last.as_ref(), path).err();
+            let count = std::mem::take(&mut self.count);
+            self.error = self.finish(count.get(), path).err();
         }
         if self.loading {
             crate::widgets::announce_live(&ui.label(tr("Counting file types…")));
@@ -63,14 +69,26 @@ impl FileTypePicker {
             let choose = Button::new(tr("Choose File Types…").to_owned()).id_salt("lightroomFileTypes").show(ui);
             register(ui, "button:lightroomFileTypes", &choose.response);
             if !measuring(ui) && choose.clicked() {
-                match app.run("library.inspectLightroom", json!({"path": path, "typesOnly": true})) {
-                    Ok(_) => self.loading = true,
+                match crate::lightroom_import::count_file_types(app, path) {
+                    Ok(count) => {
+                        self.count = count;
+                        self.error = None;
+                        self.loading = true;
+                    }
                     Err(e) => self.error = Some(e),
                 }
             }
             if let Some(error) = &self.error {
                 crate::widgets::announce_live(&ui.label(error));
-            } else if let Some(types) = &self.selected {
+                let label = if self.selected.is_some() { tr("Keep Selected File Types") } else { tr("Use All File Types") };
+                let keep = Button::new(label.to_owned()).id_salt("lightroomKeepTypes").show(ui);
+                register(ui, "button:lightroomKeepTypes", &keep.response);
+                if !measuring(ui) && keep.clicked() {
+                    self.error = None;
+                    choose.response.request_focus();
+                }
+            }
+            if let Some(types) = &self.selected {
                 ui.label(crate::i18n::tr_format!("Selected file types: {types}", types = types.iter().cloned().collect::<Vec<_>>().join(", ")));
             }
             return;
@@ -461,6 +479,16 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_file_type_count_keeps_the_current_import_choice() {
+        let cancelled = json!({"path": "Travel.lrcat", "cancelled": true});
+        for selected in [None, Some(FileTypes::from(["dng".into()]))] {
+            let mut picker = FileTypePicker { selected: selected.clone(), ..Default::default() };
+            picker.finish(Some(&cancelled), "Travel.lrcat").expect("cancelling the optional count must not block Import");
+            assert_eq!(picker.selected, selected, "the current choice must not be widened");
+        }
+    }
 
     /// Every combination of the setting, an empty or full library on disk or in memory, and `into`.
     #[test]

@@ -352,6 +352,22 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
     top_modal == at_layer && !above_modal
 }
 
+/// Older hosts reject the file types method before dispatch, so they cannot
+/// silently ignore a selection and import every file instead.
+fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> {
+    let p = &req.params;
+    let id = p["command"].as_str().or_else(|| p["id"].as_str()).ok_or("missing `command`")?;
+    let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
+    if req.method == "engine.executeWithFileTypes" {
+        match id {
+            "library.importLightroom" | "file.importLightroom" if params.get("fileTypes").is_some() => {}
+            "library.inspectLightroom" if params.get("typesOnly").is_some() => {}
+            _ => return Err("expected a catalog import with fileTypes or an inspection with typesOnly"),
+        }
+    }
+    Ok((id, params))
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -360,9 +376,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" | "command" => {
-            let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };
-            let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
+        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => {
+            let (id, params) = match command_request(req) {
+                Ok(command) => command,
+                Err(why) => return err(why),
+            };
             if id == "library.missing" {
                 // looks at every photo's file: on a worker thread, answered when it is done
                 let started = crate::missing_sweep::ask(app, req.reply.clone());

@@ -290,14 +290,11 @@ impl LightroomJob {
         )
         .map_err(|e| if cancel.load(Ordering::Relaxed) { cancelled() } else { error(e) })?;
         lightroom_catalog::validate_for_job(&data).map_err(error)?;
-        let excluded_images = match &self.file_types {
-            Some(types) => data.keep_file_types(types).map_err(error)?,
-            None => 0,
-        };
+        let selected = self.file_types.as_ref().map(|types| data.selected_masters(types)).transpose().map_err(error)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        let Originals { read: paths, missing: missing_sources, cloud_only } = original_paths(&data, self.placeholder, cancel)?;
+        let Originals { read: paths, missing: missing_sources, cloud_only } = original_paths(&data, selected.as_ref(), self.placeholder, cancel)?;
         // Catalog entries name files, never folders. Missing originals already have enough
         // catalog metadata for placeholders; probing them again only adds failed I/O and errors.
         // Complete the catalog step before the separate read/add photo progress starts.
@@ -309,7 +306,10 @@ impl LightroomJob {
             normal.rollback();
             return Err(cancelled());
         }
+        // The archive preserves catalog rows, including history for excluded
+        // photos. Filtering it would consume a retention slot for every choice.
         let archive_path = stage_archive(self.archive_dir.as_deref(), &mut data)?;
+        let excluded_images = selected.map_or(0, |ids| data.keep_masters(ids));
         let index_path = self.archive_dir.as_ref().map(|dir| dir.join("lightroom-index.json"));
         let index = lightroom_catalog::load_index(index_path.as_deref())?;
         Ok(PreparedLightroom {
@@ -411,7 +411,12 @@ struct Originals {
     cloud_only: HashSet<String>,
 }
 
-fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> crate::Result<Originals> {
+fn original_paths(
+    data: &CatalogImport,
+    selected: Option<&HashSet<i64>>,
+    placeholder: fn(&Path) -> bool,
+    cancel: &AtomicBool,
+) -> crate::Result<Originals> {
     let mut paths = Vec::new();
     let mut missing = HashSet::new();
     let mut cloud_only = HashSet::new();
@@ -420,7 +425,7 @@ fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: 
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        if lightroom_catalog::number_for_job(&photo.image, "masterImage") != 0 {
+        if lightroom_catalog::number_for_job(&photo.image, "masterImage") != 0 || selected.is_some_and(|ids| !ids.contains(&photo.source_id)) {
             continue;
         }
         let key = normalize(&photo.path);

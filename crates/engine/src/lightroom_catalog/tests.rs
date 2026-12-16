@@ -54,11 +54,11 @@ fn file_type_counts_include_video_once_and_virtual_copies_stay_with_their_master
     assert_eq!(info["fileTypes"], json!({"arw":1, "mov":1}));
     assert!(info.get("missing").is_none());
     let mut stills = data.clone();
-    stills.keep_file_types(&FileTypes::from(["arw".into()])).unwrap();
+    stills.keep_masters(stills.selected_masters(&FileTypes::from(["arw".into()])).unwrap());
     assert_eq!(stills.photos.len(), 2);
     assert_eq!(stills.members, data.members);
     validate(&stills).unwrap();
-    data.keep_file_types(&FileTypes::from(["mov".into()])).unwrap();
+    data.keep_masters(data.selected_masters(&FileTypes::from(["mov".into()])).unwrap());
     assert!(data.members.is_empty());
     assert_eq!(data.photos.len(), 1);
     assert!(is_catalog_video(&data.photos[0]));
@@ -1952,6 +1952,30 @@ fn catalog_with_files(path: &Path, photos: &Path, names: &[&str]) {
     }
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, native_catalog_rows(&tables, None)).unwrap();
+}
+
+#[test]
+fn complementary_file_type_imports_reuse_the_complete_recovery_archive() {
+    let root = std::env::temp_dir().join(format!("lightcraft-lrcat-type-archive-{}", std::process::id()));
+    let catalog = root.join("Travel.lrcat");
+    catalog_with_files(&catalog, &root, &["photo.arw", "edit.psd"]);
+    std::fs::remove_dir_all(root.join("Photos")).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(root.join("library"), false).unwrap();
+    let mut first = None;
+    for kind in ["arw", "psd"] {
+        let mut job =
+            crate::lightroom_job::LightroomJob::new(&mut s, catalog.clone(), false).unwrap().with_file_types(Some(FileTypes::from([kind.into()])));
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        assert_eq!(prepared.photo_count(), 1);
+        assert!(prepared.data.photos[0].path.ends_with(kind));
+        let path = prepared.archive_path.unwrap();
+        let archive = crate::lightroom_fixture::read_archive(&path);
+        assert_eq!(archive["photos"].as_array().unwrap().len(), 2, "the recovery copy includes excluded catalog rows");
+        assert_eq!(&path, first.get_or_insert_with(|| path.clone()), "another selection must not consume a retention slot");
+    }
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

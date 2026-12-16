@@ -219,6 +219,46 @@ fn failed_file_type_inspection_leaves_the_library_and_destination_untouched() {
     assert!(!f.root.join("Travel").exists());
 }
 
+#[test]
+fn a_connected_catalog_command_keeps_its_filter_when_the_destination_window_opens() {
+    let f = Fixture::new("types-connected");
+    let mut h = f.app(true);
+    let method = "engine.executeWithFileTypes";
+    let request = json!({"command":"file.importLightroom","params":{"path":f.lrcat(),"fileTypes":[".ARW"]}});
+    let reply = h.request(method, request, T);
+    assert_eq!(reply["result"]["asking"], true, "{reply}");
+    let Some(Dialog::LightroomDestination { file_types, .. }) = &h.app.ui.dialog else { panic!("expected destination") };
+    assert_eq!(json!(file_types)["selected"], json!(["arw"]));
+    assert!(h.app.lightroom.is_none(), "nothing is imported before confirmation");
+}
+
+#[test]
+fn an_optional_type_count_preserves_the_previous_import_result_and_can_be_dismissed() {
+    let f = Fixture::new("types-after-import");
+    let mut h = f.app(true);
+    h.view.ctx.enable_accesskit();
+    let previous = json!({"path":"Earlier.lrcat", "imported": 4});
+    h.app.lightroom_last = Some(previous.clone());
+    h.app.run("file.importLightroom", json!({"path": f.lrcat()})).unwrap();
+    h.step();
+    h.step();
+    click(&mut h, "button:lightroomFileTypes");
+    assert!(h.step_until(T, |h| h.app.lightroom.is_none()));
+    h.step();
+    assert_eq!(h.app.run("library.importLightroom", json!({"status":true})).unwrap(), previous);
+    let keep = crate::control::widget_hit(&h.app, "button:lightroomKeepTypes").expect("the failed count can be dismissed").id;
+    h.view.ctx.memory_mut(|m| m.request_focus(keep));
+    h.step();
+    assert_eq!(h.view.accesskit.as_ref().unwrap().focus, keep.accesskit_id());
+    assert_eq!(h.request("ui.key", json!({"key": "Space"}), T)["ok"], true);
+    assert!(!has(&h, "button:lightroomKeepTypes"));
+    assert!(destination(&h).is_some());
+    click(&mut h, "button:dialogOk");
+    let report = import_ends(&mut h, &f.lrcat);
+    assert!(report["error"].is_string(), "the destination starts the import of our fake catalog");
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+}
+
 /// An empty library has nothing to merge with: the window opens on Merge.
 #[test]
 fn an_empty_library_opens_the_window_on_merge() {

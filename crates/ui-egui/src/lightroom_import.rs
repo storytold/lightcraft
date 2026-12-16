@@ -33,9 +33,13 @@ enum Phase {
     Finalizing,
 }
 
+/// A count belongs to one chooser, even if another task finishes before it paints again.
+pub(crate) type FileTypeCount = Arc<std::sync::OnceLock<Value>>;
+
 /// A Lightroom task in flight.  The receiver is polled from the egui owner thread; the activity stack shows it.
 pub struct LightroomTask {
     kind: Kind,
+    count: Option<FileTypeCount>,
     path: PathBuf,
     cancel: Arc<AtomicBool>,
     progress: LightroomProgress,
@@ -60,7 +64,7 @@ impl LightroomTask {
             Kind::Import => "Importing Lightroom catalog",
         };
         let guard = s.activity.start("lightroom", label, Cancel::Flag(cancel.clone()));
-        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard };
+        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard, count: None };
         task.refresh();
         task
     }
@@ -250,6 +254,17 @@ fn spawn_finalize(
     unsupported_wasm().map(|_| ())
 }
 
+/// A chooser takes its own result without displacing one a control client
+/// may still need. Otherwise the most recent task answers status requests.
+fn store_result(app: &mut LightcraftApp, task: &LightroomTask, value: Value) {
+    if let Some(count) = &task.count {
+        app.lightroom_last.get_or_insert_with(|| value.clone());
+        let _ = count.set(value);
+    } else {
+        app.lightroom_last = Some(value);
+    }
+}
+
 /// The task is over: keep its result (with the catalog's `path`) for `status` and say how it went.
 fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value) {
     let kind = task.kind;
@@ -302,7 +317,7 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
         show_result(app);
     }
     let imported = matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) && value.get("error").is_none();
-    app.lightroom_last = Some(value);
+    store_result(app, task, value);
     app.lightroom = None;
     app.toast_for(ctx, message, 6.0);
     // several catalogs chosen: the next one merges into the library this one went into; a cancelled or failed
@@ -420,6 +435,19 @@ fn result_dialog(value: &Value, summary: &str, catalog: &lightcraft_catalog::Cat
         details,
         first,
     }
+}
+
+/// Use the ordinary inspection command and its cancellable activity. Keep a
+/// private completion for the dialog and leave an earlier status result intact.
+pub(crate) fn count_file_types(app: &mut LightcraftApp, path: &str) -> Result<FileTypeCount, String> {
+    let previous = app.lightroom_last.take();
+    let started = app.run("library.inspectLightroom", json!({"path": path, "typesOnly": true}));
+    app.lightroom_last = previous;
+    started?;
+    let task = app.lightroom.as_mut().ok_or_else(|| crate::i18n::tr("The file types could not be read.").to_owned())?;
+    let count = FileTypeCount::default();
+    task.count = Some(count.clone());
+    Ok(count)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -298,6 +298,10 @@ places (`EngineError::LightroomCatalog`, so `lightcraft-cli --library` and `mcp 
 For one catalog, **Choose File Types…** (`button:lightroomFileTypes`) lists the original count for each
 extension. Uncheck a type with `check:lightroomType-psd`, for example. All types start checked.
 Virtual copies follow their original. The list includes videos and offline originals.
+Cancelling the count leaves the current selection in place. If the count fails, retry it or
+choose **Use All File Types** or **Keep Selected File Types** (`button:lightroomKeepTypes`)
+before confirming the import. The chooser keeps its own count and preserves the previous
+command result for clients checking import status.
 
 `library.inspectLightroom {path, typesOnly: true}` returns `fileTypes` (for example `{"arw": 4, "mov": 2}`)
 from the catalog without checking the originals. Omit `typesOnly` to also get the `missing` list.
@@ -305,6 +309,14 @@ Both import commands accept `fileTypes`, a nonempty array of extensions such as 
 Case and a leading dot are optional. The job skips excluded originals before any original file checks,
 reports the number of skipped image records (including copies) as `excludedImages`, and fails if
 no original matches. Omit `fileTypes` to import every supported type. Multi-catalog imports take all types.
+The recovery archive still covers the source catalog, including rows for excluded originals.
+The usual archive size and retention limits apply. An unchanged catalog can reuse the same
+archive across different selections.
+
+Connected clients should send these options via `engine.executeWithFileTypes`, with the same
+`command` and `params` as `engine.execute`. The current CLI does this automatically. An older
+desktop rejects the method before reading any originals. Do not retry an unsupported request
+with `engine.execute`, since older versions can silently ignore the selection.
 
 `file.importLightroom {path?, into?, name?, location?, fileTypes?}` (File ▸ Import Lightroom Catalog…, issue #2672). With `into`
 it acts without asking: `"open"` imports into the library open now (`library.importLightroom`); `"new"` creates the

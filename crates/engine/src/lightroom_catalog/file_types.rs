@@ -63,13 +63,18 @@ impl CatalogImport {
         result
     }
 
-    /// A virtual copy belongs to its master, even when it comes first in the catalog.
-    pub(crate) fn keep_file_types(&mut self, types: &FileTypes) -> Result<usize, String> {
-        let mut keep: HashSet<_> =
+    /// Decide which files may be probed without discarding any recovery data.
+    pub(crate) fn selected_masters(&self, types: &FileTypes) -> Result<HashSet<i64>, String> {
+        let keep: HashSet<_> =
             self.photos.iter().filter(|p| number(&p.image, "masterImage") == 0 && types.contains(&extension(p))).map(|p| p.source_id).collect();
         if keep.is_empty() {
             return Err("no originals in the catalog match the selected file types".into());
         }
+        Ok(keep)
+    }
+
+    /// A virtual copy belongs to its master, even when it comes first in the catalog.
+    pub(crate) fn keep_masters(&mut self, mut keep: HashSet<i64>) -> usize {
         let before = self.photos.len();
         self.photos.retain(|p| {
             let master = number(&p.image, "masterImage");
@@ -79,6 +84,6 @@ impl CatalogImport {
             keep.contains(&p.source_id)
         });
         self.members.retain(|m| keep.contains(&number(m, "image")));
-        Ok(before - self.photos.len())
+        before - self.photos.len()
     }
 }
