@@ -711,7 +711,7 @@ fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interac
         section: lightcraft_develop::Section::Detail,
         min: 0.0,
         max: 100.0,
-        default: 50.0,
+        default: 35.0,
         step: 1.0,
         decimals: 0,
         track: lightcraft_develop::Track::Plain,

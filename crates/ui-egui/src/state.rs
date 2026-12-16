@@ -1015,7 +1015,7 @@ impl Default for UiState {
             eye_pet: false,
             visualize_spots: false,
             spots_threshold: 50.0,
-            film_defect_sensitivity: 50.0,
+            film_defect_sensitivity: 35.0,
             film_defect_crop: false,
             auto_advance: false,
             fullscreen: false,
