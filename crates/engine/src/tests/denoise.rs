@@ -1402,3 +1402,86 @@ fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothin
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A cancelled job stays in `running` until its outcome is polled: asking for the photo's picture
+/// again in that window must queue a successor, not be swallowed by the dead job.
+#[test]
+fn a_cancelled_running_job_does_not_swallow_the_next_enable() {
+    use std::sync::{Mutex, mpsc};
+    let timeout = denoise_ready_timeout();
+    let mut x = setup("cancelled-enqueue", true);
+    let id = photo(&x.s);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    *x.s.denoise.active.as_ref().unwrap().model.lock().unwrap() = None;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let runs = x.runs.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker_calls = calls.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        if worker_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            entered_tx.send(()).map_err(|e| e.to_string())?;
+            release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
+        }
+        Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
+    });
+    let finished = watch_next_denoise_outcome(&mut x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    entered_rx.recv_timeout(timeout).unwrap();
+    // stop, then ask again straight away while the cancelled job is still the one in `running`
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": false})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    assert_eq!(x.s.denoise.queued(), 1, "the cancelled job must not swallow the successor");
+    release_tx.send(()).unwrap();
+    finished.recv_timeout(timeout).expect("cancelled worker did not report its outcome");
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Queued { ahead: 0 });
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Toggling Denoise mid-drag ends the drag first: the edit must build on the committed settings,
+/// not on the stale preview crop the drag was showing.
+#[test]
+fn denoise_toggle_mid_interaction_does_not_carry_the_stale_preview() {
+    let mut x = setup("toggle-interaction", true);
+    let second = x.dir.join("originals").join("ramp2.dng");
+    std::fs::write(&second, ramp_dng(192, 176, "RGGB")).unwrap();
+    x.s.execute("library.import", &json!({"paths": [second.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    for id in [a, b] {
+        x.s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        x.s.execute("develop.merge", &json!({"settings": {"geometry": {"constrain_crop": true}}, "label": "Constrain Crop"})).unwrap();
+    }
+    x.s.execute("library.select", &json!({"ids": ids, "active": a.0})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let original = (*x.s.develop_of(a).unwrap()).clone();
+    x.s.execute("develop.beginInteraction", &json!({"label": "Vertical"})).unwrap();
+    // the drag overshoots to -100 and settles at -60: the preview keeps the -100 crop, while
+    // end_interaction puts the start crop back and fits it once at -60, so the stale preview
+    // crop genuinely differs (not just by rounding)
+    for v in [-20.0, -40.0, -100.0, -60.0] {
+        x.s.execute("develop.set", &json!({"control": "geometry.vertical", "value": v})).unwrap();
+    }
+    let preview = (*x.s.develop_of(a).unwrap()).clone();
+    let mut expected = original.clone();
+    expected.geometry.vertical = -60.0;
+    let photo = x.s.catalog.photo(a).unwrap();
+    let expected_crop =
+        lightcraft_pipeline::geometry::Frame::with_lens(photo.width as usize, photo.height as usize, &expected, true, photo.embedded_lens.as_deref())
+            .crop
+            .rect;
+    assert_ne!(preview.crop.geometry.rect, expected_crop, "the drag previews a stale crop other than the single fit");
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": true})).unwrap();
+    let da = x.s.develop_of(a).unwrap();
+    assert_eq!(da.crop.geometry.rect, expected_crop, "the toggle must not submit the drag's stale preview crop");
+    assert!(da.enhance.denoise_enabled(), "{:?}", da.enhance);
+    assert_eq!(da.enhance.denoise, 50.0);
+    assert!(x.s.develop_of(b).unwrap().enhance.denoise_enabled(), "Auto Sync carries the switch to the other selected photo");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}

@@ -625,8 +625,14 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     let switch_changed = d.enhance.denoise != amount || d.enhance.denoise_on != Some(on);
     if assign || switch_changed {
         s.end_interaction()?;
+        // end_interaction commits the drag and may refit the crop or refresh Auto white balance;
+        // reload so the edit sent here (and the Auto Sync delta) carries only the denoise change.
+        d = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
         d.enhance.denoise = amount;
         d.enhance.denoise_on = Some(on);
+        if assign && d.enhance.denoise_model.is_none() {
+            d.enhance.denoise_model = Some(s.denoise_assignment_pin());
+        }
         // Turning the switch on carries this photo's Amount to the other selected photos even
         // when the Amount itself did not change here (otherwise they would keep their own).
         let carry = (on && switch_changed).then(|| json!({"enhance": {"denoise": amount}}));
