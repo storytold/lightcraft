@@ -202,7 +202,6 @@ pub fn group_label(key: &str) -> String {
         21 => {
             let day = |r: std::ops::Range<usize>| key.get(r).and_then(|d| d.parse::<u32>().ok());
             match (key.get(10..11), month(key), day(8..10), day(19..21)) {
-                (Some("/"), Some(m), Some(a), Some(b)) if a == b => format!("{m} {year}, {a}"),
                 (Some("/"), Some(m), Some(a), Some(b)) => format!("{m} {year}, {a}–{b}"),
                 _ => key.to_string(),
             }
@@ -254,8 +253,8 @@ pub fn groups_by_date(key: SortKey, by: GroupBy) -> bool {
 /// [`GroupBy::Auto`] the day runs are then folded: a stretch of two or more neighbouring runs of
 /// one or two photos (a full day each) in the same month becomes one run, keyed by the month if
 /// no other run has that month, else by the interval of its first and last day. A lone sparse
-/// day, a busier day and the undated photos stay as they are. Every photo is in exactly one run,
-/// in list order.
+/// day, a day a stack splits into several runs, a busier day and the undated photos stay as
+/// they are. Every photo is in exactly one run, in list order.
 pub fn date_runs_of<K: AsRef<str>>(
     ids: &[PhotoId],
     stacks: &std::collections::HashMap<PhotoId, (crate::StackId, usize)>,
@@ -281,10 +280,11 @@ pub fn date_runs_of<K: AsRef<str>>(
     if by == GroupBy::Auto { fold_sparse_days(runs) } else { runs }
 }
 
-/// A day run that may fold: a full day of at most [`SPARSE_DAY_MAX`] photos. Its month is
-/// the key's `YYYY-MM`.
-fn sparse_month(r: &DateRun) -> Option<&str> {
-    if r.count <= SPARSE_DAY_MAX && r.key.len() == 10 { r.key.get(..7) } else { None }
+/// A day run that may fold: a full day of at most [`SPARSE_DAY_MAX`] photos, in one run only
+/// (`per_day`: runs per key; a stack can split a day). Its month is the key's `YYYY-MM`.
+fn sparse_month<'a>(r: &'a DateRun, per_day: &std::collections::HashMap<&str, usize>) -> Option<&'a str> {
+    let sparse = r.count <= SPARSE_DAY_MAX && r.key.len() == 10 && per_day.get(r.key.as_str()) == Some(&1);
+    if sparse { r.key.get(..7) } else { None }
 }
 
 /// The folds of [`date_runs_of`].
@@ -294,13 +294,18 @@ fn fold_sparse_days(runs: Vec<DateRun>) -> Vec<DateRun> {
     for m in runs.iter().filter_map(|r| r.key.get(..7)) {
         *per_month.entry(m).or_default() += 1;
     }
+    // how many runs each day has: a day a stack split into several runs must not fold
+    let mut per_day: std::collections::HashMap<&str, usize> = Default::default();
+    for r in &runs {
+        *per_day.entry(r.key.as_str()).or_default() += 1;
+    }
     let mut out = Vec::with_capacity(runs.len());
     let mut i = 0;
     while i < runs.len() {
         let mut j = i + 1;
-        let month = runs.get(i).and_then(sparse_month);
+        let month = runs.get(i).and_then(|r| sparse_month(r, &per_day));
         if let Some(m) = month {
-            while runs.get(j).and_then(sparse_month) == Some(m) {
+            while runs.get(j).and_then(|r| sparse_month(r, &per_day)) == Some(m) {
                 j += 1;
             }
         }
@@ -370,7 +375,6 @@ mod tests {
     #[test]
     fn a_fold_of_days_is_labelled_with_its_month_and_days() {
         assert_eq!(group_label("2026-09-01/2026-09-18"), "September 2026, 1–18");
-        assert_eq!(group_label("2026-09-05/2026-09-05"), "September 2026, 5");
         // an interval that doesn't read is shown as it is, never sliced mid-character
         assert_eq!(group_label("2026-13-01/2026-09-18"), "2026-13-01/2026-09-18");
         assert_eq!(group_label("2026-09-01é2026-09-1"), "2026-09-01é2026-09-1");
@@ -516,6 +520,29 @@ mod tests {
             shape(&c.date_runs(&arranged, SortKey::CaptureDate, GroupBy::Day))[..2],
             [("2026-09-30".into(), 0, 3), ("2026-08-01".into(), 3, 1)]
         );
+    }
+
+    /// A stack can put one day into several runs; such a day stays as it is under Auto.
+    #[test]
+    fn a_day_split_by_a_stack_does_not_fold() {
+        let mut c = Catalog::new();
+        let mut ids = Vec::new();
+        for t in ["2026-09-18T10:00:00", "2026-09-18T11:00:00", "2026-09-18T12:00:00", "2026-09-10T10:00:00", "2026-09-10T11:00:00"] {
+            let id = c.alloc_photo_id();
+            let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a.jpg", "JPEG", 3, 2, "2026-10-01T00:00:00");
+            p.captured = Some(t.to_string());
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            ids.push(id);
+        }
+        let [a18, c18, d18, b10, e10] = [ids[0], ids[1], ids[2], ids[3], ids[4]];
+        // B10 heads an expanded stack with A18, so A18 takes the 10th: runs 10 x2, 18 x2, 10 x1
+        let op = c.group_ops(b10, &[b10, a18], false).unwrap();
+        c.apply(op).unwrap();
+        let shown = [b10, a18, c18, d18, e10];
+        let shape = |r: &[DateRun]| r.iter().map(|r| (r.key.clone(), r.count)).collect::<Vec<_>>();
+        let day = c.date_runs(&shown, SortKey::CaptureDate, GroupBy::Day);
+        assert_eq!(shape(&day), vec![("2026-09-10".into(), 2), ("2026-09-18".into(), 2), ("2026-09-10".into(), 1)]);
+        assert_eq!(c.date_runs(&shown, SortKey::CaptureDate, GroupBy::Auto), day);
     }
 
     /// Under Auto, neighbouring sparse days of one month share a header, in either direction of

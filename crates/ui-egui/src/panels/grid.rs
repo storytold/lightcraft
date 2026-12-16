@@ -218,7 +218,10 @@ impl GridCache {
             Some((k, r)) if *k == key && self.read.as_ref().is_some_and(|read| read.shapes.is_some() == shaped) => r.clone(),
             _ => {
                 stats.view_builds += 1;
-                let dates = key.1.map(|sort| (sort, key.2)).filter(|(sort, by)| lightcraft_catalog::dates::groups_by_date(*sort, *by));
+                // (each photo's own group is the same for Automatic and Day, so the read follows the
+                // list across the two; only the folding below differs)
+                let read_by = if key.2 == GroupBy::Auto { GroupBy::Day } else { key.2 };
+                let dates = key.1.map(|sort| (sort, read_by)).filter(|(sort, by)| lightcraft_catalog::dates::groups_by_date(*sort, *by));
                 let read = match self.read.take() {
                     // (the same list, read at this revision)
                     Some(r) if Arc::ptr_eq(&r.ids, ids) && r.revision == cat.revision && r.dates == dates && r.shapes.is_some() == shaped => r,
