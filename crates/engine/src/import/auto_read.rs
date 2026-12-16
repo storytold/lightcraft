@@ -215,9 +215,7 @@ impl AutoReader {
                 None => {
                     cut = true;
                     if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Failed(String::new(), String::new())) {
-                        if let Some(pl) = &r.placed {
-                            crate::import_move::rollback(pl);
-                        }
+                        r.undo_disk();
                         *slot = PreparedItem::Failed(r.path, "cancelled before its Auto white balance was read".into());
                     }
                 }
@@ -326,6 +324,7 @@ mod tests {
             sidecar: None,
             placed: None,
             backup: None,
+            written: Vec::new(),
             auto_read: None,
         };
         assert_eq!(reader.default_for(&file(None)), Some("raw-default"));

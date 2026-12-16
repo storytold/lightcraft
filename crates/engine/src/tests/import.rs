@@ -6342,3 +6342,37 @@ fn a_cancel_before_the_auto_reads_imports_no_photo_on_the_presets_numbers() {
     assert!(s.catalog.photos().all(|p| p.develop.wb.temp != 3000.0), "no photo keeps the preset's numbers");
     let _ = std::fs::remove_dir_all(src);
 }
+
+/// A Copy import cancelled during the Auto reads leaves no copy, and no backup copy it made, for the files whose read was
+/// skipped: they are reported as failures. A backup that was already there before the import stays.
+#[test]
+fn a_cancel_during_the_auto_reads_of_a_copy_removes_its_copies_and_backups() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    let base = temp_dir("auto-wb-cancel-copy");
+    let (card, dest, backup) = (base.join("card"), base.join("out"), base.join("bk"));
+    write_png(&card.join("one.png"), 40);
+    write_png(&card.join("two.png"), 200);
+    write_png(&backup.join("two.png"), 200);
+    let mut s = Session::new().with_fs();
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(dest.to_string_lossy().to_string()),
+        backup: Some(backup.to_string_lossy().to_string()),
+        organize: Organize::Flat,
+        preset: Some(auto_foreign_preset()),
+        ..Default::default()
+    };
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let paths: Vec<String> = ["one.png", "two.png"].iter().map(|n| card.join(n).to_string_lossy().into_owned()).collect();
+    let mut prepared = job.prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+    prepared.forget_auto_reads();
+    assert!(dest.join("one.png").is_file() && backup.join("one.png").is_file(), "the copies were made by the prepare");
+    assert!(prepared.read_autos(&job, &std::sync::atomic::AtomicBool::new(true)), "the reads were not made");
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
+    let left: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().collect();
+    assert!(left.is_empty(), "no copy stays in the destination: {left:?}");
+    assert!(!backup.join("one.png").exists(), "the backup this import made is removed");
+    assert!(backup.join("two.png").is_file(), "a backup that was there before the import stays");
+    let _ = std::fs::remove_dir_all(base);
+}
