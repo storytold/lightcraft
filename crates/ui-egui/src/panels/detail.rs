@@ -347,7 +347,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if app.ui.soft_proof && !fullscreen {
         proof_surround(app, &p, &t, canvas);
     }
-    let shown;
+    let (shown, painted);
     // the Before label's pill, painted once the window renders are down (they would cover it)
     let mut before_badge: Option<(Rect, std::sync::Arc<egui::Galley>)> = None;
     // below what else lives in the canvas' top-left corner: the filter pill, the info overlay
@@ -358,10 +358,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // other view's margins with its whole-frame render, magnified and blurred)
         let br = before_img;
         draw(Slot::Before, br, areas[0]);
-        shown = draw(Slot::Main, img_rect, main_area);
+        (shown, painted) = draw(Slot::Main, img_rect, main_area);
         split_labels(&p, &t, [(br, areas[0]), (img_rect, main_area)]);
     } else if show_before {
-        shown = draw(Slot::Before, img_rect, canvas);
+        (shown, painted) = draw(Slot::Before, img_rect, canvas);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
         let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), t.font(12.0), Color32::WHITE);
@@ -369,13 +369,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
     {
-        draw(Slot::Hover, img_rect, canvas);
+        (_, painted) = draw(Slot::Hover, img_rect, canvas);
         let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
         let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), canvas, g.size(), badge_top_inset);
         paint_badge(&p, bg, g);
         shown = "hover";
     } else {
-        shown = draw(Slot::Main, img_rect, canvas);
+        (shown, painted) = draw(Slot::Main, img_rect, canvas);
         if shown == "none" {
             none_message(app, &p, &t, canvas, id);
         }
@@ -392,6 +392,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // frame (clipped to their pane, or their side of the line).
     let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split));
     let shown = shown_after_windows(shown, camera_drawn.is_some(), drawn);
+    let grid = app.ui.composition_grid && !crop_tool && !split && !split_view && shown != "none";
+    let grid_rect = grid.then(|| {
+        // A whole-frame stand-in can have a different aspect. Window renders and the full-size
+        // camera preview instead use the loupe's image coordinates.
+        if drawn.any || camera_drawn.is_some() { img_rect } else { painted }
+    });
+    composition_grid(&p, &t, grid_rect);
     app.loupe_shown = Some((id, shown));
     app.loupe_timing.observe(id, shown, now);
     // the camera's own JPEG is on screen, not LightCraft's rendering of the raw: say so (once), so
@@ -510,6 +517,27 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
+}
+
+/// Place the thirds on the full image before clipping to the viewport. The opposing theme
+/// colours keep the single-pixel line visible across both bright and dark parts of the photo.
+pub(super) fn composition_grid(p: &egui::Painter, t: &Tokens, img: Option<Rect>) {
+    let Some(img) = img else { return };
+    let p = p.with_clip_rect(img);
+    if !p.clip_rect().is_positive() {
+        return;
+    }
+    let pixel = 1.0 / p.pixels_per_point();
+    let edge = Stroke::new(3.0 * pixel, t.ring_inner.gamma_multiply(0.55));
+    let line = Stroke::new(pixel, t.ring_active);
+    let at = |(u, v)| img.min + vec2(img.width() * u, img.height() * v);
+    for path in super::crop_overlay::paths(crate::state::CropOverlay::Thirds, 0, img.width(), img.height()) {
+        if let &[a, b] = path.as_slice() {
+            let points = [at(a), at(b)];
+            p.line_segment(points, edge);
+            p.line_segment(points, line);
+        }
+    }
 }
 
 /// A fine grid while a transform (geometry) slider is dragged, to judge verticals.
@@ -1239,8 +1267,8 @@ struct SlotDraw {
 }
 
 /// What a view slot shows, else the stand-ins. Returns what it drew.
-fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> &'static str {
-    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return "none" };
+fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> (&'static str, Rect) {
+    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return ("none", v.r) };
     let image_rect = snap_fit_rect(fit_texture_rect(v.r, tex.size), tex.size, ppp);
     let painter = p.with_clip_rect(v.clip);
     match v.turn.filter(|_| turns_texture(what, tex.look)) {
@@ -1250,7 +1278,7 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
             painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
-    what
+    (what, image_rect)
 }
 
 /// The outline of the photo as it is seen: `r` moved by the pan and turned by the angle (degrees)

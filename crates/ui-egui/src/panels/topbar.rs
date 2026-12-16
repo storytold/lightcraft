@@ -116,6 +116,7 @@ fn search_field(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, sr: Rec
         let mut field = craft::ui::text::TextField::search(crate::i18n::tr("Search Photos"), Bind::bound(&mut app.ui.search))
             .id(crate::text_field::id("field:search"))
             .placeholder(crate::i18n::tr("Search Photos"))
+            .tooltip(crate::i18n::tr("Use keyword:Travel to find Travel and its subkeywords, or -keyword:Travel to exclude them.").to_owned())
             .limit(None);
         // A right-click while photos are carried (the primary button held) opens no Cut / Copy / Paste menu: the
         // field's own menu is asked for and none is given.

@@ -42,12 +42,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lightcraft_catalog::{Catalog, Filter, Op, Photo, PhotoId, Sort, Source};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::import::{ImportCandidate, ImportMode, ImportOptions, ScanInput, ScanProgress};
 use crate::media::ProbeInfo;
 use crate::sidecar::{SidecarLookup, SidecarNaming};
 use crate::{EngineError, Result, Session};
+
+/// How much to check at a path already in the library. Both modes probe new
+/// files so duplicate detection, relinking and unreadable files work alike.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncMode {
+    #[default]
+    Full,
+    Fast,
+}
 
 /// The largest XMP sidecar read when looking for metadata updates; a bigger one is skipped.
 const MAX_SIDECAR_BYTES: u64 = 16 * 1024 * 1024;
@@ -111,6 +121,10 @@ pub struct SyncInput {
 pub struct FolderChanges {
     /// The folder, as asked for.
     pub path: String,
+    pub mode: SyncMode,
+    /// In Fast mode, originals with a sidecar in the listing. This does not
+    /// imply the sidecar is newer, readable or different from the library.
+    pub sidecars: usize,
     /// Files to import.
     pub new: Vec<ImportCandidate>,
     /// Files whose content the library already has (under another path).
@@ -231,11 +245,16 @@ impl SyncInput {
 /// library's photos, which run on several threads too. Stops early when `progress.files.cancel`
 /// is set.
 pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
+    scan_with_mode(input, progress, SyncMode::Full)
+}
+
+/// Like [`scan_with`], with an explicit choice of checks for known photos.
+pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
     let SyncInput { folder, scan, ids, naming, region_frame, labels, luts, detector_edits } = input;
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
-        return FolderChanges { path: folder, seen, detector_edits, luts, offline: true, ..Default::default() };
+        return FolderChanges { path: folder, mode, seen, detector_edits, luts, offline: true, ..Default::default() };
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
     // session waits, and not at all for a folder that is not there)
@@ -249,7 +268,8 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     // (how many photos there are to check is known before the walk; while the walk runs, the
     // folders and files it listed tell how far it is)
     progress.to_check.store(photos.len(), std::sync::atomic::Ordering::Relaxed);
-    let mut listing = Listing::default();
+    let mut listing = Listing { mode, ..Default::default() };
+    let known = (mode == SyncMode::Fast).then(|| seen.iter().filter_map(|p| p.library_file().map(Path::new)).collect());
     let (files, _) = crate::import::expand_noting(
         std::slice::from_ref(&folder),
         scan.skip(),
@@ -261,12 +281,14 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
             progress.files_listed.fetch_add(files, Relaxed);
             listing.note(dir, names, complete, || progress.files.cancel.load(Relaxed))
         }),
+        known.as_ref(),
     );
+    drop(known);
     progress.listed.store(true, std::sync::atomic::Ordering::Release);
     // ✕ during the listing: its result is not used, so nothing more is asked of the disk (the files' cached probes
     // would each be checked against the file, a round trip per file on a network share)
     if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return FolderChanges { path: folder, seen, detector_edits, luts, ..Default::default() };
+        return FolderChanges { path: folder, mode, seen, detector_edits, luts, ..Default::default() };
     }
     let listing = &listing;
     // (no threads on the web: one after the other there)
@@ -286,7 +308,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, seen, detector_edits, luts: luts.clone(), ..Default::default() };
+    let mut changes = FolderChanges { path: folder, mode, seen, detector_edits, luts: luts.clone(), ..Default::default() };
     for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
@@ -296,6 +318,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         match check {
             Check::Missing => changes.missing.push(found),
             Check::News => changes.metadata.push(found),
+            Check::Sidecar => changes.sidecars += 1,
             Check::Nothing => {}
         }
     }
@@ -412,6 +435,7 @@ enum Check {
     Nothing,
     Missing,
     News,
+    Sidecar,
 }
 
 /// The listings of the folders a scan walked: what is in each, by name. It answers "is this file
@@ -434,6 +458,7 @@ enum Check {
 /// the walk does not turn every photo the listing answers for into a missing one.
 #[derive(Default)]
 pub(crate) struct Listing {
+    mode: SyncMode,
     folders: HashMap<PathBuf, Listed>,
     /// How often the disk was asked after all (for the tests, and the log).
     pub(crate) asked: std::sync::atomic::AtomicUsize,
@@ -569,11 +594,17 @@ impl Listing {
 }
 
 fn check_photo(p: &Photo, naming: SidecarLookup, library: Library<'_>, listing: &Listing) -> Check {
-    let Some(file) = p.library_file() else { return Check::Nothing };
-    let file = Path::new(file);
+    let Some(path) = p.library_file() else { return Check::Nothing };
+    let file = Path::new(path);
     if !listing.or_ask(listing.exists(file), || file.exists()) {
         Check::Missing
-    } else if p.copy_of.is_none() && sidecar_has_news(library, p, naming, listing) {
+    } else if p.copy_of.is_some() {
+        Check::Nothing
+    } else if listing.mode == SyncMode::Fast {
+        // Unlike the original, a sidecar absent from an incomplete listing
+        // can safely wait for a Full scan.
+        if naming.candidates(path).any(|c| listing.is_file(&c) == Some(true)) { Check::Sidecar } else { Check::Nothing }
+    } else if sidecar_has_news(library, p, naming, listing) {
         Check::News
     } else {
         Check::Nothing
@@ -588,7 +619,8 @@ fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], library: Library<'_>, li
     let cancel = &progress.files.cancel;
     let check = |p: &Photo, naming: SidecarLookup| {
         let c = check_photo(p, naming, library, listing);
-        let replaced = c != Check::Missing
+        let replaced = listing.mode == SyncMode::Full
+            && c != Check::Missing
             && p.copy_of.is_none()
             && p.file_size > 0
             && p.library_file().is_some_and(|path| listing.size_changed(Path::new(path), p.file_size));
@@ -626,8 +658,13 @@ fn check_photos(photos: &[(Arc<Photo>, SidecarLookup)], library: Library<'_>, li
 
 /// [`scan_with`] on the calling thread.
 pub fn scan(s: &mut Session, path: &str, disk: bool) -> Result<FolderChanges> {
+    scan_mode(s, path, disk, SyncMode::Full)
+}
+
+/// Compare a folder with the library using the requested checks.
+pub fn scan_mode(s: &mut Session, path: &str, disk: bool, mode: SyncMode) -> Result<FolderChanges> {
     let input = SyncInput::new(s, path, disk)?;
-    let changes = scan_with(input, &SyncProgress::default());
+    let changes = scan_with_mode(input, &SyncProgress::default(), mode);
     if changes.offline {
         return Err(not_there(&changes.path));
     }
@@ -767,6 +804,9 @@ impl SyncJob {
     pub fn start(s: &mut Session, changes: FolderChanges, choice: SyncChoice) -> Result<(SyncWork, SyncCommit)> {
         if changes.offline {
             return Err(not_there(&changes.path));
+        }
+        if changes.mode == SyncMode::Fast && choice.read_metadata {
+            return Err(invalid("Reading sidecar updates requires a Full scan"));
         }
         let FolderChanges { new, missing, metadata, moved, probes, .. } = changes;
         let opts = ImportOptions { mode: ImportMode::Add, ..Default::default() };
