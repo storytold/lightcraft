@@ -219,8 +219,6 @@ pub fn specs() -> Vec<CommandSpec> {
                                 delta += iso_seconds(&t).unwrap_or(from) - from;
                             } else if targets.len() == 1 {
                                 each = Some(t);
-                            } else if from.is_none() {
-                                return Err(bad(c, "the photo's date doesn't parse"));
                             } else {
                                 return Err(bad(
                                     c,
