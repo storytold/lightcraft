@@ -1047,6 +1047,19 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
             }
         }
     }
+    // a double click on a row (not its triangle) goes to that row's photos: the photos get the keys, as
+    // after a click on a photo, so the arrows then move between them rather than through this list
+    let double = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary).then(|| i.pointer.interact_pos()).flatten());
+    if let Some(at) = double
+        && out.response.contains_pointer()
+        && out.shown.iter().any(|row| {
+            row.rect.contains(at)
+                && source.rows[source.index[&row.key]].fill.is_none()
+                && !row.openers.iter().any(|(_, response)| response.rect.contains(at))
+        })
+    {
+        crate::panels::grid::take_keys_for_photos(ui.ctx());
+    }
     SideOut { shown, events, response: Some(out.response.clone()) }
 }
 
