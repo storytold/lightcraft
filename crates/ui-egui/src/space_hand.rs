@@ -1,7 +1,7 @@
 //! Space held over a tool on the photo: the view's hand, as in Lightroom (issue #1895).
 //!
-//! Crop, Masking, Remove, Red Eye and the pickers (white balance, colour range, point colour, a
-//! targeted adjustment) take the primary click and drag on the photo, so the loupe's own click
+//! Crop, Masking, Remove, Red Eye and the pickers (white balance, colour range, point colour, Convert
+//! Negative's Film Base and Gray Point selectors, a targeted adjustment) take the primary click and drag on the photo, so the loupe's own click
 //! zoom and drag pan are out of reach while one is open. Holding Space lends them back until the
 //! key goes up: a click zooms (Fit ↔ the click-zoom ratio, at the point clicked), a drag pans the
 //! zoomed photo, and the tool sees neither. A quick tap with no click still toggles the zoom, on
