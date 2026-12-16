@@ -1008,3 +1008,33 @@ fn render_preview_returns_structured_size() {
     assert!(w > 0 && h > 0 && w.max(h) <= 64, "{sc}");
     assert!(r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
 }
+
+/// An image too large for one reply (a 4096 px PNG render made an 18 MiB line, and the client
+/// stopped the server) comes back smaller, under the limit, in its own format and shape; an image
+/// that fits comes back as it was.
+#[test]
+fn an_image_too_large_for_one_reply_comes_back_smaller() {
+    // noise does not compress, so its PNG is large for its pixel count
+    let (w, h) = (300usize, 200usize);
+    let mut x: u32 = 1;
+    let data = (0..w * h)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let b = x.to_le_bytes();
+            [b[1], b[2], b[3], 255]
+        })
+        .collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    let limit = png.len() / 3;
+    let small = crate::tools::fit_inline_image(&png, false, limit).unwrap().expect("made smaller");
+    assert!(small.bytes.len() <= limit, "{} > {limit}", small.bytes.len());
+    assert_eq!(small.full, (w as u32, h as u32), "the full size is the image's");
+    let (sw, sh) = small.size;
+    assert!(sw < small.full.0 && sh < small.full.1, "{sw}x{sh}");
+    let d = lightcraft_codecs::decode(&small.bytes, lightcraft_codecs::DecodeOptions::default()).unwrap();
+    assert_eq!((d.width, d.height), small.size, "the reported size is the copy's");
+    assert_eq!(d.format, lightcraft_codecs::Format::Png, "same format");
+    assert!(((sw as f64 / sh as f64) - (w as f64 / h as f64)).abs() < 0.02, "same shape: {sw}x{sh}");
+    assert!(crate::tools::fit_inline_image(&png, false, png.len()).unwrap().is_none(), "an image that fits is sent as it is");
+}
