@@ -335,7 +335,8 @@ fn another_tests_cache_use_never_pushes_this_tests_tables_out() {
 
 /// A profile made for SDR only (`crs:SupportsHighDynamicRange="False"`) never clips an HDR
 /// render's headroom away, even through a table that clips to its space: the table shapes the
-/// range up to SDR white and the part above is carried over.
+/// range up to SDR white (the colour changes from the untreated render's) and the part above is
+/// carried over.
 #[test]
 fn an_sdr_only_profile_keeps_the_hdr_headroom() {
     let id = "lut:test-table-hdr-sdr-only";
@@ -344,7 +345,11 @@ fn an_sdr_only_profile_keeps_the_hdr_headroom() {
     PROFILES.with(|p| p.borrow_mut().set(id, crate::imported::Registration { table: Some(table), sdr_only: true, ..Default::default() }));
     let out = render_hdr(id);
     unregister(id);
+    // (the untreated render is above SDR white too: the table must also be seen to change the colour, not only to
+    // leave headroom, which a render that skipped it would)
+    let plain = render_hdr("lut:test-table-hdr-sdr-only-none");
     assert!(out.iter().all(|v| *v > 1.05), "the headroom stays: {out:?}");
+    assert!(out.iter().zip(plain).all(|(o, p)| p - o > 0.5), "the grey table changes the colour: {out:?} vs {plain:?}");
 }
 
 /// The shared cache keys a table by its whole text, never by a digest of it: two tables whose digests collide (as a
