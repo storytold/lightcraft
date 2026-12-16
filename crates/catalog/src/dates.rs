@@ -348,12 +348,6 @@ mod tests {
         assert_eq!(group_label("2026-09-29"), "Tuesday, 29 September 2026");
         assert_eq!(group_label("2026-02"), "February 2026");
         assert_eq!(group_label("2026"), "2026");
-        assert_eq!(group_label("2026-09-01/2026-09-18"), "September 2026, 1–18");
-        assert_eq!(group_label("2026-09-05/2026-09-05"), "September 2026, 5");
-        // an interval that doesn't read is shown as it is, never sliced mid-character
-        assert_eq!(group_label("2026-13-01/2026-09-18"), "2026-13-01/2026-09-18");
-        assert_eq!(group_label("2026-09-01é2026-09-1"), "2026-09-01é2026-09-1");
-        assert_eq!(group_label("2026-09-0é/2026-09-1"), "2026-09-0é/2026-09-1");
         assert_eq!(group_label(""), "Unknown Date");
         // non-ASCII keys of a date's length used to be sliced mid-character
         assert_eq!(group_label("2024-01é0"), "2024-01é0");
@@ -371,6 +365,16 @@ mod tests {
         assert_eq!(shift_iso("9999-12-31T23:59:58", 1).as_deref(), Some("9999-12-31T23:59:59"));
         assert_eq!(normalize_iso("2026-04-01 10:05").as_deref(), Some("2026-04-01T10:05:00"));
         assert_eq!(normalize_iso("2026-02-30"), None);
+    }
+
+    #[test]
+    fn a_fold_of_days_is_labelled_with_its_month_and_days() {
+        assert_eq!(group_label("2026-09-01/2026-09-18"), "September 2026, 1–18");
+        assert_eq!(group_label("2026-09-05/2026-09-05"), "September 2026, 5");
+        // an interval that doesn't read is shown as it is, never sliced mid-character
+        assert_eq!(group_label("2026-13-01/2026-09-18"), "2026-13-01/2026-09-18");
+        assert_eq!(group_label("2026-09-01é2026-09-1"), "2026-09-01é2026-09-1");
+        assert_eq!(group_label("2026-09-0é/2026-09-1"), "2026-09-0é/2026-09-1");
     }
 
     #[test]
