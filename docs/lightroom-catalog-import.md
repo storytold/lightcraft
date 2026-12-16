@@ -89,15 +89,28 @@ playback, frame previews or video discovery through folder synchronization.
 Before changing records, the importer attempts to save source image records, decoded XMP,
 verbatim develop settings, history, snapshots and collection content to compressed
 `Interop/lightroom-import-N.lca` recovery archives in the LightCraft library. Archiving is
-best-effort: a size limit or write failure produces a warning and does not prevent photo import.
+best-effort: a size limit, or a failure writing the archive itself, produces a warning (naming the
+`Interop` folder) and does not prevent photo import; an `Interop` folder that can't hold the import
+index refuses the import first (below). On a volume without hard links (exFAT, FAT, some network
+shares) an archive is published by claiming its name with an exclusive create and renaming over
+it, so it still never replaces an existing archive or one another writer claims the same way; a
+process that deletes or replaces the claimed placeholder before the rename is not guarded against.
 Unchanged source data reuses its existing archive. History-step and snapshot settings that Lightroom
 Classic 13 and later store compressed are decoded into it; one that can't be decoded, or past 32 MiB of
 them in one table, is archived without its settings, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
 capped at 32 MiB (uncompressed and on disk); one past that with its history-step and snapshot settings is
 saved without them, with a warning, and skipped only when still too big. At most eight archives and 128 MiB total are
-retained. Oldest managed archives are retired; legacy `.json` archives remain untouched.
-`Interop/lightroom-index.json` records imported identities. Source catalogs and originals are
-never overwritten.
+retained. Oldest managed archives are retired; legacy `.json` archives remain untouched. When an
+archive is saved but cleanup afterwards fails (a temporary file or an old archive that can't be
+removed), the report still names the archive and a separate warning names what was left behind.
+`Interop/lightroom-index.json` records imported identities. Unlike the archive it is required, and
+it is written after the photos are imported, so the importer checks its folder first: when
+`Interop` is a link or a file rather than a folder, or a folder in which a file can't be created
+(read-only, no permission), the import is refused before anything changes, with an error naming
+the folder. Nothing lands outside the library. The check can't catch everything: when the index
+write itself fails after the photos are imported (the disk fills up, or the index would exceed 16 MiB),
+the import reports the error, the photos stay, and a retry may import their virtual copies again,
+because the index doesn't list them. Source catalogs and originals are never overwritten.
 
 Native import reads referenced database pages on demand (at most 64 KiB per page), rather than
 loading the whole `.lrcat`. Database files are capped at 16 GiB and 16,777,216 pages; the WAL
@@ -113,10 +126,25 @@ Optional history, keyword and collection tables that exceed limits are skipped w
 required photo tables still report errors. Unrelated unsupported schemas are ignored. A needed
 WITHOUT ROWID or virtual table produces an explicit error, handled as a warning when optional.
 
-Develop settings reuse the existing XMP/preset mapper. Supported sliders, curves and supported
+Develop settings reuse the existing XMP/preset mapper. A photo Lightroom marks untouched
+(`hasDevelopAdjustmentsEx` = -1) imports with the develop settings a file import of it gives (its import look, else
+its built-in defaults, which for a raw include sharpening and colour noise reduction, also when its original is
+missing), without what its XMP sidecar adds. Its catalog settings are archived and otherwise left out, since an older
+version's untouched defaults would otherwise read as edits, and so are the develop settings in its catalog XMP (the
+packet's metadata still applies). The one exception is the crop: Lightroom doesn't count a crop as a develop
+adjustment, so such a photo still takes its catalog crop (and only that), which marks it edited when the crop changes
+its frame. An untouched virtual copy gets its master's import look rather than the master's edits, and not the
+settings the master's XMP sidecar gave it. Re-imported with `updateExisting`, a photo already in the library that
+Lightroom marks untouched goes back to that look too, in its own rendering process, and keeps its own Rotate Left /
+Right and Flip. Unlike an edited photo's catalog settings, which replace only the settings the catalog names, this
+replaces all of the photo's develop settings, masks and spots included, so it also discards what was changed in
+LightCraft since the earlier import. This reset doesn't re-read the photo's XMP sidecar: develop settings a sidecar
+gave the photo when it was first imported are replaced too (the sidecar's metadata is kept). A photo the same import
+has just added from its file is not reset, so it keeps the settings its XMP sidecar gave it. The unmapped fields of
+an untouched photo's catalog settings are not reported. Supported sliders, curves and supported
 mask structures remain editable, but this is approximate rendering: camera profiles, Adobe AI
 models, some masking/retouch fields and process-version algorithms are not reproduced. Unmapped
-fields are reported. Lightroom's `ProcessVersion` is not mapped: newly imported photos are on
+fields of an edited photo are reported. Lightroom's `ProcessVersion` is not mapped: newly imported photos are on
 LightCraft's latest rendering process, and photos already in the library keep theirs
 ([process-versions.md](process-versions.md)). When a recovery archive is saved, it retains source settings/history/snapshots
 and original smart-collection rules. Smart collections become regular albums with current
@@ -139,7 +167,7 @@ and keeps the Kelvin value too (issue #730) — when its file was found and prob
 read from the file, not from the Lightroom catalog; a missing file is treated as a relative-scale raw
 until Reload reads it.
 Lightroom's `-999999` deferred-adjustment sentinel is omitted from both catalog and XMP mappings;
-it is reported, included in any saved archive, and never clamped into a real slider value. Deferred Adobe Auto Tone
+it is reported for an edited photo, included in any saved archive, and never clamped into a real slider value. Deferred Adobe Auto Tone
 is not evaluated by the importer; LightCraft's Auto control remains available after migration.
 
 New photo records are moved into staged operations; only masters needed for virtual copies
