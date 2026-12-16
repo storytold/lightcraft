@@ -56,18 +56,6 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         ] {
             meta_field(app, ui, label, key, value, lines, mixed.contains(&key), &targets);
         }
-        // what was shot on a film photo (the camera card above names the scanner or the camera that copied it)
-        let small_label = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).size(11.5).color(t.text_dim));
-        small_label(ui, "Film");
-        let values = app.caches.filter_values(&app.session.catalog);
-        for (label, key, value, library, menu) in [
-            ("Film stock", "filmStock", &m.film_stock, &values.film_stocks, "Film stock from library"),
-            ("Film camera", "filmCamera", &m.film_camera, &values.film_cameras, "Film camera from library"),
-            ("Film lens", "filmLens", &m.film_lens, &values.film_lenses, "Film lens from library"),
-        ] {
-            meta_field(app, ui, label, key, value, 1, mixed.contains(&key), &targets);
-            from_library(app, ui, (label, menu), key, (!mixed.contains(&key)).then_some(value.as_str()), library, &targets);
-        }
         // file: name (rename), path (reveal), capture time (edit)
         let small = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).color(t.text_label));
         small(ui, "File Name");
@@ -220,6 +208,18 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     app.toast_error(ui.ctx(), e);
                 }
             });
+        }
+        // what was shot on a film photo (the camera card above names the scanner or the camera that copied it)
+        let small_label = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).size(11.5).color(t.text_dim));
+        small_label(ui, "Film");
+        let values = app.caches.filter_values(&app.session.catalog);
+        for (label, key, value, library, menu) in [
+            ("Film stock", "filmStock", &m.film_stock, &values.film_stocks, "Film stock from library"),
+            ("Film camera", "filmCamera", &m.film_camera, &values.film_cameras, "Film camera from library"),
+            ("Film lens", "filmLens", &m.film_lens, &values.film_lenses, "Film lens from library"),
+        ] {
+            meta_field(app, ui, label, key, value, 1, mixed.contains(&key), &targets);
+            from_library(app, ui, (label, menu), key, (!mixed.contains(&key)).then_some(value.as_str()), library, &targets);
         }
         if let Some(a) = p.analysis {
             let mut line = crate::i18n::tr_format!("Focus {:.0}", a.sharpness);
