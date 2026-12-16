@@ -155,6 +155,8 @@ pub enum Fault {
     /// The per-pixel stage's work never runs (what a driver that silently drops or resets a
     /// submission looks like: the readback holds no image).
     DropWork,
+    /// Only the first workgroup rows of the crop dispatch run. The finish pass still runs.
+    PartialCrop,
     /// A storage-buffer limit of this many bytes for this render.
     Limit(u64),
 }
