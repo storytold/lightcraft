@@ -46,6 +46,8 @@ included) with the makers apart in `lc:scanMake` and `lc:scanLensMake`. Reading 
 photo's camera, lens and their makers, exactly as they were before the export (a replaced field that was blank is written as an empty `lc:scan*` property, so reading the file back leaves it blank instead of taking the film camera as the device, and a lens maker is restored without a lens name), and takes the film camera and lens from `lc:filmCamera` and `lc:filmLens`. No documentation
 of another application's handling of Make and Model for scanned film was found.
 
+AVIF exports (SDR and HDR) embed Exif only: the encoder (`ravif` through craft-libs) has no XMP item, so the film fields, like the other `lc:` properties, are not in an AVIF file. With `filmCameraAsExif` on, the Exif `Model` and `LensModel` name the film camera and lens, and nothing records the device they replaced.
+
 Reading merges into the catalog with the **sidecar winning** for every field it states; fields it doesn't state are
 kept. The one exception is the **capture time**: a valid time embedded in the file (EXIF/IPTC) wins. Invalid EXIF
 clock values are skipped, allowing DateTimeDigitized, IFD0 DateTime or embedded XMP to supply the time. If the file
