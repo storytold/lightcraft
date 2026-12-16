@@ -418,6 +418,15 @@ impl SidecarData {
         }
     }
 
+    /// Whether the develop settings it carries select Auto white balance without numbers (a partial that names the mode
+    /// `auto` alone): the Auto is this photo's own only once worked out on its pixels.
+    pub(crate) fn selects_auto_alone(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Partial(v)) => !self.names_wb() && v.get("wb").and_then(|w| w.get("mode")).is_some_and(|m| m == "auto"),
+            _ => false,
+        }
+    }
+
     /// Whether the develop settings it carries may convert a negative (a complete settings with the conversion on, or a
     /// partial that names a `negative` object).
     pub(crate) fn converts_negative(&self) -> bool {

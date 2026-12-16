@@ -21,6 +21,8 @@ pub(super) struct AutoRead {
     src: DecodedSource,
     /// The Auto `(temp, tint)` measured on the decoded pixels.
     measured: Option<(f64, f64)>,
+    /// The same file read on the camera profile its import look develops with, when that is not the settings' one.
+    look: Option<Box<AutoRead>>,
 }
 
 impl std::fmt::Debug for AutoRead {
@@ -43,7 +45,7 @@ impl AutoRead {
     /// first and is measured on the pixels at the commit) or the decoder gave no facts to keep.
     fn new(src: DecodedSource, keep_pixels: bool) -> Self {
         let Some(info) = src.info.as_ref().filter(|_| !keep_pixels) else {
-            return AutoRead { src, measured: None };
+            return AutoRead { src, measured: None, look: None };
         };
         let measured = lightcraft_pipeline::auto::auto_wb(&src.image, info);
         // (what `normalize_wb` reads, and what decides whether the profile and lens the decode used fit a photo)
@@ -56,13 +58,21 @@ impl AutoRead {
             ..Default::default()
         };
         let empty = Arc::new(lightcraft_raster::Rgb32f::from_fn(0, 0, |_, _| [0.0; 3]));
-        AutoRead { src: DecodedSource { image: empty, info: Some(info), denoised: None, camera_tone: None, ..src }, measured: Some(measured) }
+        AutoRead {
+            src: DecodedSource { image: empty, info: Some(info), denoised: None, camera_tone: None, ..src },
+            measured: Some(measured),
+            look: None,
+        }
     }
 
     /// Store in `d`, the settings of photo `p`, the Auto white balance of this read, when it is the source they develop
     /// from (their camera profile and the photo's chosen lens are those the read was made with). `false`: it is not, and
     /// `d` is unchanged.
     pub(super) fn apply(&self, s: &crate::Session, p: &lightcraft_catalog::Photo, d: &mut lightcraft_develop::DevelopSettings) -> bool {
+        self.apply_own(s, p, d) || self.look.as_ref().is_some_and(|l| l.apply_own(s, p, d))
+    }
+
+    fn apply_own(&self, s: &crate::Session, p: &lightcraft_catalog::Photo, d: &mut lightcraft_develop::DevelopSettings) -> bool {
         if !s.media.decoded_fits(&self.src, p, &d.profile.id) {
             return false;
         }
@@ -118,7 +128,7 @@ impl AutoReader {
             defaults: super::ImportDefaults::default(),
             auto_defaults: Default::default(),
             default_profiles: HashMap::new(),
-            profiles: HashMap::new(),
+            profiles: s.media.camera_profiles.keys().filter_map(|id| s.media.camera_profile_named(id).map(|found| (id.clone(), found))).collect(),
             loader: s.media.file_loader.clone(),
         };
         if !wanted {
@@ -136,21 +146,26 @@ impl AutoReader {
         reader.auto_defaults = in_play.iter().filter(|p| preset_brings_auto_wb(p)).map(|p| p.id.clone()).collect();
         for p in &in_play {
             if let Some(id) = profile_named(p) {
-                reader.profiles.extend(s.media.camera_profile_named(&id).map(|found| (id.clone(), found)));
                 reader.default_profiles.insert(p.id.clone(), id);
             }
         }
         reader
     }
 
-    /// The imported camera profile the new photo `r` will most likely develop with: the import's own preset's, else its
-    /// default preset's. A sidecar naming another one leaves the read unused for it.
+    /// The imported camera profile the settings of the new photo `r` develop with: the import's own preset's, else its
+    /// sidecar's, else its default preset's (the order the commit applies them in).
     fn profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
-        let id = self.own_profile.as_deref().or_else(|| {
-            let preset = self.default_for(r)?;
-            self.default_profiles.get(preset).map(String::as_str)
-        })?;
+        let sidecar = r.sidecar.as_ref().and_then(|sc| match sc.develop.as_ref()? {
+            crate::sidecar::DevelopPatch::Full(d) => Some(d.profile.id.as_str()),
+            crate::sidecar::DevelopPatch::Partial(v) => v.get("profile")?.get("id")?.as_str(),
+        });
+        let id = self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(r))?;
         self.profiles.get(id).cloned()
+    }
+
+    /// The imported camera profile the default preset that applies to `r` names: the one its import look develops with.
+    fn default_profile_of(&self, r: &super::job::ReadyFile) -> Option<&str> {
+        self.default_profiles.get(self.default_for(r)?).map(String::as_str)
     }
 
     /// Read the thumbnail source of every ready file in `items` that may end on a preset's Auto (several at once). A
@@ -164,42 +179,63 @@ impl AutoReader {
     pub(super) fn read(&self, items: &mut [PreparedItem], cancel: &std::sync::atomic::AtomicBool) -> bool {
         use rayon::prelude::*;
         use std::sync::atomic::Ordering::Relaxed;
-        if !self.wanted {
-            return false;
-        }
-        let mut asked: Vec<(usize, SourceRef, bool)> = Vec::new();
+        let mut asked: Vec<(usize, SourceRef, bool, Option<SourceRef>)> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let PreparedItem::Ready(r) = it else { continue };
-            // (a sidecar that names a white balance replaces the develop settings' one, not the look's)
-            if !self.own_preset && r.sidecar.as_ref().is_some_and(|sc| sc.names_wb()) && !self.look_may_need_read(r) {
+            // (a sidecar that selects Auto without numbers needs its own Auto even when no preset brings one)
+            if !self.wanted && !r.sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone()) {
                 continue;
             }
-            let from = SourceRef::File {
+            // (a sidecar that names a white balance replaces the develop settings' one, not the look's)
+            let settings = self.own_preset || !r.sidecar.as_ref().is_some_and(|sc| sc.names_wb());
+            let look = self.look_may_need_read(r);
+            if !settings && !look {
+                continue;
+            }
+            let from = |camera_profile| SourceRef::File {
                 path: r.stored.clone(),
                 max_edge: SourceLevel::Thumb.max_edge(),
                 loader: self.loader.clone(),
                 fallback: None,
                 denoise: None,
-                camera_profile: self.profile_of(r),
+                camera_profile,
                 outliers: r.info.kind == lightcraft_catalog::MediaKind::Raw,
                 lens: None,
                 reduced: None,
+            };
+            // (the settings and the import look may develop with different camera profiles, each needing a read of its own)
+            let look_profile = self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned();
+            let (first, second) = match (settings, look) {
+                (true, true) => {
+                    let (settings_profile, differs) =
+                        (self.profile_of(r), look_profile.as_ref().map(|p| &p.0) != self.profile_of(r).as_ref().map(|p| &p.0));
+                    (from(settings_profile), differs.then(|| from(look_profile)))
+                }
+                (true, false) => (from(self.profile_of(r)), None),
+                (false, _) => (from(look_profile), None),
             };
             // (a measured Auto can't stand in for a negative conversion: the settings this file ends with may have one, from
             // the import's preset, the default preset that applies to it, or its sidecar)
             let keep_full = self.own_negative
                 || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))
                 || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative());
-            asked.push((i, from, keep_full));
+            asked.push((i, first, keep_full, second));
         }
         // (a read is started only when no Cancel came before it; `None`: it was not). Each is measured as soon as it is
         // decoded (unless a negative may come first), so the thumbnails alive at once are those being decoded.
         let loaded: Vec<Option<Result<AutoRead, String>>> = asked
             .par_iter()
-            .map(|(_, from, keep_full)| (!cancel.load(Relaxed)).then(|| from.load_source().map(|src| AutoRead::new(src, *keep_full))))
+            .map(|(_, from, keep_full, look)| {
+                (!cancel.load(Relaxed)).then(|| {
+                    let mut read = AutoRead::new(from.load_source()?, *keep_full);
+                    // (the look's read is only that: its failure leaves the look on the preset's numbers)
+                    read.look = look.as_ref().and_then(|l| l.load_source().ok()).map(|src| Box::new(AutoRead::new(src, *keep_full)));
+                    Ok(read)
+                })
+            })
             .collect();
         let mut cut = false;
-        for ((i, from, _), read) in asked.into_iter().zip(loaded) {
+        for ((i, from, _, _), read) in asked.into_iter().zip(loaded) {
             let Some(slot) = items.get_mut(i) else { continue };
             match read {
                 Some(Ok(read)) => {
