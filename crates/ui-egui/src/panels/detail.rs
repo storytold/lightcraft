@@ -338,7 +338,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.renderer.set_texture_zoom(slot, app.ui.zoom);
     }
     let single = hover_key.is_none() && !split && !show_before && !split_view && !interacting;
-    let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side));
+    let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side), !crop_tool, overlay);
     let p = ui.painter_at(canvas);
     let turn = transformed.then_some((crop_pan, crop_angle));
     let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
@@ -386,17 +386,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let wipe_img = wipe_rect(img_rect, canvas, main_turn);
     let line = crate::region::wipe_line(wipe_img, canvas);
     let wipe_agrees = draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], turn);
-    let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
+    let camera_drawn = draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows), &camera_full);
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
     let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split));
-    let shown = shown_after_windows(shown, camera_full_drawn, drawn);
+    let shown = shown_after_windows(shown, camera_drawn.is_some(), drawn);
     app.loupe_shown = Some((id, shown));
     app.loupe_timing.observe(id, shown, now);
     // the camera's own JPEG is on screen, not LightCraft's rendering of the raw: say so (once), so
     // colour and tone are not judged on it (PERF-CULL-4; Lightroom Classic badges its embedded
-    // previews). Not over a window render, which is LightCraft's own.
-    if camera_jpeg_shown(app, &photo, shown, drawn) {
+    // previews). Not over a window render, which is LightCraft's own, nor over the JPEG matched to
+    // LightCraft's render (#5629).
+    if camera_jpeg_shown(app, &photo, shown, drawn, camera_drawn == Some(true)) {
         camera_preview_badge(ui, canvas, img_rect.intersect(canvas));
     }
     if let Some((bg, g)) = before_badge {
@@ -981,34 +982,84 @@ pub(crate) fn drop_unsettled(renderer: &mut crate::render::Renderer, photo: Phot
     }
 }
 
+/// What [`request_camera_full`] asked for.
+struct CameraFull {
+    /// The camera JPEG at full size goes under the window render.
+    wanted: bool,
+    /// The key of the JPEG matched to LightCraft's render, when that is the one asked for: drawn,
+    /// it is not the camera's own look, so it gets no "Camera preview" badge.
+    matched: Option<u64>,
+}
+
 /// Zoomed in on an unedited raw (`zoomed`: one view, window renders up): its camera JPEG at full
 /// size under the window render, so a focus check doesn't wait for the raw (PERF-CULL-5; Capture
 /// One's Cull view shows the embedded JPEG at 100 % too). Released when the view is not zoomed any
-/// more (180 MB). Whether it is wanted.
-fn request_camera_full(app: &mut LightcraftApp, photo: &lightcraft_catalog::Photo, zoomed: bool, edge: usize) -> bool {
-    let wanted = zoomed && app.session.embedded_thumb_is_final(photo);
-    if wanted {
-        if let Some(q) = app.session.embedded_full_job(photo.id, edge) {
-            app.renderer.request_quick(Slot::QuickFull, q, 98);
+/// more (180 MB). Until LightCraft's own whole-frame render is the loupe's main picture the JPEG is
+/// as the camera made it, which the "Camera preview" badge says. From then on, in any panel, it
+/// is matched to the tone and colour of the photo's kept view render (`apply_crop`: which one,
+/// issue #5629), so the swap to the camera JPEG and on to the window render does not change the
+/// exposure. With no view render kept (the photo was rendered with the Edit panel open, soft
+/// proofed or with a mask overlay, or it was evicted) the magnified render stands in, and the
+/// JPEG is asked for once one is kept. Nor does it go over LightCraft's render while that is soft
+/// proofed or carries a diagnostic `overlay`, which the kept view render never has.
+fn request_camera_full(
+    app: &mut LightcraftApp,
+    photo: &lightcraft_catalog::Photo,
+    zoomed: bool,
+    edge: usize,
+    apply_crop: bool,
+    overlay: lightcraft_pipeline::Overlay,
+) -> CameraFull {
+    let main_up = app
+        .renderer
+        .textures
+        .get(&Slot::Main)
+        .is_some_and(|t| t.photo == photo.id && t.quick.is_none_or(|q| q == lightcraft_engine::media::QuickSource::Cached));
+    let altered = main_up && (app.ui.soft_proof || overlay != lightcraft_pipeline::Overlay::None);
+    let job = if zoomed && !altered && app.session.embedded_thumb_is_final(photo) {
+        app.session.embedded_full_job(photo.id, edge, main_up.then_some(apply_crop))
+    } else {
+        None
+    };
+    // (the cache is looked in only while the matched JPEG is neither shown nor on its way)
+    let job = job.filter(|q| !main_up || app.renderer.wanted(Slot::QuickFull) == Some(q.key) || app.session.view_render_kept(photo.id, apply_crop));
+    let Some(q) = job else {
+        // (also after a failed job, so that it is asked for again when it can succeed)
+        if app.renderer.textures.contains_key(&Slot::QuickFull) || app.renderer.quick_asked(Slot::QuickFull) {
+            app.renderer.forget(Slot::QuickFull);
         }
-    } else if app.renderer.textures.contains_key(&Slot::QuickFull) || app.renderer.is_pending(Slot::QuickFull) {
-        app.renderer.forget(Slot::QuickFull);
+        return CameraFull { wanted: false, matched: None };
+    };
+    let key = q.key;
+    // the camera's own look, or a match to older settings, goes as soon as a new match is asked for
+    if main_up && app.renderer.textures.get(&Slot::QuickFull).is_some_and(|t| t.key != key) {
+        app.renderer.release(Slot::QuickFull);
     }
-    wanted
+    app.renderer.request_quick(Slot::QuickFull, q, 98);
+    CameraFull { wanted: true, matched: main_up.then_some(key) }
 }
 
 /// The camera JPEG at full size, magnified like the whole-frame render, until the window is
 /// there: only where the window will go (`cover`, see [`window_cover`]). A window capped smaller
 /// than the view leaves strips around it, and those keep the developed whole-frame render rather
-/// than an unlabelled camera JPEG (CodeRabbit on #3544). Whether it was drawn.
-fn draw_camera_full(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, img_rect: Rect, display_aspect: f32, cover: Option<Rect>) -> bool {
-    let Some(cover) = cover else { return false };
-    let Some(tex) = app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == id) else { return false };
+/// than an unlabelled camera JPEG (CodeRabbit on #3544). Whether it was drawn (`Some`), and then
+/// whether it is the one matched to LightCraft's render.
+fn draw_camera_full(
+    app: &LightcraftApp,
+    p: &egui::Painter,
+    id: PhotoId,
+    img_rect: Rect,
+    display_aspect: f32,
+    cover: Option<Rect>,
+    asked: &CameraFull,
+) -> Option<bool> {
+    let cover = cover.filter(|_| asked.wanted)?;
+    let tex = app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == id)?;
     if !crate::region::same_aspect(tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32, display_aspect) {
-        return false;
+        return None;
     }
     p.with_clip_rect(p.clip_rect().intersect(cover)).image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    true
+    Some(asked.matched == Some(tex.key))
 }
 
 /// Where on screen the requested window renders go (each its window's share of its view's drawn
@@ -1072,9 +1123,10 @@ fn shown_after_windows(shown: &'static str, camera_full_drawn: bool, drawn: Wind
     }
 }
 
-/// Whether the camera's own JPEG is what is on screen (not under a window render).
-fn camera_jpeg_shown(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, shown: &str, drawn: WindowsDrawn) -> bool {
-    !drawn.any && (shown == "embedded" || (shown == "thumb" && app.session.embedded_thumb_is_final(photo)))
+/// Whether the camera's own JPEG is what is on screen: not under a window render, and not the
+/// full-size JPEG matched to LightCraft's render (`matched`).
+fn camera_jpeg_shown(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, shown: &str, drawn: WindowsDrawn, matched: bool) -> bool {
+    !drawn.any && !matched && (shown == "embedded" || (shown == "thumb" && app.session.embedded_thumb_is_final(photo)))
 }
 
 /// Request the loupe's own render at `[rw, rh]` (drafts during drags).
@@ -1707,6 +1759,115 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
 
 #[cfg(test)]
 mod tests {
+    /// Names on overlapping face boxes don't cover each other: the second label moves clear of the first, and a
+    /// box on its own keeps its label against it.
+    #[test]
+    fn labels_on_overlapping_face_boxes_stay_apart() {
+        use super::masks::place_label;
+        use egui::{Rect, pos2, vec2};
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
+        let size = vec2(90.0, 28.0);
+        let a = Rect::from_min_max(pos2(400.0, 300.0), pos2(500.0, 420.0));
+        let b = a.translate(vec2(30.0, 10.0));
+        let (first, caret) = place_label(a, size, clip, &[], 5.0);
+        assert!(first.bottom() <= a.top() && caret.is_some(), "alone, a label sits above its box");
+        let (second, _) = place_label(b, size, clip, &[first], 5.0);
+        assert!(!second.intersects(first), "{second:?} covers {first:?}");
+        // a third, with both places by its box taken, still finds room
+        let (third, _) = place_label(b, size, clip, &[first, second], 5.0);
+        assert!(!third.intersects(first) && !third.intersects(second));
+        // at the bottom of the view, the third goes over the others rather than out of view
+        let low = Rect::from_min_max(pos2(400.0, 755.0), pos2(500.0, 767.0));
+        let (one, _) = place_label(low, size, clip, &[], 5.0);
+        let (two, _) = place_label(low, size, clip, &[one], 5.0);
+        let (three, _) = place_label(low, size, clip, &[one, two], 5.0);
+        assert!(clip.contains_rect(three) && !three.intersects(one) && !three.intersects(two), "{three:?}");
+        // a box as tall as the view has no room above or below it: its label still goes in view
+        let tall = Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 800.0));
+        let (label, _) = place_label(tall, size, clip, &[], 5.0);
+        assert!(clip.contains_rect(label), "{label:?}");
+        // ... and clear of a name already at the bottom of the view, when there is room above it
+        let (bottom, _) = place_label(Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 767.0)), size, clip, &[], 5.0);
+        let (next, _) = place_label(tall, size, clip, &[bottom], 5.0);
+        assert!(clip.contains_rect(next) && !next.intersects(bottom), "{next:?} covers {bottom:?}");
+    }
+
+    /// Issue #5629 review: zoomed in on an unedited raw once LightCraft's render is the main
+    /// picture, the camera JPEG is matched to the view render. With none kept (rendered with the
+    /// Edit panel open, soft proofed, evicted) nothing shows over the render; once one is kept the
+    /// matched JPEG comes (a failed match used to stay remembered for as long as the zoom lasted),
+    /// and it stays with the Edit panel open, matched to the view render kept from browsing, until
+    /// soft proofing comes on.
+    #[test]
+    fn the_matched_camera_jpeg_comes_once_a_view_render_is_kept() {
+        use crate::render::{Renderer, Slot, Tex};
+        use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+        use std::sync::Arc;
+        const CAMERA: [u8; 4] = [230, 200, 160, 255];
+        let mut s = lightcraft_engine::Session::new();
+        s.media.preview_loader = Some(Arc::new(|_: &str, edge: usize| {
+            let (w, h) = (edge.min(48), edge.min(48) * 2 / 3);
+            Some(lightcraft_raster::Rgba8 { width: w, height: h, data: vec![CAMERA; w * h] })
+        }));
+        s.media.file_loader = Some(Arc::new(|_, _, _| {
+            let mut image = lightcraft_raster::Rgb32f::new(12, 8);
+            image.data.fill([0.05, 0.04, 0.03]);
+            Ok((image, Default::default()))
+        }));
+        s.media.reduced_loader = None;
+        let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+        raw.kind = MediaKind::Raw;
+        raw.develop = Arc::new(raw.camera_defaults());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+        let mut app = crate::LightcraftApp::new(s, crate::Services::default());
+        app.renderer = Renderer::with_worker_threads(1);
+        app.renderer.keep_pixels = true;
+        let ctx = egui::Context::default();
+        // LightCraft's render is the loupe's main picture (made without keeping a view render)
+        let main = ctx.load_texture("main", egui::ColorImage::new([48, 32], vec![egui::Color32::GRAY; 48 * 32]), Default::default());
+        let tex = Tex {
+            look: None,
+            key: 1,
+            photo: PhotoId(1),
+            tex: main,
+            native: None,
+            size: [48, 32],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            full_res: false,
+            first_pixel: None,
+            pixels: None,
+            slide_photo: None,
+        };
+        app.renderer.textures.insert(Slot::Main, tex);
+        let photo = app.session.catalog.photo(PhotoId(1)).cloned().unwrap();
+        let frame = |app: &mut crate::LightcraftApp| {
+            super::request_camera_full(app, &photo, true, 48, true, lightcraft_pipeline::Overlay::None);
+            while app.renderer.wait_for_worker(std::time::Duration::from_secs(10)) {
+                app.renderer.poll(&ctx, &mut app.session);
+            }
+        };
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        assert!(!app.renderer.textures.contains_key(&Slot::QuickFull), "no camera's own look over LightCraft's render");
+        // the photo is rendered with its view render kept (the Edit panel closed, proofing off)
+        assert!(app.session.loupe_job(PhotoId(1), 48, 32, true).unwrap().run().rendered.is_ok());
+        frame(&mut app);
+        let first =
+            app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == PhotoId(1)).and_then(|t| t.pixels.as_ref()).map(|p| p.pixels[0]);
+        assert!(first.is_some_and(|c| c.to_array() != CAMERA), "the camera JPEG, matched to LightCraft's render: {first:?}");
+        // with the Edit panel open the loupe keeps no view render of its own, but the kept one still matches
+        app.ui.right = crate::state::RightPanel::Edit;
+        frame(&mut app);
+        assert!(app.renderer.textures.contains_key(&Slot::QuickFull), "the matched camera JPEG stays while editing");
+        // the kept view render is unproofed: its match must not go over a soft proof
+        app.ui.soft_proof = true;
+        frame(&mut app);
+        assert!(!app.renderer.textures.contains_key(&Slot::QuickFull), "no unproofed camera JPEG over a soft proof");
+    }
+
     /// A pan that moves the photo right moves the wipe line with it, and an untransformed view
     /// keeps its line.
     #[test]
