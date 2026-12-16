@@ -349,6 +349,7 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            self.ui.preview_selection.clear();
         }
         self.shown_library = Some(generation);
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {

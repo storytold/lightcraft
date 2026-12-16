@@ -171,10 +171,51 @@ pub fn survey_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> {
     Ok(json!({"active": v[j].0}))
 }
 
+/// Full-screen preview keeps the selection made when it opened. Walk it in the current
+/// view's order, skipping photos that have since been filtered out or removed. As with
+/// ordinary Next and Previous, stay on the end photo instead of wrapping.
+pub(crate) fn preview_step(app: &mut LightcraftApp, forward: bool, steps: usize) -> Result<Value, String> {
+    let order = app.session.visible_shared().1;
+    let selected = &app.ui.preview_selection;
+    let active = app.session.active();
+    let current = active.and_then(|id| order.iter().position(|p| *p == id));
+    let in_preview = |id: &PhotoId| selected.contains(id);
+    let target = if forward {
+        order[current.map_or(0, |i| i + 1)..]
+            .iter()
+            .copied()
+            .filter(in_preview)
+            .take(steps)
+            .last()
+            .or_else(|| order.iter().rev().copied().find(in_preview))
+    } else {
+        order[..current.unwrap_or(order.len())]
+            .iter()
+            .rev()
+            .copied()
+            .filter(in_preview)
+            .take(steps)
+            .last()
+            .or_else(|| order.iter().copied().find(in_preview))
+    };
+    if let Some(id) = target.filter(|id| Some(*id) != active) {
+        // Adding an already selected id moves the active photo and retains the selection.
+        app.run("library.select", json!({"ids":[id.0], "mode":"add"}))?;
+    }
+    Ok(json!({"active":app.session.active().map(|id| id.0)}))
+}
+
 /// After rating/flagging with Auto Advance: next candidate (Compare), next photo in the survey,
 /// else the next photo in the view. `was` is the active photo before the rating: a rating that took
 /// it out of the view made the photo after it active already, and that is the next one (#2312).
 pub fn advance(app: &mut LightcraftApp, was: Option<PhotoId>) {
+    if app.ui.previewing_selection() {
+        let current = app.session.active();
+        if current == was || current.is_none_or(|id| !app.ui.preview_selection.contains(&id)) {
+            let _ = preview_step(app, true, 1);
+        }
+        return;
+    }
     let _ = match app.ui.view {
         ViewMode::Compare => compare_step(app, 1),
         ViewMode::Survey => survey_step(app, 1),
@@ -185,7 +226,7 @@ pub fn advance(app: &mut LightcraftApp, was: Option<PhotoId>) {
 
 /// In the culling views, point a photo command at the active photo only (not the whole selection).
 pub fn target_active(app: &LightcraftApp, params: &mut Value) {
-    if culling(app)
+    if (culling(app) || app.ui.previewing_selection())
         && params.get("ids").is_none()
         && let Some(a) = app.session.active()
     {

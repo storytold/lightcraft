@@ -491,6 +491,62 @@ fn navigation_open_library_and_hdr_keys_wait_for_a_text_field() {
     assert!(h.app.ui.dialog.is_none());
 }
 
+#[test]
+fn full_screen_preview_steps_through_the_selected_photos_in_view_order() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-selection", 6);
+    let mut h = detail(library.app());
+    let vis = h.app.session.visible_cloned();
+    let chosen = [vis[4], vis[0], vis[2]];
+    for mode in ["photoGrid", "squareGrid", "detail"] {
+        view(&mut h, json!({"view":mode}));
+        h.app.run("library.select", json!({"ids":chosen, "active":vis[2]})).unwrap();
+        if mode == "detail" {
+            view(&mut h, json!({"fullscreen":true}));
+        } else {
+            h.app.run("view.fullScreenPreview", json!({})).unwrap();
+        }
+        view(&mut h, json!({"filmstrip":false}));
+        press(&mut h, "Right", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[4]));
+        press(&mut h, "Right", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[4]), "stop at the last selected photo");
+        let r = h.request("engine.execute", json!({"command":"library.previous"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(vis[2]), "a command follows the same route as an arrow");
+        press(&mut h, "Up", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[0]), "a cached grid row must not intercept Up");
+        h.app.run("library.down", json!({"rows":2})).unwrap();
+        assert_eq!(h.app.session.active(), Some(vis[4]));
+        press(&mut h, "Left", &[]);
+        press(&mut h, "Left", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[0]));
+        press(&mut h, "Escape", &[]);
+        assert!(!h.app.ui.fullscreen);
+        assert_eq!(h.app.session.selection.ids, chosen);
+        press(&mut h, "Right", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[1]), "ordinary navigation resumes");
+        h.app.run("view.fullScreenPreview", json!({})).unwrap();
+        press(&mut h, "Right", &[]);
+        assert_eq!(h.app.session.active(), Some(vis[2]), "a single photo leaves the whole view available");
+        h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    }
+}
+
+#[test]
+fn full_screen_preview_rates_only_the_active_photo_and_advances_inside_the_selection() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-rating", 4);
+    let mut h = detail(library.app());
+    let vis = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[vis[0],vis[2]]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    press(&mut h, "5", &["shift"]);
+    assert_eq!(h.app.session.active(), Some(vis[2]));
+    assert_eq!(h.app.session.catalog.photo(vis[0]).unwrap().rating, 5);
+    assert_eq!(h.app.session.catalog.photo(vis[2]).unwrap().rating, 0);
+    press(&mut h, "Up", &[]);
+    assert_eq!(h.app.session.active(), Some(vis[0]));
+}
+
 /// Home / End and Shift+Left / Shift+Right belong to the grid: while the full-screen preview covers it
 /// they leave the selection alone.
 #[test]

@@ -475,6 +475,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (and what a panel toggle replaced, so pressing its key again still puts that back)
                     u.toggle_return = app.ui.toggle_return.clone();
                     u.right_shown_by_f8 = app.ui.right_shown_by_f8;
+                    if u.fullscreen {
+                        if app.ui.fullscreen {
+                            u.preview_selection = std::mem::take(&mut app.ui.preview_selection);
+                        } else {
+                            u.begin_preview(&app.session.selection.ids);
+                        }
+                    }
                     u.dialog = app.ui.dialog.clone();
                     u.status = app.ui.status.clone();
                     // the crop pan in progress or kept (runtime only, so a rebuild would drop it and

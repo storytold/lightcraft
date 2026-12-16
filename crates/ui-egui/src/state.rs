@@ -645,6 +645,9 @@ pub struct UiState {
     pub auto_advance: bool,
     /// Full-screen preview (F): the photo alone on black, no chrome.
     pub fullscreen: bool,
+    /// Multi-selection when the preview opened. Empty means the usual whole-view navigation.
+    #[serde(skip)]
+    pub preview_selection: std::collections::HashSet<lightcraft_catalog::PhotoId>,
     /// Lights Out (Shift+L): not saved, every launch starts with the lights on.
     #[serde(skip)]
     pub lights_out: LightsOut,
@@ -996,6 +999,7 @@ impl Default for UiState {
             spots_threshold: 50.0,
             auto_advance: false,
             fullscreen: false,
+            preview_selection: Default::default(),
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
@@ -1048,6 +1052,23 @@ pub struct HiddenPanels {
 }
 
 impl UiState {
+    pub(crate) fn begin_preview(&mut self, selected: &[lightcraft_catalog::PhotoId]) {
+        self.fullscreen = true;
+        self.preview_selection.clear();
+        if matches!(self.view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::Detail) && selected.len() > 1 {
+            self.preview_selection.extend(selected.iter().copied());
+        }
+    }
+
+    pub(crate) fn previewing_selection(&self) -> bool {
+        self.fullscreen && self.slideshow.is_none() && !self.preview_selection.is_empty()
+    }
+
+    pub(crate) fn end_preview(&mut self) {
+        self.fullscreen = false;
+        self.preview_selection = Default::default();
+    }
+
     /// The side panels, the Presets column and the filmstrip are all hidden.
     pub fn no_panel_shown(&self) -> bool {
         !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
@@ -1172,7 +1193,7 @@ impl UiState {
         self.sidebar.adopt_order_version(self.sidebar_order_version);
         self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);
         self.dialog = None;
-        self.fullscreen = false;
+        self.end_preview();
         self.show_clipping = false;
         // (a hand-edited settings file may name a space the scopes don't offer)
         if !SCOPE_SPACES.contains(&self.scope_space) {
