@@ -42,6 +42,9 @@ pub(crate) struct Indexes {
     names: OnceLock<HashMap<String, HashSet<PhotoId>>>,
     /// The library's keywords, and the photos that have them.
     keywords: OnceLock<KeywordIndex>,
+    /// Deepest listed keyword with synonyms. Zero avoids any work per photo
+    /// on the common path where the library has no aliases.
+    synonym_depth: OnceLock<usize>,
     /// The smart albums on a loop (see [`crate::Catalog::album_on_a_loop`]). Built from the albums'
     /// rules, so forgotten whenever an album is added or removed or its rules change (and by no
     /// other op: photos never change which album tests which).
@@ -180,6 +183,7 @@ impl Indexes {
     /// The library's keywords changed: the index is forgotten and the next ask builds it anew.
     pub(crate) fn keywords_changed(&mut self) {
         self.keywords.take();
+        self.synonym_depth.take();
     }
 
     /// Whether the keyword index is built (not forgotten since it last was).
@@ -649,6 +653,16 @@ impl Catalog {
     /// about one set entry per photo.
     pub fn photos_named_any_case(&self, name_lower: &str) -> Vec<PhotoId> {
         sorted(self.index.names.get_or_init(|| self.file_index("name", file_name_index_key)).get(name_lower))
+    }
+
+    pub(crate) fn synonym_depth(&self) -> usize {
+        *self.index.synonym_depth.get_or_init(|| {
+            self.listed_keywords()
+                .filter(|entry| !entry.info.synonyms.is_empty())
+                .map(|entry| entry.path.matches(crate::keywords::SEP).count() + 1)
+                .max()
+                .unwrap_or_default()
+        })
     }
 
     /// The library's keywords, by the index (built on first use).

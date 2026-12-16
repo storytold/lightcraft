@@ -335,6 +335,49 @@ fn edit_version(s: &mut Session, p: &Value, c: &str, label: &str, f: impl FnOnce
     ok()
 }
 
+/// Parameterized edits and fixed-mode shortcuts share analysis, feedback and one undo record.
+fn correct_perspective(s: &mut Session, command: &str, mode: Upright) -> Result<Value> {
+    let id = active(s, command)?;
+    let d = s.develop_of(id).unwrap_or_default();
+    let (transform, note, family, instead) = match mode {
+        Upright::Off | Upright::Guided => (None, None, "", None),
+        m => {
+            let src = s.source_now(id, SourceLevel::Preview).map_err(|e| bad(command, e))?;
+            let info = s.source_info(id);
+            let a = lightcraft_pipeline::upright::analyze_source(&src, &info, &d);
+            let family = lightcraft_pipeline::upright::guided_hint(m, &a);
+            let instead = lightcraft_pipeline::upright::fallback(m, &a);
+            (Some(lightcraft_pipeline::upright::solve(m, &a)), lightcraft_pipeline::upright::shortfall(m, &a), family, instead)
+        }
+    };
+    edit(s, command, "Perspective Correction", |d| {
+        d.geometry.upright = mode;
+        d.geometry.upright_transform = transform;
+        Ok(())
+    })?;
+    // say why when the mode can't do what it says, instead of nothing happening
+    let note = note.map(|why| {
+        let what = match mode {
+            Upright::Level => "No level correction",
+            Upright::Vertical => "No vertical correction",
+            Upright::Full => "No full correction",
+            _ => "No perspective correction",
+        };
+        // (and what it did instead, when it fell back to a lesser correction: "nothing" is only said of none)
+        let instead = instead.map(|i| format!(" {i}.")).unwrap_or_default();
+        format!("{what}: {why}.{instead} Try Guided: draw {family}.")
+    });
+    Ok(json!({"mode": mode, "transform": transform, "note": note}))
+}
+
+macro_rules! perspective_mode {
+    ($id:literal, $label:literal, $mode:ident) => {
+        cmd!($id, $label, [], None, "{} — apply this perspective correction to the active photo → {mode, transform, note}", has_active, |s, _| {
+            correct_perspective(s, $id, Upright::$mode)
+        })
+    };
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -1308,39 +1351,16 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let mode: Upright =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("auto"))).map_err(|e| bad("geometry.upright", e.to_string()))?;
-                let id = active(s, "geometry.upright")?;
-                let d = s.develop_of(id).unwrap_or_default();
-                let (transform, note, family, instead) = match mode {
-                    Upright::Off | Upright::Guided => (None, None, "", None),
-                    m => {
-                        let src = s.source_now(id, SourceLevel::Preview).map_err(|e| bad("geometry.upright", e))?;
-                        let info = s.source_info(id);
-                        let a = lightcraft_pipeline::upright::analyze_source(&src, &info, &d);
-                        let family = lightcraft_pipeline::upright::guided_hint(m, &a);
-                        let instead = lightcraft_pipeline::upright::fallback(m, &a);
-                        (Some(lightcraft_pipeline::upright::solve(m, &a)), lightcraft_pipeline::upright::shortfall(m, &a), family, instead)
-                    }
-                };
-                edit(s, "geometry.upright", "Perspective Correction", |d| {
-                    d.geometry.upright = mode;
-                    d.geometry.upright_transform = transform;
-                    Ok(())
-                })?;
-                // say why when the mode can't do what it says, instead of nothing happening
-                let note = note.map(|why| {
-                    let what = match mode {
-                        Upright::Level => "No level correction",
-                        Upright::Vertical => "No vertical correction",
-                        Upright::Full => "No full correction",
-                        _ => "No perspective correction",
-                    };
-                    // (and what it did instead, when it fell back to a lesser correction: "nothing" is only said of none)
-                    let instead = instead.map(|i| format!(" {i}.")).unwrap_or_default();
-                    format!("{what}: {why}.{instead} Try Guided: draw {family}.")
-                });
-                Ok(json!({"mode": mode, "transform": transform, "note": note}))
+                correct_perspective(s, "geometry.upright", mode)
             }
         ),
+        // A keymap entry carries only a command id. Guided already has tool.guidedUpright,
+        // which also opens the drawing tool.
+        perspective_mode!("geometry.upright.off", "Perspective Correction — Off", Off),
+        perspective_mode!("geometry.upright.auto", "Perspective Correction — Auto", Auto),
+        perspective_mode!("geometry.upright.level", "Perspective Correction — Level", Level),
+        perspective_mode!("geometry.upright.vertical", "Perspective Correction — Vertical", Vertical),
+        perspective_mode!("geometry.upright.full", "Perspective Correction — Full", Full),
         cmd!(
             "geometry.guides",
             "Perspective Guides",
