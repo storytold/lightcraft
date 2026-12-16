@@ -116,6 +116,7 @@ pub(super) fn interface_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Toke
     });
     heading(ui, t, "Filmstrip");
     check(ui, "settings.filmNames", &mut app.ui.settings.film_names, "Show file names");
+    hint(ui, t, "When off, a photo's name and format show while it is under the pointer or has the keyboard focus.");
     check(ui, "settings.filmBadges", &mut app.ui.settings.film_badges, "Show ratings, flags and edit badges");
     heading(ui, t, "Grid");
     row(ui, t, crate::i18n::tr("Ratings & flags"), |ui| {
@@ -145,6 +146,23 @@ pub(super) fn interface_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Toke
         choices(ui, "settingsInfo", &[(I::Off, "Off"), (I::Basic, "Info 1"), (I::Exposure, "Info 2")], &mut app.ui.info_overlay);
     });
     hint(ui, t, crate::i18n::tr("View → Loupe Overlay → View Options chooses the lines Info 1 and Info 2 show."));
+    heading(ui, t, "Develop");
+    row(ui, t, crate::i18n::tr("Temp slider scale"), |ui| {
+        use lightcraft_develop::KelvinScale as K;
+        choices(
+            ui,
+            "settingsTempScale",
+            &[(K::Lightroom, "Standard"), (K::Logarithmic, "Logarithmic"), (K::Mired, "Even in mireds")],
+            &mut app.ui.settings.temp_scale,
+        );
+    });
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "How the Kelvin Temp slider of raw photos spreads 2000–50000 K: standard (linear to 7000 K in the middle, then logarithmic), logarithmic throughout, or even in mireds, where every step is the same colour shift. Only the slider changes, not the photo.",
+        ),
+    );
 }
 
 /// View ▸ Loupe Overlay ▸ View Options… (⌘J), Lightroom Classic's Loupe View tab: whether the info overlay shows and

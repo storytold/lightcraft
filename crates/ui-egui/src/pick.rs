@@ -87,12 +87,15 @@ pub enum Picked {
     Later,
     /// This host has no such dialog.
     Unavailable,
+    /// This host has a background dialog, but it couldn't start (and there is no other to ask): why.
+    Failed(String),
 }
 
 /// Ask for a path for `command`, which was run with `params` but without `key`. With a [`Picker`]
 /// the dialog runs off the UI thread and the command comes back through [`poll`] with `key` filled
-/// in; a dialog already up for the command is not opened twice. Without one, `now` asks the
-/// synchronous service.
+/// in; a dialog already up for the command is not opened twice. Without one (or when it couldn't
+/// start), `now` asks the synchronous service: `None` only when the host has none, an empty list
+/// when it opened and was cancelled, so a cancel stays a cancel after a background start error.
 pub fn ask(
     app: &mut LightcraftApp,
     command: &str,
@@ -104,6 +107,7 @@ pub fn ask(
     if app.pending_picks.iter().any(|p| p.command == command) {
         return Picked::Later;
     }
+    let mut failed = None;
     if let Some(start) = app.services.picker.as_mut() {
         let kind = request.kind;
         match start(request) {
@@ -112,12 +116,16 @@ pub fn ask(
                 app.pending_picks.push(Pending { command: command.to_string(), params: params.clone(), key, kind, rx, library });
                 return Picked::Later;
             }
-            Err(e) => log::warn!("{command}: no background file dialog ({e}); asking on the UI thread"),
+            Err(e) => {
+                log::warn!("{command}: no background file dialog ({e}); asking on the UI thread");
+                failed = Some(e.to_string());
+            }
         }
     }
-    match now(&mut app.services) {
-        Some(paths) => Picked::Now(paths),
-        None => Picked::Unavailable,
+    match (now(&mut app.services), failed) {
+        (Some(paths), _) => Picked::Now(paths),
+        (None, Some(e)) => Picked::Failed(e),
+        (None, None) => Picked::Unavailable,
     }
 }
 
@@ -359,5 +367,29 @@ mod tests {
         assert_eq!(bare.run("file.addPhotos", json!({})).unwrap(), Value::Null);
         assert!(bare.run("file.importPresets", json!({})).is_err(), "no dialog on this platform");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review of #3656: the background dialog fails to start, the synchronous one opens and is
+    /// cancelled. That is a cancel, not the start error; the start error is only for a host with no
+    /// synchronous dialog to fall back to.
+    #[test]
+    fn a_cancel_after_the_background_dialog_failed_to_start_is_a_cancel() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+        let first = app.session.visible_cloned()[0];
+        app.session.selection = lightcraft_engine::Selection::single(first);
+        app.services.picker = Some(Box::new(|_| Err("the portal is not running".to_string())));
+        let picked = ask(&mut app, "file.addFolder", &json!({}), "folder", PickRequest::folder("Folder"), |_| Some(Vec::new()));
+        assert!(matches!(picked, Picked::Now(ref v) if v.is_empty()), "an opened and cancelled fallback is a cancel");
+        let picked = ask(&mut app, "file.addFolder", &json!({}), "folder", PickRequest::folder("Folder"), |_| None);
+        assert!(matches!(picked, Picked::Failed(ref e) if e == "the portal is not running"), "no fallback: the start error");
+        assert!(app.pending_picks.is_empty());
+        // through the commands, with the host's Lightroom, folder and tracklog dialogs cancelled
+        app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+        app.services.pick_folder = Some(Box::new(|| None));
+        app.services.pick_tracklog = Some(Box::new(Vec::new));
+        for command in ["file.importLightroom", "file.addFolder", "photo.tagFromTracklog"] {
+            assert_eq!(app.run(command, json!({})), Ok(Value::Null), "{command}: a cancel, not an error");
+        }
+        assert!(app.pending_picks.is_empty());
     }
 }

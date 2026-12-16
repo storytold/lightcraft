@@ -11,7 +11,7 @@ pub mod presets;
 pub mod segmask;
 pub mod settings;
 
-pub use controls::{CONTROLS, ControlSpec, Section, Track};
+pub use controls::{CONTROLS, ControlSpec, KelvinScale, Section, Track};
 pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, preset_settings};
 pub use segmask::{SegMask, with_grid_interner};
 pub use settings::*;
@@ -83,6 +83,7 @@ impl DevelopSettings {
                 for k in ["base", "gray", "measured"] {
                     n.entry(k).or_insert(Value::Null);
                 }
+                n.entry("measure_neutral").or_insert(Value::Bool(self.negative.measure_neutral));
             }
             o.insert("negative".into(), n);
         }
