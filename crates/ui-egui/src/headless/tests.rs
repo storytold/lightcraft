@@ -2915,6 +2915,40 @@ fn click_field_in_view(h: &mut Headless, key: &str, timeout: Duration) {
     assert_eq!(r["ok"], true, "{r}");
 }
 
+#[test]
+fn info_groups_labels_with_their_own_fields_and_keeps_rating_and_named_colours_together() {
+    let mut h = demo([1300.0, 1100.0]);
+    h.view.ctx.enable_accesskit();
+    h.request("ui.set", json!({"view":"detail", "right":"info", "rightWidth": crate::state::RIGHT_WIDTH.min}), SETTLE);
+    h.settle(SETTLE);
+    let rect = |name: &str| h.app.widgets.iter().find(|(id, _)| id == name).unwrap_or_else(|| panic!("missing {name}")).1;
+    let title = rect("field:title");
+    let caption = rect("field:caption");
+    let label = h
+        .view
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Caption" && t.pos.y > title.bottom() && t.pos.y < caption.top() => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("visible Caption label");
+    assert!(label.top() - title.bottom() > caption.top() - label.bottom(), "the label belongs with the caption field");
+    assert!(caption.height() > title.height() && rect("field:extendedDescription").height() > caption.height());
+    let stars = rect("star:info:5");
+    assert!(stars.top() > rect("info:camera").bottom());
+    let tree = h.view.accesskit.as_ref().unwrap();
+    for colour in lightcraft_catalog::ColorLabel::ALL {
+        let name = format!("{colour:?}");
+        let swatch = rect(&format!("label:{}", name.to_lowercase()));
+        assert!(stars.y_range().contains(swatch.center().y) && swatch.left() >= stars.right(), "{name} {swatch:?} vs {stars:?}");
+        assert!(rect("panel:right_panel").contains_rect(swatch));
+        assert!(tree.nodes.iter().any(|(_, node)| node.label().is_some_and(|s| s.starts_with(name.as_str()))), "{name}");
+    }
+}
+
 /// Info panel: typing into a field survives frames and is saved when it loses focus; the new
 /// accessibility and place fields reach the photo.
 #[test]
