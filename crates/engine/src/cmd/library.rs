@@ -64,9 +64,14 @@ fn step_unrated(s: &mut Session, d: isize) -> Result<serde_json::Value> {
         return Ok(json!({"active": id.0}));
     }
     s.end_interaction()?;
-    // The jump selects the photo it lands on: the active photo is always part of the selection,
-    // so a command sent without explicit ids acts on the photo just navigated to.
-    s.selection = Selection::single(id);
+    // Keep a multi-photo selection when the jump lands on a photo already in it, changing only
+    // the active photo; otherwise select the photo it lands on, so a command sent without
+    // explicit ids acts on the photo just navigated to.
+    if s.selection.ids.contains(&id) {
+        s.selection.active = Some(id);
+    } else {
+        s.selection = Selection::single(id);
+    }
     s.active_mask = None;
     s.active_spot = None;
     Ok(json!({"active": id.0}))
@@ -169,6 +174,16 @@ mod next_unrated_tests {
         assert_eq!(s.selection.ids, vec![PhotoId(1), PhotoId(2), PhotoId(3)], "staying must preserve the multi-photo selection");
         assert_eq!(s.active_mask, Some(7), "staying must preserve the mask state");
         assert_eq!(s.active_spot, Some(2), "staying must preserve the spot state");
+    }
+
+    #[test]
+    fn next_unrated_preserves_multi_selection_when_moving() {
+        let mut s = session().unwrap();
+        s.execute("library.select", &json!({"ids": [1, 2, 3], "active": 1})).unwrap();
+        let result = s.execute("library.nextUnrated", &json!({})).unwrap();
+        assert_eq!(result, json!({"active": 3}));
+        assert_eq!(s.active(), Some(PhotoId(3)));
+        assert_eq!(s.selection.ids, vec![PhotoId(1), PhotoId(2), PhotoId(3)]);
     }
 
     #[test]
