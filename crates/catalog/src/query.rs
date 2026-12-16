@@ -19,7 +19,7 @@ pub enum RatingOp {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Filter {
-    /// Free-text search: every token must match filename, title, caption, keywords, camera, lens,
+    /// Free-text search: every token must match filename, title, caption, keywords or synonyms, camera, lens,
     /// location or format. Tokens like `rating:3`, `rating:>=3`, `flag:pick`, `iso:>800`, `camera:x2` are fielded.
     /// `keyword:travel` includes the named keyword and its descendants. `-keyword:travel` excludes them.
     pub text: String,
@@ -98,6 +98,8 @@ pub enum SortKey {
     EditDate,
     FileName,
     Rating,
+    /// Picks first in descending order, rejects first in ascending order.
+    Flag,
     FileSize,
     /// A shuffle fixed by [`Sort::seed`]: the same seed always gives the same order, and photos
     /// added or edited later never reshuffle the others. Pick a new seed to reshuffle.
@@ -124,6 +126,7 @@ impl Sort {
             SortKey::EditDate => a.edited.cmp(&b.edited),
             SortKey::FileName => cmp_name(&a.file_name, &b.file_name),
             SortKey::Rating => a.rating.cmp(&b.rating),
+            SortKey::Flag => flag_rank(a.flag).cmp(&flag_rank(b.flag)),
             SortKey::FileSize => a.file_size.cmp(&b.file_size),
             SortKey::Random => shuffle_rank(self.seed, a.id).cmp(&shuffle_rank(self.seed, b.id)),
         }
@@ -133,6 +136,14 @@ impl Sort {
         .then_with(|| if self.key == SortKey::FileName { Equal } else { cmp_name(&a.file_name, &b.file_name) })
         .then(a.id.cmp(&b.id));
         if self.ascending { o } else { o.reverse() }
+    }
+}
+
+fn flag_rank(flag: Flag) -> u8 {
+    match flag {
+        Flag::Reject => 0,
+        Flag::None => 1,
+        Flag::Pick => 2,
     }
 }
 
@@ -250,7 +261,7 @@ fn token_matches(p: &Photo, t: &str, hay: &Hay) -> bool {
             "lens" => contains_lowered(&p.meta.lens, val),
             "keyword" | "kw" | "-keyword" | "-kw" => {
                 // While typing a name, an empty exclusion must not match the entire library.
-                !val.trim().is_empty() && p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, val)) != field.starts_with('-')
+                !val.trim().is_empty() && hay.keyword(val, quoted.starts_with('"')) != field.starts_with('-')
             }
             "person" | "who" => has_person(p, val),
             "type" | "kind" => format!("{:?}", p.kind).eq_ignore_ascii_case(val),
@@ -285,10 +296,21 @@ impl Hay<'_> {
         }
     }
 
+    fn keyword(&self, value: &str, quoted: bool) -> bool {
+        self.p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, value))
+            || (!value.is_empty()
+                && self.cat.matches_synonym(&self.p.meta.keywords, |s| {
+                    // In keyword:Zebra Crossing the second word is a separate
+                    // text token. Quotes ask for the entire synonym as a phrase.
+                    crate::keywords::same(s, value) || (!quoted && s.split_whitespace().any(|w| crate::keywords::same(w, value)))
+                }))
+    }
+
     /// Whether `t` (lower-cased) is in one field of the photo ([`crate::index::PhotoText::contains`]): a word with NUL
     /// is read from the fields themselves, for the joined text separates them with NUL.
     fn contains(&self, t: &str) -> bool {
-        if t.contains('\0') { crate::index::PhotoText::field_contains(self.p, t) } else { self.text().contains(t) }
+        let direct = if t.contains('\0') { crate::index::PhotoText::field_contains(self.p, t) } else { self.text().contains(t) };
+        direct || self.cat.matches_synonym(&self.p.meta.keywords, |s| contains_lowered(s, t))
     }
 }
 

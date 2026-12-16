@@ -14,7 +14,7 @@ use craft::ui::runtime::env::{WheelScope, with_env};
 use craft::ui::runtime::keys::{ScalarKeyPolicy, ScalarKeyTrigger};
 use craft::ui::value_drag::{DragModifier, DragModifiers, SliderScale, TrackFace};
 use egui::{Rect, Ui};
-use lightcraft_develop::{ControlSpec, Track};
+use lightcraft_develop::{ControlSpec, KelvinScale, Track};
 
 /// What a slider did this pass, as one summary of the framework's edit stream.
 #[derive(Default, Debug, Clone, Copy)]
@@ -76,6 +76,25 @@ pub(crate) fn slider_short(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled:
     let spoken = crate::i18n::tr(spec.label).to_owned();
     let row = Row { spec, value, enabled, label: Some(short), salt, record: None };
     let shown = field_named(ui, &row, Some(&spoken));
+    if !real(ui) {
+        return SliderOut::default();
+    }
+    summarize(&shown.events, value)
+}
+
+/// [`slider_salted`] with the Kelvin temperature's track on `kelvin` (Settings ▸ Interface ▸ Temp slider scale);
+/// every other control's track is linear whatever it is.
+pub(crate) fn slider_on(
+    ui: &mut Ui,
+    spec: &ControlSpec,
+    value: f64,
+    enabled: bool,
+    label: Option<&str>,
+    salt: egui::Id,
+    kelvin: KelvinScale,
+) -> SliderOut {
+    let row = Row { spec, value, enabled, label, salt, record: None };
+    let shown = field_on(ui, &row, None, kelvin);
     if !real(ui) {
         return SliderOut::default();
     }
@@ -153,6 +172,8 @@ struct RowProps<'a> {
     name: String,
     id: egui::Id,
     scrub_rate: f64,
+    #[memo_props(hash = "a plain enum of the Temp slider scale choices; its Hash tells the scales apart")]
+    kelvin: KelvinScale,
     events: Outbox<'a, EditEvents<f64>>,
 }
 
@@ -170,6 +191,11 @@ thread_local! {
 }
 
 fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
+    field_on(ui, row, spoken, KelvinScale::default())
+}
+
+/// [`field_named`] with the Kelvin temperature's track on `kelvin`.
+pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin: KelvinScale) -> Shown {
     let spec = row.spec;
     let name = crate::i18n::tr(row.label.unwrap_or(spec.label)).to_owned();
     let id = ui.scope_id().with(("lc-slider", spec.id, row.salt));
@@ -179,7 +205,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
     // that followed the scrubbed value would feed back on itself on a track that is not linear.
     let span = ui.data(|data| data.get_temp::<f32>(id.with("span"))).unwrap_or(ui.available_width() - 46.0 - 14.0).max(1.0);
     let held = ui.input(|input| input.pointer.any_down()).then(|| ui.data(|data| data.get_temp::<f64>(id.with("scrub-slope")))).flatten();
-    let slope = held.unwrap_or_else(|| track_slope(spec, row.value));
+    let slope = held.unwrap_or_else(|| track_slope(spec, row.value, kelvin));
     ui.data_mut(|data| data.insert_temp(id.with("scrub-slope"), slope));
     let scrub_rate = slope / f64::from(span);
     let mut sent = Vec::new();
@@ -191,6 +217,7 @@ fn field_named(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>) -> Shown {
         name: name.clone(),
         id,
         scrub_rate,
+        kelvin,
         events: Outbox::new(&mut sent),
     };
     // The record stays outside the view: a replay adds the settled row's parts to it, so every pass still names them.
@@ -257,7 +284,7 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
     // Lightroom's keys: a nudge is about 1/200 of the range on the control's steps, Shift five, on the hovered or
     // the focused row; a wheel notch is a nudge too.
     let policy = ScalarKeyPolicy::new(nudge).model_step(spec.step).shift_factor(5.0).trigger(ScalarKeyTrigger::HoveredOrFocused);
-    let (id, enabled, value, scrub_rate) = (props.id, props.enabled, props.value, props.scrub_rate);
+    let (id, enabled, value, scrub_rate, kelvin) = (props.id, props.enabled, props.value, props.scrub_rate, props.kelvin);
     let name = props.name.clone();
     // A vertical wheel edits only a row a press selected; a sideways swipe edits the row under the pointer.
     let out = with_env(
@@ -286,7 +313,7 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                             NumberCodec::new(Reader::new(), usize::from(spec.decimals))
                                 .parse_with(move |text| super::typed_value(&number_spec, text)),
                         )
-                        .scale(if spec.id == "wb.temp" { SliderScale::custom(kelvin_position, kelvin_value_at) } else { SliderScale::Linear })
+                        .scale(if spec.id == "wb.temp" { kelvin_scale(kelvin) } else { SliderScale::Linear })
                         .fill(false)
                         .tooltip(crate::i18n::tr(VALUE_HINT).to_owned())
                         .enabled(enabled)
@@ -539,19 +566,53 @@ fn hint(ui: &Ui, owner: egui::Id, area: Rect, text: Option<&str>) {
 /// the Kelvin temperature it is the track's slope there (100 K per 1 % of the track in the even left half, more and
 /// more in the logarithmic right half), not the whole 2000–50000 K range, which made a scrub near daylight about
 /// five times coarser than the thumb.
-fn track_slope(spec: &ControlSpec, value: f64) -> f64 {
-    let at = spec.position(value);
+fn track_slope(spec: &ControlSpec, value: f64, kelvin: KelvinScale) -> f64 {
+    let at = spec.position_on(value, kelvin);
     let (low, high) = ((at - 0.01).max(0.0), (at + 0.01).min(1.0));
-    (spec.value_at(high) - spec.value_at(low)) / (high - low)
+    (spec.value_at_on(high, kelvin) - spec.value_at_on(low, kelvin)) / (high - low)
+}
+
+/// The Kelvin temperature's track on `scale` ([`ControlSpec::position_on`]).
+fn kelvin_scale(scale: KelvinScale) -> SliderScale {
+    match scale {
+        KelvinScale::Lightroom => SliderScale::custom(kelvin_position, kelvin_value_at),
+        KelvinScale::Logarithmic => SliderScale::custom(kelvin_log_position, kelvin_log_value_at),
+        KelvinScale::Mired => SliderScale::custom(kelvin_mired_position, kelvin_mired_value_at),
+    }
+}
+
+/// The Kelvin temperature's position on `scale` (the framework's scale functions are plain `fn`s, one pair per scale).
+fn kelvin_position_on(value: f64, scale: KelvinScale) -> f64 {
+    lightcraft_develop::controls::find("wb.temp").map_or(0.0, |spec| spec.position_on(value, scale))
+}
+
+fn kelvin_value_at_on(position: f64, scale: KelvinScale) -> f64 {
+    lightcraft_develop::controls::find("wb.temp").map_or(6500.0, |spec| spec.value_at_on(position, scale))
 }
 
 /// Lightroom's Kelvin track: 2000–7000 K over the left half, logarithmic up to 50000 K ([`ControlSpec::position`]).
 fn kelvin_position(value: f64, _min: f64, _max: f64) -> f64 {
-    lightcraft_develop::controls::find("wb.temp").map_or(0.0, |spec| spec.position(value))
+    kelvin_position_on(value, KelvinScale::Lightroom)
 }
 
 fn kelvin_value_at(position: f64, _min: f64, _max: f64) -> f64 {
-    lightcraft_develop::controls::find("wb.temp").map_or(6500.0, |spec| spec.value_at(position))
+    kelvin_value_at_on(position, KelvinScale::Lightroom)
+}
+
+fn kelvin_log_position(value: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_position_on(value, KelvinScale::Logarithmic)
+}
+
+fn kelvin_log_value_at(position: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_value_at_on(position, KelvinScale::Logarithmic)
+}
+
+fn kelvin_mired_position(value: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_position_on(value, KelvinScale::Mired)
+}
+
+fn kelvin_mired_value_at(position: f64, _min: f64, _max: f64) -> f64 {
+    kelvin_value_at_on(position, KelvinScale::Mired)
 }
 
 /// The colour ramp of a coloured track (temperature, tint, the mixer's bands, gradients), drawn in the real
