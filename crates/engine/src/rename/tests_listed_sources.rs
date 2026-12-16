@@ -38,6 +38,9 @@ impl MoveFs for Counting {
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         RealFs.rename_no_replace(a, b)
     }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        RealFs.respell(a, b)
+    }
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         RealFs.copy_no_replace(a, b)
     }
@@ -77,6 +80,46 @@ fn names_lower(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_lowercase()).collect();
     v.sort();
     v
+}
+
+/// A photo enters through one path, then leaves through another. The sidecars were
+/// absent from the source listing when it was made, but are there by the second move.
+fn through_alias(from: &Path, to: &Path, alias: &Path, also_leave_alias: bool) {
+    let path = |p: PathBuf| p.to_string_lossy().into_owned();
+    let mut batch = vec![(path(to.join("start.jpg")), path(alias.join("p00.jpg")))];
+    std::fs::write(to.join("start.jpg"), b"picture").unwrap();
+    std::fs::write(to.join("start.xmp"), b"stem").unwrap();
+    std::fs::write(to.join("start.jpg.XMP"), b"full").unwrap();
+    let mut leaving = moves(from, to, LIST_FOLDER_AT);
+    if also_leave_alias {
+        leaving.extend(moves(alias, to, LIST_FOLDER_AT * 2).into_iter().skip(LIST_FOLDER_AT));
+    }
+    for (src, _) in leaving.iter().skip(1) {
+        std::fs::write(src, b"other").unwrap();
+    }
+    batch.extend(leaving);
+    move_all(&RealFs, &batch).unwrap();
+    assert_eq!(std::fs::read(to.join("p00.jpg")).unwrap(), b"picture");
+    assert!(names_lower(from).is_empty(), "left behind: {:?}", names_lower(from));
+    assert_eq!(std::fs::read(to.join("p00.xmp")).unwrap(), b"stem");
+    assert_eq!(std::fs::read(to.join("p00.jpg.XMP")).unwrap(), b"full");
+}
+
+#[test]
+fn an_alias_used_only_as_a_destination_cannot_hide_arriving_sidecars() {
+    let (from, to) = scratch("incoming");
+    through_alias(&from, &to, &from.join("..").join("from"), false);
+    std::fs::remove_dir_all(from.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn two_listings_of_a_symlinked_folder_cannot_disagree_on_new_sidecars() {
+    let (from, to) = scratch("linked");
+    let alias = from.with_file_name("link");
+    std::os::unix::fs::symlink(&from, &alias).unwrap();
+    through_alias(&from, &to, &alias, true);
+    std::fs::remove_dir_all(from.parent().unwrap()).unwrap();
 }
 
 /// Given 50 photos in a folder without sidecars, when they are moved, then no sidecar name is

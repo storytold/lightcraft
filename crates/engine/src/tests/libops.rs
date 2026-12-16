@@ -10,7 +10,7 @@ use crate::Session;
 fn date_groups_follow_sort_and_grouping() {
     let mut s = Session::with_demo();
     let vis = s.visible_cloned();
-    let g = s.execute("library.groups", &json!({})).unwrap();
+    let g = s.execute("library.groups", &json!({"by": "day"})).unwrap();
     let groups = g.as_array().unwrap();
     assert!(groups.len() > 3, "{g}");
     let total: u64 = groups.iter().map(|x| x["count"].as_u64().unwrap()).sum();
@@ -22,6 +22,12 @@ fn date_groups_follow_sort_and_grouping() {
         next += x["count"].as_u64().unwrap();
         assert!(x["label"].as_str().unwrap().contains(", "), "{x}");
     }
+    // the default (Auto) is days with the sparse neighbours of a month folded: fewer headers, the same photos
+    let auto = s.execute("library.groups", &json!({})).unwrap();
+    assert_eq!(s.execute("library.groups", &json!({"by": "auto"})).unwrap(), auto);
+    let auto = auto.as_array().unwrap();
+    assert!(auto.len() < groups.len(), "{auto:?}");
+    assert_eq!(auto.iter().map(|x| x["count"].as_u64().unwrap()).sum::<u64>(), total);
     let months = s.execute("library.groups", &json!({"by": "month"})).unwrap();
     assert!(months.as_array().unwrap().len() < groups.len());
     assert_eq!(months[0]["key"].as_str().unwrap().len(), 7);
@@ -652,6 +658,34 @@ fn capture_time_raw_metadata_session(raw: Option<&str>) -> Session {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     s.selection = crate::Selection::single(id);
     s
+}
+
+#[test]
+fn capture_time_repairs_a_single_impossible_date() {
+    let raw = "2026-02-30T12:00:00";
+    let replacement = "2026-02-28T12:00:00";
+    for mut params in [json!({}), json!({"ids":[1]})] {
+        let mut s = capture_time_raw_metadata_session(Some(raw));
+        if params.get("ids").is_some() {
+            s.selection = Default::default();
+        }
+        params["time"] = json!(replacement);
+        let result = s.execute("photo.setCaptureTime", &params).unwrap();
+        assert_eq!(result["captured"], json!([replacement]));
+        assert_eq!(result["unreadable"], 0);
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(raw));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+    }
+}
+
+#[test]
+fn capture_time_keeps_the_fraction_and_zone_of_a_readable_single_photo() {
+    let mut s = capture_time_raw_metadata_session(Some("2026-02-28T12:00:00.25+02:00"));
+    s.execute("photo.setCaptureTime", &json!({"time":"2026-03-01T10:15:00"})).unwrap();
+    assert_eq!(captured(&s, 1).as_deref(), Some("2026-03-01T10:15:00.25+02:00"));
 }
 
 #[test]

@@ -10,13 +10,38 @@ use super::right::header;
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
-use crate::widgets::{divider, icon_button, one_line, register, text_button};
+use crate::widgets::{divider, icon_button, one_line, register, text_button, text_button_quiet};
 
 #[path = "mask_controls.rs"]
 pub(in crate::panels) mod controls;
 use controls::{Fill, Hit, measuring};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
+
+impl LightcraftApp {
+    pub(crate) fn mask_preview_photo(&self) -> Option<&lightcraft_catalog::Photo> {
+        if self.ui.view != crate::state::ViewMode::Detail || self.ui.right != crate::state::RightPanel::Masking || self.ui.fullscreen {
+            return None;
+        }
+        self.session.catalog.photo(self.session.active()?).filter(|photo| !photo.develop.masks.is_empty()).map(AsRef::as_ref)
+    }
+
+    /// A new edit replaces the settings Arc. Stop previewing at once so the user sees the edit,
+    /// even if the mask list and the photo id stayed the same.
+    pub(crate) fn mask_effects_hidden(&self) -> bool {
+        self.ui
+            .masks_hidden
+            .as_ref()
+            .is_some_and(|(id, settings)| self.mask_preview_photo().is_some_and(|p| p.id == *id && std::sync::Arc::ptr_eq(&p.develop, settings)))
+    }
+
+    /// Two commands can leave the panel or photo and come back before the next frame.
+    pub(crate) fn end_stale_mask_preview(&mut self) {
+        if self.ui.masks_hidden.is_some() && !self.mask_effects_hidden() {
+            self.ui.masks_hidden = None;
+        }
+    }
+}
 
 const fn spec(id: &'static str, label: &'static str, min: f64, max: f64, step: f64, decimals: u8, track: Track) -> ControlSpec {
     ControlSpec { id, label, section: Section::Light, min, max, default: 0.0, step, decimals, track }
@@ -93,13 +118,23 @@ fn tile_layout(width: f32, label: impl Fn(f32) -> f32) -> (usize, f32, f32) {
     (2, room(2).max(24.0), 9.5)
 }
 
+/// Draw the tools on a standalone surface without the dock's scroll area.
+#[cfg(test)]
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let panel = ui.max_rect();
+    show_in_panel(app, ui, id, panel);
+}
+
+pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, panel: Rect) {
     let t = Tokens::get(ui.ctx());
     let d = app.session.develop_of(id).unwrap_or_default();
-    header(ui, "Masking");
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 10 }).show(ui, |ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr("Create New Mask")).color(t.text_dim));
-        ui.add_space(6.0);
+    header(ui, "Create New Mask");
+    // Measure both margins from the panel edges. The scroll area can reserve space on the right.
+    let gutter = craft::ui::runtime::env::Env::of(ui).tokens.space.inset.page_margin;
+    let left = (panel.left() + gutter - ui.max_rect().left()).round().max(0.0) as i8;
+    let right = (ui.max_rect().right() - panel.right() + gutter).round().max(0.0) as i8;
+    let margin = egui::Margin { left, right, top: 0, bottom: 10 };
+    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
         let tiles: [(&str, &str, Icon); 10] = [
             ("object", "Object", Icon::Subject),
             ("prompt", "Describe", Icon::Subject),
@@ -122,7 +157,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 .fold(0.0, f32::max)
         };
         let (cols, tile, size) = tile_layout(ui.available_width(), widest);
-        egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(ui, |ui| {
+        // Centre the whole grid so the shorter final row stays aligned with the columns above.
+        let grid_width = cols as f32 * tile + (cols - 1) as f32 * TILE_GAP;
+        let inset = ((ui.available_width() - grid_width) * 0.5).max(0.0);
+        let area = ui.available_rect_before_wrap().shrink2(vec2(inset, 0.0));
+        let mut grid = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        let tiles = egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(&mut grid, |ui| {
             for (i, (kind, label, icon)) in tiles.iter().enumerate() {
                 let (_, r) = ui.allocate_space(vec2(tile, 52.0));
                 let resp = Hit::new(&format!("maskNew:{kind}"), crate::i18n::tr(label)).fill(Fill::new(t.inset, t.hover, 4.0)).show_at(ui, r);
@@ -171,6 +211,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 }
             }
         });
+        ui.advance_cursor_after_rect(tiles.response.rect);
         describe_field(app, ui, true);
         let seg = &app.session.segmenter;
         let status = if seg.analyzing() {
@@ -198,7 +239,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 // the bar takes what the Details button leaves
                 let details = ui.spacing().interact_size.x + 30.0;
                 sam_download_bar(ui, download.done, download.total, (ui.available_width() - details).max(96.0));
-                if text_button(ui, "maskSamDetails", crate::i18n::tr("Details"), false).clicked() {
+                if text_button_quiet(ui, "maskSamDetails", crate::i18n::tr("Details"), false).clicked() {
                     app.offer_sam_download(None);
                 }
             });
@@ -209,6 +250,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 8 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Masks")).font(t.semibold(13.0)).color(t.text_label)).selectable(false));
+            let shown = !app.mask_effects_hidden();
+            let icon = if shown { Icon::Eye } else { Icon::EyeOff };
+            let enabled = app.mask_preview_photo().is_some();
+            if icon_button(ui, "maskEffects", icon, vec2(24.0, 24.0), shown, enabled, "Show mask adjustments").clicked()
+                && let Err(e) = app.run("view.maskEffects", json!({}))
+            {
+                app.toast(ui.ctx(), e);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // lit while the overlay is on to stay; a click does what O does
                 let on = app.ui.mask_overlay;
@@ -374,7 +423,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     app.ui.renaming_component = Some((m.id, i, label.clone()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let more = text_button(ui, &format!("componentMenu{i}"), "…", false).on_hover_text(crate::i18n::tr("Component options"));
+                    let more = text_button_quiet(ui, &format!("componentMenu{i}"), "…", false).on_hover_text(crate::i18n::tr("Component options"));
                     component_row_popup(app, ui, &resp, &more, m.id, i, &label, m.components.len());
                 });
             });
@@ -1210,8 +1259,9 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 let _ = app.run("develop.beginInteraction", json!({"label": "Luminance Range"}));
                 ui.data_mut(|d| d.insert_temp(handle_id.with("begun"), true));
             }
+            // (a drag's position is the framework's: egui drops its own drag when another button comes up)
             if (resp.dragged() || resp.clicked())
-                && let Some(pos) = resp.interact_pointer_pos()
+                && let Some(pos) = if resp.dragged() { resp.drag_pos() } else { resp.interact_pointer_pos() }
             {
                 let v = (((pos.x - rect.left()) / w) as f64).clamp(0.0, 1.0);
                 let low =
