@@ -843,19 +843,22 @@ const ORIENTATION_SPAN: u64 = 1 << 20;
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
-    sidecar_packet_with(p, cat, false, None)
+    sidecar_packet_with(p, cat, false, None, crate::export::MetadataPolicy::All)
 }
 
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
 /// `remove_location` is set (an export with "Remove location info"). `rights` replaces the photo's rights
 /// fields (an export's override, issue #5067): for an Original export it goes in the XMP sidecar, and the
-/// copied original's own embedded metadata is unchanged.
+/// copied original's own embedded metadata is unchanged. `policy` is the export's metadata policy for the film
+/// fields: All writes the film stock, camera and lens, All except camera the stock only, Copyright and None none.
 pub fn sidecar_packet_with(
     p: &Photo,
     cat: &lightcraft_catalog::Catalog,
     remove_location: bool,
     rights: Option<&crate::export::RightsOverride>,
+    policy: crate::export::MetadataPolicy,
 ) -> String {
+    use crate::export::MetadataPolicy;
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
     let keywords = lightcraft_catalog::keywords::to_file(&p.meta.keywords);
@@ -902,7 +905,12 @@ pub fn sidecar_packet_with(
         lc.push(("location", p.meta.location.as_str()));
     }
     for (key, value) in [("filmStock", &p.meta.film_stock), ("filmCamera", &p.meta.film_camera), ("filmLens", &p.meta.film_lens)] {
-        if !value.trim().is_empty() {
+        let allowed = match policy {
+            MetadataPolicy::All => true,
+            MetadataPolicy::AllExceptCamera => key == "filmStock",
+            MetadataPolicy::Copyright | MetadataPolicy::None => false,
+        };
+        if allowed && !value.trim().is_empty() {
             lc.push((key, value.as_str()));
         }
     }
@@ -2212,7 +2220,7 @@ mod tests {
         let cat = lightcraft_catalog::Catalog::new();
         let r = crate::export::RightsOverride { creator: Some("Studio X".into()), copyright: Some(String::new()), ..Default::default() };
         let artist = |x: &str| lightcraft_meta::parse_xmp(x).unwrap().metadata;
-        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r)));
+        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r), crate::export::MetadataPolicy::All));
         assert_eq!((over.artist.as_deref(), over.copyright.as_deref()), (Some("Studio X"), None));
         let plain = artist(&sidecar_packet(&p, &cat));
         assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));

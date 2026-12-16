@@ -38,7 +38,7 @@ file (a scanner, or the camera that copied the negative). Reading a sidecar take
 other field it states; clearing a field in LightCraft removes its property on the next save.
 
 Exports embed the three properties in the file's XMP under the metadata policies All (all three) and No camera
-(the film stock only). Exif `Make`, `Model` and `LensModel` are not changed, unless the export option
+(the film stock only); Copyright and None write none. The XMP sidecar of an Original export and the XMP embedded in a DNG export follow the same policy for the film fields. Exif `Make`, `Model` and `LensModel` are not changed, unless the export option
 `filmCameraAsExif` is on (Export dialog: Write film camera and lens as camera model; default off, only with All).
 Then `Model` and `LensModel` carry the film camera and film lens (`Make` and `LensMake` are left out), and the
 device they replace is written to `lc:scanCamera` and `lc:scanLens` (the names as the catalog keeps them, maker
