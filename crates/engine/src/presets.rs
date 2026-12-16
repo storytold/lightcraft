@@ -877,9 +877,10 @@ pub fn fit_profile<'a>(
 
 /// Whether a photo whose edits come in steps (an import: the default preset, the sidecar, an import preset, the
 /// catalogue's settings) still kept its own profile after a step that took its profile group from `before` to
-/// `after`, the step itself keeping it (`step_kept`) or not: a later step that changes the profile ends it.
+/// `after`, the step itself keeping it (`step_kept`) or not: a later step that changes the profile or its Amount ends
+/// it; one that changes only the raw's own local tone mapping doesn't (the choice [`kept_own_profile`] compares).
 pub fn still_kept(kept: bool, before: &Profile, after: &Profile, step_kept: bool) -> bool {
-    step_kept || (kept && before == after)
+    step_kept || (kept && before.id == after.id && before.amount == after.amount)
 }
 
 /// Whether the profile group of `partial` (settings carried onto a photo) is left out because the profile it carries

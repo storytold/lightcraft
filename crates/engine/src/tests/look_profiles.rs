@@ -2481,3 +2481,20 @@ fn a_photo_without_its_maker_recorded_takes_its_cameras_profile() {
     assert_ne!(s.media.camera_profile_salt(&ph, &id), 0, "a render job keeps it");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// A photo that kept its own profile in one import step still has it kept after a later step (a sidecar) that changes
+/// only the raw's own local tone mapping: the retention compares the profile and its Amount, as [`kept_own_profile`]
+/// does. A later step that changes the profile or its Amount ends it. Before, any change to the profile group (the
+/// local tone included) ended it, and the import reported no profile kept.
+///
+/// [`kept_own_profile`]: crate::presets::kept_own_profile
+#[test]
+fn a_local_tone_change_keeps_the_profile_kept() {
+    use crate::presets::still_kept;
+    let own = lightcraft_develop::Profile { id: "lc.neutral".into(), amount: 80.0, camera_local_tone: false };
+    let tone = lightcraft_develop::Profile { camera_local_tone: true, ..own.clone() };
+    assert!(still_kept(true, &own, &tone, false), "a local tone change alone keeps it");
+    assert!(!still_kept(true, &own, &lightcraft_develop::Profile { id: "lc.vivid".into(), ..own.clone() }, false));
+    assert!(!still_kept(true, &own, &lightcraft_develop::Profile { amount: 50.0, ..own.clone() }, false));
+    assert!(!still_kept(false, &own, &tone, false), "nothing kept before: nothing kept after");
+}
