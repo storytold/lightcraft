@@ -633,6 +633,14 @@ impl Session {
                     // replaced by a build that was asked for, or switched off: may start again later
                     self.prep.started_for = None;
                 }
+            } else if mine
+                && wanted
+                && b.error().is_some()
+                && let Some(sig) = self.prep.started_for.take()
+            {
+                // the build started but its render workers could not (the error is shown): this view
+                // tries again after a while, as one whose build could not start
+                self.prep.retry_at = web_time::Instant::now().checked_add(RETRY_AFTER).map(|at| (sig, at));
             }
         }
         if !wanted {
