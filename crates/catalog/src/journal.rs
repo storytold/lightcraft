@@ -128,6 +128,10 @@ pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
+/// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
+const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
+/// The format that records and replays film notes and film rules.
+const FILM_FORMAT_VERSION: u32 = 19;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
 pub const VERSION: u32 = 19;
@@ -654,7 +658,7 @@ fn has_film_notes(meta: &crate::Meta) -> bool {
     !(meta.film_stock.is_empty() && meta.film_camera.is_empty() && meta.film_lens.is_empty())
 }
 
-/// Whether a smart album's filter tests a film field, which a format-18 build ignores (it would match more photos).
+/// Whether a smart album's filter tests a film field which a format-18 build ignores (it would match more photos).
 fn names_film_field(filter: &crate::Filter) -> bool {
     fn in_set(set: &crate::RuleSet) -> bool {
         set.rules.iter().any(|rule| match rule {
@@ -1042,17 +1046,17 @@ impl Journal {
 
     /// Older readers cannot replay these source facts, film notes and film rules, so the library needs a current snapshot.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
-        if self.behind.is_none() {
-            return false;
-        }
+        let Some(behind) = self.behind else { return false };
+        let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
+        let film = behind < FILM_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
-                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } => return true,
-                Op::AddPhoto { photo } if photo.source_relative_wb.is_some() || has_film_notes(&photo.meta) => return true,
-                Op::SetMeta { meta, .. } if has_film_notes(meta) => return true,
-                Op::SetAlbumRules { rules, .. } if names_film_field(rules) => return true,
-                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(names_film_field) => return true,
+                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
+                Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
+                Op::SetMeta { meta, .. } if film && has_film_notes(meta) => return true,
+                Op::SetAlbumRules { rules, .. } if film && names_film_field(rules) => return true,
+                Op::AddAlbum { album } if film && album.smart.as_deref().is_some_and(names_film_field) => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
