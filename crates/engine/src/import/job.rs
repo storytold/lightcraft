@@ -114,12 +114,26 @@ pub(super) struct ReadyFile {
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
     pub(super) backup: Option<Result<String, String>>,
+    /// What this import wrote at the destination for the file and a cancelled import removes: a Copy's photo and each
+    /// backup copy this import made (not a backup that was already there). A Move's photo is `placed`.
+    pub(super) written: Vec<crate::import_move::Written>,
     /// The file's thumbnail source, read for the Auto white balance of a preset ([`super::auto_read`]); `None` when
     /// no preset of the import names Auto, or the file did not decode.
     pub(super) auto_read: Option<super::auto_read::AutoRead>,
     /// The measurement of the scan, when the settings the file is predicted to end with convert a negative without one
     /// ([`super::negative_read`]).
     pub(super) scan: Option<super::negative_read::ScanRead>,
+}
+
+impl ReadyFile {
+    /// Remove what this import put on disk for the file, each only while it is still the file this import wrote: a
+    /// Move's placed copy, a Copy's photo, the backup copies made.
+    pub(super) fn undo_disk(&self) {
+        if let Some(pl) = &self.placed {
+            crate::import_move::rollback(pl);
+        }
+        crate::import_move::remove_written(&self.written);
+    }
 }
 
 impl Prepared {
@@ -192,7 +206,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, backup, auto_read, scan } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read, scan } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -214,7 +228,7 @@ impl Prepared {
                     })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, auto_read, scan })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read, scan })));
             }
         }
         self.items = items;
@@ -712,6 +726,7 @@ impl ImportJob {
                 sidecar,
                 placed: None,
                 backup,
+                written: Vec::new(),
                 auto_read: None,
                 scan: None,
             }))));

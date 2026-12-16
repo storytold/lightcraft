@@ -325,8 +325,9 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// name, so the backup mirrors the destination. It gets the checks of [`copy_new`] (a new file,
 /// synced to disk, verified against `expect` or byte for byte against `file`; a bad copy is
 /// removed), but never another name: a file already there with the same bytes counts as the
-/// backup, and one with other bytes is left alone and reported. Returns the backup's path.
-pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<PathBuf, String> {
+/// backup, and one with other bytes is left alone and reported. Returns the backup's path, and whether this call made
+/// it (`false`: an identical file was already there).
+pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
     if let Some(dir) = dst.parent() {
@@ -345,9 +346,9 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
         inject(Fault::CorruptBackup);
     }
     match r {
-        Ok(()) => Ok(dst),
+        Ok(()) => Ok((dst, true)),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match same_bytes(file, &dst) {
-            Ok(true) => Ok(dst),
+            Ok(true) => Ok((dst, false)),
             Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
             Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
         },
@@ -389,6 +390,32 @@ pub(crate) fn rollback(p: &Placed) {
         remove(&sc.dst, &sc.made);
     }
     remove(&p.dst, &p.made);
+}
+
+/// A file an import wrote at `path` (a Copy's photo, a backup copy), with its identity as written.
+#[derive(Clone, Debug)]
+pub(crate) struct Written {
+    pub path: PathBuf,
+    pub made: FileId,
+}
+
+impl Written {
+    /// The file at `path`, as it is now, just written by the caller (`None`: it can't be read).
+    pub(crate) fn of(path: &Path) -> Option<Written> {
+        Some(Written { path: path.to_path_buf(), made: FileId::of(path)? })
+    }
+}
+
+/// Undo what an import wrote with [`Written`]: remove each file that is still the one written. A file another process
+/// put there since is left where it is.
+pub(crate) fn remove_written(files: &[Written]) {
+    for w in files {
+        if FileId::of(&w.path).as_ref() == Some(&w.made) {
+            let _ = fs::remove_file(&w.path);
+        } else {
+            log::warn!("import: {} is not the file written there any more: left in place", w.path.display());
+        }
+    }
 }
 
 /// Remove a placed photo's source (its catalog record is committed and saved): only when the

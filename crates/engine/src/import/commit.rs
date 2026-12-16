@@ -145,6 +145,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let Transfer { path, mut info, sidecar, dir, how, dng, backup } = t;
     let mut placed = None;
     let mut converted = false;
+    let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
             Ok(pl) => {
@@ -177,9 +178,14 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
     }
-    let backup =
-        backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, auto_read: None, scan: None }))
+    let mut written = Vec::new();
+    if copied {
+        written.extend(crate::import_move::Written::of(Path::new(&stored)));
+    }
+    let backup = backup.map(|(root, to)| {
+        back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }, &mut written)
+    });
+    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read: None, scan: None }))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -195,6 +201,7 @@ fn back_up(
     root: &Path,
     to: &Path,
     probe_hash: Option<&str>,
+    written: &mut Vec<crate::import_move::Written>,
 ) -> Result<String, String> {
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
     let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
@@ -204,12 +211,18 @@ fn back_up(
             || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
     };
     let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
-    let copy = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+    let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+    if made {
+        written.extend(crate::import_move::Written::of(&copy));
+    }
     if is_source(&copy) {
         return Err(refuse(&copy));
     }
     for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
-        let c = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+        let (c, made) = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+        if made {
+            written.extend(crate::import_move::Written::of(&c));
+        }
         if is_source(&c) {
             return Err(refuse(&c));
         }
@@ -365,7 +378,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, auto_read, scan } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, written: _, auto_read, scan } = *r;
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
