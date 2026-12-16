@@ -197,3 +197,31 @@ fn a_preset_takes_the_measure_balance_with_the_measurement() {
     let lo = p.apply(&on(), 0.25).negative;
     assert_eq!((lo.measure_neutral, lo.measured), (true, on().negative.measured));
 }
+
+#[test]
+fn the_default_measure_border_is_not_written_and_a_stated_one_round_trips() {
+    let plain = on();
+    assert!(plain.to_json()["negative"].get("measure_border").is_none());
+    let mut wide = plain.clone();
+    wide.negative.measure_border = 0.2;
+    assert_eq!(wide.to_json()["negative"]["measure_border"], json!(0.2));
+    assert_ne!(wide.hash64(), plain.hash64());
+    assert_eq!(DevelopSettings::from_json(&wide.to_json()).unwrap(), wide);
+    // a file that predates the field reads as 8 %
+    let old = DevelopSettings::from_json(&json!({"negative": {"enabled": true}})).unwrap();
+    assert_eq!(old.negative.measure_border, 0.08);
+    // copying states it, so a photo with the default resets the target's
+    assert_eq!(plain.to_json_for_merge()["negative"]["measure_border"], json!(0.08));
+}
+
+#[test]
+fn an_untrusted_measure_border_is_fitted_to_its_range() {
+    let read = |v: serde_json::Value| {
+        DevelopSettings::from_untrusted_json(&json!({"negative": {"enabled": true, "measure_border": v}})).map(|s| s.negative.measure_border)
+    };
+    assert_eq!(read(json!(0.3)).unwrap(), 0.3);
+    assert_eq!(read(json!(9.0)).unwrap(), 0.45);
+    assert_eq!(read(json!(-1.0)).unwrap(), 0.0);
+    assert!(read(json!("x")).is_err());
+    assert_eq!(Negative { measure_border: f64::NAN, ..Negative::default() }.sanitized().measure_border, 0.08);
+}

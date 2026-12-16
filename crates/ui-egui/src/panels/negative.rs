@@ -331,8 +331,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new(crate::i18n::tr(
-                "The film base and levels are measured inside the crop, 8 % in from each edge. Crop to Frame finds the picture and measures it again. Measure Again alone re-reads the current crop.",
+            egui::RichText::new(crate::i18n::tr_format!(
+                "The film base and levels are measured inside the crop, {} % in from each edge. Crop to Frame finds the picture and measures it again. Measure Again alone re-reads the current crop.",
+                format!("{}", (n.measure_border * 1e8).round() / 1e6)
             ))
             .font(t.font(12.0))
             .color(t.text_dim),
