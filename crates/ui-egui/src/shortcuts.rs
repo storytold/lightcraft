@@ -522,6 +522,9 @@ pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
 fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    if crate::canvas_keys::box_owns_delete(ctx) {
+        return true;
+    }
     // a row of the Map view's saved-locations list keeps the keys it acts on (F2 renames it, not the photos)
     if crate::panels::map::locations::row_has_focus(ctx) {
         return ctx.input(|input| {

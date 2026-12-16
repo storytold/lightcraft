@@ -52,6 +52,61 @@ fn key(h: &mut Headless, name: &str, shift: bool) {
 }
 
 #[test]
+fn face_box_tabs_move_resize_and_delete_in_view_coordinates_without_deleting_the_photo() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = vec![lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: 0.2, y0: 0.3, x1: 0.4, y1: 0.6 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+    }];
+    h.app.session.commit("setup", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    exec(&mut h, "photo.rotateRight", json!({"ids":[id.0]}));
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    let handle = canvas_keys::id(&format!("face:{}:0", id.0));
+    let focused = |h: &Headless| h.view.ctx.memory(|m| m.focused()) == Some(handle);
+    for _ in 0..200 {
+        key(&mut h, "tab", false);
+        if focused(&h) {
+            break;
+        }
+    }
+    assert!(focused(&h), "Tab reaches the face with the pointer away from it");
+    let accessible = h.view.accesskit.as_ref().unwrap();
+    let node =
+        accessible.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|s| s.starts_with("Add name") && s.contains("editable"))).unwrap();
+    assert_eq!(node.role(), egui::accesskit::Role::Button);
+    assert!(node.supports_action(egui::accesskit::Action::Focus));
+    let shown = |h: &Headless| {
+        let photo = h.app.session.catalog.photo(id).unwrap();
+        photo.develop.orientation.map_norm_rect(photo.meta.regions[0].rect)
+    };
+    let before = shown(&h);
+    key(&mut h, "right", false);
+    let moved = shown(&h);
+    assert!(moved.x0 > before.x0 && moved.x1 > before.x1);
+    assert_eq!(moved.y0, before.y0);
+    assert!(focused(&h));
+    key(&mut h, "down", true);
+    let resized = shown(&h);
+    assert!(resized.y1 > moved.y1 && resized.y0 == moved.y0);
+    assert!(focused(&h));
+    key(&mut h, "delete", false);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert!(photo.meta.regions.is_empty() && !photo.deleted);
+    assert_eq!(h.app.session.active(), Some(id));
+    for expected in [resized, moved, before] {
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(shown(&h), expected);
+    }
+}
+
+#[test]
 fn crop_corner_moves_with_the_arrows_and_shift_moves_further() {
     let mut h = detail("panel.crop");
     let photo = h.app.session.active();

@@ -33,6 +33,20 @@ pub fn has_focus(ctx: &egui::Context) -> bool {
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<Id>(focused_key()))
 }
 
+/// A focused box owns Delete and Backspace. Other handles leave the photo shortcuts alone.
+pub fn box_delete(ui: &Ui, id: Id) -> bool {
+    ui.data_mut(|d| d.insert_temp(Id::unique("lc-box-delete"), id));
+    ui.input_mut(|i| {
+        i.modifiers.is_none() && (i.consume_key(egui::Modifiers::NONE, Key::Delete) || i.consume_key(egui::Modifiers::NONE, Key::Backspace))
+    })
+}
+
+pub fn box_owns_delete(ctx: &egui::Context) -> bool {
+    let Some(focused) = ctx.memory(|m| m.focused()) else { return false };
+    ctx.data(|d| d.get_temp::<Id>(Id::unique("lc-box-delete"))) == Some(focused)
+        && ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+}
+
 /// What the keys did to a focused handle this frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct HandleKeys {

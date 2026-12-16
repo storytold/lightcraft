@@ -7,7 +7,7 @@ use crate::panels::masking::controls::Hit;
 
 /// What the user did to a face box this frame.
 pub(super) enum RegionEdit {
-    /// The × was clicked.
+    /// The × was clicked or the focused box was deleted.
     Remove(usize),
     /// A handle drag ended: the region's new box (normalized, upright frame).
     Resize(usize, lightcraft_geom::Rect),
@@ -48,6 +48,52 @@ pub(super) struct RegionContext<'a> {
     pub movable: bool,
 }
 
+fn moved_box(shown: lightcraft_geom::Rect, dx: f64, dy: f64) -> lightcraft_geom::Rect {
+    let (w, h) = (shown.x1 - shown.x0, shown.y1 - shown.y0);
+    let x0 = (shown.x0 + dx).clamp(0.0, (1.0 - w).max(0.0));
+    let y0 = (shown.y0 + dy).clamp(0.0, (1.0 - h).max(0.0));
+    let x1 = if x0 == shown.x0 { shown.x1 } else { x0 + w };
+    let y1 = if y0 == shown.y0 { shown.y1 } else { y0 + h };
+    lightcraft_geom::Rect { x0, y0, x1, y1 }
+}
+
+/// Edit in the frame the user sees, then map back to the stored frame just as a drag does.
+/// Shift moves the bottom or right edge, keeping the opposite corner anchored.
+fn box_arrow(shown: lightcraft_geom::Rect, delta: (f64, f64), resize: bool) -> Option<lightcraft_geom::Rect> {
+    let (dx, dy) = delta;
+    let changed = if resize {
+        let scale = crate::canvas_keys::STEP / crate::canvas_keys::BIG_STEP;
+        let x1 = (shown.x1 + dx * scale).min(1.0);
+        let y1 = (shown.y1 + dy * scale).min(1.0);
+        if x1 - shown.x0 < crate::canvas_keys::STEP || y1 - shown.y0 < crate::canvas_keys::STEP {
+            return None;
+        }
+        lightcraft_geom::Rect { x1, y1, ..shown }
+    } else {
+        moved_box(shown, dx, dy)
+    };
+    (changed != shown).then_some(changed)
+}
+
+/// Keep unedited edges bit for bit. Undoing a rotation can turn x into 1 - (1 - x),
+/// which otherwise changes the other axis even on a purely horizontal or vertical move.
+fn stored_box(
+    orient: lightcraft_geom::Orientation,
+    original: lightcraft_geom::Rect,
+    shown: lightcraft_geom::Rect,
+    edited: lightcraft_geom::Rect,
+) -> lightcraft_geom::Rect {
+    let before = orient.inverse().map_norm_rect(shown);
+    let after = orient.inverse().map_norm_rect(edited);
+    let edge = |old, a, b| if a == b { old } else { b };
+    lightcraft_geom::Rect {
+        x0: edge(original.x0, before.x0, after.x0),
+        y0: edge(original.y0, before.y0, after.y0),
+        x1: edge(original.x1, before.x1, after.x1),
+        y1: edge(original.y1, before.y1, after.y1),
+    }
+}
+
 /// Dragging the body of a box moves it. It is laid out before the handles and the × so they win an
 /// overlapping press. The press point and the box at press time are remembered, so the box follows the
 /// pointer from where it was grabbed. The move is reported on release, unless the box ends where it began.
@@ -73,9 +119,7 @@ fn region_body_drag(
         let shown = ui.data(|d| d.get_temp::<(Point, lightcraft_geom::Rect)>(body_key));
         if let (Some(pp), Some((start, shown))) = (pp, shown) {
             let now = map.norm(pp);
-            let (w, h) = (shown.x1 - shown.x0, shown.y1 - shown.y0);
-            let (x0, y0) = ((shown.x0 + now.x - start.x).clamp(0.0, (1.0 - w).max(0.0)), (shown.y0 + now.y - start.y).clamp(0.0, (1.0 - h).max(0.0)));
-            let moved = lightcraft_geom::Rect { x0, y0, x1: x0 + w, y1: y0 + h };
+            let moved = moved_box(shown, now.x - start.x, now.y - start.y);
             if moved == shown {
                 ui.data_mut(|d| d.remove_temp::<(usize, lightcraft_geom::Rect)>(drag_key));
             } else {
@@ -91,6 +135,59 @@ fn region_body_drag(
     ui.data_mut(|d| d.remove_temp::<(usize, lightcraft_geom::Rect)>(drag_key));
     ui.data_mut(|d| d.remove_temp::<(Point, lightcraft_geom::Rect)>(body_key));
     edit
+}
+
+#[derive(Default)]
+struct FaceKeys {
+    focused: bool,
+    activate: bool,
+    edit: Option<RegionEdit>,
+}
+
+/// A face has one Tab stop for moving, resizing, removing and editing its name.
+fn face_keys(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    regions: &RegionContext,
+    index: usize,
+    norm: lightcraft_geom::Rect,
+    rect: Rect,
+    label: &str,
+) -> FaceKeys {
+    use crate::canvas_keys;
+    let key = format!("face:{}:{index}", regions.photo.id.0);
+    let id = canvas_keys::id(&key);
+    let visible = rect.intersect(p.clip_rect());
+    if !regions.movable {
+        let name = crate::i18n::tr_format!("{label}, face box. Moving is unavailable with this tool.", label = label);
+        ui.interact(visible, id, egui::Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, name.clone()));
+        return FaceKeys::default();
+    }
+    let name =
+        crate::i18n::tr_format!("{label}, editable face box. Arrows move, Shift and arrows resize, Delete removes, Enter names.", label = label);
+    let value = crate::i18n::tr_format!(
+        "{position}, width {width}%, height {height}%",
+        position = canvas_keys::position_text(norm.x0, norm.y0),
+        width = ((norm.x1 - norm.x0) * 100.0).round(),
+        height = ((norm.y1 - norm.y0) * 100.0).round()
+    );
+    let keys = canvas_keys::handle(ui, &key, &name, value, visible.center());
+    if !ui.memory(|m| m.has_focus(id)) {
+        return FaceKeys::default();
+    }
+    p.rect_stroke(rect, 0.0, Stroke::new(2.0, Tokens::get(p.ctx()).focus), StrokeKind::Inside);
+    let edit = if canvas_keys::box_delete(ui, id) {
+        ui.memory_mut(|m| m.surrender_focus(id));
+        Some(RegionEdit::Remove(index))
+    } else {
+        keys.delta.and_then(|delta| {
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            let original = regions.photo.meta.regions.get(index)?.rect;
+            let new = box_arrow(norm, delta, ui.input(|i| i.modifiers.shift))?;
+            Some(RegionEdit::Resize(index, stored_box(regions.orient, original, norm, new)))
+        })
+    };
+    FaceKeys { focused: true, activate: keys.activated, edit }
 }
 
 pub(super) fn region_overlay(
@@ -189,9 +286,18 @@ pub(super) fn region_overlay(
         let (text, text_color, fill_alpha, invitation) = match (&r.name, hint.and_then(|h| h.suggestion.as_ref())) {
             (Some(n), _) => (n.clone(), Color32::from_gray(225), 235, false),
             (None, Some((n, _))) if is_face => (format!("{n}?"), Color32::from_gray(185), 200, false),
-            (None, None) if is_face && live.is_none() => ("Add name".to_string(), Color32::from_gray(150), 190, true),
+            (None, None) if is_face && live.is_none() => (crate::i18n::tr("Add name").to_owned(), Color32::from_gray(150), 190, true),
             _ => continue,
         };
+        let FaceKeys { focused, activate, edit: keyboard } = if is_face && live.is_none() && editing.is_none() && rect.intersects(clip) {
+            face_keys(ui, p, regions, index, norm, rect, &text)
+        } else {
+            FaceKeys::default()
+        };
+        if matches!(keyboard, Some(RegionEdit::Remove(_))) {
+            return keyboard;
+        }
+        edit = keyboard.or(edit);
         // the name in a dark label with a caret, centred above the box (below it when there is no room)
         let name = &text;
         let g = p.layout_no_wrap(name.clone(), t.font(13.0), text_color);
@@ -206,7 +312,7 @@ pub(super) fn region_overlay(
         let left = (rect.center().x - size.x / 2.0).clamp(clip.left(), (clip.right() - size.x).max(clip.left()));
         let label = Rect::from_min_size(pos2(left, top), size);
         // the invitation shows while the pointer is on the box *or on the label* (and the gap between), so it can be reached
-        if invitation && !(hovered || editing_this || pointer.is_some_and(|h| rect.union(label).expand(3.0).contains(h))) {
+        if invitation && !(hovered || focused || editing_this || pointer.is_some_and(|h| rect.union(label).expand(3.0).contains(h))) {
             continue;
         }
         let fill = Color32::from_rgba_unmultiplied(56, 56, 56, fill_alpha);
@@ -218,7 +324,7 @@ pub(super) fn region_overlay(
         if is_face && live.is_none() {
             // a click on the label opens the name box, filled with the name or the guess
             let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, label);
-            if resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
+            if activate || resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
                 let start = r.name.clone().or_else(|| hint.and_then(|h| h.suggestion.as_ref().map(|(n, _)| n.clone()))).unwrap_or_default();
                 *editing = Some(crate::state::NameEdit { photo: photo.id.0, index, text: start, fresh: true });
             }

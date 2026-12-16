@@ -235,6 +235,15 @@ The detector's output matches OpenCV's own YuNet on a 45-photo public-domain tes
 mean box overlap 0.97), including marble busts and paintings, with no false boxes on the landscape and architecture
 photos in the set.
 
+## Editing face boxes with the keyboard
+
+Open a single photo and turn on **View ▸ Loupe Overlay ▸ Face Boxes**. Leave any active
+crop, mask, removal or red-eye tool. Press **Tab** to focus a face box. The arrow keys move
+the box in the direction you see on screen, even after rotating the photo. **Shift** with
+Left or Right adjusts the right edge, and **Shift** with Up or Down adjusts the bottom edge.
+Press **Enter** to name the face or **Delete** to remove its box. Each change can be undone
+separately. Moving, resizing and removing boxes leave the sidecar untouched.
+
 ## Suggesting who is in a photo
 
 With **Recognise faces** switched on in Settings ▸ Faces and a recognition model chosen (**Use**; the switch cannot be
