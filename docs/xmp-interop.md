@@ -36,6 +36,8 @@ film camera and lens, is documented by the Exif specification or by ExifTool's t
 and other applications do not read them. Exif `Make`, `Model` and `LensModel` keep naming the device that made the
 file (a scanner, or the camera that copied the negative). Reading a sidecar takes the three properties like any
 other field it states; clearing a field in LightCraft removes its property on the next save.
+An image whose own embedded XMP holds a film field is the exception: clearing the field removes it from the catalog and
+the sidecar, but importing the unchanged file again as a new photo reads the embedded value back.
 
 Exports embed the three properties in the file's XMP under the metadata policies All (all three) and No camera
 (the film stock only); Copyright and None write none. The XMP sidecar of an Original export and the XMP embedded in a DNG export follow the same policy for the film fields. Exif `Make`, `Model` and `LensModel` are not changed, unless the export option
