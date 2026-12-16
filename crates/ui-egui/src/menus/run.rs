@@ -2277,7 +2277,8 @@ fn open_export_dialog(app: &mut LightcraftApp, prev: &Value, dir: String, photos
     let full_size = opts.resize.is_none() && lightcraft_engine::export::ExportOptions::has_size_param(prev);
     let resize = opts.resize.unwrap_or_default();
     let limit_kb = prev.get("limitKb").and_then(Value::as_u64).unwrap_or(0) as u32;
-    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb, dir, photos });
+    let other_metadata = prev.get(crate::control::OTHER_METADATA).and_then(Value::as_str).and_then(lightcraft_engine::export::MetadataPolicy::parse);
+    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb, other_metadata, dir, photos });
 }
 
 /// Part 10 of 12 of the UI commands; `None` means the id is not one of this part's.

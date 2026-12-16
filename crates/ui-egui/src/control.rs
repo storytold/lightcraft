@@ -882,6 +882,21 @@ pub(crate) fn export_selection(app: &mut LightcraftApp) -> Vec<lightcraft_catalo
     ids
 }
 
+/// Key in the session's last export for the Metadata choice last used with the other kind of format (rendered files,
+/// or Original and DNG): the Export dialog keeps one for each. Not a parameter of `app.export`.
+pub(crate) const OTHER_METADATA: &str = "otherMetadata";
+
+/// What [`OTHER_METADATA`] holds after an export with `now`, given the last one.
+fn other_metadata(last: Option<&Value>, now: &lightcraft_engine::export::ExportOptions) -> Option<lightcraft_engine::export::MetadataPolicy> {
+    use lightcraft_engine::export::{ExportOptions, MetadataPolicy};
+    let last = last?;
+    let before = ExportOptions::from_json(&ExportOptions::known_keys_only(last));
+    if before.format.is_rendered() != now.format.is_rendered() {
+        return Some(before.metadata);
+    }
+    last.get(OTHER_METADATA).and_then(Value::as_str).and_then(MetadataPolicy::parse)
+}
+
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
@@ -923,6 +938,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     }
     let to = Destination { dir: dir.clone(), exact };
     to.validate_count(ids.len())?;
+    let other = other_metadata(app.session.last_export.as_ref(), &opts);
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
     // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965), and
@@ -965,6 +981,9 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         o.remove("ids");
         o.remove("path");
         o.insert("dir".into(), json!(dir));
+        if let Some(other) = other {
+            o.insert(OTHER_METADATA.into(), json!(other.name()));
+        }
     }
     app.session.last_export = Some(last);
     let _ = app.session.save_prefs();

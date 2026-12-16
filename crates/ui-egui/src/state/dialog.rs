@@ -364,6 +364,10 @@ pub enum Dialog {
         #[serde(default)]
         preset_name: String,
         limit_kb: u32,
+        /// The Metadata choice of the kind of format not chosen now, if it has one: rendered files, or Original and
+        /// DNG. Each kind keeps its own.
+        #[serde(default)]
+        other_metadata: Option<lightcraft_engine::export::MetadataPolicy>,
         dir: String,
         /// Library and selected photos captured before checking a previous export folder.
         #[serde(skip)]
