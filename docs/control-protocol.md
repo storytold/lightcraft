@@ -216,6 +216,13 @@ With several photos selected, the Info panel's Show Metadata For is `view.infoSe
 shows the values the selected photos share, leaves each text field and GPS where they differ empty with a Mixed hint,
 and shows Mixed as the Copyright Status when the statuses differ.
 
+The second display accepts `view.secondWindow {show?, mode?, id?}`. With no arguments it
+toggles the window. Choosing a mode opens it unless `show` is false. In `normal` it follows
+the active photo. In `live` a hovered or focused grid or filmstrip thumbnail takes precedence.
+In `locked` it holds the current selection's active photo or the given photo `id` until
+another mode or reference is chosen. Changing libraries clears the lock. The command and
+`ui.inspect.secondWindow` report `{show, mode, id}` with the target photo or null.
+
 The interface theme is `view.appearance {mode?: "auto" | "light" | "dark"}` (no mode: the next one,
 Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) and `view.theme {theme:
 "charcoal" | "midnight" | "silver" | "paper"}`, which picks a theme and fixes the mode to its family.

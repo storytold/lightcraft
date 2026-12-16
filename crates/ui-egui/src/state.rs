@@ -20,6 +20,16 @@ pub use view::{
     THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
 };
 
+/// Which photo to show on the second display. Photo ids only apply
+/// to the open library, so a lock lives for that session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecondFollow {
+    #[default]
+    Normal,
+    Live,
+    Locked(lightcraft_catalog::PhotoId),
+}
+
 /// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
 /// once ([`ScopeStack`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -652,6 +662,11 @@ pub struct UiState {
     pub lights_out: LightsOut,
     /// Window ▸ Second Window.
     pub second_window: bool,
+    #[serde(skip)]
+    pub second_follow: SecondFollow,
+    /// Grid or filmstrip thumbnail under the pointer or keyboard focus this frame.
+    #[serde(skip)]
+    pub second_hover: Option<lightcraft_catalog::PhotoId>,
     /// The keyword painter: clicking a photo in the grid toggles this keyword on it.
     #[serde(skip)]
     pub keyword_painter: Option<String>,
@@ -1022,6 +1037,8 @@ impl Default for UiState {
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
+            second_follow: SecondFollow::Normal,
+            second_hover: None,
             keyword_painter: None,
             keyword_painter_text: String::new(),
             keywording_view: KeywordingView::default(),

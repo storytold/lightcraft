@@ -1800,6 +1800,67 @@ fn second_window_shows_the_active_photo() {
     h.settle(SETTLE);
 }
 
+#[test]
+fn second_window_previews_thumbnails_and_locks_a_reference_without_reselecting() {
+    let library = SyntheticLibrary::with_photos("second-follow", 12);
+    let mut h = Headless::new(library.app(), [1600.0, 960.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    exec(&mut h, "view.photoGrid", json!({}));
+    let ids = h.app.session.visible_cloned();
+    let active = ids[0];
+    exec(&mut h, "library.select", json!({"ids":[active]}));
+    exec(&mut h, "view.secondWindow", json!({"show":true}));
+    h.settle(SETTLE);
+    let click = |h: &mut Headless, mode: &str| {
+        let r = h.request("ui.clickWidget", json!({"id":format!("button:secondFollow-{mode}")}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    };
+    let shown = |h: &Headless| h.app.renderer.textures.get(&crate::render::Slot::Second).map(|t| t.photo);
+    let hover = |h: &mut Headless, prefix: &str| {
+        let (id, name) = ids
+            .iter()
+            .skip(1)
+            .rev()
+            .find_map(|&id| {
+                let name = format!("{prefix}:{}", id.0);
+                // The embedded viewport can cover a cell inside the main window.
+                let rect = crate::control::widget_rect(&h.app, &name)?;
+                let hit = crate::control::widget_hit(&h.app, &name);
+                crate::control::widget_target_visible(&h.view.ctx, hit, rect.center()).then_some((id, name))
+            })
+            .unwrap();
+        let r = h.request("ui.hoverWidget", json!({"id": name}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(h.app.session.active(), Some(active));
+        assert_eq!(shown(h), Some(id));
+        let state = h.request("ui.inspect", json!({}), T);
+        assert_eq!(state["result"]["secondWindow"]["id"], id.0);
+    };
+    click(&mut h, "live");
+    hover(&mut h, "thumb");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+    let r = h.request("ui.set", json!({"view":"detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    hover(&mut h, "film");
+    click(&mut h, "locked");
+    exec(&mut h, "library.select", json!({"ids":[ids[1]]}));
+    h.settle(SETTLE);
+    assert_eq!(shown(&h), Some(active));
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Image && n.label().is_some_and(|s| s.starts_with("Locked photo"))));
+    exec(&mut h, "view.secondWindow", json!({"mode":"locked","id":ids[2]}));
+    assert!(h.app.run("view.secondWindow", json!({"mode":"locked","id":0})).is_err());
+    h.settle(SETTLE);
+    assert_eq!(shown(&h), Some(ids[2]));
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    click(&mut h, "normal");
+    h.settle(SETTLE);
+    assert_eq!(shown(&h), Some(ids[1]));
+}
+
 /// Frame time of the photo grid on a 100k-photo library (ignored:
 /// `cargo test --release -p lightcraft-ui-egui -- --ignored grid_frame_100k --nocapture`).
 #[test]
