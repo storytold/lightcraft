@@ -936,7 +936,11 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
 
 fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 3], local: &PixelLocalTerms) -> ([f32; 3], f32) {
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe] = local.values;
-    // (the plain gain here; process V22's compression towards white comes after Dehaze, see `compress_exposed`)
+    // The plain gain here; process V22's compression towards white comes after Dehaze (`compress_exposed`), so
+    // Moiré, Defringe and Dehaze see the plain gain's pixel exactly as V19's, and V22 is V19's result compressed
+    // instead of clipped. Two consequences, by design: the compression takes the pixel as those stages leave it, so
+    // "the source's white lands on white" holds as long as they leave it alone (with Dehaze on, it is Dehaze's
+    // result that is compressed); and Exposure's local brush or mask, applied after it, is still a plain gain.
     let mut color = if fp.gain == 1.0 { raw } else { raw.map(|value| value * fp.gain) };
 
     let moire = (l_moire + 0.5 * l_noise.max(0.0)).clamp(-1.0, 1.0);
