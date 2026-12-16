@@ -250,11 +250,16 @@ whole frame: across 228 CR3s of 29 bodies, tones under the stated level moved by
 up to 8.9 mean dE76 on 9 frames (EOS RP, R8, R5 Mark II). With the stated level's
 clipping the fit comes out as it did before the raise (the same clipped proxy
 pixels, matrix and tone on the R100 and M50 Mark II; one proxy pixel of 6144
-rounds the other way on an RP frame). At 2000 px, tones under 0.8 stay within
-0.01 mean dE76 of the render with the raise undone on 32 of the 35 CC0 CR3s and
-12 of 17 clipped EOS RP frames, and within 0.22 on the rest: pulled ISOs (R100,
-M50 Mark II) and large clipped areas, where the render's highlight handling now
-sees the real highlights. Without it, the same files moved by up to 0.53.
+rounds the other way on an RP frame). The look is fitted at unit gain, without
+the file's baseline exposure, but keeps the part of it that undoes the raise
+(`starting_colour_at` in `crates/engine/src/camera_preview/colour.rs`): without
+it the fit saw a raised CR3 up to 0.43 EV darker than before the raise, and the
+R100 samples rendered 4–6.5 mean dE76 away. At 2000 px, tones under 0.8 stay
+within 0.01 mean dE76 of the render with the raise undone on 32 of the 35 CC0
+CR3s and 12 of 17 clipped EOS RP frames, and within 0.31 on the rest: pulled
+ISOs (R100, M50 Mark II) and large clipped areas, where the render's highlight
+handling now sees the real highlights. Without the fit's stated-level clipping
+and gain, the same files moved by up to 6.5.
 `crates/raw/tests/it/cr3_white_level.rs` renders a ramp past the stated level
 through the decoder and highlight reconstruction and checks it has no step.
 Whether Lightroom recovers the same range has not been measured.

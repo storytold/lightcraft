@@ -151,8 +151,11 @@ pub(super) fn starting_colour_at(
     // exposure reduction (+0.72 EV on an X-T50): the chroma curve then saw few of the bright sky pixels that the
     // camera turns white, and the render left the sky blue. The fit and its render use unit gain; a photo with
     // no fitted look keeps the baseline. (Only a render that keeps the baseline itself, with the look's tone
-    // under an imported camera profile, asks for the fit to keep it too.)
-    let fitted_at = if keep_baseline { t } else { CameraTransform { baseline_exposure: 0.0, ..t } };
+    // under an imported camera profile, asks for the fit to keep it too.) A CR3 whose white level the decoder raised
+    // keeps the part of its baseline that undoes the raise (`white_extension_ev`): it is no exposure on top, and
+    // without it the fit saw the sensor that much darker than before the raise (#2053).
+    let unit = CameraTransform { baseline_exposure: raw.color.white_extension_ev.max(0.0), ..t };
+    let fitted_at = if keep_baseline { t } else { unit };
     let (look, black_and_white) = fit(raw, &fitted_at);
     if let Some(look) = look {
         return (xy, fitted_at, Some(look));

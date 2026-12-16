@@ -4706,3 +4706,28 @@ fn samples_at_the_stated_white_level_stay_clipped_after_the_white_level_is_raise
     raw.color.white_extension_ev = 0.0;
     assert_eq!(clipped_share(&raw), 0.0, "without the record the old white level reads as unclipped light");
 }
+
+/// The look is fitted at unit gain, without a baseline exposure on top, but a CR3 whose white level the decoder raised
+/// keeps the part of its baseline that undoes the raise: without it the fit saw the sensor up to 0.43 EV darker than
+/// before the raise and drew its pairs, framing and tone from it (R100 renders moved by 4 to 6 mean dE76, #2053).
+#[test]
+fn the_unit_gain_fit_keeps_the_white_level_raise_and_drops_the_rest() {
+    let fitted_gain = |format: RawFormat, baseline: f64, raise: f64| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, white_extension_ev: raise, ..Default::default() };
+        let mut raw = raw_of(format, "Canon", "EOS RP", color);
+        let mut seen = f64::NAN;
+        starting_colour_with(
+            &mut raw,
+            |_, t| {
+                seen = t.baseline_exposure;
+                (None, false)
+            },
+            |_, _| None,
+            |_, _| None,
+        );
+        seen
+    };
+    assert_eq!(fitted_gain(RawFormat::Cr3, 0.3, 0.3), 0.3, "the raise stays");
+    assert_eq!(fitted_gain(RawFormat::Cr3, 0.0, 0.0), 0.0);
+    assert_eq!(fitted_gain(RawFormat::Raf, 0.72, 0.0), 0.0, "an exposure on top goes");
+}
