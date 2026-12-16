@@ -825,7 +825,8 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result
     }
     // stroke
     let w = w_prof;
-    if w > 0.15 * k * REFERENCE_PX_PER_MM {
+    // (hairs and scratches are under 0.05 mm wide; wider soft lines are folds and shadows of the scene)
+    if w > 0.05 * k * REFERENCE_PX_PER_MM {
         return Err(Reject::Shape);
     }
     // ridge pixels per pixel of length: about 1 to 2 for a line, more where it branches or is texture
@@ -875,7 +876,7 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result
     if e.depth < 1.5 * d_min {
         return Err(Reject::Weak);
     }
-    if rise_s > th.rise.max(0.4 * w) {
+    if rise_s > th.rise {
         return Err(Reject::Soft);
     }
     if e.flat < 0.85 || e.asym > 0.25 * e.depth + 2.0 * sf {
