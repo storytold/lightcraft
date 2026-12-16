@@ -182,8 +182,12 @@ reads it (the panel would show 5800 while the photo stayed at as shot); a partia
 authoritative. Partials naming both fields mean the same as before.
 
 The desktop UI command `app.copyPhoto` sends the active edited photo to the clipboard
-as 8-bit sRGB pixels without file metadata. It accepts the size options of `app.export`
-(default long edge 2048, no enlargement), `sharpen`, `sharpenAmount` and `watermark`.
+as 8-bit sRGB pixels without file metadata. Set `longEdge`, `shortEdge`, `width`, `height`,
+`megapixels`, `percent` or the `resize` object as for `app.export`. With both width and height,
+`fit` can be `dimensions` (either orientation) or `widthHeight` (each edge bound separately).
+Omitted or null sizes default to a 2048-pixel long edge. Use `longEdge: 0` for full size.
+`dontEnlarge` defaults to true and applies to the default size too. The command also accepts
+`sharpen`, `sharpenAmount` and `watermark`. File-only rights overrides are rejected.
 The image must fit within 8 megapixels and 8192 pixels per side. The reply contains
 `status: "pending"`, `id`, `width` and `height`. Read `ui.inspect` → `clipboardPhoto` for
 `sent` (handed to the desktop host), `cancelled` or `failed` with `error`. The headless

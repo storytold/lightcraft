@@ -15,40 +15,44 @@ pub(crate) fn can_copy_photo(app: &LightcraftApp) -> bool {
     !cfg!(target_arch = "wasm32") && app.session.active().is_some() && !app.tasks.is_running(LABEL)
 }
 
+/// The dialog and the command accept the same pixel options. Export validation
+/// rejects rights that would do nothing with file metadata turned off.
+pub(crate) fn clipboard_option(key: &str) -> bool {
+    matches!(
+        key,
+        "resize"
+            | "longEdge"
+            | "shortEdge"
+            | "width"
+            | "height"
+            | "fit"
+            | "megapixels"
+            | "percent"
+            | "dontEnlarge"
+            | "sharpen"
+            | "sharpenAmount"
+            | "watermark"
+            | "rights"
+    )
+}
+
 fn options(p: &Value) -> Result<ExportOptions, String> {
-    if let Some(key) = p.as_object().and_then(|o| {
-        o.keys().find(|k| {
-            !matches!(
-                k.as_str(),
-                "resize"
-                    | "longEdge"
-                    | "shortEdge"
-                    | "width"
-                    | "height"
-                    | "megapixels"
-                    | "percent"
-                    | "dontEnlarge"
-                    | "sharpen"
-                    | "sharpenAmount"
-                    | "watermark"
-            )
-        })
-    }) {
+    let mut params = if p.is_null() { json!({}) } else { p.clone() };
+    let fields = params.as_object_mut().ok_or("app.copyPhoto params must be an object")?;
+    if let Some(key) = fields.keys().find(|key| !clipboard_option(key)) {
         return Err(format!("app.copyPhoto does not accept `{key}`"));
     }
-    let mut o = if p.is_null() {
-        ExportOptions::default()
-    } else {
-        ExportOptions::validate("app.copyPhoto", p).map_err(|e| e.to_string())?;
-        ExportOptions::from_json(p)
-    };
-    if !ExportOptions::has_size_param(p) {
-        o.resize = Some(Resize::default());
+    fields.retain(|_, v| !v.is_null());
+    // Let the export parser apply dontEnlarge to the default too. An explicit
+    // zero still requests full size.
+    if !ExportOptions::has_size_param(&params) {
+        params["resize"] = json!(Resize::default());
     }
-    o.format = ExportFormat::Png;
-    o.metadata = MetadataPolicy::None;
-    o.remove_location = true;
-    Ok(o)
+    params["format"] = json!(ExportFormat::Png);
+    params["metadata"] = json!(MetadataPolicy::None);
+    params["removeLocation"] = json!(true);
+    ExportOptions::validate("app.copyPhoto", &params).map_err(|e| e.to_string())?;
+    Ok(ExportOptions::from_json(&params))
 }
 
 pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
@@ -124,6 +128,33 @@ mod tests {
     fn setup() -> Headless {
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
         Headless::new(app, [1300.0, 900.0], 1.0)
+    }
+
+    #[test]
+    fn clipboard_photo_fits_the_requested_edges_in_either_orientation() {
+        let size = |fit: &str| {
+            let opts = options(&json!({"width":300,"height":450,"fit":fit})).unwrap();
+            let resize = opts.resize.unwrap();
+            resize.scale(1200.0, 800.0)
+        };
+        assert!(size("widthHeight") < size("dimensions"));
+        assert!(options(&json!({"width":300,"height":450,"fit":"stretch"})).is_err());
+    }
+
+    #[test]
+    fn clipboard_photo_can_enlarge_a_small_original_to_the_default_size() {
+        let original = options(&json!({})).unwrap().resize.unwrap();
+        let enlarged = options(&json!({"dontEnlarge":false})).unwrap().resize.unwrap();
+        assert!(enlarged.scale(600.0, 400.0) > original.scale(600.0, 400.0));
+    }
+
+    #[test]
+    fn clipboard_photo_uses_the_default_size_for_null_but_keeps_explicit_full_size() {
+        let usual = options(&json!({})).unwrap().resize;
+        for field in ["resize", "longEdge", "shortEdge", "width", "height", "percent", "megapixels"] {
+            assert_eq!(options(&json!({(field):null})).unwrap().resize, usual, "{field}");
+        }
+        assert!(options(&json!({"resize":null,"longEdge":0})).unwrap().resize.is_none());
     }
 
     #[test]

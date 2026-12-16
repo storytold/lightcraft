@@ -389,17 +389,16 @@ impl PreparedExport {
         }
         let _held = crate::memory::export_gate().acquire(self.weight);
         crate::guard::catch("preparing a photo for the clipboard", || {
-            if let Some(wm) = &opts.watermark
-                && !wm.image.trim().is_empty()
-                && super::watermark_logo(wm.image.trim()).is_none()
-            {
-                return Err("the graphic watermark could not be opened".to_owned());
-            }
-            let image = job.run().rendered?.image;
-            Ok(match super::encoding::finish_8bit(&image, &opts) {
-                std::borrow::Cow::Borrowed(_) => image,
-                std::borrow::Cow::Owned(finished) => finished,
-            })
+            let logo = opts
+                .watermark
+                .as_ref()
+                .map(|wm| wm.image.trim())
+                .filter(|path| !path.is_empty())
+                .map(|path| super::watermark_logo(path).ok_or("the graphic watermark could not be opened"))
+                .transpose()?;
+            let mut image = job.run().rendered?.image;
+            super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
+            Ok(image)
         })?
     }
 
