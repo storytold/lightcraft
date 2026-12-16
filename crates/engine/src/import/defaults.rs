@@ -60,7 +60,7 @@ pub struct CameraDefault {
     pub preset: Option<String>,
 }
 
-/// An exact Exif make and model, optionally narrowed to a single body.
+/// An Exif make and either the recorded or displayed model, optionally narrowed to a single body.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatorRule {
@@ -100,21 +100,21 @@ impl ImportDefaults {
     }
 
     /// The catalog stores the make separately and the make and model joined by a space.
-    /// A matching serial takes precedence regardless of the order of the rules.
+    /// Prefer a matching serial, then the original Exif spelling, regardless of rule order.
     fn camera_creator(&self, meta: &lightcraft_catalog::Meta) -> Option<&str> {
         let make = meta.make.trim();
         let model = meta.camera.strip_prefix(make)?.strip_prefix(char::is_whitespace)?.trim();
-        let mut fallback = None;
-        for rule in &self.creator_rules {
-            if rule.make.eq_ignore_ascii_case(make) && rule.model.eq_ignore_ascii_case(model) {
-                if rule.serial_number.is_empty() {
-                    fallback = Some(rule.creator.as_str());
-                } else if rule.serial_number == meta.serial_number.trim() {
-                    return Some(&rule.creator);
-                }
-            }
-        }
-        fallback
+        let displayed = meta.camera_model_name();
+        let serial = meta.serial_number.trim();
+        self.creator_rules
+            .iter()
+            .filter(|rule| {
+                rule.make.eq_ignore_ascii_case(make)
+                    && (rule.model.eq_ignore_ascii_case(model) || rule.model.eq_ignore_ascii_case(&displayed))
+                    && (rule.serial_number.is_empty() || rule.serial_number == serial)
+            })
+            .max_by_key(|rule| (!rule.serial_number.is_empty(), rule.model.eq_ignore_ascii_case(model)))
+            .map(|rule| rule.creator.as_str())
     }
 
     /// Fill a missing credit before the general creator default. As elsewhere, a

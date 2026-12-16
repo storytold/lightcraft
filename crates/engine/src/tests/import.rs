@@ -1719,6 +1719,10 @@ fn camera_creator_rules_credit_new_photos_without_overwriting_embedded_or_sideca
     write(3, "embedded.png", "X2", "007", "File");
     write(4, "sidecar.png", "X2", "007", "");
     write(5, "other.png", "X20", "007", "");
+    write(9, "repeated.png", "STUDIO X2", "007", "");
+    write(10, "raw.png", "Studio X2", "7", "");
+    write(11, "joined.png", "StudioX2", "007", "");
+    write(12, "display.png", "Studio X3", "7", "");
     let xmp = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { artist: Some("Sidecar".into()), ..Default::default() }, None);
     std::fs::write(src.join("sidecar.xmp"), xmp).unwrap();
     let mut s = Session::new().with_fs();
@@ -1727,7 +1731,9 @@ fn camera_creator_rules_credit_new_photos_without_overwriting_embedded_or_sideca
         "library.preferences",
         &json!({"import":{
             "creator":"Fallback", "useCreatorRules":true, "creatorRules":[
+                {"make":"Studio", "model":"Studio X2", "creator":"Raw model"},
                 {"make":"studio", "model":"X2", "creator":"Model"},
+                {"make":"Studio", "model":"X3", "creator":"Displayed model"},
                 {"make":" Studio ", "model":"x2", "serialNumber":"007", "creator":" Body "}
             ]
         }}),
@@ -1746,6 +1752,11 @@ fn camera_creator_rules_credit_new_photos_without_overwriting_embedded_or_sideca
     {
         check(&s, name, expected);
     }
+    // A serial match wins across spellings. At equal specificity prefer the Exif model.
+    check(&s, "repeated.png", "Body");
+    check(&s, "raw.png", "Raw model");
+    check(&s, "joined.png", "Fallback");
+    check(&s, "display.png", "Displayed model");
     write(6, "override.png", "X2", "007", "");
     s.execute("library.import", &json!({"paths":[src.join("override.png")],"useCreatorRules":false})).unwrap();
     check(&s, "override.png", "Fallback");

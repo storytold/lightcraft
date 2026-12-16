@@ -289,8 +289,11 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 
 Use `command_run` with `library.preferences` to set camera creator rules in the current library.
 For example, `{"import":{"useCreatorRules":true,"creatorRules":[{"make":"Studio","model":"X2","serialNumber":"007","creator":"North Studio"}]}}`
-replaces all rules. Make and model match the Exif fields ignoring ASCII case. A serial number
-matches exactly, including leading zeroes, and takes priority over a rule for the model alone.
+replaces all rules. Make and model match the Exif fields ignoring ASCII case. If the model
+repeats the make, a rule can omit the repetition as shown in Info. For example, a file with
+make `Studio` and model `Studio X2` also matches model `X2`. A serial number matches exactly,
+including leading zeroes, and takes priority over a rule for the model alone. When both
+spellings match at the same priority, the original Exif model wins.
 Omit `serialNumber` for a model-wide rule. Duplicate rules for one body or model are rejected.
 New photos from manual import, Auto Import and folder synchronization receive a matching credit
 only if the file and sidecar both lack one. It takes precedence over the general creator

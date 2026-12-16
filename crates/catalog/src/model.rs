@@ -245,6 +245,17 @@ impl Meta {
     /// maker said again ("NIKON CORPORATION NIKON Z 8" is Nikon Z 8). [`Meta::make`] says which words of `camera` are
     /// the maker's; for a photo added before it was kept, the first word is.
     pub fn camera_name(&self) -> Option<String> {
+        let (maker, model) = self.camera_words();
+        let words: Vec<String> = maker.iter().map(|w| maker_word(w)).chain(model.into_iter().map(str::to_string)).collect();
+        (!words.is_empty()).then(|| words.join(" "))
+    }
+
+    /// The model portion of [`Meta::camera_name`], without a repeated maker.
+    pub fn camera_model_name(&self) -> String {
+        self.camera_words().1.join(" ")
+    }
+
+    fn camera_words(&self) -> (Vec<&str>, Vec<&str>) {
         let (camera, make) = (self.camera.trim(), self.make.trim());
         let after_make = camera.strip_prefix(make).filter(|rest| !make.is_empty() && (rest.is_empty() || rest.starts_with(char::is_whitespace)));
         let (maker, model) = match after_make {
@@ -276,8 +287,7 @@ impl Meta {
             let drop = if run.iter().any(|w| legal_form(w)) { run.len() } else { run.iter().take_while(|w| said.contains(&word_key(w))).count() };
             model.get(drop..).unwrap_or_default().to_vec()
         };
-        let words: Vec<String> = maker.iter().map(|w| maker_word(w)).chain(model.into_iter().map(str::to_string)).collect();
-        (!words.is_empty()).then(|| words.join(" "))
+        (maker, model)
     }
 }
 
