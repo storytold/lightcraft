@@ -92,6 +92,14 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         ] {
             meta_field(app, ui, label, key, value, lines, mixed.contains(&key), &targets);
         }
+        // what was shot on a film photo (the camera card above names the scanner or the camera that copied it)
+        let small_label = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).size(11.5).color(t.text_dim));
+        small_label(ui, "Film");
+        for (label, key, value) in
+            [("Film stock", "filmStock", &m.film_stock), ("Film camera", "filmCamera", &m.film_camera), ("Film lens", "filmLens", &m.film_lens)]
+        {
+            meta_field(app, ui, label, key, value, 1, mixed.contains(&key), &targets);
+        }
         // file: name (rename), path (reveal), capture time (edit)
         let small = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).size(11.5).color(t.text_dim));
         small(ui, "File Name");
@@ -373,7 +381,7 @@ impl FieldEdit {
 }
 
 /// The Info panel's text fields, by their `photo.setMeta` key.
-const META_TEXT_KEYS: [&str; 12] = [
+const META_TEXT_KEYS: [&str; 15] = [
     "title",
     "caption",
     "altText",
@@ -382,6 +390,9 @@ const META_TEXT_KEYS: [&str; 12] = [
     "usageTerms",
     "copyrightUrl",
     "creator",
+    "filmStock",
+    "filmCamera",
+    "filmLens",
     "location",
     "city",
     "state",
@@ -399,6 +410,9 @@ fn meta_text<'a>(m: &'a lightcraft_catalog::Meta, key: &str) -> Option<&'a str> 
         "usageTerms" => &m.usage_terms,
         "copyrightUrl" => &m.copyright_url,
         "creator" => &m.creator,
+        "filmStock" => &m.film_stock,
+        "filmCamera" => &m.film_camera,
+        "filmLens" => &m.film_lens,
         "location" => &m.location,
         "city" => &m.city,
         "state" => &m.state,
