@@ -385,6 +385,13 @@ impl LightcraftApp {
             params
         };
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        self.after_command(id, &params, &r);
+        r
+    }
+
+    /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
+    /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
+    fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -465,7 +472,7 @@ impl LightcraftApp {
             let now = self.tick_now();
             self.ui.toast = Some((text, now + TOAST_SECONDS, label));
         }
-        match &r {
+        match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
@@ -489,7 +496,6 @@ impl LightcraftApp {
             }
             Ok(_) => {}
         }
-        r
     }
 
     /// The remembered ratio belongs to the tool until the user starts editing the crop.
