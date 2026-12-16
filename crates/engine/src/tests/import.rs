@@ -6577,3 +6577,26 @@ fn a_converting_import_keeps_no_pixels_for_its_auto_white_balance() {
     }
     let _ = std::fs::remove_dir_all(src);
 }
+
+/// A camera profile deleted between the worker's read and the commit: the scan was measured with it, so the photo is
+/// unmeasured and reported.
+#[test]
+fn a_measurement_made_with_a_deleted_camera_profile_is_not_stored() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("negative-import-profile-deleted");
+    write_scan_png(&src.join("one.png"), 40, 200, 140);
+    let mut s = Session::new().with_fs();
+    let id = "dcp:test-profile";
+    let profile = lightcraft_raw::dcp::DcpProfile { name: "Test".into(), camera_model: "Test Camera".into(), color: Default::default() };
+    s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile: std::sync::Arc::new(profile), fingerprint: 1 });
+    let preset = converting_preset("user.2.convert-profile", json!({"profile": {"id": id}}));
+    let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset), ..Default::default() }).unwrap();
+    let prepared = job.prepare(&[src.join("one.png").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    s.media.camera_profiles.remove(id);
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let p = photo_named(&s, "one.png");
+    assert!(p.develop.negative.enabled && p.develop.negative.measured.is_none());
+    assert_eq!(report.not_measured.len(), 1, "{:?}", report.not_measured);
+    assert_eq!(report.imported, [p.id.0]);
+    let _ = std::fs::remove_dir_all(src);
+}

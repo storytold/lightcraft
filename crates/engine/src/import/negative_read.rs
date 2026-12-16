@@ -44,10 +44,18 @@ impl ScanInputs {
     }
 }
 
+/// The camera profile the session decodes with for the scan inputs `inputs`, as [`ScanRead::decoded_with`] has it.
+fn decoded_with(s: &crate::Session, inputs: &ScanInputs) -> Option<String> {
+    inputs.profile.as_deref().and_then(|id| s.media.camera_profile_named(id)).map(|(id, _)| id)
+}
+
 /// A file's measurement, with the inputs it was made with, or why the scan has none.
 #[derive(Debug)]
 pub(super) struct ScanRead {
     inputs: ScanInputs,
+    /// The imported camera profile the scan was decoded with, as the worker's snapshot gave it (its id with the
+    /// fingerprint of its file); `None`: the scan was decoded without one.
+    decoded_with: Option<String>,
     found: Result<NegativeMeasurement, String>,
 }
 
@@ -61,13 +69,14 @@ fn needs_measuring(d: &DevelopSettings) -> bool {
 
 /// Store the measurement `read` made in the settings of the new photo `p` that convert a negative without one and have the
 /// inputs it was made with: its settings, its import look and its History steps (an Auto white balance is then worked
-/// out on the positive). `Some(reason)`: the settings convert the photo, and it has no measurement.
-pub(super) fn store(read: Option<ScanRead>, p: &mut Photo) -> Option<String> {
+/// out on the positive). `Some(reason)`: the settings convert the photo, and it has no measurement. A measurement made
+/// with a camera profile that the session no longer has (or has replaced) was made for other settings.
+pub(super) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -> Option<String> {
     if p.is_video() || !needs_measuring(&p.develop) {
         return None;
     }
     let read = match read {
-        Some(read) if read.inputs == ScanInputs::of(&p.develop) => read,
+        Some(read) if read.inputs == ScanInputs::of(&p.develop) && read.decoded_with == decoded_with(s, &read.inputs) => read,
         Some(_) => return Some(CHANGED.into()),
         None => return Some("the scan was not read".into()),
     };
@@ -225,10 +234,10 @@ impl ScanReader {
                     if cancel.load(Relaxed) {
                         return None;
                     }
-                    let scan = a.scan.as_ref().map(|(from, _)| {
+                    let scan = a.scan.as_ref().map(|(from, decoded_with)| {
                         let found =
                             from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, &a.d, "library.import").map_err(|u| u.why));
-                        ScanRead { inputs: ScanInputs::of(&a.d), found }
+                        ScanRead { inputs: ScanInputs::of(&a.d), decoded_with: decoded_with.clone(), found }
                     });
                     let auto_read = a.auto.as_ref().and_then(|from| match from.load_source() {
                         Ok(src) => {

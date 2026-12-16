@@ -448,7 +448,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 report.imported.push(id.0);
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
                 // (before the Auto white balance: it is worked out on the positive, which the measurement shapes)
-                if let Some(reason) = super::negative_read::store(scan, &mut p) {
+                if let Some(reason) = super::negative_read::store(s, scan, &mut p) {
                     report.not_measured.push(NotMeasured { id: id.0, reason });
                 }
                 preset_auto.work_out(s, &mut p, auto_read.as_ref());
