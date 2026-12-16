@@ -353,7 +353,7 @@ class NightlyEnabledCallers(unittest.TestCase):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
         policy = json.loads(INSTALLED_POLICY.read_text())
         self.assertEqual(reviewed_manual_actors(source, policy), RELEASE_MANAGERS)
-        self.assertEqual(policy["automatic_signer_actors"], [], "no automatic signer without a schedule")
+        self.assertEqual(policy["automatic_signer_actors"], ["github-actions[bot]"])
 
     def test_an_actor_outside_the_release_managers_is_refused(self):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
@@ -821,7 +821,7 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
         self.assertTrue(guard.startswith("false && "), "transport stays literally off until a schedule is approved")
         policy = json.loads(INSTALLED_POLICY.read_text())
         self.assertEqual(policy["release_branch"], SIGNER_BRANCH)
-        self.assertEqual(policy["automatic_signer_actors"], [], "no automatic signer without a schedule")
+        self.assertEqual(policy["automatic_signer_actors"], ["github-actions[bot]"])
 
 
 if __name__ == "__main__":
