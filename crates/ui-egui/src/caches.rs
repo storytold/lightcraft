@@ -277,7 +277,8 @@ impl Caches {
             _ => {
                 let distinct = |mut v: Vec<String>| {
                     v.retain(|s| !s.trim().is_empty());
-                    v.sort_by_key(|s| s.to_lowercase());
+                    // by lowercase, then exact spelling: case variants stay together and exact duplicates are adjacent for dedup
+                    v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
                     v.dedup();
                     v
                 };
