@@ -3,9 +3,9 @@
 //! Embedding a face costs a model run (tens to hundreds of milliseconds), so each region is embedded once and
 //! remembered, keyed by its photo and its box. The cache file (`face-embeddings-<model id>.bin` in the library folder,
 //! one per model id, so switching back to an earlier model does not start over) belongs to one `<model id>@<sha256>`
-//! tag. When an existing file carries a different tag (for instance a changed model hash or older format), it is moved
+//! tag. When an existing file of this format carries a different tag (for instance a changed model hash), it is moved
 //! aside to `face-embeddings-<model id>.<hash>[.n].bin` rather than overwritten. Nothing reads or prunes those
-//! archives yet (each file can be up to 1 GiB). Embeddings are kept out of the catalog on purpose: they are large,
+//! archives yet (each is about the size of the cache it was, which can grow beyond 1 GiB). Embeddings are kept out of the catalog on purpose: they are large,
 //! rebuildable, and not comparable between models.
 //!
 //! Each face also keeps the box to cut its picture from (its "view"): the detector's box when the detector found the same
@@ -142,30 +142,44 @@ impl Index {
             // a cache written for another model (or another hash of this one) is moved aside, not
             // overwritten, so switching never destroys the embeddings already made. The header is read
             // bounded (not the whole file) and a failed rename is logged, not swallowed.
-            if let Some(old) = Self::read_cache_tag(&p).filter(|old| old.as_slice() != tag.as_bytes()) {
-                let aside = Self::archive_path_for(&p, &old);
-                match std::fs::rename(&p, &aside) {
-                    Ok(()) => log::info!("moved aside a faces cache written for another model: {}", aside.display()),
-                    Err(e) => {
-                        // the original still holds the old model's embeddings; do not let a later
-                        // save overwrite them. Keep the path so a retry can move it once the directory
-                        // is writable again, and report the failure instead of dropping records.
-                        log::warn!("could not move aside a mismatched faces cache {}; keeping it in place: {e}", p.display());
-                        self.archival_blocked = true;
+            match Self::read_cache_tag(&p) {
+                Ok(Some(old)) if old.as_slice() != tag.as_bytes() => {
+                    let aside = Self::archive_path_for(&p, &old);
+                    match std::fs::rename(&p, &aside) {
+                        Ok(()) => log::info!("moved aside a faces cache written for another model: {}", aside.display()),
+                        Err(e) => {
+                            // the original still holds the old model's embeddings; do not let a later
+                            // save overwrite them. Keep the path so a retry can move it once the directory
+                            // is writable again, and report the failure instead of dropping records.
+                            log::warn!("could not move aside a mismatched faces cache {}; keeping it in place: {e}", p.display());
+                            self.archival_blocked = true;
+                        }
                     }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // the header could not be read, so it is not known whether the file holds another
+                    // model's embeddings: do not let a save overwrite it until a retry can tell
+                    log::warn!("could not read the header of the faces cache {}; keeping it in place: {e}", p.display());
+                    self.archival_blocked = true;
                 }
             }
             self.load(&p);
         }
     }
 
-    /// Read just the cache header (bounded, not the whole file) and return its model tag.
-    fn read_cache_tag(path: &Path) -> Option<Vec<u8>> {
+    /// Read just the cache header (bounded, not the whole file) and return its model tag: `None` when there is no
+    /// file or it is not a cache of this format, an error when it could not be read.
+    fn read_cache_tag(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
         use std::io::Read;
-        let mut f = std::fs::File::open(path).ok()?;
-        let mut buf = [0u8; 512];
-        let n = f.read(&mut buf).ok()?;
-        Self::cache_tag(&buf[..n])
+        let f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut buf = Vec::with_capacity(512);
+        f.take(512).read_to_end(&mut buf)?;
+        Ok(Self::cache_tag(&buf))
     }
 
     /// A fixed 64-bit FNV-1a hash of a model tag, used to name a cache moved aside.
@@ -199,10 +213,24 @@ impl Index {
         let Some(p) = self.path.clone() else {
             return Ok(());
         };
-        let old = Self::read_cache_tag(&p).unwrap_or_else(|| self.tag.as_bytes().to_vec());
+        let old = match Self::read_cache_tag(&p)? {
+            Some(old) if old.as_slice() != self.tag.as_bytes() => old,
+            // no file, or not a cache of this format: nothing to move aside
+            None => {
+                self.archival_blocked = false;
+                return Ok(());
+            }
+            // the file belongs to this model after all (it could not be read at the switch): use it
+            Some(_) => {
+                self.archival_blocked = false;
+                self.load(&p);
+                return Ok(());
+            }
+        };
         let aside = Self::archive_path_for(&p, &old);
         match std::fs::rename(&p, &aside) {
             Ok(()) => {
+                log::info!("moved aside a faces cache written for another model: {}", aside.display());
                 self.archival_blocked = false;
                 Ok(())
             }
@@ -711,6 +739,15 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // root ignores directory permission bits: then nothing blocks the rename, so the test cannot run
+            let probe = dir.join("probe");
+            if std::fs::File::create(&probe).is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                lightcraft_testkit::skip!(System, "running as root: a read-only folder can still be written");
+                return;
+            }
         }
 
         a.reset("m@v2", 3, Some(emb.clone()));

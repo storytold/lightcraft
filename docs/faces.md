@@ -258,7 +258,7 @@ suggest names for the ones you have not:
 - Everything stays on your computer. The embeddings (one short list of numbers per face) are cached in the library folder in
   `face-embeddings-<model id>.bin`, one file per model, so switching models back and forth does not start over; if a
   file's `<model id>@<sha256>` tag changes, the old cache is moved aside to `face-embeddings-<model id>.<hash>[.n].bin`
-  rather than overwritten (nothing reads or prunes those archives yet; each can be up to 1 GiB). They are not part of
+  rather than overwritten (nothing reads or prunes those archives yet; each is about the size of the cache it was, which can grow beyond 1 GiB). They are not part of
   the catalog and not written to XMP.
 
 ### The background scan
