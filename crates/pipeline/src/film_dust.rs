@@ -825,6 +825,10 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], th: &Thresholds) -> Result<Finding, R
         // a wide defect may have a wide edge, in proportion: a Gaussian blob's rise is 0.7 of its width
         // (a speck on a smooth surround is not mistaken for scene structure: its edge may be soft)
         let smooth = e.activity <= (0.4 * e.depth).max(8.0 * sf);
+        // (a speck inside busy structure is a highlight or a detail of the scene)
+        if e.activity > 1.0 * e.depth.max(8.0 * sf) {
+            return Err(Reject::Edge);
+        }
         if !smooth && rise > th.rise.max(0.8 * r0) {
             return Err(Reject::Soft);
         }
