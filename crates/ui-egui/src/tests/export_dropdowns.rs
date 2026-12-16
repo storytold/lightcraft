@@ -189,6 +189,19 @@ fn an_export_of_originals_keeps_the_choice_for_rendered_files() {
     assert_eq!((opts(&h).format, opts(&h).metadata), (F::Original, M::All), "the last export");
     choose(&mut h, "dropdown", "exportFormat", "jpeg");
     assert_eq!(opts(&h).metadata, M::Copyright, "not what the originals went out with");
+
+    // the choice for the kind that isn't exported was changed in the same dialog
+    choose(&mut h, "dropdown", "exportFormat", "original");
+    choose(&mut h, "dropdown", "exportMetadata", "none");
+    choose(&mut h, "dropdown", "exportFormat", "jpeg");
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.export.is_none()), "the export finishes");
+    run(&mut h, "dialog.export", json!({}));
+    h.settle(T);
+    assert_eq!((opts(&h).format, opts(&h).metadata), (F::Jpeg, M::Copyright), "the last export");
+    choose(&mut h, "dropdown", "exportFormat", "original");
+    assert_eq!(opts(&h).metadata, M::None, "chosen before the JPEG went out");
     h.app.ui.dialog = None;
 }
 

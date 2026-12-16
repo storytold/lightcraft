@@ -244,7 +244,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::Print => app.run("app.print", json!({})),
         Dialog::CopySettings { groups } => app.run("develop.copy", json!({"groups": groups})),
         Dialog::PasteSettings { groups } => app.run("develop.paste", json!({"groups": groups})),
-        Dialog::Export { opts, full_size, resize, limit_kb, dir, photos, .. } => {
+        Dialog::Export { opts, full_size, resize, limit_kb, other_metadata, dir, photos, .. } => {
             let mut p = export_dialog_params(opts, *full_size, resize, *limit_kb);
             if let Some((library, photos)) = photos {
                 if *library != app.session.library_generation() {
@@ -254,7 +254,11 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             p["dir"] = json!(dir);
             p["background"] = json!(true);
-            app.run("app.export", p)
+            let r = app.run("app.export", p)?;
+            if let Some(other) = other_metadata {
+                crate::control::remember_other_metadata(app, *other);
+            }
+            Ok(r)
         }
         Dialog::Merge { opts } => crate::merge::start_final(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
