@@ -55,6 +55,7 @@ pub struct Skipped {
     pub glow: usize,
     pub soft: usize,
     pub parallel: usize,
+    pub line: usize,
 }
 
 /// What [`detect`] found.
@@ -114,6 +115,8 @@ const MAX_CANDIDATE: usize = 20_000;
 /// log of the transmittance ratio) and the widest edge (20 to 80 % rise, in pixels) of a defect.
 /// Fitted on development frames of a 6400 dpi roll (`docs/film-defects.md`).
 struct Thresholds {
+    /// The scan's long axis is vertical (film scratches run along the strip: the long side of a frame).
+    vertical: bool,
     /// Resolution relative to the reference.
     k: f32,
     z_hi: f32,
@@ -126,7 +129,7 @@ fn thresholds(sensitivity: f32, px_per_mm: f32) -> Thresholds {
     let k = if px_per_mm.is_finite() { (px_per_mm / REFERENCE_PX_PER_MM).clamp(0.05, 8.0) } else { 1.0 };
     let s = if sensitivity.is_finite() { sensitivity.clamp(0.0, 100.0) } else { 50.0 };
     let z_hi = 10.5 - 0.05 * s;
-    Thresholds { k, z_hi, z_lo: 0.55 * z_hi, depth: 0.12 - 0.0008 * s, rise: ((4.0 + 0.04 * s) * k).max(1.2) }
+    Thresholds { vertical: false, k, z_hi, z_lo: 0.55 * z_hi, depth: 0.12 - 0.0008 * s, rise: ((4.0 + 0.04 * s) * k).max(1.2) }
 }
 
 /// The log planes of a scan, read from the source on demand.
@@ -427,6 +430,7 @@ enum Reject {
     Colored,
     Glow,
     Soft,
+    Line,
 }
 
 /// Depth and asymmetry of a stroke or speck against its flanks, for the combined plane and each channel.
@@ -497,14 +501,17 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32, k: f32) -> Opti
         if i % 5 == 0 {
             // the scene around this point of the stroke: spread of a ring well outside the flanks
             let reach = (4.0 * d).max(30.0 * k);
-            let mut ring: Vec<f32> = (0..8)
-                .map(|j| {
-                    let a = j as f32 / 8.0 * std::f32::consts::TAU;
+            // (to the sides only: along the stroke the ring would read the stroke itself)
+            let base = ty.atan2(tx);
+            let mut ring: Vec<f32> = [50.0f32, 90.0, 130.0, -50.0, -90.0, -130.0]
+                .iter()
+                .map(|deg| {
+                    let a = base + deg.to_radians();
                     scan.l(p.0 + a.cos() * reach, p.1 + a.sin() * reach)
                 })
                 .collect();
             ring.sort_by(|a, b| a.total_cmp(b));
-            act.push(ring[6] - ring[1]);
+            act.push(ring[5] - ring[0]);
         }
         glow.push(0.5 * (scan.comb(fl2) + scan.comb(fr2)) - 0.5 * (lm + rm));
         for j in 0..3 {
@@ -786,7 +793,7 @@ fn darkest_near(scan: &Scan<'_>, c: (f32, f32), reach: f32) -> (f32, f32) {
     best.1
 }
 
-fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result<Finding, Reject> {
+fn analyze(scan: &Scan<'_>, comp: &[Cand], th: &Thresholds) -> Result<Finding, Reject> {
     let (z_hi, d_min, k) = (th.z_hi, th.depth, th.k);
     let n = comp.len();
     let zmax = comp.iter().map(|c| c.z).fold(0.0, f32::max);
@@ -849,7 +856,15 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result
         return Err(Reject::Shape);
     }
     let straight = chord / len.max(1e-3);
-    let scratch = straight >= 0.97 && len >= 0.02 * long;
+    let scratch = straight >= 0.97 && len >= 0.7 * REFERENCE_PX_PER_MM * k;
+    // a long straight line that does not run along the strip is a wire, a rail or an edge of the scene
+    if scratch && len >= 2.0 * REFERENCE_PX_PER_MM * k {
+        let (dx, dy) = ((path[0].0 - path[path.len() - 1].0).abs(), (path[0].1 - path[path.len() - 1].1).abs());
+        let along = if th.vertical { dy } else { dx };
+        if along < chord * 6f32.to_radians().cos() {
+            return Err(Reject::Line);
+        }
+    }
     if !scratch && len > 8.0 * REFERENCE_PX_PER_MM * k {
         return Err(Reject::Shape);
     }
@@ -915,6 +930,7 @@ pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn
     }
     let scan = Scan::measure(src);
     let th = thresholds(opts.sensitivity, opts.px_per_mm);
+    let th = Thresholds { vertical: h > w, ..th };
     let sigma_set = sigmas(th.k);
     let z_lo = th.z_lo;
     let clampi = |v: f64, hi: usize| if v.is_finite() { v.round().clamp(0.0, hi as f64) as usize } else { 0 };
@@ -983,8 +999,7 @@ pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn
             ok
         })
         .collect();
-    let long = w.max(h) as f32;
-    let results: Vec<Result<Finding, Reject>> = comps.par_iter().map(|c| analyze(&scan, c, long, &th)).collect();
+    let results: Vec<Result<Finding, Reject>> = comps.par_iter().map(|c| analyze(&scan, c, &th)).collect();
     let mut findings = Vec::new();
     for r in results {
         match r {
@@ -995,6 +1010,7 @@ pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn
             Err(Reject::Colored) => skipped.colored += 1,
             Err(Reject::Glow) => skipped.glow += 1,
             Err(Reject::Soft) => skipped.soft += 1,
+            Err(Reject::Line) => skipped.line += 1,
         }
     }
     findings.sort_by(|a, b| b.strength.total_cmp(&a.strength));
@@ -1539,5 +1555,38 @@ mod tests {
                 "{name}: the hair: {found:?}"
             );
         }
+    }
+
+    /// A long straight line that does not run along the strip (the long side) is a wire or an edge of
+    /// the scene and is left alone, while one along it is a scratch.
+    #[test]
+    fn only_long_lines_along_the_strip_are_scratches() {
+        let (w, h) = (720usize, 260usize);
+        let rng = std::cell::RefCell::new(Rng(33));
+        let mut img = Rgb32f::from_fn(w, h, |_, y| {
+            let base = 0.30 + 0.25 * (y as f32 / h as f32);
+            let mut r = rng.borrow_mut();
+            [base * (0.03 * r.normal()).exp(), 0.8 * base * (0.03 * r.normal()).exp(), 0.55 * base * (0.03 * r.normal()).exp()]
+        });
+        for (path, depth) in [(vec![(40.0f32, 40.0f32), (680.0, 40.0)], 0.5f32), (vec![(40.0, 120.0), (640.0, 250.0)], 0.5)] {
+            for y in 0..h {
+                for x in 0..w {
+                    let c = (1.5 + 0.5 - dist_to(&path, x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
+                    for v in img.data[y * w + x].iter_mut() {
+                        *v *= (-depth * c).exp();
+                    }
+                }
+            }
+        }
+        let found = run(&img, 50.0);
+        assert!(found.findings.iter().any(|f| f.kind == Kind::Scratch && f.points[0].1 < 60.0), "along the strip: {found:?}");
+        let across: Vec<_> = found
+            .findings
+            .iter()
+            .filter(|f| f.kind != Kind::Speck && f.points.iter().any(|p| p.1 > 100.0))
+            .map(|f| (f.kind, f.points[0], f.points.len()))
+            .collect();
+        assert!(across.is_empty(), "across it: {across:?}");
+        assert!(found.skipped.line >= 1, "{found:?}");
     }
 }
