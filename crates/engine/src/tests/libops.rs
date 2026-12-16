@@ -661,6 +661,34 @@ fn capture_time_raw_metadata_session(raw: Option<&str>) -> Session {
 }
 
 #[test]
+fn capture_time_repairs_a_single_impossible_date() {
+    let raw = "2026-02-30T12:00:00";
+    let replacement = "2026-02-28T12:00:00";
+    for mut params in [json!({}), json!({"ids":[1]})] {
+        let mut s = capture_time_raw_metadata_session(Some(raw));
+        if params.get("ids").is_some() {
+            s.selection = Default::default();
+        }
+        params["time"] = json!(replacement);
+        let result = s.execute("photo.setCaptureTime", &params).unwrap();
+        assert_eq!(result["captured"], json!([replacement]));
+        assert_eq!(result["unreadable"], 0);
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(raw));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+    }
+}
+
+#[test]
+fn capture_time_keeps_the_fraction_and_zone_of_a_readable_single_photo() {
+    let mut s = capture_time_raw_metadata_session(Some("2026-02-28T12:00:00.25+02:00"));
+    s.execute("photo.setCaptureTime", &json!({"time":"2026-03-01T10:15:00"})).unwrap();
+    assert_eq!(captured(&s, 1).as_deref(), Some("2026-03-01T10:15:00.25+02:00"));
+}
+
+#[test]
 fn capture_time_invalid_calendar_anchor_keeps_other_targets_and_redo() {
     use lightcraft_catalog::{Op, Photo, PhotoId, Source};
     for raw in ["2026-02-30T12:00:00", "2026x03x01T12:00:00"] {

@@ -235,7 +235,8 @@ fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engin
     }
 }
 
-/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
+/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high,
+/// orientation?: "standard" | "redRight", space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
 /// turns the vectorscope on or off under the histogram (on, it comes to the front) and sets how it draws. With no
 /// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. `space` is the
 /// colour space the scopes measure in (the waveform and the pixel readout too: one setting shared by all). The
@@ -244,6 +245,11 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     const COMMAND: &str = "view.vectorscope";
     let mut set = app.ui.vectorscope;
     let mut changed = false;
+    if let Some(orientation) = p.get("orientation").filter(|v| !v.is_null()) {
+        set.orientation =
+            serde_json::from_value(orientation.clone()).map_err(|_| format!("{COMMAND}: `orientation` must be standard or redRight"))?;
+        changed = true;
+    }
     for (key, field) in [
         ("skinTones", &mut set.skin_tones),
         ("rings", &mut set.rings),
@@ -1246,6 +1252,16 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
+        "view.maskEffects" => bool_param(id, p, "show").and_then(|show| {
+            let photo = app.mask_preview_photo().ok_or("view.maskEffects needs a photo with masks in the Masking panel")?;
+            let hidden = app.mask_effects_hidden();
+            let show = show.unwrap_or(hidden);
+            if show == hidden {
+                app.ui.masks_hidden = (!show).then(|| (photo.id, photo.develop.clone()));
+                app.toast(ctx, crate::i18n::tr(if show { "Mask adjustments shown" } else { "Mask adjustments hidden for preview" }));
+            }
+            Ok(json!({"show": show}))
+        }),
         "view.maskOverlay" => {
             // O shows or hides what is on screen now: an overlay that showed by itself (a mask
             // without settings yet) is hidden for that mask

@@ -1607,11 +1607,14 @@ pub fn specs() -> Vec<CommandSpec> {
             // `id` names the preset here: the photos are `ids`, else the selection
             let ids = s.targets(&json!({"ids": p.get("ids")}))?;
             let mut ops = Vec::new();
+            let (mut kept, mut masks_skipped) = (0usize, 0usize);
             for id in ids {
                 let Some(before) = s.develop_of(id) else { continue };
                 // the same composition, white balance preparation and final scale as previews and import
                 // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
-                let Some(mut next) = s.preset_composed(id, &preset, amount) else { continue };
+                let Some((mut next, fallbacks)) = s.preset_composed_reporting(id, &preset, amount) else { continue };
+                kept += usize::from(fallbacks.merge_failed);
+                masks_skipped += fallbacks.masks_skipped;
                 // (a preset that names only the balance choice measures the scan again)
                 // (a photo whose scan can't be measured keeps its own settings, as its preview shows, and doesn't stop the others)
                 if let Err(e) = super::negative::measure_for_preset_choice(s, id, &before, &mut next, &preset.settings, "preset.apply") {
@@ -1620,6 +1623,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let keep = crate::LensBlurKeep::of_partial(&preset.settings);
                 ops.extend(s.develop_op_with_lens_blur(id, next, &format!("Preset: {}", preset.name), keep));
+            }
+            // Reported here, once per apply, never by the previews (the panel composes every visible
+            // row on every frame): fixed categories and counts only, no preset values, names or paths.
+            if kept > 0 {
+                log::debug!("preset.apply: settings did not merge; {kept} photo(s) kept their current settings");
+            }
+            if masks_skipped > 0 {
+                log::debug!("preset.apply: {masks_skipped} preset mask(s) did not parse and were skipped");
             }
             s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
             ok()
