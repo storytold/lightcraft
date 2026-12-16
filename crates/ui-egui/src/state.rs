@@ -192,6 +192,8 @@ pub enum WaveformChannels {
     Luma,
     /// The red, green and blue values, drawn together on one plot.
     Rgb,
+    /// The red, green and blue values side by side, each on a third of the plot's width.
+    Parade,
     Red,
     Green,
     Blue,
