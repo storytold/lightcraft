@@ -72,6 +72,30 @@ fn selected_area_drag_remeasures_the_same_frame_for_both_scopes_and_resets() {
     assert!(h.app.ui.scope_region.area.is_none());
 }
 
+/// Whole Photo is drawn only while an area is set, so activating it hands the focus to Select Area….
+#[test]
+fn whole_photo_hands_its_focus_to_select_area() {
+    let mut h = edit_panel();
+    let ask = |h: &mut Headless, method, params| {
+        let reply = h.request(method, params, T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(SETTLE);
+    };
+    ask(&mut h, "engine.execute", json!({"command":"view.vectorscope","params":{"show":true}}));
+    ask(&mut h, "engine.execute", json!({"command":"view.vectorscope","params":{"area":[0.25,0.25,0.75,0.75]}}));
+    assert!(h.app.ui.scope_region.area.is_some());
+    h.view.ctx.enable_accesskit();
+    h.step();
+    ask(&mut h, "ui.clickWidget", json!({"id":"button:scopeWhole"}));
+    assert!(h.app.ui.scope_region.area.is_none());
+    for _ in 0..5 {
+        h.step();
+    }
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let focused = tree.nodes.iter().find(|(id, _)| *id == tree.focus).map(|(_, n)| n.label());
+    assert_eq!(focused, Some(Some("Select Area…")), "the focus is on Select Area…");
+}
+
 /// While a selection is dragged each frame has a new area, and the measurement of an older one is still drawn
 /// rather than a wait; once the pointer stops, the plot is of the final area.
 #[test]

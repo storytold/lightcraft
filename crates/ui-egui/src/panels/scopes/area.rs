@@ -60,7 +60,7 @@ pub(super) fn controls(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, comman
         // Whole Photo leaves with its click: the focus goes to the button that selects an area again
         if region.area.is_some() && button(ui, "button:scopeWhole", "Whole Photo").0 {
             let _ = app.run(command, json!({"area":null, "selectArea":false}));
-            ui.memory_mut(|m| m.request_focus(select));
+            craft::ui::runtime::focus::request(ui.ctx(), craft::ui::runtime::focus::FocusTarget::Id(select));
         }
     });
     if let Some(area) = region.area {
