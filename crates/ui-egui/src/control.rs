@@ -490,6 +490,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_angle_from = app.ui.crop_angle_from;
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
+                    // the presets selected in the panel aren't settings: another setting changed leaves them selected
+                    u.preset_selection = app.ui.preset_selection.clone();
+                    u.preset_anchor = app.ui.preset_anchor.clone();
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;

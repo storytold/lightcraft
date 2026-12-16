@@ -340,6 +340,7 @@ impl LightcraftApp {
         if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {
             self.ui.tool.clear();
         }
+        self.forget_gone_presets();
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
@@ -359,6 +360,20 @@ impl LightcraftApp {
             state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
         ) {
             self.ui.person_from = None;
+        }
+    }
+
+    /// Presets gone from the list (deleted, a group with them) leave the preset selection and stop
+    /// being its anchor as soon as a command is done, whether or not the Presets panel is drawn: a
+    /// preset made later under the same id would otherwise come back selected, and a plain click
+    /// would end a selection nobody sees.
+    pub(crate) fn forget_gone_presets(&mut self) {
+        if !self.ui.preset_selection.is_empty() {
+            let exists: std::collections::HashSet<&str> = self.session.presets.iter().map(|p| p.id.as_str()).collect();
+            self.ui.preset_selection.retain(|id| exists.contains(id.as_str()));
+        }
+        if self.ui.preset_anchor.as_ref().is_some_and(|a| !self.session.presets.iter().any(|p| &p.id == a)) {
+            self.ui.preset_anchor = None;
         }
     }
 
