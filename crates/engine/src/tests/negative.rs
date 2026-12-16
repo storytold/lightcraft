@@ -1649,6 +1649,22 @@ fn crop_to_frame_crops_inside_the_frame_and_measures_again() {
     }
 }
 
+/// Crop to Frame measures the new crop with the border the photo keeps, as Measure Again does.
+#[test]
+fn crop_to_frame_measures_with_the_photos_border() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, Some(FRAME), 2.0);
+    s.execute("develop.negative", &json!({"border": 20})).unwrap();
+    s.execute("crop.toFilmFrame", &json!({})).unwrap();
+    let n = negative(&s);
+    assert_eq!(n.measure_border, 0.2, "the border stays the photo's");
+    let cropped = n.measured.expect("measured");
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    assert_eq!(negative(&s).measured, Some(cropped), "the same crop, measured again with the photo's border");
+    s.execute("develop.negative", &json!({"border": 8, "measure": true})).unwrap();
+    assert_ne!(negative(&s).measured, Some(cropped), "the border changes this measurement");
+}
+
 #[test]
 fn crop_to_frame_only_crops_when_the_conversion_is_off() {
     let mut s = Session::with_demo();
