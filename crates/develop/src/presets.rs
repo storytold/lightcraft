@@ -304,7 +304,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
 
 /// `settings` with the border its negative's measurement was made with: a measurement made at the default
 /// border leaves the border out of the JSON, and the photo's own border must not stay with another measurement.
-fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
+pub(crate) fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
     let needs = settings
         .get("negative")
         .and_then(Value::as_object)

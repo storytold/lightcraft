@@ -242,7 +242,8 @@ pub fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasu
 }
 
 /// The measurement of a roll: the frames' samples pooled into one ([`lightcraft_film::Pool`]), added one
-/// frame at a time so that only one scan is held.
+/// frame at a time, so the pool keeps their histogram and not the scans. The engine reads up to `read_batch()`
+/// scans at once and adds them in turn.
 pub struct RollMeasure {
     pool: lightcraft_film::Pool,
     options: lightcraft_film::MeasureOptions,

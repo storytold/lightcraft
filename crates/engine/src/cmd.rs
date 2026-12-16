@@ -37,7 +37,7 @@ mod masks;
 mod merge;
 pub mod metadata;
 pub mod missing;
-mod negative;
+pub mod negative;
 pub(crate) use negative::{SCAN, choice_needs_measuring, converts_alike, measure_read, remeasure_for_choice};
 mod organize;
 mod prefs;
@@ -73,8 +73,8 @@ pub struct CommandSpec {
     pub run: Run,
     /// Record in the journal (false for queries).
     pub journal: bool,
-    /// `enabled` judges the selection (menus, shortcuts); a call that names its photos (`ids` /
-    /// `id`, see [`names_photos`]) skips it, and the command validates those photos itself.
+    /// `enabled` judges the selection (menus, shortcuts); a call that names its photos (`ids`,
+    /// `id` or `photos`, see [`names_photos`]) skips it, and the command validates those photos itself.
     /// Off unless a command opts in (`CommandSpec { explicit_targets: true, ..cmd!(…) }`).
     pub explicit_targets: bool,
     /// The command itself makes no edit to the catalog, settings, files, or clipboard and does not

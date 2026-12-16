@@ -81,6 +81,27 @@ fn paste_ops(s: &mut Session, ids: &[PhotoId], partial: &Value, label: &str) -> 
     (ops, failed)
 }
 
+/// For a Convert Negative group the preset holds (`conversion`: the film, tone and sliders, `measurement`: the
+/// scan's levels) that `current` has no keys for, because the photo had nothing to state there (its conversion is off,
+/// or it has no measurement): the preset's own values, so a later update from a photo that has them can still bring
+/// them back.
+fn keep_own_negative(current: &mut Value, own_settings: &Value, conversion: bool, measurement: bool) {
+    let is_measurement = |k: &str| lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k);
+    let own = own_settings.get("negative").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (is_m, held) in [(false, conversion), (true, measurement)] {
+        let stated = current.get("negative").and_then(Value::as_object).is_some_and(|n| n.keys().any(|k| is_measurement(k) == is_m));
+        if !held || stated {
+            continue;
+        }
+        if let Some(o) = current.as_object_mut() {
+            let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
+            if let Some(n) = n.as_object_mut() {
+                n.extend(own.iter().filter(|(k, _)| is_measurement(k) == is_m).map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+    }
+}
+
 /// `{changed}` with the photos that could not be measured, when there are some.
 fn pasted(changed: usize, failed: &[(PhotoId, String)]) -> Value {
     let mut out = json!({"changed": changed});
@@ -1466,7 +1487,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} — from the photo that was active before this one",
+            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, notMeasured?: [{id, reason}]} (as develop.paste) — from the photo that was active before this one",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
@@ -1746,7 +1767,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?;
                 let pr = user_preset(s, p, c)?;
                 pr.settings = match groups {
-                    Some(g) => lightcraft_develop::preset_settings(&d, &g),
+                    Some(g) => {
+                        let mut current = lightcraft_develop::preset_settings(&d, &g);
+                        let g = lightcraft_develop::SettingsGroup::expanded(&g);
+                        let has = |x| g.contains(&x);
+                        keep_own_negative(
+                            &mut current,
+                            &pr.settings,
+                            has(lightcraft_develop::SettingsGroup::ConvertNegative),
+                            has(lightcraft_develop::SettingsGroup::NegativeMeasurement),
+                        );
+                        current
+                    }
                     // the same keys as before, with the current values
                     None => {
                         let mut current = d.to_json_for_merge();
@@ -1761,22 +1793,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         if let Some(n) = current.get_mut("negative").and_then(Value::as_object_mut) {
                             n.retain(|k, _| if is_measurement(k) { measurement } else { conversion });
                         }
-                        // a group the photo has nothing to state for (its conversion is off, or it has no measurement) keeps
-                        // the preset's own values, so a later update from a photo that has them can still bring them back
-                        let own = pr.settings.get("negative").and_then(Value::as_object).cloned().unwrap_or_default();
-                        for (is_m, held) in [(false, conversion), (true, measurement)] {
-                            let stated =
-                                current.get("negative").and_then(Value::as_object).is_some_and(|n| n.keys().any(|k| is_measurement(k) == is_m));
-                            if !held || stated {
-                                continue;
-                            }
-                            if let Some(o) = current.as_object_mut() {
-                                let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
-                                if let Some(n) = n.as_object_mut() {
-                                    n.extend(own.iter().filter(|(k, _)| is_measurement(k) == is_m).map(|(k, v)| (k.clone(), v.clone())));
-                                }
-                            }
-                        }
+                        keep_own_negative(&mut current, &pr.settings, conversion, measurement);
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }
                 };

@@ -1992,6 +1992,20 @@ fn a_roll_skips_a_frame_with_no_pixels_and_fails_when_none_contribute() {
     assert!(s.execute("develop.negativeRoll", &json!({"photos": [ids[2]]})).is_err());
 }
 
+/// The roll measures and writes the photos `ids` (or `id`) names, not the selection.
+#[test]
+fn a_roll_acts_on_the_photos_ids_names_and_not_on_the_selection() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0), roll_frame(-1.0), roll_frame(0.5)]);
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]], "active": ids[0]})).unwrap();
+    let r = s.execute("develop.negativeRoll", &json!({"ids": [ids[2], ids[3]]})).unwrap();
+    assert_eq!(r["measured"], json!([ids[2], ids[3]]), "{r}");
+    assert!(negative_of(&s, ids[2]).measured.is_some() && negative_of(&s, ids[3]).measured.is_some());
+    assert!(negative_of(&s, ids[0]).measured.is_none() && negative_of(&s, ids[1]).measured.is_none(), "the selection is left as it was");
+    let r = s.execute("develop.negativeRoll", &json!({"id": ids[0]})).unwrap();
+    assert_eq!(r["measured"], json!([ids[0]]), "{r}");
+    assert!(negative_of(&s, ids[1]).measured.is_none());
+}
+
 /// The positive of the roll's common gray patch in frame `id`, as its stored conversion renders it.
 fn patch_positive(s: &Session, id: u64) -> [f32; 3] {
     lightcraft_pipeline::negative::pixel_converter(&s.develop_of(crate::PhotoId(id)).unwrap())(patch())
@@ -2172,6 +2186,39 @@ fn a_preset_from_a_converted_unmeasured_photo_leaves_the_measurement_it_is_appli
     assert_eq!(measured(&s, ids[0]), own, "the measurement stays");
 }
 
+/// `develop.merge` of a measurement with no border pairs it with the default border, not the photo's own.
+#[test]
+fn merging_a_measurement_without_a_border_sets_the_border_it_was_made_with() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0)]);
+    s.execute("develop.negative", &json!({"photos": [ids[0]], "border": 20})).unwrap();
+    assert!(negative_of(&s, ids[0]).measure_border > lightcraft_develop::DEFAULT_MEASURE_BORDER);
+    let m = serde_json::to_value(measured(&s, ids[0])).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": m}}})).unwrap();
+    assert_eq!(negative_of(&s, ids[0]).measure_border, lightcraft_develop::DEFAULT_MEASURE_BORDER);
+}
+
+/// The groups an update names are kept from the preset too when the photo has nothing to state for them.
+#[test]
+fn updating_a_preset_with_groups_from_an_unconverted_photo_keeps_its_negative_values() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    s.execute("develop.negative", &json!({"photos": [ids[0]]})).unwrap();
+    let both = ["convertNegative", "negativeMeasurement"];
+    let id = s.execute("preset.create", &json!({"name": "Held", "groups": both})).unwrap()["id"].as_str().unwrap().to_string();
+    let held = s.presets.iter().find(|p| p.id == id).unwrap().settings["negative"].clone();
+    assert!(held["enabled"] == true && held["measured"].is_object(), "{held}");
+    // a photo whose conversion is off and that has no measurement
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    assert!(!negative_of(&s, ids[1]).enabled);
+    s.execute("preset.update", &json!({"id": id, "groups": both})).unwrap();
+    assert_eq!(s.presets.iter().find(|p| p.id == id).unwrap().settings["negative"], held);
+    // only the conversion group: the measurement is not one of the groups, so it is not kept
+    s.execute("preset.update", &json!({"id": id, "groups": ["convertNegative"]})).unwrap();
+    let n = s.presets.iter().find(|p| p.id == id).unwrap().settings["negative"].clone();
+    assert_eq!(n["enabled"], held["enabled"], "{n}");
+    assert!(n.get("measured").is_none(), "{n}");
+}
+
 /// Updating from a photo that states neither group (conversion off, no measurement) leaves the preset's own.
 #[test]
 fn updating_a_preset_from_an_unconverted_unmeasured_photo_keeps_what_it_holds() {
@@ -2192,4 +2239,40 @@ fn updating_a_preset_from_an_unconverted_unmeasured_photo_keeps_what_it_holds() 
         s.execute("preset.update", &json!({"id": p})).unwrap();
     }
     assert_eq!([held(&s, &conversion), held(&s, &measuring)], before);
+}
+
+/// The split commands write nothing when a frame's settings moved after the plan, nothing when stopped, and what the
+/// command writes when they did not.
+#[test]
+fn a_planned_roll_and_a_planned_conversion_apply_only_to_the_selection_they_read() {
+    use crate::cmd::negative::{ConvertPlan, RollPlan};
+    use std::sync::atomic::AtomicBool;
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0), roll_frame(-1.0)]);
+    let (never, stop) = (AtomicBool::new(false), AtomicBool::new(true));
+    // stopped: nothing to apply
+    assert!(RollPlan::new(&mut s, &json!({"photos": ids})).unwrap().run(&stop, &|_, _| {}).is_none());
+    assert!(ConvertPlan::new(&mut s, &json!({"photos": ids})).unwrap().run(&stop, &|_, _| {}).is_none());
+    // a frame edited after the plan: refused, and the other frames are left as they were
+    let run = RollPlan::new(&mut s, &json!({"photos": ids})).unwrap().run(&never, &|_, _| {}).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let edited = s.commits();
+    assert!(run.apply(&mut s).unwrap_err().to_string().contains("changed"));
+    assert_eq!(s.commits(), edited);
+    assert!(ids.iter().all(|id| negative_of(&s, *id).measured.is_none()));
+    let run = ConvertPlan::new(&mut s, &json!({"photos": ids})).unwrap().run(&never, &|_, _| {}).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 2.0})).unwrap();
+    let edited = s.commits();
+    assert!(run.apply(&mut s).is_err());
+    assert_eq!(s.commits(), edited);
+    assert!(ids.iter().all(|id| !negative_of(&s, *id).enabled));
+    // unchanged: one undo step, as the command
+    let (mut a, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0)]);
+    let steps = a.commits();
+    let progress = std::sync::Mutex::new(Vec::new());
+    let run = ConvertPlan::new(&mut a, &json!({"photos": ids})).unwrap().run(&never, &|d, t| progress.lock().unwrap().push((d, t))).unwrap();
+    run.apply(&mut a).unwrap();
+    assert_eq!(a.commits(), steps + 1);
+    assert_eq!(progress.lock().unwrap().last(), Some(&(2, 2)));
+    assert!(ids.iter().all(|id| negative_of(&a, *id).enabled && negative_of(&a, *id).measured.is_some()));
 }

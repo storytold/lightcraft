@@ -415,6 +415,12 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "develop.auto" {
         return Some(crate::auto_settings::command(app, p));
     }
+    if matches!(id, "develop.negative" | "develop.negativeRoll")
+        && let Some(r) = crate::negative_task::command(app, id, p)
+    {
+        // the frames are read in the background
+        return Some(r);
+    }
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
