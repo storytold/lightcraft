@@ -193,10 +193,10 @@ impl Detail {
         for size in 0..=6 {
             let scale = min + (1.0 - min) * f64::from(size) / 6.0;
             let (cw, ch) = (best.rect.width() * scale, best.rect.height() * scale);
-            for x in 0..=12 {
-                for y in 0..=12 {
-                    let left = (1.0 - cw) * f64::from(x) / 12.0;
-                    let top = (1.0 - ch) * f64::from(y) / 12.0;
+            let xs = origins(cw, required.map(|r| (r.x0, r.x1)));
+            let ys = origins(ch, required.map(|r| (r.y0, r.y1)));
+            for left in xs {
+                for &top in &ys {
                     let r = Rect::new(left, top, left + cw, top + ch);
                     if required.is_some_and(|b| r.x0 > b.x0 || r.y0 > b.y0 || r.x1 < b.x1 || r.y1 < b.y1)
                         || !(CropGeometry { rect: r, ..best }).is_within_image(w, h)
@@ -215,10 +215,57 @@ impl Detail {
     }
 }
 
+/// Keep the usual grid (including the centred crop when straightening). The
+/// interval that covers the subject can lie entirely between two samples.
+fn origins(size: f64, subject: Option<(f64, f64)>) -> Vec<f64> {
+    let room = 1.0 - size;
+    if room <= 0.0 {
+        return vec![0.0];
+    }
+    let mut positions = Vec::with_capacity(16);
+    positions.extend((0..=12).map(|i| room * f64::from(i) / 12.0));
+    if let Some((start, end)) = subject {
+        let lo = (end - size).max(0.0);
+        let hi = start.min(room);
+        // Straightening may leave just one end of the interval inside the photo.
+        positions.extend([lo, lo.midpoint(hi), hi]);
+    }
+    positions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn suggestions_fit_a_tight_subject_between_the_regular_samples() {
+        let landscape = Rect::new(0.12, 0.22, 0.78, 0.58);
+        let portrait = Rect::new(0.22, 0.12, 0.58, 0.78);
+        for (w, h, angle, keep, required) in [
+            (300.0, 200.0, 0.0, 0.55, landscape),
+            (200.0, 300.0, 0.0, 0.55, portrait),
+            // Centring the crop on this subject would spill outside the straightened photo.
+            (300.0, 200.0, -38.0, 0.2, Rect::new(0.24, 0.18, 0.59, 0.72)),
+        ] {
+            let best = crop_fit_angle(w, h, angle, Some(1.0));
+            let choices = Detail::default().rank(best, (w, h), keep, Some(required));
+            assert!(!choices.is_empty());
+            for rect in choices {
+                assert_eq!(rect.intersect(&required), required);
+                assert!((CropGeometry { rect, angle }).is_within_image(w, h));
+            }
+        }
+        // A face and a separate patch of detail can constrain opposite edges.
+        let best = crop_fit_angle(300.0, 200.0, 0.0, Some(1.0));
+        let face = Rect::new(0.12, 0.22, 0.24, 0.38);
+        let mut detail = Detail { compact: Some(Rect::new(0.68, 0.44, 0.78, 0.58)), ..Default::default() };
+        let choices = detail.rank(best, (300.0, 200.0), 0.55, Some(face));
+        assert!(!choices.is_empty());
+        assert!(choices.iter().all(|r| r.intersect(&landscape) == landscape));
+        detail.compact = Some(Rect::new(0.68, 0.44, 0.84, 0.58));
+        assert!(detail.rank(best, (300.0, 200.0), 0.55, Some(face)).is_empty());
+    }
 
     #[test]
     fn crop_suggestions_keep_an_off_centre_patch_at_the_requested_ratio() {
