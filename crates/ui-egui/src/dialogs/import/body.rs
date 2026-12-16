@@ -218,6 +218,9 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 d.checked.iter_mut().for_each(|c| *c = false);
             }
             if button(ui, "importAll", crate::i18n::tr("Check All"), false).clicked() {
+                if d.checked.len() < n {
+                    d.checked.resize(n, false);
+                }
                 for i in 0..n {
                     d.checked[i] = d.checked_by_default(i);
                 }

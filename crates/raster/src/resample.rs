@@ -42,7 +42,9 @@ impl Filter {
                 }
             }
             Filter::Lanczos3 => {
-                if x < 1e-6 {
+                if x == 1.0 || x == 2.0 {
+                    0.0
+                } else if x < 1e-6 {
                     1.0
                 } else if x < 3.0 {
                     let px = std::f32::consts::PI * x;
@@ -133,18 +135,47 @@ pub fn resize<T: Pixel>(img: &Image<T>, w: usize, h: usize, filter: Filter) -> I
 fn horizontal<T: Pixel>(img: &Image<T>, w: usize, filter: Filter) -> Image<T> {
     let wx = weights(img.width, w, filter);
     let mut tmp = Image::<T>::new(w, img.height);
-    par_rows(&mut tmp.data, w, |y, row| {
-        let src = img.row(y);
-        for (x, o) in row.iter_mut().enumerate() {
-            let (lo, ws) = &wx[x];
-            let mut acc = T::zero();
-            for (k, wt) in ws.iter().enumerate() {
-                acc = acc.madd(src[lo + k], *wt);
-            }
-            *o = acc;
+    par_rows(&mut tmp.data, w, |y, row| horizontal_row(img.row(y), row, &wx));
+    tmp
+}
+
+fn horizontal_row<T: Pixel>(src: &[T], row: &mut [T], wx: &[(usize, Vec<f32>)]) {
+    for (o, (lo, ws)) in row.iter_mut().zip(wx) {
+        let mut acc = T::zero();
+        for (k, wt) in ws.iter().enumerate() {
+            acc = acc.madd(src[lo + k], *wt);
+        }
+        *o = acc;
+    }
+}
+
+/// Like the horizontal-first path of [`resize`], but ask for each source
+/// row as it is needed. A decoder can linearize a row at a time instead of
+/// allocating the full floating-point image just to make a small preview.
+pub fn downsample_rows<T: Pixel>(
+    source: (usize, usize),
+    target: (usize, usize),
+    filter: Filter,
+    fill: impl Fn(usize, &mut [T]) + Sync + Send,
+) -> Image<T> {
+    let (width, height) = source;
+    if width == 0 || height == 0 {
+        return Image::new(0, 0);
+    }
+    let w = target.0.clamp(1, width);
+    let h = target.1.clamp(1, height);
+    let wx = weights(width, w, filter);
+    let mut tmp = Image::<T>::new(w, height);
+    // Amortize the scratch allocation across a few rows per worker.
+    const ROWS: usize = 16;
+    par_rows(&mut tmp.data, w.saturating_mul(ROWS), |batch, rows| {
+        let mut src = vec![T::zero(); width];
+        for (i, row) in rows.chunks_mut(w).enumerate() {
+            fill(batch * ROWS + i, &mut src);
+            horizontal_row(&src, row, &wx);
         }
     });
-    tmp
+    vertical(&tmp, h, filter)
 }
 
 /// Each column resampled to `h` tall.
@@ -154,6 +185,7 @@ fn vertical<T: Pixel>(img: &Image<T>, h: usize, filter: Filter) -> Image<T> {
     let mut out = Image::<T>::new(w, h);
     par_rows(&mut out.data, w, |y, row| {
         let (lo, ws) = &wy[y];
+        row.fill(T::zero());
         for (k, wt) in ws.iter().enumerate() {
             let src = img.row(lo + k);
             for (o, s) in row.iter_mut().zip(src) {
@@ -166,10 +198,17 @@ fn vertical<T: Pixel>(img: &Image<T>, h: usize, filter: Filter) -> Image<T> {
 
 /// Fit within `max_w × max_h` preserving aspect (never upscales).
 pub fn fit<T: Pixel>(img: &Image<T>, max_w: usize, max_h: usize, filter: Filter) -> Image<T> {
-    let s = (max_w as f64 / img.width as f64).min(max_h as f64 / img.height as f64).min(1.0);
-    let w = ((img.width as f64 * s).round() as usize).max(1);
-    let h = ((img.height as f64 * s).round() as usize).max(1);
+    let (w, h) = fit_size(img.width, img.height, max_w, max_h);
     resize(img, w, h, filter)
+}
+
+/// Dimensions [`fit`] would produce, even when a decoder works at reduced
+/// resolution and rounds partial blocks up.
+pub fn fit_size(width: usize, height: usize, max_w: usize, max_h: usize) -> (usize, usize) {
+    let s = (max_w as f64 / width as f64).min(max_h as f64 / height as f64).min(1.0);
+    let w = ((width as f64 * s).round() as usize).max(1);
+    let h = ((height as f64 * s).round() as usize).max(1);
+    (w, h)
 }
 
 /// 2× box downsample (pyramid level).
@@ -202,6 +241,39 @@ mod tests {
         let out = resize(&strip, 4000, 8, Filter::Mitchell);
         assert_eq!((out.width, out.height), (4000, 8));
         assert!(out.data.iter().all(|p| (p[1] - 0.5).abs() < 1e-3), "a flat strip stays flat");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct OffsetPixel(f32);
+
+    impl Default for OffsetPixel {
+        fn default() -> Self {
+            Self(1.0)
+        }
+    }
+
+    impl Pixel for OffsetPixel {
+        fn zero() -> Self {
+            Self(0.0)
+        }
+        fn madd(self, o: Self, w: f32) -> Self {
+            Self(self.0 + o.0 * w)
+        }
+    }
+
+    #[test]
+    fn vertical_accumulator_uses_pixel_zero_not_default() {
+        let img = Image { width: 1, height: 2, data: vec![OffsetPixel(3.0), OffsetPixel(7.0)] };
+        let out = vertical(&img, 1, Filter::Box);
+        assert_eq!(out.data, vec![OffsetPixel(5.0)]);
+    }
+
+    #[test]
+    fn lanczos_is_zero_at_integer_distances_one_and_two() {
+        assert_eq!(Filter::Lanczos3.eval(1.0), 0.0);
+        assert_eq!(Filter::Lanczos3.eval(2.0), 0.0);
+        let weights = weights(5, 5, Filter::Lanczos3);
+        assert!(weights.iter().all(|(_, ws)| ws.iter().filter(|w| **w != 0.0).count() == 1));
     }
 
     #[test]

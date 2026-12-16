@@ -13,6 +13,10 @@ fn new_smart_rules_instance() -> u64 {
 }
 
 impl Dialog {
+    pub(crate) fn waits_for_path_copy(&self) -> bool {
+        matches!(self, Dialog::EmptyRecentlyDeleted { copy_result: Some(_), .. })
+    }
+
     /// A fresh Create Preset dialog.
     pub fn create_preset() -> Dialog {
         Dialog::CreatePreset { name: String::new(), group: "User Presets".into(), groups: default_preset_groups() }
@@ -69,6 +73,10 @@ pub enum Dialog {
         parent: Option<u64>,
         #[serde(default = "yes")]
         include_selected: bool,
+        /// Photos the new album takes instead of the selection (a map pin's, from Create Album…).
+        /// `None` when the dialog was not given a list, so the selection decides; `Some([])` is an empty album.
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
     },
     RenameAlbum {
         id: u64,
@@ -268,6 +276,9 @@ pub enum Dialog {
         preset_name: String,
         limit_kb: u32,
         dir: String,
+        /// Library and selected photos captured before checking a previous export folder.
+        #[serde(skip)]
+        photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>,
     },
     /// Photo Merge (HDR / Panorama / HDR Panorama) options; the preview lives in the app.
     Merge {
@@ -351,6 +362,22 @@ pub enum Dialog {
     ConfirmDelete {
         count: usize,
     },
+    /// Confirm Empty Recently Deleted: the photos leave the library, their files stay on disk.
+    EmptyRecentlyDeleted {
+        /// What Recently Deleted held when the question was asked: if it holds anything else by
+        /// the time it is answered, nothing is removed.
+        ids: Vec<u64>,
+        files: usize,
+        /// Snapshot behind the displayed count, shared by cloned dialog frames.
+        #[serde(default)]
+        paths: std::sync::Arc<[String]>,
+        /// The browser's pending reply belongs to this open dialog only.
+        #[serde(skip)]
+        copy_result: Option<std::sync::Arc<std::sync::OnceLock<bool>>>,
+        /// The library the question was asked in (`Session::library_generation`): ids are
+        /// numbered per library, so in another one they name other photos.
+        library: u64,
+    },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
     MovePhotos {
@@ -406,6 +433,10 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCounts {
+    #[serde(default)]
+    pub mode: lightcraft_engine::sync::SyncMode,
+    #[serde(default)]
+    pub sidecars: usize,
     /// The folder isn't there (moved, renamed, or on a disk that isn't connected).
     #[serde(default)]
     pub offline: bool,

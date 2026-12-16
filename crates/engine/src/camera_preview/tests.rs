@@ -334,6 +334,39 @@ fn accepts_a_much_better_fit_despite_local_camera_processing() {
     assert!(fit_pairs(&sensor, &reference).is_some());
 }
 
+/// A mostly neutral scene still measures a second colour direction in a small patch. Pulling
+/// the matrix toward identity using the energy of the entire scene leaves that patch nearly grey.
+#[test]
+fn a_small_colour_patch_keeps_its_camera_chromaticity() {
+    let camera = Mat3([[3.0, -2.0, 0.0], [-0.658, 1.772, -0.114], [-0.45, -0.85, 2.30]]);
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    let patch = |i: usize| (24..32).contains(&(i / 96)) && (48..52).contains(&(i % 96));
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let level = 0.13 + ((i * 37) % 77) as f32 / 230.0;
+        let red = if patch(i) { -0.12 } else { (i as i32 % 7 - 3) as f32 * 0.0004 };
+        let blue = if i % 5 == 1 { 0.23 } else { (i as i32 % 13 - 6) as f32 * 0.008 };
+        *src = [level * (1.0 + red), level, level * (1.0 + blue)];
+        let rgb = camera.apply_f32(*src);
+        let y = luminance_2020(rgb);
+        *dst = rgb.map(|v| v * (1.0 - (-2.0 * y).exp()) / y);
+    }
+    let look = fit_pairs(&sensor, &reference).expect("a full look");
+    let table = look.hue_sat.as_ref().and_then(HueSat::new);
+    let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+    let (mut error, mut target_chroma) = (0.0, 0.0);
+    for i in (0..sensor.data.len()).step_by(3).filter(|&i| patch(i)) {
+        let rgb = look.matrix.apply_f32(sensor.data[i]);
+        let p = displayed(table.as_ref().map_or(rgb, |t| t.apply(rgb)).map(f64::from), &tone);
+        let target = reference.data[i].map(f64::from);
+        for c in 0..3 {
+            error += (p[c] / luma(p) - target[c] / luma(target)).powi(2);
+            target_chroma += (target[c] / luma(target) - 1.0).powi(2);
+        }
+    }
+    assert!(error < 0.1 * target_chroma, "held-out patch error {error}, chroma {target_chroma}");
+}
+
 /// A camera that rotates saturated yellow-greens toward green (like Sony's "Standard" on a lime
 /// shirt) can't be followed by a matrix alone: the fitted hue/saturation table must close most
 /// of the gap, keep neutrals neutral and keep luminance.
@@ -3585,6 +3618,12 @@ fn a_lens_database_vignetting_reaches_the_fit_as_far_as_the_camera_jpeg_shows_it
     let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, scene, tint);
     let (with_profile, without) = (colour_at_quarter(&raw, &bytes, Some(&database)), colour_at_quarter(&raw, &bytes, None));
     assert!(without > with_profile + 0.03, "without the profile the colour fit's curve brightens: {without} vs {with_profile}");
+
+    // a profile chosen by hand (issue #1049) describes the lens as a looked-up one does: the same share reaches the fit
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..database };
+    let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, vignetted, [1.0; 3]);
+    let (by_hand, looked_up) = (at_quarter(&raw, &bytes, Some(&chosen)), at_quarter(&raw, &bytes, Some(&database)));
+    assert!((by_hand - looked_up).abs() < 0.01, "an uncorrected JPEG, chosen as looked up: {by_hand} vs {looked_up}");
 }
 
 /// A lens-warped sensor proxy gets the vignetting gain of the position it samples, as the render applies it: the
@@ -3872,6 +3911,11 @@ fn dng_tone_fit_takes_a_lens_database_vignetting_as_far_as_the_camera_jpeg_shows
     assert!((with_profile - without).abs() < 0.01, "an uncorrected JPEG, as without the profile: {with_profile} vs {without}");
     let (with_profile, without) = (at_quarter(&scene, Some(&database)), at_quarter(&scene, None));
     assert!(without > with_profile + 0.03, "a corrected JPEG: without the profile the curve brightens: {without} vs {with_profile}");
+
+    // a profile chosen by hand (issue #1049) describes the lens as a looked-up one does: the same share reaches the fit
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..database };
+    let (by_hand, looked_up) = (at_quarter(&vignetted, Some(&chosen)), at_quarter(&vignetted, Some(&database)));
+    assert!((by_hand - looked_up).abs() < 0.01, "an uncorrected JPEG, chosen as looked up: {by_hand} vs {looked_up}");
 
     // the file's own vignetting data is what its camera applied: it reaches the fit whole, whatever the JPEG shows
     let file = EmbeddedLens { source: LensSource::File, ..database };
@@ -4254,6 +4298,52 @@ fn a_fitted_matrix_led_by_another_channel_is_refused() {
     let eos_6d_row = Mat3([z7_ii.0[0], z7_ii.0[1], [1.862, -4.651, 3.871]]);
     assert!(plausible_matrix(&eos_6d_row), "a cross weight of 1.86 under a blue of 3.87 is kept");
     assert!(plausible_matrix(&Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])));
+}
+
+/// #5230: a Sony ILCE-7RM3 frame that was almost all olive and yellow bokeh fitted a matrix that passed every
+/// holdout gate but tinted grey by 1.45 (cream whites, grey blues). Training pairs spanning only those hues,
+/// made by that matrix, are fitted with grey pulled back to neutral; the same kind of fit from a diverse
+/// scene (a Nikon Z 7II's) is kept as the least-squares solution.
+#[test]
+fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
+    use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, neutral_tint};
+    let pairs_of = |m: &Mat3, inputs: &[[f64; 3]]| -> Vec<([f64; 3], [f64; 3])> { inputs.iter().map(|x| (*x, m.apply(*x))).collect() };
+    let a7r3 = Mat3([[2.1826, -1.3582, 0.2936], [-0.5026, 1.6480, -0.1712], [0.5071, -1.3923, 1.6567]]);
+    assert!(neutral_tint(&a7r3) > 1.4, "the reported fit tints grey");
+    // olive and yellow hues only, at three brightness levels
+    let mut olive = Vec::new();
+    for level in [0.15, 0.4, 0.8] {
+        for r in 0..5 {
+            for g in 0..5 {
+                for b in 0..5 {
+                    let (r, g, b) = (0.8 + 0.1 * f64::from(r), 0.9 + 0.05 * f64::from(g), 0.2 + 0.075 * f64::from(b));
+                    olive.push([level * r, level * g, level * b]);
+                }
+            }
+        }
+    }
+    let fitted = fit_matrix(&pairs_of(&a7r3, &olive), true).expect("an anchored fit is kept");
+    assert!(neutral_tint(&fitted) <= MAX_NEUTRAL_TINT, "grey is back near neutral: {:?}", fitted.0);
+    assert!(neutral_tint(&fitted) < neutral_tint(&a7r3));
+
+    let z7_ii = Mat3([[1.791, -0.633, -0.149], [-0.305, 1.390, -0.089], [-0.020, -1.653, 2.675]]);
+    assert!(neutral_tint(&z7_ii) <= MAX_NEUTRAL_TINT);
+    let levels = [0.1, 0.35, 0.7, 1.0];
+    let mut diverse = Vec::new();
+    for r in levels {
+        for g in levels {
+            for b in levels {
+                diverse.push([r, g, b]);
+                diverse.push([0.5 * r + 0.05, 0.5 * g + 0.05, 0.5 * b + 0.05]);
+            }
+        }
+    }
+    let kept = fit_matrix(&pairs_of(&z7_ii, &diverse), true).expect("a neutral fit is kept");
+    for (row, want) in kept.0.iter().zip(&z7_ii.0) {
+        for (got, want) in row.iter().zip(want) {
+            assert!((got - want).abs() < 0.03, "{:?} vs {:?}", kept.0, z7_ii.0);
+        }
+    }
 }
 
 /// Build camera JPEGs that apply none, some, or all of an off-centre database vignette before distortion and

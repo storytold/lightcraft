@@ -10,7 +10,7 @@ use crate::Session;
 fn date_groups_follow_sort_and_grouping() {
     let mut s = Session::with_demo();
     let vis = s.visible_cloned();
-    let g = s.execute("library.groups", &json!({})).unwrap();
+    let g = s.execute("library.groups", &json!({"by": "day"})).unwrap();
     let groups = g.as_array().unwrap();
     assert!(groups.len() > 3, "{g}");
     let total: u64 = groups.iter().map(|x| x["count"].as_u64().unwrap()).sum();
@@ -22,6 +22,12 @@ fn date_groups_follow_sort_and_grouping() {
         next += x["count"].as_u64().unwrap();
         assert!(x["label"].as_str().unwrap().contains(", "), "{x}");
     }
+    // the default (Auto) is days with the sparse neighbours of a month folded: fewer headers, the same photos
+    let auto = s.execute("library.groups", &json!({})).unwrap();
+    assert_eq!(s.execute("library.groups", &json!({"by": "auto"})).unwrap(), auto);
+    let auto = auto.as_array().unwrap();
+    assert!(auto.len() < groups.len(), "{auto:?}");
+    assert_eq!(auto.iter().map(|x| x["count"].as_u64().unwrap()).sum::<u64>(), total);
     let months = s.execute("library.groups", &json!({"by": "month"})).unwrap();
     assert!(months.as_array().unwrap().len() < groups.len());
     assert_eq!(months[0]["key"].as_str().unwrap().len(), 7);

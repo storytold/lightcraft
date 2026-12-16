@@ -19,8 +19,9 @@ pub enum RatingOp {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Filter {
-    /// Free-text search: every token must match filename, title, caption, keywords, camera, lens,
+    /// Free-text search: every token must match filename, title, caption, keywords or synonyms, camera, lens,
     /// location or format. Tokens like `rating:3`, `rating:>=3`, `flag:pick`, `iso:>800`, `camera:x2` are fielded.
+    /// `keyword:travel` includes the named keyword and its descendants. `-keyword:travel` excludes them.
     pub text: String,
     pub rating: u8,
     pub rating_op: RatingOp,
@@ -97,6 +98,8 @@ pub enum SortKey {
     EditDate,
     FileName,
     Rating,
+    /// Picks first in descending order, rejects first in ascending order.
+    Flag,
     FileSize,
     /// A shuffle fixed by [`Sort::seed`]: the same seed always gives the same order, and photos
     /// added or edited later never reshuffle the others. Pick a new seed to reshuffle.
@@ -123,6 +126,7 @@ impl Sort {
             SortKey::EditDate => a.edited.cmp(&b.edited),
             SortKey::FileName => cmp_name(&a.file_name, &b.file_name),
             SortKey::Rating => a.rating.cmp(&b.rating),
+            SortKey::Flag => flag_rank(a.flag).cmp(&flag_rank(b.flag)),
             SortKey::FileSize => a.file_size.cmp(&b.file_size),
             SortKey::Random => shuffle_rank(self.seed, a.id).cmp(&shuffle_rank(self.seed, b.id)),
         }
@@ -132,6 +136,14 @@ impl Sort {
         .then_with(|| if self.key == SortKey::FileName { Equal } else { cmp_name(&a.file_name, &b.file_name) })
         .then(a.id.cmp(&b.id));
         if self.ascending { o } else { o.reverse() }
+    }
+}
+
+fn flag_rank(flag: Flag) -> u8 {
+    match flag {
+        Flag::Reject => 0,
+        Flag::None => 1,
+        Flag::Pick => 2,
     }
 }
 
@@ -247,7 +259,10 @@ fn token_matches(p: &Photo, t: &str, hay: &Hay) -> bool {
             "focal" => p.meta.focal_mm.is_some_and(|a| cmp32(a, val)),
             "camera" => contains_lowered(&p.meta.camera, val),
             "lens" => contains_lowered(&p.meta.lens, val),
-            "keyword" | "kw" => p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, val)),
+            "keyword" | "kw" | "-keyword" | "-kw" => {
+                // While typing a name, an empty exclusion must not match the entire library.
+                !val.trim().is_empty() && hay.keyword(val, quoted.starts_with('"')) != field.starts_with('-')
+            }
             "person" | "who" => has_person(p, val),
             "type" | "kind" => format!("{:?}", p.kind).eq_ignore_ascii_case(val),
             "edited" => (val == "true" || val == "yes") == p.is_edited(),
@@ -281,10 +296,21 @@ impl Hay<'_> {
         }
     }
 
+    fn keyword(&self, value: &str, quoted: bool) -> bool {
+        self.p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, value))
+            || (!value.is_empty()
+                && self.cat.matches_synonym(&self.p.meta.keywords, |s| {
+                    // In keyword:Zebra Crossing the second word is a separate
+                    // text token. Quotes ask for the entire synonym as a phrase.
+                    crate::keywords::same(s, value) || (!quoted && s.split_whitespace().any(|w| crate::keywords::same(w, value)))
+                }))
+    }
+
     /// Whether `t` (lower-cased) is in one field of the photo ([`crate::index::PhotoText::contains`]): a word with NUL
     /// is read from the fields themselves, for the joined text separates them with NUL.
     fn contains(&self, t: &str) -> bool {
-        if t.contains('\0') { crate::index::PhotoText::field_contains(self.p, t) } else { self.text().contains(t) }
+        let direct = if t.contains('\0') { crate::index::PhotoText::field_contains(self.p, t) } else { self.text().contains(t) };
+        direct || self.cat.matches_synonym(&self.p.meta.keywords, |s| contains_lowered(s, t))
     }
 }
 
@@ -603,9 +629,64 @@ impl Filter {
     }
 }
 
-/// Case-insensitive file name order without allocating (compares per-character lowercase via `char::to_lowercase`).
+/// File name order, without allocating: letters ignore case (per-character `char::to_lowercase`) and
+/// a run of digits counts as one number, so `IMG_2.jpg` comes before `IMG_10.jpg` (#4881). Numbers
+/// of any length compare, as no run is parsed into an integer. Where two names differ only in
+/// leading zeros (`a1`, `a01`), the one with fewer comes first.
 pub fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
-    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let mut x = a.chars().flat_map(char::to_lowercase).peekable();
+    let mut y = b.chars().flat_map(char::to_lowercase).peekable();
+    // the first difference in leading zeros, said only when the names are otherwise the same
+    let mut zeros = Equal;
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return zeros,
+            (None, Some(_)) => return Less,
+            (Some(_), None) => return Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let (by_value, by_zeros) = cmp_number(&mut x, &mut y);
+                if by_value != Equal {
+                    return by_value;
+                }
+                zeros = zeros.then(by_zeros);
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+/// Compare the runs of ASCII digits at the front of `x` and `y` by value, consuming both: → (by
+/// value, by leading zeros, fewer first).
+fn cmp_number(
+    x: &mut std::iter::Peekable<impl Iterator<Item = char>>,
+    y: &mut std::iter::Peekable<impl Iterator<Item = char>>,
+) -> (std::cmp::Ordering, std::cmp::Ordering) {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    fn leading_zeros(it: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> usize {
+        let mut n = 0;
+        while it.next_if_eq(&'0').is_some() {
+            n += 1;
+        }
+        n
+    }
+    let by_zeros = leading_zeros(x).cmp(&leading_zeros(y));
+    // the significant digits: a longer run is the larger number; at equal length the first digit that differs decides
+    let mut first_difference = Equal;
+    loop {
+        match (x.next_if(char::is_ascii_digit), y.next_if(char::is_ascii_digit)) {
+            (Some(c), Some(d)) => first_difference = first_difference.then(c.cmp(&d)),
+            (Some(_), None) => return (Greater, by_zeros),
+            (None, Some(_)) => return (Less, by_zeros),
+            (None, None) => return (first_difference, by_zeros),
+        }
+    }
 }
 
 impl Catalog {

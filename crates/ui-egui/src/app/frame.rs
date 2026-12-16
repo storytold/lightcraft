@@ -89,7 +89,7 @@ impl LightcraftApp {
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }
-        self.renderer.measure_scope = self.ui.scope;
+        self.renderer.measure_scope = self.ui.scopes.front();
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -199,7 +199,9 @@ impl LightcraftApp {
                 ctx.request_repaint_after(std::time::Duration::from_secs(10));
             }
             let waiting = self.session.unsaved_sidecars();
-            if waiting > 0 && self.ui.sidecars_waiting == 0 {
+            let library = self.session.library_generation();
+            let was_waiting = self.ui.sidecars_waiting_in == Some(library);
+            if waiting > 0 && !was_waiting {
                 self.toast_for(
                     ctx,
                     crate::i18n::tr_format!(
@@ -208,10 +210,10 @@ impl LightcraftApp {
                     ),
                     8.0,
                 );
-            } else if waiting == 0 && self.ui.sidecars_waiting > 0 {
+            } else if waiting == 0 && was_waiting {
                 self.toast(ctx, crate::i18n::tr("Wrote the XMP sidecars that were waiting"));
             }
-            self.ui.sidecars_waiting = waiting;
+            self.ui.sidecars_waiting_in = (waiting > 0).then_some(library);
         }
         // Settings → Import: open the import review when a camera or card is connected
         #[cfg(not(target_arch = "wasm32"))]
@@ -280,6 +282,7 @@ impl LightcraftApp {
             self.cancel_gestures_for_barrier(batch_in_flight, "a modal prompt appeared");
         }
         panels::library_problem::prepare_ui_pass(self, ctx, batch_in_flight);
+        panels::detail::end_crop_gesture_off_loupe(self);
         let now = self.tick_now();
         // the last pass's time is fine here: this is a UI phase, not a hidden tick
         let t = ctx.input(|i| i.time);
@@ -348,6 +351,7 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            self.ui.second_follow = crate::state::SecondFollow::Normal;
         }
         self.shown_library = Some(generation);
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {
@@ -491,6 +495,7 @@ impl LightcraftApp {
         self.library_changed(&ctx);
         // (a tool panel opened some other way still remembers the panel it took the place of)
         self.ui.note_right();
+        self.ui.second_hover = None;
         // panels set it again this frame while the pointer rests on a preset or profile
         self.hover_preview = None;
         // (and the mask pin or component row under the pointer: the overlay shows that mask)

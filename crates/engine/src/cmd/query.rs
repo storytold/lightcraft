@@ -84,9 +84,21 @@ struct ScopeQuery {
     at: Option<[f32; 2]>,
     /// Whether the cell counts are wanted too.
     cells: bool,
+    /// The colour space the render is in and the scope measures.
+    space: lightcraft_pipeline::OutputSpace,
 }
 
-/// Read a scope query's `id`, `size`, `at` and `cells` and render the photo for it.
+/// A scope query's `space`: sRGB unless given as srgb, displayP3, adobeRgb or rec2020.
+fn scope_space_arg(p: &Value, cmd: &str) -> crate::Result<lightcraft_pipeline::OutputSpace> {
+    use lightcraft_pipeline::OutputSpace;
+    let wrong = || bad(cmd, "`space` must be srgb, displayP3, adobeRgb or rec2020");
+    match p.get("space").filter(|v| !v.is_null()) {
+        None => Ok(OutputSpace::Srgb),
+        Some(v) => v.as_str().and_then(OutputSpace::parse).filter(|s| *s != OutputSpace::ProPhoto).ok_or_else(wrong),
+    }
+}
+
+/// Read a scope query's `id`, `size`, `at`, `cells` and `space` and render the photo for it.
 fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuery> {
     if !p.is_object() {
         return Err(bad(cmd, "parameters must be an object"));
@@ -113,28 +125,31 @@ fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuer
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`cells` must be true or false"))?,
     };
+    let space = scope_space_arg(p, cmd)?;
     // (not through `render_now`, which also records what the decode learned in the catalog: a
     // read changes nothing, and keeps the decoded file only when that leaves nothing unlearned)
-    let job = s.render_job(id, size, size, false, true).ok_or_else(|| bad(cmd, "no such photo"))?;
+    let job = s.render_job(id, size, size, false, true).ok_or_else(|| bad(cmd, "no such photo"))?.with_space(space);
     let result = job.run();
     s.cache_source_read_only(&result);
     let rendered = result.rendered.map_err(|e| bad(cmd, e))?;
-    Ok(ScopeQuery { image: rendered.image, at, cells })
+    Ok(ScopeQuery { image: rendered.image, at, cells, space })
 }
 
 /// `photo.vectorscope`: render the photo small and measure it ([`lightcraft_raster::scope`]).
 fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
-    use lightcraft_raster::scope::{SkinTones, Vectorscope, chroma, color_at, hue_degrees};
+    use lightcraft_raster::scope::{SkinTones, Vectorscope, chroma_in, color_at, hue_degrees};
     const CMD: &str = "photo.vectorscope";
-    let ScopeQuery { image, at, cells } = scope_query(s, p, CMD)?;
-    let scope = Vectorscope::of_srgb8(&image);
+    let ScopeQuery { image, at, cells, space } = scope_query(s, p, CMD)?;
+    let scope_space = space.scope_space();
+    let scope = Vectorscope::of(&image, &scope_space);
     let mut out = json!({
+        "space": space.id(),
         "total": scope.total,
         "peak": scope.peak(),
         "skinShare": scope.skin_share(),
         "reach": Vectorscope::REACH,
         "skinTones": {
-            "centerDegrees": SkinTones::CENTER,
+            "centerDegrees": SkinTones::center_in(&scope_space),
             "halfWidthDegrees": SkinTones::HALF_WIDTH,
             "minChroma": SkinTones::MIN_CHROMA,
             "maxChroma": SkinTones::MAX_CHROMA,
@@ -142,8 +157,9 @@ fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
     });
     if let Some(at) = at {
         out["at"] = color_at(&image, at).map_or(Value::Null, |rgb| {
-            let c = chroma(rgb);
-            let unit = rgb.map(|v| f32::from(v) / 255.0);
+            let c = chroma_in(rgb, &scope_space);
+            // (hsl, hsb and Lab are of the colour as sRGB shows it)
+            let unit = scope_space.to_srgb8(rgb).map(|v| f32::from(v) / 255.0);
             json!({
                 "rgb": rgb,
                 "hsl": lightcraft_color::perceptual::rgb_to_hsl(unit),
@@ -152,7 +168,7 @@ fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
                 "cb": c[0],
                 "cr": c[1],
                 "hueDegrees": hue_degrees(c),
-                "inSkinRange": SkinTones::contains(c),
+                "inSkinRange": SkinTones::contains_in(c, &scope_space),
             })
         });
     }
@@ -165,25 +181,39 @@ fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
 
 /// `photo.waveform`: render the photo small and measure its luma waveform ([`lightcraft_raster::scope::Waveform`]).
 fn waveform(s: &mut Session, p: &Value) -> crate::Result<Value> {
-    use lightcraft_raster::scope::{Waveform, color_at, luma};
+    use lightcraft_raster::scope::{Waveform, color_at, luma_in};
     const CMD: &str = "photo.waveform";
-    let ScopeQuery { image, at, cells } = scope_query(s, p, CMD)?;
-    let scope = Waveform::of_srgb8(&image);
+    let ScopeQuery { image, at, cells, space } = scope_query(s, p, CMD)?;
+    let scope_space = space.scope_space();
+    let scope = Waveform::of(&image, &scope_space);
     let mut out = json!({
-        "total": scope.total,
-        "peak": scope.peak(),
-        "clippedWhite": scope.clipped_white,
-        "clippedBlack": scope.clipped_black,
-        "columns": scope.columns,
-        "levels": scope.levels,
-        "low": scope.low,
-        "high": scope.high,
+        "space": space.id(),
+        "total": scope.luma.total,
+        "peak": scope.luma.peak(),
+        "clippedWhite": scope.luma.clipped_high,
+        "clippedBlack": scope.luma.clipped_low,
+        "columns": scope.luma.columns,
+        "levels": scope.luma.levels,
+        "low": scope.luma.low,
+        "high": scope.luma.high,
     });
     if let Some(at) = at {
-        out["at"] = color_at(&image, at).map_or(Value::Null, |rgb| json!({"rgb": rgb, "luma": luma(rgb)}));
+        out["at"] = color_at(&image, at).map_or(Value::Null, |rgb| json!({"rgb": rgb, "luma": luma_in(rgb, &scope_space)}));
+    }
+    for (name, grid) in [("red", &scope.red), ("green", &scope.green), ("blue", &scope.blue)] {
+        out[name] = json!({
+            "peak": grid.peak(),
+            "clippedHigh": grid.clipped_high,
+            "clippedLow": grid.clipped_low,
+            "low": grid.low,
+            "high": grid.high,
+        });
+        if cells {
+            out[name]["counts"] = json!(grid.counts);
+        }
     }
     if cells {
-        out["counts"] = json!(scope.counts);
+        out["counts"] = json!(scope.luma.counts);
     }
     Ok(out)
 }
@@ -198,7 +228,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view", always, |s, p| {
             let ids = if p.get("filter").is_some() || p.get("sort").is_some() {
-                let f = p.get("filter").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
+                let f = p.get("filter").map(|f| super::filters::command_filter("catalog.query", f.clone())).transpose()?.unwrap_or_default();
                 let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
                 s.catalog.query(&f, &so)
             } else {
@@ -274,7 +304,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Vectorscope",
             [],
             None,
-            "{id?, size?: 512, at?: [x, y], cells?: false} → {total, peak, skinShare, reach, skinTones: {centerDegrees, halfWidthDegrees, minChroma, maxChroma}, at?: {rgb, hsl, hsb, lab, cb, cr, hueDegrees, inSkinRange}, gridSize?, counts?} — the photo's colors on the BT.709 Cb/Cr plane, as the Vectorscope under the Histogram plots them (unmagnified), measured on an sRGB render whose long edge is `size` (64..=2048). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render. `skinShare` is the fraction of its colorful pixels in the skin tone range. `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it in the pixel readout and on the scope: `rgb` 0..255, `hsl` and `hsb` as [degrees, 0..1, 0..1], `lab` CIE L*a*b* (D65). `cells: true` adds the `gridSize` × `gridSize` grid of counts, row 0 at the top (+Cr)",
+            "{id?, size?: 512, at?: [x, y], cells?: false, space?: \"srgb\"} → {space, total, peak, skinShare, reach, skinTones: {centerDegrees, halfWidthDegrees, minChroma, maxChroma}, at?: {rgb, hsl, hsb, lab, cb, cr, hueDegrees, inSkinRange}, gridSize?, counts?} — the photo's colors on the BT.709 Cb/Cr plane, as the Vectorscope under the Histogram plots them (unmagnified), measured on a render whose long edge is `size` (64..=2048) in the color space `space` (srgb, displayP3, adobeRgb or rec2020; sRGB unless given; echoed back), with that space's own luma weights for Cb/Cr and its skin tone band (`skinTones.centerDegrees` is where the band sits in that space). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render (`rgb` is encoded in `space`). `skinShare` is the fraction of its colorful pixels in the skin tone range. `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it in the pixel readout and on the scope: `rgb` 0..255, `hsl` and `hsb` as [degrees, 0..1, 0..1], `lab` CIE L*a*b* (D65). `cells: true` adds the `gridSize` × `gridSize` grid of counts, row 0 at the top (+Cr)",
             always,
             vectorscope
         ),
@@ -283,7 +313,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Waveform",
             [],
             None,
-            "{id?, size?: 512, at?: [x, y], cells?: false} → {total, peak, clippedWhite, clippedBlack, columns, levels, low, high, at?: {rgb, luma}, counts?} — the photo's brightness against position across it, as the Waveform under the Histogram plots it: BT.709 luma of the sRGB values (0..1, 0 dark), counted in `columns` strips across the cropped photo (256, or one per pixel column of a narrower render) and `levels` (256) brightness levels, measured on an sRGB render whose long edge is `size` (64..=2048). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render. `total` is the pixels counted, `peak` the highest count of any cell, `clippedWhite` and `clippedBlack` the pixels that are pure white (all channels 255) and pure black (all 0). `low` and `high` are each column's darkest and brightest luma (null for a column with no pixels). `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it: `rgb` 0..255 and its `luma` 0..1. `cells: true` adds `counts`, `levels` × `columns` of them, row 0 at the top (luma 1) and row `levels - 1` at the bottom, row-major",
+            "{id?, size?: 512, at?: [x, y], cells?: false, space?: \"srgb\"} → {space, total, peak, clippedWhite, clippedBlack, columns, levels, low, high, red, green, blue: {peak, clippedHigh, clippedLow, low, high, counts?}, at?: {rgb, luma}, counts?} — the photo's brightness against position across it, as the Waveform under the Histogram plots it: luma of the values encoded in `space` (srgb, displayP3, adobeRgb or rec2020; sRGB unless given; echoed back; BT.709 weights for sRGB, the space's own for the others; 0..1, 0 dark), counted in `columns` strips across the cropped photo (256, or one per pixel column of a narrower render) and `levels` (256) brightness levels, measured on a render in that space whose long edge is `size` (64..=2048). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render. `total` is the pixels counted, `peak` the highest count of any cell, `clippedWhite` and `clippedBlack` the pixels that are pure white (all channels 255) and pure black (all 0). `low` and `high` are each column's darkest and brightest luma (null for a column with no pixels). `red`, `green` and `blue` count each channel's value in `space` (0..1) the same way, in the same strips and levels: `clippedHigh` is the pixels with that channel at 255 and `clippedLow` those at 0, whatever the other channels hold; `peak`, `low` and `high` are as above. `at` (0..1 across and down the cropped photo) reads the color there, as hovering the photo shows it: `rgb` 0..255 and its `luma` 0..1. `cells: true` adds `counts`, `levels` × `columns` of them, row 0 at the top (luma 1) and row `levels - 1` at the bottom, row-major (and each channel's own `counts` the same way)",
             always,
             waveform
         ),
@@ -399,12 +429,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented)", always, |s, _| {
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
-        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number} — set the memory budget shared by the caches (default: a quarter of RAM, at most 1536 MB); returns the report", always, |s, p| {
+        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing: report only. 0: automatic, a quarter of RAM or of the cgroup memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB", always, |s, p| {
             if let Some(mb) = p.get("mb").and_then(Value::as_f64) {
-                if !(64.0..=1_048_576.0).contains(&mb) {
-                    return Err(bad("app.memoryBudget", "mb must be 64..1048576"));
+                if mb == 0.0 {
+                    s.reset_memory_budget();
+                } else if (64.0..=1_048_576.0).contains(&mb) {
+                    s.set_memory_budget((mb * 1048576.0) as usize);
+                } else {
+                    return Err(bad("app.memoryBudget", "mb must be 0 for the automatic budget (which can be below 64 MB), or a number of megabytes from 64 to 1048576"));
                 }
-                s.set_memory_budget((mb * 1048576.0) as usize);
             }
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
@@ -419,6 +452,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if crate::files::set_hot_pixel_limit(share) {
                     // decoded with the old limit, and their render keys change
                     s.media.clear_sources();
+                    // (and the preset previews' Auto white balance worked out on those pixels)
+                    s.auto_wb_memo.clear();
                 }
             }
             Ok(json!({"percent": crate::files::hot_pixel_limit() * 100.0, "default": lightcraft_raw::HOT_PIXEL_MAX_SHARE * 100.0}))

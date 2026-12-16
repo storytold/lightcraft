@@ -45,11 +45,15 @@ pub enum SettingsGroup {
     Spots,
     RedEye,
     LensBlur,
+    /// The RGB channel mixer: its own group, as it is its own section, so copying the Color Mixer (HSL) onto
+    /// an infrared photo leaves that photo's red/blue swap and picked gains alone (issue #2158).
+    ChannelMixer,
     Calibration,
+    Negative,
 }
 
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 20] = [
+    pub const ALL: [SettingsGroup; 22] = [
         SettingsGroup::Profile,
         SettingsGroup::Treatment,
         SettingsGroup::WhiteBalance,
@@ -69,7 +73,9 @@ impl SettingsGroup {
         SettingsGroup::Spots,
         SettingsGroup::RedEye,
         SettingsGroup::LensBlur,
+        SettingsGroup::ChannelMixer,
         SettingsGroup::Calibration,
+        SettingsGroup::Negative,
     ];
 
     /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default). Lens Blur is
@@ -104,7 +110,9 @@ impl SettingsGroup {
             SettingsGroup::Spots => "Remove",
             SettingsGroup::RedEye => "Red Eye",
             SettingsGroup::LensBlur => "Lens Blur",
+            SettingsGroup::ChannelMixer => "Channel Mixer",
             SettingsGroup::Calibration => "Calibration",
+            SettingsGroup::Negative => "Convert Negative",
         }
     }
 
@@ -130,7 +138,9 @@ impl SettingsGroup {
             SettingsGroup::Spots => &["spots"],
             SettingsGroup::RedEye => &["red_eye"],
             SettingsGroup::LensBlur => &["lens_blur"],
+            SettingsGroup::ChannelMixer => &["channel_mixer"],
             SettingsGroup::Calibration => &["calibration"],
+            SettingsGroup::Negative => &["negative"],
         }
     }
 }
@@ -147,6 +157,19 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// [`extract_groups`] for a preset made from a photo: without the negative conversion when the
+/// photo's is switched off, so applying the preset to a negative leaves its conversion alone.
+/// Copy / paste and sync still state the whole conversion.
+pub fn preset_settings(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
+    let mut out = extract_groups(s, groups);
+    if !s.negative.enabled
+        && let Some(o) = out.as_object_mut()
+    {
+        o.remove("negative");
+    }
+    out
 }
 
 /// Recursively merge `patch` into `base` (objects merge; everything else replaces).
@@ -185,7 +208,8 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
 }
 
 /// `s` as the base an amount blends from: every group written out, also the ones serialization
-/// leaves out while at their defaults (HDR), so their numbers blend from `s`'s values too.
+/// leaves out while at their defaults (HDR, and through [`DevelopSettings::to_json_for_merge`] an
+/// identity channel mixer), so their numbers blend from `s`'s values too.
 fn blend_base(s: &DevelopSettings) -> Value {
     let mut v = s.to_json_for_merge();
     if let (Some(o), Ok(hdr)) = (v.as_object_mut(), serde_json::to_value(s.hdr)) {
@@ -208,7 +232,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
     // At 100 % the preset's own values apply as they are, and `original` is not read. The presets
     // panel calls this for every visible row on every frame, so the scaling base is built below only.
     if (amount - 1.0).abs() < 1e-9 {
-        return current.merged(settings).unwrap_or_else(|_| current.clone());
+        return current.merged(&with_measurement_border(settings)).unwrap_or_else(|_| current.clone());
     }
     let cur = current.to_json();
     let mut base = blend_base(original);
@@ -225,6 +249,23 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
     };
     // `merged` deep-merges: the named settings replace, everything else stays as `current` has it
     current.merged(&composed).unwrap_or_else(|_| current.clone())
+}
+
+/// `settings` with the border its negative's measurement was made with: a measurement made at the default
+/// border leaves the border out of the JSON, and the photo's own border must not stay with another measurement.
+fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
+    let needs = settings
+        .get("negative")
+        .and_then(Value::as_object)
+        .is_some_and(|n| n.get("measured").is_some_and(crate::settings::is_complete_measurement) && !n.contains_key("measure_border"));
+    if !needs {
+        return std::borrow::Cow::Borrowed(settings);
+    }
+    let mut s = settings.clone();
+    if let Some(n) = s.get_mut("negative").and_then(Value::as_object_mut) {
+        n.insert("measure_border".to_string(), Value::from(crate::DEFAULT_MEASURE_BORDER));
+    }
+    std::borrow::Cow::Owned(s)
 }
 
 /// The leaves of `patch` that apply at `t` (below 100 %), each computed from the same place in
@@ -251,6 +292,10 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
         if other_scale && matches!(k.as_str(), "temp" | "tint" | "scale") {
             continue;
         }
+        // the border goes with the measurement, from the side that measurement comes from (below)
+        if k == "measure_border" && patch.contains_key("measured") {
+            continue;
+        }
         let bv = get(k);
         let v = match pv {
             Value::Number(_) if choice_changed && k == "amount" => {
@@ -260,13 +305,29 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
                     bv.cloned()
                 }
             }
-            // A model's id, version and digest are one discrete choice.
-            Value::Object(_) if k == "denoise_model" => interpolate_leaf(bv, pv, t),
+            // A model's id, version and digest are one discrete choice, and so is a negative's
+            // measurement (a half-blended one would be a measurement nobody made).
+            Value::Object(_) if k == "denoise_model" || k == "measured" => interpolate_leaf(bv, pv, t),
             Value::Object(p) => Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t))),
             _ => interpolate_leaf(bv, pv, t),
         };
         if let Some(v) = v {
             out.insert(k.clone(), v);
+        }
+    }
+    // The border a measurement was made with goes with it, from the side whose measurement is chosen
+    // (the preset's from half amount up, the base's below). A measurement made at the default border
+    // leaves the border out of its JSON. A preset that clears the measurement names a border only if
+    // it states one, and a base without a measurement names none, so the photo keeps its own.
+    if patch.contains_key("measured") {
+        let side = if t >= 0.5 { Some(patch) } else { base };
+        let measured = side.and_then(|o| o.get("measured")).is_some_and(crate::settings::is_complete_measurement);
+        let stated = side.and_then(|o| o.get("measure_border")).filter(|v| v.is_number()).cloned();
+        // a base states its border also without a measurement: that border is nobody's, the photo's stays
+        let border = if t >= 0.5 { stated } else { stated.filter(|_| measured) };
+        let border = border.or_else(|| measured.then(|| Value::from(crate::DEFAULT_MEASURE_BORDER)));
+        if let Some(border) = border {
+            out.insert("measure_border".to_string(), border);
         }
     }
     if other_scale {
@@ -354,7 +415,7 @@ pub struct Preset {
 
 impl Preset {
     pub fn from_settings(id: &str, name: &str, group: &str, s: &DevelopSettings, groups: &[SettingsGroup]) -> Preset {
-        Preset { id: id.into(), name: name.into(), group: group.into(), settings: extract_groups(s, groups), favorite: false, builtin: false }
+        Preset { id: id.into(), name: name.into(), group: group.into(), settings: preset_settings(s, groups), favorite: false, builtin: false }
     }
     /// Apply at `amount` (1.0 = 100 %), with `s` as both the photo's current and its original
     /// settings (see [`Preset::apply_on`]): right for the import default preset and for scratch
@@ -432,6 +493,42 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Copying the Channel Mixer group carries the channel mixer, and pasting an untouched one resets a mixed photo,
+    /// though the identity isn't otherwise written (issue #2158).
+    #[test]
+    fn channel_mixer_group_carries_and_resets_the_channel_mixer() {
+        let mut mixed = DevelopSettings::default();
+        mixed.channel_mixer.red.red = 0.0;
+        mixed.channel_mixer.red.blue = 100.0;
+        let plain = DevelopSettings::default();
+        let copied = extract_groups(&mixed, &[SettingsGroup::ChannelMixer]);
+        assert_eq!(apply_partial(&plain, &copied, 1.0).channel_mixer, mixed.channel_mixer);
+        let untouched = extract_groups(&plain, &[SettingsGroup::ChannelMixer]);
+        assert!(untouched.get("channel_mixer").is_some());
+        assert!(apply_partial(&mixed, &untouched, 1.0).channel_mixer.is_identity());
+        // at half strength the mix blends halfway (both sides are numbers, so the preset isn't dropped)
+        let half = apply_partial(&plain, &copied, 0.5);
+        assert_eq!((half.channel_mixer.red.red, half.channel_mixer.red.blue), (50.0, 50.0));
+    }
+
+    /// The channel mixer is in its own group and no other. A copied group always states the mixer (so an untouched
+    /// one can reset), so in the Color Mixer group, copying HSL changes from a normal photo onto an infrared one
+    /// undid its red/blue swap (issue #2158).
+    #[test]
+    fn only_the_channel_mixer_group_carries_the_channel_mixer() {
+        let mut mixed = DevelopSettings::default();
+        mixed.channel_mixer.red.red = 0.0;
+        mixed.channel_mixer.red.blue = 100.0;
+        let plain = DevelopSettings::default();
+        for g in SettingsGroup::ALL.into_iter().filter(|g| *g != SettingsGroup::ChannelMixer) {
+            let copied = extract_groups(&plain, &[g]);
+            assert!(copied.get("channel_mixer").is_none(), "{g:?} carries the channel mixer");
+            assert_eq!(apply_partial(&mixed, &copied, 1.0).channel_mixer, mixed.channel_mixer, "{g:?} changed the channel mixer");
+        }
+        // a plain Copy (the default groups) still takes it along
+        assert!(SettingsGroup::default_copy().contains(&SettingsGroup::ChannelMixer));
+    }
 
     #[test]
     fn extract_and_apply_roundtrip() {
@@ -749,6 +846,40 @@ mod tests {
         assert_eq!(out.effects.clarity, 30.0, "a group the preset doesn't name is untouched");
     }
 
+    /// A merge now starts from [`DevelopSettings::to_json_for_merge`] (for the channel mixer, issue #2158), which
+    /// also states Remove Hot Pixels (#2207), AI Denoise and AI Defringe. Pasting, presets and merges still treat
+    /// those as before: a paste that carries them sets them either way, and one that doesn't name them leaves the
+    /// photo's own, on or off.
+    #[test]
+    fn merging_from_the_stated_base_keeps_hot_pixels_denoise_and_defringe() {
+        let mut on = DevelopSettings::for_raw(5500.0, 10.0);
+        on.enhance.denoise_on = Some(true);
+        on.optics.ai_defringe = 40.0;
+        let mut off = on.clone();
+        off.detail.nr_outliers = false;
+        off.enhance.denoise_on = Some(false);
+        off.optics.ai_defringe = 0.0;
+        off.optics.ai_defringe_on = Some(false);
+        let marks = |s: &DevelopSettings| (s.detail.nr_outliers, s.enhance.denoise_on, s.optics.ai_defringe, s.optics.ai_defringe_on);
+        let detail = |s: &DevelopSettings| extract_groups(s, &[SettingsGroup::Detail, SettingsGroup::Optics]);
+        // a paste that carries them sets them, either way
+        assert_eq!(marks(&apply_partial(&on, &detail(&off), 1.0)), marks(&off));
+        assert_eq!(marks(&apply_partial(&off, &detail(&on), 1.0)), marks(&on));
+        // one that doesn't name them, or names only a neighbour, leaves the photo's own
+        let unnamed =
+            [json!({}), json!({"light": {"exposure": 0.5}}), json!({"detail": {"sharpen_amount": 20.0}}), json!({"enhance": {"denoise": 30.0}})];
+        for photo in [&on, &off] {
+            for partial in &unnamed {
+                assert_eq!(marks(&photo.merged(partial).unwrap()), marks(photo), "merging {partial}");
+                assert_eq!(marks(&apply_partial(photo, partial, 1.0)), marks(photo), "pasting {partial}");
+                let p = Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings: partial.clone(), favorite: false, builtin: false };
+                for amount in [0.5, 1.0] {
+                    assert_eq!(marks(&p.apply_on(photo, photo, amount)), marks(photo), "{partial} at {amount}");
+                }
+            }
+        }
+    }
+
     /// A partial preset that names one colour of the mixer leaves the other colours, and the
     /// unnamed settings of the colour it names, as the photo has them.
     #[test]
@@ -852,6 +983,119 @@ mod tests {
         };
         let out = p.apply_on(&current, &original, 0.5);
         assert!((out.light.exposure - 0.225).abs() < 1e-9, "{}", out.light.exposure);
+    }
+
+    /// Issue #2158: an original with the identity mixer (which stored JSON leaves out) is still the
+    /// base an infrared swap scales from, so 30 % moves each named coefficient 30 % of the way, and
+    /// 70 % doesn't jump to the full swap.
+    #[test]
+    fn apply_on_scales_a_mixer_from_the_identity() {
+        let original = DevelopSettings::default();
+        assert!(original.channel_mixer.is_identity() && original.to_json().get("channel_mixer").is_none());
+        let p = Preset {
+            id: "swap".into(),
+            name: "Swap".into(),
+            group: "G".into(),
+            settings: json!({"channel_mixer": {"red": {"red": 0.0, "blue": 100.0}, "blue": {"red": 100.0, "blue": 0.0}}}),
+            favorite: false,
+            builtin: false,
+        };
+        for (amount, own, swapped) in [(0.3, 70.0, 30.0), (0.7, 30.0, 70.0)] {
+            let m = p.apply_on(&original, &original, amount).channel_mixer;
+            for (got, want) in [(m.red.red, own), (m.red.blue, swapped), (m.blue.red, swapped), (m.blue.blue, own)] {
+                assert!((got - want).abs() < 1e-9, "at {amount}: {m:?}");
+            }
+            assert_eq!(m.green.green, 100.0, "a row it doesn't name keeps its value");
+        }
+    }
+
+    /// A preset that turns Convert Negative on interpolates its sliders from their defaults, though
+    /// the stored JSON of default settings leaves the negative out.
+    #[test]
+    fn apply_on_scales_a_negative_from_its_defaults() {
+        let current = DevelopSettings::default();
+        let p = Preset {
+            id: "p".into(),
+            name: "P".into(),
+            group: "G".into(),
+            settings: json!({"negative": {"exposure": 3.0}}),
+            favorite: false,
+            builtin: false,
+        };
+        let out = p.apply_on(&current, &DevelopSettings::default(), 0.25);
+        assert!((out.negative.exposure - 0.75).abs() < 1e-9, "{}", out.negative.exposure);
+        assert!(p.apply_on(&current, &DevelopSettings::default(), 0.0).negative.is_default());
+    }
+
+    /// A negative's measurement is one choice: below half amount a photo without one keeps none
+    /// (not an empty object), from half amount up it takes the preset's.
+    #[test]
+    fn apply_on_takes_a_negative_measurement_whole() {
+        let current = DevelopSettings::default();
+        let m = crate::NegativeMeasurement { base: [0.6, 0.5, 0.4], black: [0.5; 3], white: [0.1; 3], balance: [1.0; 3] };
+        let p = Preset {
+            id: "p".into(),
+            name: "P".into(),
+            group: "G".into(),
+            settings: json!({"negative": {"enabled": true, "measured": m}}),
+            favorite: false,
+            builtin: false,
+        };
+        assert_eq!(p.apply_on(&current, &DevelopSettings::default(), 0.25).negative.measured, None);
+        assert_eq!(p.apply_on(&current, &DevelopSettings::default(), 0.75).negative.measured, Some(m));
+    }
+
+    /// The border a measurement was made with goes with it: the photo's own at a low amount, the
+    /// preset's from half amount up, never a blend of the two.
+    #[test]
+    fn apply_on_takes_the_measurement_border_with_the_measurement() {
+        let m = crate::NegativeMeasurement { base: [0.6, 0.5, 0.4], black: [0.5; 3], white: [0.1; 3], balance: [1.0; 3] };
+        let mut current = DevelopSettings::default();
+        current.negative.measure_border = 0.08;
+        let p = Preset {
+            id: "p".into(),
+            name: "P".into(),
+            group: "G".into(),
+            settings: json!({"negative": {"enabled": true, "measured": m, "measure_border": 0.30}}),
+            favorite: false,
+            builtin: false,
+        };
+        for (t, border, measured) in [(0.0, 0.08, None), (0.25, 0.08, None), (0.75, 0.30, Some(m)), (1.0, 0.30, Some(m))] {
+            let out = p.apply_on(&current, &DevelopSettings::default(), t);
+            assert_eq!(out.negative.measure_border, border, "border at {t}");
+            assert_eq!(out.negative.measured, measured, "measurement at {t}");
+        }
+        // a preset measured at the default border leaves it out of its JSON: the photo's border doesn't stay with the
+        // preset's measurement
+        current.negative.measure_border = 0.30;
+        let p = Preset { settings: json!({"negative": {"enabled": true, "measured": m}}), ..p };
+        for (t, border, measured) in [(0.25, 0.30, None), (0.75, 0.08, Some(m)), (1.0, 0.08, Some(m))] {
+            let out = p.apply_on(&current, &DevelopSettings::default(), t);
+            assert_eq!(out.negative.measure_border, border, "default border at {t}");
+            assert_eq!(out.negative.measured, measured, "measurement at {t}");
+        }
+        // a cleared measurement keeps the photo's border, below half amount, above it and at 100 %
+        current.negative.measure_border = 0.30;
+        // (an empty measurement object, which reads as no measurement, clears it too)
+        for cleared in [json!(null), json!({})] {
+            let clear = Preset { settings: json!({"negative": {"measured": cleared}}), ..p.clone() };
+            for t in [0.25, 0.75, 1.0] {
+                let out = clear.apply_on(&current, &DevelopSettings::default(), t);
+                assert_eq!(out.negative.measure_border, 0.30, "cleared measurement {cleared} keeps the border at {t}");
+            }
+        }
+        // below half amount the original's measurement comes back with the border it was made with
+        let mut original = DevelopSettings::default();
+        original.negative.measured = Some(m);
+        original.negative.measure_border = 0.20;
+        let out = p.apply_on(&current, &original, 0.25);
+        assert_eq!((out.negative.measured, out.negative.measure_border), (Some(m), 0.20));
+        original.negative.measure_border = crate::DEFAULT_MEASURE_BORDER;
+        let out = p.apply_on(&current, &original, 0.25);
+        assert_eq!((out.negative.measured, out.negative.measure_border), (Some(m), crate::DEFAULT_MEASURE_BORDER));
+        let stated = Preset { settings: json!({"negative": {"measured": m, "measure_border": 0.30}}), ..p.clone() };
+        let out = stated.apply_on(&current, &original, 0.25);
+        assert_eq!(out.negative.measure_border, crate::DEFAULT_MEASURE_BORDER, "base measured at the default border");
     }
 
     /// Pixel repairs are the photo's own: a preset's are patched in, and one without them never

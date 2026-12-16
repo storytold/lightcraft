@@ -61,6 +61,7 @@ fn the_keyword_list_shows_every_keyword() {
     run(&mut h, "keyword.create", json!({"name": "Weddings", "parent": "Events"}));
     assert!(has(&h, "keywordRow:Events"), "a keyword with no photos is listed");
     assert!(!has(&h, "keywordRow:Events|Weddings"), "inside a closed level");
+    assert!(!listed(&mut h).contains(&"Events|Weddings".to_string()), "not listed (rather than out of view)");
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordRowToggle:Events"}));
     assert!(has(&h, "keywordRow:Events|Weddings"));
     assert!(has(&h, "keywordCount:mountains"), "photo counts are shown");
@@ -637,9 +638,7 @@ fn ticking_a_keyword_keeps_the_list_in_place() {
     for i in 0..40 {
         run(&mut h, "keyword.create", json!({"name": format!("zz{i:02}")}));
     }
-    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordList:topLevel"}));
-    let row = rect(&h, "keywordRow:zz30");
-    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -(row.top() - 300.0)}));
+    scroll_row_to(&mut h, "keywordRow:zz30", 300.0);
     assert!(rect(&h, "field:keyword").top() < 0.0, "the box is scrolled out of sight");
     let mut box_moved = false;
     let picked: Vec<String> = (30..36).map(|i| format!("zz{i}")).collect();
@@ -682,9 +681,7 @@ fn ticks_in_quick_succession_land_on_their_rows() {
     for i in 0..40 {
         run(&mut h, "keyword.create", json!({"name": format!("zz{i:02}")}));
     }
-    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordList:topLevel"}));
-    let row = rect(&h, "keywordRow:zz30");
-    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -(row.top() - 300.0)}));
+    scroll_row_to(&mut h, "keywordRow:zz30", 300.0);
     let picked: Vec<String> = (30..36).map(|i| format!("zz{i}")).collect();
     for k in &picked {
         // (no settling in between, as a script or a quick hand clicks)
@@ -695,4 +692,154 @@ fn ticks_in_quick_succession_land_on_their_rows() {
     let mut have = keywords_of(&h, ids[0]);
     have.sort();
     assert_eq!(have, picked);
+}
+
+/// Scroll the panel holding the Keyword List until the row `id` is at `y`. Rows out of sight
+/// are not built (issue #4353), so the panel is scrolled toward the row until it is: down when it
+/// comes after the rows built, up when it comes before them.
+pub(crate) fn scroll_row_to(h: &mut Headless, id: &str, y: f32) {
+    let path = id.strip_prefix("keywordRow:").unwrap_or(id).to_string();
+    let place = listed(h).iter().position(|p| *p == path).unwrap_or_else(|| panic!("{path} is not in the list"));
+    ask(h, "ui.hoverWidget", json!({"id": "keywordList:topLevel"}));
+    for _ in 0..50 {
+        if let Some(r) = h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r) {
+            ask(h, "ui.scroll", json!({"dx": 0, "dy": -(r.top() - y)}));
+            return;
+        }
+        let listed = listed(h);
+        let built = keyword_rows(h).first().and_then(|first| listed.iter().position(|p| p == first)).unwrap_or(0);
+        ask(h, "ui.scroll", json!({"dx": 0, "dy": if place < built { 200 } else { -200 }}));
+    }
+    panic!("no {id} after scrolling");
+}
+
+/// The keywords the Keyword List lists, in order, built or not: what a test that a row is not
+/// shown checks, since a row out of view is not built either.
+pub(crate) fn listed(h: &mut Headless) -> Vec<String> {
+    let filter: String = h.view.ctx.data(|d| d.get_temp(egui::Id::unique("keyword-list-filter"))).unwrap_or_default();
+    let open = h.app.ui.keyword_list_open.clone();
+    let (flat, rows) = h.app.caches.keyword_rows(&h.app.session.catalog, &filter, &open);
+    rows.iter().filter_map(|&s| flat.row(s)).map(|r| r.path.to_string()).collect()
+}
+
+/// The keyword rows built this frame.
+fn keyword_rows(h: &Headless) -> Vec<String> {
+    h.app.widgets.iter().filter_map(|(w, _)| w.strip_prefix("keywordRow:")).map(str::to_string).collect()
+}
+
+/// A library with `keywords` top-level keywords (six to a photo), its Keyword List open.
+fn many_keywords(keywords: u64) -> Headless {
+    let mut s = lightcraft_engine::Session::new();
+    for i in 0..keywords / 6 {
+        let path = format!("/lightcraft-kw-test/IMG_{i:05}.jpg");
+        let id = lightcraft_catalog::PhotoId(i + 1);
+        let name = format!("IMG_{i:05}.jpg");
+        let mut p = lightcraft_catalog::Photo::new(id, lightcraft_catalog::Source::File { path }, &name, "JPEG", 60, 40, "2026-01-01T00:00:00");
+        p.meta.keywords = (0..6).map(|k| format!("Keyword {:05}", i * 6 + k)).collect();
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1400.0, 900.0], 1.0);
+    ask(&mut h, "ui.set", json!({"view": "photoGrid", "right": "keywords"}));
+    h
+}
+
+/// Given a library with 3,000 keywords, when the Keyword List is open, then a frame builds only
+/// the few dozen rows near the screen (not all 3,000), and scrolling to the end reaches the last
+/// keyword: the rows out of sight keep their room (issue #4353).
+#[test]
+fn the_keyword_list_builds_only_the_rows_near_the_screen() {
+    const KEYWORDS: u64 = 3000;
+    let mut h = many_keywords(KEYWORDS);
+    let rows = keyword_rows(&h);
+    assert!(!rows.is_empty() && rows.len() < 100, "{} of {KEYWORDS} keyword rows built", rows.len());
+    assert!(rows.contains(&"Keyword 00000".to_string()), "{rows:?}");
+    // all the way down
+    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordList:topLevel"}));
+    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -(KEYWORDS as f32) * 40.0}));
+    for _ in 0..60 {
+        h.step();
+    }
+    let rows = keyword_rows(&h);
+    assert!(!rows.is_empty() && rows.len() < 100, "{} of {KEYWORDS} keyword rows built", rows.len());
+    assert!(rows.contains(&format!("Keyword {:05}", KEYWORDS - 1)), "the last keyword is reached: {rows:?}");
+    assert!(!rows.contains(&"Keyword 00000".to_string()), "{rows:?}");
+}
+
+/// Given a keyword's menu open in a long list, when the list scrolls until its row is far out of
+/// view, then the menu stays open and still acts on that keyword: a row is known by its keyword, not
+/// by where it falls among the rows built, and a row with its menu open is built out of view too.
+#[test]
+fn a_keywords_menu_stays_with_it_while_the_list_scrolls() {
+    let mut h = many_keywords(3000);
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordRow:Keyword 00010", "button": "right"}));
+    assert!(has(&h, "keywordMenu:defaultParent"), "the menu is open");
+    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordRow:Keyword 00004"}));
+    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -4000}));
+    assert!(!keyword_rows(&h).contains(&"Keyword 00000".to_string()), "the list scrolled: {:?}", keyword_rows(&h));
+    let hit = h.app.widget_hits.iter().rev().find(|(w, _)| w == "keywordRow:Keyword 00010").map(|(_, hit)| hit.interact_rect);
+    assert!(hit.is_some_and(|r| !r.is_positive()), "the row is out of view: {hit:?}");
+    assert!(has(&h, "keywordMenu:defaultParent"), "the menu is still open");
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordMenu:defaultParent"}));
+    assert_eq!(h.app.session.catalog.default_keyword_parent().as_deref(), Some("Keyword 00010"));
+}
+
+/// Given a library with 3,000 keywords, when the Keyword List shows the first few dozen, then each
+/// row tells screen readers its place in the whole list and the list's length, so the rows out of
+/// view and not built are still known to be there.
+#[test]
+fn each_row_tells_screen_readers_its_place_in_the_whole_list() {
+    const KEYWORDS: usize = 3000;
+    let mut h = many_keywords(KEYWORDS as u64);
+    h.view.ctx.enable_accesskit();
+    for _ in 0..4 {
+        h.step();
+    }
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    let place = |name: &str| {
+        let node = tree.nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::ListItem && n.label() == Some(name));
+        node.map(|n| (n.position_in_set(), n.size_of_set()))
+    };
+    assert!(keyword_rows(&h).len() < KEYWORDS / 10, "only the rows near the view are built");
+    let (first, second) = (place("Keyword 00000"), place("Keyword 00001"));
+    assert_eq!(first.and_then(|p| p.1), Some(KEYWORDS), "the list's length: {first:?}");
+    assert_eq!(second.and_then(|p| p.1), Some(KEYWORDS));
+    let (a, b) = (first.and_then(|p| p.0), second.and_then(|p| p.0));
+    assert!(a.zip(b).is_some_and(|(a, b)| b == a + 1), "rows in order: {a:?} then {b:?}");
+}
+
+/// Given 3,000 keywords, when a script reveals a row far below the view, then the row is built and
+/// in view, and a click on it picks the keyword: only the rows near the view are built, so a far
+/// row is revealed before it is clicked.
+#[test]
+fn a_script_reveals_a_far_row_then_clicks_it() {
+    let mut h = many_keywords(3000);
+    assert!(!has(&h, "keywordRow:Keyword 02500"), "the row starts out of view, not built");
+    ask(&mut h, "ui.revealWidget", json!({"id": "keywordRow:Keyword 02500"}));
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordRow:Keyword 02500"}));
+    assert_eq!(h.app.ui.keyword_list_selected.as_deref(), Some("Keyword 02500"));
+}
+
+/// Revealing a keyword inside a closed level opens the levels above it. A widget that is not a
+/// Keyword List row, a keyword the library doesn't have, one the filter leaves out, and any row
+/// while the list isn't shown are refused, saying why.
+#[test]
+fn revealing_a_keyword_opens_its_level_and_refuses_what_it_cannot_show() {
+    let (mut h, _) = keywords_panel();
+    run(&mut h, "keyword.create", json!({"name": "Weddings", "parent": "Events"}));
+    assert!(!listed(&mut h).contains(&"Events|Weddings".to_string()), "inside a closed level");
+    ask(&mut h, "ui.revealWidget", json!({"id": "keywordShow:Events|Weddings"}));
+    assert!(has(&h, "keywordShow:Events|Weddings"), "Events is open");
+    let refused = |h: &mut Headless, id: &str| {
+        let r = h.request("ui.revealWidget", json!({"id": id}), T);
+        assert_eq!(r["ok"], false, "{id}: {r}");
+        r["error"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(refused(&mut h, "keywordList:create").contains("not a Keyword List row"));
+    assert!(refused(&mut h, "keywordRow:Lisbon").contains("no keyword"));
+    ask(&mut h, "ui.clickWidget", json!({"id": "field:keywordFilter"}));
+    ask(&mut h, "ui.text", json!({"text": "mountain"}));
+    assert!(refused(&mut h, "keywordRow:Events|Weddings").contains("filter"));
+    ask(&mut h, "ui.revealWidget", json!({"id": "keywordRow:mountains"}));
+    ask(&mut h, "ui.set", json!({"right": "info"}));
+    assert!(refused(&mut h, "keywordRow:mountains").contains("isn't shown"));
 }

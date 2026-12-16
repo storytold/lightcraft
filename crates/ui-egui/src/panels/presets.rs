@@ -269,7 +269,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if !open {
                     continue;
                 }
-                let (first, end) = rows_in_view(ui.cursor().top(), row_h, grp.items.len(), visible);
+                let (first, end) = crate::widgets::visible_rows(ui.cursor().top(), row_h, grp.items.len(), visible);
                 if first > 0 {
                     ui.allocate_space(vec2(ui.available_width(), first as f32 * row_h));
                 }
@@ -447,18 +447,6 @@ fn grouped(ctx: &egui::Context, presets: &PresetList) -> Arc<Vec<Group>> {
     groups
 }
 
-/// The rows `first..end` of a block of `n` rows `row_h` high starting at `top` that meet
-/// `visible`.
-fn rows_in_view(top: f32, row_h: f32, n: usize, visible: Rect) -> (usize, usize) {
-    if row_h <= 0.0 || !top.is_finite() {
-        return (0, n);
-    }
-    // `as usize` saturates (negative and NaN give 0)
-    let first = (((visible.top() - top) / row_h).floor() as usize).min(n);
-    let end = (((visible.bottom() - top) / row_h).ceil() as usize).clamp(first, n);
-    (first, end)
-}
-
 /// The part of a `size` image that covers `r` (centre crop), as texture coordinates.
 pub fn cover_uv(r: Rect, size: [usize; 2]) -> Rect {
     let a = size[0] as f32 / size[1].max(1) as f32;
@@ -532,7 +520,7 @@ mod tests {
         let before = h.state().session.develop_of(photo).unwrap();
         let row = first_row(&h);
         let preset = h.state().session.presets.iter().find(|p| row == format!("preset:{}", p.id)).unwrap().clone();
-        let expected = h.state().session.preset_applied(photo, &preset, 1.0).unwrap();
+        let expected = h.state_mut().session.preset_applied(photo, &preset, 1.0).unwrap();
         let commits = h.state().session.commits();
         pointer(&mut h, &row, egui::PointerButton::Primary);
         assert_eq!(h.state().session.commits(), commits + 1);
