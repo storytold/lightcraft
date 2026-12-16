@@ -77,12 +77,15 @@ pub struct FolderRecord {
     /// A colour label, as a photo has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<ColorLabel>,
+    /// Subfolder names omitted at any depth when this folder is synchronized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_exclusions: Vec<String>,
 }
 
 impl FolderRecord {
     /// Whether the record says nothing (and so is not kept).
     pub fn is_empty(&self) -> bool {
-        self.label.is_none()
+        self.label.is_none() && self.sync_exclusions.is_empty()
     }
 }
 
@@ -191,6 +194,18 @@ impl Catalog {
     /// The colour label of folder `path`, however it is spelled.
     pub fn folder_color_label(&self, path: &str) -> Option<ColorLabel> {
         self.folder_record(path).and_then(|r| r.label)
+    }
+
+    /// Names to skip when synchronizing this root. Child roots have independent settings.
+    pub fn sync_exclusions(&self, path: &str) -> &[String] {
+        self.folder_record(path).map_or(&[], |record| &record.sync_exclusions)
+    }
+
+    /// Keep a folder's label when changing how it is synchronized.
+    pub fn sync_exclusions_op(&self, path: &str, names: Vec<String>) -> Op {
+        let mut record = self.folder_record(path).cloned().unwrap_or_default();
+        record.sync_exclusions = names;
+        Op::SetFolderRecord { folder: path.to_string(), record: Some(record) }
     }
 
     /// The op that gives folder `path` colour label `label` (`None`: takes it off), keeping the

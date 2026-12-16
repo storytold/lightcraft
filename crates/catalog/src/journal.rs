@@ -76,6 +76,7 @@
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | smart albums with missing metadata | `Filter.missing` |
 //! | 20 | smart albums with JPEG photos only | `Filter.jpeg_only` |
+//! | 21 | excluded subfolders on a synchronization root | `FolderRecord.sync_exclusions` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -131,7 +132,7 @@ const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -1025,7 +1026,7 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
-    /// Older readers would lose source facts or silently drop a smart album constraint.
+    /// Older readers would lose source facts, smart album constraints or folder exclusions.
     /// Wait for a current snapshot before writing these changes to the log.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         if self.behind.is_none() {
@@ -1038,6 +1039,7 @@ impl Journal {
                 Op::AddPhoto { photo } if photo.source_relative_wb.is_some() => return true,
                 Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| f.missing.is_some() || f.jpeg_only) => return true,
                 Op::SetAlbumRules { rules, .. } if rules.missing.is_some() || rules.jpeg_only => return true,
+                Op::SetFolderRecord { record: Some(record), .. } if !record.sync_exclusions.is_empty() => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }

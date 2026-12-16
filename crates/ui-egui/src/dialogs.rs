@@ -350,7 +350,7 @@ pub(crate) fn show_under_prompt(app: &mut LightcraftApp, ctx: &egui::Context, sh
 
 /// A framework button in a dialog body, registered as `name` with its real response. True when it was clicked in a
 /// real run.
-fn dialog_button(ui: &mut egui::Ui, name: &str, label: &str) -> bool {
+pub(crate) fn dialog_button(ui: &mut egui::Ui, name: &str, label: &str) -> bool {
     use craft::ui::buttons::Button;
     use craft::ui::contract::{Props as _, Show as _};
     let shown = Button::new(crate::i18n::tr(label).to_owned()).id_salt(("lc-dialog-button", name)).show(ui);
@@ -1055,7 +1055,7 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     );
     let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
         if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
-    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules))
+    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules && !crate::sync::pending_exclusions(app, dlg)))
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.

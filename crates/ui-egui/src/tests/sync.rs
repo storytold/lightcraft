@@ -165,6 +165,37 @@ fn counts(h: &Headless) -> crate::state::SyncCounts {
 }
 
 #[test]
+fn sync_exclusions_rescan_before_confirm_and_return_with_the_folder() {
+    let dir = Scratch::new("skip-subfolders");
+    let folder = dir.path("trip");
+    let mut h = imported_folder(&dir, || {
+        write_png(&dir.path("trip/June/EXPORTS/proof.png"), 3);
+        write_png(&dir.path("trip/June/RAW/original.png"), 4);
+    });
+    open_and_scan(&mut h, &folder);
+    assert_eq!(counts(&h).new, 2);
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":"field:syncExclusions"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.text", json!({"text":"EXPORTS"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(crate::sync::pending_exclusions(&h.app, h.app.ui.dialog.as_ref().unwrap()));
+    let draft = h.app.ui.dialog.clone().unwrap();
+    assert!(crate::sync::confirm(&mut h.app, &draft).is_err());
+    assert!(h.app.sync_run.is_none());
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":"button:syncSaveExclusions"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.new == 1)));
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), ["a.png", "b.png", "original.png"]);
+    open_and_scan(&mut h, &folder);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { exclusions, .. }) if exclusions == "EXPORTS"));
+    assert!(counts(&h).up_to_date());
+}
+
+#[test]
 fn the_dialog_keeps_its_changed_paths_when_automation_rescans_the_same_folder() {
     let dir = Scratch::new("changed-paths");
     let (a, b) = (dir.path("trip/a.png"), dir.path("trip/b.png"));
@@ -380,6 +411,7 @@ fn a_synchronize_and_an_import_never_run_at_once() {
     assert!(r.is_ok(), "{r:?}");
     assert!(h.app.import.is_some());
     let d = Dialog::SynchronizeFolder {
+        exclusions: String::new(),
         path: dir.path("trip"),
         name: "trip".into(),
         disk: false,

@@ -13,11 +13,32 @@ fn path(p: &Value, c: &str) -> Result<String> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
+            query "folder.syncExclusions",
+            "Folder Sync Exclusions",
+            [],
+            None,
+            "{path} — subfolder names skipped at every depth when this root is synchronized → {path, names}.",
+            always,
+            |s, p| {
+                let root = path(p, "folder.syncExclusions")?;
+                Ok(json!({"path":root,"names":s.catalog.sync_exclusions(&root)}))
+            }
+        ),
+        cmd!(
+            "folder.setSyncExclusions",
+            "Set Folder Sync Exclusions",
+            [],
+            None,
+            "{path, names: [name]} — replace this root's list of subfolders to skip during synchronization. Each name (or **/name/**) matches one complete directory name at any depth. No other patterns. Use [] to clear. Existing photos are left alone.",
+            always,
+            set_exclusions
+        ),
+        cmd!(
             query "folder.scanChanges",
             "Scan Folder for Changes",
             [],
             None,
-            "{path, disk?: bool (a whole disk or share, or a folder holding disks)} — compare a folder of the library (and the folders inside it) with the disk; changes nothing → {path, new: [{path, name, format, …}] files the library doesn't have, duplicates: files whose content it already has, unreadable: [{path, error}], changed: [{id, path}] originals with a different byte length at the same path (photo.reload reads them again), missing: [{id, path}] photos whose file is gone, moved: [{id, from, to}] photos whose file is elsewhere in the folder (same content), metadata: [{id, path}] photos whose XMP sidecar was saved after they came in or were last edited here and says something the library doesn't}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders.",
+            "{path, disk?: bool (a whole disk or share, or a folder holding disks)} — compare a folder of the library (and the folders inside it) with the disk; changes nothing → {path, new: [{path, name, format, …}] files the library doesn't have, duplicates: files whose content it already has, unreadable: [{path, error}], changed: [{id, path}] originals with a different byte length at the same path (photo.reload reads them again), missing: [{id, path}] photos whose file is gone, moved: [{id, from, to}] photos whose file is elsewhere in the folder (same content), metadata: [{id, path}] photos whose XMP sidecar was saved after they came in or were last edited here and says something the library doesn't}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders and this root's excluded subfolders (folder.syncExclusions).",
             always,
             |s, p| {
                 const C: &str = "folder.scanChanges";
@@ -33,11 +54,40 @@ pub fn specs() -> Vec<CommandSpec> {
             "Synchronize Folder",
             [],
             None,
-            "{path, disk?: bool, scanned?: bool, importNew?: true, relinkMoved?: true, removeMissing?: false, readMetadata?: false} — bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); acts on the last folder.scanChanges of the folder while it is current (the folder's photos unchanged), else scans again — or, with `scanned: true`, refuses; one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]]}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders.",
+            "{path, disk?: bool, scanned?: bool, importNew?: true, relinkMoved?: true, removeMissing?: false, readMetadata?: false} — bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); acts on the last folder.scanChanges of the folder while it is current (the folder's photos unchanged), else scans again — or, with `scanned: true`, refuses; one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]]}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders and this root's excluded subfolders (folder.syncExclusions).",
             always,
             sync
         ),
     ]
+}
+
+fn set_exclusions(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "folder.setSyncExclusions";
+    let root = path(p, C)?;
+    let names = p["names"].as_array().ok_or_else(|| bad(C, "expected a list of subfolder names in 'names'"))?;
+    let mut keep = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in names {
+        let raw = raw.as_str().ok_or_else(|| bad(C, "expected a subfolder name"))?.trim();
+        let name = raw.strip_prefix("**/").and_then(|n| n.strip_suffix("/**")).unwrap_or(raw);
+        if matches!(name, "" | "." | "..") || name.contains(['/', '\\', '*', '?', '[', ']']) || name.chars().any(char::is_control) {
+            return Err(bad(C, "use a subfolder name such as EXPORTS or **/EXPORTS/**"));
+        }
+        if seen.insert(lightcraft_catalog::query::folder_key(name)) {
+            keep.push(name.to_string());
+        }
+    }
+    let previous = s.catalog.sync_exclusions(&root);
+    if previous != keep {
+        if !keep.is_empty() {
+            let f = lightcraft_catalog::Filter { library_folder: Some(root.clone()), ..Default::default() };
+            if s.catalog.query(&f, &Default::default()).is_empty() {
+                return Err(bad(C, format!("{root}: no photo in the library was imported from it")));
+            }
+        }
+        s.commit("Set Folder Sync Exclusions", s.catalog.sync_exclusions_op(&root, keep))?;
+    }
+    Ok(json!({"path":root,"names":s.catalog.sync_exclusions(&root)}))
 }
 
 fn sync(s: &mut Session, p: &Value) -> Result<Value> {

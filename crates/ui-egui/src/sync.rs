@@ -63,6 +63,7 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     app.sync = Some(SyncTask { path: path.to_string(), name: name.to_string(), progress, rx, guard });
     let d = SyncChoice::default();
     app.ui.dialog = Some(Dialog::SynchronizeFolder {
+        exclusions: app.session.catalog.sync_exclusions(path).join("\n"),
         path: path.to_string(),
         name: name.to_string(),
         disk,
@@ -160,15 +161,47 @@ fn progress(app: &LightcraftApp) -> Option<ScanStage> {
     })
 }
 
+/// Never run a sync from a preview made with a different set of exclusions.
+pub(crate) fn pending_exclusions(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    matches!(dlg, Dialog::SynchronizeFolder { path, exclusions, .. } if *exclusions != app.session.catalog.sync_exclusions(path).join("\n"))
+}
+
+fn exclusion_field(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, name: &str, disk: bool, exclusions: &mut String) -> bool {
+    let label = crate::i18n::tr("Skip subfolders named");
+    ui.label(label);
+    crate::text_field::TextField::multiline("field:syncExclusions", exclusions)
+        .label(label)
+        .hint(crate::i18n::tr("One name per line, at any depth"))
+        .rows(2)
+        .width(ui.available_width())
+        .show(ui);
+    if *exclusions == app.session.catalog.sync_exclusions(path).join("\n") {
+        return false;
+    }
+    if crate::dialogs::dialog_button(ui, "button:syncSaveExclusions", "Save and Rescan") {
+        let names: Vec<_> = exclusions.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        let saved = app.run("folder.setSyncExclusions", json!({"path":path,"names":names}));
+        if let Err(e) = saved.and_then(|_| open(app, path, name, disk)) {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+    true
+}
+
 /// The dialog's body.
-pub fn body(app: &LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
-    let Dialog::SynchronizeFolder { path, name, counts, import_new, relink_moved, remove_missing, read_metadata, .. } = dlg else { return };
+pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
+    let Dialog::SynchronizeFolder { path, name, disk, exclusions, counts, import_new, relink_moved, remove_missing, read_metadata } = dlg else {
+        return;
+    };
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(420.0);
     ui.label(crate::i18n::tr("Bring the library up to date with this folder and the folders inside it:"));
     ui.label(egui::RichText::new(name.as_str()).strong());
     ui.label(egui::RichText::new(path.as_str()).color(t.text_dim));
     ui.add_space(6.0);
+    if exclusion_field(app, ui, path, name, *disk, exclusions) {
+        return;
+    }
     let Some(c) = counts.as_ref() else {
         ui.horizontal(|ui| {
             crate::progress::spinner(ui, 14.0);
@@ -237,6 +270,9 @@ pub fn body(app: &LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
 /// stale (the folder's photos changed meanwhile) is refused and made again, keeping the choices.
 /// A folder that is up to date has nothing to hand over: confirming it only closes the dialog.
 pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
+    if pending_exclusions(app, dlg) {
+        return Err(crate::i18n::tr("Save the subfolder exclusions and rescan before synchronizing.").to_owned());
+    }
     let Dialog::SynchronizeFolder { path, name, disk, counts: Some(counts), import_new, relink_moved, remove_missing, read_metadata, .. } = dlg
     else {
         return Err("the folder is still being scanned".into());

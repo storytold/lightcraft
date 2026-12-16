@@ -410,6 +410,9 @@ pub enum Dialog {
         /// A whole disk, or a folder holding disks (`folder.synchronize` `disk`).
         #[serde(default)]
         disk: bool,
+        /// One excluded directory name per line. Save and rescan before applying new rules.
+        #[serde(default)]
+        exclusions: String,
         /// What the scan found (`None` while it runs).
         counts: Option<SyncCounts>,
         import_new: bool,

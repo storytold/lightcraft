@@ -75,7 +75,7 @@ pub fn expand(paths: &[String], skip: Option<&Path>) -> Vec<String> {
 
 /// [`expand`] with the walk bounded by `limits` → (files, whether a walk stopped at a bound).
 pub fn expand_within(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> (Vec<String>, bool) {
-    expand_noting(paths, skip, limits, None)
+    expand_noting(paths, skip, limits, None, &|_| true)
 }
 
 /// [`expand_within`], handing the listing of every folder that is walked to `note`
@@ -85,8 +85,9 @@ pub(crate) fn expand_noting(
     skip: Option<&Path>,
     limits: crate::walk::Limits,
     note: Option<crate::walk::NoteFolder>,
+    enter: &dyn Fn(&Path) -> bool,
 ) -> (Vec<String>, bool) {
-    let e = expand_report_noting(paths, skip, limits, note);
+    let e = expand_filtered(paths, skip, limits, note, false, &|_| false, enter);
     (e.files, e.truncated)
 }
 
@@ -141,9 +142,21 @@ pub(super) fn expand_report_knowing(
     paths: &[String],
     skip: Option<&Path>,
     limits: crate::walk::Limits,
+    note: Option<crate::walk::NoteFolder>,
+    timed: bool,
+    known_file: &dyn Fn(&Path) -> bool,
+) -> Expansion {
+    expand_filtered(paths, skip, limits, note, timed, known_file, &|_| true)
+}
+
+fn expand_filtered(
+    paths: &[String],
+    skip: Option<&Path>,
+    limits: crate::walk::Limits,
     mut note: Option<crate::walk::NoteFolder>,
     timed: bool,
     known_file: &dyn Fn(&Path) -> bool,
+    enter: &dyn Fn(&Path) -> bool,
 ) -> Expansion {
     let mut out = Expansion::default();
     for p in paths {
@@ -161,8 +174,8 @@ pub(super) fn expand_report_knowing(
             };
             let w = match note.as_mut() {
                 Some(note) if timed => crate::walk::files_in_noting_timed(p, skip, limits, keep, &mut **note),
-                Some(note) => crate::walk::files_in_noting(p, skip, limits, keep, &mut **note),
-                None => crate::walk::files_in(p, skip, limits, keep),
+                Some(note) => crate::walk::files_in_noting_entering(p, skip, limits, keep, &mut **note, enter),
+                None => crate::walk::files_in_entering(p, skip, limits, keep, enter),
             };
             if w.truncated {
                 log::warn!(

@@ -308,6 +308,18 @@ pub fn files_in_noting(root: &Path, library: Option<&Path>, limits: Limits, keep
     walk(root, library, limits, keep, |_| true, Some((note, false)))
 }
 
+/// As in [`files_in_noting`], but a folder declined by `enter` is never listed.
+pub(crate) fn files_in_noting_entering(
+    root: &Path,
+    library: Option<&Path>,
+    limits: Limits,
+    keep: impl FnMut(&Path) -> bool,
+    note: NoteFolder,
+    enter: impl FnMut(&Path) -> bool,
+) -> Walked {
+    walk(root, library, limits, keep, enter, Some((note, false)))
+}
+
 /// [`files_in_noting`], also reading each folder's modification time (before it is listed; a round
 /// trip on a network share) and handing it over when it is old enough to show a later change.
 pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {

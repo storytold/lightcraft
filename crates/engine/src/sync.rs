@@ -108,6 +108,9 @@ pub struct SyncInput {
 pub struct FolderChanges {
     /// The folder, as asked for.
     pub path: String,
+    /// Subfolders omitted at any depth, as saved on this root at scan time.
+    #[serde(rename = "excludedSubfolders", skip_serializing_if = "Vec::is_empty")]
+    pub excluded_subfolders: Vec<String>,
     /// Files to import.
     pub new: Vec<ImportCandidate>,
     /// Files whose content the library already has (under another path).
@@ -222,11 +225,24 @@ impl SyncInput {
 /// library's photos, which run on several threads too. Stops early when `progress.files.cancel`
 /// is set.
 pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
-    let SyncInput { folder, scan, ids, naming, region_frame, labels, detector_edits } = input;
+    let SyncInput { folder, scan, mut ids, naming, region_frame, labels, detector_edits } = input;
+    let excluded_subfolders = labels.sync_exclusions(&folder).to_vec();
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
-        return FolderChanges { path: folder, seen, detector_edits, offline: true, ..Default::default() };
+        return FolderChanges { path: folder, excluded_subfolders, seen, detector_edits, offline: true, ..Default::default() };
+    }
+    // Exclusions apply to both sides of the comparison. Never stat, relink or mark missing an
+    // original under a skipped directory. Keep the unfiltered snapshot for the stale-scan check.
+    let skipped: std::collections::HashSet<_> = excluded_subfolders.iter().map(|name| lightcraft_catalog::query::folder_key(name)).collect();
+    let skip = |name: &str| !skipped.is_empty() && skipped.contains(&lightcraft_catalog::query::folder_key(name));
+    if !skipped.is_empty() {
+        ids.retain(|id| {
+            let Some(file) = labels.photo(*id).and_then(|p| p.library_file()) else { return true };
+            let Some(mut parts) = lightcraft_catalog::query::folder_rest(file, &folder) else { return true };
+            parts.pop(); // a file named like a skipped folder is still a file
+            !parts.iter().any(|name| skip(name))
+        });
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
     // session waits, and not at all for a folder that is not there)
@@ -252,12 +268,13 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
             progress.files_listed.fetch_add(files, Relaxed);
             listing.note(dir, names, complete, || progress.files.cancel.load(Relaxed))
         }),
+        &|dir| !dir.file_name().and_then(|name| name.to_str()).is_some_and(skip),
     );
     progress.listed.store(true, std::sync::atomic::Ordering::Release);
     // ✕ during the listing: its result is not used, so nothing more is asked of the disk (the files' cached probes
     // would each be checked against the file, a round trip per file on a network share)
     if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return FolderChanges { path: folder, seen, detector_edits, ..Default::default() };
+        return FolderChanges { path: folder, excluded_subfolders, seen, detector_edits, ..Default::default() };
     }
     let listing = &listing;
     // (no threads on the web: one after the other there)
@@ -277,7 +294,7 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, seen, detector_edits, ..Default::default() };
+    let mut changes = FolderChanges { path: folder, excluded_subfolders, seen, detector_edits, ..Default::default() };
     for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
@@ -637,7 +654,9 @@ impl Session {
     /// removal, a manual Detect Faces, an undo or a redo) does, also when it came while the scan ran.
     pub fn take_folder_changes(&mut self, path: &str) -> Option<FolderChanges> {
         let c = self.folder_changes.take()?;
-        if lightcraft_catalog::query::folder_key(&c.path) != lightcraft_catalog::query::folder_key(path) {
+        if lightcraft_catalog::query::folder_key(&c.path) != lightcraft_catalog::query::folder_key(path)
+            || c.excluded_subfolders != self.catalog.sync_exclusions(path)
+        {
             return None;
         }
         let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
@@ -750,6 +769,9 @@ impl SyncJob {
     pub fn start(s: &mut Session, changes: FolderChanges, choice: SyncChoice) -> Result<(SyncWork, SyncCommit)> {
         if changes.offline {
             return Err(not_there(&changes.path));
+        }
+        if changes.excluded_subfolders != s.catalog.sync_exclusions(&changes.path) {
+            return Err(invalid("folder exclusions changed since the scan: scan again"));
         }
         let FolderChanges { new, missing, metadata, moved, probes, .. } = changes;
         let opts = ImportOptions { mode: ImportMode::Add, ..Default::default() };

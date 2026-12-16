@@ -469,3 +469,17 @@ A center `move` can include `before` (panel ID or null to append) for tab order.
 The equivalent `{"action": ...}` form accepts a serialized shared docking action;
 this is also the form emitted by the renderer. Protected-canvas and app-specific panel
 rules apply equally to both forms.
+
+### Skip subfolders during synchronization
+
+Use **Synchronize Folder** → **Skip subfolders named** and enter one directory name per line.
+**Save and Rescan** saves the list on that folder and starts a fresh preview.
+A scan of that folder skips matching subfolders at any depth, including new ones.
+A photo already in a skipped subfolder stays in the catalog even if its file is missing.
+Scanning another root uses that root’s own list. Imports and browsing are unchanged.
+
+`folder.setSyncExclusions` accepts `{"path":"/photos","names":["EXPORTS","Proofs"]}`.
+Use `[]` to clear the list. A name matches a complete directory name with the library’s
+usual case rules. `**/EXPORTS/**` is also accepted. Other wildcard patterns are unsupported.
+`folder.syncExclusions` takes `{"path":"/photos"}` and returns the saved names.
+`folder.scanChanges` includes `excludedSubfolders` when the list is nonempty.

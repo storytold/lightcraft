@@ -284,6 +284,54 @@ fn scan(s: &mut Session, path: &str) -> Value {
     s.execute("folder.scanChanges", &json!({"path": path})).unwrap()
 }
 
+#[test]
+fn sync_exclusions_prune_new_subtrees_and_protect_catalogued_photos() {
+    let dir = Scratch::new("skip-subfolders");
+    let root = dir.path("Library");
+    let old = dir.path("Library/2025/EXPORTS/old.png");
+    write_png(&old, 1);
+    write_png(&dir.path("Library/2025/RAW/first.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[root]})).unwrap();
+    s.execute("folder.label", &json!({"path":root, "label":"green"})).unwrap();
+    std::fs::remove_file(&old).unwrap();
+    scan(&mut s, &root);
+    let earlier = s.folder_changes.clone().unwrap();
+    let set = |s: &mut Session, names: Value| s.execute("folder.setSyncExclusions", &json!({"path":root,"names":names}));
+    let saved = set(&mut s, json!(["**/EXPORTS/**", "EXPORTS"])).unwrap();
+    assert_eq!(saved["names"], json!(["EXPORTS"]));
+    assert!(s.catalog.folder_color_label(&root).is_some());
+    assert!(crate::sync::synchronize(&mut s, earlier, Default::default()).is_err());
+    assert!(s.execute("folder.synchronize", &json!({"path":root,"scanned":true,"removeMissing":true})).is_err());
+    assert!(set(&mut s, json!(["EXPORT*"])).is_err());
+    assert!(set(&mut s, json!(["../outside"])).is_err());
+    let keep = dir.path("Library/2026/Wedding/RAW/second.png");
+    let similar = dir.path("Library/2026/EXPORTS-old/proof.png");
+    write_png(&keep, 3);
+    write_png(&similar, 4);
+    write_png(&dir.path("Library/2026/Wedding/EXPORTS/extra/new.png"), 5);
+    write_png(&dir.path("Library/2025/EXPORTS/proof.png"), 6);
+    s.execute("folder.label", &json!({"path":root,"label":"none"})).unwrap();
+    let changes = scan(&mut s, &root);
+    assert_eq!(changes["excludedSubfolders"], json!(["EXPORTS"]));
+    assert_eq!(changes["missing"], json!([]));
+    let found = changes["new"].as_array().unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().any(|f| f["path"] == keep) && found.iter().any(|f| f["path"] == similar));
+    let done = s.execute("folder.synchronize", &json!({"path":root,"scanned":true,"removeMissing":true})).unwrap();
+    assert_eq!(done["imported"], 2);
+    assert_eq!(done["removed"], 0);
+    // The same disk paths under a different sync root have their own settings.
+    let nested = scan(&mut s, &dir.path("Library/2025"));
+    assert_eq!(nested["missing"][0]["path"], old);
+    assert_eq!(nested["new"].as_array().unwrap().len(), 1);
+    set(&mut s, json!([])).unwrap();
+    assert!(s.catalog.folder_record(&root).is_none());
+    assert_eq!(scan(&mut s, &root)["missing"][0]["path"], old);
+    s.undo_step().unwrap();
+    assert_eq!(scan(&mut s, &root)["missing"], json!([]));
+}
+
 /// A library made in a folder of photos (`TAKEN/` holds the catalog and `TAKEN/misc/`): a photo
 /// added to `misc/` is new, whether `misc/` or the library's whole folder is scanned, and
 /// synchronizing imports it. The thumbnail cache and the copied originals beside it are not new
