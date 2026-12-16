@@ -41,6 +41,7 @@
 - Convert Negative acts on the selection: every selected frame is converted and measured on its own scan, in one undo step, and the app says how many frames could not be measured.
 - Copy Settings, Sync and Create Preset list **Negative Measurement** apart from **Convert Negative**, both ticked by default. Pasting the conversion alone keeps each frame's own measurement and measures a frame that has none.
 - **Measure Selection as a Roll** measures the selected frames together and gives every frame that one measurement (`develop.negativeRoll`).
+- An import that converts a negative (an import preset, a default preset, Auto Import or a sidecar) measures each scan that has no measurement of its own, on the import's worker, and an Auto white balance is worked out on the measured positive. A frame with no tonal range imports converted without a measurement, and the import says so (`notMeasured`).
 
 ### Close or group panels from their tool icons
 - Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.

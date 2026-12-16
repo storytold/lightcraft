@@ -70,6 +70,28 @@ measurement border, and the black and white points and the balance come from all
 with no pixels to read (its crop is too small) is left as it was and listed. It does not switch conversions on or
 change their other settings.
 
+### Importing converted scans
+
+An import measures every scan whose settings come out of it with the conversion on and no measurement: an import
+preset, a default preset (Auto Import uses these), or an XMP sidecar can switch it on. The measurement is the one
+Convert Negative makes when it switches the conversion on: the preview-size scan, inside the photo's own crop and
+orientation, with its measurement border and balance choice. The import's worker reads the scans a few at a time and
+keeps only each measurement and the settings it was made with, so a long import holds no scans in memory and the
+interface thread reads none. The commit stores the measurement when the photo's final settings still have those
+inputs. Settings that state their own `measured` (a sidecar, or a preset with the Negative Measurement group) keep
+it. An Auto white balance in the same import is worked out afterwards, on the measured positive.
+
+A frame with no tonal range to measure, a scan that can't be read, and a photo whose settings changed while the
+import ran (a default preset was edited) import converted without a measurement, from the film preset's levels. The
+import result lists them as `notMeasured: [{id, reason}]`, and the app shows a toast: the reason for one photo, a
+count for several.
+
+A linear scan has to carry its encoding. A TIFF or PNG with an embedded matrix and curve ICC profile whose curve is a
+gamma of 1.0 reaches the conversion with its channels as scanned (16-bit values go through the profile's
+per-value table, which is the identity for gamma 1.0). An integer file with no profile is read as sRGB, so its values
+are linearized with the sRGB curve, which a scan that is already linear does not need and which darkens it. A
+profile the decoder can't use is read as sRGB as well. A floating-point file with no profile is read as linear.
+
 ### Sliders
 
 | Control | Range | Default | Panel |
