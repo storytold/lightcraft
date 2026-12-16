@@ -39,7 +39,7 @@ fn filter(app: &mut LightcraftApp, patch: Value) {
 
 /// Whether this pass draws nothing the user can reach: a sizing or measuring run publishes no
 /// automation names and runs no command.
-fn measuring(ui: &egui::Ui) -> bool {
+pub(crate) fn measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
 }
 
@@ -90,7 +90,7 @@ fn toggle(ui: &mut egui::Ui, id: &str, on: bool, tip: &str, glyph: FilterGlyph) 
 /// A dropdown face: the framework push button showing `text` and the menu chevron, lit while its
 /// filter `active`, published as `dropdown:<id>`. The caller hangs a framework menu from the
 /// returned response.
-fn dropdown_face(ui: &mut egui::Ui, id: &str, text: &str, active: bool) -> egui::Response {
+pub(crate) fn dropdown_face(ui: &mut egui::Ui, id: &str, text: &str, active: bool) -> egui::Response {
     let shown = Button::new(text.to_owned())
         .id(egui::Id::unique(("filter-dropdown", id)))
         .size(craft::theme::ControlSize::Sm)
@@ -135,7 +135,7 @@ fn menu_closed(ui: &egui::Ui, opener: &egui::Response, closed: bool) {
 
 /// One row of a value menu: radio-marked while `checked`, the lead when the menu opens. `caption` is
 /// shown as it is (it may be a user's keyword or camera name). True when the row ran.
-fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checked: bool) -> bool {
+pub(crate) fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checked: bool) -> bool {
     let row = MenuItem::new(caption.replace('&', "&&")).id_salt(salt).entry_checked(checked);
     let row = if checked { row.default_stop() } else { row };
     let out = row.show(ui);
@@ -144,7 +144,7 @@ fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checke
 
 /// A dropdown showing `current`; `items` are (label, filter patch, selected).
 fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, current: &str, active: bool, items: Vec<(String, Value, bool)>) {
-    let user_names = matches!(id, "camera" | "lens" | "keyword");
+    let user_names = matches!(id, "camera" | "lens" | "keyword" | "filmStock" | "filmCamera" | "filmLens");
     let shown = if active && user_names { current.to_owned() } else { crate::i18n::tr(current).to_owned() };
     let face = dropdown_face(ui, &format!("filter-{id}"), &shown, active);
     let mut chosen = None;
@@ -441,12 +441,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // metadata pickers
     let ui: &mut egui::Ui = if two_rows { &mut row2 } else { &mut row1 };
     let values = app.caches.filter_values(&app.session.catalog);
-    let (cameras, lenses, keywords) = (values.cameras.clone(), values.lenses.clone(), values.keywords.clone());
     for (id, key, all_label, current, values) in [
-        ("camera", "camera", "Camera", f.camera.clone(), cameras),
-        ("lens", "lens", "Lens", f.lens.clone(), lenses),
-        ("keyword", "keyword", "Keyword", f.keyword.clone(), keywords),
+        ("camera", "camera", "Camera", f.camera.clone(), values.cameras.clone()),
+        ("lens", "lens", "Lens", f.lens.clone(), values.lenses.clone()),
+        ("keyword", "keyword", "Keyword", f.keyword.clone(), values.keywords.clone()),
+        ("filmStock", "filmStock", "Film stock", f.film_stock.clone(), values.film_stocks.clone()),
+        ("filmCamera", "filmCamera", "Film camera", f.film_camera.clone(), values.film_cameras.clone()),
+        ("filmLens", "filmLens", "Film lens", f.film_lens.clone(), values.film_lenses.clone()),
     ] {
+        // the film pickers appear once the library holds a film note to pick
+        if values.is_empty() && current.is_none() && id.starts_with("film") {
+            continue;
+        }
         let mut items = vec![(format!("Any {}", all_label.to_lowercase()), json!({key: Value::Null}), current.is_none())];
         items.extend(values.into_iter().map(|v| (v.clone(), json!({key: v.clone()}), current.as_deref() == Some(v.as_str()))));
         let shown = current.clone().unwrap_or_else(|| all_label.to_string());

@@ -95,10 +95,14 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // what was shot on a film photo (the camera card above names the scanner or the camera that copied it)
         let small_label = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).size(11.5).color(t.text_dim));
         small_label(ui, "Film");
-        for (label, key, value) in
-            [("Film stock", "filmStock", &m.film_stock), ("Film camera", "filmCamera", &m.film_camera), ("Film lens", "filmLens", &m.film_lens)]
-        {
+        let values = app.caches.filter_values(&app.session.catalog);
+        for (label, key, value, library, menu) in [
+            ("Film stock", "filmStock", &m.film_stock, &values.film_stocks, "Film stock from library"),
+            ("Film camera", "filmCamera", &m.film_camera, &values.film_cameras, "Film camera from library"),
+            ("Film lens", "filmLens", &m.film_lens, &values.film_lenses, "Film lens from library"),
+        ] {
             meta_field(app, ui, label, key, value, 1, mixed.contains(&key), &targets);
+            from_library(app, ui, menu, key, value, library, &targets);
         }
         // file: name (rename), path (reveal), capture time (edit)
         let small = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).size(11.5).color(t.text_dim));
@@ -457,6 +461,38 @@ pub(crate) fn mixed_meta(catalog: &lightcraft_catalog::Catalog, ids: &[PhotoId],
         }
     }
     mixed
+}
+
+/// A menu of the values the library's photos already hold for the text field `key`, so a film stock or camera named
+/// on one photo is picked, not retyped, on the next: choosing a row sets the field on the photos `targets`. Its
+/// button is named for the field (`label`, translated), since three of them sit on the panel. Nothing is drawn while
+/// the library holds no value, and the row of the shown value is marked.
+fn from_library(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str, value: &str, library: &[String], targets: &[PhotoId]) {
+    use craft::ui::contract::{Props as _, ShowContainer as _, Trigger};
+    use craft::ui::menu::Menu;
+    if library.is_empty() {
+        return;
+    }
+    let text = crate::i18n::tr(label).to_owned();
+    let face = crate::panels::filterbar::dropdown_face(ui, &format!("info-{key}"), &text, false);
+    // (a measuring or sizing run draws no menu: its rows would claim the menu's ids a second time in the pass)
+    if crate::panels::filterbar::measuring(ui) {
+        ui.add_space(6.0);
+        return;
+    }
+    let mut chosen = None;
+    Menu::new(text).id_salt(("info-library-menu", key)).values().opened_by(&face, Trigger::Click).show(ui, |ui, _| {
+        for v in library {
+            // a value the library names is data, shown as it is
+            if crate::panels::filterbar::value_row(ui, (key, v.as_str()), v, v == value) {
+                chosen = Some(v.clone());
+            }
+        }
+    });
+    if let Some(v) = chosen {
+        let _ = app.run("photo.setMeta", json!({"ids": targets.iter().map(|id| id.0).collect::<Vec<_>>(), key: v}));
+    }
+    ui.add_space(6.0);
 }
 
 /// Target Photo / Selected Photos: whose metadata the fields below show while several photos

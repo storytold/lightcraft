@@ -39,6 +39,9 @@ pub struct FilterValues {
     pub cameras: Vec<String>,
     pub lenses: Vec<String>,
     pub keywords: Vec<String>,
+    pub film_stocks: Vec<String>,
+    pub film_cameras: Vec<String>,
+    pub film_lenses: Vec<String>,
 }
 
 /// What the smart-album rule dialog shows besides the rules themselves: their problems (each row
@@ -267,7 +270,7 @@ impl Caches {
         self.date_groups = Some((cat.revision, g.clone()));
         g
     }
-    /// Cameras, lenses and keywords in the library (filter bar pickers).
+    /// Cameras, lenses, keywords and film notes in the library (filter bar pickers, Info panel menus).
     pub fn filter_values(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<FilterValues> {
         match &self.filter_values {
             Some((r, v)) if *r == cat.revision => v.clone(),
@@ -283,6 +286,9 @@ impl Caches {
                     cameras: distinct(lib().map(|p| p.meta.camera.clone()).collect()),
                     lenses: distinct(lib().map(|p| p.meta.lens.clone()).collect()),
                     keywords: cat.keywords().into_iter().map(|(k, _)| k).collect(),
+                    film_stocks: distinct(lib().map(|p| p.meta.film_stock.clone()).collect()),
+                    film_cameras: distinct(lib().map(|p| p.meta.film_camera.clone()).collect()),
+                    film_lenses: distinct(lib().map(|p| p.meta.film_lens.clone()).collect()),
                 });
                 self.filter_values = Some((cat.revision, v.clone()));
                 v
