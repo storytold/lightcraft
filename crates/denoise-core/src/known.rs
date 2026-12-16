@@ -20,8 +20,11 @@ pub struct Known {
 }
 
 /// RawNIND's UtNet2 for Bayer sensors, as published for darktable (`rawdenoise-nind.dtmodel`, a zip with a Bayer and a
-/// linear model). Its author dual-licenses the weights under GPL-3.0 and CC BY 4.0 (rawnind_jddc README, issue #1760);
-/// we offer them under CC BY 4.0, which asks only for credit. The training pictures are CC BY 4.0 and CC0.
+/// linear model). The file is darktable-ai's ONNX conversion of the author's checkpoint, not the checkpoint itself.
+/// The author dual-licenses the weights under GPL-3.0 and CC BY 4.0 (rawnind_jddc README, issue #1760); we offer them
+/// under CC BY 4.0, which asks for credit, a link to the licence and a note of any changes (the notice says so). The
+/// terms of the conversion itself are the converter's and the author's to confirm. The training pictures are CC BY 4.0
+/// and CC0.
 #[cfg(any(feature = "rawnind-model", test))]
 fn rawnind_bayer() -> Known {
     let manifest = DenoiserManifest {
@@ -34,7 +37,9 @@ fn rawnind_bayer() -> Known {
             url: Some("https://creativecommons.org/licenses/by/4.0/".into()),
             notice: "RawNIND by Benoit Brummer. Its author licenses these weights under your choice of Creative Commons \
                      Attribution 4.0 (CC BY 4.0) or the GNU General Public License v3; LightCraft uses them under CC BY 4.0. \
-                     You may use them for any purpose, commercial work included. The model is downloaded to your computer at \
+                     The file LightCraft downloads is not the author's own checkpoint: it is a converted copy (an ONNX \
+                     conversion made by the darktable-ai project and packed in its release archive). \
+                     You may use the weights for any purpose, commercial work included. The model is downloaded to your computer at \
                      your request and used by it only. If you pass the model file on, credit the author (RawNIND by Benoit \
                      Brummer), name the licence with a link to it (creativecommons.org/licenses/by/4.0) and say whether \
                      you changed the file."
@@ -113,7 +118,8 @@ mod tests {
         }
         assert_eq!(find("rawnind-bayer").is_some(), cfg!(feature = "rawnind-model"));
         assert!(find("nothing").is_none());
-        // CC BY 4.0 is the option we use: it allows any use and asks for credit, which the terms give (#1760)
+        // CC BY 4.0 is the option we use: it allows any use and asks for credit, a licence link and a note of changes,
+        // which the terms give (#1760)
         let rawnind = rawnind_bayer().manifest;
         assert!(rawnind.licence.name.starts_with("CC-BY-4.0") && rawnind.licence.commercial == Commercial::Yes);
         assert!(rawnind.licence.notice.contains("Benoit Brummer") && rawnind.provenance.contains("Benoit Brummer"));

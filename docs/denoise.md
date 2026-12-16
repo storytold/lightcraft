@@ -146,8 +146,11 @@ progress, cancellation, size limits and SHA-256 verification.
 RawNIND's optional ONNX weights ("RawNIND" by Benoit Brummer) are dual-licensed by their
 author under **GPL-3.0 and CC BY 4.0** ([rawnind_jddc](https://github.com/trougnouf/rawnind_jddc),
 issue #1760); the pinned model catalog offers them under **CC BY 4.0**, which allows any use,
-commercial use included, and asks for credit. The terms shown before the download give that
-credit. The weights are downloaded separately after consent and read by our own Rust executor;
+commercial use included, and asks for credit, a link to the licence and a note of any changes.
+The terms shown before the download give that credit. The file fetched is not the author's own
+checkpoint but a converted copy: the ONNX conversion made by the darktable-ai project, packed in
+its release archive, and the terms shown say so. The terms of that conversion are for its maintainers
+and the author to confirm. The weights are downloaded separately after consent and read by our own Rust executor;
 none are bundled. No GPL decoder or neural runtime code is included. Model metadata is in
 `crates/denoise-core/src/known.rs`.
 
