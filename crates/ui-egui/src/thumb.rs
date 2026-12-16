@@ -25,6 +25,8 @@ pub(crate) enum Surface {
     Grid,
     /// The strip under the loupe.
     Film,
+    /// The second window's grid, which shows only the failure mark.
+    Second,
 }
 
 /// The sizes, in points, of a surface's marks.
@@ -71,7 +73,7 @@ pub(crate) struct Metrics {
 impl Surface {
     pub(crate) fn metrics(self) -> Metrics {
         match self {
-            Surface::Grid => Metrics {
+            Surface::Grid | Surface::Second => Metrics {
                 star: 12.0,
                 star_pitch: 13.0,
                 rating: crate::rating::RatingSize::Medium,
@@ -133,7 +135,11 @@ impl Surface {
             Mark::Failed => ("badge:failed", "film:failed"),
             Mark::Offline => ("badge:offline", "film:offline"),
         };
-        format!("{}:{}", if self == Surface::Grid { grid } else { film }, id.0)
+        match self {
+            Surface::Grid => format!("{grid}:{}", id.0),
+            Surface::Film => format!("{film}:{}", id.0),
+            Surface::Second => format!("second:{grid}:{}", id.0),
+        }
     }
 }
 
@@ -481,6 +487,13 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
 /// ([`lightcraft_engine::media::ONLINE_ONLY`]).
 pub(crate) fn online_only(error: &str) -> bool {
     error == lightcraft_engine::media::ONLINE_ONLY
+}
+
+/// The failure mark of a thumbnail in the second window's grid, with the same hover text.
+pub(crate) fn second_failure(app: &LightcraftApp, ui: &mut egui::Ui, photo: &Photo, rect: Rect, error: String) {
+    let th = Thumb { surface: Surface::Second, photo, rect, stack: None, marks: false, extras: false, hot: false, failure: None, surround: false };
+    let t = Tokens::get(ui.ctx());
+    failure_mark(app, ui, &th, &t, &error);
 }
 
 fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, error: &str) {

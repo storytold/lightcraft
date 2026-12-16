@@ -232,6 +232,7 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 
 /// Ask for the thumbnail a tile shows until its render is there.
 pub(crate) fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+    app.renderer.thumbs_in_use.insert(id);
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let bucket = lightcraft_engine::media::thumb_bucket(256);
     // (a thumbnail already failed at this size is not asked again: asking would replace the filmstrip's failure with the same one)

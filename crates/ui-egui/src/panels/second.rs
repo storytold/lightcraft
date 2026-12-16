@@ -211,7 +211,9 @@ fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, sl
         && app.renderer.textures.get(&slot).is_none_or(|t| t.key != job.key)
         && !app.renderer.is_pending(slot)
     {
-        app.renderer.request(slot, job, 95);
+        // tiles queue as the main window's Compare and Survey tiles do
+        let priority = if matches!(slot, Slot::SecondTile(_)) { 60 } else { 95 };
+        app.renderer.request(slot, job, priority);
     }
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
     // Main can be explicitly zoomed while this automatic Fit view is open. Do not borrow

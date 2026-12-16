@@ -2,7 +2,7 @@
 //! compare pair, survey animation, zoom, gesture state and canvas rect.
 
 use super::{LightcraftApp, PhotoId, Rect, SecondView, Slot, json, pos2, vec2};
-use crate::panels::{compare, detail::host, grid as thumbnails};
+use crate::panels::{compare, detail, detail::host, grid as thumbnails};
 use crate::theme::Tokens;
 use crate::widgets::{announce_live, register_response};
 
@@ -17,20 +17,21 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(1.0);
     let columns = ((width / app.ui.thumb_size.max(1.0)).floor() as usize).clamp(1, ids.len());
     let edge = (width / columns as f32).min(app.ui.thumb_size * 1.5);
-    let mut scroll = egui::ScrollArea::vertical().id_salt("second-grid").auto_shrink([false, false]);
+    let scroll = egui::ScrollArea::vertical().id_salt("second-grid").auto_shrink([false, false]);
     let active = app.session.active();
-    if thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), active, app.session.source)
-        && let Some(index) = active.and_then(|id| ids.iter().position(|&p| p == id))
-    {
-        let top = (index / columns) as f32 * (edge + ui.spacing().item_spacing.y);
-        scroll = scroll.vertical_scroll_offset((top - (ui.available_height() - edge).max(0.0) * 0.5).max(0.0));
-    }
+    let follow = thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), active, app.session.source);
+    let scroll_to = active.filter(|_| follow).and_then(|id| ids.iter().position(|&p| p == id));
     scroll.show(ui, |ui| {
         let rows = ids.len().div_ceil(columns);
         let pitch = edge + ui.spacing().item_spacing.y;
         let height = (rows - 1) as f32 * pitch + edge;
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
         let step = (area.width() / columns as f32).min(edge);
+        // as in the main grid: only as far as needed, so a clicked photo stays under the pointer
+        if let Some(index) = scroll_to {
+            let at = area.min + vec2((index % columns) as f32 * step, (index / columns) as f32 * pitch);
+            ui.scroll_to_rect(Rect::from_min_size(at, vec2(step, edge)), None);
+        }
         let (first, end) = crate::widgets::visible_rows(area.top(), pitch, rows, ui.clip_rect().expand2(vec2(0.0, pitch)));
         for row in first..end {
             for (i, &id) in ids.iter().skip(row * columns).take(columns).enumerate() {
@@ -40,12 +41,16 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         crate::panels::scroll_focus::reveal_focus(ui, egui::Id::unique("second-grid-focus"));
     });
-    // The main grid and Detail manage the same thumbnail cache. In other
-    // views the second grid can be the only one scrolling through a library.
-    if !matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid | crate::state::ViewMode::Detail)
-        && app.renderer.thumb_textures() > 600
-    {
-        app.renderer.evict_thumbs(&Default::default(), 600);
+    // The main grid evicts from this cache every frame. In other views (the loupe only
+    // evicts as it steps) this grid can be the only one scrolling through a library, so
+    // it evicts, keeping what the main window shows.
+    let main_grid = !app.ui.fullscreen && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid);
+    if !main_grid && app.renderer.thumb_textures() > 600 {
+        let mut keep = app.renderer.thumbs_in_use.clone();
+        if let Some(id) = active.filter(|_| app.ui.fullscreen || app.ui.view == crate::state::ViewMode::Detail) {
+            keep.extend(detail::thumbs_around(app, id));
+        }
+        app.renderer.evict_thumbs(&keep, 600);
     }
 }
 
@@ -92,12 +97,16 @@ pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
 fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slot: Option<Slot>) {
     let Some(photo) = app.session.catalog.photo(id) else { return };
     let spoken = thumbnails::cell_description(app, photo);
-    if slot.is_some() || ui.is_rect_visible(cell) {
-        let photo = photo.clone();
-        paint_tile(app, ui, &photo, cell, slot);
-    }
+    let painted = (slot.is_some() || ui.is_rect_visible(cell)).then(|| photo.clone()).map(|photo| {
+        let status = paint_tile(app, ui, &photo, cell, slot);
+        (photo, status)
+    });
     let hit = host::target(ui, ("second-photo", id.0), cell, host::Target::new(spoken).selected(app.session.selection.contains(id)));
     register_response(format!("secondPhoto:{}", id.0), cell, &hit);
+    // after the tile's own target, so the failure's hover text is on top of it
+    if let Some((photo, status)) = painted {
+        paint_status(app, ui, &photo, status);
+    }
     if hit.clicked() {
         let m = ui.input(|i| i.modifiers);
         let result = if app.ui.view == crate::state::ViewMode::Compare {
@@ -121,7 +130,13 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slo
     }
 }
 
-fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog::Photo, cell: Rect, slot: Option<Slot>) {
+/// What [`paint_tile`] drew, for [`paint_status`] to say what is missing from it.
+enum Painted {
+    Thumbnail { rect: Rect, failure: Option<String> },
+    Render { slot: Slot, area: Rect, drawn: Rect },
+}
+
+fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog::Photo, cell: Rect, slot: Option<Slot>) -> Painted {
     let id = photo.id;
     let t = Tokens::get(ui.ctx());
     let state = app.session.selection.state_of(id);
@@ -137,9 +152,48 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
         compare::request_thumb(app, id);
         let drawn = super::fit_photo(app, ui, id, image, slot).unwrap_or(image);
         thumbnails::selection_ring(ui.painter(), &t, drawn, state);
+        Painted::Render { slot, area: image, drawn }
     } else {
         app.renderer.second_grid.insert(id);
         let flags = thumbnails::ThumbFlags { state, onscreen: true, ppp: ui.ctx().pixels_per_point(), aspect: thumbnails::photo_aspect(Some(photo)) };
-        let _ = thumbnails::paint_cell_thumbnail(app, ui.painter(), &t, id, image, flags);
+        let (rect, failure) = thumbnails::paint_cell_thumbnail(app, ui.painter(), &t, id, image, flags);
+        Painted::Thumbnail { rect, failure }
+    }
+}
+
+/// Why a grid photo has no thumbnail, or that a tile's render is on its way or failed, as the
+/// main window's grid and Compare say it.
+fn paint_status(app: &LightcraftApp, ui: &mut egui::Ui, photo: &lightcraft_catalog::Photo, painted: Painted) {
+    let id = photo.id;
+    match painted {
+        Painted::Thumbnail { rect, failure } => {
+            if let Some(error) = failure {
+                crate::thumb::second_failure(app, ui, photo, rect, error);
+            }
+        }
+        Painted::Render { slot, area, drawn } => {
+            let r = &app.renderer;
+            let key = r.textures.get(&slot).filter(|t| t.photo == id).map(|t| t.key);
+            let dragging = app.session.interaction.is_some() && app.session.selection.active == Some(id);
+            let coming = r.is_pending(slot) && !r.retrying(slot) && !dragging;
+            let now = ui.input(|i| i.time);
+            // (the wait belongs to the photo in the tile: one moved in starts its own)
+            let rendering = ui.ctx().data_mut(|d| {
+                let (shown, wait) = d.get_temp_mut_or(egui::Id::unique(("second-rendering", slot)), (id, None));
+                if *shown != id {
+                    (*shown, *wait) = (id, None);
+                }
+                detail::rendering_overdue(wait, [key, None, None, None], coming, now)
+            });
+            let failed = (!rendering && key.is_none() && (!r.is_pending(slot) || r.retrying(slot))).then(|| r.failure_of(slot, id)).flatten();
+            let over = drawn.intersect(area);
+            let over = if over.is_positive() { over } else { area };
+            let Slot::SecondTile(i) = slot else { return };
+            if let Some(e) = failed {
+                detail::failed_pill(ui, app, photo, area, over, None, &format!("second:renderFailed:{i}"), e);
+            } else if rendering {
+                detail::loupe_pill(ui, area, over, None, &format!("second:rendering:{i}"), crate::i18n::tr("Rendering…"), false);
+            }
+        }
     }
 }

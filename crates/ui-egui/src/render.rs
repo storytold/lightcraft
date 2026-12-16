@@ -530,6 +530,9 @@ pub struct Renderer {
     second_tiles: usize,
     /// Thumbnails on the other display stay visible when the main grid scrolls.
     pub(crate) second_grid: std::collections::HashSet<PhotoId>,
+    /// Thumbnails asked for while drawing this frame (the filmstrip, Compare and Survey stand-ins
+    /// and so on), for the second Grid to keep when it evicts.
+    pub(crate) thumbs_in_use: std::collections::HashSet<PhotoId>,
     /// Stage caches cleared to stay in budget (see [`stage_trim_order`]).
     stages_trimmed: u64,
     /// A budget other than the memory budget's share (tests).
@@ -680,6 +683,7 @@ impl Renderer {
             slides_live: false,
             second_tiles: 0,
             second_grid: Default::default(),
+            thumbs_in_use: Default::default(),
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,

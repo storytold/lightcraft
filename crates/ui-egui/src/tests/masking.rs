@@ -1801,7 +1801,7 @@ fn second_window_shows_the_active_photo() {
 }
 
 #[test]
-fn second_window_grid_and_comparisons_select_without_changing_the_editor() {
+fn second_window_grid_and_comparisons_select_without_changing_the_main_view() {
     use crate::render::Slot;
     let library = SyntheticLibrary::with_photos("second-views", 5);
     let mut h = detail_with_app(library.app(), "panel.edit");
