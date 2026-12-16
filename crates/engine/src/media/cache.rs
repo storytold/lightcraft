@@ -241,6 +241,16 @@ impl MediaCache {
         self.insert_source(id, level, DecodedSource::new(img, Some(info)));
     }
 
+    pub(crate) fn unmeasurable(&self, id: PhotoId, frame: super::NegativeFrame) -> bool {
+        self.previews.iter().any(|entry| entry.0 == id && entry.3 == Some(frame))
+    }
+
+    pub(crate) fn remember_unmeasurable(&mut self, id: PhotoId, image: &Arc<Rgb32f>, frame: super::NegativeFrame) {
+        if let Some(entry) = self.previews.iter_mut().find(|e| e.0 == id && Arc::ptr_eq(&e.1.image, image)) {
+            entry.3 = Some(frame);
+        }
+    }
+
     pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
         let tick = lightcraft_preview::next_tick();
         match level {
@@ -249,8 +259,10 @@ impl MediaCache {
                 self.thumbs.insert(id, img, cost);
             }
             SourceLevel::Preview => {
+                // source_now reinserts even a cache hit. Only the very same pixels keep the result.
+                let failed = self.previews.iter().find(|e| e.0 == id && Arc::ptr_eq(&e.1.image, &img.image)).and_then(|e| e.3);
                 self.previews.retain(|e| e.0 != id);
-                self.previews.push((id, img, tick));
+                self.previews.push((id, img, tick, failed));
                 let cap = if self.preview_capacity == 0 { 4 } else { self.preview_capacity };
                 while self.previews.len() > cap {
                     let oldest = self.previews.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i).unwrap_or(0);

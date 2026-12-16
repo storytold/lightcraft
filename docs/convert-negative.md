@@ -109,7 +109,11 @@ nothing changes):
 | `border` | number | 8 | % of each edge the measurement leaves out, 0 … 45. Stating it measures the scan again |
 | `clearBase`, `clearGray` | bool | `false` | Forget the picked film base or gray point |
 
-Switching on measures the scan when it has no measurement yet; one that already has a measurement keeps it.
+Switching on keeps an existing measurement. A conversion pasted without one still gets a first attempt.
+For a flat frame, `notMeasured` reports a failed attempt once. While conversion stays on, editing the
+settings, picking colours or reopening the panel uses the preset's levels without repeating the
+measurement or the notice. This lasts while the same preview, crop, orientation and balance are in use.
+Measure Again (`measure: true`) always retries.
 
 ```sh
 lightcraft-cli run --import scan.tif develop.negative preset=portra400 app.export path=positive.jpg

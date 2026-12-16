@@ -1615,3 +1615,38 @@ fn a_flat_frame_can_be_picked_from_without_a_measurement() {
     let n = negative(&s);
     assert!(n.enabled && n.advanced && n.base.is_some() && n.measured.is_none(), "{n:?}");
 }
+
+#[test]
+fn a_flat_frame_reports_the_missing_measurement_once_across_edits_and_picks() {
+    let mut s = flat_frame();
+    let first = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(first["notMeasured"].is_string());
+    for (command, params) in [
+        ("develop.negative", json!({"preset": "Gold 200"})),
+        ("develop.negativePick", json!({"x": 0.2, "y": 0.3})),
+        ("develop.negativePick", json!({"x": 0.6, "y": 0.7, "target": "gray"})),
+    ] {
+        let r = s.execute(command, &params).unwrap();
+        assert!(r.get("notMeasured").is_none() && r.get("border").is_none(), "{command}: {r}");
+    }
+    let n = negative(&s);
+    assert!(n.base.is_some() && n.gray.is_some() && n.measured.is_none(), "{n:?}");
+    assert_eq!(n.preset, "Gold 200");
+}
+
+#[test]
+fn a_flat_pick_does_not_prevent_measuring_a_different_crop_or_source() {
+    use crate::media::SourceLevel;
+    let mut s = flat_frame();
+    s.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).unwrap();
+    let edit = s.execute("develop.negative", &json!({"clearBase": true})).unwrap();
+    assert!(edit.get("notMeasured").is_none() && negative(&s).base.is_none(), "{edit}");
+    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 0.5, 1.0]})).unwrap();
+    let changed = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(changed["notMeasured"].is_string(), "{changed}");
+    let id = s.active().unwrap();
+    let scan = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(48, 32, |_, y| [0.1 + y as f32 / 40.0; 3]));
+    s.media.insert(id, SourceLevel::Preview, scan);
+    s.execute("develop.negative", &json!({})).unwrap();
+    assert!(negative(&s).measured.is_some(), "the replacement scan has a tonal range");
+}

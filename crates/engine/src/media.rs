@@ -49,12 +49,27 @@ pub use source::{
     face_edge, thumb_bucket,
 };
 
+/// Inputs to the automatic film measurement besides the preview pixels. Its border is fixed.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct NegativeFrame {
+    crop: lightcraft_develop::Crop,
+    orientation: lightcraft_geom::Orientation,
+    neutral: bool,
+}
+
+impl From<&DevelopSettings> for NegativeFrame {
+    fn from(d: &DevelopSettings) -> Self {
+        Self { crop: d.crop, orientation: d.orientation, neutral: d.negative.measure_neutral }
+    }
+}
+
 pub struct MediaCache {
     settings_hashes: SettingsHashes,
     /// Decoded thumbnail-level sources (LRU by bytes).
     thumbs: Lru<PhotoId, DecodedSource>,
-    /// Decoded preview-level sources with their last use ([`lightcraft_preview::next_tick`]).
-    previews: Vec<(PhotoId, DecodedSource, u64)>,
+    /// Decoded previews, last use ([`lightcraft_preview::next_tick`]) and any frame that failed
+    /// automatic film measurement. The failure expires with the pixels.
+    previews: Vec<(PhotoId, DecodedSource, u64, Option<NegativeFrame>)>,
     /// The last full-resolution originals (exports, zoomed views; ~300 MB each at 24 MP), with
     /// their last use. Normally one; see [`Self::set_full_capacity`].
     full: Vec<(PhotoId, DecodedSource, u64)>,
