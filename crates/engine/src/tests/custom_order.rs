@@ -215,6 +215,11 @@ fn keyboard_moves_step_through_the_grid_order() {
     // only regular albums: photos outside it are refused, and so is a view without an album
     let other = s.catalog.photos().map(|p| p.id.0).find(|id| !o.contains(id)).unwrap();
     assert!(s.execute("album.moveLater", &json!({"ids": [other]})).is_err());
+    // ... and so is a photo outside it named with members: nothing moves and no undo step is added
+    let before = shown(&mut s);
+    assert!(s.execute("album.moveLater", &json!({"ids": [g[0], other]})).is_err());
+    assert!(s.execute("album.moveEarlier", &json!({"ids": [g[2], other]})).is_err());
+    assert_eq!(shown(&mut s), before);
     s.execute("library.source", &json!({"kind": "all"})).unwrap();
     assert!(s.execute("album.moveLater", &json!({"ids": [o[0]]})).is_err());
     assert!(s.catalog.album(AlbumId(a)).is_some());

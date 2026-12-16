@@ -658,12 +658,17 @@ impl Catalog {
     /// the query would give, without asking every photo again.
     pub fn follow(&self, was: &[PhotoId], touched: &[PhotoId], filter: &Filter, sort: &Sort, within: Option<&Filter>) -> Vec<PhotoId> {
         let listed: std::collections::HashSet<PhotoId> = was.iter().copied().filter(|id| touched.binary_search(id).is_ok()).collect();
-        if self.custom_rank(filter, sort).is_some() {
-            // a Custom Order isn't a property of each photo: ask the album again, keeping every photo listed
-            // before while `within` still holds (as the incremental path keeps the untouched ones)
-            let kept: std::collections::HashSet<PhotoId> = was.iter().copied().collect();
-            return self.query_keeping(filter, sort, &kept, within.unwrap_or(filter));
-        }
+        // a Custom Order isn't a property of each photo: the album's ranks stand in for `sort.order` (an edit that
+        // changes the order itself touches no single photo, so it is never followed)
+        let rank = self.custom_rank(filter, sort);
+        let before = |a: &Photo, b: &Photo| match &rank {
+            Some(rank) => {
+                let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
+                let o = at(a).cmp(&at(b)).then(a.id.cmp(&b.id));
+                (if sort.ascending { o } else { o.reverse() }).is_lt()
+            }
+            None => sort.order(a, b).is_lt(),
+        };
         let mut ids: Vec<PhotoId> = was.iter().copied().filter(|id| !listed.contains(id)).collect();
         let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| w.prepare_one(self)));
         for id in touched {
@@ -671,7 +676,7 @@ impl Catalog {
             let kept = within.zip(within_prepared.as_ref()).is_some_and(|(w, wp)| listed.contains(id) && w.matches_in(p, self, wp));
             if filter.matches_in(p, self, &prepared) || kept {
                 // (the list is in order without the touched photos, and stays so as each is put back)
-                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| sort.order(o, p).is_lt()));
+                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| before(o, p)));
                 ids.insert(at, *id);
             }
         }

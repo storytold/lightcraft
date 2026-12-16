@@ -1016,7 +1016,7 @@ fn reorder_drop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect
         vis.iter().position(|v| *v == id).and_then(|i| vis.get(i + 1).copied())
     };
     app.ui.dragging_photos = None;
-    // a stale selection can hold photos that are not in the album; the command rejects those
+    // a stale selection can hold photos that are not in the album; they are left out here, as the command would refuse them
     let members: Vec<u64> =
         app.session.catalog.album(album).map(|a| dragged.iter().copied().filter(|d| a.photos.contains(&PhotoId(*d))).collect()).unwrap_or_default();
     if members.is_empty() {

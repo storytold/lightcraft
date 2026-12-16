@@ -391,16 +391,19 @@ enum Unit {
     Stack(lightcraft_catalog::StackId),
 }
 
-/// The photos a keyboard move takes: `ids`, else the selection, kept to members of the album shown.
+/// The photos a keyboard move takes: `ids`, else the selection; a photo outside the album shown is an error.
 fn move_targets(s: &Session, p: &Value, c: &str) -> Result<(AlbumId, Vec<PhotoId>)> {
     let a = custom_album(s).ok_or_else(|| bad(c, "open a regular album to change its Custom Order"))?;
     let targets = s.targets(p)?;
     let members: std::collections::HashSet<PhotoId> = s.catalog.album(a).map(|al| al.photos.iter().copied().collect()).unwrap_or_default();
-    let moved: Vec<PhotoId> = targets.into_iter().filter(|id| members.contains(id)).collect();
-    if moved.is_empty() {
-        return Err(bad(c, "none of these photos is in the album"));
+    // as `album.orderPhotos`: a photo outside the album is an error, not a move of the others
+    if let Some(outside) = targets.iter().find(|id| !members.contains(id)) {
+        return Err(bad(c, format!("photo {} is not in the album", outside.0)));
     }
-    Ok((a, moved))
+    if targets.is_empty() {
+        return Err(bad(c, "no photos to move"));
+    }
+    Ok((a, targets))
 }
 
 /// Moves the photos one place earlier (`later` false) or later in the album's Custom Order, as the grid

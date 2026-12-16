@@ -1287,7 +1287,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move in Custom Order",
             [],
             None,
-            "{album?: albumId (default: the album shown), ids: [photoIds], before?: photoId (default: to the end)} — moves the photos, in their current order, before `before`; sorts the view by Custom Order → {order}",
+            "{album?: albumId (default: the album shown), ids: [photoIds], before?: photoId (default: to the end)} — moves the photos, in their current order, to just left of `before` in the grid, or to the end of the grid (the right end) without it; when the album is shown in a descending Custom Order, left is later in the saved order, which is saved reversed; `before` a photo of an expanded stack other than the first one the grid shows lands after the stack; sorts the view by Custom Order → {order}",
             always,
             |s, p| {
                 const C: &str = "album.orderPhotos";
@@ -1323,7 +1323,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Move Earlier in Album",
                 ["View", "Sort"],
                 Some("Cmd+Shift+Left"),
-                "{ids?} — the selected photos (or `ids`) one place earlier in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already first}",
+                "{ids?} — the selected photos (or `ids`) one place earlier in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; a photo that isn't in the album is an error; sorts the view by Custom Order when something moves → {order, moved: false when they were already first, and nothing changes}",
                 in_custom_album,
                 |s, p| move_step(s, p, false)
             )
@@ -1335,7 +1335,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Move Later in Album",
                 ["View", "Sort"],
                 Some("Cmd+Shift+Right"),
-                "{ids?} — the selected photos (or `ids`) one place later in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; sorts the view by Custom Order → {order, moved: false when they were already last}",
+                "{ids?} — the selected photos (or `ids`) one place later in the shown album's Custom Order, as the grid shows it; photos that weren't side by side end up together; a photo that isn't in the album is an error; sorts the view by Custom Order when something moves → {order, moved: false when they were already last, and nothing changes}",
                 in_custom_album,
                 |s, p| move_step(s, p, true)
             )

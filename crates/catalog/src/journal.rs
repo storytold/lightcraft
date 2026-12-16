@@ -100,8 +100,9 @@
 //!   later snapshot (compaction, or closing), which first keeps the files as they were at open
 //!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
 //!   files stay even if that snapshot then fails and the library is still in its old format.
-//!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
-//!   builds refuse. Otherwise they would accept the op and silently drop the new field.
+//!   Until the new snapshot is written, ops carrying a denoiser pin, or an album with a Custom Order
+//!   (`Op::AddAlbum`, alone or in a batch), use a journal tag older builds refuse. Otherwise they
+//!   would accept the op and silently drop the new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -320,7 +321,8 @@ fn record(seq: u64, body: String) -> String {
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
 }
 
-/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin.
+/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin or an album's
+/// Custom Order.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ProtectedOp<T> {
@@ -334,6 +336,8 @@ fn has_denoiser_pin(op: &Op) -> bool {
         Op::SetVersions { versions, .. } => versions.iter().any(|v| v.settings.enhance.denoise_model.is_some()),
         Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
         Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
+        // an older build would keep the album and drop its Custom Order
+        Op::AddAlbum { album } => !album.photo_order.is_empty(),
         Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
         _ => false,
     }

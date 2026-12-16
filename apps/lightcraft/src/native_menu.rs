@@ -36,8 +36,8 @@ const SETTINGS_KEY: &str = "Cmd+,";
 /// or the active mask; ⌘↑/⌘↓ flag status follows Compare/Survey's active photo): left to the egui
 /// handler, which knows the context.
 const CONTEXTUAL: &[&str] = &["X", "Delete", "Cmd+Up", "Cmd+Down"];
-/// Shortcuts text fields need while they have focus.
-const TEXT_EDIT: &[&str] = &["Cmd+A", "Cmd+C", "Cmd+V", "Cmd+X", "Cmd+Z", "Cmd+Shift+Z"];
+/// Shortcuts text fields need while they have focus (⌘⇧←/→ select to the line's start or end).
+const TEXT_EDIT: &[&str] = &["Cmd+A", "Cmd+C", "Cmd+V", "Cmd+X", "Cmd+Z", "Cmd+Shift+Z", "Cmd+Shift+Left", "Cmd+Shift+Right"];
 
 enum Handle {
     Plain(MenuItem),
@@ -924,6 +924,7 @@ mod tests {
         assert_eq!(accelerator("Cmd+'"), Some(Accelerator::new(Modifiers::META, Code::Quote)));
         assert_eq!(accelerator("Escape"), None);
         assert!(yields_to_text("G") && yields_to_text("Delete") && yields_to_text("Cmd+V"));
+        assert!(yields_to_text("Cmd+Shift+Left") && yields_to_text("Cmd+Shift+Right"));
         assert!(!yields_to_text("Cmd+Shift+E"));
         // every registry shortcut that a menu shows maps (or is deliberately left to egui)
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());

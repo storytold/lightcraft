@@ -406,6 +406,9 @@ const HIDDEN: &[&str] = &[
     "photo.clearLabel",
     "library.sort",
     "library.shuffle",
+    // View ▸ Sort: built by hand there, after Custom Order
+    "album.moveEarlier",
+    "album.moveLater",
     "album.addPhotos",
     "album.create",
     "library.import",
