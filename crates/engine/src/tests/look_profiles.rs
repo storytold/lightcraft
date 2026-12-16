@@ -2355,13 +2355,18 @@ fn a_zips_profile_whose_text_outgrows_the_limit_is_refused_on_its_own() {
 
 /// A profile named after its file (no `crs:Name`) whose file name has a character XML can't hold (U+0001) is imported
 /// without it, so the sidecar of a photo using it, which names it, stays XML. Before, the name kept the character and
-/// the sidecar's `crs:Look` carried it: a packet no XML reader accepts.
+/// the sidecar's `crs:Look` carried it: a packet no XML reader accepts. The character is in the name of the profile's
+/// entry inside a zip (whose own name is an ordinary one): Windows refuses it in a file name on disk, and a zip entry
+/// names the profile the same way a file does.
 #[test]
 fn a_profile_name_from_a_file_name_holds_only_xml_characters() {
     let src = temp_dir("xmlname");
     let unnamed = look_xmp("x", Some("Ctl\u{1}Pack"), "C0C0\u{1}", SETTINGS, false)
         .replace(r#"<crs:Name><rdf:Alt><rdf:li xml:lang="x-default">x</rdf:li></rdf:Alt></crs:Name>"#, "");
-    let f = write(&src, "bad\u{1}name.xmp", &unnamed);
+    let zip = crate::preset_import::tests::zip(&[("bad\u{1}name.xmp", unnamed.as_bytes())], true);
+    let f = src.join("ctl-pack.zip");
+    std::fs::write(&f, zip).unwrap();
+    let f = f.to_string_lossy().to_string();
     let mut s = Session::with_demo();
     let r = s.execute("profile.import", &json!({"paths": [f]})).unwrap();
     let p = the_profile(&s);
