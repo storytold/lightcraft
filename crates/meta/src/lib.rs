@@ -11,6 +11,7 @@
 //!   HEIF/HEIC/AVIF).
 //! - [`cr3`] — the Canon CR3 container (metadata blocks, XMP, the JPEG and raw tracks).
 //! - [`heif`] — the HEIF/HEIC/AVIF container's Exif and XMP items (no HEVC decoder needed).
+//! - [`inventory`] — every field a file's metadata blocks hold, known to [`Metadata`] or not.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -18,6 +19,7 @@ mod convert;
 mod exif;
 pub mod focus;
 pub mod heif;
+mod inventory;
 mod iptc;
 pub mod mrw;
 mod psd;
@@ -58,6 +60,7 @@ pub fn embedded(bytes: &[u8]) -> Embedded {
 }
 pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
 pub use focus::FocusPoint;
+pub use inventory::{Field, Inventory, inventory};
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
 pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
@@ -440,9 +443,14 @@ pub fn lens_spec_name(spec: [f64; 4]) -> Option<String> {
 /// Does the file embed GPS or a place name anywhere it can be read from? Export's "remove location"
 /// asks before copying an original byte for byte. For HEIF, HEIC and AVIF that is any EXIF or XMP
 /// item, whichever image it describes (a thumbnail's too), and an item that can't be read counts
-/// as a location; for other files, what [`extract`] reads.
+/// as a location; for other files, what [`extract`] reads, every place an XMP packet names
+/// (`Iptc4xmpExt:LocationShown` too) and the place datasets of IPTC-IIM.
 pub fn embeds_location(bytes: &[u8]) -> bool {
-    heif::embeds_location(bytes).unwrap_or_else(|| has_location(&extract(bytes)))
+    heif::embeds_location(bytes).unwrap_or_else(|| {
+        has_location(&extract(bytes))
+            || embedded(bytes).xmp.as_deref().is_some_and(heif::xmp_has_location)
+            || inventory(bytes).fields.iter().any(Field::is_iptc_place)
+    })
 }
 
 /// Location includes the place names removed by export, as well as GPS coordinates.
