@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Preset groups of your own
+- ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
+- A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
+- Add to Favorites on any group's header, built-in ones included, stars it and lists it above the other groups.
+
 ### Highlights adapts to each photo's tonal range (process 18)
 - Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
   recovers more and reaches further into the upper midtones, and on a flat photo it acts more gently. A zoomed-in
@@ -249,11 +254,6 @@
   itself, and undoes it before merging, so the frames agree more closely about each part of the scene. It needs
   the photos' exposure times and a bracket with a range of tones; when the curve can't be worked out, the bracket
   merges as before and the dialog says why. An HDR panorama's brackets share one curve (#4853).
-
-### Preset groups of your own
-- ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
-- A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
-- Add to Favorites on any group's header, built-in ones included, stars it and lists it above the other groups.
 
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an

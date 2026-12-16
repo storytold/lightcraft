@@ -2,7 +2,8 @@
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::list::{ListRow, RowInk, RowOutput, ThumbAspect, ThumbSize};
 
-/// `starred`: the group itself is in Favorites, listed above the other groups with a star.
+/// `starred`: the group itself is starred, listed with a star after the Favorites section (which holds
+/// starred presets only) and before the other groups.
 pub(super) fn group_row(ui: &mut egui::Ui, rect: egui::Rect, favorites: bool, group: &str, label: &str, open: bool, starred: bool) -> RowOutput {
     let mut row = ListRow::new(label.to_owned()).id_salt(("preset-group-row", favorites, group)).strong(true).depth(0).group(open);
     if starred {

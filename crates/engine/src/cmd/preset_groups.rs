@@ -147,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Preset Group",
             [],
             None,
-            "{name, to (up to 100 characters)} → {name, renamed} — the group and the user presets in it; refused for a group holding built-in presets, and when a group is already named `to`",
+            "{name, to (up to 100 characters)} → {name, renamed} — the group and the user presets in it; refused for a group that doesn't exist or holds built-in presets, and when a group is already named `to`",
             always,
             rename_group
         ),
@@ -156,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Favorite Preset Group",
             [],
             None,
-            "{name, favorite?: bool (default: the opposite of now)} → {name, favorite} — a starred group, built-in ones included, is listed before the others",
+            "{name, favorite?: bool (default: the opposite of now)} → {name, favorite} — a starred group, built-in ones included, is listed before the others; refused for a group that doesn't exist",
             always,
             favorite_group
         ),
@@ -165,7 +165,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Preset Group",
             [],
             None,
-            "{name, expect?: the ids of the presets it should hold, or how many} → {deleted} — the group and the user presets in it; refused for a group holding built-in presets, and when `expect` is given and wrong",
+            "{name, expect?: the ids of the presets it should hold, or how many} → {deleted} — the group and the user presets in it; refused for a group that doesn't exist or holds built-in presets, and when `expect` is given and wrong",
             always,
             delete_group
         ),

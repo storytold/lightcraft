@@ -1105,6 +1105,15 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                 *error = Some(e);
             }
         }
+        // Rename Group asked in another library closes: no other name makes that prompt go through
+        Err(e)
+            if matches!(&dlg, Dialog::TextPrompt { command, params, .. }
+                if command == "preset.renameGroup"
+                    && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))) =>
+        {
+            app.toast_error(ctx, e);
+            closed = true;
+        }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
         // a folder made on disk says so (the new folder holds no photos yet)

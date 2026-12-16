@@ -42,7 +42,8 @@ pub struct PresetList {
     generation: u64,
 }
 
-/// The longest group name `preset.createGroup` and the bulk commands take (characters).
+/// The longest new group name `preset.createGroup` and `preset.renameGroup` take, and the longest
+/// name kept when `presets.json`'s `groups` is read back (characters).
 pub const MAX_GROUP_NAME: usize = 100;
 
 static PRESET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

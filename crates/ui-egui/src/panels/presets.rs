@@ -276,14 +276,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     continue;
                 }
                 if grp.items.is_empty() {
-                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-                    ui.painter().text(
-                        pos2(r.left() + 40.0, r.center().y),
-                        Align2::LEFT_CENTER,
-                        crate::i18n::tr("No presets in this group"),
-                        t.font(13.0),
-                        t.text_dim,
-                    );
+                    let (r, note) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                    let text = crate::i18n::tr("No presets in this group");
+                    if !measuring {
+                        note.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+                    }
+                    ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, text, t.font(13.0), t.text_dim);
                     continue;
                 }
                 let (first, end) = crate::widgets::visible_rows(ui.cursor().top(), row_h, grp.items.len(), visible);
@@ -427,24 +425,24 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 fn group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, group: &Group, measuring: bool) {
     // the rows the control channel and tests click, once laid out on the live menu
     let item = |ui: &mut egui::Ui, id: &str, label: &'static str, enabled: bool| {
-        let row = MenuItem::new(crate::i18n::tr(label)).id_salt(("preset-group-menu", id)).enabled(enabled).show(ui);
+        let row = MenuItem::new(label).id_salt(("preset-group-menu", id)).enabled(enabled).show(ui);
         if !measuring && crate::widgets::on_live_layer(&row.response) {
             crate::widgets::register_response(format!("presetGroupMenu:{id}"), row.response.rect, &row.response);
         }
         !measuring && row.ran
     };
     let empty = group.items.is_empty();
-    if item(ui, "export", "Export Group…", !empty) {
+    if item(ui, "export", crate::i18n::tr("Export Group…"), !empty) {
         let _ = app.run("file.exportPresets", json!({"group": group.name}));
     }
-    if item(ui, "favorite", if group.pinned { "Remove from Favorites" } else { "Add to Favorites" }, true) {
+    if item(ui, "favorite", crate::i18n::tr(if group.pinned { "Remove from Favorites" } else { "Add to Favorites" }), true) {
         let _ = app.run("preset.favoriteGroup", json!({"name": group.name, "favorite": !group.pinned}));
     }
     if group.builtin {
         return;
     }
     Divider::horizontal().show(ui);
-    if item(ui, "rename", "Rename…", true) {
+    if item(ui, "rename", crate::i18n::tr("Rename…"), true) {
         crate::panels::dialogs::prompt(
             app,
             "Rename Preset Group",
@@ -455,7 +453,7 @@ fn group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, group: &Group, measuri
             "to",
         );
     }
-    if item(ui, "delete", "Delete Group…", true) {
+    if item(ui, "delete", crate::i18n::tr("Delete Group…"), true) {
         if empty {
             if let Err(e) = app.run("preset.deleteGroup", json!({"name": group.name})) {
                 app.toast(ui.ctx(), e);

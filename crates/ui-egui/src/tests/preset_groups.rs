@@ -155,6 +155,26 @@ fn a_stale_group_rename_renames_nothing() {
     assert!(h.app.session.presets.iter().filter(|p| ids.contains(&p.id)).all(|p| p.group == "AAA Ours"));
 }
 
+/// A rename refused because another library opened closes its prompt, saying why: no retyped name would go through.
+#[test]
+fn a_stale_group_rename_closes_its_prompt() {
+    let (mut h, ids) = app();
+    let library = h.app.session.library_generation();
+    h.app.ui.dialog = Some(Dialog::TextPrompt {
+        title: "Rename Preset Group".into(),
+        hint: "Group name".into(),
+        value: "AAA Ours".into(),
+        command: "preset.renameGroup".into(),
+        params: json!({"name": "AAA Mine", "library": library + 1}),
+        key: "to".into(),
+    });
+    frames(&mut h);
+    click(&mut h, "button:dialogOk", json!({}));
+    assert!(h.app.ui.dialog.is_none(), "the prompt closes");
+    assert!(h.painted_text().iter().any(|t| t.contains("nothing was renamed")), "{:?}", h.painted_text());
+    assert!(h.app.session.presets.iter().filter(|p| ids.contains(&p.id)).all(|p| p.group == "AAA Mine"));
+}
+
 /// The question reads right for a group of one preset.
 #[test]
 fn deleting_a_group_of_one_preset_says_so() {
