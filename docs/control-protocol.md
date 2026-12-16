@@ -181,6 +181,13 @@ out as `Custom` values first, because a number merged into such a mode would oth
 reads it (the panel would show 5800 while the photo stayed at as shot); a partial that names a `mode` itself stays
 authoritative. Partials naming both fields mean the same as before.
 
+With a photo open in Detail and the Masking panel visible, `view.maskEffects` toggles
+its mask adjustments for preview.
+Pass `{"show": false}` to see the global edits alone or `{"show": true}` to restore the
+individual mask visibility settings. Lens Blur keeps its focus selection even when the mask's
+local adjustments are hidden. The command returns `show`. A new edit, changing photos or leaving
+Masking ends the preview. Exports always use the saved adjustments.
+
 In Compare, `compare.topBottom` switches between side by side and top and bottom.
 Pass `{"on": true}` to place the Select above the Candidate or `{"on": false}` to put it on
 the left. Omit `on` to toggle. The result reports `on`. The two photos keep their roles,
