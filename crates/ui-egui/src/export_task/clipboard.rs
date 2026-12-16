@@ -88,8 +88,8 @@ pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, St
         "export",
         cancel.clone(),
         move |_| {
-            // None: cancelled before the render began.
-            item.clipboard_image(&stop).transpose().map(|image| {
+            // None: cancelled; a render already under way is left to finish and dropped.
+            item.clipboard_image(stop).transpose().map(|image| {
                 image.map(|img| {
                     let pixels = img.data.into_iter().map(|[r, g, b, a]| egui::Color32::from_rgba_unmultiplied(r, g, b, a)).collect();
                     egui::ColorImage::new([img.width, img.height], pixels)

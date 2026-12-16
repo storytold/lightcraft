@@ -381,9 +381,31 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 impl PreparedExport {
     /// The finished pixels for a desktop clipboard. No encoded file, sidecar or metadata
     /// leaves the renderer. Run on a worker under the same memory limit as a file export.
-    /// `None` when `cancel` was set before the render began, including while waiting for the
-    /// memory limit; a render that has begun is finished.
-    pub fn clipboard_image(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
+    /// `None` as soon as `cancel` is set, including while waiting for the memory limit. The render
+    /// itself has no way to stop, so one that has begun finishes on its own thread, holding its
+    /// memory until then, and its pixels are dropped.
+    pub fn clipboard_image(self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Option<super::Rgba8>, String> {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let (tx, rx) = channel();
+        let flag = cancel.clone();
+        std::thread::Builder::new()
+            .name("lc-clipboard-render".into())
+            .spawn(move || {
+                let _ = tx.send(self.render_clipboard(&flag));
+            })
+            .map_err(|e| format!("could not start the render: {e}"))?;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(done) => return done,
+                Err(RecvTimeoutError::Timeout) if cancel.load(Ordering::Relaxed) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("the clipboard render stopped unexpectedly".into()),
+            }
+        }
+    }
+
+    fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
         let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
         let RenderWork { job, opts, .. } = *work;
         if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
