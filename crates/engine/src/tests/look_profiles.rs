@@ -855,8 +855,8 @@ fn sidecar_look_on_disk(s: &Session, photo: lightcraft_catalog::PhotoId) -> Opti
 /// LightCraft owns a photo's develop settings in the sidecars it writes (`lc:settings`, replaced on every save), so the
 /// profile reference beside them is its own too: a photo switched from an imported look to a built-in profile has the
 /// look's reference removed at the next save, never left behind for the other app to keep showing. Another app's
-/// reference in a sidecar LightCraft takes over goes the same way; it stays only where a packet carries no develop
-/// settings of ours.
+/// reference in a sidecar LightCraft takes over goes the same way once the photo's profile is changed; a save that
+/// doesn't change it (a rating) keeps the reference ([`a_rating_save_keeps_a_foreign_look_reference`]).
 #[test]
 fn a_sidecar_drops_our_old_look_reference_when_the_profile_changes() {
     let src = temp_dir("stalelook");
@@ -882,7 +882,46 @@ fn a_sidecar_drops_our_old_look_reference_when_the_profile_changes() {
     let file = s.sidecar_lookup(photo).find(path).unwrap();
     std::fs::write(&file, preset_naming_mb1("FFFF").replace(r#"crs:Name="mb1 profile""#, r#"crs:Name="Their Profile""#)).unwrap();
     s.save_sidecar(photo).unwrap();
+    assert!(sidecar_look_on_disk(&s, photo).is_some(), "a save that doesn't change the profile keeps theirs");
+    s.execute("develop.profile", &json!({"id": "lc.vivid", "amount": 100})).unwrap();
+    s.save_sidecar(photo).unwrap();
     assert_eq!(sidecar_look_on_disk(&s, photo), None, "ours own the develop settings, theirs is not left beside them");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The other app's sidecar names a profile (`crs:Look`) this library hasn't imported: reading it leaves the photo's
+/// profile as it was, and a save that doesn't change the profile (a rating, with the sidecar written back) keeps the
+/// reference's name and UUID; an explicit switch to a built-in profile removes it. Before, the first save beside our
+/// develop settings removed the reference with nothing in its place.
+#[test]
+fn a_rating_save_keeps_a_foreign_look_reference() {
+    let src = temp_dir("foreignlook");
+    let lib = temp_dir("foreignlook-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let theirs = preset_naming_mb1("FEEDFACE").replace(r#"crs:Name="mb1 profile""#, r#"crs:Name="Their Profile""#);
+    std::fs::write(src.join("photo.xmp"), &theirs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    let before = s.develop_of(photo).unwrap().profile.clone();
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap().profile, before, "the reference finds no profile: the photo keeps its own");
+    s.execute("photo.increaseRating", &json!({})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let kept = sidecar_look_on_disk(&s, photo);
+    assert_eq!(kept.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "kept: {kept:?}");
+    assert_eq!(kept.as_ref().and_then(|l| l["uuid"].as_str()), Some("feedface"), "kept: {kept:?}");
+    // saved again (now beside our settings) without a profile change: still kept
+    s.execute("photo.increaseRating", &json!({})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert!(sidecar_look_on_disk(&s, photo).is_some());
+    let other = if before.id == "lc.vivid" { "lc.color" } else { "lc.vivid" };
+    s.execute("develop.profile", &json!({"id": other, "amount": 100})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, photo), None, "an explicit switch removes it");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }

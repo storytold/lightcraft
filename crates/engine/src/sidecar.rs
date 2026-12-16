@@ -982,7 +982,8 @@ pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateC
 /// reference (`crs:Look`, [`with_look`]) is then LightCraft's, written when the photo's profile has one and removed
 /// when it hasn't, so a reference to a profile the photo no longer uses never stays behind (the other app would keep
 /// showing it, and LightCraft's own read would take it back, [`merge_into`]). A packet without
-/// develop settings of ours leaves another app's reference as it is.
+/// develop settings of ours leaves another app's reference as it is, and so does a save that doesn't change the
+/// profile of a photo whose reference is another app's ([`look_reference_replaced`]).
 pub const DEVELOP_OWNED: &[&str] = &["crs:Look"];
 
 /// The properties a save of `fresh` replaces in an existing sidecar: [`OWNED`], plus [`GPS_OWNED`] /
@@ -1008,6 +1009,35 @@ pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:
 /// capture time was edited in LightCraft ([`Session::captured_edited`]): an edit undone back to no
 /// capture time is removed from the sidecar, as [`GPS_OWNED`] does for the position.
 pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
+
+/// Whether a save of `fresh` over the sidecar `old` replaces (or removes) the profile reference (`crs:Look`) `old`
+/// holds. It does when `fresh` names a profile of its own, or when `old`'s reference stood beside our develop settings
+/// (`lc:settings`) and the profile was ours to name: an imported profile's (written by us, [`with_look`]), or the photo
+/// has another profile now than the one `old` records (an explicit change). Otherwise the reference is another app's,
+/// which our read never applied (a profile reference beside the other app's own settings, or carried through a save
+/// that didn't change the profile): a save that doesn't change the profile (a rating) keeps it.
+fn look_reference_replaced(old: &str, fresh: &str) -> bool {
+    let parse = |t: &str| lightcraft_meta::parse_xmp(t.strip_prefix('\u{feff}').unwrap_or(t)).ok();
+    let Some(old) = parse(old) else { return true };
+    if crate::profile_refs::look_ref(&old.properties).is_none() {
+        return true;
+    }
+    let Some(fresh) = parse(fresh) else { return true };
+    if crate::profile_refs::look_ref(&fresh.properties).is_some() {
+        return true;
+    }
+    let profile = |settings: &str| {
+        serde_json::from_str::<Value>(settings).ok().and_then(|v| v.pointer("/profile/id").and_then(Value::as_str).map(str::to_string))
+    };
+    match (old.lc_settings.as_deref().map(profile), fresh.lc_settings.as_deref().map(profile)) {
+        // (an old reference beside settings of ours: theirs only when it stayed beside the same profile, not an
+        // imported one)
+        (Some(was), Some(now)) => was != now || was.is_some_and(|id| id.starts_with("lut:")),
+        // the other app's settings and reference: ours never applied it
+        (None, _) => false,
+        (Some(_), None) => true,
+    }
+}
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -1074,11 +1104,12 @@ fn sidecar_contents(
         return Ok((fresh, false, None));
     }
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
-    if !look_owned {
+    let text = std::str::from_utf8(&bytes);
+    if !look_owned || text.is_ok_and(|old| !look_reference_replaced(old, &fresh)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
-    let why = match std::str::from_utf8(&bytes) {
+    let why = match text {
         Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
             Ok(merged) => return Ok((merged, true, None)),
             // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
