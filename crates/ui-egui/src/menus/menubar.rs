@@ -356,7 +356,11 @@ const LAYOUT: &[(&str, &[&str])] = &[
 /// items [`expanded`] builds. A submenu without a row here lists those first, then its entries.
 const SUBMENUS: &[(&str, &str, &[&str])] = &[
     ("View", "Sort", &["*", "---", "library.refresh", "library.holdView"]),
-    ("View", "Loupe Overlay", &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.zoomToFocus", "view.faceBoxes", "---", "*"]),
+    (
+        "View",
+        "Loupe Overlay",
+        &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.focusPeaking", "view.zoomToFocus", "view.faceBoxes", "---", "*"],
+    ),
     (
         "View",
         "Before/After",
@@ -558,6 +562,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.pixelValues" => Some(u.pixel_values),
         c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
         "view.clipping" => Some(u.show_clipping),
+        "view.focusPeaking" => Some(u.focus_peaking),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
         "view.maskOverlay" => Some(u.mask_overlay),
