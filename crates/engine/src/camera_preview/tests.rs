@@ -834,27 +834,33 @@ fn fitted_look_chroma_gain_is_capped_at_unity() {
     for case in 0..3 {
         let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
         let look = match case {
-            0 => starting_colour_with(
-                &mut raw,
-                |_, _| (Some(fitted.clone()), false),
-                |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
-                |_, _| panic!("no dark tone fit after an accepted fit"),
-            )
-            .2,
-            1 => starting_colour_with(
-                &mut raw,
-                |_, _| (None, true),
-                |_, _| Some(fitted.clone()),
-                |_, _| panic!("no dark tone fit after a monochrome fit"),
-            )
-            .2,
-            _ => starting_colour_with(
-                &mut raw,
-                |_, _| (None, false),
-                |_, _| panic!("a colour JPEG never takes the black-and-white step"),
-                |_, _| Some(fitted.clone()),
-            )
-            .2,
+            0 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (Some(fitted.clone()), false),
+                    |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
+                    |_, _| panic!("no dark tone fit after an accepted fit"),
+                )
+                .2
+            }
+            1 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, true),
+                    |_, _| Some(fitted.clone()),
+                    |_, _| panic!("no dark tone fit after a monochrome fit"),
+                )
+                .2
+            }
+            _ => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, false),
+                    |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+                    |_, _| Some(fitted.clone()),
+                )
+                .2
+            }
         };
         let look = look.expect("the fitted look is kept");
         for (got, want) in look.tone.chroma().iter().zip(&original) {
@@ -880,27 +886,33 @@ fn fitted_look_keeps_chroma_gains_above_unity() {
     for case in 0..3 {
         let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
         let look = match case {
-            0 => starting_colour_with(
-                &mut raw,
-                |_, _| (Some(fitted.clone()), false),
-                |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
-                |_, _| panic!("no dark tone fit after an accepted fit"),
-            )
-            .2,
-            1 => starting_colour_with(
-                &mut raw,
-                |_, _| (None, true),
-                |_, _| Some(fitted.clone()),
-                |_, _| panic!("no dark tone fit after a monochrome fit"),
-            )
-            .2,
-            _ => starting_colour_with(
-                &mut raw,
-                |_, _| (None, false),
-                |_, _| panic!("a colour JPEG never takes the black-and-white step"),
-                |_, _| Some(fitted.clone()),
-            )
-            .2,
+            0 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (Some(fitted.clone()), false),
+                    |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
+                    |_, _| panic!("no dark tone fit after an accepted fit"),
+                )
+                .2
+            }
+            1 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, true),
+                    |_, _| Some(fitted.clone()),
+                    |_, _| panic!("no dark tone fit after a monochrome fit"),
+                )
+                .2
+            }
+            _ => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, false),
+                    |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+                    |_, _| Some(fitted.clone()),
+                )
+                .2
+            }
         };
         let look = look.expect("the fitted look is kept");
         for (got, want) in look.tone.chroma().iter().zip(&original) {
