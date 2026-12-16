@@ -332,8 +332,9 @@ pub struct FinishParams {
     pub gain: f32,
     /// Process V22's Exposure on a display-referred source: the channel level past which a brightening gain (the
     /// global one, and a brush or mask's local Exposure) is compressed towards white instead of clipping
-    /// ([`expose`], [`EXPOSURE_KNEE`]); 0 when off (raws, which have their tone curve's roll-off, HDR renders, and
-    /// processes before V22). A gain of 1 or less is a plain gain whatever the knee.
+    /// ([`expose`], [`EXPOSURE_KNEE`]); 0 when off (raws, which have their tone curve's roll-off, renders whose peak
+    /// is above 1 (HDR with headroom; HDR on with 0 EV of headroom has a peak of 1 and takes it), and processes
+    /// before V22). A gain of 1 or less is a plain gain whatever the knee.
     pub expo_knee: f32,
     pub ev: f32,
     /// Film grain: the model of the photo's process ([`GrainModel`]).
@@ -531,8 +532,9 @@ pub fn compress_exposed(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
 /// The scene stage reads it off the pixel right after the plain gain and applies it after Dehaze, which divides out
 /// an airlight scaled by the plain gain ([`FinishParams::air`]): Dehaze on a compressed pixel would take the gap
 /// between the two for veil and darken the image as Exposure rises. The factor comes from the source's level, so
-/// the source's white lands on white also with Dehaze on, and Dehaze (whose result grows with the gain) keeps
-/// raising Exposure from darkening a pixel.
+/// the source's white lands on white without Dehaze, and with Dehaze when the airlight is white (`air_pre` 1).
+/// Otherwise Dehaze lifts white above 1, to `(1 − air_pre·(1 − t)) / t` for a transmission `t`. Dehaze (whose result
+/// grows with the gain) keeps raising Exposure from darkening a pixel.
 pub fn exposure_scale(c: [f32; 3], gain: f32, knee: f32) -> f32 {
     let y = c[0].max(c[1]).max(c[2]);
     if knee <= 0.0 || gain <= 1.0 || y <= knee {
