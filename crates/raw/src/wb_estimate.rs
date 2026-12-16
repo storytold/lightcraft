@@ -2,8 +2,9 @@
 //!
 //! The camera rendered its preview with its own white balance. Measure the median
 //! green/red and green/blue ratios in corresponding neutral, unclipped mosaic cells.
-//! Grey world is a fallback when the preview gives too few neutral references,
-//! unless the preview itself shows that the scene is strongly coloured.
+//! Grey world is the fallback when the preview gives too few neutral references, also for a
+//! strongly coloured scene: no gains at all would develop raw camera RGB as balanced (a strong green
+//! cast), and a look fitted to the preview does not take that cast out (see [`as_shot_rgb`]).
 use crate::{BlackLevel, Cfa, Rect};
 
 /// Preview pixels whose largest and smallest channel differ by less than this (8-bit codes) count as neutral.
@@ -31,25 +32,14 @@ impl Frame<'_> {
     }
 }
 
-/// What to do when the preview has too few neutral references and is strongly coloured.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Coloured {
-    /// Give no estimate: the file's render fits its look to the camera preview (CRW, ERF), which then
-    /// carries the white balance the preview shows.
-    NoEstimate,
-    /// Grey world anyway: nothing downstream fits the preview (MEF), and without gains the render
-    /// would treat raw camera RGB as balanced (unit gains, a strong green cast).
-    GreyWorld,
-}
-
 /// Gains [G/R, 1, G/B] in sensor space. A monochrome preview cannot
 /// identify which parts of the original scene were actually neutral.
-pub(crate) fn as_shot(bytes: &[u8], f: &Frame, coloured: Coloured) -> Option<[f32; 3]> {
+pub(crate) fn as_shot(bytes: &[u8], f: &Frame) -> Option<[f32; 3]> {
     if let Some(img) = preview(bytes)
         && img.layout() == craft_image_codecs::ChannelLayout::Rgb
         && let Some(rgb) = img.as_u8()
     {
-        return as_shot_rgb(rgb, img.width() as usize, img.height() as usize, f, coloured);
+        return as_shot_rgb(rgb, img.width() as usize, img.height() as usize, f);
     }
     grey_world(f)
 }
@@ -72,30 +62,21 @@ fn preview(bytes: &[u8]) -> Option<craft_image_codecs::Image> {
     craft_image_codecs::decode_as_with(craft_image_codecs::Format::Jpeg, &jpeg, &ic_opts).ok()
 }
 
-/// Reject grey world when the preview contradicts its assumption. Ignore
-/// near-black pixels, where even small amounts of noise look saturated.
-fn strongly_coloured(px: &[u8]) -> bool {
-    let (mut visible, mut saturated) = (0usize, 0usize);
-    for p in px.as_chunks::<3>().0 {
-        let hi = p[0].max(p[1]).max(p[2]);
-        let lo = p[0].min(p[1]).min(p[2]);
-        if hi >= 30 {
-            visible += 1;
-            saturated += usize::from(lo.saturating_mul(2) < hi);
-        }
-    }
-    // Over 90% of visible pixels have more than 50% saturation.
-    visible >= MIN_NEUTRAL && saturated * 10 > visible * 9
-}
-
 /// RGB preview of the default crop, also used for uncompressed MEF previews.
-pub(crate) fn as_shot_rgb(px: &[u8], pw: usize, ph: usize, f: &Frame, coloured: Coloured) -> Option<[f32; 3]> {
+///
+/// Grey world stands in when too few cells are neutral, however coloured the preview is. Withholding
+/// it (no gains) was tried for strongly coloured previews of CRW and ERF, whose look is fitted to the
+/// preview, but the fit keeps sensor grey neutral at the gains it trains on (the grey anchor of
+/// `camera_preview::pairs::fit_matrix` in the engine), so without gains every such scene rendered green.
+/// Grey world is exact when the scene's colours balance out and off when one hue dominates; no gains
+/// are off by the sensor's green sensitivity on every scene (review of #5558).
+pub(crate) fn as_shot_rgb(px: &[u8], pw: usize, ph: usize, f: &Frame) -> Option<[f32; 3]> {
     let pixels = pw.checked_mul(ph)?;
     if pixels == 0 || pixels > MAX_PREVIEW_PIXELS {
         return None;
     }
     let px = px.get(..pixels * 3)?;
-    from_rgb(px, pw, ph, f).or_else(|| if coloured == Coloured::NoEstimate && strongly_coloured(px) { None } else { grey_world(f) })
+    from_rgb(px, pw, ph, f).or_else(|| grey_world(f))
 }
 
 /// A cell covers the same fractional rectangle in both images. Test the
@@ -223,14 +204,14 @@ mod tests {
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(100.0);
         let f = Frame { active_origin: (0, 0), data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095.0 };
-        assert_eq!(as_shot(b"not a raw", &f, Coloured::NoEstimate), Some([2.0, 1.0, 4.0]));
+        assert_eq!(as_shot(b"not a raw", &f), Some([2.0, 1.0, 4.0]));
         // degenerate: everything clipped
         let d = vec![4095u16; w * h];
         let f = Frame { active_origin: (0, 0), data: &d, ..f };
-        assert_eq!(as_shot(b"", &f, Coloured::NoEstimate), None);
+        assert_eq!(as_shot(b"", &f), None);
         // a crop outside the data never panics
         let f = Frame { crop: Rect::new(4, 4, 100, 100), ..f };
-        let _ = as_shot(b"", &f, Coloured::NoEstimate);
+        let _ = as_shot(b"", &f);
     }
 
     #[test]
@@ -250,7 +231,7 @@ mod tests {
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(0.);
         let f = Frame { active_origin: (0, 0), data: &d, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
-        assert_eq!(as_shot_rgb(&rgb, w, h, &f, Coloured::NoEstimate), Some([2., 1., 4.]));
+        assert_eq!(as_shot_rgb(&rgb, w, h, &f), Some([2., 1., 4.]));
     }
 
     #[test]
@@ -276,22 +257,21 @@ mod tests {
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(0.);
         let f = Frame { active_origin: (0, 0), data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
-        assert_eq!(as_shot_rgb(&rgb, w, h, &f, Coloured::NoEstimate), Some([2., 1., 4.]));
+        assert_eq!(as_shot_rgb(&rgb, w, h, &f), Some([2., 1., 4.]));
     }
 
+    /// Review of #5558: a strongly coloured preview without neutral references still gives grey world. No gains
+    /// would develop the camera RGB as balanced, a green cast here (green twice red and four times blue).
     #[test]
-    fn saturated_subject_without_neutrals_is_not_grey() {
+    fn saturated_subject_without_neutrals_falls_back_to_grey_world() {
         let (w, h) = (48, 32);
         let data: Vec<_> = (0..w * h).map(|i| [1600, 800, 800, 200][2 * (i / w % 2) + i % 2]).collect();
         let cfa = crate::bayer("RGGB");
         let black = BlackLevel::uniform(0.);
         let f = Frame { active_origin: (0, 0), data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
         let rgb = [190, 65, 60].repeat(w * h);
-        assert!(as_shot_rgb(&rgb, w, h, &f, Coloured::NoEstimate).is_none());
-        // An MEF has no look fitted to its preview: no gains would render its camera RGB as balanced
-        // (unit gains, a green cast here: green twice red and four times blue), so grey world stays.
-        assert_eq!(as_shot_rgb(&rgb, w, h, &f, Coloured::GreyWorld), grey_world(&f));
         assert!(grey_world(&f).is_some());
+        assert_eq!(as_shot_rgb(&rgb, w, h, &f), grey_world(&f));
     }
 
     #[test]

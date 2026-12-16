@@ -19,15 +19,18 @@ common grid so each bin spans at least a Bayer cell. A full-size G6
 JPEG pixel alone would correspond to a single colour. Every preview
 pixel in a candidate bin must be neutral and unclipped, since averaging
 complementary colours can create a false neutral. If fewer than 64 bins
-qualify, grey world is withheld when over 90% of visible preview pixels
-have saturation above 50% (at least 64 pixels with a maximum channel
-of 30 or more on an 8-bit scale), but only for CRW and ERF: their look
-is fitted to that preview at the as-shot white, so the fitted matrix
-carries the white balance the preview shows. An MEF has no fitted look,
-and a raw with neither gains nor colour matrices develops at D65 with
-unit gains (raw camera RGB as balanced: a strong green cast), so an MEF
-keeps grey world. Without a usable colour preview, grey world still
-assumes an approximately neutral scene average.
+qualify, grey world stands in, also when the preview is strongly
+coloured. No gains at all would develop raw camera RGB as balanced,
+and the look fitted to the preview does not take that out: the fit
+keeps sensor grey neutral at the gains it trains on, so a CRW or ERF
+of a strongly coloured scene rendered grey green (a synthetic scene of
+saturated colours of every hue: a grey 1.79× greener than its weakest
+channel with no gains, neutral with grey world;
+`camera_preview::tests::a_coloured_scene_fitted_without_gains_renders_grey_green`).
+Grey world is exact when the scene's colours balance out; when one hue
+dominates and nothing in the preview is neutral it is off, as any
+estimate from channel ratios is. Without a usable colour preview, grey
+world likewise assumes an approximately neutral scene average.
 
 A smart preview of a CRW, ERF or MEF from before this estimate is
 rebuilt (`smart::source_version_for`); other raws' smart previews are
