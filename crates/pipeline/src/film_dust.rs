@@ -454,6 +454,7 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32, k: f32) -> Opti
     let mut asym = Vec::new();
     let mut far_asym = Vec::new();
     let mut flat = Vec::new();
+    let mut act = Vec::new();
     let mut glow = Vec::new();
     let mut ch: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let nb = 3usize;
@@ -493,6 +494,18 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32, k: f32) -> Opti
         asym.push(lm - rm);
         far_asym.push(scan.comb(fl2) - scan.comb(fr2));
         flat.push(lm.min(rm) - cm);
+        if i % 5 == 0 {
+            // the scene around this point of the stroke: spread of a ring well outside the flanks
+            let reach = (4.0 * d).max(30.0 * k);
+            let mut ring: Vec<f32> = (0..8)
+                .map(|j| {
+                    let a = j as f32 / 8.0 * std::f32::consts::TAU;
+                    scan.l(p.0 + a.cos() * reach, p.1 + a.sin() * reach)
+                })
+                .collect();
+            ring.sort_by(|a, b| a.total_cmp(b));
+            act.push(ring[6] - ring[1]);
+        }
         glow.push(0.5 * (scan.comb(fl2) + scan.comb(fr2)) - 0.5 * (lm + rm));
         for j in 0..3 {
             ch[j].push(0.5 * (fl[j] + fr[j]) - c[j]);
@@ -512,7 +525,7 @@ fn stroke_evidence(scan: &Scan<'_>, path: &[(f32, f32)], d: f32, k: f32) -> Opti
         asym: am,
         flat: good,
         glow: median_of(&mut glow),
-        activity: 0.0,
+        activity: if act.is_empty() { 0.0 } else { median_of(&mut act) },
         channel: [median_of(&mut ch[0]), median_of(&mut ch[1]), median_of(&mut ch[2])],
     })
 }
@@ -879,7 +892,8 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], long: f32, th: &Thresholds) -> Result
     if rise_s > th.rise {
         return Err(Reject::Soft);
     }
-    if e.flat < 0.85 || e.asym > 0.25 * e.depth + 2.0 * sf {
+    // (a line in a busy scene is a wire, a frame or a fold; a hair lies on a calm surround)
+    if e.activity > (0.7 * e.depth).max(8.0 * sf) || e.flat < 0.85 || e.asym > 0.25 * e.depth + 2.0 * sf {
         return Err(Reject::Edge);
     }
     if !channels_neutral(scan, &e) {
