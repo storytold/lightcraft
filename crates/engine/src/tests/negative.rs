@@ -2054,6 +2054,40 @@ fn a_measurement_only_preset_from_an_unconverted_photo_keeps_its_measurement() {
     assert!(conv.settings.get("negative").is_none(), "{}", conv.settings);
 }
 
+/// A flat frame converts without a measurement: a preset made from it states none, so it does not clear one.
+fn flat_converted_pair() -> (Session, Vec<u64>) {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![roll_frame(0.0), flat]);
+    s.execute("develop.negative", &json!({"photos": [ids[0]]})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let n = negative_of(&s, ids[1]);
+    assert!(n.enabled && n.measured.is_none(), "converted, not measured: {n:?}");
+    (s, ids)
+}
+
+#[test]
+fn updating_a_measurement_preset_from_a_converted_unmeasured_photo_keeps_its_measurement() {
+    let (mut s, ids) = flat_converted_pair();
+    s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    let id = s.execute("preset.create", &json!({"name": "Measured", "groups": ["negativeMeasurement"]})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    s.execute("preset.update", &json!({"id": id})).unwrap();
+    let held = s.presets.iter().find(|p| p.id == id).unwrap().settings["negative"].clone();
+    assert!(held["measured"].is_object(), "the preset keeps its measurement: {held}");
+}
+
+#[test]
+fn a_preset_from_a_converted_unmeasured_photo_leaves_the_measurement_it_is_applied_to() {
+    let (mut s, ids) = flat_converted_pair();
+    let own = measured(&s, ids[0]);
+    let both = s.execute("preset.create", &json!({"name": "Both", "groups": ["convertNegative", "negativeMeasurement"]})).unwrap();
+    let both = both["id"].as_str().unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    s.execute("preset.apply", &json!({"id": both})).unwrap();
+    assert_eq!(measured(&s, ids[0]), own, "the measurement stays");
+}
+
 /// Updating from a photo that states neither group (conversion off, no measurement) leaves the preset's own.
 #[test]
 fn updating_a_preset_from_an_unconverted_unmeasured_photo_keeps_what_it_holds() {
