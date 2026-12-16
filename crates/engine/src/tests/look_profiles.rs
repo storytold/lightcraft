@@ -2498,3 +2498,35 @@ fn a_local_tone_change_keeps_the_profile_kept() {
     assert!(!still_kept(true, &own, &lightcraft_develop::Profile { amount: 50.0, ..own.clone() }, false));
     assert!(!still_kept(false, &own, &tone, false), "nothing kept before: nothing kept after");
 }
+
+/// The photos that kept their own profile in a command are counted for it, given to the command that ran it (when it
+/// succeeded), and dropped when the outermost command ends: the session holds none of them afterwards. Before, the
+/// outermost command put them back, and every carry onto a photo of another camera stayed in the set for the session.
+#[test]
+fn kept_profile_photos_are_dropped_after_the_outermost_command() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    let (a, b) = (ids[0], ids[1]);
+    let r = s
+        .execute_fn("outer", |s| {
+            s.note_kept_own_profile(a);
+            let inner = s.execute_fn("inner", |s| {
+                s.note_kept_own_profile(b);
+                Ok(json!({}))
+            })?;
+            assert_eq!(inner["keptOwnProfile"], 1, "{inner}");
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 2, "the outer command counts the inner one's: {r}");
+    assert!(s.take_kept_own_profile().is_empty(), "nothing is held after the outermost command");
+    // a later command counts only its own
+    let r = s
+        .execute_fn("later", |s| {
+            s.note_kept_own_profile(b);
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    assert!(s.take_kept_own_profile().is_empty());
+}
