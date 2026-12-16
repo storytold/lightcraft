@@ -1648,6 +1648,23 @@ fn crop_to_frame_only_crops_when_the_conversion_is_off() {
     assert!(tight.rect.width() > wide.rect.width(), "a smaller margin crops closer: {tight:?} vs {wide:?}");
 }
 
+/// A detected frame belongs to the scan it was found on: Auto Sync does not carry it to the other selected photos.
+#[test]
+fn crop_to_frame_does_not_sync_the_crop_to_the_selection() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, Some(FRAME), 2.0);
+    let a = s.active().unwrap();
+    let b = s.visible_cloned().into_iter().map(|p| p.0).find(|id| *id != a.0).map(crate::PhotoId).unwrap();
+    let own = s.develop_of(b).unwrap().crop.geometry;
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("crop.toFilmFrame", &json!({})).unwrap();
+    assert_ne!(crop_of(&s), lightcraft_geom::CropGeometry::default(), "the active photo is cropped");
+    assert_eq!(s.develop_of(b).unwrap().crop.geometry, own, "the other photo keeps its crop");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(crop_of(&s), lightcraft_geom::CropGeometry::default());
+}
+
 #[test]
 fn crop_to_frame_without_a_frame_changes_nothing() {
     let mut s = Session::with_demo();

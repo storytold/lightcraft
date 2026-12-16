@@ -360,7 +360,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop to Frame",
             [],
             None,
-            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1), method?: auto|holder|picture (default auto), format?: auto|35mm|half|pano|6x4.5|6x6|6x7|6x8|6x9 (default auto)} — finds the exposed frame of the film scan (turned by up to 10°) and crops to it, setting the crop and the straighten angle. holder reads the film's geometry (strip edges, sprocket holes, the format's frame size, so it needs the holder and film border in view) and declines when unsure; picture reads the picture against the film base (for scans with no film structure, such as a flatbed scan of one frame); auto tries holder, then picture when the scan shows no film structure. format states the film format for holder (auto detects it). With Convert Negative on, the scan is measured again inside the new crop in the same step. No clear frame: an error naming the method tried, nothing changes → {rect, angle, measured, method: holder|picture, format?, confidence?}",
+            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1), method?: auto|holder|picture (default auto), format?: auto|35mm|half|pano|6x4.5|6x6|6x7|6x8|6x9 (default auto)} — finds the exposed frame of the film scan (turned by up to 10°) and crops to it, setting the crop and the straighten angle. holder reads the film's geometry (strip edges, sprocket holes, the format's frame size, so it needs the holder and film border in view) and declines when unsure; picture reads the picture against the film base (for scans with no film structure, such as a flatbed scan of one frame); auto tries holder, then picture when the scan shows no film structure. format states the film format for holder (auto detects it). With Convert Negative on, the scan is measured again inside the new crop in the same step. Only the active photo changes, with Auto Sync on too. No clear frame: an error naming the method tried, nothing changes → {rect, angle, measured, method: holder|picture, format?, confidence?}",
             has_active,
             |s, p| {
                 let c = "crop.toFilmFrame";
@@ -412,7 +412,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     measured = true;
                 }
                 let r = d.crop.geometry.rect;
-                s.set_develop(id, d, "Crop to Frame")?;
+                // A detected frame belongs to this scan: it goes to this photo only (the explicit-target path), not to the
+                // other selected photos through Auto Sync.
+                if let Some(op) = s.develop_op(id, d, "Crop to Frame") {
+                    s.commit("Crop to Frame", op)?;
+                }
                 Ok(json!({
                     "rect": [r.x0, r.y0, r.x1, r.y1], "angle": angle, "measured": measured,
                     "method": frame.method.name(), "format": frame.format.map(Format::name), "confidence": frame.confidence,
