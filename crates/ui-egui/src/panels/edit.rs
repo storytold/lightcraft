@@ -17,7 +17,10 @@ use crate::icons::{Icon, paint};
 use crate::render::Slot;
 use crate::state::RightPanel;
 use crate::theme::Tokens;
-use crate::widgets::{BAND_COLORS, SliderOut, divider, flyout_row, hex, register, section_header, slider, text_button, text_button_quiet};
+use crate::widgets::{
+    BAND_COLORS, PANEL_LEFT, SliderOut, divider, flyout_row, hex, panel_margin, panel_row, register, section_header, slider, text_button,
+    text_button_quiet,
+};
 
 mod color_controls;
 pub(crate) use color_controls::frame_begin as color_frame_begin;
@@ -128,6 +131,8 @@ fn vignette_style(
     use craft::ui::contract::ShowContainer as _;
     use lightcraft_develop::VignetteStyle as V;
 
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+
     let styles = [
         (V::HighlightPriority, "Highlight", "highlightPriority"),
         (V::ColorPriority, "Color", "colorPriority"),
@@ -137,17 +142,17 @@ fn vignette_style(
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let interactive = real && ui.is_enabled() && app.session.active() == Some(owner);
     let picked = egui::Frame::NONE
-        .inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 })
+        .inner_margin(panel_row(ui))
         .show(ui, |ui| {
             if !interactive {
                 ui.disable();
             }
             let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(1.0)).max(1.0);
-            let cell_width = ((width - 8.0) / 3.0).max(1.0);
+            let cell_width = ((width - 2.0 * gap.inline) / 3.0).max(1.0);
             let mut activated = None;
             let mut body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = gap.inline;
                     for (index, (_, label, key)) in styles.iter().enumerate() {
                         ui.allocate_ui_with_layout(egui::vec2(cell_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.set_min_width(cell_width);
@@ -204,7 +209,8 @@ fn vignette_style(
 fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) {
     let font = t.font(12.5);
     let height = ui.ctx().fonts_mut(|f| f.row_height(&font));
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 12, bottom: 0 }).show(ui, |ui| {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(panel_margin(gap.section, 0.0)).show(ui, |ui| {
         ui.set_min_size(vec2(ui.available_width(), height));
         if let Some(name) = app.session.catalog.photo(id).and_then(|p| p.meta.camera_name()) {
             let r = ui.add(egui::Label::new(RichText::new(name).font(font).color(t.text_label)).truncate());
@@ -215,6 +221,7 @@ fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) 
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     value_keys::guard(app, ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     light_controls::apply_pending(app, ui);
     color_controls::apply_pending(app, ui.ctx());
     let t = Tokens::get(ui.ctx());
@@ -245,8 +252,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // header: Edit + Auto / B&W / HDR
     let mut reset_clicked = false;
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    ui.painter().text(pos2(hr.left() + 24.0, hr.bottom() - 10.0), Align2::LEFT_CENTER, crate::i18n::tr("Edit"), t.semibold(15.0), t.text);
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 8, bottom: 14 }).show(ui, |ui| {
+    ui.painter().text(pos2(hr.left() + PANEL_LEFT, hr.bottom() - 10.0), Align2::LEFT_CENTER, crate::i18n::tr("Edit"), t.semibold(15.0), t.text);
+    egui::Frame::NONE.inner_margin(panel_margin(gap.item, gap.section)).show(ui, |ui| {
         let tip = reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac);
         let clicks = header_buttons(ui, crate::is_bw(&d), d.hdr.enabled, &tip);
         if clicks.auto {
@@ -262,10 +269,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         reset_clicked = clicks.reset;
     });
     if let Some(why) = &preview_only {
-        let reload = egui::Frame::NONE
-            .inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 12 })
-            .show(ui, |ui| crate::widgets::preview_only_notice(ui, "edit", why))
-            .inner;
+        let reload =
+            egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| crate::widgets::preview_only_notice(ui, "edit", why)).inner;
         if reload {
             reload_preview_only(app, ui.ctx(), id);
         }
@@ -275,7 +280,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         quick_develop(app, ui, n);
     }
     if app.session.auto_sync && n > 1 {
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 10 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n)).color(t.accent).size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -288,7 +293,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     divider(ui);
     // profile row
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 14, bottom: 14 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Profile")).font(t.font(13.0)).color(t.text_dim));
             let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
@@ -325,14 +330,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
     });
+    let local_tone = app.session.source_info(id).local_tone.is_some();
     if d.profile.id != "lc.color" {
         control(app, ui, &d, "profile.amount", true);
-        ui.add_space(6.0);
+        // the check box below belongs to the same group
+        ui.add_space(if local_tone { gap.row } else { gap.section });
     }
     // a raw carrying its own local tone mapping (Apple ProRAW's gain table map): off renders it as
     // Lightroom Classic does, on as the camera does
-    if app.session.source_info(id).local_tone.is_some() {
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 10 }).show(ui, |ui| {
+    if local_tone {
+        egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| {
             if let Some(on) = camera_local_tone_checkbox(ui, id, d.profile.camera_local_tone) {
                 let _ = app.run("develop.merge", json!({"settings": {"profile": {"camera_local_tone": on}}, "label": "Camera Local Tone Mapping"}));
             }
@@ -345,7 +352,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         for c in ["light.exposure", "light.contrast", "light.highlights", "light.shadows", "light.whites", "light.blacks"] {
             light_controls::control(app, ui, d, c, true);
         }
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         if d.hdr.enabled {
             let open = app.ui.flyout_open("sdrRendition");
             if flyout_row(ui, "sdrRendition", "SDR Rendition", Icon::Sliders, open).clicked() {
@@ -355,7 +362,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 for c in ["hdr.sdrBrightness", "hdr.sdrContrast", "hdr.sdrHighlights", "hdr.sdrShadows", "hdr.sdrWhites", "hdr.sdrClarity"] {
                     control(app, ui, d, c, true);
                 }
-                ui.add_space(6.0);
+                ui.add_space(gap.stack);
             }
         }
         let open = app.ui.flyout_open("curve");
@@ -365,12 +372,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if open {
             curve_editor(app, ui, id, d);
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.section);
     });
     let bw = crate::is_bw(&d);
     section(app, ui, &d, "color", if bw { "Black & White" } else { "Color" }, |app, ui, d| {
         // White balance row
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 2 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(crate::i18n::tr("White Balance")).font(t.font(13.0)).color(t.text_dim));
                 color_controls::preset(app, ui, d.wb.mode);
@@ -405,7 +412,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if !bw {
             strength(app, ui);
         }
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         let open = app.ui.flyout_open("mixer");
         if flyout_row(ui, "mixer", if bw { "B&W Mixer" } else { "Color Mixer" }, Icon::Radial, open).clicked() {
             app.ui.toggle_flyout("mixer");
@@ -421,9 +428,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 app.ui.toggle_flyout("bwConversion");
             }
             if open {
-                let space = &craft::ui::runtime::env::Env::of(ui).tokens.space;
-                let margin = egui::Margin::symmetric(space.inset.page_margin as i8, space.gap.row as i8);
-                egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
                     let note = crate::i18n::tr("Vibrance and Saturation can change the strength of the B&W mix.");
                     ui.label(egui::RichText::new(note).color(t.text_label));
                 });
@@ -437,7 +442,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if open {
             grading(app, ui, d, id);
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.section);
     });
     section(app, ui, &d, "effects", "Effects", |app, ui, d| {
         for c in ["effects.texture", "effects.clarity", "effects.dehaze"] {
@@ -456,7 +461,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         for c in ["grain.amount", "grain.size", "grain.roughness"] {
             control(app, ui, d, c, c == "grain.amount" || d.grain.amount != 0.0);
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.section);
     });
     section(app, ui, &d, "detail", "Detail", |app, ui, d| {
         for c in ["detail.sharpenAmount", "detail.sharpenRadius", "detail.sharpenDetail", "detail.sharpenMasking"] {
@@ -480,18 +485,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         // single outlier photosites, replaced in the raw mosaic (#1345): raws only
         if app.session.catalog.photo(id).is_some_and(|p| p.develops_raw()) {
-            egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 4, bottom: 0 }).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
                 let mut on = d.detail.nr_outliers;
                 if crate::dialogs::settings::check(ui, "detail.nrOutliers", &mut on, "Remove Hot Pixels") {
                     let _ = app.run("develop.merge", json!({"settings": {"detail": {"nr_outliers": on}}, "label": "Remove Hot Pixels"}));
                 }
             });
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.section);
     });
     section(app, ui, &d, "optics", "Optics", |app, ui, d| {
         let has_lens = app.session.catalog.photo(id).is_some_and(|p| p.embedded_lens.is_some());
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 4, bottom: 4 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
             let lp = optics_checkboxes(app, ui, id, d);
             if lp && let Some(p) = app.session.catalog.photo(id).cloned() {
                 let text = crate::lens_db::readout(app, &p);
@@ -512,7 +517,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             control(app, ui, d, c, true);
         }
         control(app, ui, d, "optics.vignettingMidpoint", d.optics.vignetting != 0.0);
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         let open = app.ui.flyout_open("defringe");
         if flyout_row(ui, "defringe", crate::i18n::tr("Defringe"), Icon::Picker, open).clicked() {
             app.ui.toggle_flyout("defringe");
@@ -532,11 +537,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             control(app, ui, d, "optics.caRed", true);
             control(app, ui, d, "optics.caBlue", true);
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.section);
     });
     section(app, ui, &d, "lensBlur", "Lens Blur", |app, ui, d| {
         lens_blur(app, ui, d);
-        ui.add_space(8.0);
+        ui.add_space(gap.section);
     });
     // A mixer Lightroom hasn't got, mainly for infrared: swap red and blue, or pull down a channel
     // white balance can't reach (issue #2158).
@@ -544,7 +549,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // the infrared workflow in two clicks: pick foliage to neutralize, then swap red and blue;
         // the row wraps, so a longer translation (Finnish) or a narrow panel drops the button to
         // its own line instead of past the panel's edge
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 6 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let active = app.ui.tool == "mixerPicker";
                 if crate::widgets::icon_button(
@@ -577,7 +582,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 control_override(app, ui, d, &format!("channelMixer.{k}.{src}"), true, Some(name));
             }
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.section);
     });
     // Lightroom Classic's Calibration panel (the cloud app hides it): last, like there.
     section(app, ui, &d, "calibration", "Calibration", |app, ui, d| {
@@ -588,9 +593,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             control(app, ui, d, &format!("calibration.{k}Hue"), true);
             control(app, ui, d, &format!("calibration.{k}Sat"), true);
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.section);
     });
-    ui.add_space(40.0);
+    // room to scroll the last section clear of the panel's end
+    ui.add_space(craft::theme::Space::S32.px());
     // A pending numeric edit commits on blur before the explicit Reset takes precedence.
     if reset_clicked {
         let _ = app.run("develop.reset", json!({}));
