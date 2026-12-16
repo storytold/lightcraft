@@ -274,15 +274,16 @@ pub struct FinishParams {
     /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     pub tone: ToneMap,
+    /// The tone map applies hue preserving on linear ProPhoto channels ([`crate::default_tone::rgb_tone`]) instead
+    /// of scaling by luminance: process V18 with the fitted default curve ([`crate::default_tone`]), or an imported
+    /// profile's own curve ([`SourceInfo::camera_tone_rgb`]), which Adobe applies that way (issue #5147).
+    pub rgb_tone: bool,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
     pub light: Option<crate::light_v3::LightOps>,
     /// Apple ProRAW's tone in Lightroom's chain for process V17 ([`crate::proraw`]). When present,
     /// CPU and GPU use its tables in place of the normal tone map.
     pub proraw: Option<crate::proraw::ProRawMap>,
-    /// The tone map runs per channel in linear ProPhoto RGB ([`profile_rgb_tone`]): the camera curve
-    /// is an imported profile's ([`SourceInfo::camera_tone_rgb`]) and no ProRAW chain replaces it.
-    pub tone_rgb: bool,
     /// Highlights / Shadows as Lightroom applies them there, after the tone map; the base plane is
     /// then the neighbourhood blur ([`crate::proraw::LR_CONTEXT_SIGMA`]) and `hl` / `sh` are 0.
     pub lr_hs: Option<crate::proraw::LrHs>,
@@ -292,6 +293,8 @@ pub struct FinishParams {
     pub shadow_tint: f32,
     /// Tone curves (parametric ∘ point, per channel) on encoded values, 1024 entries each.
     pub curves: Option<[Lut1; 3]>,
+    /// Process V18's colour mixer (it replaces the mixer in `ops`).
+    pub mixer_stage: Option<crate::mixer_stage::MixerStage>,
     /// Process V18's Whites and tone curves (they replace `curves`, which stays `None` from V18 on).
     pub curve_stage: Option<crate::curve_stage::CurveStage>,
     /// A curve-input sample ([`crate::curve_input`]) under V18 is taken where the curve stage reads: right after it, as
@@ -309,6 +312,8 @@ pub struct FinishParams {
     pub proof: Option<crate::output::ProofParams>,
     pub hl: f32,
     pub sh: f32,
+    /// Process V18: Highlights acts relative to the frame's tonal range, exposure included ([`crate::hs_range`]).
+    pub hs_range: Option<crate::hs_range::FrameRange>,
     pub clar: f32,
     pub tex: f32,
     pub dehaze: f32,
@@ -348,6 +353,8 @@ pub struct FinishParamsInput<'a> {
     pub image_size: (usize, usize),
     pub px_per_long: f64,
     pub air_pre: f32,
+    /// The whole frame's tonal range before exposure ([`crate::Plan::hs_range`]).
+    pub hs_range: Option<crate::hs_range::FrameRange>,
     pub space: OutputSpace,
     /// A draft render (a drag, [`crate::Quality::Draft`]): see [`GrainModel::new`].
     pub draft: bool,
@@ -356,7 +363,7 @@ pub struct FinishParamsInput<'a> {
 impl FinishParams {
     /// Parameters for a `w × h` render into `space`; `ev`/`air_pre` as in [`crate::Prepared`].
     pub fn new(input: FinishParamsInput<'_>) -> FinishParams {
-        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, space, draft } = input;
+        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, hs_range, space, draft } = input;
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
             ((s.effects.clarity / 100.0) as f32, texture_slider(s.effects.texture, s.process.process()), (s.effects.dehaze / 100.0) as f32)
@@ -381,17 +388,19 @@ impl FinishParams {
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
         // `base_tone` takes the camera curve exactly when the source is a raw with one
-        let tone_rgb = proraw.is_none() && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
+        let profile_rgb = info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
         FinishParams {
             peak,
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
             calib: crate::colorops::scene_colour_matrix(s),
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
+            rgb_tone: profile_rgb || crate::default_tone::for_source(s, info).is_some(),
             light: crate::light_v3::LightOps::new(s, info),
             lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
+            mixer_stage: crate::mixer_stage::MixerStage::new(s),
             sample_at_curve_stage: false,
             curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
@@ -402,8 +411,8 @@ impl FinishParams {
             proof: None,
             hl: if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 },
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
+            hs_range: hs_range.filter(|_| crate::hs_range::wanted(s)).map(|r| r.shifted(ev)),
             proraw,
-            tone_rgb,
             lr_hs,
             clar,
             tex,
@@ -449,7 +458,8 @@ pub const SHADOWS_EASE: f64 = 1.33;
 /// A global Shadows slider (−100..100) as the strength the local tone operator takes (−1..1), with `ease` =
 /// [`SHADOWS_EASE`].
 ///
-/// Up to V10 the strength is the slider's, linearly. From V13 it eases off as the amount grows, `a / (1 + ease·|a|)`
+/// Up to V10, and again from V18, the strength is the slider's, linearly. V13 to V17 ease it off as the amount grows,
+/// `a / (1 + ease·|a|)`
 /// for `a` = slider / 100: slope 1 at 0, so small amounts change least (Shadows +10 acts at 0.88 of V6's), and
 /// `1 / (1 + ease)` of V6's at ±100.
 /// Fitted to 56 Lightroom exports of real portrait edits (Canon raws, Shadows +40 to +100): V6 left their darkest
@@ -457,8 +467,11 @@ pub const SHADOWS_EASE: f64 = 1.33;
 /// Global Highlights stays linear in every process: on the same edits V6 renders their brightest tones about 5 L*
 /// too dark, but Lightroom's response to Highlights alone is close to linear and depends on the frame's content
 /// (single-slider exports, #3923), which a fixed easing would not follow. Masks keep their linear amounts.
+/// V18 renders on Lightroom's measured base curve ([`crate::default_tone`]) and curve stage, which already darken
+/// those tones; easing on top of them left Shadows +50 and +100 too weak on held-out Panasonic S9 photos (tone error
+/// 4.75 against Camera Raw, 3.27 linear; `docs/hs-range.md`).
 pub fn tone_slider(value: f64, ease: f64, process: lightcraft_develop::Process) -> f32 {
-    if process < lightcraft_develop::Process::V13 {
+    if process < lightcraft_develop::Process::V13 || process >= lightcraft_develop::Process::V18 {
         return (value / 100.0) as f32;
     }
     let a = (value / 100.0).clamp(-1.0, 1.0);
@@ -521,9 +534,10 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, l.whites, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
-        // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`)
-        Process::V18 | Process::V19 => match info.camera_tone.as_ref().filter(|_| info.raw) {
-            Some(curve) => ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, peak),
+        // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
+        // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
+        Process::V18 | Process::V19 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+            Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
         },
@@ -555,6 +569,7 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        hs_range: p.hs_range,
         space,
         draft,
     });
@@ -589,6 +604,7 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
         image_size: (w, h),
         px_per_long: p.px_per_long,
         air_pre: p.air,
+        hs_range: p.hs_range,
         space,
         draft,
     });
@@ -670,7 +686,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // --- local tone in log luminance
             let shift = l1 - l0;
             let base = p.base.data[i] + fp.ev + shift;
-            let delta = local_tone_delta(p, fp, i, base, l1, &local);
+            let delta = local_tone_delta(p, fp, i, base, l1, &local, fp.hs_range.as_ref());
             if delta != 0.0 {
                 let g = delta.exp2();
                 c = c.map(|v| v * g);
@@ -685,15 +701,21 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None if fp.tone_rgb => profile_rgb_tone(&fp.tone, c, peak),
-                None => luminance_tone(&fp.tone, c, peak),
+                None => luminance_tone(&fp.tone, c, peak, fp.rgb_tone),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
             d = apply_light(d, light.as_ref(), preview_light.as_ref(), exact, srgb);
 
-            // --- process V18: Whites and the tone curves, hue-preserving
-            d = fp.curve_stage.as_ref().map_or(d, |stage| stage.apply(d));
+            // --- the colour mixer's own input, ahead of V18's mixer stage and curves (a picker's sample)
+            if stop == Stop::Color(crate::colorops::ColorInput::Mixer) {
+                *px = store(vx_u + x, vy_u + y, d);
+                continue;
+            }
+
+            // --- process V18: the colour mixer, then Whites and the tone curves
+            d = fp.mixer_stage.as_ref().map_or(d, |stage| stage.apply(d));
+            d = fp.curve_stage.as_ref().map_or(d, |stage| if exact { stage.apply(d) } else { stage.apply_preview(d) });
             if stop == Stop::Curve && fp.sample_at_curve_stage {
                 let pro = mul3(&to_pro, d);
                 // (above SDR white stays above 1, beyond the curve's axes, as on the output path)
@@ -924,34 +946,18 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 }
 
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
-fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
+fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, rgb: bool) -> [f32; 3] {
     let yl = luminance_2020(c);
     let o = tone.apply(yl);
-    let d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
-    chroma_and_peak(tone, d, o, peak)
-}
-
-/// Linear Rec.2020 ↔ linear ProPhoto RGB, the space Adobe applies a profile's tone curve in.
-static PROPHOTO: std::sync::LazyLock<([[f32; 3]; 3], [[f32; 3]; 3])> = std::sync::LazyLock::new(crate::light_v3::prophoto_matrices);
-
-/// The tone map as Adobe applies a camera profile's `ProfileToneCurve` (DNG SDK `RefBaselineRGBTone`): in
-/// linear ProPhoto RGB the largest and smallest channel go through the curve and the middle one keeps its
-/// relative position between them (hue-preserving, as [`crate::proraw`]'s `tone_rgb`). A contrasty curve
-/// spreads a saturated colour's channels apart, which a luminance curve doesn't: with Adobe's Camera Standard
-/// profiles, flash-lit reds came out about 13 C* duller than Camera Raw's (issue #5147). Then the curve's
-/// chroma scale and the desaturation above `peak`, as [`luminance_tone`].
-fn profile_rgb_tone(tone: &ToneMap, c: [f32; 3], peak: f32) -> [f32; 3] {
-    let (to, from) = &*PROPHOTO;
-    let p = mul3(to, c);
-    let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
-    let (th, tl) = (tone.apply(hi), tone.apply(lo));
-    let q = if hi - lo > 1e-9 { p.map(|v| tl + (th - tl) * (v - lo) / (hi - lo)) } else { [th; 3] };
-    let d = mul3(from, q);
-    chroma_and_peak(tone, d, luminance_2020(d), peak)
-}
-
-/// The curve's chroma scale around display luminance `o`, then desaturation towards `o` above `peak`.
-fn chroma_and_peak(tone: &ToneMap, mut d: [f32; 3], o: f32, peak: f32) -> [f32; 3] {
+    // V18's fitted default curve and an imported profile's own curve apply hue preserving on linear ProPhoto
+    // channels ([`FinishParams::rgb_tone`]) instead of scaling by the luminance change
+    let mut d = if rgb {
+        crate::default_tone::rgb_tone(c, |v| tone.apply(v))
+    } else if yl > 1e-9 {
+        c.map(|v| v * o / yl)
+    } else {
+        [0.0; 3]
+    };
     let k = tone.chroma_scale(o);
     if k != 1.0 {
         d = d.map(|v| o + (v - o) * k);
@@ -986,14 +992,26 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
     map.apply_hdr(c, map.apply_contrast_rgb(d))
 }
 
-fn local_tone_delta(p: &Prepared, fp: &FinishParams, index: usize, base: f32, l1: f32, local: &PixelLocalTerms) -> f32 {
+fn local_tone_delta(
+    p: &Prepared,
+    fp: &FinishParams,
+    index: usize,
+    base: f32,
+    l1: f32,
+    local: &PixelLocalTerms,
+    range: Option<&crate::hs_range::FrameRange>,
+) -> f32 {
     let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _] = local.values;
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
         let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
         let highlight_weight = smooth(-1.0, 2.8, base);
-        delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt() + highlights * 1.7 * highlight_weight;
+        delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt();
+        delta += match range {
+            Some(r) => r.highlights(highlights, base),
+            None => highlights * 1.7 * highlight_weight,
+        };
     }
     if l_wh != 0.0 {
         delta += l_wh * 0.8 * smooth(0.5, 3.0, l1);
@@ -1094,6 +1112,26 @@ pub(crate) fn encode_srgb(lut: &[f32; SRGB_LUT_N + 1], v: f32) -> f32 {
     lut[i] + (lut[i + 1] - lut[i]) * t
 }
 
+/// sRGB-encoded → linear table (`SRGB_LUT_N + 1` entries over 0..1), interpolated linearly.
+pub fn srgb_decode_lut() -> &'static [f32; SRGB_LUT_N + 1] {
+    static LUT: std::sync::OnceLock<Box<[f32; SRGB_LUT_N + 1]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = Box::new([0.0f32; SRGB_LUT_N + 1]);
+        for (i, v) in t.iter_mut().enumerate() {
+            *v = lightcraft_color::transfer::srgb_to_linear(i as f32 / SRGB_LUT_N as f32);
+        }
+        t
+    })
+}
+
+/// sRGB-encoded → linear (clamped to 0..1) by an interpolated table: the decoding curve is smooth, so this is within
+/// 1e-7 of the exact one, and several times faster than `powf`. (The same interpolation as [`encode_srgb`], on the
+/// decoding table.)
+#[inline]
+pub(crate) fn decode_srgb(lut: &[f32; SRGB_LUT_N + 1], v: f32) -> f32 {
+    encode_srgb(lut, v)
+}
+
 #[rustfmt::skip]
 const BAYER_8X8: [u8; 64] = [
      0, 32,  8, 40,  2, 34, 10, 42,
@@ -1130,39 +1168,28 @@ mod tests {
     use super::*;
     use lightcraft_develop::Process;
 
-    /// An S-shaped camera curve (scene → display luminance) with a toe, like a camera profile's
-    /// `ProfileToneCurve`: `x^1.6 / (x^1.6 + 0.25^1.6)`, scaled to reach white at 1.
-    fn contrasty_curve() -> crate::tone::CameraTone {
+    /// Issue #5147: an imported profile's curve runs per channel in linear ProPhoto, as Adobe applies it
+    /// (`RefBaselineRGBTone`), not on luminance: under an S-shaped curve a saturated red comes out more saturated.
+    #[test]
+    fn an_imported_profile_curve_runs_per_channel() {
+        // an S-shaped curve with a toe, like a camera profile's `ProfileToneCurve`
         let s = |x: f32| x.powf(1.6) / (x.powf(1.6) + 0.25f32.powf(1.6));
-        crate::tone::CameraTone::new(std::array::from_fn(|i| {
+        let curve = crate::tone::CameraTone::new(std::array::from_fn(|i| {
             let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
             [x, (s(x) / s(1.0)).min(0.9995)]
         }))
-        .unwrap()
-    }
-
-    /// Issue #5147: an imported profile's curve runs per channel in linear ProPhoto as Adobe applies it
-    /// (`RefBaselineRGBTone`). A grey renders as on luminance; a saturated red comes out more saturated, with the
-    /// largest and smallest ProPhoto channels each on the curve.
-    #[test]
-    fn profile_curves_run_per_channel_like_adobe() {
-        let curve = contrasty_curve();
-        let tone = ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, 1.0);
-        let grey = [0.18f32; 3];
-        let (lum, rgb) = (luminance_tone(&tone, grey, 1.0), profile_rgb_tone(&tone, grey, 1.0));
-        assert!(lum.iter().zip(rgb).all(|(a, b)| (a - b).abs() < 1e-4), "grey: {lum:?} vs {rgb:?}");
-        let (to, from) = &*PROPHOTO;
-        let red = mul3(from, [0.30, 0.06, 0.03]);
-        // HSV saturation in ProPhoto: (max − min) / max, whatever the brightness
-        let saturation = |c: [f32; 3]| {
-            let p = mul3(to, c);
-            let max = p[0].max(p[1]).max(p[2]);
-            (max - p[0].min(p[1]).min(p[2])) / max
+        .unwrap();
+        let src = lightcraft_raster::Rgb32f::from_fn(8, 8, |_, _| [0.30, 0.06, 0.03]);
+        let red = |per_channel| {
+            let info = SourceInfo { raw: true, camera_tone: Some(curve), camera_tone_rgb: per_channel, ..Default::default() };
+            crate::render(&src, &info, &DevelopSettings::default(), &crate::RenderRequest::fit(8, 8)).image.get(4, 4)
         };
-        let (lum, rgb) = (luminance_tone(&tone, red, 1.0), profile_rgb_tone(&tone, red, 1.0));
-        assert!(saturation(rgb) > saturation(lum) + 0.02, "red: per channel {rgb:?}, on luminance {lum:?}");
-        let p = mul3(to, rgb);
-        assert!((p[0] - tone.apply(0.30)).abs() < 1e-4 && (p[2] - tone.apply(0.03)).abs() < 1e-4, "{p:?}");
+        let saturation = |p: [u8; 4]| {
+            let (max, min) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+            f32::from(max - min) / f32::from(max.max(1))
+        };
+        let (rgb, lum) = (red(true), red(false));
+        assert!(saturation(rgb) > saturation(lum) + 0.02, "per channel {rgb:?}, on luminance {lum:?}");
     }
 
     /// Every process before V13, which renders global Shadows, negative Texture and the Global wheel as before.
@@ -1225,6 +1252,14 @@ mod tests {
     }
 
     #[test]
+    fn v18_takes_the_shadows_amount_linearly_again() {
+        for v in [-100.0, -52.0, 0.0, 13.0, 100.0] {
+            assert_eq!(tone_slider(v, SHADOWS_EASE, Process::V18), (v / 100.0) as f32);
+        }
+        assert!(tone_slider(100.0, SHADOWS_EASE, Process::V17) < tone_slider(100.0, SHADOWS_EASE, Process::V18));
+    }
+
+    #[test]
     fn v13_eases_negative_texture_only() {
         for v in [-100.0, -27.0, 0.0, 35.0] {
             for p in before_v13() {
@@ -1265,6 +1300,7 @@ mod tests {
                 image_size: (64, 8),
                 px_per_long: 64.0,
                 air_pre: 0.0,
+                hs_range: None,
                 space: OutputSpace::Srgb,
                 draft: false,
             });
@@ -1334,7 +1370,9 @@ mod tests {
             src.data[16 + x] = [0.01, 1.5, 0.02]; // row 2: green edge
             src.data[24 + x] = [0.02, 0.05, 1.8]; // row 3: blue edge
         }
-        let mut s = DevelopSettings::default();
+        // the legacy pipeline: from V18 Highlights scales with the frame's tonal range (`crate::hs_range`), which
+        // this 8 px chart barely has, so -30 no longer pulls the green edge out of the clip
+        let mut s = DevelopSettings { process: Process::V16.version(), ..Default::default() };
         s.light.highlights = -30.0;
         s.light.shadows = 20.0;
         s.curve.master = vec![Point::new(0.0, 0.04), Point::new(0.5, 0.56), Point::new(1.0, 0.96)];
