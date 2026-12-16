@@ -235,6 +235,19 @@ impl<'a> TextField<'a> {
 
     /// Draw the field and return its response, any ending this pass, and whether an edit is under way.
     pub fn show(self, ui: &mut Ui) -> TextFieldResponse {
+        self.show_with_height(ui, None)
+    }
+
+    /// Fill a form row. Keep each line on the same height as the form's other controls,
+    /// including when the user changes the framework density.
+    pub(crate) fn show_control_rows(mut self, ui: &mut Ui) -> TextFieldResponse {
+        let rows = if self.multiline { self.rows.unwrap_or(3).max(1) } else { 1 };
+        let height = craft::ui::runtime::env::Env::of(ui).tokens.size.control.md;
+        self.width = Some(ui.available_width());
+        self.show_with_height(ui, Some(height * rows as f32))
+    }
+
+    fn show_with_height(self, ui: &mut Ui, height: Option<f32>) -> TextFieldResponse {
         let id = id(self.widget);
         let pass = ui.ctx().cumulative_pass_nr();
         let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -264,7 +277,8 @@ impl<'a> TextField<'a> {
             match self.width {
                 Some(w) if w.is_finite() => {
                     let lines = if multiline { self.rows.unwrap_or(3).max(1) as f32 } else { 1.0 };
-                    let h = ui.spacing().interact_size.y.max(24.0) + (lines - 1.0) * ui.text_style_height(&egui::TextStyle::Body);
+                    let h = height
+                        .unwrap_or_else(|| ui.spacing().interact_size.y.max(24.0) + (lines - 1.0) * ui.text_style_height(&egui::TextStyle::Body));
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(w.max(1.0), h), egui::Sense::hover());
                     field.show_at(ui, rect)
                 }

@@ -194,7 +194,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
             });
         }
     }
-    if crate::widgets::text_button_outlined(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
+    if crate::widgets::text_button_quiet(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
         app.ui.search.clear();
         let _ = app.run("library.clearFilter", json!({}));
     }

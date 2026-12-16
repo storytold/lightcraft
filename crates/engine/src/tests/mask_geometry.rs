@@ -410,3 +410,174 @@ fn a_pending_click_on_an_old_object_mask_is_in_the_masks_coordinates() {
         assert!((got.x - want.x).abs() < 1e-9 && (got.y - want.y).abs() < 1e-9, "{got:?} vs {want:?}");
     }
 }
+
+#[test]
+fn lens_blur_follows_photo_rotation_and_keeps_pasted_geometry() {
+    use lightcraft_develop::{BrushStroke, FocusArea};
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    let p = Point::new(0.2, 0.3);
+    d.lens_blur.area = Some(FocusArea { center: p, rx: 0.3, ry: 0.1 });
+    d.lens_blur.focus_strokes = vec![BrushStroke { points: vec![p], ..Default::default() }];
+    d.lens_blur.blur_strokes = d.lens_blur.focus_strokes.clone();
+    s.set_develop(id, d, "Lens Blur").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let d = active_dev(&s);
+    let area = d.lens_blur.area.unwrap();
+    let near = |a: Point, b: Point| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9;
+    assert!(near(area.center, Point::new(0.7, 0.2)) && area.rx == 0.1 && area.ry == 0.3);
+    assert!(near(d.lens_blur.focus_strokes[0].points[0], area.center));
+    assert!(near(d.lens_blur.blur_strokes[0].points[0], area.center));
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    let d = active_dev(&s);
+    let area = d.lens_blur.area.unwrap();
+    assert!(near(area.center, p) && area.rx == 0.3 && area.ry == 0.1);
+    assert!(near(d.lens_blur.focus_strokes[0].points[0], p));
+    assert!(near(d.lens_blur.blur_strokes[0].points[0], p));
+
+    let mut orientation_edit = d.clone();
+    orientation_edit.orientation = orientation_edit.orientation.rotated(true);
+    s.set_develop(id, orientation_edit, "Sync orientation").unwrap();
+    let turned = active_dev(&s);
+    assert!(near(turned.lens_blur.area.unwrap().center, Point::new(0.7, 0.2)));
+    assert!(near(turned.lens_blur.focus_strokes[0].points[0], Point::new(0.7, 0.2)));
+    assert!(near(turned.lens_blur.blur_strokes[0].points[0], Point::new(0.7, 0.2)));
+
+    let mut pasted = turned;
+    pasted.orientation = pasted.orientation.rotated(true);
+    let q = Point::new(0.4, 0.6);
+    pasted.lens_blur.area.as_mut().unwrap().center = q;
+    pasted.lens_blur.focus_strokes[0].points[0] = q;
+    pasted.lens_blur.blur_strokes[0].points[0] = q;
+    s.set_develop(id, pasted, "Paste").unwrap();
+    let d = active_dev(&s);
+    assert!(near(d.lens_blur.area.unwrap().center, q));
+    assert!(near(d.lens_blur.focus_strokes[0].points[0], q));
+    assert!(near(d.lens_blur.blur_strokes[0].points[0], q));
+}
+
+/// Lens Blur geometry on the photo with `area` and one stroke of each kind at `p`.
+fn with_lens_blur_at(d: &mut DevelopSettings, p: Point) {
+    use lightcraft_develop::{BrushStroke, FocusArea};
+    d.lens_blur.area = Some(FocusArea { center: p, rx: 0.3, ry: 0.1 });
+    d.lens_blur.focus_strokes = vec![BrushStroke { points: vec![p], ..Default::default() }];
+    d.lens_blur.blur_strokes = d.lens_blur.focus_strokes.clone();
+}
+
+fn lens_blur_is_at(d: &DevelopSettings, p: Point, swapped_radii: bool) -> bool {
+    let near = |a: Point| (a.x - p.x).abs() < 1e-9 && (a.y - p.y).abs() < 1e-9;
+    let area = d.lens_blur.area.unwrap();
+    let radii = if swapped_radii { (0.1, 0.3) } else { (0.3, 0.1) };
+    near(area.center) && (area.rx, area.ry) == radii && near(d.lens_blur.focus_strokes[0].points[0]) && near(d.lens_blur.blur_strokes[0].points[0])
+}
+
+/// Two photos with the same Lens Blur area and strokes at (0.2, 0.3); the first is active.
+fn two_photos_with_lens_blur() -> (Session, lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId) {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let (a, b) = (ids[0], ids[1]);
+    for id in [a, b] {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        with_lens_blur_at(&mut d, Point::new(0.2, 0.3));
+        s.set_develop(id, d, "Lens Blur").unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    (s, a, b)
+}
+
+/// An Auto Sync edit that turns the photo and names only another Lens Blur field (the delta holds
+/// just the changed leaves) still turns the other photos' own area and strokes with them.
+#[test]
+fn auto_sync_turns_lens_blur_geometry_when_the_edit_names_another_lens_blur_field() {
+    let (mut s, a, b) = two_photos_with_lens_blur();
+    s.auto_sync = true;
+    let rotated = serde_json::to_value(lightcraft_geom::Orientation::Normal.rotated(true)).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"orientation": rotated, "lens_blur": {"amount": 77.0}}})).unwrap();
+    for id in [a, b] {
+        let d = (*s.develop_of(id).unwrap()).clone();
+        assert_eq!(d.lens_blur.amount, 77.0);
+        assert_ne!(d.orientation, lightcraft_geom::Orientation::Normal);
+        assert!(lens_blur_is_at(&d, Point::new(0.7, 0.2), true), "{:?}", d.lens_blur);
+    }
+}
+
+/// A preset that names the orientation and only some Lens Blur fields turns the photo's own area
+/// and strokes with it.
+#[test]
+fn a_preset_naming_other_lens_blur_fields_turns_the_photos_lens_blur_geometry() {
+    let (mut s, a, _) = two_photos_with_lens_blur();
+    let rotated = serde_json::to_value(lightcraft_geom::Orientation::Normal.rotated(true)).unwrap();
+    s.presets.push(lightcraft_develop::Preset {
+        id: "user.rotate-blur".into(),
+        name: "Rotate blur".into(),
+        group: "User".into(),
+        settings: json!({"orientation": rotated, "lens_blur": {"enabled": true, "amount": 40.0}}),
+        favorite: false,
+        builtin: false,
+    });
+    s.execute("preset.apply", &json!({"id": "user.rotate-blur", "ids": [a.0]})).unwrap();
+    let d = (*s.develop_of(a).unwrap()).clone();
+    assert!(d.lens_blur.enabled && d.lens_blur.amount == 40.0);
+    assert!(lens_blur_is_at(&d, Point::new(0.7, 0.2), true), "{:?}", d.lens_blur);
+}
+
+/// Pasted Lens Blur geometry stays as copied, also when it equals the target's own while the
+/// orientation changes.
+#[test]
+fn pasting_lens_blur_geometry_equal_to_the_targets_keeps_it_as_supplied() {
+    let (mut s, a, b) = two_photos_with_lens_blur();
+    let p = Point::new(0.2, 0.3);
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    d.orientation = d.orientation.rotated(true);
+    s.set_develop(a, d, "Rotate").unwrap();
+    // the source's geometry turned with it; put it back at the copied place
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    with_lens_blur_at(&mut d, p);
+    s.set_develop(a, d, "Lens Blur").unwrap();
+    s.execute("develop.copy", &json!({"groups": ["crop", "lensBlur"]})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
+    let d = (*s.develop_of(b).unwrap()).clone();
+    assert_eq!(d.orientation, s.develop_of(a).unwrap().orientation);
+    assert!(lens_blur_is_at(&d, p, false), "{:?}", d.lens_blur);
+}
+
+/// A Wide or Tall focus shape that was never moved (no area) turns with the photo by becoming the
+/// other one; a Round or Auto shape is the same either way, and a shape that came with a paste
+/// stays as supplied.
+#[test]
+fn an_unmoved_lens_blur_shape_follows_a_quarter_turn_and_a_pasted_shape_stays() {
+    use lightcraft_develop::FocusShape;
+    let (mut s, a, b) = two_photos_with_lens_blur();
+    let shape_of = |s: &Session, id| s.develop_of(id).unwrap().lens_blur.shape;
+    for (before, after) in [(FocusShape::Wide, FocusShape::Tall), (FocusShape::Tall, FocusShape::Wide), (FocusShape::Round, FocusShape::Round)] {
+        let mut d = (*s.develop_of(a).unwrap()).clone();
+        d.lens_blur.area = None;
+        d.lens_blur.shape = before;
+        s.set_develop(a, d, "Lens Blur").unwrap();
+        s.execute("photo.rotateRight", &json!({"ids": [a.0]})).unwrap();
+        assert_eq!(shape_of(&s, a), after);
+        s.execute("photo.rotateLeft", &json!({"ids": [a.0]})).unwrap();
+        assert_eq!(shape_of(&s, a), before);
+    }
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    d.lens_blur.shape = FocusShape::Auto;
+    s.set_develop(a, d, "Lens Blur").unwrap();
+    s.execute("photo.rotateRight", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(shape_of(&s, a), FocusShape::Auto);
+
+    // a Wide shape pasted with the Crop group onto a photo that is Wide too stays Wide
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    d.lens_blur.area = None;
+    d.lens_blur.shape = FocusShape::Wide;
+    s.set_develop(a, d, "Lens Blur").unwrap();
+    let mut d = (*s.develop_of(b).unwrap()).clone();
+    d.lens_blur.area = None;
+    d.lens_blur.shape = FocusShape::Wide;
+    s.set_develop(b, d, "Lens Blur").unwrap();
+    s.execute("develop.copy", &json!({"groups": ["crop", "lensBlur"]})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
+    let (da, db) = (s.develop_of(a).unwrap(), s.develop_of(b).unwrap());
+    assert_eq!(db.orientation, da.orientation);
+    assert_eq!(db.lens_blur.shape, FocusShape::Wide);
+}
