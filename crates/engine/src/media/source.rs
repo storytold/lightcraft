@@ -43,14 +43,20 @@ pub(super) const RENDERED_MEM_BYTES: usize = 128 << 20;
 
 /// The smallest disk budget for the thumbnail and preview cache.
 pub const DISK_CACHE_BYTES: u64 = 2 << 30;
-/// What one photo's previews take on disk, about: its standard preview (a 2048 px JPEG, ~1 MB)
-/// and its grid thumbnails. The default disk budget grows by this per photo of the library, so
-/// built previews of a whole wedding are not pruned while they are being made (PERF-PREVIEW-REUSE).
+/// Estimated space for a 2048 px JPEG and its grid thumbnails.
 pub const DISK_CACHE_PER_PHOTO: u64 = 3 << 19;
 /// The default disk budget for a library of `photos`: [`DISK_CACHE_BYTES`], or room for every
 /// photo's previews ([`DISK_CACHE_PER_PHOTO`]) when that is more.
 pub fn default_disk_cache_bytes(photos: usize) -> u64 {
-    DISK_CACHE_BYTES.max((photos as u64).saturating_mul(DISK_CACHE_PER_PHOTO))
+    disk_cache_bytes_for_edge(photos, 2048)
+}
+
+/// Scale the per-photo allowance with pixel count. Apply the 2 GiB floor only after
+/// scaling, so a small library on a large display keeps the same minimum.
+pub(crate) fn disk_cache_bytes_for_edge(photos: usize, edge: usize) -> u64 {
+    let edge = edge.clamp(2048, 8192) as u64;
+    let per_photo = DISK_CACHE_PER_PHOTO * edge * edge / (2048 * 2048);
+    DISK_CACHE_BYTES.max((photos as u64).saturating_mul(per_photo))
 }
 /// A cached view render this much smaller than asked for still serves the loupe (rounding: a
 /// fit of the same frame into a box one pixel different).

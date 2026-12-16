@@ -713,6 +713,7 @@ impl Session {
         let plan = crate::cmd::previews::BuildPlan::new(self, ids, want.scope == Scope::Marked, Some(standard), sig);
         let (cache, revision) = (self.media.rendered.clone(), self.catalog.revision);
         let generation = cache.generation();
+        let standard = crate::cmd::previews::preview_step(standard);
         self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
         self.advance_plan(at, backward);
     }
@@ -736,13 +737,12 @@ impl Session {
     /// cache as it was and fail), or a photo's settings, file or presence changed since the plan was last found
     /// current (its jobs would render, and be keyed, as it was). A rating, a keyword or a photo's analysis (which no
     /// job reads) changes none of them. (A catalog the library has just loaded doesn't know what changed since its
-    /// revision, but nothing has when the revision is the same.) The standard preview edge changing (the loupe's size)
-    /// outdates every job.
+    /// revision, but nothing has when the revision is the same.) A resize only invalidates the plan
+    /// when it changes the size the jobs will actually render.
     fn plan_outdated(&self, p: &Planning) -> bool {
         const RENDERED_FROM: lightcraft_catalog::Aspects =
             lightcraft_catalog::Aspects::DEVELOP.with(lightcraft_catalog::Aspects::FILE).with(lightcraft_catalog::Aspects::PRESENCE);
-        // (the loupe's size changed the standard edge: the jobs would make previews of the old size; CodeRabbit on #3936)
-        p.plan.edge() != Some(crate::cmd::previews::standard_edge(self))
+        p.standard != crate::cmd::previews::preview_step(crate::cmd::previews::standard_edge(self))
             || !Arc::ptr_eq(&p.cache, &self.media.rendered)
             || p.cache.generation() != p.generation
             || (self.catalog.revision != p.revision && self.catalog.aspects_since(p.revision).is_none_or(|changed| changed.any_of(RENDERED_FROM)))
@@ -813,7 +813,7 @@ impl Session {
             Ok(true) => {
                 marker = Some(Prepared { view: plan.view_marker(), edge: standard });
                 let launch = crate::cmd::previews::Launch {
-                    edge: plan.edge(),
+                    edge: Some(standard),
                     background: true,
                     force: false,
                     row: true,

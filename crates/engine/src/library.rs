@@ -1718,10 +1718,17 @@ impl Session {
         new
     }
 
-    /// The thumbnail disk cache budget in bytes ([`Session::cache_mb`], else the default, which
-    /// grows with the library: [`crate::media::default_disk_cache_bytes`]).
+    /// Make room for the previews being prepared and those a previous build left on disk.
+    /// In particular the grid can write thumbnails before the loupe first reports its size.
+    pub fn automatic_cache_bytes(&self) -> u64 {
+        let build = self.preview_build.as_ref().and_then(|b| b.cache_edge).filter(|(generation, _)| *generation == self.library_generation());
+        let edge = self.prep.prepared.iter().map(|p| p.edge).chain(build.map(|(_, edge)| edge)).fold(self.loupe_edge, usize::max);
+        crate::media::disk_cache_bytes_for_edge(self.catalog.len(), crate::cmd::previews::preview_step(edge))
+    }
+
+    /// The preview cache budget in bytes. An explicit size always wins.
     pub fn cache_bytes(&self) -> u64 {
-        if self.cache_mb == 0 { crate::media::default_disk_cache_bytes(self.catalog.len()) } else { u64::from(self.cache_mb) << 20 }
+        if self.cache_mb == 0 { self.automatic_cache_bytes() } else { u64::from(self.cache_mb) << 20 }
     }
 
     /// Bring the disk cache's budget up to date with the library (photos were added since it was

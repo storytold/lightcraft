@@ -147,6 +147,33 @@ fn the_disk_cache_default_grows_with_the_library() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// #5905: the first grid thumbnail written on reopening must not trim a 4K build to the small-screen budget.
+#[test]
+fn the_automatic_cache_keeps_room_for_prepared_views_before_the_loupe_opens() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let (mut s, root, ids) = library("diskroom-large", 1);
+    for i in 2..=1600 {
+        let photo = Photo::new(PhotoId(i), Source::Demo { scene: 0 }, &format!("{i}.jpg"), "JPEG", 6000, 4000, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let small = s.cache_bytes();
+    s.loupe_edge = 3840;
+    let large = s.cache_bytes();
+    assert!(large > 2 * small, "room for the larger JPEGs as well as thumbnails");
+    s.loupe_edge = 0;
+    s.prep.remember(crate::prep::Prepared { view: 1, edge: 3840 });
+    assert_eq!(s.cache_bytes(), large, "the saved size protects the previews at startup");
+    s.prep.prepared.clear();
+    let build = json!({"edge": 3840, "ids": [ids[0].0], "wait": true});
+    let r = s.execute("library.buildPreviews", &build).unwrap();
+    assert_eq!(r["failed"], 0, "{r}");
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "an explicit build size before opening the loupe");
+    s.set_cache_mb(512).unwrap();
+    assert_eq!(s.cache_bytes(), 512 << 20, "an explicit limit still wins");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Notes 47 and 49: a build skips photos whose previews are there (built before, or by the loupe),
 /// renders those whose preview is too small, and its previews are on disk when it is done (they
 /// were left to a writer that skips writes when it falls behind).
@@ -413,6 +440,34 @@ pub(super) fn prepare_view(s: &mut Session, ids: &[PhotoId]) -> std::sync::Arc<c
     assert!(!b.running(), "built");
     s.prep_tick(mode, Some(ids[2]), false);
     b
+}
+
+/// #5905: an extra strip of canvas after a restart should cost neither a plan nor a render.
+#[test]
+fn a_slightly_wider_loupe_reuses_the_finished_build_after_reopening() {
+    let (mut s, root, ids) = library("prep-resize", 3);
+    // Include a photo wider than either loupe so a source-size cap cannot hide an undersized preview.
+    let path = root.join("shoot/wide.png");
+    let wide = lightcraft_raster::Rgba8::from_fn(4400, 128, |x, y| [(x % 251) as u8, y as u8, 120, 255]);
+    let png = crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(&path, crate::export::encode_image(&wide, &png).unwrap()).unwrap();
+    s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "wide.png").unwrap().id;
+    s.loupe_edge = 3000;
+    let b = prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    drop(s);
+
+    let mut s = reopen(&root);
+    s.loupe_edge = 3060;
+    for &photo in &ids {
+        s.prep_tick(crate::prep::Mode::Library, Some(photo), false);
+    }
+    assert!(s.preview_build.is_none() && s.prep.planned == 0, "the saved view is still prepared");
+    let r = s.loupe_job(id, s.loupe_edge, s.loupe_edge, true).unwrap().run();
+    assert_eq!(r.quick, Some(QuickSource::Cached), "the file on disk fits the wider loupe");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A photo edited after its view was prepared, where the spot check on reopen doesn't look, is
@@ -1395,6 +1450,24 @@ fn a_retry_due_in_the_grid_does_not_start_another_view() {
     assert!(s.preview_build.is_none() && !s.prep_planning(), "no plan from the grid for another view");
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// #5905: a window resize within one preview size keeps the slices already planned.
+#[test]
+fn a_resize_during_planning_keeps_jobs_that_still_fit() {
+    let (mut s, root, ids) = library("prep-slice-resize", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    s.loupe_edge = 3750;
+    start_planning(&mut s, &ids, mode);
+    s.loupe_edge = 3840;
+    let b = finish_planning(&mut s, &ids, mode);
+    drop(hold);
+    b.cancel.store(true, Ordering::Relaxed);
+    assert!(wait_finished(&b));
+    assert_eq!(s.prep.planned, ids.len(), "no slice planned twice");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// CodeRabbit on #3936: the loupe's size changes while the photos are planned (the standard edge grows from 2048 to

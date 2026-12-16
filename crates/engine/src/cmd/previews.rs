@@ -20,6 +20,9 @@ pub const STANDARD_EDGE: usize = 2048;
 #[derive(Debug, Default)]
 pub struct PreviewBuild {
     pub total: usize,
+    /// Library generation and standard preview size of this build. A menu or CLI build can
+    /// request a larger size before the loupe has opened, or keep running through a resize.
+    pub cache_edge: Option<(u64, usize)>,
     pub done: AtomicUsize,
     pub failed: AtomicUsize,
     /// Shared with the build's row in the activity stack (its ✕ sets it).
@@ -576,10 +579,16 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
     state.finished.store(true, Ordering::Release);
 }
 
-/// The long edge a standard preview is built at: [`STANDARD_EDGE`], or what the loupe asks for
-/// on this screen when that is more ([`Session::loupe_edge`]), so the loupe finds what was built.
+/// The minimum size the loupe needs. A preview already on disk at this size still serves,
+/// even if a new build would round up to a larger [`preview_step`].
 pub fn standard_edge(s: &Session) -> usize {
     STANDARD_EDGE.max(s.loupe_edge.min(8192))
+}
+
+/// Build in 512 px steps so a little more canvas can use the same files after a restart.
+/// Only automatic sizes round up. The original size and an explicit edge still cap the render.
+pub(crate) fn preview_step(edge: usize) -> usize {
+    edge.clamp(STANDARD_EDGE, 8192).next_multiple_of(512)
 }
 
 /// What starts a build once its photos' jobs are planned.
@@ -652,6 +661,7 @@ impl BuildPlan {
     /// Plan up to `slice` more photos (and no more than a few ms of work). `true`: all are planned.
     pub(crate) fn advance(&mut self, s: &mut Session, slice: usize) -> bool {
         let start = web_time::Instant::now();
+        let edge = self.edge().map(preview_step);
         let (mut planned, mut looked_at) = (0usize, 0usize);
         while let Some(&id) = self.ids.get(self.next) {
             if planned >= slice || looked_at >= PLAN_LOOKED_AT {
@@ -673,7 +683,7 @@ impl BuildPlan {
             {
                 s.prep.planned += 1;
             }
-            let jobs = jobs_for(s, id, self.edge);
+            let jobs = jobs_for(s, id, edge);
             if !jobs.is_empty() {
                 self.jobs.push((id.0, jobs));
             }
@@ -688,7 +698,6 @@ pub(crate) fn start_planned(s: &mut Session, plan: BuildPlan, launch: Launch) ->
     if busy || line_ahead(s) {
         return Err(bad("library.buildPreviews", REFUSED));
     }
-    s.fit_disk_cache();
     // (the plan's row and its flag carry on as the build's: the build counts from here)
     launch_build(s, plan.jobs, launch, gives_way, Some((plan.task, plan.cancel)))
 }
@@ -713,7 +722,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(test)]
     let gate = test_gate::take();
     let edge = match str_param(p, "size").unwrap_or("standard") {
-        "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or_else(|| standard_edge(s), |e| e.clamp(256, 8192) as usize)),
+        "standard" => Some(p.get("edge").and_then(Value::as_u64).map_or_else(|| preview_step(standard_edge(s)), |e| e.clamp(256, 8192) as usize)),
         "full" | "1:1" => None,
         other => return Err(bad(C, format!("unknown size `{other}` (standard|full)"))),
     };
@@ -739,7 +748,6 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     if !queue && (busy || line_ahead(s)) {
         return Err(bad(C, REFUSED));
     }
-    s.fit_disk_cache();
     // explicit ids, else the selected photos (more than one: as the menu says), else everything in
     // view (a single photo selected is the one open, not a choice of photos: "Visible" in the menu)
     let ids = if p.get("ids").is_some() || p.get("id").is_some() || (!background && s.selection.ids.len() > 1) {
@@ -768,9 +776,10 @@ fn launch_build(
     // start leaves it running and in place: CodeRabbit on #3544)
     let previous = s.preview_build.clone();
     let order = jobs.iter().map(|j| j.0).collect();
+    let cache_edge = edge.filter(|_| !jobs.is_empty()).map(|e| (s.library_generation(), e));
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state = PreviewBuild { total: jobs.len(), background, order, cancel, ..Default::default() };
+    let mut build_state = PreviewBuild { total: jobs.len(), cache_edge, background, order, cancel, ..Default::default() };
     #[cfg(test)]
     {
         build_state.gate = launch.gate;
@@ -780,6 +789,7 @@ fn launch_build(
         state.focus_on(at, backward);
     }
     set_current(s, state.clone());
+    s.fit_disk_cache();
     let task = match adopted_task {
         Some(task) => {
             task.progress(0, state.total as u64);
@@ -816,6 +826,7 @@ fn launch_build(
             // build it was to replace carries on
             state.finished.store(true, Ordering::Release);
             s.preview_build = previous;
+            s.fit_disk_cache();
             return Err(bad(C, format!("could not start: {e}")));
         }
         if let Some(cancel) = gives_way {
@@ -1271,7 +1282,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Previews",
             [],
             None,
-            "{size?: standard (2048 px, or the loupe's size when bigger, or `edge`) | full (1:1), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail and loupe view of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, running}. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
+            "{size?: standard (2048 px minimum, rounded up in 512 px steps to fit the loupe up to 8192 px, or an explicit `edge` of 256–8192 px) | full (1:1), ids?, wait?: bool, force?: bool, from?: id, backward?: bool, background?: bool, row?: bool, queue?: bool} — render the grid thumbnail and loupe view of the selected photos (when more than one is selected; else all in view) into the preview cache (memory and disk), in the background unless `wait`. Photos whose previews are there already (big enough) are skipped unless `force`; the photos nearest `from` go first. `background`: the background preparation's build (two lanes, waits while the photo on screen renders; a build asked for replaces it). `row: false`: no row of its own in the activity stack (the caller's row shows it) → {total, done, failed, skipped, shared, running}. One build runs at a time (this, or Build / Discard Smart Previews in the background; the background preparation gives way to a build asked for): while one runs another is refused, or with queue waits in line for it and starts by itself when the builds ahead of it end → {queued: its activity id, place: 1 = next}. It builds the photos chosen when it was asked; activity.list shows it waiting, activity.cancel takes it out of the line. Not with wait while one runs",
             always,
             build
         ),
