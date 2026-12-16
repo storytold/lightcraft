@@ -223,7 +223,7 @@ impl Reader {
                         if s.len() > max_packet {
                             warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
                             None
-                        } else if over_budget > 0 || s.len() > left {
+                        } else if s.len() > left {
                             over_budget += 1;
                             None
                         } else {
@@ -238,7 +238,7 @@ impl Reader {
                         if declared > max_packet {
                             warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
                             None
-                        } else if over_budget > 0 || declared > left {
+                        } else if declared > left {
                             over_budget += 1;
                             None
                         } else {
