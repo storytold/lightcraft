@@ -52,14 +52,6 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ("Caption", "caption", &m.caption, 2),
             ("Alt Text", "altText", &m.alt_text, 2),
             ("Extended Description", "extendedDescription", &m.extended_description, 3),
-            ("Copyright", "copyright", &m.copyright, 1),
-        ] {
-            meta_field(app, ui, label, key, value, lines, mixed.contains(&key), &targets);
-        }
-        copyright_status(app, ui, m.copyright_status, mixed.contains(&"copyrightStatus"), &targets);
-        for (label, key, value, lines) in [
-            ("Rights Usage Terms", "usageTerms", &m.usage_terms, 2),
-            ("Copyright Info URL", "copyrightUrl", &m.copyright_url, 1),
             ("Creator", "creator", &m.creator, 1),
         ] {
             meta_field(app, ui, label, key, value, lines, mixed.contains(&key), &targets);
@@ -116,6 +108,14 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             },
         );
         ui.add_space(gap.section);
+        // Keep rights together below the file details so capture time remains within easy reach.
+        meta_field(app, ui, "Copyright", "copyright", &m.copyright, 1, mixed.contains(&"copyright"), &targets);
+        copyright_status(app, ui, m.copyright_status, mixed.contains(&"copyrightStatus"), &targets);
+        for (label, key, value, lines) in
+            [("Rights Usage Terms", "usageTerms", &m.usage_terms, 2), ("Copyright Info URL", "copyrightUrl", &m.copyright_url, 1)]
+        {
+            meta_field(app, ui, label, key, value, lines, mixed.contains(&key), &targets);
+        }
         for (label, key, value) in [
             ("Location", "location", &m.location),
             ("City", "city", &m.city),
