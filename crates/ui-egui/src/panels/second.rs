@@ -5,16 +5,81 @@ mod views;
 use egui::{Color32, Rect, pos2, vec2};
 
 use crate::LightcraftApp;
+use crate::i18n::tr;
 use crate::render::Slot;
-use crate::state::SecondView;
+use crate::state::{SecondFollow, SecondView};
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
-pub(crate) fn parse_view(p: &Value) -> Result<Option<SecondView>, String> {
+fn parse_view(p: &Value) -> Result<Option<SecondView>, String> {
     p.get("view")
         .filter(|v| !v.is_null())
         .map(|v| serde_json::from_value(v.clone()).map_err(|_| "view.secondWindow: view must be loupe, grid, compare or survey".to_owned()))
         .transpose()
+}
+
+/// Prefer a pointed-at cell over a keyboard-focused one, independent of paint order.
+pub(crate) fn thumbnail(app: &mut LightcraftApp, id: PhotoId, response: &egui::Response) {
+    if app.ui.second_window
+        && app.ui.second_follow == SecondFollow::Live
+        && (response.hovered() || (response.has_focus() && app.ui.second_hover.is_none()))
+    {
+        app.ui.second_hover = Some(id);
+    }
+}
+
+fn target(app: &LightcraftApp) -> Option<PhotoId> {
+    match app.ui.second_follow {
+        SecondFollow::Normal => app.session.active(),
+        SecondFollow::Live => app.ui.second_hover.or_else(|| app.session.active()),
+        SecondFollow::Locked(id) => super::compare::live(app, id).then_some(id),
+    }
+    .filter(|&id| app.session.catalog.photo(id).is_some())
+}
+
+const MODES: [(&str, &str); 3] = [("Normal", "normal"), ("Live", "live"), ("Locked", "locked")];
+
+fn choice(mode: SecondFollow) -> usize {
+    match mode {
+        SecondFollow::Normal => 0,
+        SecondFollow::Live => 1,
+        SecondFollow::Locked(_) => 2,
+    }
+}
+
+pub(crate) fn inspect(app: &LightcraftApp) -> Value {
+    json!({"show": app.ui.second_window, "view": app.ui.second_view, "mode": MODES[choice(app.ui.second_follow)].1, "id":target(app)})
+}
+
+pub(crate) fn configure(app: &mut LightcraftApp, p: &Value, show: Option<bool>) -> Result<Value, String> {
+    let view = parse_view(p)?;
+    let mode = p.get("mode").filter(|v| !v.is_null());
+    let reference = p.get("id").filter(|v| !v.is_null());
+    if reference.is_some() && mode.and_then(Value::as_str) != Some("locked") {
+        return Err("view.secondWindow: id requires locked mode".into());
+    }
+    if let Some(mode) = mode {
+        app.ui.second_follow = match mode.as_str() {
+            Some("normal") => SecondFollow::Normal,
+            Some("live") => SecondFollow::Live,
+            Some("locked") => {
+                let id = match reference {
+                    Some(value) => value.as_u64().map(PhotoId),
+                    None => app.session.active(),
+                };
+                let Some(id) = id.filter(|&id| super::compare::live(app, id)) else {
+                    return Err(tr("Select a photo to lock in the second window").to_string());
+                };
+                SecondFollow::Locked(id)
+            }
+            _ => return Err("view.secondWindow: mode must be normal, live or locked".into()),
+        };
+    }
+    if let Some(view) = view.or_else(|| mode.map(|_| SecondView::Loupe)) {
+        app.ui.second_view = view;
+    }
+    app.ui.second_window = show.unwrap_or(view.is_some() || mode.is_some() || !app.ui.second_window);
+    Ok(inspect(app))
 }
 
 /// Show the optional second window: an immediate viewport titled "LightCraft — Second Window"
@@ -70,43 +135,65 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     {
         app.toast(ui.ctx(), e);
     }
+    if app.ui.second_view == SecondView::Loupe {
+        loupe(app, ui);
+        app.renderer.keep_second_tiles(0);
+        return;
+    }
     let area = ui.available_rect_before_wrap();
     if !area.is_positive() || !super::detail::host::live(ui) {
         return;
     }
     crate::widgets::register(ui, "view:secondWindow", area);
     ui.painter().rect_filled(area, 0.0, t.canvas);
-    if app.ui.second_view != SecondView::Loupe && app.renderer.wanted(Slot::Second).is_some() {
+    if app.renderer.wanted(Slot::Second).is_some() {
         app.renderer.forget(Slot::Second);
     }
-    let count = match app.ui.second_view {
-        SecondView::Loupe => {
-            loupe(app, ui);
-            0
-        }
-        SecondView::Grid => {
-            views::grid(app, ui);
-            0
-        }
-        SecondView::Survey | SecondView::Compare => views::tiles(app, ui),
+    let count = if app.ui.second_view == SecondView::Grid {
+        views::grid(app, ui);
+        0
+    } else {
+        views::tiles(app, ui)
     };
     app.renderer.keep_second_tiles(count);
 }
 
 fn loupe(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let area = ui.available_rect_before_wrap();
-    ui.allocate_rect(area, egui::Sense::hover());
-    let Some(id) = app.session.active() else {
-        ui.painter().text(
-            area.center(),
-            egui::Align2::CENTER_CENTER,
-            crate::i18n::tr("No photo selected"),
-            egui::FontId::proportional(14.0),
-            Color32::GRAY,
-        );
-        return;
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let width = ui.available_width() / MODES.len() as f32;
+    let fits = MODES.iter().all(|(label, _)| {
+        let text = ui.painter().layout_no_wrap(tr(label).to_string(), t.semibold(11.5), t.text);
+        text.size().x + ui.spacing().button_padding.x * 2.0 <= width
+    });
+    let per_row = if fits { MODES.len() } else { 1 };
+    if let Some(i) = crate::widgets::segmented(ui, "secondFollow", &MODES, Some(choice(app.ui.second_follow)), per_row)
+        && let Err(e) = app.run("view.secondWindow", json!({"mode":MODES[i].1}))
+    {
+        app.toast(ui.ctx(), e);
+    }
+    let photo = target(app);
+    let status = match (app.ui.second_follow, photo.and_then(|id| app.session.catalog.photo(id))) {
+        (SecondFollow::Normal, Some(p)) => crate::i18n::tr_format!("Selected photo · {}", p.file_name),
+        (SecondFollow::Live, Some(p)) => crate::i18n::tr_format!("Live preview · {}", p.file_name),
+        (SecondFollow::Locked(_), Some(p)) => crate::i18n::tr_format!("Locked photo · {}", p.file_name),
+        (SecondFollow::Locked(_), None) => tr("Locked photo unavailable").to_string(),
+        _ => tr("No photo selected").to_string(),
     };
-    let _ = fit_photo(app, ui, id, area, Slot::Second);
+    let label = ui.add(egui::Label::new(&status).truncate());
+    crate::widgets::announce_live(&label);
+    let area = ui.available_rect_before_wrap();
+    if !area.is_positive() || !super::detail::host::live(ui) {
+        return;
+    }
+    crate::widgets::register(ui, "view:secondWindow", area);
+    let response = ui.allocate_rect(area, egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &status));
+    ui.painter().rect_filled(area, 0.0, t.canvas);
+    if let Some(id) = photo {
+        let _ = fit_photo(app, ui, id, area, Slot::Second);
+    } else if app.renderer.wanted(Slot::Second).is_some() {
+        app.renderer.forget(Slot::Second);
+    }
 }
 
 /// Draw a fitted render specific to this window, without disturbing another
