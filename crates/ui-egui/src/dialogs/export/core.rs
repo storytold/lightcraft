@@ -399,9 +399,16 @@ fn export_output_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Exp
         &[(M::All, "All", "all"), (M::AllExceptCamera, "No camera", "noCamera"), (M::Copyright, "Copyright", "copyright"), (M::None, "None", "none")],
         &mut opts.metadata,
     );
-    if !matches!(opts.metadata, M::None | M::Copyright) {
-        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
-    }
+    // (on one row: the dialog's height is the room it has)
+    ui.horizontal_wrapped(|ui| {
+        if !matches!(opts.metadata, M::None | M::Copyright) {
+            check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
+        }
+        // the camera's Model and LensModel name the device that made the file unless this is on; only the `All` policy writes them
+        if opts.metadata == M::All {
+            check(ui, "check:exportFilmCameraAsExif", "Film camera and lens in Exif", &mut opts.film_camera_as_exif);
+        }
+    });
     export_watermark(app, ui, opts, full_size, resize);
 }
 

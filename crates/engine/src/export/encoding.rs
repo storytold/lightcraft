@@ -345,6 +345,8 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         MetadataPolicy::Copyright => return Some(out),
         MetadataPolicy::All | MetadataPolicy::AllExceptCamera => {}
     }
+    // what was shot on film: the stock under both policies, the film camera and lens only where the camera is
+    out.film.stock = text(&m.film_stock);
     out.title = text(&m.title);
     out.caption = text(&m.caption);
     out.alt_text = text(&m.alt_text);
@@ -376,6 +378,17 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         out.f_number = m.aperture.map(f64::from);
         out.exposure_time = m.shutter_seconds();
         out.iso = m.iso;
+        out.film.camera = text(&m.film_camera);
+        out.film.lens = text(&m.film_lens);
+        if o.film_camera_as_exif {
+            // the scanner (or the camera that copied the negative) goes to `lc:`, so the file still names it
+            if let Some(camera) = text(&m.film_camera) {
+                (out.film.scan_camera, out.make, out.model) = (text(&m.camera), None, Some(camera));
+            }
+            if let Some(lens) = text(&m.film_lens) {
+                (out.film.scan_lens, out.lens_make, out.lens_model) = (text(&m.lens), None, Some(lens));
+            }
+        }
     }
     Some(out)
 }

@@ -813,6 +813,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-16 | patch | LR-EXP-METADATA, LR-META-XMP: exported files embed the film stock, film camera and film lens as `lc:` XMP properties, and the export option `filmCameraAsExif` (default off) writes the film camera and lens as Model and LensModel while the scanner is kept in `lc:scanCamera` and `lc:scanLens` (#5897); statuses unchanged |
 | 2026-12-16 | patch | LR-META-INFO, LR-META-COPYPASTE, LR-META-XMP, LRC-LIB-SMARTCOLL, LRC-LIB-FILTERBAR: film stock, film camera and film lens fields (`photo.setMeta`, `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` in sidecars, smart album rules, the library filter and search; catalog format 19, #5897); statuses unchanged |
 | 2026-12-14 | patch | LR-IMP-FORMATS, LRC-LIB-MISSING: Reload and Relink (`photo.relink`) update the catalog's file kind, format, lens data and As Shot white balance from a verified probe, with an exact Undo (catalog format 18); statuses unchanged |
 | 2026-12-01 | patch | LRC-MAP-LOCATIONS: the saved locations tree works by keys (Up / Down between rows, Right / Left to open, close and move in and out of folders, Return, F2 to rename); status unchanged (✅) |

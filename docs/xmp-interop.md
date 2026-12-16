@@ -37,6 +37,14 @@ and other applications do not read them. Exif `Make`, `Model` and `LensModel` ke
 file (a scanner, or the camera that copied the negative). Reading a sidecar takes the three properties like any
 other field it states; clearing a field in LightCraft removes its property on the next save.
 
+Exports embed the three properties in the file's XMP under the metadata policies All (all three) and No camera
+(the film stock only). Exif `Make`, `Model` and `LensModel` are not changed, unless the export option
+`filmCameraAsExif` is on (Export dialog: Write film camera and lens as camera model; default off, only with All).
+Then `Model` and `LensModel` carry the film camera and film lens (`Make` and `LensMake` are left out), and the
+device they replace is written to `lc:scanCamera` and `lc:scanLens`. Reading such a file puts those two back as the
+photo's camera and lens and takes the film camera and lens from `lc:filmCamera` and `lc:filmLens`. No documentation
+of another application's handling of Make and Model for scanned film was found.
+
 Reading merges into the catalog with the **sidecar winning** for every field it states; fields it doesn't state are
 kept. The one exception is the **capture time**: a valid time embedded in the file (EXIF/IPTC) wins. Invalid EXIF
 clock values are skipped, allowing DateTimeDigitized, IFD0 DateTime or embedded XMP to supply the time. If the file
