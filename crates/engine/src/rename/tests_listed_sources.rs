@@ -204,11 +204,13 @@ fn a_listing_larger_than_its_budget_is_skipped_not_counted_below_zero() {
 }
 
 /// A case-insensitive model volume that counts folder reads (`listed` and `list_dir`). With `keeps_spelling`, a
-/// one-step respelling answers "done" and changes nothing, as Linux does on a FAT or exFAT volume.
+/// one-step respelling answers "done" and changes nothing, as Linux does on a FAT or exFAT volume. The first
+/// reading of the folder that asks about `unreadable_once` fails.
 struct CountingModel {
     fs: super::tests::FakeFs,
     keeps_spelling: bool,
     reads: Cell<usize>,
+    unreadable_once: std::cell::RefCell<Option<String>>,
 }
 
 impl MoveFs for CountingModel {
@@ -243,6 +245,15 @@ impl MoveFs for CountingModel {
         self.reads.set(self.reads.get() + 1);
         self.fs.listed(p)
     }
+    fn listed_seen(&self, p: &Path) -> Option<bool> {
+        let mut unreadable = self.unreadable_once.borrow_mut();
+        if unreadable.as_deref() == Some(&*p.to_string_lossy().replace('\\', "/")) {
+            *unreadable = None;
+            self.reads.set(self.reads.get() + 1);
+            return None;
+        }
+        Some(self.listed(p))
+    }
     fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
         self.reads.set(self.reads.get() + 1);
         let dir = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
@@ -262,7 +273,14 @@ fn case_only_batch(keeps_spelling: bool) -> (CountingModel, Vec<(String, String)
     let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), *c)).collect();
     let fs = super::tests::FakeFs::new(true, &files);
     let moves = names.iter().map(|n| (format!("/m/{n}.JPG"), format!("/m/{}.jpg", n.to_lowercase()))).collect();
-    (CountingModel { fs, keeps_spelling, reads: Cell::new(0) }, moves)
+    (CountingModel { fs, keeps_spelling, reads: Cell::new(0), unreadable_once: Default::default() }, moves)
+}
+
+/// Respell the model file at `from` as `to`, as the volume had it before the batch.
+fn spelled_on_disk(fs: &CountingModel, from: &str, to: &str) {
+    let mut files = fs.fs.files.borrow_mut();
+    let Some(entry) = files.iter_mut().find(|(p, _)| p == from) else { panic!("no {from}") };
+    entry.0 = to.to_string();
 }
 
 /// Given a batch that only changes the letter case of photos (and their sidecars) in one folder of a
@@ -290,4 +308,44 @@ fn a_volume_that_keeps_the_old_spelling_is_checked_at_every_respelling() {
     assert!(listing.iter().all(|(p, _)| p == &p.to_lowercase()), "{listing:?}");
     assert!(!listing.iter().any(|(p, _)| p.contains("lc-respell")), "no temporary name stays: {listing:?}");
     assert!(fs.reads.get() >= 2 * moves.len(), "each photo's and sidecar's respelling is checked: {} reads", fs.reads.get());
+}
+
+/// Given a volume that keeps the old spelling after a one-step respelling, and a first photo whose file already has
+/// its new spelling on disk, when a case-only batch runs, then that rename (which changes nothing) doesn't count as
+/// a respelling seen to take: every later photo still takes its new spelling.
+#[test]
+fn a_destination_already_spelled_so_does_not_count_as_a_respelling_that_took() {
+    let (fs, moves) = case_only_batch(true);
+    spelled_on_disk(&fs, "/m/IMG_00.JPG", "/m/img_00.jpg");
+    move_all(&fs, &moves).unwrap();
+    let listing = fs.fs.listing();
+    assert!(listing.iter().all(|(p, _)| p == &p.to_lowercase()), "{listing:?}");
+}
+
+/// Given a volume that keeps the old spelling after a one-step respelling, when the folder can't be read just after
+/// the first photo's rename, then that unknown answer doesn't count as a respelling seen to take: every later photo
+/// still takes its new spelling.
+#[test]
+fn a_folder_that_could_not_be_read_does_not_count_as_a_respelling_that_took() {
+    let (fs, moves) = case_only_batch(true);
+    *fs.unreadable_once.borrow_mut() = Some("/m/img_00.jpg".into());
+    move_all(&fs, &moves).unwrap();
+    let listing = fs.fs.listing();
+    let later: Vec<_> = listing.iter().filter(|(p, _)| !p.to_lowercase().starts_with("/m/img_00.")).collect();
+    assert!(later.iter().all(|(p, _)| p == &p.to_lowercase()), "{later:?}");
+}
+
+/// Given a case-insensitive volume where a photo's sidecar is spelled `IMG_00.XMP`, when the photo's letter case
+/// changes (its sidecar moves under one spelling, then again under the other), then the batch's listing still
+/// agrees with the folder about which spellings are there.
+#[test]
+fn the_listing_follows_a_sidecar_that_moves_under_its_other_spelling() {
+    let (fs, moves) = case_only_batch(false);
+    spelled_on_disk(&fs, "/m/IMG_00.xmp", "/m/IMG_00.XMP");
+    let listed = ListedSources::new(&fs, &moves);
+    move_file_with(&listed, &moves[0].0, &moves[0].1).unwrap();
+    for name in ["IMG_00.XMP", "IMG_00.xmp", "img_00.XMP", "img_00.xmp"] {
+        let p = Path::new("/m").join(name);
+        assert_eq!(listed.listed(&p), fs.fs.listed(&p), "{name}: {:?}", fs.fs.listing());
+    }
 }
