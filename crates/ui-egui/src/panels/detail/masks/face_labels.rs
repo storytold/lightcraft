@@ -248,9 +248,10 @@ impl Names<'_> {
         cost(&now, self.names[k].0, self.faces) + if over { 10_000.0 } else { 0.0 }
     }
 
-    /// What all the names' places cost.
+    /// What the placed names' places cost. A name not placed yet (a second name in the way while the first makes room)
+    /// counts the same before and after a move, so it is left out rather than making both totals infinite.
     fn total(&self, spots: &[Option<Spot>]) -> f32 {
-        (0..spots.len()).map(|k| self.cost_in(spots, k)).sum()
+        (0..spots.len()).filter(|&k| spots[k].is_some()).map(|k| self.cost_in(spots, k)).sum()
     }
 
     /// For the name `k` in a poor place: the names arranged with it in a better place where up to two others are, those
@@ -497,6 +498,28 @@ mod tests {
         let spots = arrange(&faces, &[(0, vec2(100.0, 28.0))], clip, &[], 5.0);
         assert!(!faces.iter().any(|f| f.intersects(spots[0].rect)) && clip.contains_rect(spots[0].rect), "{spots:?}");
         assert!(spots[0].leader(faces[0]).is_some(), "{spots:?}");
+    }
+
+    /// A neighbour still makes room while another name is not placed yet, as when two names are in the way and the
+    /// first one moved has to make room in turn.
+    #[test]
+    fn a_neighbour_makes_room_while_another_name_waits() {
+        let patrik = Rect::from_min_size(pos2(300.0, 300.0), vec2(56.0, 64.0));
+        let jimmy = Rect::from_min_size(pos2(460.0, 300.0), vec2(56.0, 64.0));
+        let waiting = Rect::from_min_size(pos2(800.0, 600.0), vec2(56.0, 64.0));
+        let faces = [patrik, jimmy, waiting];
+        let fixed = [Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 298.0)), Rect::from_min_max(pos2(520.0, 298.0), pos2(1000.0, 500.0))];
+        // (Patrik's name as it is alone, centred under his face, leaves too little room under Jimmy's)
+        let names = [(0, vec2(160.0, 30.0)), (1, vec2(120.0, 30.0)), (2, vec2(120.0, 30.0))];
+        let n = Names { faces: &faces, names: &names, clip: CLIP, fixed: &fixed, caret: 5.0 };
+        // Patrik's name where it does best alone, Jimmy's where it then can go, and the third not placed yet
+        let mut spots: Vec<Option<Spot>> = vec![None; 3];
+        spots[0] = Some(n.best(0, &n.taken(&spots, 0)).0);
+        spots[1] = Some(n.best(1, &n.taken(&spots, 1)).0);
+        assert!(spots[1].is_some_and(|s| s.side.is_none()), "Jimmy's name has to go away: {spots:?}");
+        let room = n.made_room(&spots, 1, 0).expect("Patrik's name makes room");
+        assert!(room[1].is_some_and(|s| s.meets(jimmy, 5.0) && s.side.is_some()), "{room:?}");
+        assert!(room[2].is_none(), "the waiting name is left as it was");
     }
 
     /// A name with no room against its face goes away from it, joined to it by a line from the label's edge to the
