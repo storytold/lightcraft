@@ -68,12 +68,24 @@ pub(crate) fn starting_colour_at_file_gain(
     starting_colour_for(raw, bytes, lens, embedded, true)
 }
 
-fn starting_colour_for(
+pub(super) fn starting_colour_for(
     raw: &mut RawImage,
     bytes: &[u8],
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     keep_baseline: bool,
+) -> (Xy, CameraTransform, Option<CameraLook>) {
+    starting_colour_for_with(raw, bytes, lens, embedded, keep_baseline, |raw, bytes, t, embedded| fit_dng_tone(raw, bytes, t, embedded))
+}
+
+/// [`starting_colour_for`] with the DNG tone fit passed in (tests pin the DNG branch with it).
+pub(super) fn starting_colour_for_with(
+    raw: &mut RawImage,
+    bytes: &[u8],
+    lens: Option<&LensGeometry>,
+    embedded: Option<&lightcraft_develop::EmbeddedLens>,
+    keep_baseline: bool,
+    fit_dng: impl FnOnce(&RawImage, &[u8], &CameraTransform, Option<&lightcraft_develop::EmbeddedLens>) -> Option<CameraLook>,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
     let (xy, t, look) = starting_colour_at(
         keep_baseline,
@@ -89,8 +101,8 @@ fn starting_colour_for(
         },
     );
     if look.is_none() && dng_tone_eligible(raw, &t) {
-        let look = fit_dng_tone(raw, bytes, &t, embedded);
-        return (xy, t, look.map(capped_chroma));
+        let look = fit_dng(raw, bytes, &t, embedded);
+        return (xy, t, look.map(keep_fitted_chroma));
     }
     (xy, t, look)
 }
@@ -128,14 +140,16 @@ pub(super) fn starting_colour_with(
 }
 
 /// The fitted look with its chroma gains left as fitted: a gain above 1 is a real saturation boost the
-/// camera JPEG showed, so it is kept above unity (never raised past the fitted value), and gains at or
-/// below 1, which remove colour, are kept. `with_chroma` only rejects non-finite or non-positive gains,
-/// which a fitted look never has; if it ever did, log the failure instead of silently returning an uncapped
-/// look that would amplify colour noise.
-fn capped_chroma(look: CameraLook) -> CameraLook {
+/// camera JPEG showed, so it is kept above unity and never raised past the fitted value, and gains at or
+/// below 1, which remove colour, are kept. The fit is rendered at unit gain, so a proxy-fitted gain above 1
+/// is not amplified further at full resolution. `with_chroma` only rejects non-finite or non-positive gains,
+/// which a fitted look never has; on rejection the look is returned as fitted and the failure is logged.
+fn keep_fitted_chroma(look: CameraLook) -> CameraLook {
     let chroma = *look.tone.chroma();
     let Some(tone) = look.tone.with_chroma(chroma) else {
-        eprintln!("[colour] capped_chroma: fitted chroma {chroma:?} rejected, keeping the look as fitted");
+        if lightcraft_pipeline::profiling() {
+            eprintln!("[colour] keep_fitted_chroma: fitted chroma {chroma:?} rejected, keeping the look as fitted");
+        }
         return look;
     };
     CameraLook { tone, ..look }
@@ -169,7 +183,7 @@ pub(super) fn starting_colour_at(
     let fitted_at = if keep_baseline { t } else { CameraTransform { baseline_exposure: 0.0, ..t } };
     let (look, black_and_white) = fit(raw, &fitted_at);
     if let Some(look) = look {
-        return (xy, fitted_at, Some(capped_chroma(look)));
+        return (xy, fitted_at, Some(keep_fitted_chroma(look)));
     }
     let (xy, t) = match raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model)) {
         Some(camera) => {
@@ -183,7 +197,7 @@ pub(super) fn starting_colour_at(
     };
     // A black-and-white JPEG first tries its existing tone fit on the chosen colour.
     let look = if black_and_white { monochrome(raw, &t) } else { None };
-    (xy, t, look.or_else(|| dark(raw, &t)).map(capped_chroma))
+    (xy, t, look.or_else(|| dark(raw, &t)).map(keep_fitted_chroma))
 }
 
 /// Resolve the file or database correction before the pooled and DNG colour fits remove lens opcodes.
