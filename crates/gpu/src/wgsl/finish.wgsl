@@ -837,22 +837,23 @@ fn gamut_apply(r: vec3<f32>, luma: vec3<f32>, tg: f32, top: f32) -> vec3<f32> {
     return r;
 }
 
-// Exposure's gain, with process V22's compression towards white past `knee` on display-referred sources
-// (`lightcraft_pipeline::finish::expose`).
-fn expose(c: vec3<f32>, gain: f32, knee: f32) -> vec3<f32> {
-    let m = max(c.x, max(c.y, c.z));
-    let y = m * gain;
-    if (knee <= 0.0 || gain <= 1.0 || y <= knee || m <= 0.0) {
-        return c * gain;
+// Process V22's compression towards white past `knee`, on display-referred sources, of a pixel already multiplied
+// by Exposure's plain gain (`lightcraft_pipeline::finish::compress_exposed`). It comes after Dehaze, whose airlight
+// is scaled by the plain gain.
+fn compress_exposed(c: vec3<f32>, gain: f32, knee: f32) -> vec3<f32> {
+    let y = max(c.x, max(c.y, c.z));
+    if (knee <= 0.0 || gain <= 1.0 || y <= knee) {
+        return c;
     }
+    let m = y / gain;
     // past the source's white the excess grows with the gain, so raising Exposure never darkens a pixel
     if (m >= 1.0) {
-        return c * ((1.0 + (m - 1.0) * gain) / m);
+        return c * ((1.0 + (m - 1.0) * gain) / y);
     }
     let zw = (gain - knee) / (1.0 - knee);
     let z = (y - knee) / (1.0 - knee);
     let f = knee + (1.0 - knee) * z * (1.0 + z / (zw * zw)) / (1.0 + z);
-    return c * (f / m);
+    return c * (f / y);
 }
 
 @compute @workgroup_size(16, 16)
@@ -873,7 +874,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let deep = pu(F_DEEP) != 0u;
     var c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
     if (gain != 1.0) {
-        c = expose(c, gain, pf(F_EXPO_KNEE));
+        c = c * gain;
     }
     let l_pre = log_l[i];
     let l0 = l_pre + ev;
@@ -943,6 +944,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             c = c + (air * 0.9 - c) * k;
         }
     }
+    c = compress_exposed(c, gain, pf(F_EXPO_KNEE));
 
     // --- local exposure / temp / tint
     if (l_exp != 0.0) {

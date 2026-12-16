@@ -1076,9 +1076,12 @@ fn display_exposure_shoulder_matches() {
         // Highlights after the compression takes the compressed luminance on both
         s.light.highlights = -60.0;
         check(&format!("V22 display Exposure +{ev}, Highlights -60"), &src, &info, &s, &req);
+        // Dehaze before the compression, in the plain gain's domain of its airlight, on both
+        s.effects.dehaze = 60.0;
+        check(&format!("V22 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
         // an existing V19 edit keeps its plain gain on both
         s.process = Process::V19.version();
-        check(&format!("V19 display Exposure +{ev}, Highlights -60"), &src, &info, &s, &req);
+        check(&format!("V19 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
     }
     // a warm white balance lifting channels past white, brought back by a mask darkening the whole frame: both
     // keep the order above white, also at a tiny Exposure

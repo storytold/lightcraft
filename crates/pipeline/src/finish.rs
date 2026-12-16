@@ -516,11 +516,18 @@ pub const EXPOSURE_KNEE: f32 = 0.5;
 /// after it brings the tones back apart), and raising Exposure never darkens a pixel. A tiny gain renders like
 /// none. The pixel is scaled by `f / m`, keeping its hue and saturation.
 pub fn expose(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
-    let m = c[0].max(c[1]).max(c[2]);
-    let y = m * gain;
-    if knee <= 0.0 || gain <= 1.0 || y <= knee || m <= 0.0 {
-        return c.map(|v| v * gain);
+    compress_exposed(c.map(|v| v * gain), gain, knee)
+}
+
+/// [`expose`]'s compression towards white of a pixel `c` already multiplied by the plain `gain`. The scene stage
+/// applies it after Dehaze, which divides out an airlight scaled by the plain gain ([`FinishParams::air`]): Dehaze
+/// on a compressed pixel would take the gap between the two for veil and darken the image as Exposure rises.
+pub fn compress_exposed(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
+    let y = c[0].max(c[1]).max(c[2]);
+    if knee <= 0.0 || gain <= 1.0 || y <= knee {
+        return c;
     }
+    let m = y / gain;
     let f = if m >= 1.0 {
         // (the shoulder puts white on white whatever the gain, so what is past it only grows)
         1.0 + (m - 1.0) * gain
@@ -529,7 +536,7 @@ pub fn expose(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
         let z = (y - knee) / (1.0 - knee);
         knee + (1.0 - knee) * z * (1.0 + z / (zw * zw)) / (1.0 + z)
     };
-    let scale = f / m;
+    let scale = f / y;
     c.map(|v| v * scale)
 }
 
@@ -929,7 +936,8 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
 
 fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 3], local: &PixelLocalTerms) -> ([f32; 3], f32) {
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe] = local.values;
-    let mut color = if fp.gain == 1.0 { raw } else { expose(raw, fp.gain, fp.expo_knee) };
+    // (the plain gain here; process V22's compression towards white comes after Dehaze, see `compress_exposed`)
+    let mut color = if fp.gain == 1.0 { raw } else { raw.map(|value| value * fp.gain) };
 
     let moire = (l_moire + 0.5 * l_noise.max(0.0)).clamp(-1.0, 1.0);
     if moire != 0.0
@@ -967,6 +975,7 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
             color = color.map(|value| value + (fp.air * 0.9 - value) * amount);
         }
     }
+    color = compress_exposed(color, fp.gain, fp.expo_knee);
 
     if l_exp != 0.0 {
         let gain = l_exp.exp2();
@@ -1200,6 +1209,28 @@ mod tests {
                 assert!(y >= last - 1e-5, "{m} at gain {gain}: {y} after {last}");
                 last = y;
             }
+        }
+    }
+
+    /// With Dehaze on, raising Exposure on a display-referred source still never darkens a pixel: Dehaze divides
+    /// out an airlight scaled by the plain gain, so it has to see the plain gain's colour too.
+    #[test]
+    fn raising_exposure_with_dehaze_never_darkens_a_pixel() {
+        let src = lightcraft_raster::Rgb32f::from_fn(256, 4, |x, _| [(0.2 + 0.8 * x as f32 / 255.0).powf(2.2); 3]);
+        let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
+        s.effects.dehaze = 100.0;
+        let row = |s: &mut DevelopSettings, ev: f64| {
+            s.light.exposure = ev;
+            let r = crate::render(&src, &SourceInfo::default(), s, &crate::RenderRequest::fit(256, 4));
+            (0..256).map(|x| r.image.get(x, 2)).collect::<Vec<_>>()
+        };
+        let mut last = row(&mut s, 0.0);
+        for ev in [0.25, 0.5, 1.0, 2.0] {
+            let next = row(&mut s, ev);
+            for (x, (a, b)) in last.iter().zip(&next).enumerate() {
+                assert!((0..3).all(|c| u16::from(b[c]) + 2 >= u16::from(a[c])), "x {x} at +{ev} EV: {b:?} after {a:?}");
+            }
+            last = next;
         }
     }
 
