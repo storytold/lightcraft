@@ -88,6 +88,13 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) -> bool {
     if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
+    apply_import_look(s, p)
+}
+
+/// The develop part of [`apply_import_defaults`]: the camera defaults, then the matching default preset,
+/// remembered as the photo's import look. The photo's metadata is left as it is. Returns whether the photo kept its
+/// own profile because the preset's is made for another camera, as [`apply_import_defaults`] does.
+pub fn apply_import_look(s: &Session, p: &mut Photo) -> bool {
     let base = p.camera_defaults();
     // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
     let raw = p.develops_raw();

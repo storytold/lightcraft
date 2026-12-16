@@ -255,6 +255,12 @@ pub struct CatalogPhoto {
     pub path: String,
     pub image: Row,
     pub settings: String,
+    /// Lightroom marks the settings as the photo's untouched defaults
+    /// (`Adobe_imageDevelopSettings.hasDevelopAdjustmentsEx` = -1): it imports with the settings
+    /// a file import gives it, and of `settings` only the crop applies (Lightroom doesn't count a crop as an
+    /// adjustment); the rest is archived.
+    #[serde(default)]
+    pub untouched: bool,
     pub xmp: String,
     pub keywords: Vec<String>,
     pub history: Vec<Row>,
@@ -613,7 +619,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let develops: HashMap<_, _> = optional_table("Adobe_imageDevelopSettings", &mut warnings)?
         .into_iter()
-        .map(|r| (number(&r, "image"), text(&r, "text").to_string()))
+        .map(|r| (number(&r, "image"), (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
         .collect();
     ensure_read_active(cancel)?;
     let (metadata_rows, metadata_warnings) = match reader.xmp_table() {
@@ -754,7 +760,8 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             uuid: text(&image, "id_global").into(),
             path: photo_path,
             image,
-            settings: develops.get(&id).cloned().unwrap_or_default(),
+            settings: develops.get(&id).map(|d| d.0.clone()).unwrap_or_default(),
+            untouched: develops.get(&id).is_some_and(|d| d.1),
             xmp: packet,
             keywords: keywords.remove(&id).unwrap_or_default(),
             history: history.remove(&id).unwrap_or_default(),
@@ -881,6 +888,56 @@ fn mapped_settings(
         unknown.push("Deferred Lightroom adjustments (-999999)".into());
     }
     Ok((partial, unknown))
+}
+
+/// The look a file import of `p` gives its settings, without what the file's XMP sidecar adds: its import look
+/// when a default preset gave it one, else its built-in defaults, in the photo's own process. What an untouched
+/// catalog photo gets instead of settings it already has (its master's edits, or those of an earlier import that
+/// `updateExisting` replaces). The photo keeps its own Rotate Left / Right and Flip: they are not Lightroom
+/// settings and no file import gives them.
+fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
+    let mut look = p.import_defaults();
+    look.orientation = p.develop.orientation;
+    look.crop.flip_h = p.develop.crop.flip_h;
+    look.crop.flip_v = p.develop.crop.flip_v;
+    Arc::new(look)
+}
+
+/// An untouched record made from the catalog's row alone (`wanted`) has no file to read: it still gets what a file
+/// import gives its kind (a raw's sharpening and colour noise reduction, the user's default preset). Only the develop
+/// settings and import look: the metadata defaults go to every record alike, not to these alone. Returns whether the
+/// record kept its own profile because the default preset's is made for another camera, as a file import says.
+fn offline_import_defaults(s: &crate::Session, p: &mut Photo, wanted: bool) -> bool {
+    wanted && crate::import::apply_import_look(s, p)
+}
+
+/// Puts `p` back to the look a file import gives it ([`file_import_look`]), unedited, when `untouched` (the other app
+/// marks it untouched); returns whether it did.
+fn back_to_file_import_look(p: &mut Photo, untouched: bool) -> bool {
+    if untouched {
+        p.develop = file_import_look(p);
+        p.edited = None;
+    }
+    untouched
+}
+
+/// Whether the library photo a catalogue row resolves to (`existing_id`) already kept its own profile before the row:
+/// as an earlier row of this import left it (`kept`), else as this import's file step left it (`files`).
+fn kept_before_row(existing_id: Option<PhotoId>, kept: &HashMap<PhotoId, bool>, files: &crate::import::ImportReport) -> bool {
+    existing_id.and_then(|id| kept.get(&id).copied()).unwrap_or_else(|| existing_id.is_some_and(|id| files.kept_own_profile_photos.contains(&id.0)))
+}
+
+/// Lightroom doesn't count a crop as a develop adjustment, so an untouched photo still takes the crop of
+/// its mapped catalog settings (`partial`), and only that: it is edited when the crop changes its frame.
+/// The catalog's crop is in the frame Lightroom shows, so it turns with the photo's own Rotate Left / Right.
+fn untouched_crop(p: &mut Photo, partial: &Value, now: &str) {
+    let Some(crop) = partial.get("crop") else { return };
+    let mut cropped = lightcraft_develop::apply_partial(&p.develop, &json!({ "crop": crop }), 1.0);
+    if cropped.crop != p.develop.crop {
+        cropped.crop.geometry.rect = p.develop.orientation.map_norm_rect(cropped.crop.geometry.rect);
+        p.develop = Arc::new(cropped);
+        p.edited = Some(now.to_string());
+    }
 }
 
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
@@ -1325,6 +1382,8 @@ struct XmpShape {
     /// the record's size is the file's as stored, not the upright one: an offline record, or one kept from an earlier
     /// offline import
     offline: bool,
+    /// Lightroom marks the photo untouched: its packet states Lightroom's defaults, and only its metadata applies
+    untouched: bool,
 }
 
 fn merge_catalog_xmp(
@@ -1335,8 +1394,11 @@ fn merge_catalog_xmp(
     luts: &[crate::cmd::lut_profiles::LutProfile],
     now: &str,
 ) -> Result<crate::sidecar::Merged, String> {
-    let XmpShape { orientation, stored_aspect, offline } = shape;
+    let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
+    if untouched {
+        sc.develop = None;
+    }
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
     // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
     // turns them only with an orientation)
@@ -1380,6 +1442,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // Normal import counts probed originals; catalog import also adds offline records,
     // distinct originals with identical bytes, and virtual copies.
     let mut imported = files.imported.len();
+    // The originals this run just added, with their file's settings and XMP sidecar: `updateExisting` doesn't reset them.
+    let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = 0;
@@ -1420,9 +1484,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // profile made for another camera, which the steps below keep unless the catalogue gives it another)
         // (an earlier row of this import that resolved to the same photo is where this one starts from: what it kept
         // stays kept unless this row changes the profile)
-        let from_file_step = existing_id
-            .and_then(|id| kept_own_profile.get(&id).copied())
-            .unwrap_or_else(|| existing_id.is_some_and(|id| files.kept_own_profile_photos.contains(&id.0)));
+        let from_file_step = kept_before_row(existing_id, &kept_own_profile, &files);
         let mut kept = from_file_step;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
@@ -1441,6 +1503,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.copy_name = Some(text(&src.image, "copyName").to_string());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
+            // an untouched copy has its master's import look, not the edits the master was given
+            back_to_file_import_look(&mut p, src.untouched);
             p
         } else if let Some((duplicate, file)) =
             duplicates.get(&key(&src.path)).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta)))
@@ -1519,6 +1583,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
             p.kind = lightcraft_catalog::MediaKind::Video;
         }
+        // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
+        kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
         let keep_develop = existing_id.is_some() && p.edited.is_some() && !update_existing;
@@ -1526,6 +1592,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if keep_develop {
             preserved += 1;
         }
+        // the catalog's settings replace the photo's, and an untouched photo's are a file import's (one this run just
+        // added already has them, its XMP sidecar's settings included). (Its import look is what an earlier import gave
+        // it: nothing this one carried, an earlier row's included, is left on it to have been kept.)
+        let reset = existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched;
+        kept &= !back_to_file_import_look(&mut p, reset);
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         if !src.xmp.is_empty() {
@@ -1536,7 +1607,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 || (orientation.swaps_axes()
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
-            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized };
+            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
             let before = p.develop.profile.clone();
             match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
                 Ok(merged) => kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile),
@@ -1568,6 +1639,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 stored_aspect,
                 p.develop.orientation,
             ) {
+                Ok((partial, _)) if src.untouched => untouched_crop(&mut p, &partial, &now),
                 Ok((partial, unknown)) => {
                     let mut next = lightcraft_develop::apply_partial(&p.develop, &partial, 1.0);
                     let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
