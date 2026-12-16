@@ -4,8 +4,8 @@ use craft::ui::style::TypeRole;
 
 use super::albums::top_level_drop_target;
 use super::rows::{
-    AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, heading_gutter, host_menu, measuring, rule, side_list,
-    tree_label_lead,
+    AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, heading_gutter, heading_height, host_menu, measuring, rule,
+    side_list, tree_label_lead,
 };
 use super::{Icon, LightcraftApp, Rect, SidebarSection, Tokens, icon_button, json, pos2, register, vec2};
 
@@ -134,7 +134,7 @@ pub(crate) fn section_drop_before(placed: &[PlacedSection], y: f32) -> Option<Si
 /// The drags of sections and albums are the framework's drag sessions (so Escape and a lost press end
 /// them): the app's own `dragging_section` and `dragging_album` follow the session, which the drop
 /// targets, the auto-scroll and the tests read. Called first thing, before the lists are drawn.
-pub(super) fn adopt_drags(app: &mut LightcraftApp, ui: &egui::Ui) {
+pub(crate) fn adopt_drags(app: &mut LightcraftApp, ui: &egui::Ui) {
     if app.drawing_offscreen {
         return;
     }
@@ -238,8 +238,10 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     // the list takes the header but for the room the button keeps at the visible edge
     let edge = r.right().min(visible_right(ui));
     let room = if button.is_some() { header_button_rect(ui, r).width() } else { 0.0 };
-    let start = r.min + vec2(heading_gutter(ui), 0.0);
-    let list = Rect::from_min_max(start, pos2((edge - room).max(start.x + 40.0), r.bottom()));
+    // (its row is shorter than the header: centred, so the title and the button share a line)
+    let height = heading_height(ui).min(r.height());
+    let start = pos2(r.left() + heading_gutter(ui), r.center().y - height / 2.0);
+    let list = Rect::from_min_max(start, pos2((edge - room).max(start.x + 40.0), start.y + height));
     let open = !app.ui.sidebar.is_collapsed(section);
     // (an album being dragged puts "Top Level" in the Albums header)
     let room_for_count = !(section == SidebarSection::Albums && app.ui.dragging_album.is_some());
@@ -397,7 +399,7 @@ pub(super) fn sections_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, on: Opti
 /// The menu of Albums' +: Create Album, Smart Album, Folder…
 fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if entry("new-album", crate::i18n::tr("Create Album…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true });
+        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None });
     }
     if entry("new-album", crate::i18n::tr("Create Smart Album…")).show(ui) {
         app.ui.dialog = Some(crate::state::Dialog::smart_rules(
@@ -411,7 +413,7 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
     }
     if entry("new-album", crate::i18n::tr("Create Folder…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false });
+        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false, ids: None });
     }
     // only once the albums were put in an order by hand
     if app.session.catalog.album_children_are_ordered(None) {

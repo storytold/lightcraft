@@ -49,6 +49,101 @@ fn click(h: &mut Headless, id: &str) {
     assert_eq!(r["ok"], true, "{id}: {r}");
 }
 
+#[test]
+fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibility() {
+    // Use a file that fits at native size, so both renders start from the same decoded pixels.
+    let library = SyntheticLibrary::with_dimensions("mask-effects-eye", 1, [384, 256]);
+    let mut h = detail_with_app(library.app(), "panel.masking");
+    h.app.renderer.keep_pixels = true;
+    h.view.ctx.enable_accesskit();
+    let cmd = "view.maskEffects";
+    assert!(h.app.run(cmd, json!({})).is_err(), "empty list has no effect to hide");
+    exec(&mut h, "develop.set", json!({"values": {"light.exposure": 1.0}}));
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    let first = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.visible", json!({"id": first}));
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": -2}}));
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    let render = |h: &mut Headless| {
+        assert!(h.settle(SETTLE));
+        h.app.renderer.textures[&crate::render::Slot::Main].pixels.clone().unwrap()
+    };
+    let light = |image: &egui::ColorImage| image.pixels.iter().map(|p| u64::from(p.g())).sum::<u64>();
+    let edited = render(&mut h);
+    let before = develop(&h);
+    let undo = h.app.session.undo.len();
+    assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label() == Some("Show mask adjustments")));
+    click(&mut h, "icon:maskEffects");
+    assert!(light(&render(&mut h)) > light(&edited));
+    assert_eq!(develop(&h), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert!(h.app.run(cmd, json!({"show": "off"})).is_err());
+    assert!(h.app.mask_effects_hidden());
+    assert_eq!(exec(&mut h, cmd, json!({"show": true}))["show"], true);
+    let restored = render(&mut h);
+    assert_eq!(light(&restored), light(&edited));
+    assert!(restored == edited, "showing adjustments must restore every channel of every pixel");
+    assert_eq!(develop(&h), before);
+
+    exec(&mut h, "view.maskOverlayAll", json!({}));
+    exec(&mut h, cmd, json!({}));
+    assert!(matches!(crate::panels::detail::view_overlay(&h.app, &before), lightcraft_pipeline::Overlay::None));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": -1}}));
+    assert!(!h.app.mask_effects_hidden(), "a new edit must be visible");
+    assert!(h.app.ui.mask_overlay_all, "the preview keeps overlay preferences");
+}
+
+fn hidden_mask_preview() -> Headless {
+    let mut h = detail("panel.masking");
+    h.app.run("mask.add", json!({"kind":"linear"})).unwrap();
+    h.app.run("view.maskEffects", json!({"show":false})).unwrap();
+    assert!(h.app.mask_effects_hidden());
+    h
+}
+
+#[test]
+fn mask_effects_preview_ends_when_the_panel_reopens_between_frames() {
+    let mut h = hidden_mask_preview();
+    h.app.run("panel.close", json!({})).unwrap();
+    h.app.run("panel.masking", json!({})).unwrap();
+    assert_eq!(h.app.ui.right, RightPanel::Masking);
+    assert!(!h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_preview_ends_when_switching_photos_and_back_between_frames() {
+    let mut h = hidden_mask_preview();
+    let original = h.app.session.active().unwrap();
+    let other = h.app.session.visible_cloned().into_iter().find(|&id| id != original).unwrap();
+    for id in [other, original] {
+        h.app.run("library.select", json!({"ids":[id]})).unwrap();
+    }
+    assert!(!h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_preview_survives_an_unrelated_ui_change() {
+    let mut h = hidden_mask_preview();
+    let response = h.request("ui.set", json!({"histogram":false}), T);
+    assert_eq!(response["ok"], true, "{response}");
+    assert!(h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_eye_is_disabled_outside_detail() {
+    let mut h = detail("panel.masking");
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.compare", json!({})).unwrap();
+    h.app.run("mask.add", json!({"kind":"linear"})).unwrap();
+    h.settle(SETTLE);
+    assert!(!develop(&h).masks.is_empty());
+    assert!(h.app.run("view.maskEffects", json!({})).is_err());
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let (_, eye) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Show mask adjustments")).unwrap();
+    assert!(eye.is_disabled());
+}
+
 fn brush_at(h: &mut Headless, x: f64, y: f64) {
     pointer(h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "up", "x": x, "y": y}]));
 }
@@ -1478,9 +1573,10 @@ fn local_folder_listed_twice_opens_and_closes_each_row() {
     let _ = std::fs::remove_dir_all(&base);
     let inner = base.join("Inner");
     std::fs::create_dir_all(inner.join("Sub")).unwrap();
-    let mut h = detail("panel.edit");
+    // no built-in places (Home, Pictures…): a machine with many pushed the rows clicked below off the sidebar
+    let services = Services { png: None, local_places: Some(vec![]), ..Default::default() };
+    let mut h = detail_with_app(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit");
     exec(&mut h, "view.leftPanel", json!({"show": true}));
-    h.hide_home_above(&base);
     let (base_s, inner_s) = (base.to_string_lossy().to_string(), inner.to_string_lossy().to_string());
     let sub = inner.join("Sub").to_string_lossy().to_string();
     exec(&mut h, "local.addRoot", json!({"path": base_s}));
@@ -1797,6 +1893,67 @@ fn second_window_shows_the_active_photo() {
     exec(&mut h, "view.secondWindow", json!({}));
     assert!(!h.app.ui.second_window);
     h.settle(SETTLE);
+}
+
+#[test]
+fn second_window_previews_thumbnails_and_locks_a_reference_without_reselecting() {
+    let library = SyntheticLibrary::with_photos("second-follow", 12);
+    let mut h = Headless::new(library.app(), [1600.0, 960.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    exec(&mut h, "view.photoGrid", json!({}));
+    let ids = h.app.session.visible_cloned();
+    let active = ids[0];
+    exec(&mut h, "library.select", json!({"ids":[active]}));
+    exec(&mut h, "view.secondWindow", json!({"show":true}));
+    h.settle(SETTLE);
+    let click = |h: &mut Headless, mode: &str| {
+        let r = h.request("ui.clickWidget", json!({"id":format!("button:secondFollow-{mode}")}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    };
+    let shown = |h: &Headless| h.app.renderer.textures.get(&crate::render::Slot::Second).map(|t| t.photo);
+    let hover = |h: &mut Headless, prefix: &str| {
+        let (id, name) = ids
+            .iter()
+            .skip(1)
+            .rev()
+            .find_map(|&id| {
+                let name = format!("{prefix}:{}", id.0);
+                // The embedded viewport can cover a cell inside the main window.
+                let rect = crate::control::widget_rect(&h.app, &name)?;
+                let hit = crate::control::widget_hit(&h.app, &name);
+                crate::control::widget_target_visible(&h.view.ctx, hit, rect.center()).then_some((id, name))
+            })
+            .unwrap();
+        let r = h.request("ui.hoverWidget", json!({"id": name}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(h.app.session.active(), Some(active));
+        assert_eq!(shown(h), Some(id));
+        let state = h.request("ui.inspect", json!({}), T);
+        assert_eq!(state["result"]["secondWindow"]["id"], id.0);
+    };
+    click(&mut h, "live");
+    hover(&mut h, "thumb");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+    let r = h.request("ui.set", json!({"view":"detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    hover(&mut h, "film");
+    click(&mut h, "locked");
+    exec(&mut h, "library.select", json!({"ids":[ids[1]]}));
+    h.settle(SETTLE);
+    assert_eq!(shown(&h), Some(active));
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Image && n.label().is_some_and(|s| s.starts_with("Locked photo"))));
+    exec(&mut h, "view.secondWindow", json!({"mode":"locked","id":ids[2]}));
+    assert!(h.app.run("view.secondWindow", json!({"mode":"locked","id":0})).is_err());
+    h.settle(SETTLE);
+    assert_eq!(shown(&h), Some(ids[2]));
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    click(&mut h, "normal");
+    h.settle(SETTLE);
+    assert_eq!(shown(&h), Some(ids[1]));
 }
 
 /// Frame time of the photo grid on a 100k-photo library (ignored:
@@ -2579,6 +2736,203 @@ fn effect_dropdown_applies_saves_and_shows_the_matching_effect() {
     assert_eq!(exec(&mut h, "mask.effects", json!({}))["current"], "Lift");
 }
 
+/// #2311: picking Linear or Radial Gradient creates nothing; a drag on the photo draws the mask, as in Lightroom.
+/// A linear gradient starts where the drag began and ends where it ended; a radial one is centred where it began
+/// and reaches the pointer. The whole drag is one undo step, and the tool is put down after it.
+#[test]
+fn a_gradient_is_drawn_by_dragging_on_the_photo() {
+    let mut h = detail("panel.masking");
+    click(&mut h, "maskNew:linear");
+    assert!(develop(&h).masks.is_empty(), "picking the tool places no mask");
+    assert_eq!(h.app.ui.tool, "draw:linear");
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.3, "y": 0.2}, {"kind": "drag", "x": 0.4, "y": 0.4},
+        {"kind": "drag", "x": 0.6, "y": 0.7}, {"kind": "up", "x": 0.6, "y": 0.7}]),
+    );
+    let d = develop(&h);
+    assert_eq!(d.masks.len(), 1, "the drag makes one mask");
+    let MaskShape::Linear { start, end } = d.masks[0].components[0].shape.clone() else { panic!("linear") };
+    assert!((start.x - 0.3).abs() < 0.005 && (start.y - 0.2).abs() < 0.005, "{start:?}");
+    assert!((end.x - 0.6).abs() < 0.005 && (end.y - 0.7).abs() < 0.005, "{end:?}");
+    assert_eq!(h.app.session.active_mask, Some(d.masks[0].id));
+    assert!(h.app.ui.tool.is_empty(), "the tool is put down: a drag now edits the gradient");
+    exec(&mut h, "edit.undo", json!({}));
+    assert!(develop(&h).masks.is_empty(), "one undo removes the drawn gradient");
+    exec(&mut h, "edit.redo", json!({}));
+    assert_eq!(develop(&h).masks, d.masks);
+
+    click(&mut h, "maskNew:radial");
+    assert_eq!(develop(&h).masks.len(), 1, "picking the tool places no mask");
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.6, "y": 0.55},
+        {"kind": "drag", "x": 0.7, "y": 0.6}, {"kind": "up", "x": 0.7, "y": 0.6}]),
+    );
+    let d = develop(&h);
+    assert_eq!(d.masks.len(), 2);
+    let MaskShape::Radial { center, rx, ry, angle, .. } = d.masks[1].components[0].shape.clone() else { panic!("radial") };
+    // radii in long-edge units
+    let img = h.app.image_rect.unwrap();
+    let long = img.width().max(img.height()) as f64;
+    assert!((center.x - 0.5).abs() < 0.005 && (center.y - 0.5).abs() < 0.005, "{center:?}");
+    assert!((rx - 0.2 * img.width() as f64 / long).abs() < 0.005, "{rx}");
+    assert!((ry - 0.1 * img.height() as f64 / long).abs() < 0.005, "{ry}");
+    assert_eq!(angle, 0.0);
+    assert!(h.app.ui.tool.is_empty());
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h).masks.len(), 1, "one undo removes the drawn ellipse");
+}
+
+/// #2311: a click that doesn't drag makes no gradient, keeps the tool, and says again how to draw one, rather than
+/// doing nothing anyone can see.
+#[test]
+fn a_click_without_a_drag_says_how_to_draw_the_gradient() {
+    let mut h = detail("panel.masking");
+    let hint = crate::i18n::tr("Drag on the photo to draw the gradient · Esc cancels").to_string();
+    for kind in ["linear", "radial"] {
+        click(&mut h, &format!("maskNew:{kind}"));
+        h.app.ui.toast = None;
+        pointer(&mut h, json!([{"kind": "down", "x": 0.4, "y": 0.4}, {"kind": "up", "x": 0.4, "y": 0.4}]));
+        assert!(develop(&h).masks.is_empty(), "{kind}: a click makes no gradient");
+        assert_eq!(h.app.ui.tool, format!("draw:{kind}"), "{kind}: the tool stays picked");
+        assert_eq!(h.app.ui.toast.as_ref().map(|t| t.0.clone()), Some(hint.clone()), "{kind}");
+        exec(&mut h, "tool.none", json!({}));
+    }
+}
+
+/// #2311: the modifier keys draw as in Lightroom Classic. ⌥ / Alt draws a radial gradient from a corner of its
+/// bounding box, and a linear one out from where the drag began, both ways; ⇧ makes the ellipse a circle and keeps the
+/// linear gradient horizontal or vertical.
+#[test]
+fn modifier_keys_draw_gradients_as_lightroom_does() {
+    let mut h = detail("panel.masking");
+    let img = h.app.image_rect.unwrap();
+    let long = img.width().max(img.height()) as f64;
+    // a normalized unit across and down the photo, in long-edge units
+    let (ux, uy) = (img.width() as f64 / long, img.height() as f64 / long);
+    let draw = |h: &mut Headless, kind: &str, from: (f64, f64), to: (f64, f64), keys: serde_json::Value| {
+        click(h, &format!("maskNew:{kind}"));
+        let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+        let mut req = json!({"events": [{"kind": "down", "x": from.0, "y": from.1}, {"kind": "drag", "x": mid.0, "y": mid.1},
+            {"kind": "drag", "x": to.0, "y": to.1}, {"kind": "up", "x": to.0, "y": to.1}]});
+        for (k, v) in keys.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let r = h.request("ui.pointer", req, T);
+        assert_eq!(r["ok"], true, "{r}");
+        develop(h).masks.last().unwrap().components[0].shape.clone()
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 0.005;
+
+    // ⌥: the drag spans the ellipse's bounding box
+    let MaskShape::Radial { center, rx, ry, .. } = draw(&mut h, "radial", (0.3, 0.3), (0.5, 0.7), json!({"alt": true})) else { panic!("radial") };
+    assert!(near(center.x, 0.4) && near(center.y, 0.5), "{center:?}");
+    assert!(near(rx, 0.1 * ux) && near(ry, 0.2 * uy), "{rx} {ry}");
+    // ⇧: a circle centred where the drag began, as wide as the drag's longer side
+    let MaskShape::Radial { center, rx, ry, .. } = draw(&mut h, "radial", (0.5, 0.5), (0.7, 0.6), json!({"shift": true})) else { panic!("radial") };
+    assert!(near(center.x, 0.5) && near(center.y, 0.5), "{center:?}");
+    assert!(near(rx, ry) && near(rx, (0.2 * ux).max(0.1 * uy)), "{rx} {ry}");
+    // ⌥: out from where the drag began, as far back as forwards
+    let MaskShape::Linear { start, end } = draw(&mut h, "linear", (0.5, 0.5), (0.6, 0.7), json!({"alt": true})) else { panic!("linear") };
+    assert!(near(start.x, 0.4) && near(start.y, 0.3) && near(end.x, 0.6) && near(end.y, 0.7), "{start:?} {end:?}");
+    // ⇧: straight down, as the drag is nearer vertical than horizontal
+    let MaskShape::Linear { start, end } = draw(&mut h, "linear", (0.3, 0.3), (0.35, 0.6), json!({"shift": true})) else { panic!("linear") };
+    assert!(near(start.x, 0.3) && near(start.y, 0.3) && near(end.x, 0.3) && near(end.y, 0.6), "{start:?} {end:?}");
+    assert_eq!(develop(&h).masks.len(), 4, "a mask for each drag");
+}
+
+/// #2311: Add / Subtract ▸ Linear or Radial Gradient pick the tool too; a drag draws the component into the
+/// selected mask, and Esc puts the tool down. `tool.linear` (L) without `draw` places a gradient at once, as before,
+/// and answers with it, so scripts that read `activeMask` keep working (review of #3988).
+#[test]
+fn gradient_shortcuts_and_components_wait_for_a_drag() {
+    use lightcraft_develop::MaskOp;
+    let mut h = detail("panel.masking");
+    let r = h.request("engine.execute", json!({"command": "tool.linear", "params": {}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let placed = develop(&h).masks.first().map(|m| m.id).expect("tool.linear places a gradient at once");
+    assert_eq!(r["result"]["activeMask"], json!(placed), "{r}");
+    exec(&mut h, "edit.undo", json!({}));
+    assert!(develop(&h).masks.is_empty());
+    exec(&mut h, "tool.linear", json!({"draw": true}));
+    h.step();
+    assert_eq!(h.app.ui.tool, "draw:linear", "`draw` picks the tool");
+    assert!(develop(&h).masks.is_empty(), "and places nothing");
+    h.request("ui.key", json!({"key": "escape"}), T);
+    h.step();
+    assert!(h.app.ui.tool.is_empty(), "Esc puts it down");
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+    assert!(develop(&h).masks.is_empty(), "a drag without the tool draws nothing");
+
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    click(&mut h, "button:maskMinus:1");
+    click(&mut h, "maskComp:subtract:linear");
+    assert_eq!(develop(&h).masks[0].components.len(), 1, "picking it adds nothing yet");
+    assert_eq!(h.app.ui.tool, "draw:linear:subtract");
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.5, "y": 0.1}, {"kind": "drag", "x": 0.5, "y": 0.3},
+        {"kind": "up", "x": 0.5, "y": 0.3}]),
+    );
+    let d = develop(&h);
+    assert_eq!(d.masks.len(), 1, "a component, not a new mask");
+    let c = &d.masks[0].components;
+    assert_eq!(c.len(), 2);
+    assert_eq!(c[1].op, MaskOp::Subtract);
+    let MaskShape::Linear { start, end } = c[1].shape.clone() else { panic!("linear") };
+    assert!((start.y - 0.1).abs() < 0.005 && (end.y - 0.3).abs() < 0.005, "{start:?} {end:?}");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h).masks[0].components.len(), 1, "one undo step");
+
+    // a bad op, and one that isn't a string at all, are refused before the tool changes: with nothing picked, and
+    // with another gradient picked, which stays
+    for picked in ["", "draw:linear"] {
+        if !picked.is_empty() {
+            exec(&mut h, "tool.linear", json!({"draw": true}));
+        }
+        for op in [json!("xor"), json!(5), json!(true)] {
+            let r = h.request("engine.execute", json!({"command": "tool.radial", "params": {"op": op, "draw": true}}), T);
+            assert_eq!(r["ok"], false, "{op}: {r}");
+            assert_eq!(h.app.ui.tool, picked, "{op}: a bad op changes no tool");
+        }
+        // a `draw` that isn't true or false, and an `op` without `draw: true`, are refused too: neither places a gradient
+        let masks = develop(&h).masks;
+        for params in [json!({"draw": "yes"}), json!({"draw": 1}), json!({"op": "add"}), json!({"op": "add", "draw": false})] {
+            let r = h.request("engine.execute", json!({"command": "tool.radial", "params": params}), T);
+            assert_eq!(r["ok"], false, "{params}: {r}");
+            assert_eq!(h.app.ui.tool, picked, "{params}: changes no tool");
+            assert_eq!(develop(&h).masks, masks, "{params}: places nothing");
+        }
+    }
+}
+
+/// Review of #3988: on a photo whose pixels a lens correction moves, the drawn gradient's handles sit where the
+/// drag began and ended on screen (a new mask's coordinates are on the photo, before the correction).
+#[test]
+fn a_drawn_gradient_lands_under_the_drag_on_a_warped_photo() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "develop.set", json!({"control": "optics.distortion", "value": 60}));
+    h.step();
+    let img = h.app.image_rect.unwrap();
+    let at = |x: f32, y: f32| img.min + egui::vec2(x * img.width(), y * img.height());
+    let handle = |h: &Headless, mask: u32, i: usize| {
+        h.app.widgets.iter().find(|(w, _)| *w == format!("maskHandle:{mask}:0:{i}")).map(|(_, r)| r.center()).expect("the handle is drawn")
+    };
+    click(&mut h, "maskNew:linear");
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "drag", "x": 0.3, "y": 0.3},
+        {"kind": "drag", "x": 0.6, "y": 0.7}, {"kind": "up", "x": 0.6, "y": 0.7}]),
+    );
+    h.step();
+    let id = develop(&h).masks.last().expect("a mask").id;
+    assert!((handle(&h, id, 0) - at(0.2, 0.2)).length() < 2.0, "start at the press: {:?} vs {:?}", handle(&h, id, 0), at(0.2, 0.2));
+    assert!((handle(&h, id, 1) - at(0.6, 0.7)).length() < 2.0, "end at the release");
+    exec(&mut h, "edit.undo", json!({}));
+    assert!(develop(&h).masks.is_empty(), "one undo step");
+}
+
 /// A mask O hid stays hidden after O shows another mask: selecting it again doesn't bring it back.
 #[test]
 fn a_mask_hidden_with_o_stays_hidden_after_o_shows_another() {
@@ -3071,6 +3425,375 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
     click(&mut h, "section:maskLensBlur");
     assert!(!h.app.ui.section_folded("maskLensBlur"));
     h.settle(SETTLE);
+}
+
+/// Review of #3988: a drag whose press, move and release arrive in one host frame still draws the gradient, from the
+/// press to the release. (The framework hands the press to one frame and the move and release to the next.)
+#[test]
+fn a_gradient_drag_within_one_host_frame_draws_it() {
+    let mut h = detail("panel.masking");
+    click(&mut h, "maskNew:linear");
+    let img = h.app.image_rect.unwrap();
+    let at = |x: f32, y: f32| egui::pos2(img.left() + x * img.width(), img.top() + y * img.height());
+    let (a, b) = (at(0.3, 0.3), at(0.7, 0.7));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.extend([egui::Event::PointerMoved(a), button(a, true), egui::Event::PointerMoved(b), button(b, false)]);
+    h.step();
+    h.step();
+    let d = develop(&h);
+    assert_eq!(d.masks.len(), 1, "the drag drew a gradient");
+    let MaskShape::Linear { start, end } = d.masks[0].components[0].shape.clone() else { panic!("linear") };
+    assert!(start.x < end.x && start.y < end.y, "from the press towards the release: {start:?} {end:?}");
+    assert!((end.x - 0.7).abs() < 0.02 && (end.y - 0.7).abs() < 0.02, "it ends at the release: {end:?}");
+}
+
+/// Review of #3988: a gradient drawn over several frames, whose last frame moves the pointer on and releases it
+/// there, ends where the button is let go, not where the drag's previous frame left it. Linear and radial both.
+#[test]
+fn a_drawn_gradient_ends_at_the_release_when_the_last_frame_moves() {
+    let mut h = detail("panel.masking");
+    let img = h.app.image_rect.unwrap();
+    let at = |x: f32, y: f32| egui::pos2(img.left() + x * img.width(), img.top() + y * img.height());
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let (rel, prev) = ((0.75, 0.65), (0.45, 0.4));
+    for (i, kind) in ["linear", "radial"].into_iter().enumerate() {
+        click(&mut h, &format!("maskNew:{kind}"));
+        h.events.extend([egui::Event::PointerMoved(at(0.3, 0.3)), button(at(0.3, 0.3), true)]);
+        h.step();
+        h.events.push(egui::Event::PointerMoved(at(0.4, 0.35)));
+        h.step();
+        h.events.push(egui::Event::PointerMoved(at(prev.0, prev.1)));
+        h.step();
+        // the last frame moves on and lets go
+        h.events.extend([egui::Event::PointerMoved(at(rel.0, rel.1)), button(at(rel.0, rel.1), false)]);
+        h.step();
+        h.step();
+        let d = develop(&h);
+        assert_eq!(d.masks.len(), i + 1, "the drag drew a {kind} gradient");
+        let reach = match d.masks[i].components[0].shape.clone() {
+            MaskShape::Linear { end, .. } => (end.x, end.y),
+            MaskShape::Radial { center, rx, ry, .. } => {
+                // the corner of its box the drag reached; the radii are in long-edge units
+                let long = img.width().max(img.height()) as f64;
+                (center.x + rx * long / img.width() as f64, center.y + ry * long / img.height() as f64)
+            }
+            other => panic!("{other:?}"),
+        };
+        let dist = |p: (f32, f32)| (reach.0 - f64::from(p.0)).hypot(reach.1 - f64::from(p.1));
+        assert!(dist(rel) < dist(prev), "{kind} reaches the release {rel:?}, not the last drag frame {prev:?}: {reach:?}");
+        assert!(h.app.gesture.is_none() && h.app.ui.tool.is_empty(), "the drawing ended");
+    }
+}
+
+/// Review of #3988: the frame of a release moves an existing mask's handle too. A linear gradient's end and a
+/// radial one's pin, dragged over several frames whose last moves the pointer on and lets go there, end at the
+/// release, not where the previous frame left them.
+#[test]
+fn a_dragged_mask_handle_ends_at_the_release_when_the_last_frame_moves() {
+    let mut h = detail("panel.masking");
+    let img = h.app.image_rect.unwrap();
+    let at = |x: f32, y: f32| egui::pos2(img.left() + x * img.width(), img.top() + y * img.height());
+    let norm = |p: egui::Pos2| (f64::from((p.x - img.left()) / img.width()), f64::from((p.y - img.top()) / img.height()));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.6]}));
+    h.step();
+    let lin = h.app.session.active_mask.expect("the linear mask");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.7], "rx": 0.1, "ry": 0.08}));
+    h.step();
+    let rad = h.app.session.active_mask.expect("the radial mask");
+    let reach = |h: &Headless, mid: u32| match develop(h).masks.iter().find(|m| m.id == mid).map(|m| m.components[0].shape.clone()) {
+        Some(MaskShape::Linear { end, .. }) => (end.x, end.y),
+        Some(MaskShape::Radial { center, .. }) => (center.x, center.y),
+        other => panic!("{other:?}"),
+    };
+    for (mid, grip, rel, prev) in
+        [(lin, format!("maskHandle:{lin}:0:1"), (0.8, 0.75), (0.6, 0.65)), (rad, format!("maskPin:{rad}:0"), (0.7, 0.3), (0.45, 0.5))]
+    {
+        // (a click selects the mask whose grip it is first, so the grip is the one on top)
+        exec(&mut h, "mask.select", json!({"id": mid}));
+        h.step();
+        let from = h.app.widgets.iter().find(|(w, _)| w == &grip).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("{grip} is on the pane"));
+        let start = reach(&h, mid);
+        h.events.extend([egui::Event::PointerMoved(from), button(from, true)]);
+        h.step();
+        h.events.push(egui::Event::PointerMoved(from + egui::vec2(8.0, 8.0)));
+        h.step();
+        h.events.push(egui::Event::PointerMoved(at(prev.0, prev.1)));
+        h.step();
+        // the last frame moves on and lets go
+        h.events.extend([egui::Event::PointerMoved(at(rel.0, rel.1)), button(at(rel.0, rel.1), false)]);
+        h.step();
+        h.step();
+        let got = reach(&h, mid);
+        // the handle moved by the pointer's whole path, press to release
+        let (p0, p1) = (norm(from), (f64::from(rel.0), f64::from(rel.1)));
+        let want = (start.0 + p1.0 - p0.0, start.1 + p1.1 - p0.1);
+        assert!((got.0 - want.0).abs() < 0.01 && (got.1 - want.1).abs() < 0.01, "{grip} ends at the release: {got:?}, want {want:?}");
+        assert!(h.app.gesture.is_none(), "the drag ended");
+    }
+}
+
+/// Review of #3988: with a gradient picked, a press the photo did not take (here on the panel beside it) that is
+/// dragged onto the photo and let go there draws nothing.
+#[test]
+fn a_press_off_the_photo_released_on_it_draws_no_gradient() {
+    let mut h = detail("panel.masking");
+    click(&mut h, "maskNew:linear");
+    let img = h.app.image_rect.unwrap();
+    let canvas = h.app.canvas_rect.unwrap();
+    let off = egui::pos2(canvas.right() + 40.0, canvas.bottom() - 40.0);
+    assert!(!img.contains(off), "{off:?} is off the photo {img:?}");
+    let on = egui::pos2(img.left() + 0.6 * img.width(), img.top() + 0.6 * img.height());
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.extend([egui::Event::PointerMoved(off), button(off, true), egui::Event::PointerMoved(on), button(on, false)]);
+    h.step();
+    h.step();
+    h.step();
+    assert!(develop(&h).masks.is_empty(), "nothing was drawn");
+}
+
+/// Review of #3988: a gradient picked with the pointer and then left for another new mask (Luminance, from the same
+/// grid) is put down: a drag on the photo afterwards draws no gradient. The same holds for a component placed from
+/// Add ▸ Luminance Range after Add ▸ Linear Gradient was picked.
+#[test]
+fn another_new_mask_puts_down_a_picked_gradient() {
+    let mut h = detail("panel.masking");
+    click(&mut h, "maskNew:linear");
+    assert_eq!(h.app.ui.tool, "draw:linear");
+    click(&mut h, "maskNew:luminanceRange");
+    assert_eq!(develop(&h).masks.len(), 1, "the Luminance mask");
+    assert!(crate::panels::detail::gradient_tool(&h.app.ui.tool).is_none(), "the gradient is put down: {}", h.app.ui.tool);
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+    let d = develop(&h);
+    assert_eq!((d.masks.len(), d.masks[0].components.len()), (1, 1), "the drag drew no gradient");
+
+    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "maskComp:add:linear");
+    assert_eq!(h.app.ui.tool, "draw:linear:add");
+    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "maskComp:add:luminanceRange");
+    assert!(crate::panels::detail::gradient_tool(&h.app.ui.tool).is_none(), "put down: {}", h.app.ui.tool);
+    let before = develop(&h).masks[0].components.len();
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+    assert_eq!(develop(&h).masks[0].components.len(), before, "the drag drew no gradient component");
+}
+
+/// Side by side, a drag on the Before pane draws no gradient: nothing on that pane is the mask's, as a press there
+/// grabs no handle either. The same drag on the After pane draws one.
+#[test]
+fn a_drag_on_the_before_pane_draws_no_gradient() {
+    let mut h = detail("panel.masking");
+    h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
+    h.settle(SETTLE);
+    let (img, canvas) = (h.app.image_rect.expect("the After view"), h.app.canvas_rect.expect("the canvas"));
+    // the Before view mirrors the After one about the canvas centre at Fit
+    let shift = egui::vec2(img.left() + img.right() - 2.0 * canvas.center().x, 0.0);
+    assert!(shift.x > 100.0, "two panes, {shift:?} apart");
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let drag = |h: &mut Headless, a: egui::Pos2, b: egui::Pos2| {
+        click(h, "maskNew:linear");
+        h.events.extend([egui::Event::PointerMoved(a), button(a, true)]);
+        h.step();
+        h.events.push(egui::Event::PointerMoved(a.lerp(b, 0.5)));
+        h.step();
+        h.events.push(egui::Event::PointerMoved(b));
+        h.step();
+        h.events.push(button(b, false));
+        h.step();
+        h.step();
+        develop(h).masks.len()
+    };
+    let at = |x: f32, y: f32| img.min + egui::vec2(x * img.width(), y * img.height());
+    let (a, b) = (at(0.3, 0.3), at(0.6, 0.6));
+    assert_eq!(drag(&mut h, a - shift, b - shift), 0, "the Before pane draws nothing");
+    exec(&mut h, "tool.none", json!({}));
+    assert_eq!(drag(&mut h, a, b), 1, "the After pane draws the gradient");
+}
+
+/// A gradient picked for drawing while a Brush stroke is still held (its key mid-stroke) draws nothing with that
+/// press: the stroke's drag goes on and is let go without a gradient, and the next drag on the photo draws one.
+#[test]
+fn a_gradient_picked_mid_stroke_waits_for_the_next_press() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_auto_mask = false;
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.7}, {"kind": "drag", "x": 0.25, "y": 0.7}]));
+    let masks = develop(&h).masks.len();
+    exec(&mut h, "tool.linear", json!({"draw": true}));
+    assert_eq!(h.app.ui.tool, "draw:linear");
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.4, "y": 0.6}, {"kind": "drag", "x": 0.6, "y": 0.5}, {"kind": "up", "x": 0.6, "y": 0.5}]));
+    assert_eq!(develop(&h).masks.len(), masks, "the held press drew no gradient");
+    assert_eq!(h.app.ui.tool, "draw:linear", "the gradient is still picked");
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.4, "y": 0.4}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]),
+    );
+    assert_eq!(develop(&h).masks.len(), masks + 1, "the next drag draws it");
+    h.settle(SETTLE);
+}
+
+/// A gradient picked to draw a component (`op`) with no mask selected is refused at once, as `mask.addComponent`
+/// is, not after a whole drag on the photo.
+#[test]
+fn a_component_gradient_needs_a_selected_mask() {
+    let mut h = detail("panel.masking");
+    assert!(h.app.session.active_mask.is_none());
+    for kind in ["linear", "radial"] {
+        let r = h.request("engine.execute", json!({"command": format!("tool.{kind}"), "params": {"draw": true, "op": "add"}}), T);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(h.app.ui.tool.is_empty(), "nothing picked: {}", h.app.ui.tool);
+    }
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+    assert!(develop(&h).masks.is_empty());
+}
+
+/// A gradient picked from one mask's + / − menu goes into that mask: selecting another mask before the drag puts the
+/// tool down, and the drag then adds nothing to either. Selecting the same mask again keeps it.
+#[test]
+fn a_component_gradient_is_put_down_when_another_mask_is_selected() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    let first = h.app.session.active_mask.expect("a selected mask");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    let second = h.app.session.active_mask.expect("a selected mask");
+    exec(&mut h, "mask.select", json!({"id": first}));
+    exec(&mut h, "tool.linear", json!({"draw": true, "op": "subtract"}));
+    exec(&mut h, "mask.select", json!({"id": first}));
+    assert_eq!(h.app.ui.tool, "draw:linear:subtract", "the same mask keeps it");
+    exec(&mut h, "mask.select", json!({"id": second}));
+    assert!(h.app.ui.tool.is_empty(), "another mask puts it down: {}", h.app.ui.tool);
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+    let d = develop(&h);
+    assert!(d.masks.iter().all(|m| m.components.len() == 1), "no component drawn: {:?}", d.masks);
+    // a new mask's gradient doesn't belong to one: it stays picked
+    exec(&mut h, "tool.radial", json!({"draw": true}));
+    exec(&mut h, "mask.select", json!({"id": first}));
+    assert_eq!(h.app.ui.tool, "draw:radial");
+}
+
+/// A gradient picked for drawing while a mask's handle is being dragged (by automation: the pointer is busy) ends
+/// that drag where it is, as one undo step of its own, before the next drag draws the gradient as another.
+#[test]
+fn a_gradient_picked_mid_handle_drag_ends_the_drag_first() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
+    h.step();
+    let shape = |h: &Headless| develop(h).masks[0].components[0].shape.clone();
+    let before = shape(&h);
+    // (anywhere on the photo drags the selected linear gradient)
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.5}, {"kind": "drag", "x": 0.4, "y": 0.5}]));
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::MaskHandle { .. })), "a handle drag is held");
+    let moved = shape(&h);
+    assert_ne!(moved, before, "the drag moved it");
+    exec(&mut h, "tool.linear", json!({"draw": true}));
+    h.step();
+    pointer(&mut h, json!([{"kind": "up", "x": 0.4, "y": 0.5}]));
+    // (its release is the gradient tool's now: a handle drag left held would move the mask again on a later drag)
+    assert!(h.app.gesture.is_none(), "the handle drag ended: {:?}", h.app.gesture.is_some());
+    assert_eq!(shape(&h), moved, "where it was");
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "drag", "x": 0.3, "y": 0.3}, {"kind": "drag", "x": 0.4, "y": 0.4}, {"kind": "up", "x": 0.4, "y": 0.4}]),
+    );
+    assert_eq!(develop(&h).masks.len(), 2, "the next drag draws the gradient");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h).masks.len(), 1, "one undo removes the drawn gradient");
+    assert_eq!(shape(&h), moved, "and keeps the handle drag");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(shape(&h), before, "the next undoes the handle drag");
+    h.settle(SETTLE);
+}
+
+/// A gradient asked for with a bad `op` while a Brush stroke is held is refused before anything changes: the stroke
+/// goes on.
+#[test]
+fn a_refused_gradient_leaves_a_held_brush_stroke_alone() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_auto_mask = false;
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.7}, {"kind": "drag", "x": 0.25, "y": 0.7}]));
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "a stroke is held");
+    let r = h.request("engine.execute", json!({"command": "tool.radial", "params": {"draw": true, "op": "xor"}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "the stroke goes on");
+    assert_eq!(h.app.ui.tool, "brush");
+    pointer(&mut h, json!([{"kind": "up", "x": 0.25, "y": 0.7}]));
+    h.settle(SETTLE);
+}
+
+/// A press held on the Linear tile or a menu's Linear Gradient row, longer than egui's own click allows, is still a
+/// pointer pick: the framework runs the control on its release, and the gradient waits for a drag instead of being
+/// placed at once as a keyboard pick is.
+#[test]
+fn a_slow_pointer_pick_still_waits_for_a_drag() {
+    let held_click = |h: &mut Headless, id: &str| {
+        h.step();
+        let at = h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| r.center()).expect(id);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.events.push(press(true));
+        // a second and a half
+        for _ in 0..90 {
+            h.step();
+        }
+        h.events.push(press(false));
+        h.step();
+        h.step();
+    };
+    let mut h = detail("panel.masking");
+    held_click(&mut h, "maskNew:linear");
+    assert_eq!(h.app.ui.tool, "draw:linear", "the tile picks the tool");
+    assert!(develop(&h).masks.is_empty(), "and places nothing");
+
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    let mid = h.app.session.active_mask.expect("a selected mask");
+    click(&mut h, &format!("button:maskPlus:{mid}"));
+    held_click(&mut h, "maskComp:add:linear");
+    assert_eq!(h.app.ui.tool, "draw:linear:add", "the menu row picks the tool");
+    assert_eq!(develop(&h).masks[0].components.len(), 1, "and adds nothing yet");
+}
+
+/// A press held still on the photo, longer than egui's own click allows, and let go where it began draws no gradient,
+/// keeps the tool and says how to draw one, as a quick click does.
+#[test]
+fn a_slow_tap_on_the_photo_says_how_to_draw_the_gradient() {
+    let mut h = detail("panel.masking");
+    let hint = crate::i18n::tr("Drag on the photo to draw the gradient · Esc cancels").to_string();
+    click(&mut h, "maskNew:linear");
+    h.app.ui.toast = None;
+    let img = h.app.image_rect.unwrap();
+    let at = img.min + egui::vec2(0.4 * img.width(), 0.4 * img.height());
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(press(true));
+    // a second and a half
+    for _ in 0..90 {
+        h.step();
+    }
+    h.events.push(press(false));
+    h.step();
+    assert!(develop(&h).masks.is_empty(), "a tap makes no gradient");
+    assert_eq!(h.app.ui.tool, "draw:linear", "the tool stays picked");
+    assert_eq!(h.app.ui.toast.as_ref().map(|t| t.0.clone()), Some(hint));
+}
+
+/// A gradient placed at once with L / R (`tool.linear` / `tool.radial`) leaves no tool on, as one placed from the
+/// keyboard on its tile does: the next Esc goes back from the photo instead of putting down a tool that does nothing.
+#[test]
+fn esc_after_a_placed_gradient_goes_back_at_once() {
+    for kind in ["linear", "radial"] {
+        let mut h = detail("panel.masking");
+        exec(&mut h, &format!("tool.{kind}"), json!({}));
+        assert_eq!(develop(&h).masks.len(), 1, "{kind}: placed at once");
+        exec(&mut h, "view.back", json!({}));
+        assert_ne!(h.app.ui.view, crate::state::ViewMode::Detail, "{kind}: one Esc goes back");
+    }
 }
 
 // Given a selected mask, the mouse wheel scrolls its settings to the end, so the Lens Blur block's last slider

@@ -15,7 +15,7 @@ pub fn load_bytes(bytes: &[u8], max_edge: usize) -> Result<(Rgb32f, SourceInfo),
 
 /// [`load_bytes`] developing a raw file with an imported camera profile (`dcp`) in place of its own colour model.
 pub fn load_bytes_with(bytes: &[u8], max_edge: usize, dcp: Option<&DcpProfile>) -> Result<(Rgb32f, SourceInfo), String> {
-    load_bytes_decoded(bytes, max_edge, RawDecode { dcp, outliers: false })
+    load_bytes_decoded(bytes, max_edge, RawDecode { dcp, ..RawDecode::default() })
 }
 
 /// [`load_bytes`] decoding a raw file as `with` says.
@@ -116,6 +116,14 @@ fn load_bytes_now(
         // (removed before the camera look's binned sensor proxy too, which needs an empty `OpcodeList3`).
         let info = raw.info();
         let lens = crate::lens_profiles::for_raw(&info, || lightcraft_meta::extract(&bytes));
+        // the camera look is fitted with the profile the render applies: one chosen by hand over one looked up here, as a
+        // looked-up one would be (the share its camera JPEG shows); a file's own correction is what that JPEG shows, so
+        // it stays (issue #1049)
+        let fitted = match (lens, with.lens) {
+            (Some(own), _) if own.source == lightcraft_develop::LensSource::File => Some(own),
+            (_, Some(chosen)) => Some(*chosen),
+            (lens, None) => lens,
+        };
         // (the camera look still pairs the sensor with the camera JPEG through the warp the camera applied to it)
         let lens_geometry = crate::camera_preview::lens_geometry(&raw.opcodes.list3);
         // A DNG's preview already has its lens opcodes applied. Keep them for its single tone fit,
@@ -132,7 +140,7 @@ fn load_bytes_now(
                 let own = raw.color.clone();
                 // the same proxy as the starting colour's fit below: the DNG's lens opcodes back in, no embedded lens
                 // (fitted with the file's baseline exposure on, as this profile's render keeps it: `applied_to` adds it)
-                let tone = with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), lens.as_ref(), list3, |raw, embedded| {
+                let tone = with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
                     crate::camera_preview::starting_colour_at_file_gain(raw, &bytes, lens_geometry.as_ref(), embedded)
                 })
                 .2
@@ -161,7 +169,7 @@ fn load_bytes_now(
         // the source's segmentation mattes (DNG semantic masks), read while the starting colour is fitted
         let ((xy, t, camera_look), mattes) = rayon::join(
             || {
-                with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), lens.as_ref(), list3, |raw, embedded| {
+                with_dng_lens_ops(&mut raw, dng_lens_ops.as_ref(), fitted.as_ref(), list3, |raw, embedded| {
                     crate::camera_preview::starting_colour(raw, &bytes, lens_geometry.as_ref(), embedded)
                 })
             },
@@ -259,6 +267,12 @@ fn load_bytes_now(
         let proraw =
             (dcp.is_none() && camera_look.is_none()).then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new);
         let local_tone = local_tone(&raw);
+        // From process V18 a profile without a tone curve of its own (Adobe Standard) renders with the fitted
+        // default curve, shifted by the camera's measured exposure offset (`lightcraft_pipeline::default_tone`).
+        let default_tone = dcp.filter(|p| p.color.profile.tone_curve.is_none()).map(|_| {
+            let m = &raw.metadata;
+            lightcraft_pipeline::default_tone::camera_ev(m.make.as_deref().unwrap_or(""), m.model.as_deref().unwrap_or(""))
+        });
         let (temp, tint) = scale.as_shot(xy);
         return Ok((
             img,
@@ -272,11 +286,13 @@ fn load_bytes_now(
                 legacy_relative_wb: scale.legacy_relative,
                 camera_color,
                 camera_tone,
+                default_tone,
                 mattes,
                 local_tone,
                 proraw,
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
+                native_size: None,
             },
             used_reduced,
         ));

@@ -49,7 +49,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if !ops.is_empty() {
-        s.commit("Read Metadata from File", Op::Batch { ops })?;
+        s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops })?;
         // Don't auto-write the sidecars just read: that would add our `lc:settings` to one that had
         // only another app's `crs:` settings, and later reads prefer `lc:settings`, so that app's
         // next edits would be ignored (issue #934). The next edit, or Save Metadata, writes them.
@@ -100,24 +100,30 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(
-            "photo.saveMetadataToFile",
-            "Save Metadata to File",
-            ["Photo", "Metadata"],
-            Some("Cmd+S"),
-            "{ids?} — writes each photo's XMP sidecar (metadata + develop settings) next to the original, merged into an existing one (other apps' data kept; an unreadable one is backed up first) → {written: [path], merged: [path], backups: [{path, backup}], failed}",
-            has_selection,
-            save
-        ),
-        cmd!(
-            "photo.readMetadataFromFile",
-            "Read Metadata from File",
-            ["Photo", "Metadata"],
-            None,
-            "{ids?} — reads each photo's XMP sidecar, or embedded XMP in raw/DNG and JPEG files when no sidecar exists: metadata and develop settings, one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}]}",
-            has_selection,
-            read
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.saveMetadataToFile",
+                "Save Metadata to File",
+                ["Photo", "Metadata"],
+                Some("Cmd+S"),
+                "{ids?} — writes each photo's XMP sidecar (metadata + develop settings) next to the original, merged into an existing one (other apps' data kept; an unreadable one is backed up first) → {written: [path], merged: [path], backups: [{path, backup}], failed}",
+                has_selection,
+                save
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.readMetadataFromFile",
+                "Read Metadata from File",
+                ["Photo", "Metadata"],
+                None,
+                "{ids?} — reads each photo's XMP sidecar, or embedded XMP in raw/DNG and JPEG files when no sidecar exists: metadata and develop settings, one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}]}",
+                has_selection,
+                read
+            )
+        },
         cmd!(
             "library.xmpPreferences",
             "XMP Sidecar Preferences",
