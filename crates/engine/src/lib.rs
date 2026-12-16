@@ -261,7 +261,7 @@ pub struct Interaction {
     /// `requested_wb` is an Auto that no preview worked out (its reads failed, or none was made) while the preview
     /// shows another white balance: the end works it out on the final positive, whether or not the conversion changed.
     pub auto_unresolved: bool,
-    /// `requested_wb` holds numbers a merge set on a photo already on Auto ([`AutoWb::Numbers`]): the end stores them
+    /// `requested_wb` holds Auto numbers an edit worked out or a merge set ([`AutoWb::Numbers`]): the end stores them
     /// as they are, where an Auto request is worked out on the pixels.
     pub numbers_wb: bool,
 }
@@ -2162,7 +2162,7 @@ impl Session {
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
         // numbers a merge set on an Auto photo are stored as they are, as the same merge does outside a drag
-        if i.numbers_wb && start.wb.mode == lightcraft_develop::WbMode::Auto && cmd::converts_alike(&start, &last) {
+        if i.numbers_wb && cmd::converts_alike(&start, &last) {
             return self.set_develop_with_wb_numbers(i.photo, last, &i.label);
         }
         self.set_develop(i.photo, last, &i.label)

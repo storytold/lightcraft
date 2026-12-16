@@ -29,11 +29,28 @@ pub(super) fn edit_naming_wb(
     names_wb: bool,
     f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
 ) -> Result<Value> {
+    edit_naming_wb_as(s, c, label, names_wb, false, f)
+}
+
+/// [`edit_naming_wb`] for an edit that has worked its white balance out itself: with `resolved` the numbers it sets
+/// are stored as they are, also on Auto (no second read of the photo).
+fn edit_naming_wb_as(
+    s: &mut Session,
+    c: &str,
+    label: &str,
+    names_wb: bool,
+    resolved: bool,
+    f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
+) -> Result<Value> {
     let id = active(s, c)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d)?;
     s.names_wb = names_wb;
-    s.set_develop(id, d, label)?;
+    if resolved {
+        s.set_develop_with_wb_numbers(id, d, label)?;
+    } else {
+        s.set_develop(id, d, label)?;
+    }
     ok()
 }
 
@@ -799,7 +816,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 tint = f64_or(p, "tint", tint);
                 // The resolved temperature/tint is stored, so rendering never depends on the mode; the
                 // mode is kept for the UI's WB dropdown.
-                edit_naming_wb(s, "develop.wb", "White Balance", true, |d| {
+                // (the values returned are the ones stored: Auto was worked out above, on the photo as it is now)
+                edit_naming_wb_as(s, "develop.wb", "White Balance", true, mode == WbMode::Auto, |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = mode;
                     d.wb.temp = t.clamp(2000.0, 50000.0);
