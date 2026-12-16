@@ -84,7 +84,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sensitivity: 50.0, area: None, max_findings: 400, px_per_mm: REFERENCE_PX_PER_MM }
+        Options { sensitivity: 35.0, area: None, max_findings: 400, px_per_mm: REFERENCE_PX_PER_MM }
     }
 }
 
@@ -127,7 +127,7 @@ struct Thresholds {
 
 fn thresholds(sensitivity: f32, px_per_mm: f32) -> Thresholds {
     let k = if px_per_mm.is_finite() { (px_per_mm / REFERENCE_PX_PER_MM).clamp(0.05, 8.0) } else { 1.0 };
-    let s = if sensitivity.is_finite() { sensitivity.clamp(0.0, 100.0) } else { 50.0 };
+    let s = if sensitivity.is_finite() { sensitivity.clamp(0.0, 100.0) } else { 35.0 };
     let z_hi = 10.5 - 0.05 * s;
     Thresholds { vertical: false, k, z_hi, z_lo: 0.55 * z_hi, depth: 0.12 - 0.0008 * s, rise: ((4.0 + 0.04 * s) * k).max(1.2) }
 }

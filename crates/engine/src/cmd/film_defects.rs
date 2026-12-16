@@ -76,8 +76,8 @@ pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?.clone();
     let area = area_param(p, c)?;
-    let sensitivity = f64_or(p, "sensitivity", if area.is_some() { 75.0 } else { 50.0 });
-    let sensitivity = if sensitivity.is_finite() { sensitivity.clamp(0.0, 100.0) as f32 } else { 50.0 };
+    let sensitivity = f64_or(p, "sensitivity", if area.is_some() { 75.0 } else { 35.0 });
+    let sensitivity = if sensitivity.is_finite() { sensitivity.clamp(0.0, 100.0) as f32 } else { 35.0 };
     Ok(Plan {
         id,
         settings: s.develop_of(id).unwrap_or_default(),
@@ -271,7 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Find Film Defects",
         [],
         None,
-        "{sensitivity?: 0..100 (50; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate}, capped}",
+        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate}, capped}",
         has_active,
         |s, p| {
             let c = "spot.findFilmDefects";

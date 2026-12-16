@@ -18,14 +18,18 @@ while the image is dye density with its own color. Its edges are sharp and it si
    maximum across the ridge), so the dark side of an edge is not a candidate.
 2. Ridge pixels are joined by hysteresis. A candidate is a speck (compact), a fiber (thin, curved,
    up to 30 % of the long edge, no corners, not a closed loop) or a scratch (thin, straight, long).
-3. A candidate is dropped when its flanks are not equally brighter (edges), when its channels do not all
-   darken (colored structure), when its edge is wider than a defect's (the 20 to 80 % rise of its
-   cross profile, in pixels, in proportion to its own width), when the surround farther out is brighter
-   (the halo of a star or a highlight), or when four or more strokes of nearly the same direction lie
-   close by (railings, text). Strokes need 1.5 times the depth of a speck and cleaner flanks. Missing a
-   faint defect is preferred to erasing detail.
+3. A candidate is dropped when its flanks are not equally brighter after removing a steady gradient
+   (edges), when its channels do not all darken (colored structure), when its edge is wider than a
+   defect's (the 20 to 80 % rise of its cross profile; a speck on a smooth surround may have a soft
+   edge), when the surround farther out is brighter (the halo of a star or a highlight), when it lies
+   in busy structure (the spread of the surround, for a speck and for the sides of a stroke), or when four
+   or more strokes of nearly the same direction lie close by (railings, text). Strokes are at most
+   0.05 mm wide, need 1.5 times the depth of a speck and cleaner flanks, and a straight one longer than
+   2 mm has to run along the strip (within 6 degrees of the scan's long side, the way film scratches
+   run), because longer straight lines in other directions are wires, rails and edges.
+   Missing a faint defect is preferred to erasing detail.
 
-Sensitivity is 0 to 100 (default 50, 75 for an area). It sets the seed strength (10.5 to 5.5 grain
+Sensitivity is 0 to 100 (default 35, 75 for an area). It sets the seed strength (10.5 to 5.5 grain
 units), the least depth (0.12 to 0.04 in the natural log of the transmittance ratio) and the widest edge
 (4 to 8 px of 20 to 80 % rise). Higher finds fainter defects and never fewer. The values were fitted on
 six frames of one 6400 dpi roll of color negatives (pixels of 4 µm) and checked on five others. The
@@ -57,10 +61,10 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
 ## Limits
 
 - Dark marks only. Bright scratches (missing emulsion) are not looked for.
-- A neutral feature of the scene (a white wire on a negative, a specular highlight, a dark bar next to
-  a sharp edge) is not separated by color. The flank, edge width, halo and parallel-stroke tests leave
-  most of them, not all: in a check of the twelve largest changes on one frame, nine were hairs removed
-  cleanly and three altered scene structure.
+- A neutral feature of the scene (a white wire on a negative, a specular highlight, a thin strut along
+  the strip) is not separated by color. The tests above leave most of them, not all: on a frame of a
+  building with wires, 3 of the 12 largest changes were hairs and the rest were scene highlights and
+  vertical struts. On frames of calm scenes the largest changes are hairs.
 - A spot's smallest size is 0.1 % of the long edge, so a 2 px speck on a 9000 px scan gets a heal of
   9 px radius.
 - The scan is read at its full size (a 54 megapixel frame takes 2 GB while it runs).
