@@ -1776,8 +1776,31 @@ fn an_original_is_refused_for_metadata_lightcraft_has_no_field_for() {
         bytes.splice(at..at + 4, [&len.to_be_bytes()[..], &block].concat());
         bytes
     };
-    let packet = "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
-                  <rdf:Description xmlns:my='http://example.com/mine/'><my:Client>Ann</my:Client></rdf:Description></rdf:RDF></x:xmpmeta>";
+    let xmp = |body: &str| {
+        let packet = format!(
+            "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+             <rdf:Description xmlns:my='http://example.com/mine/' xmlns:tiff='http://ns.adobe.com/tiff/1.0/' \
+             xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmlns:Iptc4xmpExt='http://iptc.org/std/Iptc4xmpExt/2008-02-29/'>\
+             {body}</rdf:Description></rdf:RDF></x:xmpmeta>"
+        );
+        jpeg_with(None, Some(&packet))
+    };
+    // a JFXX segment with a JPEG thumbnail in it
+    let with_thumbnail = |thumbnail: &[u8]| {
+        let len = (thumbnail.len() + 8) as u16;
+        let segment = [&[0xff, 0xe0][..], &len.to_be_bytes(), b"JFXX\0\x10", thumbnail].concat();
+        let mut bytes = jpeg_with(None, None);
+        bytes.splice(2..2, segment);
+        bytes
+    };
+    let camera = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { make: Some("Maker".into()), ..Default::default() });
+    let (place, secret) = ("<Iptc4xmpExt:City>Paris</Iptc4xmpExt:City>", "<my:Secret>Ann</my:Secret>");
+    let shown = |field: &str| {
+        xmp(&format!("<Iptc4xmpExt:LocationShown><rdf:Bag><rdf:li rdf:parseType='Resource'>{field}</rdf:li></rdf:Bag></Iptc4xmpExt:LocationShown>"))
+    };
+    let programs = "<xmp:CreatorTool>LightCraft</xmp:CreatorTool><xmp:CreatorTool>Firmware 1.0</xmp:CreatorTool>";
+    let every = ["none", "copyright", "allExceptCamera", "all"];
+    let (but_all, all) = every.split_at(3);
     let mut export = |bytes: &[u8], options: serde_json::Value| {
         std::fs::write(&path, bytes).unwrap();
         let mut o = ExportOptions::from_json(&options);
@@ -1788,10 +1811,17 @@ fn an_original_is_refused_for_metadata_lightcraft_has_no_field_for() {
     for (what, bytes, refused, allowed) in [
         ("an IPTC creator", creator, &["none"][..], &["copyright", "allExceptCamera", "all"][..]),
         ("an IPTC city", city.clone(), &["none", "copyright"], &["allExceptCamera", "all"]),
-        ("another program's XMP", jpeg_with(None, Some(packet)), &["none", "copyright", "allExceptCamera"], &["all"]),
-        ("XMP that can't be read", jpeg_with(None, Some("<x:xmpmeta><broken")), &["none", "copyright", "allExceptCamera"], &["all"]),
-        ("an unknown kind of file", b"not a picture".to_vec(), &["none", "copyright", "allExceptCamera"], &["all"]),
-        ("a file without metadata", plain.clone(), &[], &["none", "copyright", "allExceptCamera", "all"]),
+        ("another program's XMP", xmp("<my:Client>Ann</my:Client>"), but_all, all),
+        ("XMP that can't be read", jpeg_with(None, Some("<x:xmpmeta><broken")), but_all, all),
+        ("an unknown kind of file", b"not a picture".to_vec(), but_all, all),
+        ("a file without metadata", plain.clone(), &[], &every),
+        ("a thumbnail naming the camera", with_thumbnail(&jpeg_with(Some(&camera), None)), but_all, all),
+        ("a thumbnail without metadata", with_thumbnail(&jpeg_with(None, None)), &[], &every),
+        ("an orientation", xmp("<tiff:Orientation>1</tiff:Orientation>"), &[], &every),
+        ("a field in an orientation", xmp(&format!("<tiff:Orientation rdf:parseType='Resource'>{secret}</tiff:Orientation>")), but_all, all),
+        ("a place shown", shown(place), &["none", "copyright"], &["allExceptCamera", "all"]),
+        ("a field in a place shown", shown(&format!("{place}{secret}")), but_all, all),
+        ("a second program", xmp(programs), but_all, all),
     ] {
         for policy in refused {
             let err = export(&bytes, json!({"metadata": policy})).expect_err(what);

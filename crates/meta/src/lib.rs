@@ -505,12 +505,13 @@ pub fn lens_spec_name(spec: [f64; 4]) -> Option<String> {
 /// asks before copying an original byte for byte. For HEIF, HEIC and AVIF that is any EXIF or XMP
 /// item, whichever image it describes (a thumbnail's too), and an item that can't be read counts
 /// as a location; for other files, what [`extract`] reads, every place an XMP packet names
-/// (`Iptc4xmpExt:LocationShown` too) and the place datasets of IPTC-IIM.
+/// (`Iptc4xmpExt:LocationShown` too), the place datasets of IPTC-IIM, and a GPS latitude or longitude in any block, a
+/// thumbnail's too.
 pub fn embeds_location(bytes: &[u8]) -> bool {
     heif::embeds_location(bytes).unwrap_or_else(|| {
         has_location(&extract(bytes))
             || embedded(bytes).xmp.as_deref().is_some_and(heif::xmp_has_location)
-            || inventory(bytes).fields.iter().any(Field::is_iptc_place)
+            || inventory(bytes).fields.iter().any(|f| f.is_iptc_place() || matches!(f, Field::Gps(2 | 4)))
     })
 }
 
