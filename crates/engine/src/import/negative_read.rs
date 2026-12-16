@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::auto_read::{AutoRead, AutoReader};
 use super::job::{PreparedItem, ReadyFile};
 use super::{ImportDefaults, Photo, PhotoId, Source};
 use crate::media::{FileLoader, SourceRef};
@@ -166,66 +167,106 @@ impl ScanReader {
     /// at a time: a scan is decoded, measured and dropped before the next one is started. A file that can't be read, or
     /// whose frame has no tonal range, gets the reason instead of a measurement (it imports converted).
     ///
-    /// A Cancel stops the reading. A file that was to be measured and was not is not imported unmeasured: it comes back
-    /// as a failure (its copy, if a Move placed one, is rolled back), and the result is `true`: the batch is cut short.
-    pub(super) fn read(&self, items: &mut [PreparedItem], cancel: &std::sync::atomic::AtomicBool) -> bool {
+    /// The Auto white balance of a file that may convert a negative ([`AutoReader::ask`]) is worked out here, once its
+    /// measurement is known, on the positive of its thumbnail source (the unmeasured one when the scan could not be
+    /// measured): a file keeps the Auto and what it was worked out on, never the pixels.
+    ///
+    /// A Cancel stops the reading. A file that was to be read and was not is not imported without: it comes back as a
+    /// failure (its copy, if a Move placed one, is rolled back), and the result is `true`: the batch is cut short.
+    pub(super) fn read(&self, auto: &AutoReader, items: &mut [PreparedItem], cancel: &std::sync::atomic::AtomicBool) -> bool {
         use rayon::prelude::*;
         use std::sync::atomic::Ordering::Relaxed;
-        let mut asked: Vec<(usize, SourceRef, Arc<DevelopSettings>)> = Vec::new();
+        struct Ask {
+            i: usize,
+            /// The scan to measure, with the profile it is decoded with.
+            scan: Option<(SourceRef, Option<String>)>,
+            /// The thumbnail the Auto is worked out on.
+            auto: Option<SourceRef>,
+            /// The settings the photo is predicted to end with.
+            d: Arc<DevelopSettings>,
+        }
+        let mut asked: Vec<Ask> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let PreparedItem::Ready(r) = it else { continue };
             if !self.may_convert(r) {
                 continue;
             }
             let p = self.predicted(r);
-            if p.is_video() || !needs_measuring(&p.develop) {
+            if p.is_video() {
                 continue;
             }
-            let from = SourceRef::File {
-                path: r.stored.clone(),
-                max_edge: crate::cmd::SCAN.max_edge(),
-                loader: self.loader.clone(),
-                fallback: None,
-                denoise: None,
-                camera_profile: ScanInputs::of(&p.develop).profile.and_then(|id| self.profiles.get(&id).cloned()),
-                outliers: p.develop.removes_hot_pixels(),
-                lens: crate::media::chosen_lens(&p),
-                reduced: None,
-            };
-            asked.push((i, from, p.develop.clone()));
+            let scan = needs_measuring(&p.develop).then(|| {
+                let profile = ScanInputs::of(&p.develop).profile.and_then(|id| self.profiles.get(&id).cloned());
+                let from = SourceRef::File {
+                    path: r.stored.clone(),
+                    max_edge: crate::cmd::SCAN.max_edge(),
+                    loader: self.loader.clone(),
+                    fallback: None,
+                    denoise: None,
+                    camera_profile: profile.clone(),
+                    outliers: p.develop.removes_hot_pixels(),
+                    lens: crate::media::chosen_lens(&p),
+                    reduced: None,
+                };
+                (from, profile.map(|(id, _)| id))
+            });
+            let auto = auto.ask(r).and_then(|(from, converts)| converts.then_some(from));
+            if scan.is_some() || auto.is_some() {
+                asked.push(Ask { i, scan, auto, d: p.develop.clone() });
+            }
         }
-        // (a few scans at once: each is a preview-size image until it is measured)
+        // (a few files at once: each is a preview-size image until it is measured)
         let batch = rayon::current_num_threads().clamp(1, 4);
         let mut cut = false;
         for chunk in asked.chunks(batch) {
-            let read: Vec<Option<ScanRead>> = chunk
+            let read: Vec<Option<(Option<ScanRead>, Option<AutoRead>)>> = chunk
                 .par_iter()
-                .map(|(_, from, d)| {
+                .map(|a| {
                     if cancel.load(Relaxed) {
                         return None;
                     }
-                    let found = from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, d, "library.import").map_err(|u| u.why));
-                    Some(ScanRead { inputs: ScanInputs::of(d), found })
+                    let scan = a.scan.as_ref().map(|(from, _)| {
+                        let found =
+                            from.load_source().and_then(|src| crate::cmd::measure_read(&src.image, &a.d, "library.import").map_err(|u| u.why));
+                        ScanRead { inputs: ScanInputs::of(&a.d), found }
+                    });
+                    let auto_read = a.auto.as_ref().and_then(|from| match from.load_source() {
+                        Ok(src) => {
+                            let mut d = (*a.d).clone();
+                            if let Some(Ok(m)) = scan.as_ref().map(|s| &s.found) {
+                                d.negative.measured = Some(*m);
+                            }
+                            Some(AutoRead::new_for(src, &d))
+                        }
+                        Err(e) => {
+                            log::warn!("Auto white balance on imported photo {}: {e}", a.i);
+                            None
+                        }
+                    });
+                    Some((scan, auto_read))
                 })
                 .collect();
-            for ((i, from, _), read) in chunk.iter().zip(read) {
-                let Some(slot) = items.get_mut(*i) else { continue };
+            for (a, read) in chunk.iter().zip(read) {
+                let Some(slot) = items.get_mut(a.i) else { continue };
                 match read {
-                    Some(read) => {
+                    Some((scan, auto_read)) => {
                         if let PreparedItem::Ready(r) = slot {
-                            r.scan = Some(read);
+                            r.scan = scan;
+                            r.auto_read = auto_read;
                         }
                     }
                     None => {
                         cut = true;
+                        let (what, reason) = match &a.scan {
+                            Some(_) => ("measured", "cancelled before its scan was measured"),
+                            None => ("read", "cancelled before its Auto white balance was read"),
+                        };
                         if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Failed(String::new(), String::new())) {
                             if let Some(pl) = &r.placed {
                                 crate::import_move::rollback(pl);
                             }
-                            if let SourceRef::File { path, .. } = from {
-                                log::info!("import: {path} was not measured: cancelled");
-                            }
-                            *slot = PreparedItem::Failed(r.path, "cancelled before its scan was measured".into());
+                            log::info!("import: {} was not {what}: cancelled", r.stored);
+                            *slot = PreparedItem::Failed(r.path, reason.into());
                         }
                     }
                 }

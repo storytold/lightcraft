@@ -12,15 +12,32 @@ use crate::media::{DecodedSource, FileLoader, SourceLevel, SourceRef};
 use crate::presets::preset_brings_auto_wb;
 use lightcraft_raw::dcp::DcpProfile;
 
-/// What a new photo's file gave for its Auto white balance: the thumbnail source it decodes to, or, for settings that
-/// do not convert a negative, only the Auto measured on it. Auto then depends on the pixels and the decoder's facts
-/// alone ([`lightcraft_pipeline::negative::positive`] gives the source back unchanged), so the pixels are dropped as
-/// soon as they are measured and a file holds a few bytes instead of the thumbnail's 3 MiB.
+/// What a new photo's file gave for its Auto white balance: the thumbnail source it decodes to, or the Auto measured on
+/// it. Auto depends on the pixels, the decoder's facts and the conversion of a negative alone
+/// ([`lightcraft_pipeline::negative::positive`] reads nothing else), so the pixels are dropped as soon as it is measured
+/// and a file holds a few bytes instead of the thumbnail's 3 MiB. Only a file that is read before the settings it may
+/// end with are known keeps its pixels until it is measured.
 pub(super) struct AutoRead {
     /// The decode. When `measured`, its image is empty and its facts are the ones Auto uses.
     src: DecodedSource,
-    /// The Auto `(temp, tint)` measured on the decoded pixels.
-    measured: Option<(f64, f64)>,
+    measured: Option<Measured>,
+}
+
+/// An Auto `(temp, tint)` and the conversion of a negative it was worked out on.
+struct Measured {
+    wb: (f64, f64),
+    /// The `negative` settings of the photo that converts a negative; `None`: the Auto is that of the source as it is.
+    negative: Option<lightcraft_develop::Negative>,
+}
+
+impl Measured {
+    /// Whether the settings `d` give the positive this Auto was worked out on.
+    fn fits(&self, d: &lightcraft_develop::DevelopSettings) -> bool {
+        match &self.negative {
+            None => !lightcraft_pipeline::negative::enabled(d),
+            Some(n) => lightcraft_pipeline::negative::enabled(d) && d.negative == *n,
+        }
+    }
 }
 
 impl std::fmt::Debug for AutoRead {
@@ -28,7 +45,7 @@ impl std::fmt::Debug for AutoRead {
         f.debug_struct("AutoRead")
             .field("width", &self.src.image.width)
             .field("height", &self.src.image.height)
-            .field("measured", &self.measured)
+            .field("measured", &self.measured.as_ref().map(|m| m.wb))
             .finish()
     }
 }
@@ -39,13 +56,33 @@ impl AutoRead {
         self.measured.is_none()
     }
 
-    /// The Auto of `src` measured now and its pixels dropped, unless `keep_pixels` (a negative conversion may come
-    /// first and is measured on the pixels at the commit) or the decoder gave no facts to keep.
+    /// Whether the Auto is that of a converted negative.
+    #[cfg(test)]
+    pub(super) fn converts(&self) -> bool {
+        self.measured.as_ref().is_some_and(|m| m.negative.is_some())
+    }
+
+    /// The Auto of `src` as it is, measured now and its pixels dropped, unless `keep_pixels` or the decoder gave no
+    /// facts to keep.
     fn new(src: DecodedSource, keep_pixels: bool) -> Self {
-        let Some(info) = src.info.as_ref().filter(|_| !keep_pixels) else {
+        if keep_pixels { AutoRead { src, measured: None } } else { Self::measure(src, None) }
+    }
+
+    /// The Auto of `src` on the positive the settings `d` give, measured now and its pixels dropped (unless the decoder
+    /// gave no facts to keep). `d` has the measurement of the scan, if there is one.
+    pub(super) fn new_for(src: DecodedSource, d: &lightcraft_develop::DevelopSettings) -> Self {
+        Self::measure(src, Some(d))
+    }
+
+    fn measure(src: DecodedSource, d: Option<&lightcraft_develop::DevelopSettings>) -> Self {
+        let Some(info) = src.info.as_ref() else {
             return AutoRead { src, measured: None };
         };
-        let measured = lightcraft_pipeline::auto::auto_wb(&src.image, info);
+        let wb = match d {
+            Some(d) => lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, d), info),
+            None => lightcraft_pipeline::auto::auto_wb(&src.image, info),
+        };
+        let negative = d.filter(|d| lightcraft_pipeline::negative::enabled(d)).map(|d| d.negative.clone());
         // (what `normalize_wb` reads, and what decides whether the profile and lens the decode used fit a photo)
         let info = lightcraft_pipeline::SourceInfo {
             raw: info.raw,
@@ -56,7 +93,10 @@ impl AutoRead {
             ..Default::default()
         };
         let empty = Arc::new(lightcraft_raster::Rgb32f::from_fn(0, 0, |_, _| [0.0; 3]));
-        AutoRead { src: DecodedSource { image: empty, info: Some(info), denoised: None, camera_tone: None, ..src }, measured: Some(measured) }
+        AutoRead {
+            src: DecodedSource { image: empty, info: Some(info), denoised: None, camera_tone: None, ..src },
+            measured: Some(Measured { wb, negative }),
+        }
     }
 
     /// Store in `d`, the settings of photo `p`, the Auto white balance of this read, when it is the source they develop
@@ -67,9 +107,10 @@ impl AutoRead {
             return false;
         }
         let info = self.src.info_or(crate::media::source_info(p));
-        match self.measured {
-            // (measured on the source as it is: right only while `d` does not convert a negative)
-            Some(wb) if !lightcraft_pipeline::negative::enabled(d) => crate::store_auto_wb(wb, &info, d),
+        match &self.measured {
+            // (right only while `d` gives the positive it was worked out on; the camera profile deleted since the decode
+            // is caught by `decoded_fits`)
+            Some(m) if m.fits(d) => crate::store_auto_wb(m.wb, &info, d),
             Some(_) => return false,
             None => crate::work_out_auto_wb(&self.src.image, &info, d),
         }
@@ -153,6 +194,34 @@ impl AutoReader {
         self.profiles.get(id).cloned()
     }
 
+    /// How the thumbnail source of the new photo `r` is read for its Auto white balance, and whether its settings may
+    /// convert a negative (from the import's preset, the default preset that applies to it, or its sidecar), so that the
+    /// Auto is worked out on the positive once the scan is measured. `None`: `r` has no Auto to read.
+    pub(super) fn ask(&self, r: &super::job::ReadyFile) -> Option<(SourceRef, bool)> {
+        if !self.wanted {
+            return None;
+        }
+        // (a sidecar that names a white balance replaces the develop settings' one, not the look's)
+        if !self.own_preset && r.sidecar.as_ref().is_some_and(|sc| sc.names_wb()) && !self.look_may_need_read(r) {
+            return None;
+        }
+        let from = SourceRef::File {
+            path: r.stored.clone(),
+            max_edge: SourceLevel::Thumb.max_edge(),
+            loader: self.loader.clone(),
+            fallback: None,
+            denoise: None,
+            camera_profile: self.profile_of(r),
+            outliers: r.info.kind == lightcraft_catalog::MediaKind::Raw,
+            lens: None,
+            reduced: None,
+        };
+        let converts = self.own_negative
+            || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))
+            || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative());
+        Some((from, converts))
+    }
+
     /// Read the thumbnail source of every ready file in `items` that may end on a preset's Auto (several at once). A
     /// file whose sidecar names its own white balance does not, unless the import's preset names Auto after it, or the
     /// default preset's look (which the Before view shows) needs one. A file that does not decode has no read: the
@@ -167,39 +236,20 @@ impl AutoReader {
         if !self.wanted {
             return false;
         }
-        let mut asked: Vec<(usize, SourceRef, bool)> = Vec::new();
+        let mut asked: Vec<(usize, SourceRef)> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let PreparedItem::Ready(r) = it else { continue };
-            // (a sidecar that names a white balance replaces the develop settings' one, not the look's)
-            if !self.own_preset && r.sidecar.as_ref().is_some_and(|sc| sc.names_wb()) && !self.look_may_need_read(r) {
-                continue;
+            // (a file that may convert a negative is read by `ScanReader`, which knows the measurement)
+            if let Some((from, false)) = self.ask(r) {
+                asked.push((i, from));
             }
-            let from = SourceRef::File {
-                path: r.stored.clone(),
-                max_edge: SourceLevel::Thumb.max_edge(),
-                loader: self.loader.clone(),
-                fallback: None,
-                denoise: None,
-                camera_profile: self.profile_of(r),
-                outliers: r.info.kind == lightcraft_catalog::MediaKind::Raw,
-                lens: None,
-                reduced: None,
-            };
-            // (a measured Auto can't stand in for a negative conversion: the settings this file ends with may have one, from
-            // the import's preset, the default preset that applies to it, or its sidecar)
-            let keep_full = self.own_negative
-                || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))
-                || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative());
-            asked.push((i, from, keep_full));
         }
         // (a read is started only when no Cancel came before it; `None`: it was not). Each is measured as soon as it is
         // decoded (unless a negative may come first), so the thumbnails alive at once are those being decoded.
-        let loaded: Vec<Option<Result<AutoRead, String>>> = asked
-            .par_iter()
-            .map(|(_, from, keep_full)| (!cancel.load(Relaxed)).then(|| from.load_source().map(|src| AutoRead::new(src, *keep_full))))
-            .collect();
+        let loaded: Vec<Option<Result<AutoRead, String>>> =
+            asked.par_iter().map(|(_, from)| (!cancel.load(Relaxed)).then(|| from.load_source().map(|src| AutoRead::new(src, false)))).collect();
         let mut cut = false;
-        for ((i, from, _), read) in asked.into_iter().zip(loaded) {
+        for ((i, from), read) in asked.into_iter().zip(loaded) {
             let Some(slot) = items.get_mut(i) else { continue };
             match read {
                 Some(Ok(read)) => {

@@ -133,6 +133,12 @@ impl Prepared {
         }
     }
 
+    /// Per ready file with an Auto read: whether its Auto is that of a converted negative.
+    #[cfg(test)]
+    pub(crate) fn auto_reads_converting(&self) -> Vec<bool> {
+        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.converts()) } else { None }).collect()
+    }
+
     /// Per ready file with an Auto read: whether its pixels were kept (a negative conversion may need them).
     #[cfg(test)]
     pub(crate) fn auto_reads_with_pixels(&self) -> Vec<bool> {
@@ -716,7 +722,7 @@ impl ImportJob {
             out.cut_short = true;
         }
         // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
-        if self.scan_reader.read(&mut out.items, cancel) {
+        if self.scan_reader.read(&self.auto_reader, &mut out.items, cancel) {
             out.cut_short = true;
         }
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may

@@ -6257,8 +6257,8 @@ fn a_sidecar_with_a_negative_conversion_keeps_its_read_whole_for_auto() {
     let _ = std::fs::remove_dir_all(src);
 }
 
-/// A default preset that converts a negative keeps the pixels of the files it applies to, not of every file: a
-/// rendered image takes the other default preset, which does not.
+/// A default preset that converts a negative gives the files it applies to an Auto worked out on the positive, not every
+/// file: a rendered image takes the other default preset, which does not. No file keeps its pixels.
 #[test]
 fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
     use crate::import::{ImportJob, ImportOptions};
@@ -6276,7 +6276,9 @@ fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
         s.import_defaults.other_preset = Some(other.into());
         let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
         let path = src.join("one.png").to_string_lossy().into_owned();
-        job.prepare(&[path], &std::sync::atomic::AtomicBool::new(false)).auto_reads_with_pixels()
+        let prepared = job.prepare(&[path], &std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(prepared.auto_reads_with_pixels(), [false], "no read keeps its pixels");
+        prepared.auto_reads_converting()
     };
     assert_eq!(kept_with("user.1.negative", "user.0.auto-foreign"), [false], "the raw default's negative is not this file's");
     assert_eq!(kept_with("user.0.auto-foreign", "user.1.negative"), [true], "this file's default converts a negative");
@@ -6543,5 +6545,35 @@ fn a_measurement_made_for_other_settings_is_not_stored() {
     assert!(p.develop.negative.enabled && p.develop.negative.measured.is_none());
     assert_eq!(report.not_measured.len(), 1, "{:?}", report.not_measured);
     assert_eq!(report.imported, [p.id.0]);
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// A file whose settings convert a negative holds no thumbnail between the prepare and the commit: its Auto white
+/// balance is worked out on the worker, on the positive its measurement gives.
+#[test]
+fn a_converting_import_keeps_no_pixels_for_its_auto_white_balance() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("negative-import-auto-pixels");
+    let names = ["a.png", "b.png", "c.png"];
+    for (i, n) in names.iter().enumerate() {
+        write_scan_png(&src.join(n), 40 + 7 * i as u8, 200, 140 + 10 * i);
+    }
+    let mut s = Session::new().with_fs();
+    let preset =
+        converting_preset("user.2.auto-convert", json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}, "crop": null}));
+    let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset), ..Default::default() }).unwrap();
+    let paths: Vec<String> = names.iter().map(|n| src.join(n).to_string_lossy().into_owned()).collect();
+    let prepared = job.prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+    assert_eq!(prepared.auto_reads_with_pixels(), [false; 3], "no file holds a thumbnail while the others are prepared");
+    assert_eq!(prepared.auto_reads_converting(), [true; 3]);
+    commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    for n in names {
+        let p = photo_named(&s, n);
+        assert!(p.develop.negative.measured.is_some(), "{n} is measured");
+        let thumb = s.source_now(p.id, crate::media::SourceLevel::Thumb).unwrap();
+        let mut d = (*p.develop).clone();
+        crate::work_out_auto_wb(&thumb, &s.source_info(p.id), &mut d);
+        assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (d.wb.temp, d.wb.tint), "{n}: the Auto of its measured positive");
+    }
     let _ = std::fs::remove_dir_all(src);
 }
