@@ -90,7 +90,7 @@ pub struct CommandInfo {
     pub label: &'static str,
     pub menu: Vec<&'static str>,
     pub shortcut: Option<&'static str>,
-    pub params: &'static str,
+    pub params: std::borrow::Cow<'static, str>,
     pub enabled: bool,
     /// See [`CommandSpec::read_only`].
     pub read_only: bool,
@@ -101,12 +101,18 @@ pub struct CommandInfo {
 impl CommandSpec {
     pub fn info(&self, s: &Session) -> CommandInfo {
         let e = (self.enabled)(s);
+        // `Session::dispatch` checks an `interaction` serial on every command but the one that begins an interaction
+        let params = if self.id == "develop.beginInteraction" || self.params.contains("interaction?") {
+            std::borrow::Cow::Borrowed(self.params)
+        } else {
+            std::borrow::Cow::Owned(format!("{} (also `interaction?: number`, the serial develop.beginInteraction returned)", self.params))
+        };
         CommandInfo {
             id: self.id,
             label: self.label,
             menu: self.menu.to_vec(),
             shortcut: self.shortcut,
-            params: self.params,
+            params,
             enabled: e.is_ok(),
             read_only: self.read_only,
             disabled_reason: e.err(),
@@ -126,10 +132,11 @@ pub fn has_selection(s: &Session) -> std::result::Result<(), String> {
     if s.selection.ids.is_empty() && s.selection.active.is_none() { Err("no photos selected".into()) } else { Ok(()) }
 }
 /// Albums hold library photos: a selection of only browsed (Local) photos has nothing an album
-/// can take (issue #684; Add to My Photos first).
+/// can take (issue #684; Add to My Photos first). A collapsed stack counts with all its photos, as
+/// the commands add it.
 pub fn has_library_selection(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
-    if s.selected().iter().any(|id| s.catalog.photo(*id).is_none_or(|p| !p.local)) { Ok(()) } else { Err(LOCAL_ONLY.into()) }
+    if s.selected_with_stacks().iter().any(|id| s.catalog.photo(*id).is_none_or(|p| !p.local)) { Ok(()) } else { Err(LOCAL_ONLY.into()) }
 }
 /// Why an album command refused a Local-only selection.
 pub const LOCAL_ONLY: &str = "only Local photos: albums hold library photos (Add to My Photos first)";

@@ -73,6 +73,10 @@ pub enum Dialog {
         parent: Option<u64>,
         #[serde(default = "yes")]
         include_selected: bool,
+        /// Photos the new album takes instead of the selection (a map pin's, from Create Album…).
+        /// `None` when the dialog was not given a list, so the selection decides; `Some([])` is an empty album.
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
     },
     RenameAlbum {
         id: u64,
@@ -429,6 +433,10 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCounts {
+    #[serde(default)]
+    pub mode: lightcraft_engine::sync::SyncMode,
+    #[serde(default)]
+    pub sidecars: usize,
     /// The folder isn't there (moved, renamed, or on a disk that isn't connected).
     #[serde(default)]
     pub offline: bool,

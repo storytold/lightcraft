@@ -108,21 +108,17 @@ pub(super) fn strs(p: &Value, key: &str) -> Vec<String> {
     p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
-/// The selection as album commands take it by default: a collapsed stack shows as one photo, but the
-/// stack is what was picked, so it comes whole (issue #4977). Ids named outright stay as they are.
-pub(super) fn selection_with_stacks(s: &Session) -> Vec<PhotoId> {
-    s.catalog.with_collapsed_stacks(&s.selected())
-}
-
 /// The targets an album can hold and how many were browsed (Local) photos, which album views
 /// never show (issue #684): those are skipped, and reported, instead of becoming invisible members.
 /// An id the catalog doesn't have (named outright, or kept selected after an undo took its photo
 /// away) is dropped before anything changes, and isn't counted: `skipped` stays the Local count
-/// the toasts name.
+/// the toasts name. A photo named twice is taken once, at its first place.
 pub(super) fn album_targets(s: &Session, targets: Vec<PhotoId>) -> (Vec<PhotoId>, usize) {
     let mut skipped = 0;
+    let mut seen = std::collections::HashSet::new();
     let kept: Vec<PhotoId> = targets
         .into_iter()
+        .filter(|id| seen.insert(*id))
         .filter(|id| match s.catalog.photo(*id) {
             None => false,
             Some(p) if p.local => {
