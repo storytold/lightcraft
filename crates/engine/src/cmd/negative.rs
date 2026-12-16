@@ -78,7 +78,7 @@ impl Reading {
     fn automatic(s: &Session, id: PhotoId, image: std::sync::Arc<lightcraft_raster::Rgb32f>, d: &DevelopSettings, c: &str) -> Result<Self> {
         let frame = NegativeFrame::from(d);
         // A pasted conversion can be on without ever having tried this scan.
-        if d.negative.measured.is_some() || (d.negative.enabled && s.media.unmeasurable(id, frame)) {
+        if d.negative.measured.is_some() || (lightcraft_pipeline::negative::enabled(d) && s.media.unmeasurable(id, frame)) {
             return Ok(Self::Keep);
         }
         Ok(match try_measure_scan(&image, d, DEFAULT_BORDER, d.negative.measure_neutral, c)? {

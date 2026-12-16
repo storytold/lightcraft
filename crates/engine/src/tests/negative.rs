@@ -1635,6 +1635,19 @@ fn a_flat_frame_reports_the_missing_measurement_once_across_edits_and_picks() {
 }
 
 #[test]
+fn enabling_a_hidden_negative_retries_a_failed_measurement_once() {
+    let mut s = flat_frame();
+    s.execute("develop.negative", &json!({})).unwrap();
+    for (command, params) in [("develop.negative", json!({})), ("develop.negativePick", json!({"x": 0.4, "y": 0.3}))] {
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": false})).unwrap();
+        let retry = s.execute(command, &params).unwrap();
+        assert!(retry["notMeasured"].is_string(), "{command} re-enables the conversion: {retry}");
+        let again = s.execute(command, &params).unwrap();
+        assert!(again.get("notMeasured").is_none(), "{command} left the conversion on: {again}");
+    }
+}
+
+#[test]
 fn a_flat_pick_does_not_prevent_measuring_a_different_crop_or_source() {
     use crate::media::SourceLevel;
     let mut s = flat_frame();
