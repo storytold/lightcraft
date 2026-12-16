@@ -7,6 +7,10 @@
   now share one heading instead of each getting their own, such as "September 2026" or "September 2026, 1–18". Days
   with more photos keep their own heading, and choosing Day, Month or Year yourself works as before.
 
+### `library.groups` matches the grid in every source
+- In Recently Added the command now returns import-date headings, as the grid shows, and in Recently Deleted it
+  returns none (issue #5926).
+
 ### Highlights adapts to each photo's tonal range (process 18)
 - Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
   recovers more and reaches further into the upper midtones, and on a flat photo it acts more gently. A zoomed-in
