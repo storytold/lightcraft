@@ -633,7 +633,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v18_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v19_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -645,7 +645,7 @@ fn upgrades_from_v15_through_v18_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in [15, 16, 17, 18] {
+    for version in [15, 16, 17, 18, 19] {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -908,9 +908,10 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v19: `RegionKind::IgnoredFace`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
+    /// v20: `RegionKind::IgnoredFace`; v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`.
+    /// v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 19;
+    const NEWEST_FIELDS: u32 = 20;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -958,6 +959,35 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+#[test]
+fn measurement_border_survives_upgrade_and_compaction() {
+    for version in [18, 19] {
+        let (mut catalog, _, _) = legacy_parts();
+        let id = catalog.photos().next().unwrap().id;
+        let files = MemStore::new();
+        let mut settings = (*catalog.photo(id).unwrap().develop).clone();
+        settings.negative.measure_border = 0.2;
+        let set = Op::SetDevelop { id, settings: Arc::new(settings), label: "Border".into(), edited: None };
+        if version == 19 {
+            // Main's format 19 already stores the border in snapshots.
+            catalog.apply(set).unwrap();
+        } else {
+            // Keep coverage of a format-18 library whose log already carries the border.
+            files.set(LOG, format!("{}\n", encode_record(3, &set)).into_bytes());
+        }
+        files.set(SNAPSHOT, snap_at(version, &catalog, ""));
+
+        let (mut journal, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(report.upgraded_from, Some(version));
+        assert_eq!(reopened.photo(id).unwrap().develop.negative.measure_border, 0.2);
+        assert_eq!(snapshot_version(&files), u64::from(VERSION));
+        journal.snapshot(&reopened).unwrap();
+        drop(journal);
+        let (_, again, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(again.photo(id).unwrap().develop.negative.measure_border, 0.2);
+    }
 }
 
 #[test]
@@ -1029,32 +1059,35 @@ fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
 
 #[test]
 fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved() {
-    let (base, log, _) = legacy_parts();
-    let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(18, &base, ""));
-    files.set(LOG, log.into_bytes());
-    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
-    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
-    assert!(report.upgraded_from.is_none());
-    let photo = catalog.photos().next().unwrap();
-    let mut meta = photo.meta.clone();
-    meta.regions.push(lightcraft_meta::Region {
-        rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.4, y1: 0.6 },
-        kind: lightcraft_meta::RegionKind::IgnoredFace,
-        name: None,
-        description: None,
-    });
-    let batch = Op::Batch { ops: vec![Op::SetMeta { id: photo.id, meta: Box::new(meta) }] };
-    let before = files.get(LOG);
-    assert!(journal.needs_snapshot_for(std::slice::from_ref(&batch)));
-    assert!(journal.append(std::slice::from_ref(&batch)).is_err());
-    assert_eq!(files.get(LOG), before);
-    assert!(journal.append(&[Op::SetRating { id: photo.id, rating: 5 }]).is_ok());
-    drop(journal);
+    for version in [18, 19] {
+        let (base, log, _) = legacy_parts();
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        files.set(LOG, log.into_bytes());
+        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+        assert!(report.upgraded_from.is_none());
+        let photo = catalog.photos().next().unwrap();
+        let mut meta = photo.meta.clone();
+        meta.regions.push(lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.4, y1: 0.6 },
+            kind: lightcraft_meta::RegionKind::IgnoredFace,
+            name: None,
+            description: None,
+        });
+        let batch = Op::Batch { ops: vec![Op::SetMeta { id: photo.id, meta: Box::new(meta) }] };
+        let before = files.get(LOG);
+        assert!(journal.needs_snapshot_for(std::slice::from_ref(&batch)));
+        assert!(journal.append(std::slice::from_ref(&batch)).is_err());
+        assert_eq!(files.get(LOG), before);
+        assert!(journal.append(&[Op::SetRating { id: photo.id, rating: 5 }]).is_ok());
+        assert!(journal.append(&[Op::SetSourceWb { id: photo.id, wb: Some((5400.0, 5.0)), relative: Some(false) }]).is_ok());
+        drop(journal);
 
-    let (mut journal, _, report) = Journal::open(Box::new(files)).unwrap();
-    assert_eq!(report.upgraded_from, Some(18));
-    assert!(journal.append(&[batch]).is_ok());
+        let (mut journal, _, report) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(report.upgraded_from, Some(version));
+        assert!(journal.append(&[batch]).is_ok());
+    }
 }
 
 // ---- an upgrade keeps what it replaces
@@ -1664,5 +1697,21 @@ fn a_library_before_chosen_lens_profiles_is_upgraded() {
         drop(j);
         let (_, c, _) = Journal::open(Box::new(m)).unwrap();
         assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
+    }
+}
+
+/// Given a library left at an older format because its upgrade could not be written, when a source fact is appended, then
+/// it is refused below format 18 (an older build would drop it) and accepted from 18 onward.
+#[test]
+fn source_facts_are_refused_only_below_format_18() {
+    for (version, accepted) in [(17, false), (18, true), (19, true)] {
+        let (catalog, _, _) = legacy_parts();
+        let id = catalog.photos().next().unwrap().id;
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &catalog, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+        let fact = Op::SetSourceWb { id, wb: None, relative: None };
+        assert_eq!(journal.append(&[fact]).is_ok(), accepted, "left at format {version}");
     }
 }

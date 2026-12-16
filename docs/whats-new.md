@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Quieter date headings in the photo grid
+- With Group by Date set to Automatic, days with only one or two photos that sit next to each other in the same month
+  now share one heading instead of each getting their own, such as "September 2026" or "September 2026, 1–18". Days
+  with more photos keep their own heading, and choosing Day, Month or Year yourself works as before.
+
 ### Highlights adapts to each photo's tonal range (process 18)
 - Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
   recovers more and reaches further into the upper midtones, and on a flat photo it acts more gently. A zoomed-in
@@ -587,7 +592,7 @@
   selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
   across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
   restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 19, retaining source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts;
+  Existing libraries upgrade to catalog format 20, retaining negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts;
   older builds cannot open an upgraded library.
 
 ## 2026-11-02
