@@ -410,9 +410,9 @@ struct PrefsFile {
     /// `PrepState::prepared`). Read leniently, like `prep`.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_prepared")]
     prepared_previews: Vec<crate::prep::Prepared>,
-    /// Extra space for built views larger than a standard preview, in bytes.
+    /// Runs of photo ids whose cached views need more than the standard allowance.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
-    retained_preview_extra: Option<u64>,
+    retained_preview_edges: Option<crate::prep::ViewEdges>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -1080,7 +1080,9 @@ impl Session {
         self.cache_mb = prefs.cache_mb;
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
         self.prep.prepared = prefs.prepared_previews;
-        self.prep.retained_extra = prefs.retained_preview_extra.unwrap_or_default();
+        let views = prefs.retained_preview_edges.unwrap_or_default();
+        self.prep.retained_extra = views.extra();
+        self.prep.view_edges = std::sync::Arc::new(std::sync::Mutex::new(views));
         self.prep.largest_loupe = 0;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
@@ -1454,6 +1456,13 @@ impl Session {
         ops.or(held.map(|(_, why)| why)).or(presets).or(prefs).or(locations).map(|why| (n, why))
     }
 
+    /// Save a closing snapshot but keep the current library's work alive until
+    /// the destination catalog has loaded. A failed open leaves this one in use.
+    pub fn switch_library(&mut self, dir: impl AsRef<Path>) -> Result<&LoadReport> {
+        self.closing_snapshot()?;
+        self.open_library(dir, false)
+    }
+
     /// Flush everything and write a snapshot (on quit). Ends an open interaction first.
     ///
     /// The snapshot is written even when appending the queued ops fails: it is a fresh file
@@ -1461,6 +1470,15 @@ impl Session {
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
+        self.closing_snapshot()?;
+        if self.library.is_some() {
+            self.release_preview_budget(true);
+            self.library_identity = std::sync::Arc::new(());
+        }
+        Ok(())
+    }
+
+    fn closing_snapshot(&mut self) -> Result<()> {
         if self.library.is_none() {
             return Ok(());
         }
@@ -1512,12 +1530,7 @@ impl Session {
         // (a prefs.json that couldn't be read at open is never written: retrying can't help, so it
         // doesn't keep the library open; the quit check still reports it through `unsaved`)
         let prefs_pending = lib.prefs_error.clone().filter(|_| !lib.blocked.contains(&"prefs.json"));
-        let result = result.and_then(|()| prefs_pending.or(lib.locations_error.clone()).map_or(Ok(()), |e| Err(EngineError::NotSaved(e))));
-        if result.is_ok() {
-            self.release_preview_budget(true);
-            self.library_identity = std::sync::Arc::new(());
-        }
-        result
+        result.and_then(|()| prefs_pending.or(lib.locations_error.clone()).map_or(Ok(()), |e| Err(EngineError::NotSaved(e))))
     }
 
     /// Let go of the open library's lock (and with it the owner note, `catalog.lock.owner`) while
@@ -1666,7 +1679,8 @@ impl Session {
             cache_mb: self.cache_mb,
             prep: self.prep.library,
             prepared_previews: self.prep.prepared.clone(),
-            retained_preview_extra: (self.prep.retained_extra > 0).then_some(self.prep.retained_extra),
+            retained_preview_edges: (self.prep.retained_extra > 0)
+                .then(|| self.prep.view_edges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
@@ -1759,7 +1773,6 @@ impl Session {
     fn release_preview_budget(&mut self, leaving: bool) {
         use std::sync::atomic::Ordering;
         let before = self.prep.reservations.len();
-        let mut extra = self.prep.retained_extra;
         self.prep.reservations.retain(|b| {
             if !b.finished.load(Ordering::Acquire) {
                 if !leaving {
@@ -1767,14 +1780,14 @@ impl Session {
                 }
                 b.stop_view_writes();
             }
-            extra = b.sizes.retained(extra);
             false
         });
-        if extra != self.prep.retained_extra {
-            self.prep.retained_extra = extra;
-            self.save_preview_sizes();
-        }
         if before != self.prep.reservations.len() {
+            let extra = self.prep.view_edges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extra();
+            if extra != self.prep.retained_extra {
+                self.prep.retained_extra = extra;
+                self.save_preview_sizes();
+            }
             self.fit_disk_cache();
         }
     }

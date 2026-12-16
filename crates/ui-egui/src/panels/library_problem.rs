@@ -849,7 +849,7 @@ fn open(app: &mut LightcraftApp, path: Option<String>) {
             app.waiting_import.files.extend(files);
         }
         Err(e) => {
-            // a failed switch reopens the library that was open behind the launch list
+            // A failed switch leaves the library behind the launch list open.
             let generation = app.session.library.as_ref().map(|_| app.session.library_generation());
             if let Some(path) = path.as_deref() {
                 app.recent_checks.failed(path);

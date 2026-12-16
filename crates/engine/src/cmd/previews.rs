@@ -4,7 +4,7 @@
 //! the activity stack, issue #345), or inline with `wait` (CLI, MCP, tests).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -25,36 +25,26 @@ pub(crate) struct BuildSizes {
     minimum: Option<usize>,
     smaller: AtomicBool,
     pub(crate) planned: u64,
-    kept: AtomicU64,
-    growth: AtomicU64,
+    views: Option<Arc<std::sync::Mutex<crate::prep::ViewEdges>>>,
     /// Retiring a library waits for the view write and its accounting together.
     /// Other lanes can still publish in parallel, and rendering holds no lock.
     retired: std::sync::RwLock<bool>,
 }
 
 impl BuildSizes {
-    /// `replaced` is absent for a cache hit, zero for a new file, or the long
-    /// edge of the view this write replaced.
-    fn record(&self, edge: usize, requested: usize, replaced: Option<usize>) {
+    fn record(&self, photo: lightcraft_catalog::PhotoId, edge: usize, requested: usize) {
         if self.minimum.is_some() && (edge as f64) < requested as f64 * 0.99 {
             self.smaller.store(true, Ordering::Relaxed);
         }
-        let extra = crate::media::preview_extra_bytes(edge);
-        self.kept.fetch_add(extra, Ordering::Relaxed);
-        if let Some(old) = replaced {
-            self.growth.fetch_add(extra.saturating_sub(crate::media::preview_extra_bytes(old)), Ordering::Relaxed);
+        if edge > STANDARD_EDGE
+            && let Some(views) = &self.views
+        {
+            views.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(photo.0, edge);
         }
     }
 
     pub(crate) fn prepared_edge(&self, step: usize) -> usize {
         if self.smaller.load(Ordering::Relaxed) { self.minimum.unwrap_or(step) } else { step }
-    }
-
-    pub(crate) fn retained(&self, previous: u64) -> u64 {
-        // Add only the growth, so an overlapping selection or a forced rewrite
-        // doesn't count twice. Even an all-hit selection can predate any saved
-        // hint. Keep its actual views, never the size the caller requested.
-        previous.saturating_add(self.growth.load(Ordering::Relaxed)).max(self.kept.load(Ordering::Relaxed))
     }
 }
 
@@ -188,15 +178,15 @@ fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
             else {
                 return false;
             };
-            view = Some((edge, requested));
+            view = Some((j.photo, edge, requested));
         } else if !j.cache_reads().any(|(cache, key)| cache.stored_dims(key).is_some()) {
             return false;
         }
     }
     // Count the view only after confirming the thumbnail too. Otherwise the photo
     // is rendered again and the write below accounts for it.
-    if let (Some(sizes), Some((edge, requested))) = (sizes, view) {
-        sizes.record(edge, requested, None);
+    if let (Some(sizes), Some((photo, edge, requested))) = (sizes, view) {
+        sizes.record(photo, edge, requested);
     }
     !jobs.is_empty()
 }
@@ -384,7 +374,7 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         // queue the write, and would serve a smaller cached view.)
         // A preview that isn't kept fails the photo: it is not built (a full or unwritable cache folder, or the
         // cache discarded while the photo rendered).
-        let keep = j.view_cache.take().map(|v| (v, j.cache_generation, j.request.max_w.max(j.request.max_h)));
+        let keep = j.view_cache.take().map(|v| (v, j.cache_generation, j.photo, j.request.max_w.max(j.request.max_h)));
         // forced: the thumbnail job's cache is only written to, after the render (a job reads its cache first;
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
@@ -402,12 +392,7 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
-        if let (Some(((cache, key), generation, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
-            let old = if requested > STANDARD_EDGE && build.is_some_and(|b| b.sizes.planned > 0) {
-                cache.stored_dims(key).map_or(0, |(w, h)| w.max(h))
-            } else {
-                0
-            };
+        if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
             // Hold the read guard across both put_at and record. A switch
             // must see the write in the old library's budget or prevent it.
             let retired = build.map(|b| b.sizes.retired.read().unwrap_or_else(std::sync::PoisonError::into_inner));
@@ -416,7 +401,7 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             }
             if cache.put_at(generation, key, Arc::new(img.image.clone())) {
                 if let Some(b) = build {
-                    b.sizes.record(img.image.width.max(img.image.height), requested, Some(old));
+                    b.sizes.record(photo, img.image.width.max(img.image.height), requested);
                 }
             } else {
                 if cache.generation() == generation {
@@ -877,7 +862,9 @@ fn launch_build(
     } else {
         0
     };
-    let sizes = BuildSizes { minimum: launch.minimum, planned, ..Default::default() };
+    // Full-size builds don't participate in the standard preview budget.
+    let views = edge.map(|_| s.prep.view_edges.clone());
+    let sizes = BuildSizes { minimum: launch.minimum, planned, views, ..Default::default() };
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut build_state = PreviewBuild { total: jobs.len(), background, order, cancel, sizes, ..Default::default() };

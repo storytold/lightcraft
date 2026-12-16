@@ -204,6 +204,48 @@ pub const STEPS_BEFORE_BUILD: usize = 3;
 /// How long a view whose build couldn't start waits before trying again.
 pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Largest stored view for each photo. Consecutive ids with the same edge
+/// need just one entry, so building a whole library need not put an entry
+/// per photo in its preferences. An edge of zero ends a run.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct ViewEdges(std::collections::BTreeMap<u64, u16>);
+
+impl ViewEdges {
+    pub(crate) fn keep(&mut self, id: u64, edge: usize) {
+        let edge = edge.min(8192) as u16;
+        let old = self.0.range(..=id).next_back().map_or(0, |(_, &e)| e);
+        if edge <= old || usize::from(edge) <= crate::cmd::previews::STANDARD_EDGE {
+            return;
+        }
+        // Split at this photo only. Join it to an equal neighbour on either side.
+        if let Some(after) = id.checked_add(1) {
+            if self.0.get(&after) == Some(&edge) {
+                self.0.remove(&after);
+            } else {
+                self.0.entry(after).or_insert(old);
+            }
+        }
+        if self.0.range(..id).next_back().is_some_and(|(_, &e)| e == edge) {
+            self.0.remove(&id);
+        } else {
+            self.0.insert(id, edge);
+        }
+    }
+
+    /// Count runs without expanding any range read from the preferences.
+    pub(crate) fn extra(&self) -> u64 {
+        let mut last = u64::MAX;
+        let mut bytes = 0u64;
+        for (&first, &edge) in self.0.iter().rev() {
+            let count = (last - first).saturating_add(1);
+            bytes = bytes.saturating_add(count.saturating_mul(crate::media::preview_extra_bytes(usize::from(edge))));
+            last = first.saturating_sub(1);
+        }
+        bytes
+    }
+}
+
 /// The background preparation's state in a session.
 #[derive(Default)]
 pub struct PrepState {
@@ -246,7 +288,9 @@ pub struct PrepState {
     /// most [`MAX_PREPARED`]; kept in the library's `prefs.json`, so opening the library again
     /// doesn't go over its photos.
     pub prepared: Vec<Prepared>,
-    /// Extra bytes for the large previews a build left on disk, including menu or CLI selections.
+    /// Builds of the same library can overlap. They share the high-water mark per photo.
+    pub(crate) view_edges: Arc<std::sync::Mutex<ViewEdges>>,
+    /// Cached total so asking for the budget every frame doesn't scan the ranges.
     pub(crate) retained_extra: u64,
     /// Keep a replaced background build here until its last lane has stopped writing.
     pub(crate) reservations: Vec<Arc<PreviewBuild>>,
@@ -548,7 +592,10 @@ impl Session {
         self.prep.pending = None;
         self.prep.reservations.clear();
         self.prep.largest_loupe = self.loupe_edge;
-        let changed = std::mem::take(&mut self.prep.retained_extra) > 0 || !self.prep.prepared.is_empty();
+        // A late worker still holds the old map and can't repopulate this one.
+        let previous = std::mem::take(&mut self.prep.view_edges);
+        self.prep.retained_extra = 0;
+        let changed = !previous.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_empty() || !self.prep.prepared.is_empty();
         self.prep.prepared.clear();
         self.fit_disk_cache();
         if changed {
@@ -918,6 +965,24 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrading_the_middle_of_a_run_only_charges_that_photo() {
+        let mut views = ViewEdges::default();
+        let extra = crate::media::preview_extra_bytes;
+        // A late worker fills a hole. Another build later overlaps that range.
+        for id in [42, 44, 43, u64::MAX] {
+            views.keep(id, 3072);
+        }
+        assert_eq!(views.extra(), 4 * extra(3072));
+        views.keep(43, 4096);
+        views.keep(43, 3072);
+        assert_eq!(views.extra(), 3 * extra(3072) + extra(4096));
+        for id in [44, 42, 43] {
+            views.keep(id, 4096);
+        }
+        assert_eq!(views.extra(), extra(3072) + 3 * extra(4096));
+    }
 
     #[test]
     fn a_patch_changes_only_what_it_names_and_is_kept_in_range() {

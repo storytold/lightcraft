@@ -364,6 +364,35 @@ fn an_all_hit_build_recovers_the_allowance_for_previews_without_a_saved_hint() {
 }
 
 #[test]
+fn disjoint_cache_hits_add_space_only_for_new_photos_even_across_restarts() {
+    let (mut s, root, a) = large_library("diskroom-overlap");
+    let b = import_wide(&mut s, &root, 121);
+    let c = import_wide(&mut s, &root, 122);
+    for id in [a, b, c] {
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
+        assert!(crate::cmd::previews::run_photo(jobs));
+    }
+    drop(s);
+    let hit = |s: &mut Session, ids: &[PhotoId]| {
+        let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": ids, "wait": true})).unwrap();
+        assert_eq!(r["skipped"], ids.len());
+        s.cache_bytes()
+    };
+    let mut s = reopen(&root);
+    let one = hit(&mut s, &[a]);
+    let two = hit(&mut s, &[b]);
+    assert!(two > one);
+    assert_eq!(hit(&mut s, &[a, b]), two);
+    drop(s);
+    let mut s = reopen(&root);
+    let three = hit(&mut s, &[c, b]);
+    assert!(three > two);
+    assert_eq!(hit(&mut s, &[b, a, c]), three);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn switching_libraries_during_a_build_keeps_only_the_finished_views() {
     let (mut s, root, a) = large_library("diskroom-switch");
     let b = import_wide(&mut s, &root, 121);
@@ -382,6 +411,12 @@ fn switching_libraries_during_a_build_keeps_only_the_finished_views() {
     assert_eq!(build.done.load(Ordering::Relaxed), 1);
     assert_eq!(build.failed.load(Ordering::Relaxed), 0);
     let reserved = s.cache_bytes();
+    let damaged = root.join("damaged");
+    std::fs::create_dir(&damaged).unwrap();
+    std::fs::write(damaged.join("catalog.snap"), b"{").unwrap();
+    assert!(s.switch_library(&damaged).is_err());
+    assert!(!build.cancel.load(Ordering::Relaxed), "a failed switch leaves the build running");
+    assert_eq!(s.cache_bytes(), reserved);
     s.open_library(root.join("other"), false).unwrap();
     assert_eq!(s.cache_bytes(), crate::media::DISK_CACHE_BYTES);
     drop(held);
