@@ -95,7 +95,10 @@ pub(crate) fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: boo
             return None;
         }
     };
-    if !in_memory && let Err(e) = std::fs::remove_file(m) {
+    if !in_memory
+        && let Err(e) = std::fs::remove_file(m)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
         log::warn!("could not remove {}: {e}", m.display());
     }
     Some(format!(
