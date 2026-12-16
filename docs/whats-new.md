@@ -2,13 +2,33 @@
 
 ## Unreleased
 
+### Preset groups of your own
+- ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
+- A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
+- Add to Favorites on any group's header, built-in ones included, stars it and lists it above the other groups.
+
+### Exposure no longer burns out JPEGs (process 22)
+- Raising Exposure on a JPEG, PNG or TIFF used to turn every tone it lifted past white flat white, so a small
+  move could ruin the highlights. It now brightens the shadows and midtones by the full amount and eases the
+  highlights towards white, keeping their detail. Raws and darkening are unchanged. This is rendering process 22:
+  photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
+
+### Quieter date headings in the photo grid
+- With Group by Date set to Automatic, days with only one or two photos that sit next to each other in the same month
+  now share one heading instead of each getting their own, such as "September 2026" or "September 2026, 1–18". Days
+  with more photos keep their own heading, and choosing Day, Month or Year yourself works as before.
+
+### `library.groups` follows the grid in Recently Added and Recently Deleted
+- In Recently Added the command now returns import-date headings, as the grid shows, and in Recently Deleted it
+  returns none (issue #5926).
+
 ### Canon RF 24–240mm lens profile corrections at 24 mm
 - A raw taken at 24 mm with the Canon RF24-240mm F4-6.3 IS USM could show "No lens profile found" even with the
   matching lens database installed, because the distortion and the shading did not fit the correction's error limits
   at f/4 and f/8. The distortion fit now tries a second fit weighted toward the largest errors (the same fit for all
   three colour planes), and strong shading that a gain curve cannot follow is kept as the measured attenuation
   instead. Photos whose lookup found nothing are read again once their original is available (part of #329).
-- The catalog format is now version 19 (strong lens shading stored as attenuation). Once this version has opened a
+- The catalog format is now version 20 (strong lens shading stored as attenuation). Once this version has opened a
   library, older versions refuse it, as with every format change.
 
 ### Highlights adapts to each photo's tonal range (process 18)
@@ -47,6 +67,9 @@
 - Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
   to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
+- Convert Negative acts on the selection: every selected frame that is not yet converted, shown and measured is converted and measured on its own scan, in one undo step, and the app says how many frames could not be measured. A frame already converted, shown and measured is left as it is.
+- Copy Settings, Sync and Create Preset list **Negative Measurement** apart from **Convert Negative**, both ticked by default. Pasting the conversion alone keeps each frame's own measurement and measures a frame that has none.
+- **Measure Selection as a Roll** measures the selected frames together and gives every frame that gave pixels that one measurement (`develop.negativeRoll`).
 
 ### Close or group panels from their tool icons
 - Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
