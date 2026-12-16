@@ -50,3 +50,18 @@ fn sync_says_how_many_photos_kept_their_own_profile() {
     assert!(app.ui.toast.as_ref().is_none_or(|t| t.0 != toast), "{:?}", app.ui.toast);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Read Metadata from File whose result says both that a photo kept its own profile and that another photo couldn't
+/// be read (a mixed result) shows one error toast with both: the failure's toast doesn't replace the profile notice.
+/// Before, the failure alone was shown.
+#[test]
+fn a_mixed_metadata_read_says_the_kept_profile_and_the_failure() {
+    let both = json!({"keptOwnProfile": 1, "failed": [{"id": 7, "error": "no readable sidecar"}]});
+    let toast = crate::app::metadata_read_toast(&both).unwrap();
+    let kept = crate::app::kept_own_profile_text(1).unwrap();
+    assert!(toast.contains(&kept) && toast.contains("no readable sidecar"), "{toast}");
+    let failed = json!({"failed": [{"id": 7, "error": "no readable sidecar"}]});
+    let toast = crate::app::metadata_read_toast(&failed).unwrap();
+    assert!(!toast.contains(&kept) && toast.contains("no readable sidecar"), "{toast}");
+    assert_eq!(crate::app::metadata_read_toast(&json!({"keptOwnProfile": 1})), None, "no failure: the profile notice alone");
+}
