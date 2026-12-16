@@ -987,6 +987,14 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         up_down_key(app, ctx, f);
         return;
     }
+    // Keep the panel's explanation if a photo has too few lines for the requested correction.
+    if f == "geometry.upright" || f.starts_with("geometry.upright.") {
+        match app.run(f, json!({})) {
+            Ok(result) => crate::panels::right::upright_note(app, ctx, Some(&result)),
+            Err(e) => app.toast(ctx, e),
+        }
+        return;
+    }
     // an export that can't start (e.g. no folder) says why instead of doing nothing
     if let Err(e) = app.run(f, json!({}))
         && says_refusal(f)

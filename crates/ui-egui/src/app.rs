@@ -328,6 +328,13 @@ impl LightcraftApp {
         self.selection_changes();
         let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
+        if self.ui.tool == "guidedUpright"
+            && (id == "geometry.upright" || id.starts_with("geometry.upright."))
+            && r.as_ref().is_ok_and(|v| v["mode"] != "guided")
+        {
+            self.ui.tool.clear();
+        }
         // a gradient picked to draw a component goes into the mask selected when it was picked: selecting another
         // mask (or another photo) puts it down, so the drag can't add it to a mask nobody chose it for
         if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {
