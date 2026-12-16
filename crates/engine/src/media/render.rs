@@ -57,9 +57,10 @@ pub struct RenderJob {
     /// makes the cloud client download it ([`crate::Session::thumb_job`]). It is asked on the worker, and only
     /// when no picture is kept, so the grid's thread never looks at a file.
     pub cache_only: Option<CacheOnly>,
-    /// The source edge asked for explicitly (the user's Preview size), in pixels: a cached view
-    /// serves the job only when its long edge reaches it, not merely because it covers the
-    /// display fit ([`Self::with_source_edge`]).
+    /// Gates reuse of a cached view through the display fit: when set, a view that only covers
+    /// [`Self::display_fit`] serves the job if its long edge also reaches this many pixels (within
+    /// [`VIEW_REUSE_SLACK`]). It doesn't change [`Self::request`] or the size rendered
+    /// ([`Self::with_source_edge`]).
     pub source_edge: Option<usize>,
 }
 
@@ -183,8 +184,8 @@ impl RenderJob {
         self
     }
 
-    /// Ask for a render whose long edge is `edge` pixels explicitly (see [`Self::source_edge`]): a
-    /// cached view smaller than that is not used through the display fit.
+    /// Don't let a cached view whose long edge is below `edge` pixels serve this job through the
+    /// display fit (see [`Self::source_edge`]). The request and its size are left as they are.
     pub fn with_source_edge(mut self, edge: usize) -> Self {
         self.source_edge = Some(edge);
         self

@@ -955,15 +955,12 @@ fn whole_frame_edge(app: &LightcraftApp, interacting: bool, plan: &crate::region
         plan.main_edge
     } else {
         // The floor is the preview source level, or the user's explicit Preview size when one is
-        // set: a size below the preview level caps it, a size above it raises it. When an explicit
-        // Preview size is set it also caps the whole-frame render at that size, so a view larger
-        // than the Preview size (a canvas bigger than the Preview size, for example) is not
-        // rendered above it.
+        // set: a size below the preview level lowers it, a size above it raises it. (The plan's
+        // own edge is already within the Preview size.)
         let explicit = app.ui.settings.preview_limit;
-        let limit = if explicit == 0 { usize::MAX } else { explicit as usize };
         let preview_edge = if explicit == 0 { lightcraft_engine::SourceLevel::Preview.max_edge() } else { explicit as usize };
         let floor = preview_edge.min(native_long);
-        plan.main_edge.max(floor).min(texture_side.max(crate::state::MIN_TEXTURE_SIDE)).min(limit)
+        plan.main_edge.max(floor).min(texture_side.max(crate::state::MIN_TEXTURE_SIDE))
     }
 }
 
@@ -1150,35 +1147,6 @@ fn camera_jpeg_shown(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, sho
     !drawn.any && !matched && (shown == "embedded" || (shown == "thumb" && app.session.embedded_thumb_is_final(photo)))
 }
 
-/// Rejects a cached view that does not cover the job's requested edge: the display-fit
-/// shortcut must not let a small cached image satisfy a large request.
-/// Uses the engine's 1% reuse tolerance so a cached edge slightly below the request
-/// is still accepted, avoiding an unnecessary render.
-///
-/// Rejection drops `view_cache` entirely: the undersized view no longer satisfies the
-/// request, and the replacement render is not written back to it either, so the photo is
-/// rendered from the source on each return until a view that covers the request is built.
-fn reject_undersized_cached_view(job: &mut lightcraft_engine::media::RenderJob) {
-    // Read the cached view's dimensions directly from the cache handle instead of calling
-    // `cached_view()`: that would run `fit_cached` (a Lanczos shrink of the pixels) merely
-    // to inspect width and height, and the resized pixels are then thrown away. `dims` reads
-    // the size from memory or the file header, so no JPEG is decoded on the UI thread.
-    let Some((cache, key)) = job.view_cache.as_ref() else { return };
-    let Some((cached_w, cached_h)) = cache.dims(*key) else { return };
-    let cached_long = cached_w.max(cached_h);
-    let requested_long = job.request.max_w.max(job.request.max_h);
-    // Apply the same 1% tolerance that `fit_cached` uses for reuse decisions.
-    // This avoids rejecting a cached view that the engine would accept.
-    if cached_long < requested_long && (requested_long as f32 / cached_long as f32 - 1.0) > 0.01 {
-        // The undersized view only satisfies the request via the display-fit shortcut
-        // (an image larger than the size it is drawn at). Drop `view_cache` so
-        // `cached_view()` reads `None` and the replacement render is not written back
-        // to it; `display_fit` is kept so the worker downsamples the replacement render
-        // to the drawn size.
-        job.view_cache = None;
-    }
-}
-
 /// The loupe's render job for a request at `fit_px` (the size it is drawn at), with the cached view
 /// rules applied: a draft during a drag, or the render at rest.
 fn loupe_request_job(
@@ -1189,8 +1157,8 @@ fn loupe_request_job(
 ) -> lightcraft_engine::media::RenderJob {
     // editing: the photo is rendered from its source, which stays decoded for the first slider
     // draft (a cached view render would show at once but leave the source unread until then)
-    // an explicit Preview size keeps the view cache at rest: a warmed view that covers the
-    // requested edge is reused, and an undersized one is rejected below
+    // an explicit Preview size keeps the view cache at rest: a warmed view that reaches the
+    // requested edge is reused, and after an undersized one the render is kept in its place
     if prep_mode(app) == lightcraft_engine::prep::Mode::Develop {
         job.view_cache = None;
     }
@@ -1199,16 +1167,15 @@ fn loupe_request_job(
     // the worker, so the window draws it texel for texel instead of shrinking it with 2-tap
     // sampling (the render is up to a 64 px step larger, or the preview level)
     let mut job = if interacting { job } else { job.with_display_fit(fit_px[0], fit_px[1]) };
-    // Only reject undersized cached views when an explicit preview limit is set.
-    // In Automatic mode (preview_limit == 0), the display-fit shortcut should still
-    // allow a smaller cached view to satisfy the request, as the engine's fit_cached
-    // will upscale it with the 1% tolerance.
+    // Only with an explicit Preview size. In Automatic mode (preview_limit == 0) a smaller cached
+    // view that covers the drawn size still serves the request, unchanged, through the display-fit
+    // fallback in `RenderJob::cached_view` (`fit_cached` never enlarges a view).
     if !interacting && app.ui.settings.preview_limit != 0 {
-        // the explicit size is the requested source edge: a cached view must reach it, not only
-        // cover the drawn size
+        // A cached view must reach the request's long edge, not only cover the drawn size. The
+        // engine checks each kept view on the worker (the original's, then the job's own), so
+        // nothing is read here: this runs every loupe frame.
         let edge = job.request.max_w.max(job.request.max_h);
         job = job.with_source_edge(edge);
-        reject_undersized_cached_view(&mut job);
     }
     job
 }
@@ -2216,31 +2183,35 @@ mod tests {
         assert_eq!(edge, 3840, "raising the preview size raises the whole-frame render edge");
     }
 
-    /// An explicit Preview size caps the whole-frame render even when the plan asks for a larger
-    /// edge (a canvas bigger than the Preview size): the render stays at the Preview size.
+    /// An explicit Preview size caps the whole-frame render of a fit view on a canvas bigger than
+    /// the Preview size: the plan's edge is within it, and the floor doesn't raise it past it.
     #[test]
     fn explicit_preview_limit_caps_whole_frame_render_edge() {
         use super::whole_frame_edge;
-        use crate::region::LoupePlan;
+        use crate::region::{ViewSizes, plan};
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
         app.ui.settings.preview_limit = 3840;
-        let plan = LoupePlan { main_edge: 6000, window_edge: None };
+        let sizes = ViewSizes { drawn_long: 6000.0, canvas_long: 6000.0, native_long: 6000, texture_side: 16384, draft: None, windows: true };
+        let plan = plan(&app.ui.settings, sizes);
+        assert!(plan.window_edge.is_none(), "a fit view with a Preview size is a whole-frame render");
         let edge = whole_frame_edge(&app, false, &plan, 6000, 16384);
-        assert_eq!(edge, 3840, "the Preview size caps a larger plan edge");
+        assert_eq!(edge, 3840, "the Preview size caps the render on a larger canvas");
     }
 
     /// An explicit preview limit of 3840 must not be satisfied by a cached view built at 2560
     /// just because it covers the drawn Fit size: the higher-resolution render is still owed.
     #[test]
     fn explicit_preview_limit_rejects_undersized_cached_view() {
-        use super::reject_undersized_cached_view;
+        use super::loupe_request_job;
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // not the Develop panels, where the view cache is dropped anyway
+        app.ui.right = crate::state::RightPanel::None;
         app.ui.settings.preview_limit = 3840;
         let id = app.session.active().unwrap();
         app.session.execute("library.buildPreviews", &serde_json::json!({"ids": [id.0], "edge": 2560, "wait": true})).unwrap();
-        let mut job = app.session.loupe_job(id, 3840, 3840, true).unwrap().with_display_fit(256, 256);
-        assert!(job.cached_view().is_some(), "the 2560 cached view is present before the check");
-        reject_undersized_cached_view(&mut job);
+        let job = app.session.loupe_job(id, 3840, 3840, true).unwrap();
+        assert!(job.clone().with_display_fit(256, 256).cached_view().is_some(), "the 2560 cached view is present before the check");
+        let job = loupe_request_job(&app, job, false, [256, 256]);
         assert!(job.cached_view().is_none(), "a 2560 cached view must not satisfy a 3840 preview_limit request via the display fit alone");
     }
 
@@ -2286,20 +2257,32 @@ mod tests {
         assert_eq!(image.width.max(image.height), 1920, "the render is shrunk to the drawn size");
     }
 
-    /// Rejecting an undersized cached view must stop it satisfying the request while keeping the
-    /// display fit, so the replacement render is still downsampled to the drawn size instead of
-    /// shown at full resolution.
+    /// An undersized view under the job's own key is rejected, with the display fit and the
+    /// write-back kept for the replacement render; a view that is large enough under the
+    /// original's key (an offline Smart Preview) still serves the request.
     #[test]
     fn rejecting_undersized_cached_view_keeps_display_fit() {
-        use super::reject_undersized_cached_view;
+        use super::loupe_request_job;
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // not the Develop panels, where the view cache is dropped anyway
+        app.ui.right = crate::state::RightPanel::None;
         app.ui.settings.preview_limit = 3840;
         let id = app.session.active().unwrap();
-        app.session.execute("library.buildPreviews", &serde_json::json!({"ids": [id.0], "edge": 2560, "wait": true})).unwrap();
-        let mut job = app.session.loupe_job(id, 3840, 3840, true).unwrap().with_display_fit(256, 256);
-        assert!(job.cached_view().is_some(), "the 2560 cached view is present before the check");
-        assert!(job.display_fit.is_some(), "the display fit is set before the check");
-        reject_undersized_cached_view(&mut job);
-        assert!(job.display_fit.is_some(), "the display fit is kept for the replacement render");
+        let mut job = app.session.loupe_job(id, 3840, 3840, true).unwrap();
+        let (cache, own) = job.view_cache.clone().unwrap();
+        // any other key stands in for the original's
+        let (_, original) = app.session.loupe_job(id, 3840, 3840, false).unwrap().view_cache.unwrap();
+        assert_ne!(own, original);
+        job.original_keys.view = Some(original);
+        let view = |w, h| std::sync::Arc::new(lightcraft_raster::Rgba8::from_fn(w, h, |_, _| [128, 128, 128, 255]));
+        assert!(cache.put_at(job.cache_generation, own, view(2560, 1707)));
+        assert!(job.clone().with_display_fit(1920, 1920).cached_view().is_some(), "the small view covers the drawn size");
+        let rejected = loupe_request_job(&app, job.clone(), false, [1920, 1920]);
+        assert!(rejected.cached_view().is_none(), "the small view does not serve the request");
+        assert!(rejected.display_fit.is_some(), "the replacement render is still shrunk to the drawn size");
+        assert!(rejected.view_cache.as_ref().is_some_and(|(_, k)| *k == own), "the replacement render is kept under the job's own key");
+        assert!(cache.put_at(job.cache_generation, original, view(3840, 2560)));
+        let served = loupe_request_job(&app, job, false, [1920, 1920]).cached_view().expect("the original's view serves the request");
+        assert!(served.width.max(served.height) > 2560, "served from the original's view, not the small one");
     }
 }
