@@ -651,12 +651,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Measure Selection as a Roll",
                 [],
                 None,
-                "{photos?: [photo ids] (default: the selection), balance?: \"neutral\" | \"scene\" (default: the active photo's choice when it is one of the frames, else the first frame's)} → {measured: [photo ids], skipped: [{id, reason}], measurement, balance} — measures the frames together, each inside its own crop, orientation and measurement border, and stores that one measurement (and the balance) on every frame that has pixels to contribute, in one undo step (an error while a slider drag is in progress on one of them: end or cancel it first); the conversion's other settings and whether it is on stay as they are. Fails when no frame can contribute or the pooled samples have no tonal range",
+                "{photos?: [photo ids] (or `ids`, or one `id`; default: the selection), balance?: \"neutral\" | \"scene\" (default: the active photo's choice when it is one of the frames, else the first frame's)} → {measured: [photo ids], skipped: [{id, reason}], measurement, balance} — measures the frames together, each inside its own crop, orientation and measurement border, and stores that one measurement (and the balance) on every frame that has pixels to contribute, in one undo step (an error while a slider drag is in progress on one of them: end or cancel it first); the conversion's other settings and whether it is on stay as they are. Fails when no frame can contribute or the pooled samples have no tonal range",
                 has_selection,
                 |s, p| {
                     use rayon::prelude::*;
                     let c = "develop.negativeRoll";
-                    let ids = if p.get("photos").is_some_and(|v| !v.is_null()) { photos_param(s, p, c)? } else { s.selected() };
+                    // the photos the call names (`photos`, else `ids`, else `id`), else the selection
+                    let named = |k: &str| p.get(k).filter(|v| !v.is_null()).cloned();
+                    let ids = match (named("photos"), named("ids"), named("id")) {
+                        (Some(v), ..) | (None, Some(v), _) => photos_param(s, &json!({"photos": v}), c)?,
+                        (None, None, Some(v)) => photos_param(s, &json!({"photos": [v]}), c)?,
+                        _ => s.selected(),
+                    };
                     let first = *ids.first().ok_or_else(|| bad(c, "no photos selected"))?;
                     refuse_during_drag(s, &ids, c)?;
                     let own = |id| s.develop_of(id).map(|d| d.negative.measure_neutral);

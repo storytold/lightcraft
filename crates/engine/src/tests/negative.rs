@@ -1925,6 +1925,20 @@ fn a_roll_skips_a_frame_with_no_pixels_and_fails_when_none_contribute() {
     assert!(s.execute("develop.negativeRoll", &json!({"photos": [ids[2]]})).is_err());
 }
 
+/// The roll measures and writes the photos `ids` (or `id`) names, not the selection.
+#[test]
+fn a_roll_acts_on_the_photos_ids_names_and_not_on_the_selection() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0), roll_frame(-1.0), roll_frame(0.5)]);
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]], "active": ids[0]})).unwrap();
+    let r = s.execute("develop.negativeRoll", &json!({"ids": [ids[2], ids[3]]})).unwrap();
+    assert_eq!(r["measured"], json!([ids[2], ids[3]]), "{r}");
+    assert!(negative_of(&s, ids[2]).measured.is_some() && negative_of(&s, ids[3]).measured.is_some());
+    assert!(negative_of(&s, ids[0]).measured.is_none() && negative_of(&s, ids[1]).measured.is_none(), "the selection is left as it was");
+    let r = s.execute("develop.negativeRoll", &json!({"id": ids[0]})).unwrap();
+    assert_eq!(r["measured"], json!([ids[0]]), "{r}");
+    assert!(negative_of(&s, ids[1]).measured.is_none());
+}
+
 /// The positive of the roll's common gray patch in frame `id`, as its stored conversion renders it.
 fn patch_positive(s: &Session, id: u64) -> [f32; 3] {
     lightcraft_pipeline::negative::pixel_converter(&s.develop_of(crate::PhotoId(id)).unwrap())(patch())
@@ -2103,6 +2117,18 @@ fn a_preset_from_a_converted_unmeasured_photo_leaves_the_measurement_it_is_appli
     s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
     s.execute("preset.apply", &json!({"id": both})).unwrap();
     assert_eq!(measured(&s, ids[0]), own, "the measurement stays");
+}
+
+/// `develop.merge` of a measurement with no border pairs it with the default border, not the photo's own.
+#[test]
+fn merging_a_measurement_without_a_border_sets_the_border_it_was_made_with() {
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0)]);
+    s.execute("develop.negative", &json!({"photos": [ids[0]], "border": 20})).unwrap();
+    assert!(negative_of(&s, ids[0]).measure_border > lightcraft_develop::DEFAULT_MEASURE_BORDER);
+    let m = serde_json::to_value(measured(&s, ids[0])).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": m}}})).unwrap();
+    assert_eq!(negative_of(&s, ids[0]).measure_border, lightcraft_develop::DEFAULT_MEASURE_BORDER);
 }
 
 /// Updating from a photo that states neither group (conversion off, no measurement) leaves the preset's own.
