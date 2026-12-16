@@ -196,6 +196,20 @@ opt-level = 1
 [profile.dev.package.lightcraft-raw]
 opt-level = 1
 
+# Keep the merge crate and the per-pixel geometry/codec/scene crates it uses at opt-level = 1 so
+# HDR/panorama merge tests do not run several times slower.
+[profile.dev.package.lightcraft-merge]
+opt-level = 1
+
+[profile.dev.package.lightcraft-geom]
+opt-level = 1
+
+[profile.dev.package.lightcraft-codecs]
+opt-level = 1
+
+[profile.dev.package.lightcraft-scenes]
+opt-level = 1
+
 [profile.release]
 debug = "line-tables-only"
 
