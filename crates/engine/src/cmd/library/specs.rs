@@ -499,7 +499,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Date Groups",
             [],
             None,
-            "{by?: day|month|year (default: the sort's grouping; auto = day)} → [{key, label, start, count}] date headers of the grid",
+            "{by?: auto|day|month|year (default: the sort's grouping; auto = days, with neighbouring days of one or two photos folded under their month)} → [{key, label, start, count}] date headers of the grid; key is a day, a month, a year or, for a fold of part of a month, an interval like 2026-09-01/2026-09-18",
             always,
             |s, p| {
                 let by = match str_param(p, "by") {

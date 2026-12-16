@@ -1889,6 +1889,46 @@ fn grid_groups_by_capture_date() {
     h.settle(SETTLE);
 }
 
+/// With Automatic grouping, neighbouring sparse days of a month share one header (the demo
+/// library has one or two photos on each of its days): clicking it selects exactly its photos,
+/// which sit together in the grid; asking for days gives a single day's header back.
+#[test]
+fn grid_folds_sparse_days_under_one_header() {
+    use crate::state::ViewMode;
+    let t = Duration::from_secs(10);
+    for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
+        let mut h = demo([1300.0, 800.0]);
+        h.app.ui.view = view;
+        h.settle(SETTLE);
+        let vis = h.app.session.visible_cloned();
+        let first = h.app.session.execute("library.groups", &json!({})).unwrap()[0].clone();
+        let (start, count) = (first["start"].as_u64().unwrap() as usize, first["count"].as_u64().unwrap() as usize);
+        let key = first["key"].as_str().unwrap().to_string();
+        assert!(count > 2, "{view:?}: a header over several sparse days: {first}");
+        assert!(key.len() < 10, "{view:?}: more than one day: {first}");
+        let r = h.request("ui.clickWidget", json!({"id": format!("group:{key}")}), t);
+        assert_eq!(r["ok"], true, "{view:?}: {r}");
+        let mut selected: Vec<u64> = h.app.session.selection.ids.iter().map(|id| id.0).collect();
+        let mut under: Vec<u64> = vis[start..start + count].iter().map(|id| id.0).collect();
+        selected.sort_unstable();
+        under.sort_unstable();
+        assert_eq!(selected, under, "{view:?}");
+        // its photos run on in one row, not one row per day
+        let top = |h: &Headless, id: u64| h.app.widgets.iter().find(|(w, _)| *w == format!("thumb:{id}")).map(|(_, r)| r.top());
+        let (a, b) = (top(&h, vis[start].0), top(&h, vis[start + 1].0));
+        assert!(a.is_some() && a == b, "{view:?}: the first two photos share a row: {a:?} {b:?}");
+        // days: the first header is one day
+        h.request("engine.execute", json!({"command": "library.sort", "params": {"group": "day"}}), t);
+        h.settle(SETTLE);
+        let day = h.app.session.execute("library.groups", &json!({})).unwrap()[0].clone();
+        let day_key = day["key"].as_str().unwrap().to_string();
+        assert_eq!(day_key.len(), 10, "{view:?}: {day}");
+        let r = h.request("ui.clickWidget", json!({"id": format!("group:{day_key}")}), t);
+        assert_eq!(r["ok"], true, "{view:?}: {r}");
+        assert_eq!(h.app.session.selection.ids.len() as u64, day["count"].as_u64().unwrap(), "{view:?}");
+    }
+}
+
 /// Keywords: the left-panel tree filters (children included), opens levels, the rename dialog
 /// renames library-wide, and the Keywords panel adds a suggestion.
 #[test]
