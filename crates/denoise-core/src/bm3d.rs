@@ -442,9 +442,15 @@ pub fn plane_levels(y: &[Vec<f32>], t: usize, p: &Params, lambda: f32) -> Vec<(f
     // a plane is only shrunk harder when its own robust noise, relative to the reference plane's, is larger
     let sigma_ref = sigma;
     let ref_noise = y.first().map_or(0.0, |pl| plane_noise(pl, t));
+    // Noise in the stabilised planes is independent from plane to plane, so noise that raises one colour plane raises
+    // them all. Texture that cancels in the brightness plane rarely fills every colour plane: it is read from the
+    // quietest colour plane, so an irregular texture (which the estimate cannot tell from noise) in some of them is
+    // not thresholded away as noise.
+    let chroma_noise = y.iter().skip(1).map(|pl| plane_noise(pl, t)).fold(f32::INFINITY, f32::min);
     y.iter()
-        .map(|plane| {
-            let ratio = noise_ratio(ref_noise, plane_noise(plane, t));
+        .enumerate()
+        .map(|(c, _)| {
+            let ratio = if c == 0 { 1.0 } else { noise_ratio(ref_noise, chroma_noise) };
             let plane_sigma = sigma * ratio;
             // a colour-difference plane noisier than the brightness plane is shrunk a little harder than its scaled
             // level, as the brightness plane is the one the groups were matched on; one no noisier keeps its scaled level
@@ -829,6 +835,43 @@ mod tests {
             for (c, plane) in out.iter().enumerate().skip(1).take(2) {
                 let kept = plane.iter().enumerate().map(|(i, v)| v * sign(i)).sum::<f32>() / (amplitude * (t * t) as f32);
                 assert!(kept > 0.85, "amplitude {amplitude}, cells of {cell}: plane {c} kept {kept} of the checker");
+            }
+        }
+    }
+
+    /// Irregular fine colour texture, with no period to read it by, is not thresholded away as noise either: texture
+    /// of random cells (single, or smoothed over 2 by 2) that cancels in the brightness plane and fills only some of
+    /// the colour planes keeps its amplitude there.
+    #[test]
+    fn irregular_fine_chroma_texture_is_not_thresholded_as_noise() {
+        let t = 128;
+        for (amplitude, smooth) in [(3.0f32, false), (3.0, true), (6.0, true)] {
+            let mut state = 0x2545_f491_4f6c_dd1du64;
+            let mut random = move || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                if (state >> 40) & 1 == 0 { 1.0f32 } else { -1.0 }
+            };
+            let cells: Vec<f32> = (0..t * t).map(|_| random()).collect();
+            let at = |x: usize, y: usize| cells.get((y % t) * t + x % t).copied().unwrap_or(0.0);
+            let texture: Vec<f32> = (0..t * t)
+                .map(|i| {
+                    let (x, y) = (i % t, i / t);
+                    let v = if smooth { (at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1)) / 4.0 } else { at(x, y) };
+                    amplitude * v
+                })
+                .collect();
+            let mut planes = noisy(t, 5.0, 23);
+            // red up and blue down: the brightness plane is unchanged and rotated planes 1 and 2 carry the texture
+            for (plane, side) in planes.iter_mut().zip([1.0f32, 0.0, 0.0, -1.0]) {
+                for (v, &x) in plane.iter_mut().zip(&texture) {
+                    *v += side * x;
+                }
+            }
+            let out = hadamard(&filter(&planes, t, &Params::default(), 0.0152));
+            let energy: f32 = texture.iter().map(|x| x * x).sum();
+            for (c, plane) in out.iter().enumerate().skip(1).take(2) {
+                let kept = plane.iter().zip(&texture).map(|(v, x)| v * x).sum::<f32>() / energy;
+                assert!(kept > 0.5, "amplitude {amplitude}, smoothed {smooth}: plane {c} kept {kept} of the texture");
             }
         }
     }
