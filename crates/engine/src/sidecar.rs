@@ -390,13 +390,14 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
             *dst = v.clone();
         }
     }
-    // the file names the film camera as its camera: the device it replaced is the photo's camera and lens
-    if let Some(camera) = sc.scan_camera.as_deref().filter(|c| !c.trim().is_empty()) {
-        m.camera = camera.to_string();
+    // the file names the film camera as its camera: the device it replaced is the photo's camera and lens, each from
+    // its own record (an empty one says the device had none, a lens maker can stand without a lens name)
+    if sc.scan_camera.is_some() || sc.scan_make.is_some() {
+        m.camera = sc.scan_camera.clone().unwrap_or_default();
         m.make = sc.scan_make.clone().unwrap_or_default();
     }
-    if let Some(lens) = sc.scan_lens.as_deref().filter(|l| !l.trim().is_empty()) {
-        m.lens = lens.to_string();
+    if sc.scan_lens.is_some() || sc.scan_lens_make.is_some() {
+        m.lens = sc.scan_lens.clone().unwrap_or_default();
         m.lens_make = sc.scan_lens_make.clone().unwrap_or_default();
     }
     if let Some(marked) = sc.copyright_marked {

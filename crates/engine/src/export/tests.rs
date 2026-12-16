@@ -2309,6 +2309,23 @@ fn film_notes_are_embedded_and_the_film_camera_replaces_the_scanner_only_when_as
     assert_eq!((back.meta.make.as_str(), back.meta.camera.as_str()), ("Epson", "Epson V600"), "camera and its make come back as they were");
     assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), ("Optik", "Scanner lens"));
     assert_eq!((back.meta.film_camera.as_str(), back.meta.film_stock.as_str()), ("Pentax K1000", "Portra 400"));
+
+    // a scanner field that was blank stays blank on re-import, and a lens maker comes back without a lens name
+    for (camera, lens_make, lens) in [("", "", ""), ("Epson V600", "Optik", "")] {
+        let mut q = p.clone();
+        q.meta.camera = camera.into();
+        q.meta.make = if camera.is_empty() { String::new() } else { "Epson".into() };
+        (q.meta.lens_make, q.meta.lens) = (lens_make.into(), lens.into());
+        let m = export_metadata(&q, &Catalog::new(), &as_exif).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &as_exif, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        let mut back = Photo::new(PhotoId(3), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+        (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+        let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+        crate::sidecar::merge_into(&mut back, &sc, "now");
+        assert_eq!((back.meta.camera.as_str(), back.meta.make.as_str()), (camera, q.meta.make.as_str()), "camera {camera:?}");
+        assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), (lens_make, lens), "lens {lens:?}");
+    }
 }
 
 /// `filmCameraAsExif` is a stored export option: off unless given, and refused when it is not a boolean.

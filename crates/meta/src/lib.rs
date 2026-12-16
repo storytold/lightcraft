@@ -114,20 +114,18 @@ pub struct FilmNotes {
 }
 
 impl FilmNotes {
-    /// The `lc:` properties these notes are written as: the name after `lc:` and the text, for the ones set.
+    /// The `lc:` properties these notes are written as: the name after `lc:` and the text, for the ones set. The
+    /// `scan*` ones are written when set to an empty text too: that records the replaced device had no such field,
+    /// so a re-import does not take the film camera written in its place for the device.
     pub fn properties(&self) -> Vec<(&'static str, &str)> {
-        [
-            ("filmStock", &self.stock),
-            ("filmCamera", &self.camera),
-            ("filmLens", &self.lens),
-            ("scanCamera", &self.scan_camera),
-            ("scanLens", &self.scan_lens),
-            ("scanMake", &self.scan_make),
-            ("scanLensMake", &self.scan_lens_make),
-        ]
-        .into_iter()
-        .filter_map(|(name, text)| text.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (name, t)))
-        .collect()
+        let notes = [("filmStock", &self.stock), ("filmCamera", &self.camera), ("filmLens", &self.lens)];
+        let scanner =
+            [("scanCamera", &self.scan_camera), ("scanLens", &self.scan_lens), ("scanMake", &self.scan_make), ("scanLensMake", &self.scan_lens_make)];
+        notes
+            .into_iter()
+            .filter_map(|(name, text)| text.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (name, t)))
+            .chain(scanner.into_iter().filter_map(|(name, text)| text.as_deref().map(|t| (name, t.trim()))))
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
