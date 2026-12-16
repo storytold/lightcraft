@@ -75,7 +75,7 @@ pub(super) fn starting_colour_for(
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     keep_baseline: bool,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
-    starting_colour_for_with(raw, bytes, lens, embedded, keep_baseline, |raw, bytes, t, embedded| fit_dng_tone(raw, bytes, t, embedded))
+    starting_colour_for_with(raw, bytes, lens, embedded, keep_baseline, fit_dng_tone)
 }
 
 /// [`starting_colour_for`] with the DNG tone fit passed in (tests pin the DNG branch with it).
