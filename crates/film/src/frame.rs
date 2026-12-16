@@ -503,10 +503,13 @@ fn film_area(cells: &Cells, tex: &[f32]) -> (Vec<bool>, f32) {
 }
 
 /// Whether the cells of `mask` hold an exposed picture: at least 5 % of them are darker than the
-/// base in some channel or textured. Blank film (base and holder only) has none.
+/// base in some channel or textured. Blank film (base and holder only) has none. The two rings of cells
+/// at the mask's boundary are left out: the texture of the step from the holder to the film (3 x 3 cells wide)
+/// falls on the holder cells that still are in the mask and on the film cells beside them, not on the picture.
 fn has_picture(cells: &Cells, tex: &[f32], mask: &[bool], base: [f32; 3], base_luma: f32) -> bool {
     let (mut total, mut exposed) = (0usize, 0usize);
-    for i in (0..mask.len()).filter(|&i| mask.get(i).copied().unwrap_or(false)) {
+    let inside = morph(&morph(mask, cells.w, cells.h, true), cells.w, cells.h, true);
+    for i in (0..inside.len()).filter(|&i| inside.get(i).copied().unwrap_or(false)) {
         let (Some(c), Some(&t)) = (cells.rgb.get(i), tex.get(i)) else { continue };
         total += 1;
         let ratio = (0..3).map(|k| if base[k] > 0.0 { c[k] / base[k] } else { f32::INFINITY }).fold(f32::INFINITY, f32::min);
@@ -1047,6 +1050,25 @@ mod tests {
         // (without a base the smooth picture can pass for base: no frame either way)
         assert!(find_frame(&all, 400, 300, None, 0.01).is_err());
         assert_eq!(find_frame(&all, 400, 300, Some(BASE), 0.01), Err(NoFrame::FillsScan));
+    }
+
+    /// The step from the holder to the film base is the film area's edge, not texture in the picture: a small
+    /// rectangle of film base in a holder is blank film for every method.
+    #[test]
+    fn a_small_rectangle_of_film_base_in_a_holder_is_no_frame() {
+        let (w, h) = (64, 48);
+        let scan: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                if (6..58).contains(&x) && (5..43).contains(&y) { BASE } else { [0.004; 3] }
+            })
+            .collect();
+        for method in [Method::Auto, Method::Holder, Method::Picture] {
+            for base in [None, Some(BASE)] {
+                let found = super::find_frame(&scan, w, h, base, 0.01, None, method);
+                assert!(found.is_err(), "{method:?} base {base:?}: {found:?}");
+            }
+        }
     }
 
     #[test]
