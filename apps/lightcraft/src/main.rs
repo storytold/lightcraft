@@ -533,7 +533,54 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
     Ok(AppCommand::Start(options))
 }
 
+/// Whether winit must be forced to X11: only on an X11-only session, where `DISPLAY` is set,
+/// `WAYLAND_DISPLAY` is not, and `LIGHTCRAFT_WAYLAND` is not set. A Wayland session also has
+/// `DISPLAY` (through XWayland), so forcing X11 there would lose the compositor's fractional
+/// scale; `LIGHTCRAFT_WAYLAND` keeps the native Wayland backend on either session.
+// plain decision: only the Unix (non-macOS) window setup calls it, and its tests run everywhere
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn force_x11(display: bool, wayland_display: bool, lightcraft_wayland: bool) -> bool {
+    display && !wayland_display && !lightcraft_wayland
+}
+
+/// Whether the startup restart in `main` must set `LIGHTCRAFT_WAYLAND` so the UI runtime
+/// selects Wayland: on a Wayland session (`WAYLAND_DISPLAY` set) when the variable is not
+/// already set. The runtime keeps its default X11 `ShellInfo` while `DISPLAY` is set and
+/// `LIGHTCRAFT_WAYLAND` is unset, which is also true on a Wayland session through XWayland,
+/// so without this the runtime and the window would disagree on the backend. An explicit
+/// `LIGHTCRAFT_WAYLAND` is left alone.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn runtime_wayland_env(wayland_display: bool, lightcraft_wayland: bool) -> bool {
+    wayland_display && !lightcraft_wayland
+}
+
+/// Restart this process with `LIGHTCRAFT_WAYLAND=1` when the runtime would otherwise keep
+/// its default X11 backend on a Wayland session (see [`runtime_wayland_env`]). `exec`
+/// replaces the process image in place, so the pid, arguments and descriptors carry over
+/// and the new image, which sees the variable set, does not restart again. A failed restart
+/// is reported and the current process carries on.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn restart_for_wayland_runtime(display: bool, wayland_display: bool, lightcraft_wayland: bool) {
+    if !(display && runtime_wayland_env(wayland_display, lightcraft_wayland)) {
+        return;
+    }
+    use std::os::unix::process::CommandExt as _;
+    if let Ok(exe) = std::env::current_exe() {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let error = std::process::Command::new(exe).args(&args).env("LIGHTCRAFT_WAYLAND", "1").exec();
+        eprintln!("LightCraft: could not restart with the Wayland backend: {error}");
+    }
+}
+
 fn main() -> eframe::Result {
+    // Before anything is set up: on a Wayland session through XWayland, restart with
+    // `LIGHTCRAFT_WAYLAND=1` so the UI runtime selects Wayland like the window does.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    restart_for_wayland_runtime(
+        std::env::var_os("DISPLAY").is_some(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var_os("LIGHTCRAFT_WAYLAND").is_some(),
+    );
     let started_at = std::time::Instant::now();
     let Some(args) = prepare_launch() else { return Ok(()) };
     // Windows: the update helper is a copy of this program started with `--finish-update`.
@@ -697,13 +744,20 @@ fn main() -> eframe::Result {
     let mut options = options;
     // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
     // manager showed a "no" cursor. Run through XWayland when it's there; LIGHTCRAFT_WAYLAND=1
-    // keeps the native Wayland backend.
+    // keeps the native Wayland backend. On a Wayland session the window stays on native
+    // Wayland, and the startup restart above has already set `LIGHTCRAFT_WAYLAND` when it was
+    // unset, so the UI runtime selects Wayland too instead of keeping its default X11 backend.
     #[cfg(all(unix, not(target_os = "macos")))]
-    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
-        options.event_loop_builder = Some(Box::new(|b| {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            b.with_x11();
-        }));
+    {
+        let display = std::env::var_os("DISPLAY").is_some();
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let lightcraft_wayland = std::env::var_os("LIGHTCRAFT_WAYLAND").is_some();
+        if force_x11(display, wayland_display, lightcraft_wayland) {
+            options.event_loop_builder = Some(Box::new(|b| {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                b.with_x11();
+            }));
+        }
     }
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
@@ -982,16 +1036,28 @@ mod refusal_dialog_tests {
 /// also leave a Wayland session (`WAYLAND_DISPLAY` set) on the native Wayland backend.
 #[test]
 fn wayland_session_does_not_force_x11() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("main.rs");
-    let src = std::fs::read_to_string(&path).unwrap_or_default();
-    let forced = src.find("with_x11()");
-    assert!(forced.is_some(), "main no longer forces winit's X11 backend");
-    let forced = forced.unwrap_or(0);
-    let guard = src[..forced].rfind("if ").map_or("", |start| &src[start..forced]);
-    assert!(
-        guard.contains("WAYLAND_DISPLAY"),
-        "the X11 forcing in `main` must require WAYLAND_DISPLAY to be unset, so a Wayland session keeps the native backend"
-    );
+    assert!(!force_x11(true, true, false), "a Wayland session keeps native Wayland");
+    assert!(!force_x11(false, true, false), "Wayland without DISPLAY keeps native Wayland");
+}
+
+#[test]
+fn x11_only_session_forces_x11() {
+    assert!(force_x11(true, false, false), "an X11-only session selects X11");
+    assert!(!force_x11(false, false, false), "no display selects no backend");
+}
+
+#[test]
+fn lightcraft_wayland_keeps_native_wayland() {
+    assert!(!force_x11(true, false, true), "LIGHTCRAFT_WAYLAND keeps native Wayland");
+    assert!(!force_x11(true, true, true), "LIGHTCRAFT_WAYLAND keeps native Wayland");
+}
+
+#[test]
+fn wayland_session_selects_wayland_runtime() {
+    assert!(runtime_wayland_env(true, false), "a Wayland session selects Wayland runtime");
+    assert!(!runtime_wayland_env(false, false), "an X11-only session keeps X11 runtime");
+    assert!(!runtime_wayland_env(true, true), "an explicit LIGHTCRAFT_WAYLAND is preserved");
+    assert!(!runtime_wayland_env(false, true), "LIGHTCRAFT_WAYLAND alone needs no setting");
 }
 
 /// Source-only regression declaration: the real exit seam must drain before save/shutdown.
