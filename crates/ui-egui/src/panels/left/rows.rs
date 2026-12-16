@@ -1017,7 +1017,11 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
     if album_drag {
         list = list.drag_payload(|drag: &ListDrag<String>| drag.grabbed.rsplit(':').next().and_then(|id| id.parse::<u64>().ok()).map(AlbumDrag));
     }
+    let mut drawn_lead: Option<String> = None;
     let out = list.show_items(ui, source, &mut |key, icx| {
+        if icx.row.lead {
+            drawn_lead = Some(key.clone());
+        }
         let item = &source.rows[source.index[key]];
         if item.fill.is_some() {
             return ListRow::spacer();
@@ -1060,17 +1064,21 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
             }
         }
     }
+    let lead_id = egui::Id::unique(("left-list-lead", salt));
+    let moved_lead = out.events.iter().rev().find_map(|event| match event {
+        CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
+        _ => None,
+    });
+    let current_lead = moved_lead.or(drawn_lead);
+    if let Some(key) = &current_lead {
+        ui.data_mut(|d| d.insert_temp(lead_id, key.clone()));
+    }
     let focused_key = out
         .response
         .has_focus()
         .then(|| {
-            out.events
-                .iter()
-                .rev()
-                .find_map(|event| match event {
-                    CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
-                    _ => None,
-                })
+            current_lead
+                .or_else(|| ui.data(|d| d.get_temp::<String>(lead_id)).filter(|k| source.index.contains_key(k)))
                 .or_else(|| chosen.lead.clone())
                 .or_else(|| selected.map(str::to_owned))
         })

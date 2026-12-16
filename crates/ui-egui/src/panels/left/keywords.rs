@@ -54,6 +54,13 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
         .map(|row| row.key.clone());
     let spec = SideSpec::new("keywords", crate::i18n::tr("Keywords"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
+    if let Some(key) = out.focused_key.as_deref() {
+        let target = paths
+            .get(key)
+            .map(|path| super::FocusedFolder::Branch { kind: "keyword", key: path.clone(), open_id: open_key(path) })
+            .unwrap_or(super::FocusedFolder::Leaf);
+        super::set_focused_folder(ui.ctx(), target);
+    }
     let mut request = None;
     for event in &out.events {
         match event {

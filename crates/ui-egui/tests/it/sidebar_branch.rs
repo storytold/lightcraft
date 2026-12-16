@@ -296,3 +296,67 @@ fn folder_branch_hotkeys_appear_in_keyboard_shortcuts_and_rebind() {
     press_key(&mut h, "Right", &["alt"]);
     assert!(has(&h, deepest), "rebound Alt+Right expands all subfolders");
 }
+
+/// When keyboard focus moves in the Library sidebar without changing the selected folder,
+/// Ctrl/Cmd+Right and Ctrl/Cmd+Left operate on the focused item rather than the selected item (#3629).
+#[test]
+fn cmd_arrows_operate_on_focused_item_not_selected_item() {
+    let mut h = start(library(&[
+        ("/2025/01/RAW/one.jpg", &[], "2025-01-05T10:00:00"),
+        ("/2025/02/two.jpg", &[], "2025-02-05T10:00:00"),
+        ("/2026/01/RAW/three.jpg", &[], "2026-01-05T10:00:00"),
+        ("/2026/02/Exports/four.jpg", &[], "2026-02-05T10:00:00"),
+    ]));
+
+    let y2025 = "source:libfolder:/2025";
+    let y2025_child = "source:libfolder:/2025/01";
+    let y2026 = "source:libfolder:/2026";
+    let y2026_raw = "source:libfolder:/2026/01/RAW";
+    let y2026_exports = "source:libfolder:/2026/02/Exports";
+
+    assert!(has(&h, y2025) && has(&h, y2026), "both year folders visible");
+    assert!(!has(&h, y2025_child) && !has(&h, y2026_raw), "both start collapsed");
+
+    // Click 2025 so it is selected, then move keyboard focus down to 2026 without selecting it.
+    click(&mut h, y2025, false);
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/2025"), "2025 is selected");
+    press_key(&mut h, "Down", &[]);
+    // Extra idle frames ensure focus tracking persists across frames after LeadMoved has drained.
+    frames(&mut h);
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/2025"), "Down moved focus only; 2025 remains selected");
+
+    press_key(&mut h, "Right", &["cmd"]);
+    assert!(has(&h, y2026_raw) && has(&h, y2026_exports), "Cmd/Ctrl+Right expands the focused folder (2026) and all subfolders");
+    assert!(!has(&h, y2025_child), "the selected folder (2025) stays untouched");
+
+    press_key(&mut h, "Left", &["cmd"]);
+    assert!(!has(&h, y2026_raw) && !has(&h, y2026_exports), "Cmd/Ctrl+Left collapses the focused folder (2026) and all subfolders");
+    assert!(!has(&h, y2025_child), "the selected folder (2025) stays untouched");
+
+    // Local tree: select root A, move keyboard focus down to root B, and verify Ctrl/Cmd+Right/Left act on B.
+    let base = std::env::temp_dir().join(format!("lc-focus-local-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root_a = base.join("a-selected");
+    let root_b = base.join("b-focused");
+    std::fs::create_dir_all(root_a.join("nested/deep")).unwrap();
+    std::fs::create_dir_all(root_b.join("shoot/RAW")).unwrap();
+    let a_s = root_a.to_string_lossy().to_string();
+    let b_s = root_b.to_string_lossy().to_string();
+    let a_child = format!("source:local:{}", root_a.join("nested").to_string_lossy());
+    let b_raw = format!("source:local:{}", root_b.join("shoot/RAW").to_string_lossy());
+    h.app.run("local.addRoot", json!({"path": a_s})).unwrap();
+    h.app.run("local.addRoot", json!({"path": b_s})).unwrap();
+    frames(&mut h);
+
+    click(&mut h, &format!("source:local:{a_s}"), false);
+    press_key(&mut h, "Down", &[]);
+    frames(&mut h);
+    press_key(&mut h, "Right", &["cmd"]);
+    assert!(h.step_until(T, |h| has(h, &b_raw)), "Cmd/Ctrl+Right expands focused Local root B");
+    assert!(!has(&h, &a_child), "selected Local root A stays collapsed");
+
+    press_key(&mut h, "Left", &["cmd"]);
+    assert!(!has(&h, &b_raw), "Cmd/Ctrl+Left collapses focused Local root B");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
