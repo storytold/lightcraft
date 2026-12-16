@@ -332,6 +332,24 @@ fn a_batch_of_new_photos_or_an_edit_to_one_is_read_photo_by_photo() {
     assert_as_made_afresh(&mut h, "after a capture time");
 }
 
+/// Switching between Automatic and Day regroups the same photos: the runs are rebuilt from the
+/// groups already read, not from the photos again.
+#[test]
+fn switching_between_automatic_and_day_grouping_reads_no_photo_again() {
+    use lightcraft_catalog::dates::GroupBy;
+    let mut h = grid(ViewMode::PhotoGrid);
+    h.app.session.sort.group = GroupBy::Auto;
+    h.step();
+    for (to, what) in [(GroupBy::Day, "to Day"), (GroupBy::Auto, "back to Automatic")] {
+        let (read, builds) = (h.app.caches.grid_stats.photos_read, h.app.caches.grid_stats.view_builds);
+        h.app.session.sort.group = to;
+        h.step();
+        assert!(h.app.caches.grid_stats.view_builds > builds, "the runs were rebuilt {what}");
+        assert_eq!(h.app.caches.grid_stats.photos_read, read, "no photo is read again {what}");
+        assert_as_made_afresh(&mut h, what);
+    }
+}
+
 /// Whatever the edit, the grid shows what a grid made afresh would: followed photo by photo when
 /// the list changed by the photos the edit touched, else read whole.
 #[test]

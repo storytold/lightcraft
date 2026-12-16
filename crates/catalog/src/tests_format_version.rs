@@ -98,8 +98,8 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
 }
 
 #[test]
-fn pre_v19_libraries_mark_capture_times_manual_on_upgrade() {
-    for old_version in [9, 10, 15, 16, 17, 18] {
+fn pre_v20_libraries_mark_capture_times_manual_on_upgrade() {
+    for old_version in [9, 10, 15, 16, 17, 18, 19] {
         let mut c = Catalog::new();
         let id1 = c.alloc_photo_id();
         let mut p1 = Photo::new(id1, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -129,7 +129,7 @@ fn pre_v19_libraries_mark_capture_times_manual_on_upgrade() {
         assert!(!loaded.photo(id2).unwrap().captured_manual);
         assert!(!loaded.photo(id3).unwrap().captured_manual, "local browsed photo must not be marked manual on upgrade");
 
-        // Reopening the upgraded v19 catalog leaves values unchanged
+        // Reopening the upgraded v20 catalog leaves values unchanged
         let (_, reopened, r2) = Journal::open(Box::new(m)).unwrap();
         assert_eq!(r2.upgraded_from, None);
         assert!(reopened.photo(id1).unwrap().captured_manual);
@@ -158,7 +158,7 @@ fn catalog_repair_clears_spurious_captured_manual_on_local_photos() {
 }
 
 #[test]
-fn v19_library_preserves_captured_manual_values() {
+fn v20_library_preserves_captured_manual_values() {
     let mut c = Catalog::new();
     let id1 = c.alloc_photo_id();
     let mut p1 = Photo::new(id1, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -183,8 +183,8 @@ fn v19_library_preserves_captured_manual_values() {
 }
 
 #[test]
-fn pre_v19_library_replaying_v19_records_after_failed_snapshot_preserves_explicit_manual_values() {
-    for old_version in [9, 15, 16, 17, 18] {
+fn pre_v20_library_replaying_v20_records_after_failed_snapshot_preserves_explicit_manual_values() {
+    for old_version in [9, 15, 16, 17, 18, 19] {
         let mut c = Catalog::new();
         let id1 = c.alloc_photo_id();
         let mut p1 = Photo::new(id1, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -226,8 +226,8 @@ fn pre_v19_library_replaying_v19_records_after_failed_snapshot_preserves_explici
 }
 
 #[test]
-fn pre_v19_set_captured_record_in_log_deserializes_as_manual_true() {
-    for old_version in [9, 15, 16, 17, 18] {
+fn pre_v20_set_captured_record_in_log_deserializes_as_manual_true() {
+    for old_version in [9, 15, 16, 17, 18, 19] {
         let mut c = Catalog::new();
         let id = c.alloc_photo_id();
         let p = Photo::new(id, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 100, 100, "2026-01-01");
@@ -237,7 +237,7 @@ fn pre_v19_set_captured_record_in_log_deserializes_as_manual_true() {
         let m = MemStore::new();
         m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":{old_version},\"seq\":1,\"catalog\":{snap}}}\n").into_bytes());
 
-        // Pre-v19 SetCaptured log record (without the "manual" field):
+        // Pre-v20 SetCaptured log record (without the "manual" field):
         let body = format!(r#"{{"op":"setCaptured","id":{},"captured":"2026-01-01T16:00:00"}}"#, id.0);
         let line = format!("{{\"seq\":2,\"crc\":{},\"op\":{body}}}\n", crc32fast::hash(body.as_bytes()));
         m.set(LOG, line.into_bytes());
@@ -245,7 +245,7 @@ fn pre_v19_set_captured_record_in_log_deserializes_as_manual_true() {
         let (_, loaded, r) = Journal::open(Box::new(m)).unwrap();
         assert_eq!(r.upgraded_from, Some(old_version));
         assert_eq!(loaded.photo(id).unwrap().captured.as_deref(), Some("2026-01-01T16:00:00"));
-        assert!(loaded.photo(id).unwrap().captured_manual, "pre-v19 SetCaptured record without manual field must deserialize as manual: true");
+        assert!(loaded.photo(id).unwrap().captured_manual, "pre-v20 SetCaptured record without manual field must deserialize as manual: true");
     }
 }
 
@@ -771,10 +771,10 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v19: `Photo.captured_manual` and `Op::SetCaptured.manual`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`;
-    /// v17: `EmbeddedLens.source = chosen`. Earlier fields include the lens lookup stamp (v16), denoiser choice (v15),
-    /// rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 19;
+    /// v20: `Photo.captured_manual` and `Op::SetCaptured.manual`; v19: `Negative.measure_border`;
+    /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
+    /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
+    const NEWEST_FIELDS: u32 = 20;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -822,6 +822,27 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+#[test]
+fn format_18_measurement_border_survives_the_upgrade() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &catalog, ""));
+    let mut settings = (*catalog.photo(id).unwrap().develop).clone();
+    settings.negative.measure_border = 0.2;
+    let set = Op::SetDevelop { id, settings: Arc::new(settings), label: "Border".into(), edited: None };
+    files.set(LOG, format!("{}\n", encode_record(3, &set)).into_bytes());
+
+    let (journal, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(18));
+    assert_eq!(reopened.photo(id).unwrap().develop.negative.measure_border, 0.2);
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    drop(journal);
+    let (_, again, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(again.photo(id).unwrap().develop.negative.measure_border, 0.2);
 }
 
 #[test]
@@ -1498,5 +1519,21 @@ fn a_library_before_chosen_lens_profiles_is_upgraded() {
         drop(j);
         let (_, c, _) = Journal::open(Box::new(m)).unwrap();
         assert_eq!(c.photo(id).unwrap().embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "v{older}");
+    }
+}
+
+/// Given a library left at an older format because its upgrade could not be written, when a source fact is appended, then
+/// it is refused below format 18 (an older build would drop it) and accepted at 18 (which records and replays it).
+#[test]
+fn source_facts_are_refused_only_below_format_18() {
+    for (version, accepted) in [(17, false), (18, true)] {
+        let (catalog, _, _) = legacy_parts();
+        let id = catalog.photos().next().unwrap().id;
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &catalog, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+        let fact = Op::SetSourceWb { id, wb: None, relative: None };
+        assert_eq!(journal.append(&[fact]).is_ok(), accepted, "left at format {version}");
     }
 }
