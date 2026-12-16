@@ -1146,3 +1146,37 @@ fn film_notes_are_found_by_rules_filter_and_search() {
     assert!(q(Filter { text: "film:portra".into(), ..Default::default() }, &film));
     assert!(!q(Filter { text: "k1000".into(), ..Default::default() }, &digital));
 }
+
+/// A photo without film notes has the Text rule's text it had before the film fields (one space between the fields,
+/// none added for the empty ones), so an "is" rule sees the same string; a film stock is still found.
+#[test]
+fn rule_text_leaves_empty_film_fields_out() {
+    let mut p = photo(1);
+    p.meta.lens = "50mm".into();
+    p.meta.city = "Rome".into();
+    let m = &p.meta;
+    let people = p.people().join(" ");
+    let before = [
+        p.file_name.as_str(),
+        &m.title,
+        &m.caption,
+        &m.camera,
+        &m.lens,
+        &m.location,
+        &m.city,
+        &m.state,
+        &m.country,
+        &m.alt_text,
+        &p.format,
+        &m.keywords.join(" "),
+        &people,
+        p.copy_name.as_deref().unwrap_or(""),
+    ]
+    .join(" ");
+    assert_eq!(rule_text(&p), before.trim().to_lowercase());
+    p.meta.film_stock = "Portra 400".into();
+    let cat = Catalog::new();
+    let m = |value: &str| rs(json!({"rules": [{"field": "text", "op": "contains", "value": value}]})).matches(&p, &cat);
+    assert!(m("portra"), "a film stock is found");
+    assert!(rule_text(&p).contains("portra 400"));
+}

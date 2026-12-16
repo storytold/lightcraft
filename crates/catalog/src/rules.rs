@@ -924,26 +924,13 @@ fn lower(v: &Value) -> String {
 /// state, country, alt text, format, keywords, people and copy name, trimmed and lower-cased.
 pub(crate) fn rule_text(p: &Photo) -> String {
     let m = &p.meta;
-    let all = [
-        p.file_name.as_str(),
-        &m.title,
-        &m.caption,
-        &m.camera,
-        &m.lens,
-        &m.film_stock,
-        &m.film_camera,
-        &m.film_lens,
-        &m.location,
-        &m.city,
-        &m.state,
-        &m.country,
-        &m.alt_text,
-        &p.format,
-        &m.keywords.join(" "),
-        &p.people().join(" "),
-        p.copy_name.as_deref().unwrap_or(""),
-    ]
-    .join(" ");
+    let keywords = m.keywords.join(" ");
+    let people = p.people().join(" ");
+    let mut fields = vec![p.file_name.as_str(), &m.title, &m.caption, &m.camera, &m.lens];
+    // (left out when empty, so a photo without film notes has the same text as before the film fields)
+    fields.extend([&m.film_stock, &m.film_camera, &m.film_lens].into_iter().map(String::as_str).filter(|f| !f.is_empty()));
+    fields.extend([&m.location, &m.city, &m.state, &m.country, &m.alt_text, &p.format, &keywords, &people, p.copy_name.as_deref().unwrap_or("")]);
+    let all = fields.join(" ");
     let all = all.trim();
     if all.is_ascii() { all.to_ascii_lowercase() } else { all.to_lowercase() }
 }
