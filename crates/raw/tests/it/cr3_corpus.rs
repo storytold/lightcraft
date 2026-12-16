@@ -71,6 +71,41 @@ fn canon_r100_craw_sensor_is_exact() {
     check("cr3-canon-r100-craw.cr3", 0x341c_706b_37c3_8bbf, (6288, 4056), (6000, 4000));
 }
 
+/// Three CC0 EOS RP frames (jensgoemaere/lightcraft-cr3-samples, issue #2053), identifying metadata removed: the moon
+/// through trees at ISO 3200, a sunlit barn with 16 % of its samples clipped, and the eclipse sun at ISO 1600 among
+/// 13 000 lone hot samples.
+const RP_WHITE_LEVEL_SAMPLES: [(&str, u64); 3] = [
+    ("cr3-canon-rp-moon-iso3200.cr3", 0xc3af_95cf_0237_9363),
+    ("cr3-canon-rp-barn-clipped.cr3", 0x14db_8e1b_bc97_ed23),
+    ("cr3-canon-rp-eclipse-hotpixels.cr3", 0x09c7_67fd_fd6a_64e0),
+];
+
+#[test]
+fn canon_rp_white_level_samples_are_exact() {
+    for (name, hash) in RP_WHITE_LEVEL_SAMPLES {
+        check(name, hash, (6384, 4224), (6240, 4160));
+    }
+}
+
+/// Canon states 14558 for these frames while the sensor piles up at 16383. The white level is raised into the
+/// pile-up's top bin (1/128 of the range): not kept at 14558, where highlight reconstruction rebuilt the light between
+/// the two levels as a pale band, and not pushed to 16383 past the pile-up.
+#[test]
+fn canon_rp_white_level_is_raised_to_the_pile_up() {
+    for (name, _) in RP_WHITE_LEVEL_SAMPLES {
+        let path = corpus().join("raw").join(name);
+        let Ok(bytes) = std::fs::read(&path) else {
+            lightcraft_testkit::skip!(Corpus, "{} absent", path.display());
+            continue;
+        };
+        let raw = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (white, black) = (raw.white_at(0), raw.black.mean());
+        assert!((16383.0 - (16383.0 - black) / 128.0..16383.0).contains(&white), "{name}: white level {white}");
+        let raised = ((white - black) / (14558.0 - black)).log2();
+        assert!((f64::from(raised) - raw.color.white_extension_ev).abs() < 1e-3, "{name}: {raised} vs {:?}", raw.color.white_extension_ev);
+    }
+}
+
 #[test]
 fn canon_r8_lossless_sensor_is_exact() {
     // raw.pixls.us/getfile.php/6585; SHA256
