@@ -6257,7 +6257,7 @@ fn a_sidecar_with_a_negative_conversion_keeps_its_read_whole_for_auto() {
     let _ = std::fs::remove_dir_all(src);
 }
 
-/// A default preset that converts a negative keeps whole the reads of the files it applies to, not of every file: a
+/// A default preset that converts a negative keeps the pixels of the files it applies to, not of every file: a
 /// rendered image takes the other default preset, which does not.
 #[test]
 fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
@@ -6269,36 +6269,52 @@ fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
         settings: json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}, "negative": {"enabled": true}}),
         ..auto_foreign_preset()
     };
-    let reduced_with = |raw: &str, other: &str| {
+    let kept_with = |raw: &str, other: &str| {
         let mut s = Session::new().with_fs();
         s.presets.extend([auto_foreign_preset(), negative.clone()]);
         s.import_defaults.raw_preset = Some(raw.into());
         s.import_defaults.other_preset = Some(other.into());
         let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
         let path = src.join("one.png").to_string_lossy().into_owned();
-        job.prepare(&[path], &std::sync::atomic::AtomicBool::new(false)).auto_reads_reduced()
+        job.prepare(&[path], &std::sync::atomic::AtomicBool::new(false)).auto_reads_with_pixels()
     };
-    assert_eq!(reduced_with("user.1.negative", "user.0.auto-foreign"), [true], "the raw default's negative is not this file's");
-    assert_eq!(reduced_with("user.0.auto-foreign", "user.1.negative"), [false], "this file's default converts a negative");
+    assert_eq!(kept_with("user.1.negative", "user.0.auto-foreign"), [false], "the raw default's negative is not this file's");
+    assert_eq!(kept_with("user.0.auto-foreign", "user.1.negative"), [true], "this file's default converts a negative");
     let _ = std::fs::remove_dir_all(src);
 }
 
-/// More files than one group are imported in groups, with the report and the photos of one pass.
+/// A synchronous import is one prepare and one commit: one Undo step however many files it lists, and a JPEG listed
+/// before the raw of its name does not take the raw's stem sidecar, however far apart they are in the list.
 #[test]
-fn import_with_over_several_groups_imports_every_file_in_order() {
+fn a_long_import_is_one_undo_step_and_the_raw_keeps_its_stem_sidecar() {
     use crate::import::ImportOptions;
-    let src = temp_dir("auto-wb-groups");
-    let names: Vec<String> = (0..70).map(|i| format!("p{i:02}.png")).collect();
+    let src = temp_dir("auto-wb-one-commit");
+    write_raw(&src.join("IMG_1.NEF"));
+    write_tiff(&src.join("IMG_1.TIF"), 7);
+    std::fs::write(
+        src.join("IMG_1.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let names: Vec<String> = (0..130).map(|i| format!("p{i:03}.png")).collect();
     for (i, n) in names.iter().enumerate() {
-        write_png(&src.join(n), 20 + 2 * i as u8);
+        write_png(&src.join(n), 20 + i as u8);
     }
+    // (the TIFF first, the raw last, 130 files between)
+    let paths: Vec<String> = std::iter::once("IMG_1.TIF".to_string())
+        .chain(names.iter().cloned())
+        .chain(std::iter::once("IMG_1.NEF".to_string()))
+        .map(|n| src.join(n).to_string_lossy().into_owned())
+        .collect();
     let mut s = Session::new().with_fs();
-    let paths: Vec<String> = names.iter().map(|n| src.join(n).to_string_lossy().into_owned()).collect();
+    let undo0 = s.undo.len();
     let report = crate::import::import_with(&mut s, &paths, &ImportOptions { preset: Some(auto_foreign_preset()), ..Default::default() }).unwrap();
-    assert_eq!((report.scanned, report.imported.len(), report.failed.len()), (70, 70, 0), "{:?}", report.failed);
-    let order: Vec<String> = report.imported.iter().map(|id| s.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap().file_name.clone()).collect();
-    assert_eq!(order, names);
-    assert!(s.catalog.photos().all(|p| p.develop.wb.mode == lightcraft_develop::WbMode::Auto && p.develop.wb.temp != 3000.0));
+    assert_eq!((report.scanned, report.imported.len(), report.failed.len()), (132, 132, 0), "{:?}", report.failed);
+    assert_eq!(s.undo.len(), undo0 + 1, "one Undo step");
+    let rating = |name: &str| s.catalog.photos().find(|p| p.file_name == name).map(|p| p.rating).unwrap_or_default();
+    assert_eq!((rating("IMG_1.NEF"), rating("IMG_1.TIF")), (5, 0), "the raw owns the stem sidecar");
+    assert!(s.catalog.photos().filter(|p| p.file_name.starts_with('p')).all(|p| p.develop.wb.temp != 3000.0));
     let _ = std::fs::remove_dir_all(src);
 }
 

@@ -309,7 +309,12 @@ static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// Work out the Auto white balance of the positive `d` draws from `src` (decoded with `info`) and store it in `d`.
 pub(crate) fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
-    let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(src, d), info);
+    let measured = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(src, d), info);
+    store_auto_wb(measured, info, d);
+}
+
+/// Store in `d` the Auto white balance `(temp, tint)` measured on the positive of a photo decoded with `info`.
+pub(crate) fn store_auto_wb((t, tint): (f64, f64), info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
     lightcraft_pipeline::local::normalize_wb(d, info);
     d.wb.mode = lightcraft_develop::WbMode::Auto;
     d.wb.temp = t.clamp(2000.0, 50000.0);

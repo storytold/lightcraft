@@ -15,32 +15,11 @@ pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Res
 /// run the first on a worker thread; here both run in turn.
 pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> crate::Result<ImportReport> {
     let mut job = ImportJob::new(s, opts.clone())?;
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let found = job.expand_report(paths);
-    let skipped = super::types::Skipped { unreadable: found.unreadable, unsupported: found.unsupported };
-    let mut report = ImportReport { skipped, ..Default::default() };
-    // Prepared and committed in groups, so the Auto white balance reads a group holds (and the copies it placed) are
-    // dropped after its commit instead of all being alive until the end of the import.
-    let none: &[String] = &[];
-    let groups: Vec<&[String]> = if found.files.is_empty() { vec![none] } else { found.files.chunks(IMPORT_GROUP).collect() };
-    let mut result = Ok(());
-    for group in groups {
-        let prepared = job.prepare_files(group.to_vec(), &cancel);
-        match commit_prepared(s, &job.opts, &job.now, prepared) {
-            Ok(r) => report.append(r),
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        }
-    }
+    let prepared = job.prepare(paths, &std::sync::atomic::AtomicBool::new(false));
     // probes a scan left for files not imported now stay for a later import
     s.import_probes.extend(std::mem::take(&mut job.cache));
-    result.map(|()| report)
+    commit_prepared(s, &job.opts, &job.now, prepared)
 }
-
-/// Files [`import_with`] prepares before it commits them.
-const IMPORT_GROUP: usize = 64;
 
 /// Everything the file-system half of an import needs, detached from the session so it can run
 /// on another thread (a network share or a card can take minutes). Built by [`ImportJob::new`];
@@ -149,10 +128,10 @@ impl Prepared {
         }
     }
 
-    /// Per ready file with an Auto read: whether the read was reduced.
+    /// Per ready file with an Auto read: whether its pixels were kept (a negative conversion may need them).
     #[cfg(test)]
-    pub(crate) fn auto_reads_reduced(&self) -> Vec<bool> {
-        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.is_reduced()) } else { None }).collect()
+    pub(crate) fn auto_reads_with_pixels(&self) -> Vec<bool> {
+        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.has_pixels()) } else { None }).collect()
     }
 
     /// Read the Auto white balance pixels of the batch again, as [`ImportJob::prepare`] does with `cancel` as it is now:

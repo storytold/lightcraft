@@ -12,51 +12,68 @@ use crate::media::{DecodedSource, FileLoader, SourceLevel, SourceRef};
 use crate::presets::preset_brings_auto_wb;
 use lightcraft_raw::dcp::DcpProfile;
 
-/// The long edge of the image Auto white balance measures ([`lightcraft_pipeline::auto::auto_wb`] fits its input in a
-/// 256 px square with a box filter, whatever it is given).
-const MEASURED_EDGE: usize = 256;
-
-/// What a new photo's file gave for its Auto white balance: its thumbnail source, reduced to the image Auto measures
-/// (about 0.5 MiB instead of 3 MiB at the thumbnail's 512 px), with the facts the decoder gave.
+/// What a new photo's file gave for its Auto white balance: the thumbnail source it decodes to, or, for settings that
+/// do not convert a negative, only the Auto measured on it. Auto then depends on the pixels and the decoder's facts
+/// alone ([`lightcraft_pipeline::negative::positive`] gives the source back unchanged), so the pixels are dropped as
+/// soon as they are measured and a file holds a few bytes instead of the thumbnail's 3 MiB.
 pub(super) struct AutoRead {
+    /// The decode. When `measured`, its image is empty and its facts are the ones Auto uses.
     src: DecodedSource,
-    /// The pixels were reduced: a negative conversion (not linear) measured on them gives another result than on the
-    /// thumbnail, so settings that convert a negative don't use them.
-    reduced: bool,
+    /// The Auto `(temp, tint)` measured on the decoded pixels.
+    measured: Option<(f64, f64)>,
 }
 
 impl std::fmt::Debug for AutoRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AutoRead").field("width", &self.src.image.width).field("height", &self.src.image.height).finish()
+        f.debug_struct("AutoRead")
+            .field("width", &self.src.image.width)
+            .field("height", &self.src.image.height)
+            .field("measured", &self.measured)
+            .finish()
     }
 }
 
 impl AutoRead {
     #[cfg(test)]
-    pub(super) fn is_reduced(&self) -> bool {
-        self.reduced
+    pub(super) fn has_pixels(&self) -> bool {
+        self.measured.is_none()
     }
 
-    /// `src` as Auto measures it: reduced as [`lightcraft_pipeline::auto::auto_wb`] would reduce it, unless `keep_full`
-    /// (a negative conversion may come first).
-    fn new(src: DecodedSource, keep_full: bool) -> Self {
-        if keep_full || src.image.width.max(src.image.height) <= MEASURED_EDGE {
-            return AutoRead { src, reduced: false };
+    /// The Auto of `src` measured now and its pixels dropped, unless `keep_pixels` (a negative conversion may come
+    /// first and is measured on the pixels at the commit) or the decoder gave no facts to keep.
+    fn new(src: DecodedSource, keep_pixels: bool) -> Self {
+        let Some(info) = src.info.as_ref().filter(|_| !keep_pixels) else {
+            return AutoRead { src, measured: None };
+        };
+        let measured = lightcraft_pipeline::auto::auto_wb(&src.image, info);
+        // (what `normalize_wb` reads, and what decides whether the profile and lens the decode used fit a photo)
+        let info = lightcraft_pipeline::SourceInfo {
+            raw: info.raw,
+            as_shot_temp: info.as_shot_temp,
+            as_shot_tint: info.as_shot_tint,
+            relative_wb: info.relative_wb,
+            legacy_relative_wb: info.legacy_relative_wb,
+            ..Default::default()
+        };
+        let empty = Arc::new(lightcraft_raster::Rgb32f::from_fn(0, 0, |_, _| [0.0; 3]));
+        AutoRead { src: DecodedSource { image: empty, info: Some(info), denoised: None, camera_tone: None, ..src }, measured: Some(measured) }
+    }
+
+    /// Store in `d`, the settings of photo `p`, the Auto white balance of this read, when it is the source they develop
+    /// from (their camera profile and the photo's chosen lens are those the read was made with). `false`: it is not, and
+    /// `d` is unchanged.
+    pub(super) fn apply(&self, s: &crate::Session, p: &lightcraft_catalog::Photo, d: &mut lightcraft_develop::DevelopSettings) -> bool {
+        if !s.media.decoded_fits(&self.src, p, &d.profile.id) {
+            return false;
         }
-        let image = lightcraft_raster::resample::fit(&src.image, MEASURED_EDGE, MEASURED_EDGE, lightcraft_raster::resample::Filter::Box);
-        AutoRead { src: DecodedSource { image: Arc::new(image), denoised: None, ..src }, reduced: true }
-    }
-
-    /// The facts and pixels to work Auto out with for the settings `d` of photo `p`, when this read is the source they
-    /// develop from (their camera profile and the photo's chosen lens are those the read was made with).
-    pub(super) fn for_settings(
-        &self,
-        s: &crate::Session,
-        p: &lightcraft_catalog::Photo,
-        d: &lightcraft_develop::DevelopSettings,
-    ) -> Option<(Arc<lightcraft_raster::Rgb32f>, lightcraft_pipeline::SourceInfo)> {
-        let fits = s.media.decoded_fits(&self.src, p, &d.profile.id) && !(self.reduced && lightcraft_pipeline::negative::enabled(d));
-        fits.then(|| (self.src.image.clone(), self.src.info_or(crate::media::source_info(p))))
+        let info = self.src.info_or(crate::media::source_info(p));
+        match self.measured {
+            // (measured on the source as it is: right only while `d` does not convert a negative)
+            Some(wb) if !lightcraft_pipeline::negative::enabled(d) => crate::store_auto_wb(wb, &info, d),
+            Some(_) => return false,
+            None => crate::work_out_auto_wb(&self.src.image, &info, d),
+        }
+        true
     }
 }
 
@@ -168,15 +185,15 @@ impl AutoReader {
                 lens: None,
                 reduced: None,
             };
-            // (the reduced image can't be used for a negative conversion: the settings this file ends with may have one, from
+            // (a measured Auto can't stand in for a negative conversion: the settings this file ends with may have one, from
             // the import's preset, the default preset that applies to it, or its sidecar)
             let keep_full = self.own_negative
                 || self.default_for(r).is_some_and(|id| self.negative_defaults.contains(id))
                 || r.sidecar.as_ref().is_some_and(|sc| sc.converts_negative());
             asked.push((i, from, keep_full));
         }
-        // (a read is started only when no Cancel came before it; `None`: it was not). Each is reduced as soon as it is
-        // decoded, so only the reduced copies are collected: the full thumbnails alive at once are those being decoded.
+        // (a read is started only when no Cancel came before it; `None`: it was not). Each is measured as soon as it is
+        // decoded (unless a negative may come first), so the thumbnails alive at once are those being decoded.
         let loaded: Vec<Option<Result<AutoRead, String>>> = asked
             .par_iter()
             .map(|(_, from, keep_full)| (!cancel.load(Relaxed)).then(|| from.load_source().map(|src| AutoRead::new(src, *keep_full))))
@@ -217,7 +234,7 @@ impl AutoReader {
 
     /// The default preset that applies to the new photo `r` (its kind and camera).
     fn default_for(&self, r: &super::job::ReadyFile) -> Option<&str> {
-        self.defaults.preset_for(r.info.kind == lightcraft_catalog::MediaKind::Raw, &r.info.meta.camera)
+        self.defaults.preset_for(r.info.develops_raw(), &r.info.meta.camera)
     }
 }
 
@@ -236,29 +253,8 @@ mod tests {
         (Arc::new(img), info)
     }
 
-    /// The read keeps the image Auto measures, not the thumbnail: the same Auto, in a quarter of the memory.
-    #[test]
-    fn a_reduced_read_gives_the_auto_of_the_whole_thumbnail() {
-        let (full, info) = thumbnail();
-        let read = AutoRead::new(DecodedSource::new(full.clone(), Some(info.clone())), false);
-        let kept = &read.src.image;
-        assert!(read.reduced && kept.width.max(kept.height) <= MEASURED_EDGE, "{}x{}", kept.width, kept.height);
-        assert!(kept.data.len() * 3 < full.data.len(), "{} of {} pixels", kept.data.len(), full.data.len());
-        let own = |image: &Rgb32f| {
-            let mut d = DevelopSettings::default();
-            crate::work_out_auto_wb(image, &info, &mut d);
-            d.wb
-        };
-        assert_eq!(own(kept), own(&full));
-        assert_ne!((own(&full).temp, own(&full).tint), (info.as_shot_temp, info.as_shot_tint), "the photo has an Auto of its own");
-    }
-
-    /// A negative conversion is not linear: settings that have one are not measured on the reduced image.
-    #[test]
-    fn a_reduced_read_is_not_used_for_a_negative_conversion() {
-        let (full, info) = thumbnail();
-        let s = crate::Session::new();
-        let p = lightcraft_catalog::Photo::new(
+    fn photo() -> lightcraft_catalog::Photo {
+        lightcraft_catalog::Photo::new(
             lightcraft_catalog::PhotoId(1),
             lightcraft_catalog::Source::File { path: "x.dng".into() },
             "x.dng",
@@ -266,13 +262,73 @@ mod tests {
             512,
             341,
             "2026-01-01T00:00:00",
-        );
+        )
+    }
+
+    /// The measured Auto is the one the pixels give, and the read keeps no pixels.
+    #[test]
+    fn a_measured_read_stores_what_the_pixels_give() {
+        let (full, info) = thumbnail();
+        let s = crate::Session::new();
+        let p = photo();
+        let apply = |keep_pixels: bool| {
+            let read = AutoRead::new(DecodedSource::new(full.clone(), Some(info.clone())), keep_pixels);
+            let mut d = DevelopSettings::default();
+            assert!(read.apply(&s, &p, &mut d));
+            (read, d.wb)
+        };
+        let ((measured, compact), (kept, pixels)) = (apply(false), apply(true));
+        assert!(!measured.has_pixels() && measured.src.image.data.is_empty() && kept.has_pixels());
+        assert_eq!(compact, pixels);
+        assert_ne!((pixels.temp, pixels.tint), (info.as_shot_temp, info.as_shot_tint), "the photo has an Auto of its own");
+    }
+
+    /// A negative conversion is not linear: settings that have one are not given a measured Auto.
+    #[test]
+    fn a_measured_read_is_not_used_for_a_negative_conversion() {
+        let (full, info) = thumbnail();
+        let s = crate::Session::new();
+        let p = photo();
         let mut negative = DevelopSettings::default();
         negative.negative.enabled = true;
-        let reduced = AutoRead::new(DecodedSource::new(full.clone(), Some(info.clone())), false);
-        assert!(reduced.for_settings(&s, &p, &DevelopSettings::default()).is_some());
-        assert!(reduced.for_settings(&s, &p, &negative).is_none());
+        let measured = AutoRead::new(DecodedSource::new(full.clone(), Some(info.clone())), false);
+        assert!(measured.apply(&s, &p, &mut DevelopSettings::default()));
+        assert!(!measured.apply(&s, &p, &mut negative.clone()));
         let whole = AutoRead::new(DecodedSource::new(full, Some(info)), true);
-        assert!(whole.for_settings(&s, &p, &negative).is_some());
+        assert!(whole.apply(&s, &p, &mut negative));
+    }
+
+    /// A raw shown from its embedded preview is a rendered file: it takes the rendered-file default preset, as
+    /// [`apply_import_defaults`](super::super::defaults::apply_import_defaults) gives it.
+    #[test]
+    fn a_raw_shown_from_its_preview_takes_the_rendered_file_default() {
+        let preset = |id: &str| lightcraft_develop::Preset {
+            id: id.into(),
+            name: id.into(),
+            group: "User Presets".into(),
+            settings: serde_json::json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
+            favorite: false,
+            builtin: false,
+        };
+        let mut s = crate::Session::new();
+        s.presets.extend([preset("raw-default"), preset("other-default")]);
+        s.import_defaults.raw_preset = Some("raw-default".into());
+        s.import_defaults.other_preset = Some("other-default".into());
+        let reader = AutoReader::new(&s, &super::super::ImportOptions::default());
+        let file = |preview_only: Option<&str>| super::super::job::ReadyFile {
+            path: "a.nef".into(),
+            stored: "a.nef".into(),
+            info: crate::media::ProbeInfo {
+                kind: lightcraft_catalog::MediaKind::Raw,
+                preview_only: preview_only.map(str::to_string),
+                ..Default::default()
+            },
+            sidecar: None,
+            placed: None,
+            backup: None,
+            auto_read: None,
+        };
+        assert_eq!(reader.default_for(&file(None)), Some("raw-default"));
+        assert_eq!(reader.default_for(&file(Some("unsupported variant"))), Some("other-default"));
     }
 }

@@ -535,12 +535,11 @@ impl PresetAutos {
         }
         let id = p.id.0;
         let own = |d: &Arc<lightcraft_develop::DevelopSettings>, p: &Photo, what: &str| {
-            let Some((src, info)) = read.and_then(|r| r.for_settings(s, p, d)) else {
+            let mut d = (**d).clone();
+            if !read.is_some_and(|r| r.apply(s, p, &mut d)) {
                 log::warn!("Auto white balance on imported photo {id}: no read of the source its {what} develop from, the preset's numbers stay");
                 return None;
-            };
-            let mut d = (**d).clone();
-            crate::work_out_auto_wb(&src, &info, &mut d);
+            }
             Some(d.wb)
         };
         if self.develop
