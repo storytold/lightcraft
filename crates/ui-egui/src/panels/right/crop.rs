@@ -657,6 +657,9 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     {
         app.ui.spots_threshold = v as f32;
     }
+    if lightcraft_pipeline::negative::enabled(&d) {
+        film_defects(app, ui, id, interactive, &d);
+    }
     padded(ui, |ui| {
         tool_overlay_options(app, ui);
         ui.add_space(4.0);
@@ -669,6 +672,61 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
     });
+}
+
+/// Find Film Defects, for a converted negative: the button, whether to search the whole scan or the
+/// crop, and the sensitivity. The scan is searched on a worker (`film_defects.rs`).
+fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interactive: bool, d: &lightcraft_develop::DevelopSettings) {
+    divider(ui);
+    padded(ui, |ui| {
+        ui.push_id(("remove-film-defects", id), |ui| {
+            let modes = [(false, "Whole scan", "scan"), (true, "Crop", "crop")];
+            if let Some(v) = crate::widgets::labeled_dropdown(ui, "filmDefectArea", "Search", "", &modes, app.ui.film_defect_crop)
+                && interactive
+            {
+                app.ui.film_defect_crop = v;
+            }
+            ui.add_space(4.0);
+            let running = app.tasks.is_running(crate::film_defects::LABEL);
+            if text_button(ui, "findFilmDefects", crate::i18n::tr("Find Film Defects"), false)
+                .on_hover_text(crate::i18n::tr("Heal the dust, hairs and scratches that are dark on a film scan, before conversion"))
+                .clicked()
+                && interactive
+                && !running
+            {
+                let mut params = json!({"sensitivity": f64::from(app.ui.film_defect_sensitivity)});
+                if app.ui.film_defect_crop {
+                    let r = d.crop.geometry.rect;
+                    params["area"] = json!([r.x0, r.y0, r.x1, r.y1]);
+                }
+                if let Err(e) = app.run("spot.findFilmDefects", params) {
+                    app.toast(ui.ctx(), e);
+                }
+            }
+        });
+    });
+    let spec = lightcraft_develop::ControlSpec {
+        id: "ui.filmDefectSensitivity",
+        label: "Sensitivity",
+        section: lightcraft_develop::Section::Detail,
+        min: 0.0,
+        max: 100.0,
+        default: 50.0,
+        step: 1.0,
+        decimals: 0,
+        track: lightcraft_develop::Track::Plain,
+    };
+    let out = crate::widgets::slider_salted(
+        ui,
+        &spec,
+        f64::from(app.ui.film_defect_sensitivity),
+        interactive,
+        None,
+        egui::Id::unique(("film-defect-sensitivity", id)),
+    );
+    if interactive && let Some(v) = out.value {
+        app.ui.film_defect_sensitivity = v as f32;
+    }
 }
 
 /// Tool Overlay: when the spot and mask pins show on the photo (Auto / Always / Selected / Never;

@@ -638,3 +638,31 @@ fn remove_captured_buttons_and_brushes_cannot_retarget_another_photo_or_selected
     assert_eq!(f.develop(), before);
     f.idle();
 }
+
+/// Find Film Defects is offered for a converted negative only. Its button runs the command through
+/// the background task (no edit while it runs), a uniform scan has no defects, and the slider is
+/// a UI setting that edits nothing.
+#[test]
+fn remove_find_film_defects_is_for_converted_negatives_and_runs_in_the_background() {
+    let mut f = Fixture::new(None, false, true);
+    assert!(!f.has("button:findFilmDefects") && !f.has("slider:ui.filmDefectSensitivity"), "not a negative");
+    let mut d = f.develop();
+    d.negative.enabled = true;
+    f.app.session.set_develop(f.ids[0], d, "Negative").unwrap();
+    f.frame(vec![]);
+    f.frame(vec![]);
+    assert!(f.has("button:findFilmDefects") && f.has("slider:ui.filmDefectSensitivity"));
+    let before = f.develop();
+    let undo = f.app.session.undo.len();
+    let journal = f.app.session.journal.len();
+    f.click("button:findFilmDefects");
+    assert!(f.app.tasks.is_running(crate::film_defects::LABEL), "the click starts the background search");
+    assert_eq!(f.app.session.journal.len(), journal, "the worker edits nothing");
+    assert!(crate::tasks::wait_for(&mut f.app, &f.ctx, crate::film_defects::LABEL, std::time::Duration::from_secs(60)));
+    assert_eq!(f.app.ui.toast.as_ref().map(|toast| toast.0.as_str()), Some(crate::i18n::tr("No film defects found")));
+    assert_eq!(f.develop().spots, before.spots);
+    assert_eq!(f.app.session.undo.len(), undo, "nothing found, no undo step");
+    f.track("ui.filmDefectSensitivity", 0.8);
+    assert!(f.app.ui.film_defect_sensitivity > 60.0 && f.develop().spots == before.spots);
+    f.idle();
+}

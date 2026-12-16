@@ -95,6 +95,7 @@ mod app;
 mod auto_settings;
 mod caches;
 mod clock;
+mod film_defects;
 mod services;
 
 #[cfg(test)]

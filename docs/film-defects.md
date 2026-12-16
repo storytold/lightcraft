@@ -45,6 +45,15 @@ long edge over 36 mm, the length of a 35 mm frame: a scan of a medium format fra
 frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest scale is clamped to
 0.8 px, so very low resolutions (under about 80 px/mm) see only the larger defects.
 
+## In the app
+
+For a photo with Convert Negative on, the Remove panel shows **Search** (Whole scan or Crop, the crop's
+rectangle), **Find Film Defects** and **Sensitivity**. The scan is read and searched on a worker, with
+a row in the activity stack ("Finding film defects", with its ✕ and a tile count) and nothing changes
+while it runs. When it ends the spots are added as one undo step and a toast states the count, or that
+none were found, or that the photo changed meanwhile and nothing was added. `wait: true` on the command
+runs it in place.
+
 ## The command
 
 `spot.findFilmDefects {sensitivity?, add?, area?, pxPerMm?}`

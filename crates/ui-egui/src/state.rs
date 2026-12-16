@@ -632,6 +632,9 @@ pub struct UiState {
     /// Remove tool: Visualize Spots (high-pass black/white view) and its threshold 0..100.
     pub visualize_spots: bool,
     pub spots_threshold: f32,
+    /// Remove tool: Find Film Defects, its sensitivity 0..100 and whether it searches only the crop.
+    pub film_defect_sensitivity: f32,
+    pub film_defect_crop: bool,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
     /// Folders kept in Local (Browse Folder…, Keep in Local / Add to Local; `local.addRoot`):
@@ -1012,6 +1015,8 @@ impl Default for UiState {
             eye_pet: false,
             visualize_spots: false,
             spots_threshold: 50.0,
+            film_defect_sensitivity: 50.0,
+            film_defect_crop: false,
             auto_advance: false,
             fullscreen: false,
             lights_out: LightsOut::On,
