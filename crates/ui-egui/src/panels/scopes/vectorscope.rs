@@ -57,7 +57,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let header_h = HEADER + if wraps { super::SPACE_LINE } else { 0.0 };
     let (r, _) = ui.allocate_exact_size(vec2(w, header_h + side + FOOTER), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(r, 0.0, t.button);
+    p.rect_filled(r, 0.0, t.field);
     // a hairline between it and the histogram above
     p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
     header(app, ui, r, &t, set, &labels, wraps);
@@ -273,7 +273,7 @@ fn paint_graticule(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, set: V
     for (rgb, chroma) in TARGETS.into_iter().zip(space.targets()) {
         let dot = c + (on_plot(plot, Vectorscope::REACH, chroma) - c).normalized() * rim;
         p.circle_filled(dot, 4.5, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-        p.circle_stroke(dot, 4.5, Stroke::new(1.5, t.button));
+        p.circle_stroke(dot, 4.5, Stroke::new(1.5, t.field));
     }
     if set.skin_tones {
         paint_skin_badge(p, at_angle(plot, SkinTones::center_in(space), rim), t);
@@ -377,7 +377,7 @@ fn paint_skin_range(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, space
 
 /// The skin badge on the rim: a head and shoulders in a ring (our own glyph).
 fn paint_skin_badge(p: &egui::Painter, at: Pos2, t: &Tokens) {
-    p.circle_filled(at, BADGE, t.button);
+    p.circle_filled(at, BADGE, t.field);
     p.circle_stroke(at, BADGE, Stroke::new(1.25, t.text_label));
     p.circle_filled(at + vec2(0.0, -2.4), 2.4, t.text_label);
     let shoulders: Vec<Pos2> = (0..=10)

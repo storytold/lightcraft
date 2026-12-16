@@ -224,7 +224,7 @@ fn settings_choices_change_by_pointer_enter_and_space_with_a_visible_focus_ring(
             rect_shapes(&clipped.shape, &mut rects);
         }
         let t = Tokens::get(&frames.ctx);
-        let focus_visible = rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.accent);
+        let focus_visible = rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.focus);
         assert_eq!(focus_visible, activation.is_some(), "keyboard focus is visible; pointer focus does not add a ring");
     }
 }
