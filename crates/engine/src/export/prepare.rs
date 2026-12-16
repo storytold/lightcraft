@@ -20,8 +20,9 @@ pub struct Exported {
     /// all known (which are private can't be told): why. A location removed by the options or by a
     /// private location it is inside is not reported.
     pub location_removed: Option<String>,
-    /// The JPEG quality a file-size limit (`limitKb`) settled on: the highest up to the requested
-    /// quality whose file fits. None without a limit.
+    /// The JPEG quality a file-size limit (`limitKb`) settled on: found by a search up to the requested
+    /// quality for the highest whose file fits. The search assumes the size grows with the quality, so
+    /// the result can be slightly below the true highest. None without a limit.
     pub limit_quality: Option<u8>,
 }
 

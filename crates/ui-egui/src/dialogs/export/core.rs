@@ -187,8 +187,12 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     export_quality_rows(ui, t, opts, limit_kb);
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
-        export_limit_warning(app, ui, t, opts, *full_size, resize, *limit_kb);
-        export_output_rows(app, ui, opts, (!*full_size).then_some(*resize), photos.as_ref().map(|(_, ids)| ids.as_slice()));
+        let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
+        if opts.format == lightcraft_engine::export::ExportFormat::Jpeg && *limit_kb > 0 && size_limit_tight(app, held, *full_size, resize, *limit_kb)
+        {
+            export_limit_warning(ui, t);
+        }
+        export_output_rows(app, ui, opts, (!*full_size).then_some(*resize), held);
     } else {
         // an original, or a DNG of it, still leaves its location out when this is on (and is refused
         // when its file holds one): the setting stays in view, so it can be seen and turned off
@@ -385,19 +389,16 @@ fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, 
 
 /// Export dialog: the caution when a JPEG size limit is tight at the chosen size. Issue #3033: too
 /// few bytes per pixel break skies into flat blocks.
-fn export_limit_warning(
-    app: &mut LightcraftApp,
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    opts: &ExportOptions,
-    full_size: bool,
-    resize: &Resize,
-    limit_kb: u32,
-) {
-    use lightcraft_engine::export::ExportFormat as F;
-    if opts.format == F::Jpeg && limit_kb > 0 && size_limit_tight(app, full_size, resize, limit_kb) {
-        let warn = "At this size the limit leaves little data per pixel, so skies and other smooth areas can turn blotchy. A smaller size or a larger limit keeps more quality.";
-        ui.label(egui::RichText::new(crate::i18n::tr(warn)).color(t.caution));
+fn export_limit_warning(ui: &mut egui::Ui, t: &Tokens) {
+    let warn = "At this size the limit leaves little data per pixel, so skies and other smooth areas can turn blotchy. A smaller size or a larger limit keeps more quality.";
+    // the sentence is in the text colour (the caution colour is under 4.5:1 on the light themes);
+    // the mark in front of it carries the caution colour
+    let mut job = egui::text::LayoutJob::default();
+    egui::RichText::new("⚠ ").color(t.caution).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    egui::RichText::new(crate::i18n::tr(warn)).color(t.text).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    let shown = ui.add(egui::Label::new(job).wrap());
+    if crate::panels::detail::host::live(ui) {
+        crate::widgets::announce_live(&shown);
     }
 }
 
