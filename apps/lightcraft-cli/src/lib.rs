@@ -839,8 +839,10 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
             };
             if reply["ok"] != true {
                 failed += 1;
-            } else if method == Some("ui.screenshot") {
-                // a screenshot the script took, with or without a path: no final one is written
+            }
+            if method == Some("ui.screenshot") {
+                // the script asked for a screenshot (with or without a path, and even if it failed):
+                // the final -o one is for a script that took none, not a second copy of its own
                 wrote_output = true;
             }
             if let Some(o) = reply.as_object_mut() {
