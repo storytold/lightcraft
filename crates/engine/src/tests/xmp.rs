@@ -3144,6 +3144,9 @@ fn file_commands_act_on_named_photos_without_a_selection() {
     let r = s.execute("photo.setCaptureTime", &json!({"ids": ids, "time": "2026-05-04T03:02:01"})).unwrap();
     let after = s.catalog.photo(id).unwrap().captured.clone();
     assert!(after != before && after.as_deref().is_some_and(|t| t.starts_with("2026-05-04T03:02:01")), "{r}");
+    // (a photo named twice is changed and counted once)
+    let r = s.execute("photo.setCaptureTime", &json!({"ids": [id.0, id.0], "time": "2026-05-05T03:02:01"})).unwrap();
+    assert_eq!((r["changed"].clone(), r["captured"].as_array().map(Vec::len)), (json!(1), Some(1)), "{r}");
     let r = s.execute("photo.saveMetadataToFile", &json!({"ids": ids})).unwrap();
     assert_eq!(r["written"], json!([src.join("photo.xmp").to_string_lossy()]), "{r}");
     let r = s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();

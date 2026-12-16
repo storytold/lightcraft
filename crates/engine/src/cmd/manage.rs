@@ -187,7 +187,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 |s, p| {
                     use lightcraft_catalog::dates::{iso_seconds, normalize_iso, shift_iso};
                     let c = "photo.setCaptureTime";
-                    let targets: Vec<_> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some()).collect();
+                    // each photo once, however often `ids` names it
+                    let mut seen = std::collections::HashSet::new();
+                    let targets: Vec<_> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some() && seen.insert(*id)).collect();
                     if targets.is_empty() {
                         return Err(bad(c, "no photos"));
                     }
