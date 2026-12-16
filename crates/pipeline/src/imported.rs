@@ -104,6 +104,13 @@ impl ImportedProfile {
         (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0) || self.look.as_ref().is_some_and(|l| l.applies_at(amount))
     }
 
+    /// Whether the profile is in the render of `effective` (the settings [`crate::profiles::effective`] gave, its look
+    /// applied) at Amount `amount`: its LUT at an Amount above 0, or a look that changed them
+    /// ([`crate::profiles::Look::applied_to`]: a look the photo's own point curve blocks whole applied nothing).
+    pub fn applied_to(&self, effective: &lightcraft_develop::DevelopSettings, amount: f64) -> bool {
+        (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0) || self.look.as_ref().is_some_and(|l| l.applied_to(effective, amount))
+    }
+
     /// Whether a photo from camera `camera` (its maker and model, as the catalog has them) may use it.
     pub fn fits_camera<'a>(&self, camera: impl Into<PhotoCamera<'a>>) -> bool {
         let camera = camera.into();

@@ -246,3 +246,37 @@ fn an_sdr_only_profile_at_no_amount_leaves_the_photos_vignette_alone() {
     // a profile without an Amount applies at any: the headroom stays
     assert!(corner(Some((0.0, false))) > 0.4, "a profile without an Amount is in the render: the headroom stays");
 }
+
+/// A profile made for SDR only whose look is only a master point curve, on a photo with a master curve of its own (which
+/// stays: two point curves don't add up), applies nothing: the photo's own darkening vignette darkens the whole HDR
+/// value at 100 % as at 0 %. With no curve of its own the look's curve applies, and the headroom stays. Before, the
+/// Amount alone decided, and the photo's vignette darkened the highlights less at 100 % although nothing of the look was
+/// in the render.
+#[test]
+fn an_sdr_only_look_the_photos_own_curve_blocks_leaves_the_photos_vignette_alone() {
+    let (w, h) = (96, 64);
+    let mut src = Rgb32f::new(w, h);
+    src.data.fill([6.0, 6.0, 6.0]);
+    let mut look = DevelopSettings::default();
+    look.curve.master = vec![lightcraft_geom::Point::new(0.0, 0.1), lightcraft_geom::Point::new(1.0, 1.0)];
+    let corner = |amount: f64, own_curve: bool| {
+        let mut info = raw();
+        let reg = crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), sdr_only: true, ..Default::default() };
+        info.profiles.set("test:sdr-only-curve", reg);
+        let mut s = hdr_on(3.0);
+        s.vignette.amount = -100.0;
+        s.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+        if own_curve {
+            s.curve.master = vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 0.9)];
+        }
+        s.profile.id = "test:sdr-only-curve".into();
+        s.profile.amount = amount;
+        let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+        let out = render(&src, &info, &s, &req);
+        let Some(DeepSamples::F32(v)) = out.deep.map(|d| d.samples) else { panic!("float samples") };
+        v[0]
+    };
+    let (at_zero, at_full) = (corner(0.0, true), corner(100.0, true));
+    assert!((at_full - at_zero).abs() < 1e-4, "the look applies nothing: {at_full} vs {at_zero}");
+    assert!(corner(100.0, false) > 0.4, "the look's curve applies: the headroom stays");
+}

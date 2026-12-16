@@ -79,6 +79,26 @@ impl Look {
         !self.is_empty() && (!self.supports_amount || (amount / 100.0).clamp(0.0, 2.0) > 0.0)
     }
 
+    /// Whether the look changed `effective` (the settings [`effective`] gave, the look applied) at profile Amount
+    /// `amount`: it [`applies_at`](Self::applies_at) that Amount and something of it is in them. A look whose only
+    /// part is a point curve the photo has one of its own of (which stays: [`Self::apply`]) applied nothing.
+    pub fn applied_to(&self, effective: &DevelopSettings, amount: f64) -> bool {
+        if !self.applies_at(amount) {
+            return false;
+        }
+        if !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() {
+            return true;
+        }
+        let k = self.strength(amount);
+        let c = &effective.curve;
+        self.curves.iter().zip([&c.master, &c.red, &c.green, &c.blue]).any(|(theirs, mine)| theirs.as_ref().is_some_and(|t| scaled(t, k) == *mine))
+    }
+
+    /// The Amount `amount` (0–200 %) as the fraction the look applies at: 1 for a look without an Amount.
+    fn strength(&self, amount: f64) -> f64 {
+        if self.supports_amount { (amount / 100.0).clamp(0.0, 2.0) } else { 1.0 }
+    }
+
     /// Whether the look changes anything.
     pub fn is_empty(&self) -> bool {
         self.deltas.is_empty() && !self.bw && self.curves.iter().all(Option::is_none) && self.vignette_style.is_none()
@@ -137,10 +157,15 @@ impl Look {
             if let Some(c) = theirs
                 && identity(mine)
             {
-                *mine = c.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect();
+                *mine = scaled(c, k);
             }
         }
     }
+}
+
+/// A look's point curve `c` at `k` (the Amount as a fraction, 0–2): each point moved that far from the diagonal.
+fn scaled(c: &[Point], k: f64) -> Vec<Point> {
+    c.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect()
 }
 
 /// The settings the pipeline actually renders: user settings plus the profile's look (an imported
@@ -158,7 +183,7 @@ pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a
     let Some(look) = info.profiles.look(&s.profile.id).filter(|l| !l.is_empty()) else {
         return out;
     };
-    let k = if look.supports_amount { (s.profile.amount / 100.0).clamp(0.0, 2.0) } else { 1.0 };
+    let k = look.strength(s.profile.amount);
     if k.is_nan() || k <= 0.0 {
         return out;
     }
