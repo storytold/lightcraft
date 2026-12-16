@@ -87,6 +87,8 @@ pub struct ImportDialog {
     pub folder_template: String,
     /// Copy: file-name template for the copies ("" = keep the names).
     pub rename: String,
+    /// Per-import override of the library's camera-based creator preference.
+    pub use_creator_rules: Option<bool>,
     /// Metadata preset name ("" = none).
     pub metadata_preset: String,
     /// Copy: raws are copied as DNG.
@@ -307,7 +309,8 @@ impl ImportDialog {
     /// Keywords or a preset are set while a checked browsed photo would join the library as it is:
     /// the engine applies them to new files only, so the review says so.
     fn options_skip_browsed(&self) -> bool {
-        let has_options = !self.keywords().is_empty() || !self.preset.is_empty() || !self.metadata_preset.is_empty();
+        let has_options =
+            self.use_creator_rules == Some(true) || !self.keywords().is_empty() || !self.preset.is_empty() || !self.metadata_preset.is_empty();
         has_options && (0..self.candidates.len()).any(|i| self.promotes_browsed(i))
     }
     fn keywords(&self) -> Vec<String> {

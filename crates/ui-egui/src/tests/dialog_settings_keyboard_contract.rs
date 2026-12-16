@@ -174,6 +174,27 @@ fn tab_and_shift_tab_reach_real_import_controls_and_the_close_footer() {
 }
 
 #[test]
+fn tab_to_camera_creator_rules_scrolls_the_import_page_to_the_focused_control() {
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()), [960.0, 680.0], 1.0);
+    show(&mut h, "import");
+    let target = "button:creatorRuleAdd";
+    for _ in 0..64 {
+        key(&mut h, "Tab");
+        if let Some((_, hit)) = h.app.widget_hits.iter().find(|(name, _)| name == target)
+            && craft::ui::runtime::focus::is_focused(&h.view.ctx, hit.id)
+        {
+            assert!(h.settle(T));
+            let rect = |name| h.app.widgets.iter().find(|(n, _)| n == name).unwrap().1;
+            assert!(rect("settings:pageRoom").contains(rect(target).center()));
+            key(&mut h, "Enter");
+            assert!(h.app.widgets.iter().any(|(name, _)| name == "field:creatorRuleMake"));
+            return;
+        }
+    }
+    panic!("Tab never reached Add Camera Rule");
+}
+
+#[test]
 fn escape_after_a_keyboard_reached_checkbox_closes_settings() {
     let mut h = fixture();
     show(&mut h, "import");

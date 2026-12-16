@@ -93,6 +93,10 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         organize,
         rename: str_param(p, "rename").map(str::to_string),
         rename_start,
+        use_creator_rules: p
+            .get("useCreatorRules")
+            .map(|v| v.as_bool().ok_or_else(|| bad("library.import", "useCreatorRules must be true or false")))
+            .transpose()?,
         metadata_preset,
         convert_dng: bool_or(p, "dng", false),
         backup,
