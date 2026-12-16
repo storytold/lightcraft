@@ -12,15 +12,16 @@ use crate::media::{DecodedSource, FileLoader, SourceLevel, SourceRef};
 use crate::presets::preset_brings_auto_wb;
 use lightcraft_raw::dcp::DcpProfile;
 
-/// What a new photo's file gave for its Auto white balance: the thumbnail source it decodes to, or the Auto measured on
-/// it. Auto depends on the pixels, the decoder's facts and the conversion of a negative alone
+/// What a new photo's file gave for its Auto white balance: the thumbnail source it decodes to, or the Autos measured on
+/// it, one for each conversion of a negative the photo's settings may end with. Auto depends on the pixels, the decoder's facts and the conversion of a negative alone
 /// ([`lightcraft_pipeline::negative::positive`] reads nothing else), so the pixels are dropped as soon as it is measured
 /// and a file holds a few bytes instead of the thumbnail's 3 MiB. Only a file that is read before the settings it may
 /// end with are known keeps its pixels until it is measured.
 pub(super) struct AutoRead {
     /// The decode. When `measured`, its image is empty and its facts are the ones Auto uses.
     src: DecodedSource,
-    measured: Option<Measured>,
+    /// One Auto per distinct conversion; empty while the pixels are kept.
+    measured: Vec<Measured>,
 }
 
 /// An Auto `(temp, tint)` and the conversion of a negative it was worked out on.
@@ -45,7 +46,7 @@ impl std::fmt::Debug for AutoRead {
         f.debug_struct("AutoRead")
             .field("width", &self.src.image.width)
             .field("height", &self.src.image.height)
-            .field("measured", &self.measured.as_ref().map(|m| m.wb))
+            .field("measured", &self.measured.iter().map(|m| m.wb).collect::<Vec<_>>())
             .finish()
     }
 }
@@ -53,36 +54,45 @@ impl std::fmt::Debug for AutoRead {
 impl AutoRead {
     #[cfg(test)]
     pub(super) fn has_pixels(&self) -> bool {
-        self.measured.is_none()
+        self.measured.is_empty()
     }
 
-    /// Whether the Auto is that of a converted negative.
+    /// Whether an Auto is that of a converted negative.
     #[cfg(test)]
     pub(super) fn converts(&self) -> bool {
-        self.measured.as_ref().is_some_and(|m| m.negative.is_some())
+        self.measured.iter().any(|m| m.negative.is_some())
     }
 
     /// The Auto of `src` as it is, measured now and its pixels dropped, unless `keep_pixels` or the decoder gave no
     /// facts to keep.
     fn new(src: DecodedSource, keep_pixels: bool) -> Self {
-        if keep_pixels { AutoRead { src, measured: None } } else { Self::measure(src, None) }
+        if keep_pixels { AutoRead { src, measured: Vec::new() } } else { Self::measure(src, &[]) }
     }
 
-    /// The Auto of `src` on the positive the settings `d` give, measured now and its pixels dropped (unless the decoder
-    /// gave no facts to keep). `d` has the measurement of the scan, if there is one.
-    pub(super) fn new_for(src: DecodedSource, d: &lightcraft_develop::DevelopSettings) -> Self {
-        Self::measure(src, Some(d))
+    /// The Auto of `src` on the positive each of the settings `ds` gives, measured now and its pixels dropped (unless the
+    /// decoder gave no facts to keep). One Auto is worked out for each distinct conversion among `ds`, and shared by the
+    /// settings that have it. Each has the measurement of the scan, if there is one.
+    pub(super) fn new_for(src: DecodedSource, ds: &[&lightcraft_develop::DevelopSettings]) -> Self {
+        Self::measure(src, ds)
     }
 
-    fn measure(src: DecodedSource, d: Option<&lightcraft_develop::DevelopSettings>) -> Self {
+    /// `ds` empty: the Auto of the source as it is.
+    fn measure(src: DecodedSource, ds: &[&lightcraft_develop::DevelopSettings]) -> Self {
         let Some(info) = src.info.as_ref() else {
-            return AutoRead { src, measured: None };
+            return AutoRead { src, measured: Vec::new() };
         };
-        let wb = match d {
-            Some(d) => lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, d), info),
-            None => lightcraft_pipeline::auto::auto_wb(&src.image, info),
-        };
-        let negative = d.filter(|d| lightcraft_pipeline::negative::enabled(d)).map(|d| d.negative.clone());
+        let mut measured: Vec<Measured> = Vec::new();
+        for d in ds {
+            if measured.iter().any(|m| m.fits(d)) {
+                continue;
+            }
+            let wb = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src.image, d), info);
+            let negative = lightcraft_pipeline::negative::enabled(d).then(|| d.negative.clone());
+            measured.push(Measured { wb, negative });
+        }
+        if ds.is_empty() {
+            measured.push(Measured { wb: lightcraft_pipeline::auto::auto_wb(&src.image, info), negative: None });
+        }
         // (what `normalize_wb` reads, and what decides whether the profile and lens the decode used fit a photo)
         let info = lightcraft_pipeline::SourceInfo {
             raw: info.raw,
@@ -93,10 +103,7 @@ impl AutoRead {
             ..Default::default()
         };
         let empty = Arc::new(lightcraft_raster::Rgb32f::from_fn(0, 0, |_, _| [0.0; 3]));
-        AutoRead {
-            src: DecodedSource { image: empty, info: Some(info), denoised: None, camera_tone: None, ..src },
-            measured: Some(Measured { wb, negative }),
-        }
+        AutoRead { src: DecodedSource { image: empty, info: Some(info), denoised: None, camera_tone: None, ..src }, measured }
     }
 
     /// Store in `d`, the settings of photo `p`, the Auto white balance of this read, when it is the source they develop
@@ -107,13 +114,14 @@ impl AutoRead {
             return false;
         }
         let info = self.src.info_or(crate::media::source_info(p));
-        match &self.measured {
-            // (right only while `d` gives the positive it was worked out on; the camera profile deleted since the decode
-            // is caught by `decoded_fits`)
-            Some(m) if m.fits(d) => crate::store_auto_wb(m.wb, &info, d),
-            Some(_) => return false,
-            None => crate::work_out_auto_wb(&self.src.image, &info, d),
+        if self.measured.is_empty() {
+            crate::work_out_auto_wb(&self.src.image, &info, d);
+            return true;
         }
+        // (right only while `d` gives a positive one of the Autos was worked out on; the camera profile deleted since the
+        // decode is caught by `decoded_fits`)
+        let Some(m) = self.measured.iter().find(|m| m.fits(d)) else { return false };
+        crate::store_auto_wb(m.wb, &info, d);
         true
     }
 }

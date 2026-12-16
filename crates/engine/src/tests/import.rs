@@ -6669,3 +6669,30 @@ fn a_cancel_during_the_scan_reads_of_a_copy_removes_its_copies_and_backups() {
     assert!(backup.join("two.png").is_file(), "a backup that was there before the import stays");
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// The import look of a default preset that brings Auto without converting gets the Auto of its own (unconverted)
+/// positive when the import's own preset converts a negative: Reset Edits restores the photo's Auto, not the preset's numbers.
+#[test]
+fn the_import_look_of_a_converted_import_gets_the_auto_of_its_own_unconverted_positive() {
+    use crate::import::ImportOptions;
+    use lightcraft_develop::WbMode;
+    let src = temp_dir("negative-import-look-auto");
+    write_scan_png(&src.join("one.png"), 40, 512, 341);
+    let mut s = Session::new().with_fs();
+    let convert =
+        converting_preset("user.2.auto-convert", json!({"wb": {"mode": "auto", "temp": 2500.0, "tint": -10.0, "scale": "kelvin"}, "crop": null}));
+    s.presets.push(auto_foreign_preset());
+    s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+    import_report(&mut s, &src, &["one.png"], ImportOptions { preset: Some(convert), ..Default::default() });
+    let p = photo_named(&s, "one.png");
+    assert!(p.develop.negative.enabled && p.develop.negative.measured.is_some());
+    let look = p.import_look.as_ref().expect("the default preset's look");
+    assert!(!look.negative.enabled && look.wb.mode == WbMode::Auto);
+    let (src_image, info) = (s.source_now(p.id, crate::media::SourceLevel::Thumb).unwrap(), s.source_info(p.id));
+    let mut own = (**look).clone();
+    crate::work_out_auto_wb(&src_image, &info, &mut own);
+    assert_eq!((look.wb.temp, look.wb.tint), (own.wb.temp, own.wb.tint), "the Auto of the unconverted positive");
+    assert_ne!((look.wb.temp, look.wb.tint), (3000.0, 40.0), "not the preset's numbers");
+    assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "not the converted positive's Auto");
+    let _ = std::fs::remove_dir_all(src);
+}
