@@ -2565,3 +2565,40 @@ fn a_zip_profile_gets_one_group_however_the_zip_is_found() {
     assert_eq!(looks(&s), looks(&t));
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// A preset's camera check goes by the profile the preset composes at its Amount: below half Amount that is the photo's
+/// import profile, not the preset's. At 30 % a preset naming a profile made for another camera gives the photo its
+/// import profile (which fits) and says nothing kept; a preset naming a profile that fits, whose import profile no
+/// longer does, leaves the photo its own profile, in the preview as in the commit. At 100 % the preset's profile that
+/// can't go on the photo is left out and the rest applies, as before. Before, the preset's own profile decided at
+/// every Amount.
+#[test]
+fn a_presets_camera_check_uses_the_profile_its_amount_composes() {
+    use crate::presets::apply_preset_to_photo;
+    let mut current = lightcraft_develop::DevelopSettings::default();
+    current.profile.id = "lc.neutral".into();
+    let mut original = lightcraft_develop::DevelopSettings::default();
+    original.profile.id = "lc.vivid".into();
+    let preset = |id: &str| lightcraft_develop::Preset {
+        id: "user.amount-check".into(),
+        name: "Amount check".into(),
+        group: "Test".into(),
+        settings: json!({"profile": {"id": id, "amount": 80}, "light": {"exposure": 0.5}}),
+        favorite: false,
+        builtin: false,
+    };
+    let info = lightcraft_pipeline::SourceInfo::default();
+    // the preset's profile is made for another camera; the import profile fits
+    let fits = |id: &str| id != "lut:s1-only";
+    let (d, kept) = apply_preset_to_photo(&preset("lut:s1-only"), &current, Some(&original), 0.3, &info, &fits);
+    assert_eq!((d.profile.id.as_str(), kept), ("lc.vivid", false), "30 %: the import profile, which fits");
+    let (d, kept) = apply_preset_to_photo(&preset("lut:s1-only"), &current, Some(&original), 1.0, &info, &fits);
+    assert_eq!((d.profile.id.as_str(), kept), ("lc.neutral", true), "100 %: the photo keeps its own");
+    assert_eq!(d.light.exposure, 0.5, "and takes the rest");
+    // the import profile no longer fits; the preset's does
+    let fits = |id: &str| id != "lc.vivid";
+    let (d, kept) = apply_preset_to_photo(&preset("lc.color"), &current, Some(&original), 0.3, &info, &fits);
+    assert_eq!((d.profile.id.as_str(), kept), ("lc.neutral", true), "30 %: the import profile can't go on it");
+    let (d, kept) = apply_preset_to_photo(&preset("lc.color"), &current, Some(&original), 1.0, &info, &fits);
+    assert_eq!((d.profile.id.as_str(), kept), ("lc.color", false));
+}

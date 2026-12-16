@@ -834,13 +834,19 @@ pub fn apply_preset_to_photo(
         }
         next
     };
-    // the preset's profile is left out whole when it can't go on the photo (its Amount too); the photo kept its own
-    // only when the preset would have changed it ([`kept_own_profile`]: at 0 % it would not)
-    if !profile_left_out(&preset.settings, None, fits) {
-        return (apply(preset), false);
+    // the profile the preset composes at `amount` decides (below half Amount that is the import state's, not the
+    // preset's: [`Preset::apply_on`]): one that can't go on the photo is left out whole (its Amount too), and the photo
+    // keeps its own, as the commit does ([`fit_profile`]), so the preview is what is stored. The preset's own profile
+    // that can't go on the photo is left out as well whenever the photo's would change, an Amount carried alone on it
+    // included. The photo kept its own only when the preset would have changed it ([`kept_own_profile`]: at 0 % it would
+    // not)
+    let asked = apply(preset);
+    let choice = |p: &Profile| (p.id.clone(), p.amount);
+    let changes = choice(&asked.profile) != choice(&current.profile);
+    if fits(&asked.profile.id) || !(changes || profile_left_out(&preset.settings, None, fits)) {
+        return (asked, false);
     }
     let fitted = apply(&Preset { settings: without_profile(&preset.settings), ..preset.clone() });
-    let asked = apply(preset);
     let kept = kept_own_profile(&current.profile, &asked.profile, &fitted.profile);
     (fitted, kept)
 }
