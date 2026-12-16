@@ -417,6 +417,12 @@ impl MediaCache {
         self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
     }
 
+    /// Every imported camera profile as [`MediaCache::camera_profile_named`] gives it, by id: what an import's worker
+    /// decodes with, as the session would.
+    pub(crate) fn camera_profiles_by_id(&self) -> HashMap<String, (String, Arc<DcpProfile>)> {
+        self.camera_profiles.keys().filter_map(|id| self.camera_profile_named(id).map(|found| (id.clone(), found))).collect()
+    }
+
     /// What the imported camera profiles decode to, as one number: it changes when a profile is added, removed or
     /// replaced by other data under the same id, whatever the catalog did.
     pub fn camera_profiles_stamp(&self) -> u64 {

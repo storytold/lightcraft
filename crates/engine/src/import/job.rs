@@ -71,6 +71,8 @@ pub struct ImportJob {
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// How the files that may end on a preset's Auto white balance are read ([`super::auto_read`]).
     auto_reader: super::auto_read::AutoReader,
+    /// How the scans a converting import measures are read ([`super::negative_read`]).
+    scan_reader: super::negative_read::ScanReader,
 }
 
 /// The outcome of [`ImportJob::prepare`] for one batch, in file order.
@@ -115,6 +117,9 @@ pub(super) struct ReadyFile {
     /// The file's thumbnail source, read for the Auto white balance of a preset ([`super::auto_read`]); `None` when
     /// no preset of the import names Auto, or the file did not decode.
     pub(super) auto_read: Option<super::auto_read::AutoRead>,
+    /// The measurement of the scan, when the settings the file is predicted to end with convert a negative without one
+    /// ([`super::negative_read`]).
+    pub(super) scan: Option<super::negative_read::ScanRead>,
 }
 
 impl Prepared {
@@ -181,7 +186,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, backup, auto_read } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, backup, auto_read, scan } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -203,7 +208,7 @@ impl Prepared {
                     })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, auto_read })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, auto_read, scan })));
             }
         }
         self.items = items;
@@ -280,6 +285,7 @@ impl ImportJob {
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         let auto_reader = super::auto_read::AutoReader::new(s, &opts);
+        let scan_reader = super::negative_read::ScanReader::new(s, &opts);
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
@@ -304,6 +310,7 @@ impl ImportJob {
             read_total: Default::default(),
             read_done: Default::default(),
             auto_reader,
+            scan_reader,
         })
     }
 
@@ -700,11 +707,16 @@ impl ImportJob {
                 placed: None,
                 backup,
                 auto_read: None,
+                scan: None,
             }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
         // (the slow part of Auto white balance for the preset's photos: here, not in the commit on the session's thread)
         if self.auto_reader.read(&mut out.items, cancel) {
+            out.cut_short = true;
+        }
+        // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
+        if self.scan_reader.read(&mut out.items, cancel) {
             out.cut_short = true;
         }
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may

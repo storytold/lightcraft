@@ -1,7 +1,7 @@
 use super::defaults::apply_import_defaults;
 use super::files::copy_into;
 use super::job::{Prepared, PreparedItem, ReadyFile};
-use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
+use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
@@ -179,7 +179,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     }
     let backup =
         backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, auto_read: None }))
+    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, auto_read: None, scan: None }))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -365,7 +365,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, auto_read } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, auto_read, scan } = *r;
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
@@ -447,6 +447,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 }
                 report.imported.push(id.0);
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
+                // (before the Auto white balance: it is worked out on the positive, which the measurement shapes)
+                if let Some(reason) = super::negative_read::store(scan, &mut p) {
+                    report.not_measured.push(NotMeasured { id: id.0, reason });
+                }
                 preset_auto.work_out(s, &mut p, auto_read.as_ref());
                 p.local = opts.local;
                 if opts.local {

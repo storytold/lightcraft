@@ -327,6 +327,7 @@ mod tests {
             placed: None,
             backup: None,
             auto_read: None,
+            scan: None,
         };
         assert_eq!(reader.default_for(&file(None)), Some("raw-default"));
         assert_eq!(reader.default_for(&file(Some("unsupported variant"))), Some("other-default"));

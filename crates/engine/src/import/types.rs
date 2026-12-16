@@ -244,6 +244,17 @@ pub struct ImportReport {
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// Imported photos whose settings convert a negative and that have no measurement of the scan, and why (Convert
+    /// Negative then uses the film preset's levels).
+    #[serde(rename = "notMeasured", skip_serializing_if = "Vec::is_empty")]
+    pub not_measured: Vec<NotMeasured>,
+}
+
+/// A photo imported with Convert Negative on and no measurement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NotMeasured {
+    pub id: u64,
+    pub reason: String,
 }
 
 /// A structured diagnostic from foreign XMP develop settings.

@@ -51,7 +51,7 @@ fn balance(p: &Value, c: &str) -> Result<Option<bool>> {
 
 /// The scan the measurement and the pickers read: the preview-size source, so a picked colour and
 /// the measurement it sits next to come from the same pixels.
-const SCAN: SourceLevel = SourceLevel::Preview;
+pub(crate) const SCAN: SourceLevel = SourceLevel::Preview;
 
 /// Measures photo `id` inside its crop, straightened as the render shows it, `border` in from each
 /// edge. `neutral` is the stored choice of how the measurement balances colour.
@@ -292,7 +292,7 @@ pub(crate) struct Unmeasured {
 }
 
 /// What measuring a frame found: its measurement, or why it has none.
-type Found = std::result::Result<lightcraft_develop::NegativeMeasurement, Unmeasured>;
+pub(crate) type Found = std::result::Result<lightcraft_develop::NegativeMeasurement, Unmeasured>;
 
 /// The reason an error gives, without the command it came from.
 fn reason(e: crate::EngineError) -> String {
@@ -305,6 +305,15 @@ fn reason(e: crate::EngineError) -> String {
 /// How many scans are held decoded at once while a selection is read: a core's worth, as the Auto white balance reads.
 fn read_batch() -> usize {
     rayon::current_num_threads().clamp(1, 16)
+}
+
+/// Measures the scan `src` of a photo with settings `d`, inside its crop and orientation, with its measurement border and
+/// balance choice: what switching the conversion on measures.
+pub(crate) fn measure_read(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, c: &str) -> Found {
+    match try_measure_scan(src, d, d.negative.measure_border, d.negative.measure_neutral, c) {
+        Ok(found) => found.map_err(|why| Unmeasured { why, flat: true }),
+        Err(e) => Err(Unmeasured { why: reason(e), flat: false }),
+    }
 }
 
 /// Measures each photo of `asked` on its own scan, with its own settings (crop, orientation, border and balance
@@ -322,10 +331,7 @@ pub(crate) fn measure_each(s: &mut Session, asked: &[(crate::PhotoId, std::sync:
             .zip(chunk.par_iter())
             .map(|((_, read), (_, d))| {
                 let (src, _) = read.map_err(|why| Unmeasured { why, flat: false })?;
-                match try_measure_scan(&src, d, d.negative.measure_border, d.negative.measure_neutral, c) {
-                    Ok(found) => found.map_err(|why| Unmeasured { why, flat: true }),
-                    Err(e) => Err(Unmeasured { why: reason(e), flat: false }),
-                }
+                measure_read(&src, d, c)
             })
             .collect();
         out.extend(chunk.iter().map(|(id, _)| *id).zip(found));

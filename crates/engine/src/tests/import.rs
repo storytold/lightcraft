@@ -6342,3 +6342,206 @@ fn a_cancel_before_the_auto_reads_imports_no_photo_on_the_presets_numbers() {
     assert!(s.catalog.photos().all(|p| p.develop.wb.temp != 3000.0), "no photo keeps the preset's numbers");
     let _ = std::fs::remove_dir_all(src);
 }
+
+// ---- measuring the negatives an import converts
+
+/// A preset that switches Convert Negative on, with the settings the measurement reads: a crop and a measurement border.
+fn converting_preset(id: &str, extra: serde_json::Value) -> lightcraft_develop::Preset {
+    let mut settings = json!({
+        "negative": {"enabled": true, "measure_border": 0.2},
+        "crop": {"geometry": {"rect": {"x0": 0.1, "y0": 0.05, "x1": 0.9, "y1": 0.75}}},
+    });
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        // (null: the preset leaves it out)
+        match v.is_null() {
+            true => drop(settings.as_object_mut().and_then(|o| o.remove(k))),
+            false => settings[k] = v.clone(),
+        }
+    }
+    lightcraft_develop::Preset { id: id.into(), name: id.into(), group: "User Presets".into(), settings, favorite: false, builtin: false }
+}
+
+/// A PNG with a tonal range in every channel (a scan can be measured), distinct per seed.
+fn write_scan_png(path: &Path, seed: u8, w: usize, h: usize) {
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            [(x * 220 / w) as u8 + 20, (y * 200 / h) as u8 + 30, ((x + y) * 180 / (w + h)) as u8 + seed % 40, 255]
+        })
+        .collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    // (undated files take the clock's time, as `write_png` pins them)
+    let secs = crate::import::local_instant(CLOCK).and_then(|s| u64::try_from(s).ok()).unwrap_or(0);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+}
+
+/// A PNG of one color: a frame with no tonal range.
+fn write_flat_png(path: &Path) {
+    let img = lightcraft_raster::Rgba8 { width: 48, height: 32, data: vec![[120, 90, 60, 255]; 48 * 32] };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn import_report(s: &mut Session, dir: &Path, names: &[&str], opts: crate::import::ImportOptions) -> crate::import::ImportReport {
+    let paths: Vec<String> = names.iter().map(|n| dir.join(n).to_string_lossy().into_owned()).collect();
+    crate::import::import_with(s, &paths, &opts).unwrap()
+}
+
+fn photo_named(s: &Session, name: &str) -> std::sync::Arc<lightcraft_catalog::Photo> {
+    s.catalog.photos().find(|p| p.file_name == name).unwrap().clone()
+}
+
+/// A scan imported with the conversion on is measured as `develop.negative` measures a photo it switches on: inside the
+/// photo's own crop and with its own border.
+#[test]
+fn an_import_that_converts_a_negative_measures_the_scan() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("negative-import-measured");
+    write_scan_png(&src.join("one.png"), 40, 200, 140);
+    let mut s = Session::new().with_fs();
+    let preset = converting_preset("user.2.convert", json!({}));
+    let report = import_report(&mut s, &src, &["one.png"], ImportOptions { preset: Some(preset), ..Default::default() });
+    assert!(report.not_measured.is_empty(), "{:?}", report.not_measured);
+    let p = photo_named(&s, "one.png");
+    assert!(p.develop.negative.enabled);
+    assert_eq!(p.develop.negative.measure_border, 0.2, "the preset's border");
+    let imported = p.develop.negative.measured.expect("measured by the import");
+    // measured again by the command on the photo as imported
+    s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    let again = s.develop_of(p.id).unwrap().negative.measured.expect("measured");
+    assert_eq!(imported, again, "the same measurement");
+    // the border matters: the same crop at another one reads other numbers
+    s.execute("develop.negative", &json!({"border": 8.0})).unwrap();
+    assert_ne!(s.develop_of(p.id).unwrap().negative.measured, Some(imported));
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// Settings that state their own measurement keep it, from a preset or from a sidecar.
+#[test]
+fn settings_that_state_a_measurement_keep_it() {
+    use crate::import::ImportOptions;
+    use lightcraft_develop::{DevelopSettings, NegativeMeasurement};
+    let src = temp_dir("negative-import-stated");
+    write_scan_png(&src.join("preset.png"), 40, 200, 140);
+    write_scan_png(&src.join("sidecar.png"), 60, 200, 140);
+    let stated = NegativeMeasurement { base: [0.9, 0.6, 0.4], black: [0.8, 0.5, 0.3], white: [0.1, 0.05, 0.02], balance: [1.0, 1.1, 0.9] };
+    let mut from_sidecar = DevelopSettings::default();
+    from_sidecar.negative.enabled = true;
+    from_sidecar.negative.measured = Some(stated);
+    let xmp = lightcraft_meta::write_xmp_lc(
+        &lightcraft_meta::Metadata { rating: Some(3), ..Default::default() },
+        &[("settings", serde_json::to_string(&from_sidecar).unwrap().as_str())],
+    );
+    std::fs::write(src.join("sidecar.xmp"), &xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    let preset = converting_preset("user.2.stated", json!({"negative": {"enabled": true, "measured": stated}}));
+    let report = import_report(&mut s, &src, &["preset.png"], ImportOptions { preset: Some(preset), ..Default::default() });
+    assert!(report.not_measured.is_empty(), "{:?}", report.not_measured);
+    assert_eq!(photo_named(&s, "preset.png").develop.negative.measured, Some(stated), "the preset's measurement");
+    let report = import_report(
+        &mut s,
+        &src,
+        &["sidecar.png"],
+        ImportOptions { preset: Some(converting_preset("user.2.plain", json!({}))), ..Default::default() },
+    );
+    assert!(report.not_measured.is_empty(), "{:?}", report.not_measured);
+    // (the sidecar's settings come first and the preset's conversion on top: the sidecar's measurement stays)
+    assert_eq!(photo_named(&s, "sidecar.png").develop.negative.measured, Some(stated), "the sidecar's measurement");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// A frame with no tonal range imports converted, with no measurement, and the report says why; the frame next to it is
+/// measured.
+#[test]
+fn a_flat_frame_imports_converted_unmeasured_and_is_reported() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("negative-import-flat");
+    write_flat_png(&src.join("flat.png"));
+    write_scan_png(&src.join("scan.png"), 40, 200, 140);
+    let mut s = Session::new().with_fs();
+    let preset = converting_preset("user.2.convert", json!({"crop": null}));
+    let report = import_report(&mut s, &src, &["flat.png", "scan.png"], ImportOptions { preset: Some(preset), ..Default::default() });
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.imported.len(), 2);
+    let (flat, scan) = (photo_named(&s, "flat.png"), photo_named(&s, "scan.png"));
+    assert!(flat.develop.negative.enabled && flat.develop.negative.measured.is_none(), "converted, not measured");
+    assert!(scan.develop.negative.measured.is_some());
+    assert_eq!(report.not_measured.len(), 1, "{:?}", report.not_measured);
+    assert_eq!(report.not_measured[0].id, flat.id.0);
+    assert!(!report.not_measured[0].reason.is_empty());
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// A converted import with Auto white balance gets the Auto of the measured positive.
+#[test]
+fn a_converted_import_works_its_auto_white_balance_out_on_the_measured_positive() {
+    use crate::import::ImportOptions;
+    use lightcraft_develop::WbMode;
+    let src = temp_dir("negative-import-auto");
+    write_scan_png(&src.join("one.png"), 40, 512, 341);
+    let mut s = Session::new().with_fs();
+    let preset =
+        converting_preset("user.2.auto-convert", json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}, "crop": null}));
+    import_report(&mut s, &src, &["one.png"], ImportOptions { preset: Some(preset), ..Default::default() });
+    let p = photo_named(&s, "one.png");
+    assert!(p.develop.negative.measured.is_some(), "measured first");
+    assert_eq!(p.develop.wb.mode, WbMode::Auto);
+    // the Auto of the positive that measurement gives, and not the one of the film preset's typical base
+    let src_image = s.source_now(p.id, crate::media::SourceLevel::Thumb).unwrap();
+    let info = s.source_info(p.id);
+    let auto = |d: &lightcraft_develop::DevelopSettings| {
+        let mut d = d.clone();
+        crate::work_out_auto_wb(&src_image, &info, &mut d);
+        (d.wb.temp, d.wb.tint)
+    };
+    assert_eq!((p.develop.wb.temp, p.develop.wb.tint), auto(&p.develop));
+    let mut unmeasured = (*p.develop).clone();
+    unmeasured.negative.measured = None;
+    assert_ne!(auto(&unmeasured), auto(&p.develop), "the measurement changes the positive");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// Auto Import converts with its default preset: the frame that arrives in the watched folder is measured.
+#[test]
+fn auto_import_measures_the_frames_a_default_preset_converts() {
+    let dir = temp_dir("negative-import-auto-folder");
+    let mut s = Session::new().with_fs();
+    s.presets.push(converting_preset("user.2.convert", json!({})));
+    s.import_defaults.other_preset = Some("user.2.convert".into());
+    s.execute("library.autoImport", &json!({"folder": dir.to_string_lossy()})).unwrap();
+    write_scan_png(&dir.join("arrived.png"), 40, 200, 140);
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let r = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    let p = photo_named(&s, "arrived.png");
+    assert!(p.develop.negative.enabled && p.develop.negative.measured.is_some(), "{:?}", p.develop.negative);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A photo whose settings are not those the worker read its scan for (a default changed while the import ran) is not
+/// given the measurement: it imports converted and the report says so.
+#[test]
+fn a_measurement_made_for_other_settings_is_not_stored() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("negative-import-changed");
+    write_scan_png(&src.join("one.png"), 40, 200, 140);
+    let mut s = Session::new().with_fs();
+    s.presets.extend([
+        converting_preset("user.2.first", json!({})),
+        converting_preset("user.2.second", json!({"negative": {"enabled": true, "measure_border": 0.3}})),
+    ]);
+    s.import_defaults.other_preset = Some("user.2.first".into());
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    let prepared = job.prepare(&[src.join("one.png").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    // the default preset changes between the worker's read and the commit
+    s.import_defaults.other_preset = Some("user.2.second".into());
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let p = photo_named(&s, "one.png");
+    assert!(p.develop.negative.enabled && p.develop.negative.measured.is_none());
+    assert_eq!(report.not_measured.len(), 1, "{:?}", report.not_measured);
+    assert_eq!(report.imported, [p.id.0]);
+    let _ = std::fs::remove_dir_all(src);
+}

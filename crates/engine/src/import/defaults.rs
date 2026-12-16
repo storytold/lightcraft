@@ -86,9 +86,15 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
     if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
+    apply_default_look(&s.import_defaults, &s.presets, p);
+}
+
+/// The develop half of [`apply_import_defaults`], from the defaults and presets as they were when an import started
+/// (an import's worker predicts the settings a photo will end with from them).
+pub(crate) fn apply_default_look(defaults: &ImportDefaults, presets: &[lightcraft_develop::Preset], p: &mut Photo) {
     let base = p.camera_defaults();
     // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
-    let preset = default_preset_of(s, &p.meta.camera, p.develops_raw());
+    let preset = default_preset_in(defaults, presets, &p.meta.camera, p.develops_raw());
     match preset {
         Some(pr) => {
             let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p)));
@@ -104,7 +110,17 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
 
 /// The default preset a photo of `camera` gets ([`ImportDefaults::preset_for`]), when the library still has it.
 pub(crate) fn default_preset_of<'a>(s: &'a Session, camera: &str, raw: bool) -> Option<&'a lightcraft_develop::Preset> {
-    s.import_defaults.preset_for(raw, camera).and_then(|id| s.presets.iter().find(|x| x.id == id))
+    default_preset_in(&s.import_defaults, &s.presets, camera, raw)
+}
+
+/// [`default_preset_of`] among `presets`.
+fn default_preset_in<'a>(
+    defaults: &ImportDefaults,
+    presets: &'a [lightcraft_develop::Preset],
+    camera: &str,
+    raw: bool,
+) -> Option<&'a lightcraft_develop::Preset> {
+    defaults.preset_for(raw, camera).and_then(|id| presets.iter().find(|x| x.id == id))
 }
 
 /// Whether any default preset of `d` names the Auto white balance mode: an import may then end with a photo on the

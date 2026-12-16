@@ -682,6 +682,7 @@ mod prepared_tests {
             placed: None,
             backup: None,
             auto_read: None,
+            scan: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
