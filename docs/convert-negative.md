@@ -35,7 +35,9 @@ saved in a preset and undone, and previews and exports convert with the same num
      between black and white; fewer render mid-tones brighter, as lab scans do).
    Switching back to Simple ignores the advanced settings without forgetting them. Measure is the
    exception: the stored measurement, made with the chosen Measure, still applies in Simple.
-4. **Crop to Frame** finds the exposed frame of the scan, the picture inside the film holder (near black),
+4. **Crop to Frame** finds the exposed frame of the scan. The panel's **Film format** (Auto, 35 mm, Half frame,
+   Panoramic, 6×4.5, 6×6, 6×7, 6×8, 6×9) and **Method** (Auto, Film holder, Picture) are remembered; see below for
+   what the methods do. It looks for the picture inside the film holder (near black),
    the film border (the base, uniform and the brightest film area) and the sprocket holes (brighter still), and
    crops to it, turned by up to 10° (the crop's straighten angle), inset 1 % of the shorter side so no border line
    remains. It reads the oriented scan whatever the current crop is, uses the picked film base if there is one
@@ -93,13 +95,33 @@ crop as the render shows it: a straighten angle is applied, so the measured area
 Lens and perspective corrections are not.
 
 Crop to Frame is `lightcraft_film::find_frame` ([`crates/film/src/frame.rs`](../crates/film/src/frame.rs)), a pure
-function of the scan's pixels (film is a layer 1 crate). It reduces the scan to about 320 cells on the long side,
-sorts them into holder, film base or light, and picture, keeps the largest connected picture area, picks the angle
-within ±10° that makes its row and column profiles sharpest, and takes the longest run of rows and columns in which
-most cells are picture. When that finds nothing it classifies again closer to the film base (thin film). The base
-it estimates from the reduced scan is read again from the pixels of the rebate beyond the frame's long edges, and a
-frame with a border on fewer than three sides is refused. Where a holder surrounds the film but there is no base
-to tell the picture from, the frame is the film area inside the holder.
+function of the scan's pixels (film is a layer 1 crate) with two detectors, chosen by `method`:
+
+- **Film holder** ([`crates/film/src/strip.rs`](../crates/film/src/strip.rs)) reads the film's geometry, for camera
+  scans that show the holder and the film border. It reduces the scan to about 480 cells on the long side and tries
+  the strip along the rows and along the columns. (1) The strip's long edges are the sharpest steps between holder and
+  film across the strip, searched over ±10°. (2) Sprocket holes are rows of bright blobs along the strip at one
+  pitch; the pitch of 4.75 mm gives the scale and marks 35 mm film. With two strip edges the film width gives the
+  scale (35 mm, or 61.5 mm for 120 film when there are no holes). With one edge or none, the hole pitch and the hole
+  rows place the strip. (3) The image band (24 mm across for 35 mm, 56 mm for 120) is placed on the strip's centre
+  line, and each long edge moves within 1.5 mm to the strongest steady density step. (4) The short edges come from
+  a search along the strip: the frames of a format (36, 18 and 65 mm on 35 mm film; 41.5, 56, 69, 76 and 84 mm on
+  120 film) sit on a lattice, and the format, gap and phase with the most step evidence at the lattice's edges, and
+  unexposed gaps between them, win. The complete frame nearest the scan's centre is the result, so a faded edge
+  is placed from its neighbors. A confidence from that evidence, the hole periodicity and the format's geometry
+  must reach 0.55, else the detector declines. It never falls back.
+- **Picture** reads the picture against the film base, for scans with no film structure visible, such as a flatbed
+  scan of one frame. It sorts the cells into holder, film base or light, and picture, keeps the largest connected
+  picture area, picks the angle within ±10° that makes its row and column profiles sharpest, and takes the longest
+  run of rows and columns in which most cells are picture. When that finds nothing it classifies again closer to
+  the film base (thin film). The base it estimates from the reduced scan is read again from the pixels of the
+  rebate beyond the frame's long edges, and a frame with a border on fewer than three sides is refused. Where a
+  holder surrounds the film but there is no base to tell the picture from, the frame is the film area inside the
+  holder, provided it holds an exposed picture: film base and holder only is not cropped.
+
+**Auto** (the default) tries the film holder first and the picture detector only when the scan shows no strip
+edge and no sprocket holes that fit a film format. A scan whose holder structure is there but whose frame is
+unclear is declined, not handed to the picture detector, because a wrong crop is worse than none.
 
 The film presets are starting points built from the stocks' published characteristics; the film names
 are their makers' trademarks and only say which stock a recipe takes after.
@@ -111,7 +133,7 @@ are their makers' trademarks and only say which stock a recipe takes after.
 | `photo.convertNegative` | Photo ▸ Convert Negative: switches the conversion on (measuring it if it has no measurement) and opens the panel. No photo selected: an error. |
 | `develop.negative` | Switches the conversion on or off and sets its choices; see the parameters below. Returns the conversion, with `presetName`, `balance` and, when it measured, the `border` used (%). |
 | `develop.negativePick` | `{x, y, target?}`: the film base (`target: "base"`, the default) or the gray point (`"gray"`) from the scan at a normalized point (outside 0 … 1: the nearest edge). Switches the conversion on and to Advanced, and measures it first if it has no measurement. |
-| `crop.toFilmFrame` | Crop to Frame: `{margin?}` (0 … 10 % of the shorter side, default 1) finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. Returns `rect` (normalized in the straightened frame), `angle` (degrees) and `measured`. No clear frame: an error, nothing changes. |
+| `crop.toFilmFrame` | Crop to Frame: `{margin?, method?, format?}`. `margin` is 0 … 10 % of the shorter side (default 1). `method` is `auto` (default), `holder` (the film's geometry only, declines when unsure) or `picture` (the picture's content only). `format` is `auto` (default), `35mm`, `half`, `pano`, `6x4.5`, `6x6`, `6x7`, `6x8` or `6x9` and applies to the holder detector. Finds the exposed frame of the scan and sets the crop and its angle; measures again when the conversion is on, in the same step. Returns `rect` (normalized in the straightened frame), `angle` (degrees), `measured`, `method` (`holder` or `picture`: the detector that found the frame), and `format` and `confidence` (0 … 1) when the holder detector found it. No clear frame: an error that names the method tried, nothing changes. An unknown `method` or `format` is an error. |
 | `develop.set` | The sliders above, by id. |
 
 `develop.negative` parameters (each optional; an unknown name or a wrong type is an error, and then

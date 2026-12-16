@@ -1663,3 +1663,114 @@ fn crop_to_frame_without_a_frame_changes_nothing() {
     }
     assert_eq!(s.develop_of(id).unwrap(), before);
 }
+
+/// A frame on a plain film base with no holder and no sprocket holes, as a flatbed scan of one
+/// frame shows it.
+fn insert_flatbed_scan(s: &mut Session) {
+    use crate::media::SourceLevel;
+    let (w, h) = (360usize, 240usize);
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (u, v) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+        let ripple = 0.02 * (((i * 7919) % 1000) as f32 / 500.0 - 1.0);
+        *px = if (FRAME[0]..FRAME[2]).contains(&u) && (FRAME[1]..FRAME[3]).contains(&v) {
+            let k = 0.3 + 0.2 * ((u * 40.0).sin() + (v * 50.0).cos()) + ripple;
+            [0.8 * k, 0.45 * k, 0.2 * k]
+        } else {
+            [0.8 + ripple, 0.45 + ripple, 0.2 + ripple]
+        };
+    }
+    let id = s.active().unwrap();
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    s.media.insert_with_info(id, SourceLevel::Preview, std::sync::Arc::new(img), info);
+}
+
+/// A 35 mm strip to scale (6.5 px per mm): the holder on both long edges, holes every 4.75 mm 2 mm
+/// from the film's edges, and a 36 x 24 mm frame with a neighbor at each end.
+fn insert_35mm_scan(s: &mut Session) {
+    use crate::media::SourceLevel;
+    let (w, h, k) = (480usize, 320usize, 6.5f32);
+    let (centre, start, pitch) = (165.0f32, 130.0f32, 38.0 * 6.5);
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+        let t = y - centre;
+        let ripple = 0.01 * (((i * 7919) % 1000) as f32 / 500.0 - 1.0);
+        let from_edge = 17.5 * k - t.abs();
+        let rel = (x - start).rem_euclid(pitch);
+        *px = if from_edge < 0.0 {
+            [0.004; 3]
+        } else if from_edge > 2.0 * k
+            && from_edge < 4.0 * k
+            && (x - 3.0).rem_euclid(4.75 * k) > 0.975 * k
+            && (x - 3.0).rem_euclid(4.75 * k) < 3.775 * k
+        {
+            [1.4, 1.2, 1.1]
+        } else if rel < 36.0 * k && t.abs() < 12.0 * k {
+            let q = 0.3 + 0.2 * ((x * 0.1).sin() + (y * 0.07).cos()) + ripple;
+            [0.8 * q, 0.45 * q, 0.2 * q]
+        } else {
+            [0.8 + ripple, 0.45 + ripple, 0.2 + ripple]
+        };
+    }
+    let id = s.active().unwrap();
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    s.media.insert_with_info(id, SourceLevel::Preview, std::sync::Arc::new(img), info);
+}
+
+#[test]
+fn crop_to_frame_holder_declines_where_only_the_picture_method_finds_a_frame() {
+    let mut s = Session::with_demo();
+    insert_flatbed_scan(&mut s);
+    let id = s.active().unwrap();
+    let before = s.develop_of(id).unwrap();
+    let e = s.execute("crop.toFilmFrame", &json!({"method": "holder"})).unwrap_err().to_string();
+    assert!(e.contains("film holder") && e.contains("method tried: holder"), "{e}");
+    assert_eq!(s.develop_of(id).unwrap(), before, "a declined frame changes nothing");
+    let r = s.execute("crop.toFilmFrame", &json!({"method": "picture"})).unwrap();
+    assert_eq!(r["method"], "picture", "{r}");
+    assert!(r["format"].is_null() && r["confidence"].is_null(), "{r}");
+    // auto tries the holder, finds no film structure and reports the picture method
+    s.execute("edit.undo", &json!({})).unwrap();
+    let r = s.execute("crop.toFilmFrame", &json!({})).unwrap();
+    assert_eq!(r["method"], "picture", "{r}");
+}
+
+#[test]
+fn crop_to_frame_reports_the_holder_method_and_the_picture_method_ignores_the_geometry() {
+    let mut s = Session::with_demo();
+    insert_35mm_scan(&mut s);
+    let r = s.execute("crop.toFilmFrame", &json!({"margin": 0})).unwrap();
+    assert_eq!(r["method"], "holder", "{r}");
+    assert_eq!(r["format"], "35mm", "{r}");
+    assert!(r["confidence"].as_f64().unwrap() >= 0.55, "{r}");
+    let g = crop_of(&s);
+    // 36 x 24 mm at 6.5 px per mm on a 480 x 320 scan: 0.49 x 0.49 of it
+    assert!((g.rect.width() - 234.0 / 480.0).abs() < 0.02 && (g.rect.height() - 156.0 / 320.0).abs() < 0.02, "{g:?}");
+    // a format that does not fit is declined by the holder detector
+    let e = s.execute("crop.toFilmFrame", &json!({"format": "6x6"})).unwrap_err().to_string();
+    assert!(e.contains("format"), "{e}");
+    // the picture method does not read the format or the geometry
+    let r = s.execute("crop.toFilmFrame", &json!({"method": "picture", "format": "6x6"}));
+    if let Ok(r) = r {
+        assert_eq!(r["method"], "picture", "{r}");
+        assert!(r["format"].is_null(), "{r}");
+    }
+}
+
+#[test]
+fn crop_to_frame_takes_a_format_and_a_method_and_validates_them() {
+    let mut s = Session::with_demo();
+    insert_35mm_scan(&mut s);
+    let id = s.active().unwrap();
+    let before = s.develop_of(id).unwrap();
+    for p in [json!({"format": "8x10"}), json!({"format": 3}), json!({"method": "magic"}), json!({"method": 1})] {
+        assert!(s.execute("crop.toFilmFrame", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.develop_of(id).unwrap(), before);
+    for f in ["auto", "35mm"] {
+        let r = s.execute("crop.toFilmFrame", &json!({"format": f, "method": "holder"})).unwrap();
+        assert_eq!(r["format"], "35mm", "{f}: {r}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}

@@ -29,3 +29,5 @@ The scopes' colour space choice (#5362) labels its spaces **sRGB**, **Display P3
 ## Crop to Frame
 
 The Convert Negative panel's button that crops a film scan to its exposed frame is labelled **Crop to Frame**, and its command is `crop.toFilmFrame`. Both are plain descriptive words for what it does: it crops to the frame of the film. They do not use another product's name for a similar function. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since no product name is used.
+
+The Crop to Frame choices are labelled **Film format** (Auto, 35 mm, Half frame, Panoramic, 6×4.5, 6×6, 6×7, 6×8, 6×9) and **Method** (Auto, Film holder, Picture), with the command parameters `format` and `method`. The format labels are the film sizes (35 mm and 120 film, frame dimensions in centimeters) and the methods say what the detector reads: the holder around the film, or the picture. No other company's feature or product name is used. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since no product name is used.

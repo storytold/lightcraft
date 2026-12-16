@@ -160,12 +160,63 @@ pub fn put_selector_away(app: &mut LightcraftApp) {
     }
 }
 
-/// The Crop to Frame button: `crop.toFilmFrame`, telling the user when no frame is found.
+/// Film formats Crop to Frame can be told (value for `crop.toFilmFrame`'s `format`, label).
+const FORMATS: [(&str, &str); 9] = [
+    ("auto", "Auto"),
+    ("35mm", "35 mm"),
+    ("half", "Half frame"),
+    ("pano", "Panoramic"),
+    ("6x4.5", "6×4.5"),
+    ("6x6", "6×6"),
+    ("6x7", "6×7"),
+    ("6x8", "6×8"),
+    ("6x9", "6×9"),
+];
+
+/// The detectors Crop to Frame can use (value for `crop.toFilmFrame`'s `method`, label).
+const METHODS: [(&str, &str); 3] = [("auto", "Auto"), ("holder", "Film holder"), ("picture", "Picture")];
+
+/// The saved choice `value` when `options` has it, else the first (Auto): a settings file from
+/// another version may hold a name this one does not know.
+fn known<'a>(value: &'a str, options: &[(&'a str, &str)]) -> &'a str {
+    options.iter().map(|(v, _)| *v).find(|v| *v == value).unwrap_or("auto")
+}
+
+/// The Film format and Method choices for Crop to Frame, remembered in the settings.
+fn frame_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    for (key, label, options) in [("negative-frameFormat", "Film format", &FORMATS[..]), ("negative-frameMethod", "Method", &METHODS[..])] {
+        let current =
+            known(if key == "negative-frameFormat" { &app.ui.settings.film_format } else { &app.ui.settings.frame_method }, options).to_string();
+        let items: Vec<(&str, &str, &str)> = options.iter().map(|(v, name)| (*v, *name, *v)).collect();
+        padded(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(t.font(13.0)).color(t.text_dim));
+                if let Some(value) = crate::widgets::menu_dropdown(ui, key, label, "", &items, &current) {
+                    let slot = if key == "negative-frameFormat" { &mut app.ui.settings.film_format } else { &mut app.ui.settings.frame_method };
+                    *slot = value.to_string();
+                }
+            });
+        });
+    }
+}
+
+/// The Crop to Frame button: `crop.toFilmFrame` with the saved Film format and Method, saying which
+/// method found the frame, or why none did and which method was tried.
 fn crop_to_frame_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    if text_button(ui, "negative-crop-frame", "Crop to Frame", false).clicked()
-        && let Err(e) = app.run("crop.toFilmFrame", json!({}))
-    {
-        app.toast(ui.ctx(), e);
+    if text_button(ui, "negative-crop-frame", "Crop to Frame", false).clicked() {
+        let format = known(&app.ui.settings.film_format, &FORMATS).to_string();
+        let method = known(&app.ui.settings.frame_method, &METHODS).to_string();
+        match app.run("crop.toFilmFrame", json!({"format": format, "method": method})) {
+            Ok(r) => {
+                let text = match r.get("method").and_then(Value::as_str) {
+                    Some("holder") => "Cropped to the frame found from the film holder",
+                    _ => "Cropped to the frame found from the picture",
+                };
+                app.toast(ui.ctx(), crate::i18n::tr(text));
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
     }
 }
 
@@ -227,6 +278,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 done_button(app, ui);
             });
         });
+        frame_options(app, ui);
         return;
     }
     let preset = lightcraft_pipeline::negative::preset_of(&n);
@@ -258,6 +310,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     }
     divider(ui);
+    frame_options(app, ui);
     padded(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             crop_to_frame_button(app, ui);
