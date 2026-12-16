@@ -999,6 +999,9 @@ impl Session {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
         let sidecar_notice = self.finish_sidecar_retries()?;
+        // Only now is the switch certain. Stop old view writes before saving
+        // the size hint, while it still belongs to the old library.
+        self.release_preview_budget(true);
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -1078,7 +1081,6 @@ impl Session {
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
         self.prep.prepared = prefs.prepared_previews;
         self.prep.retained_extra = prefs.retained_preview_extra.unwrap_or_default();
-        self.prep.reservations.clear();
         self.prep.largest_loupe = 0;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
@@ -1512,6 +1514,7 @@ impl Session {
         let prefs_pending = lib.prefs_error.clone().filter(|_| !lib.blocked.contains(&"prefs.json"));
         let result = result.and_then(|()| prefs_pending.or(lib.locations_error.clone()).map_or(Ok(()), |e| Err(EngineError::NotSaved(e))));
         if result.is_ok() {
+            self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());
         }
         result
@@ -1750,12 +1753,19 @@ impl Session {
     /// Release temporary space once the last lane stops. A failed photo or a late
     /// cancel doesn't remove the views the build already wrote.
     pub(crate) fn finish_preview_budget(&mut self) {
+        self.release_preview_budget(false);
+    }
+
+    fn release_preview_budget(&mut self, leaving: bool) {
         use std::sync::atomic::Ordering;
         let before = self.prep.reservations.len();
         let mut extra = self.prep.retained_extra;
         self.prep.reservations.retain(|b| {
             if !b.finished.load(Ordering::Acquire) {
-                return true;
+                if !leaving {
+                    return true;
+                }
+                b.stop_view_writes();
             }
             extra = b.sizes.retained(extra);
             false

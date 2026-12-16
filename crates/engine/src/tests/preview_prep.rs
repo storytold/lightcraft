@@ -344,6 +344,57 @@ fn an_explicit_build_keeps_its_cache_space_after_a_no_op_and_restart() {
 }
 
 #[test]
+fn an_all_hit_build_recovers_the_allowance_for_previews_without_a_saved_hint() {
+    let (mut s, root, id) = large_library("diskroom-hits");
+    let small = s.cache_bytes();
+    // Populate the old cache without a build or a prepared-view marker.
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
+    assert!(crate::cmd::previews::run_photo(jobs));
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(s.cache_bytes(), small);
+    let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id], "wait": true})).unwrap();
+    assert_eq!(r["skipped"], 1);
+    assert!(s.media.rendered.disk().unwrap().budget() > small);
+    drop(s);
+    let s = reopen(&root);
+    assert!(s.cache_bytes() > small);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn switching_libraries_during_a_build_keeps_only_the_finished_views() {
+    let (mut s, root, a) = large_library("diskroom-switch");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    // The second photo is held by another render until after the switch.
+    let jobs = crate::cmd::previews::jobs_for(&mut s, b, Some(4096));
+    let held = crate::cmd::previews::hold_building(b.0, &jobs).unwrap();
+    s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a, b]})).unwrap();
+    let build = s.preview_build.clone().unwrap();
+    for _ in 0..1500 {
+        if build.done.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(build.done.load(Ordering::Relaxed), 1);
+    assert_eq!(build.failed.load(Ordering::Relaxed), 0);
+    let reserved = s.cache_bytes();
+    s.open_library(root.join("other"), false).unwrap();
+    assert_eq!(s.cache_bytes(), crate::media::DISK_CACHE_BYTES);
+    drop(held);
+    assert!(wait_finished(&build));
+    s.open_library(root.join("lib"), false).unwrap();
+    let kept = s.media.rendered.disk().unwrap().budget();
+    assert!(kept > small, "the first preview still needs space");
+    assert!(kept < reserved, "the second preview was never written");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_finished_async_preview_build_keeps_space_only_in_its_library() {
     let (mut s, root, id) = large_library("diskroom-async");
     let small = s.cache_bytes();

@@ -27,7 +27,9 @@ pub(crate) struct BuildSizes {
     pub(crate) planned: u64,
     kept: AtomicU64,
     growth: AtomicU64,
-    wrote: AtomicBool,
+    /// Retiring a library waits for the view write and its accounting together.
+    /// Other lanes can still publish in parallel, and rendering holds no lock.
+    retired: std::sync::RwLock<bool>,
 }
 
 impl BuildSizes {
@@ -41,7 +43,6 @@ impl BuildSizes {
         self.kept.fetch_add(extra, Ordering::Relaxed);
         if let Some(old) = replaced {
             self.growth.fetch_add(extra.saturating_sub(crate::media::preview_extra_bytes(old)), Ordering::Relaxed);
-            self.wrote.store(true, Ordering::Relaxed);
         }
     }
 
@@ -50,11 +51,9 @@ impl BuildSizes {
     }
 
     pub(crate) fn retained(&self, previous: u64) -> u64 {
-        if !self.wrote.load(Ordering::Relaxed) {
-            return previous;
-        }
         // Add only the growth, so an overlapping selection or a forced rewrite
-        // doesn't count twice. Existing hits may predate any saved size hint.
+        // doesn't count twice. Even an all-hit selection can predate any saved
+        // hint. Keep its actual views, never the size the caller requested.
         previous.saturating_add(self.growth.load(Ordering::Relaxed)).max(self.kept.load(Ordering::Relaxed))
     }
 }
@@ -117,6 +116,12 @@ impl PreviewBuild {
 
     pub fn running(&self) -> bool {
         !self.finished.load(Ordering::Relaxed)
+    }
+
+    /// Stop the old library's work without waiting for a decode in progress.
+    pub(crate) fn stop_view_writes(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        *self.sizes.retired.write().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 
     /// The user is at photo `id`, moving `backward` or forward: build from there on.
@@ -311,9 +316,6 @@ impl Drop for Running {
 /// after it (as a build waiting in line does) does not lose its result, its failed count or its error.
 fn set_current(s: &mut Session, state: Arc<PreviewBuild>) {
     s.finish_preview_budget();
-    if state.sizes.planned > 0 {
-        s.prep.reservations.push(state.clone());
-    }
     if let Some(old) = s.preview_build.replace(state)
         && old.finished.load(Ordering::Relaxed)
         && !old.reported.load(Ordering::Relaxed)
@@ -406,6 +408,12 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             } else {
                 0
             };
+            // Hold the read guard across both put_at and record. A switch
+            // must see the write in the old library's budget or prevent it.
+            let retired = build.map(|b| b.sizes.retired.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+            if retired.as_deref() == Some(&true) {
+                return None;
+            }
             if cache.put_at(generation, key, Arc::new(img.image.clone())) {
                 if let Some(b) = build {
                     b.sizes.record(img.image.width.max(img.image.height), requested, Some(old));
@@ -882,6 +890,11 @@ fn launch_build(
         state.focus_on(at, backward);
     }
     set_current(s, state.clone());
+    // A standard build can accept a larger cached view even if it didn't
+    // have to reserve any extra space for new renders.
+    if edge.is_some() && state.total > 0 {
+        s.prep.reservations.push(state.clone());
+    }
     s.fit_disk_cache();
     let task = match adopted_task {
         Some(task) => {
