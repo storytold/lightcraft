@@ -36,7 +36,7 @@ impl From<&Tokens> for Palette {
             text: t.text,
             selected: t.pick,
             disabled: t.text_disabled,
-            focus: t.accent,
+            focus: t.focus,
         }
     }
 }

@@ -389,6 +389,8 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "---",
             "dialog.captureTime",
             "photo.tagFromTracklog",
+            "map.copyCoordinates",
+            "map.pasteCoordinates",
             "metadata.reverseGeocode",
             "metadata.downloadPlaceNames",
             "---",
@@ -999,7 +1001,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 v.push(item("app.export", json!({"preset": p.name, "background": true}), p.name, None, sel, None));
             }
             v.push(MenuNode::Separator);
-            v.push(item("dialog.export", Value::Null, "Custom…", None, sel, None));
+            v.push(item("dialog.export", Value::Null, "Export Custom…", None, sel, None));
             v
         }
         "Add to Album" => {
@@ -1036,6 +1038,8 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         "album.removePhotos" => delete_key,
         "photo.deletePermanently" if crate::shortcuts::delete_key_deletes_permanently(app) => shortcut.or(delete_key),
         "photo.delete" if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) => None,
+        // a key the Map view uses for its own command (Cmd+1: a map style) isn't this item's there
+        _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
     item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))

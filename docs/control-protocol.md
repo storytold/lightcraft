@@ -108,7 +108,7 @@ filmstrip is visible.
 
 | Method | Params | Result |
 |---|---|---|
-| `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`) |
+| `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`). `develop.beginInteraction` returns `{interaction: number}` (the interaction's serial). Interaction-scoped commands (`develop.set`, `crop.*` drags, `develop.endInteraction`, `develop.cancelInteraction`, and any other command run during an interaction) accept an optional `interaction` integer; when supplied, the engine rejects the request without applying it or ending the live interaction if that serial was replaced (`interaction <n> was replaced by interaction <m>`) or has already ended (`interaction <n> has ended`). Omitting `interaction` keeps the unscoped behaviour. A serial that was never issued is rejected as `unknown interaction <n>`. The check is made by the engine for the commands it runs; the desktop app handles some commands itself (UI commands, and `develop.auto`) without it, so `interaction` has no effect there. |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
 | `ui.menu.tree` | — | The menu bar as shown (File … Help): items `{id, params?, label, shortcut?, enabled, checked?}`, separators, submenus — the model behind the native macOS menu bar and the in-window menus |
@@ -138,6 +138,7 @@ filmstrip is visible.
 | `engine.execute {command: "map.clearCache"}` | — | Deletes every cached tile (all sources) → `{bytes, tiles, dir}` deleted |
 | `engine.execute {command: "map.state"}` | — | The Map view as drawn last frame (app only) → `{lat, lon, zoom, maxZoom, source, offline, attribution, shown, canvas: {x, y, width, height}, filmstrip, pins: [{ids, count, selected, x, y, lat, lon}], clusterCount, clusterMs, withGps, withoutGps, lockMarkers, movingPin: {id, x, y}, hovered, drop: {count, x, y, lat, lon}, miniMap: {photo, lat, lon, zoom, rect, pin, tiles}}` (`miniMap`: the Info panel's map, null when not drawn); `selected` is how many of a pin's photos are selected, `x`/`y` are screen points, at most 500 pins listed. See `docs/map.md` |
 | `engine.execute {command: "map.fit"}`, `map.setView`, `map.zoomIn`, `map.zoomOut` | `map.setView {lat?, lon?, zoom?}` | The Map view (UI commands): fit the photos with a position; set the centre (lat −90…90, lon wrapped) and zoom (0…24, shown within the source's own range), anything else refused; one zoom level in / out → the map state |
+| `engine.execute {command: "map.search"}`, `map.find` | `{query, limit?}`, `map.find {query}` | The map's search: typed coordinates, else places from the offline place names (name prefix first, then a later word's, most populous first) → `{coordinates}` or `{places: [{name, state, country, iso, lat, lon, population}]}`; `map.find` (UI command) centres the map on the first and shows the search pin (`""` removes it) → the map state |
 | `engine.execute {command: "map.lockMarkers"}` | `{on?}` | Lock Markers on / off, toggles without `on` (UI command; ⌘K / Ctrl+K in the Map view; `map.toggleLock` and `map.lock` are older names) → `{on}` |
 | `engine.execute {command: "map.showPins"}` | `{on?}`; `map.showLocations {on?}`; `map.settings` | Hide Pins (H in the Map view) and the saved locations list (O) on / off, toggling without `on` → `{on}`; `map.settings` opens Settings ▸ Map (UI commands) |
 | `engine.execute {command: "map.locationFilter"}` | `{mode?: visible\|tagged\|untagged\|none}` | The Map view's location filter (UI command): narrows the photos in view over the library's filter while the Map view is shown → `{mode, visible, tagged, untagged, all, area, countMs, shown}`. See `docs/map.md` → Location filter |
@@ -452,7 +453,31 @@ the pending name. `ui.dialog.confirm` starts the same import into the selected a
 
 ## Panel docking
 
-Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences as a craft-ui docking workspace (`docking`: `version`, `layout`, `hidden`, `saved`, `locked`); settings written before workspaces had a `version` load as version 1. These operations do not edit document contents.
+Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences under `docking`. The framework records `version`, `layout`, `hidden` and optional `floated` return locations. LightCraft also preserves the optional `saved` layout and the `locked` flag. A workspace without its own `version` reads as version 1. Preferences that predate the app's separate `dockingVersion` start with the default panel arrangement. These operations do not edit document contents.
+
+In the interface, the double chevrons collapse a column to icons; they do not close its panels.
+Right-click a panel's tab and choose **Close** to remove it. The fixed right-hand tool icons
+offer **Close panel**, including while Tools is collapsed or behind the Presets tab. Edit,
+Crop, Remove, Masking, Red Eye, Versions, History & Activity, Keywords and Info are modes of the
+single **Tools** panel, not separate dockable panels. Their context menus all act on that same
+panel. Closing Tools leaves Presets open, and closing Presets leaves Tools open.
+Click the **Presets** icon to reopen Presets; click **Edit** or the desired tool icon to reopen Tools
+in that mode, at its recorded place. The existing panel shortcuts also reopen them. Photo tools
+need a selected photo; History & Activity remains available without one. An icon that is disabled
+cannot be clicked or right-clicked, so with no photo selected only History & Activity and the
+tool that is open offer the menu, and a closed Presets cannot be reopened from its icon (use Shift+P).
+
+With both panels open, right-click an Edit/Crop/other tool icon and choose **Move to group → Presets**
+to share one tab group. The Presets icon offers the reverse destination, **Tools**. Dragging a panel
+tab onto the middle of the other panel is still supported. These context-menu actions are disabled
+when the workspace is locked or the icon's panel is closed; grouping is also disabled when the
+other panel is closed. Only layout changes: no preset is applied and no photo or undo entry is changed.
+If clicking the current tool would restore a previous tool in the same column, it still does so
+while locked. A click that would close the column or Presets leaves the panel open. Open and
+activate operations remain available. `panel.close` closes both Tools and Presets together; if a
+locked workspace has either panel visible, the command returns an error and preserves both.
+To lock an existing arrangement through the control channel, send
+`{"method":"ui.set","params":{"docking":{"locked":true}}}`. Set `locked` to `false` to unlock it.
 
 Panel IDs: `library`, `tools`, `presets`. The protected center is `canvas`.
 
