@@ -16,8 +16,12 @@ const T: Duration = Duration::from_secs(20);
 
 /// The demo library with the Export dialog open.
 fn export_dialog() -> Headless {
+    export_dialog_in(lightcraft_engine::Session::with_demo())
+}
+
+fn export_dialog_in(session: lightcraft_engine::Session) -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let app = LightcraftApp::new(session, services);
     let mut h = Headless::new(app, [1600.0, 1200.0], 1.0);
     h.settle(T);
     let r = h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
@@ -115,4 +119,99 @@ fn resize_mode_still_resets_the_value_for_a_new_unit() {
     let Some(Dialog::Export { resize, .. }) = &h.app.ui.dialog else { panic!("dialog") };
     assert_eq!(resize.mode, R::LongEdge);
     assert!(resize.value > 100.0, "back to pixels: {}", resize.value);
+}
+
+/// Review of #1704: Original and DNG exports follow the metadata setting (#1505), so the choice is in view for them
+/// too, and what is sent is what the dialog shows.
+#[test]
+fn the_metadata_choice_is_in_view_for_originals_and_dngs() {
+    let mut h = export_dialog();
+    for (format, key) in [(F::Original, "original"), (F::Dng, "dng")] {
+        choose(&mut h, "dropdown", "exportFormat", key);
+        assert_eq!(opts(&h).format, format);
+        assert!(has_widget(&h, "dropdown:exportMetadata"), "{key}: the setting that applies is shown");
+        choose(&mut h, "dropdown", "exportMetadata", "none");
+        assert_eq!(opts(&h).metadata, M::None, "{key}");
+        choose(&mut h, "dropdown", "exportMetadata", "all");
+        assert_eq!(opts(&h).metadata, M::All, "{key}");
+        assert!(has_widget(&h, "check:exportRemoveLocation"), "{key}");
+    }
+}
+
+/// Review of #1704: a Metadata choice made for originals doesn't replace the one for rendered files, or the other way
+/// round. A kind of format without a choice of its own starts with the one in view.
+#[test]
+fn originals_and_rendered_files_keep_their_own_metadata_choice() {
+    let mut h = export_dialog();
+    choose(&mut h, "dropdown", "exportMetadata", "copyright");
+    choose(&mut h, "dropdown", "exportFormat", "original");
+    assert_eq!(opts(&h).metadata, M::Copyright, "nothing chosen for originals yet");
+    choose(&mut h, "dropdown", "exportMetadata", "all");
+    choose(&mut h, "dropdown", "exportFormat", "png");
+    assert_eq!(opts(&h).metadata, M::Copyright, "the choice for rendered files");
+    choose(&mut h, "dropdown", "exportFormat", "tiff");
+    assert_eq!(opts(&h).metadata, M::Copyright, "one for all rendered formats");
+    choose(&mut h, "dropdown", "exportFormat", "dng");
+    assert_eq!(opts(&h).metadata, M::All, "the choice for originals and DNGs");
+}
+
+/// Both choices outlast the export: the dialog opens with the last one, and has the other when the format changes.
+#[test]
+fn an_export_of_originals_keeps_the_choice_for_rendered_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&[96; 12]));
+    let file = dir.path().join("Scan.png");
+    std::fs::write(&file, lightcraft_codecs::encode_png(&image, &Default::default()).unwrap()).unwrap();
+    let mut h = export_dialog_in(lightcraft_engine::Session::with_demo().with_fs());
+    h.app.ui.dialog = None;
+    h.app.services.write_shared = Some(std::sync::Arc::new(|_: &str, _: &[u8]| Ok(())));
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        r
+    };
+    run(&mut h, "library.import", json!({"paths": [file.to_string_lossy()]}));
+    let id = h.app.session.catalog.photos().find(|p| p.file_name == "Scan.png").expect("imported").id;
+    run(&mut h, "library.select", json!({"ids": [id.0]}));
+    for (format, metadata) in [("jpeg", "copyright"), ("original", "all"), ("original", "all")] {
+        run(&mut h, "dialog.export", json!({}));
+        h.settle(T);
+        choose(&mut h, "dropdown", "exportFormat", format);
+        choose(&mut h, "dropdown", "exportMetadata", metadata);
+        let Some(Dialog::Export { dir, .. }) = &mut h.app.ui.dialog else { panic!("the Export dialog is open") };
+        *dir = "/lc-metadata-choice".into();
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{format}: {r}");
+        assert!(h.step_until(T, |h| h.app.export.is_none()), "{format} export finishes");
+    }
+    run(&mut h, "dialog.export", json!({}));
+    h.settle(T);
+    assert_eq!((opts(&h).format, opts(&h).metadata), (F::Original, M::All), "the last export");
+    choose(&mut h, "dropdown", "exportFormat", "jpeg");
+    assert_eq!(opts(&h).metadata, M::Copyright, "not what the originals went out with");
+    h.app.ui.dialog = None;
+}
+
+/// Review of #1704: the Metadata choice a preset states is shown and used for its format, originals included, and
+/// leaves the one for the other kind of format alone.
+#[test]
+fn a_presets_metadata_choice_is_kept() {
+    let mut h = export_dialog();
+    choose(&mut h, "dropdown", "exportMetadata", "copyright");
+    let preset = json!({"name": "Handoff", "params": {"format": "original", "metadata": "none"}});
+    let r = h.request("engine.execute", json!({"command": "export.savePreset", "params": preset}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // a saved preset is the last row of the menu
+    click(&mut h, "combo:exportPreset");
+    for key in ["End", "Enter"] {
+        let r = h.request("ui.key", json!({"key": key}), T);
+        assert_eq!(r["ok"], true, "{key}: {r}");
+        h.step();
+    }
+    h.settle(T);
+    assert_eq!((opts(&h).format, opts(&h).metadata), (F::Original, M::None), "as the preset says");
+    choose(&mut h, "dropdown", "exportFormat", "jpeg");
+    assert_eq!(opts(&h).metadata, M::Copyright, "the choice made before it was loaded");
+    choose(&mut h, "dropdown", "exportFormat", "original");
+    assert_eq!(opts(&h).metadata, M::None);
 }
