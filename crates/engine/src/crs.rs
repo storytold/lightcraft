@@ -188,7 +188,7 @@ pub fn rel_to_kelvin(r: f64) -> f64 {
 
 /// The relative scale's mired shift (our UI scale) → Kelvin, for carrying a mired difference
 /// measured between two whites onto 6500 K.
-fn mired_to_kelvin(r: f64) -> f64 {
+pub(crate) fn mired_to_kelvin(r: f64) -> f64 {
     1e6 / (1e6 / 6500.0 - r.clamp(-100.0, 100.0) * 0.8)
 }
 
