@@ -317,6 +317,49 @@ fn embeddings_are_cached_beside_the_library_and_reset_for_another_model() {
 }
 
 #[test]
+fn a_cache_that_cannot_be_loaded_reports_its_save_error_until_the_model_changes() {
+    let d = temp("saveerr");
+    let (lib, models) = (d.join("lib"), d.join("models"));
+    let install = |s: &mut Session, dim: u64| -> String {
+        let model = d.join(format!("tiny{dim}.onnx"));
+        std::fs::write(&model, lightcraft_faces::synthetic::tiny_embedder_model(dim)).unwrap();
+        let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+        let id = r["installed"]["id"].as_str().unwrap().to_string();
+        s.execute("faces.models.select", &json!({"id": id})).unwrap();
+        id
+    };
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(models);
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, true).unwrap();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    let id = install(&mut s, 64);
+    // a directory where the cache file belongs: it cannot be loaded, so it is not written over
+    let blocked = lib.join(format!("face-embeddings-{id}.bin"));
+    std::fs::create_dir_all(&blocked).unwrap();
+    // the failed load is reported before anything is embedded or a save is attempted
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["embedded"], json!(0), "{r}");
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.pump", &json!({"pace": "pause"})).unwrap();
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    let error = r["saveError"].as_str().unwrap_or_default().to_string();
+    assert!(error.contains("refusing to overwrite"), "{r}");
+    assert!(blocked.is_dir());
+    let pump = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!(pump["saveError"], error.as_str(), "{pump}");
+    // another model has its own cache file, and the old model's error does not follow it
+    install(&mut s, 32);
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["saveError"], json!(null), "{r}");
+    assert!(s.faces.last_save_error.is_none());
+    assert!(blocked.is_dir());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn without_a_chosen_model_recognition_says_so() {
     let d = temp("nomodel");
     let mut s = Session::with_demo();
@@ -447,6 +490,11 @@ fn faces_person_lists_a_persons_faces_and_looks_for_more_only_while_recognition_
     let more = r["more"].as_array().unwrap();
     assert_eq!((more.len(), more[0]["photo"].clone(), more[0]["index"].clone()), (1, json!(b.0), json!(0)), "{r}");
     assert!(more[0]["score"].as_f64().unwrap() > 0.9);
+    let partial = s.execute("faces.person", &json!({"name": "Ann", "budgetMs": 4, "moreOnly": true})).unwrap();
+    assert_eq!(partial["more"], r["more"]);
+    assert_eq!(partial["complete"], true);
+    assert_eq!(partial["matching"]["done"], partial["matching"]["total"]);
+    assert!(partial.get("confirmed").is_none());
     // confirming it moves it from one list to the other (and is one undo step)
     s.execute("faces.setName", &json!({"id": b.0, "index": 0, "name": "Ann"})).unwrap();
     let r = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();

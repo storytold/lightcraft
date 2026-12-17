@@ -1979,6 +1979,29 @@ fn a_user_preset_naming_a_built_in_is_renamed_when_the_library_opens() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// The mark left by a dropped entry is said on every open, not only the one that dropped it, until
+/// the list is kept (`map.locations.confirm`; exports: `keeping_the_saved_locations_list_lets_exports_keep_locations_again`).
+#[test]
+fn the_incomplete_mark_is_said_on_every_open_until_the_list_is_kept() {
+    let dir = temp_dir("export-locations-said-on-open");
+    let file = br#"{"version": 1, "locations": [{"id": 1, "name": "", "lat": 48.85, "lon": 2.35, "radius": 500, "private": true}]}"#;
+    std::fs::write(dir.join("locations.json"), file).unwrap();
+    let said = |s: &mut Session| {
+        s.open_library(&dir, true).unwrap();
+        s.take_library_warnings().iter().any(|w| w.contains("Keep This List"))
+    };
+    // (assigned, not shadowed: the earlier session lets go of the library's lock first)
+    let mut s = Session::new().with_fs();
+    assert!(said(&mut s));
+    s = Session::new().with_fs();
+    assert!(said(&mut s), "the mark is said again after reopening");
+    s.execute("map.locations.confirm", &json!({})).unwrap();
+    s = Session::new().with_fs();
+    assert!(!said(&mut s));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With no album showing, a template that is only `{album}` sends files to the export folder; one with other parts
 /// keeps them in a subfolder, and the warning must not claim otherwise.
 #[test]

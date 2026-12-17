@@ -391,7 +391,9 @@ impl CropView<'_> {
         let mut shown_angle = self.angle;
         // double-click inside the crop box applies the crop (same as Return / Done)
         if self.double_click_applies() {
-            let _ = self.app.run("tool.done", json!({}));
+            if let Err(error) = self.app.run("tool.done", json!({})) {
+                self.app.toast_error(self.ui.ctx(), error);
+            }
             return;
         }
         if let Some(q) = self.press_origin()
@@ -566,7 +568,9 @@ fn crop_keys(
         let Some(at) = handles.get(i).copied().or_else(|| (i == 8).then_some(centre)) else { continue };
         let keys = crate::canvas_keys::handle(ui, &format!("crop:{i}"), crate::i18n::tr(name), value.clone(), at);
         if keys.activated {
-            let _ = app.run("tool.done", json!({}));
+            if let Err(error) = app.run("tool.done", json!({})) {
+                app.toast_error(ui.ctx(), error);
+            }
             return true;
         }
         let Some((dx, dy)) = keys.delta else { continue };

@@ -641,6 +641,53 @@ fn a_fast_draft_is_drawn_in_the_frame_that_asked_for_it() {
     assert_eq!(r.textures.get(&Slot::Main).map(|t| t.key), want);
 }
 
+/// While a render runs, the window is not asked for frames at 60 fps: polling asks for a late
+/// safety frame only. The pool's worker asks for one soon, for the root viewport, when the render
+/// finishes, and the next poll turns it into the texture.
+#[test]
+fn a_pending_render_lets_the_window_sleep_until_a_worker_wakes_it() {
+    use std::time::Duration;
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let mut s = Session::new();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        let _ = released.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(Duration::from_secs(10));
+        Ok((lightcraft_raster::Rgb32f::new(8, 8), Default::default()))
+    }));
+    s.catalog.apply(Op::AddPhoto { photo: Box::new((*photo()).clone()) }).unwrap();
+    let mut r = Renderer::with_worker_threads(1);
+    let ctx = egui::Context::default();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<(egui::ViewportId, Duration)>::new()));
+    let seen = asked.clone();
+    ctx.set_request_repaint_callback(move |info| seen.lock().unwrap_or_else(|e| e.into_inner()).push((info.viewport_id, info.delay)));
+    let raw = egui::RawInput::default();
+    let poll = |r: &mut Renderer, s: &mut Session| {
+        let _ = ctx.run_logic(&raw, |ctx| {
+            r.poll(ctx, s);
+        });
+    };
+    r.request(Slot::Main, s.render_job(PhotoId(1), 32, 32, false, true).unwrap(), 100);
+    // (the first passes of a context ask for frames at once, which would hide the renderer's)
+    for _ in 0..3 {
+        poll(&mut r, &mut s);
+    }
+    asked.lock().unwrap().clear();
+    poll(&mut r, &mut s);
+    assert!(r.is_pending(Slot::Main));
+    let got = asked.lock().unwrap().clone();
+    assert!(!got.is_empty() && got.iter().all(|(_, d)| *d > Duration::from_millis(100)), "no quick frame while it runs: {got:?}");
+    // the render ends with no poll: the worker alone asks for a frame
+    asked.lock().unwrap().clear();
+    drop(release);
+    let t0 = std::time::Instant::now();
+    while !asked.lock().unwrap().iter().any(|(v, d)| *v == egui::ViewportId::ROOT && *d <= Duration::from_millis(50)) {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the worker never asked for a frame: {:?}", asked.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    poll(&mut r, &mut s);
+    assert!(!r.is_pending(Slot::Main) && r.textures.contains_key(&Slot::Main));
+}
+
 #[derive(Default)]
 struct Work {
     jobs: Vec<(Slot, RenderJob)>,

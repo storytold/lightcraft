@@ -39,6 +39,9 @@ pub mod strip;
 pub mod topbar;
 pub mod unnamed;
 
+use craft::ui::buttons::IconButton;
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::primitives::IconSpec;
 use egui::{Rect, pos2, vec2};
 
 use crate::LightcraftApp;
@@ -94,65 +97,219 @@ pub fn resizable_side(ui: &mut egui::Ui, side: SidePanel, add: impl FnOnce(&mut 
     Some(w.round().clamp(limits.min, max))
 }
 
+/// The toast's geometry: how its text wraps within the canvas, its padding, and how far from
+/// the canvas edge it sits (from the top in a slideshow, clear of the playback controls).
+const TOAST_WRAP_MARGIN: f32 = 80.0;
+const TOAST_WRAP_MIN: f32 = 200.0;
+const TOAST_WRAP_MAX: f32 = 720.0;
+const TOAST_PAD_X: f32 = 40.0;
+const TOAST_PAD_Y: f32 = 22.0;
+const TOAST_MIN_HEIGHT: f32 = 40.0;
+const TOAST_EDGE_OFFSET: f32 = 60.0;
+/// The toast's text size, background opacity, corner radius, the fade-out ramp before it
+/// expires, and how soon the next frame is asked for while it is shown.
+const TOAST_FONT: f32 = 14.0;
+const TOAST_BACKGROUND_ALPHA: u8 = 200;
+const TOAST_CORNER: f32 = 6.0;
+const TOAST_FADE_SECONDS: f64 = 0.25;
+const TOAST_REPAINT_MS: u64 = 30;
+/// The toast's ✕: its side, and the gap between it and the text.
+const TOAST_CLOSE: f32 = 20.0;
+const TOAST_CLOSE_GAP: f32 = 8.0;
+
 /// The layer id of the HUD toast: the foreground painter layer, or the same id as a middle-order area while
 /// something is open (see [`toast`]).
 fn toast_id() -> egui::Id {
     egui::Id::unique("toast")
 }
 
+/// What the HUD toast shows at `now` (seconds of app time) and when it ends: the toast, then the warning that a
+/// command's photo could not be read, on separate lines, each only while it has not expired. The two are set apart
+/// so a toast set while the warning shows neither replaces it nor cuts it short.
+pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(String, f64)> {
+    let lines =
+        [ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until)), ui.kept_wb_toast.as_ref().map(|(text, until)| (text.as_str(), *until))];
+    let lines: Vec<(&str, f64)> = lines.into_iter().flatten().filter(|(_, until)| now <= *until).collect();
+    // (the fade belongs to what stays longest)
+    let until = lines.iter().map(|(_, until)| *until).reduce(f64::max)?;
+    Some((lines.iter().map(|(text, _)| *text).collect::<Vec<_>>().join("\n"), until))
+}
+
 /// The HUD toast at the bottom centre of the canvas.
 ///
-/// With nothing open it is painted on the foreground, above the canvas and Lights Out. A dialog, prompt, blocking
-/// library window or popup is a foreground area, and egui draws a bare foreground painter layer after every
-/// ordered area of the order, so the toast would cover them (the export dialog's folder row). While one is open
-/// the toast is a non-interactive middle-order area kept topmost there: above the dialog's dim backdrop and the
-/// activity stack, below every dialog and popup. (With Lights Out on, a toast over a dialog is veiled by it, as
-/// the backdrop veils it.)
+/// With nothing open it is painted on the foreground and is the top of what it covers: a press on it dismisses
+/// it and reaches nothing underneath (grid, loupe, crop, brush). Its ✕ is a Tab stop: Return or Space dismiss it
+/// (#3050). A dialog, prompt, blocking library window or popup is a foreground area, and egui draws a bare
+/// foreground painter layer after every ordered area of the order, so the toast would cover them (the export
+/// dialog's folder row). While one is open the toast is a non-interactive middle-order area kept topmost there:
+/// above the dialog's dim backdrop and the activity stack, below every dialog and popup. (With Lights Out on, a
+/// toast over a dialog is veiled by it, as the backdrop veils it.)
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
-    let Some((text, until, label)) = app.ui.toast.clone() else { return };
-    if now > until {
+    if app.ui.toast.as_ref().is_some_and(|(_, until, _)| now > *until) {
         app.ui.toast = None;
-        return;
     }
+    if app.ui.kept_wb_toast.as_ref().is_some_and(|(_, until)| now > *until) {
+        app.ui.kept_wb_toast = None;
+    }
+    let Some((text, until)) = shown_toast(&app.ui, now) else { return };
+    let ends = [app.ui.toast.as_ref().map(|t| t.1), app.ui.kept_wb_toast.as_ref().map(|t| t.1)].map(|e| e.map_or(0, f64::to_bits));
+    let label = app.ui.toast.as_ref().and_then(|(_, _, label)| *label);
     let Some(canvas) = app.canvas_rect else { return };
-    let t = Tokens::get(ctx);
-    let fade = ((until - now) / 0.25).clamp(0.0, 1.0) as f32;
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, toast_id()));
-    // long messages (a save warning, the web build's notices) wrap within the canvas
-    let wrap = (canvas.width() - 80.0).clamp(200.0, 720.0);
-    let (background, foreground) = label.map(crate::theme::label_toast_colors).unwrap_or((egui::Color32::from_black_alpha(200), t.text));
-    let foreground = foreground.gamma_multiply(fade);
-    let galley = painter.layout(text.clone(), t.font(14.0), foreground, wrap);
-    let size = vec2(galley.size().x + 40.0, (galley.size().y + 22.0).max(40.0));
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
-    let y = if app.ui.slideshow.is_some() { canvas.top() + 60.0 } else { canvas.bottom() - 60.0 };
-    let r = Rect::from_center_size(pos2(canvas.center().x, y), size);
-    let paint = |painter: &egui::Painter| {
-        painter.rect_filled(r, 6.0, background.gamma_multiply(fade));
-        painter.galley(r.center() - galley.size() / 2.0, galley.clone(), foreground);
-    };
+    let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
+    let fade = ((until - now) / TOAST_FADE_SECONDS).clamp(0.0, 1.0) as f32;
+    let (galley, rect, background, foreground) = toast_layout(ctx, text.clone(), label, fade, canvas, y);
     use craft::ui::runtime::overlay::{OpenFilter, any_open};
-    if any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx) {
+    let under = any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx);
+    if under {
         let area = egui::Area::new(toast_id())
             .order(egui::Order::Middle)
-            .fixed_pos(r.min)
+            .fixed_pos(rect.min)
             .interactable(false)
             .fade_in(false)
-            .show(ctx, |ui| paint(ui.painter()));
+            .show(ctx, |ui| toast_paint(ui.painter(), &galley, rect, background, foreground));
         ctx.move_to_top(area.response.layer_id);
     } else {
-        paint(&painter);
+        toast_paint(&ctx.layer_painter(toast_layer()), &galley, rect, background, foreground);
     }
-    // A new toast has a new expiry, but its live node stays the same during the fade.
-    // Unlike a focusable widget, the paint's accessible label does not intercept any input.
-    ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", until.to_bits())), |node| {
+    toast_live_region(ctx, ends, text, rect);
+    if !under && toast_dismissed(ctx, rect) {
+        app.ui.toast = None;
+        app.ui.kept_wb_toast = None;
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(TOAST_REPAINT_MS));
+}
+
+fn toast_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Foreground, toast_id())
+}
+
+fn toast_surface_id() -> egui::Id {
+    egui::Id::unique("toast-surface")
+}
+
+/// Whether `resp`, a canvas the toast may cover, takes wheel, pan and pinch input at the pointer:
+/// it is hovered, or the toast (which takes presses, so the canvas is not hovered under it) is
+/// what covers it there.
+pub(crate) fn wheel_hovered(ctx: &egui::Context, resp: &egui::Response) -> bool {
+    resp.hovered() || toast_passes_wheel(ctx, resp)
+}
+
+/// The pointer over `resp`, even where the toast covers it.
+pub(crate) fn wheel_hover_pos(ctx: &egui::Context, resp: &egui::Response) -> Option<egui::Pos2> {
+    resp.hover_pos().or_else(|| toast_passes_wheel(ctx, resp).then(|| ctx.input(|i| i.pointer.hover_pos())).flatten())
+}
+
+fn toast_passes_wheel(ctx: &egui::Context, resp: &egui::Response) -> bool {
+    ctx.read_response(toast_surface_id()).is_some_and(|toast| toast.contains_pointer())
+        && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| resp.rect.contains(pos))
+}
+
+/// The toast's ✕: its widget id and focus stop.
+pub(crate) fn toast_close_id() -> egui::Id {
+    egui::Id::unique("toast-close")
+}
+
+/// A new toast or warning has a new expiry, but its live node stays the same during the fade.
+/// Unlike a focusable widget, the paint's accessible label does not intercept any input.
+fn toast_live_region(ctx: &egui::Context, ends: [u64; 2], text: String, rect: Rect) {
+    ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", ends)), |node| {
         node.set_role(egui::accesskit::Role::Label);
         node.set_value(text);
         node.set_live(egui::accesskit::Live::Polite);
-        node.set_bounds(egui::accesskit::Rect { x0: f64::from(r.min.x), y0: f64::from(r.min.y), x1: f64::from(r.max.x), y1: f64::from(r.max.y) });
+        node.set_bounds(egui::accesskit::Rect {
+            x0: f64::from(rect.min.x),
+            y0: f64::from(rect.min.y),
+            x1: f64::from(rect.max.x),
+            y1: f64::from(rect.max.y),
+        });
     });
-    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+}
+
+/// The toast's input, on its own layer: whether this pass dismissed it. The surface senses clicks but
+/// is not focusable (`Sense::CLICK`), so it adds no Tab stop and no unnamed accessibility node, yet
+/// takes the press from everything on lower layers. The ✕ is a named focus stop.
+fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
+    if craft::ui::runtime::measure::active(ctx) {
+        return false;
+    }
+    let mut ui = egui::Ui::new(ctx.clone(), egui::Id::unique("toast-ui"), egui::UiBuilder::new().layer_id(toast_layer()).max_rect(rect));
+    let surface = ui.interact(rect, toast_surface_id(), egui::Sense::CLICK);
+    crate::widgets::register_response("toast", rect, &surface);
+    let close = Rect::from_center_size(
+        pos2(rect.right() - TOAST_PAD_X / 2.0 - TOAST_CLOSE / 2.0, rect.top() + TOAST_MIN_HEIGHT / 2.0),
+        vec2(TOAST_CLOSE, TOAST_CLOSE),
+    );
+    let shown = IconButton::new(IconSpec::svg(craft::behavior::IconId::new("close")))
+        // a scrim and a strong glyph: the ✕ reads on the dark toast in every theme
+        .variant(IconButton::OVER_PICTURE)
+        .label(crate::i18n::tr("Close"))
+        .tooltip(crate::i18n::tr("Close"))
+        .id(toast_close_id())
+        .show_at(&mut ui, close);
+    crate::widgets::register_response("toast:close", close, &shown.response);
+    // egui also moves focus with the arrows: a canvas handle's must not land on a toast that just appeared
+    if crate::canvas_keys::has_focus(ctx) {
+        ctx.memory_mut(|m| m.ignore_focus(toast_close_id()));
+    }
+    surface.is_pointer_button_down_on() || shown.clicked()
+}
+
+/// The toast's text wrapped and faded for this frame, and the rectangle it fills on `canvas`,
+/// centred at `y` when it fits: the galley to paint, the rectangle, and the colours behind and in it.
+fn toast_layout(
+    ctx: &egui::Context,
+    text: String,
+    label: Option<lightcraft_catalog::ColorLabel>,
+    fade: f32,
+    canvas: Rect,
+    y: f32,
+) -> (std::sync::Arc<egui::epaint::Galley>, Rect, egui::Color32, egui::Color32) {
+    let t = Tokens::get(ctx);
+    // long messages (a save warning, the web build's notices) wrap within the canvas
+    let wrap = (canvas.width() - TOAST_WRAP_MARGIN - TOAST_CLOSE - TOAST_CLOSE_GAP).clamp(TOAST_WRAP_MIN, TOAST_WRAP_MAX);
+    // A neutral toast always sits on a dark photo overlay, even when the surrounding chrome uses dark ink.
+    let (background, foreground) = label
+        .map(crate::theme::label_toast_colors)
+        .unwrap_or_else(|| (egui::Color32::from_black_alpha(TOAST_BACKGROUND_ALPHA), Tokens::default().text));
+    let foreground = foreground.gamma_multiply(fade);
+    let background = background.gamma_multiply(fade);
+    let galley = ctx.fonts_mut(|f| {
+        let font = t.font(TOAST_FONT);
+        let full = f.layout(text, font.clone(), foreground, wrap);
+        if full.size().y + TOAST_PAD_Y <= canvas.height() {
+            return full;
+        }
+        // Even at the top of a short canvas, some warnings cannot fit. Keep
+        // the final count or reason and give the live region the full text.
+        let fit = full.rows.iter().take_while(|r| r.rect().bottom() + TOAST_PAD_Y <= canvas.height()).count();
+        let mut lines: Vec<_> = full.rows.iter().take(fit.saturating_sub(2)).map(|r| r.text()).collect();
+        if fit > 1 {
+            lines.push("…".to_owned());
+        }
+        if let Some(last) = full.rows.last() {
+            lines.push(last.text());
+        }
+        f.layout(lines.join("\n"), font, foreground, f32::INFINITY)
+    });
+    let size = vec2(galley.size().x + TOAST_PAD_X + TOAST_CLOSE + TOAST_CLOSE_GAP, (galley.size().y + TOAST_PAD_Y).max(TOAST_MIN_HEIGHT));
+    // Measure before moving either a bottom toast or a slideshow's top toast.
+    let y = y.min(canvas.bottom() - size.y / 2.0).max(canvas.top() + size.y / 2.0);
+    (galley, Rect::from_center_size(pos2(canvas.center().x, y), size), background, foreground)
+}
+
+/// The toast's laid-out text painted at `rect` with `painter`.
+fn toast_paint(
+    painter: &egui::Painter,
+    galley: &std::sync::Arc<egui::epaint::Galley>,
+    rect: Rect,
+    background: egui::Color32,
+    foreground: egui::Color32,
+) {
+    painter.rect_filled(rect, TOAST_CORNER, background);
+    painter.galley(pos2(rect.left() + TOAST_PAD_X / 2.0, rect.center().y - galley.size().y / 2.0), galley.clone(), foreground);
 }
 
 /// Paint a centred, dimmed message (empty states). Each line wraps to the area, so a long one (a
