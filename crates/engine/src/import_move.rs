@@ -315,7 +315,7 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
             Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
             Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
         },
-        Err(e) => Err(format!("backup copy to {}: {e} (no bad copy was left)", dst.display())),
+        Err(e) => Err(format!("backup copy to {}: {e}", dst.display())),
     }
 }
 
@@ -421,6 +421,8 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
 /// removed.
 pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<File> {
     let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(dst)?;
+    #[cfg(windows)]
+    lightcraft_catalog::safe_file::require_new_output_id(dst, &out)?;
     let r = (|| {
         let (mut inp, _) = open_input(src)?;
         if injected(Fault::FailWrite) {
