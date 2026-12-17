@@ -470,6 +470,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.collapsed_sidebar.clear();
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
+                    u.metadata_failed_toast = app.ui.metadata_failed_toast.clone();
                     u.second_follow = app.ui.second_follow;
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;

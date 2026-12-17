@@ -418,7 +418,7 @@ impl LightcraftApp {
 
     /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
     /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
-    fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
+    pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -503,8 +503,8 @@ impl LightcraftApp {
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
             Ok(v) if id == "photo.readMetadataFromFile" => {
-                if let Some(message) = metadata_read_toast(v) {
-                    self.ui.toast = Some((message, self.tick_now() + ERROR_TOAST_SECONDS, None));
+                if let Some(message) = metadata_read_failures(v) {
+                    self.ui.metadata_failed_toast = Some((message, self.tick_now() + ERROR_TOAST_SECONDS));
                 }
             }
             Ok(v) if id == "faces.renamePerson" => {
@@ -1031,19 +1031,11 @@ pub(crate) fn detect_summary(v: &Value) -> String {
     }
 }
 
-/// How many photos `photo.readMetadataFromFile` couldn't read, and the first one's reason; `None` when it read them all.
-/// The error toast of a Read Metadata from File whose result names photos it couldn't read (`None` when it read
-/// them all): the failure, after the photos that kept their own profile when the same read says so too (a mixed result:
-/// the failure's toast replaces the profile notice [`LightcraftApp::toast_kept_notices`] gave, so it says both).
-pub(crate) fn metadata_read_toast(v: &Value) -> Option<String> {
-    let failed = metadata_read_failures(v)?;
-    Some(match kept_own_profile_text(kept_own_profile_count(v)) {
-        Some(kept) => format!("{kept}. {failed}"),
-        None => failed,
-    })
-}
-
-fn metadata_read_failures(v: &Value) -> Option<String> {
+/// The error toast of a Read Metadata from File whose result names photos it couldn't read (`None` when it read them
+/// all): how many it couldn't read, and the first one's reason. It shows on its own line
+/// ([`crate::state::UiState::metadata_failed_toast`]), so a mixed result keeps the profile notice
+/// [`LightcraftApp::toast_kept_notices`] gave for the same read beside it.
+pub(crate) fn metadata_read_failures(v: &Value) -> Option<String> {
     let failed = v["failed"].as_array()?;
     let reason = failed.first()?["error"].as_str().unwrap_or_default();
     let n = failed.len();
