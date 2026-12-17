@@ -915,3 +915,13 @@ mod issue4417 {
         }
     }
 }
+
+/// The keyword-set slots are bound to Alt+1..9, so off macOS the UI names Alt, never the Mac Option glyph.
+#[test]
+fn keyword_set_key_names_the_key_the_platform_uses() {
+    let other = super::keyword_set_key(1, false);
+    assert!(other.contains("Alt") && !other.contains('⌥'), "{other}");
+    let mac = super::keyword_set_key(1, true);
+    assert!(mac.contains('⌥') && !mac.contains("Alt"), "{mac}");
+    assert_ne!(super::keyword_set_key(1, false), super::keyword_set_key(9, false));
+}

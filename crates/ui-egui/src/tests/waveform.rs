@@ -43,12 +43,12 @@ fn the_waveform_shows_under_the_histogram_only_when_asked_for() {
     assert!(h.app.renderer.scope_measurements.is_empty(), "nothing measured while it is off");
     let r = run(&mut h, "view.waveform", json!({}));
     assert_eq!(r["result"]["show"], true, "{r}");
-    h.settle(SETTLE);
+    assert!(h.step_until(SETTLE, |h| widget(h, "waveform").is_some() && measured_waveform(h).is_some()), "the waveform is drawn and measured");
     let scope = widget(&h, "waveform").expect("the waveform is on screen");
     let histogram = widget(&h, "histogram").expect("the histogram is on screen");
     assert!(scope.top() >= histogram.bottom(), "under the histogram: {scope:?} {histogram:?}");
-    let measured = h.app.renderer.scope_measurement(Scope::Waveform).expect("measured");
-    assert!(measured.waveform().is_some_and(|w| w.luma.total > 0));
+    let measured = measured_waveform(&h).expect("measured");
+    assert!(measured.luma.total > 0);
     h.view.ctx.enable_accesskit();
     h.step();
     h.step();
@@ -105,17 +105,23 @@ fn the_waveform_and_the_vectorscope_are_on_together() {
     assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "the one turned on last is in front");
     assert_eq!(h.app.ui.scopes.on(), [Scope::Vectorscope, Scope::Waveform], "in the order they were turned on");
     assert_eq!((checked(&h, "view.vectorscope"), checked(&h, "view.waveform")), (Some(true), Some(true)));
-    h.settle(SETTLE);
-    assert!(widget(&h, "vectorscope").is_none() && widget(&h, "waveform").is_some(), "only the one in front is drawn");
+    assert!(
+        h.step_until(SETTLE, |h| widget(h, "vectorscope").is_none() && widget(h, "waveform").is_some() && measured_waveform(h).is_some()),
+        "only the one in front is drawn and measured"
+    );
     run(&mut h, "view.vectorscope", json!({"show": false}));
     assert_eq!(h.app.ui.scopes.front(), Some(Scope::Waveform), "turning the other off leaves it");
     run(&mut h, "view.vectorscope", json!({}));
     assert_eq!(h.app.ui.scopes.front(), Some(Scope::Vectorscope), "turned on, it comes to the front");
     assert!(h.app.ui.scopes.is_on(Scope::Waveform), "the waveform stays on");
-    h.settle(SETTLE);
-    assert!(widget(&h, "waveform").is_none() && widget(&h, "vectorscope").is_some());
-    let measured = h.app.renderer.scope_measurement(Scope::Vectorscope).expect("measured");
-    assert!(measured.vectorscope(1).is_some());
+    assert!(
+        h.step_until(SETTLE, |h| {
+            widget(h, "waveform").is_none()
+                && widget(h, "vectorscope").is_some()
+                && h.app.renderer.scope_measurement(Scope::Vectorscope).is_some_and(|m| m.vectorscope(1).is_some())
+        }),
+        "the vectorscope is drawn and measured"
+    );
 }
 
 /// The measured waveform of the active photo, once there is one.

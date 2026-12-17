@@ -882,6 +882,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::ManageEffects { .. } => "Manage Effect Presets",
         Dialog::DeleteEffects { names } if names.len() == 1 => "Delete Effect Preset",
         Dialog::DeleteEffects { .. } => "Delete Effect Presets",
+        Dialog::DeletePresetGroup { .. } => "Delete Preset Group",
         Dialog::RemoveFolder { disk: true, .. } => "Remove Disk from Library",
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
         Dialog::SynchronizeFolder { .. } => "Synchronize Folder",
@@ -937,7 +938,9 @@ fn cancel_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 fn ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool, sam: &SamState) -> String {
     match dlg {
         Dialog::Import { opts } => import_ok_label(opts),
-        Dialog::Export { .. } => photos_ok_label("Export", app.session.selection.ids.len().max(1)),
+        Dialog::Export { photos, .. } => {
+            photos_ok_label("Export", photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len()))
+        }
         Dialog::SamModel { .. } => sam_ok_label(dlg, sam).to_string(),
         _ => fixed_ok_label(app, dlg, informational).to_string(),
     }
@@ -978,7 +981,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::DenoiseModel { .. } if !informational => "Install",
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
-        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
+        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } | Dialog::DeletePresetGroup { .. } => "Delete",
         Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
         | Dialog::NewAlbum { .. }
@@ -1053,7 +1056,7 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     );
     let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
         if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
-    !rename_blocked && (informational || (!waiting && !bad_rules))
+    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules))
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
@@ -1102,6 +1105,15 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                 *error = Some(e);
             }
         }
+        // Rename Group asked in another library closes: no other name makes that prompt go through
+        Err(e)
+            if matches!(&dlg, Dialog::TextPrompt { command, params, .. }
+                if command == "preset.renameGroup"
+                    && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))) =>
+        {
+            app.toast_error(ctx, e);
+            closed = true;
+        }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
         // a folder made on disk says so (the new folder holds no photos yet)
@@ -1122,10 +1134,11 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             }
             closed = true;
         }
-        // (nor is a refusal to empty Recently Deleted dropped in silence)
-        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. }) => {
+        // (nor is a refusal to empty Recently Deleted, or to delete a preset group, dropped in silence: another
+        // library opened, the group changed)
+        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. }) => {
             app.toast(ctx, e);
-            closed = true;
+            closed = !dlg.waits_for_path_copy();
         }
         // photos whose capture time doesn't read are left as they were: say so
         Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["unreadable"].as_u64().is_some_and(|n| n > 0) => {
@@ -1156,8 +1169,8 @@ const BACKDROP_SHOWN: &str = "dialog-backdrop-shown";
 /// listed (one opened by automation) has no verb to name and keeps "OK".
 fn prompt_verb(command: &str) -> &'static str {
     match command {
-        "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "mask.renameEffect" => "Rename",
-        "folder.create" | "mask.setEffectGroup" | "app.newLibrary" => "Create",
+        "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "preset.renameGroup" | "mask.renameEffect" => "Rename",
+        "folder.create" | "mask.setEffectGroup" | "app.newLibrary" | "preset.createGroup" => "Create",
         "preset.move" => "Move",
         "keyword.saveSet" | "filter.savePreset" | "curve.savePreset" | "metadata.savePreset" => "Save",
         "photo.tagFromTracklog" => "Add Locations",
@@ -1420,6 +1433,59 @@ fn lightroom_result_body(ui: &mut egui::Ui, dlg: &mut Dialog) {
     }
     for detail in details.iter() {
         ui.add(egui::Label::new(detail).wrap().selectable(true));
+    }
+}
+
+/// The browser can confirm or reject a copy asynchronously and can offer the same paths as a file.
+fn kept_path_buttons(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    paths: &[String],
+    copy_result: &mut Option<std::sync::Arc<std::sync::OnceLock<bool>>>,
+) {
+    if let Some(copied) = copy_result.as_ref().and_then(|result| result.get()).copied()
+        && !ui.is_sizing_pass()
+        && !craft::ui::runtime::measure::active(ui.ctx())
+    {
+        *copy_result = None;
+        if copied {
+            app.toast(ui.ctx(), crate::i18n::copied_file_paths(paths.len()));
+        } else {
+            app.toast_error(ui.ctx(), crate::i18n::tr("The browser could not copy the paths. Use Save Path List to keep a text file."));
+        }
+    }
+    if copy_result.is_some() {
+        ui.label(crate::i18n::tr("Waiting for clipboard access…"));
+    } else if dialog_button(ui, "button:copyKeptPaths", "Copy File Paths") {
+        if let Some(copy) = &app.services.copy_file_paths {
+            let result = std::sync::Arc::new(std::sync::OnceLock::new());
+            *copy_result = Some(result.clone());
+            let ctx = ui.ctx().clone();
+            copy(
+                paths,
+                Box::new(move |copied| {
+                    let _ = result.set(copied);
+                    ctx.request_repaint();
+                }),
+            );
+        } else {
+            ui.ctx().copy_text(paths.join("\n"));
+            let message = if paths.len() == 1 {
+                crate::i18n::tr("Copy requested for one file path").to_owned()
+            } else {
+                crate::i18n::tr_format!("Copy requested for {count} file paths", count = paths.len())
+            };
+            app.toast(ui.ctx(), message);
+        }
+    }
+    if app.services.copy_file_paths.is_some()
+        && let Some(write) = &mut app.services.write
+        && dialog_button(ui, "button:saveKeptPaths", "Save Path List")
+    {
+        match write("recently-deleted-paths.txt", paths.join("\n").as_bytes()) {
+            Ok(()) => app.toast(ui.ctx(), crate::i18n::tr("Path list sent for saving")),
+            Err(error) => app.toast_error(ui.ctx(), crate::i18n::tr_format!("Could not save the path list: {error}", error = error)),
+        }
     }
 }
 
@@ -1846,13 +1912,14 @@ fn new_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, confirm: &mut bool
     use craft::ui::contract::{Bind, Props as _, Show as _};
     // Respect an explicit native presentation scope without changing the
     // installed generic dialog's supported-SDK default.
-    let Dialog::NewAlbum { name, folder, include_selected, .. } = dlg else {
+    let Dialog::NewAlbum { name, folder, include_selected, ids, .. } = dlg else {
         return;
     };
     if new_album_name_field(ui, name) {
         *confirm = true;
     }
-    if !*folder && !app.session.selected().is_empty() {
+    // a pin's photos replace the selection, so the checkbox would do nothing
+    if !*folder && ids.is_none() && !app.session.selected().is_empty() {
         ui.add_space(6.0);
         let mut candidate_include = *include_selected;
         let shown = Checkbox::new(Bind::bound(&mut candidate_include))
@@ -2145,6 +2212,18 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     ui.label(egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
 }
 
+/// The body of the DeletePresetGroup dialog. Presets have no undo.
+fn delete_preset_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let Dialog::DeletePresetGroup { name, ids, .. } = dlg else { return };
+    let count = ids.len();
+    ui.label(if count == 1 {
+        crate::i18n::tr_format!("Delete the group “{name}” and its only preset?", name = name)
+    } else {
+        crate::i18n::tr_format!("Delete the group “{name}” and its {n} presets?", name = name, n = count)
+    });
+    ui.label(egui::RichText::new(crate::i18n::tr("This can't be undone. Export presets first to keep a copy.")).color(t.text_dim));
+}
+
 /// The body of the MovePhotos dialog.
 fn move_photos_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::MovePhotos { name, files, dont_ask, .. } = dlg else { return };
@@ -2331,35 +2410,41 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             crate::panels::mask_effects::manage_body(app, ui, search, selected, rename, confirm_delete, new_group)
         }
         Dialog::DeleteEffects { .. } => delete_effects_body(ui, t, dlg),
+        Dialog::DeletePresetGroup { .. } => delete_preset_group_body(ui, t, dlg),
         Dialog::ConfirmDelete { count } => {
             let what =
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
         }
-        Dialog::EmptyRecentlyDeleted { ids, files, .. } => {
+        Dialog::EmptyRecentlyDeleted { ids, files, paths, copy_result, .. } => {
             let what = if ids.len() == 1 {
                 crate::i18n::tr("this photo").to_string()
             } else {
                 crate::i18n::tr_format!("these {count} photos", count = ids.len())
             };
             ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
-            // On the web the originals live in the browser's storage, out of reach of a file manager.
-            let web = cfg!(target_arch = "wasm32");
-            let kept = match (*files, web) {
-                (0, _) => None,
-                (1, false) => Some(crate::i18n::tr("Its file stays on disk. Delete it in your file manager if you no longer need it.").to_string()),
-                (1, true) => Some(crate::i18n::tr("Its file stays in the browser's storage.").to_string()),
-                (n, false) => Some(crate::i18n::tr_format!(
-                    "Their {files} files stay on disk. Delete them in your file manager if you no longer need them.",
-                    files = n
-                )),
-                (n, true) => Some(crate::i18n::tr_format!("Their {files} files stay in the browser's storage.", files = n)),
+            // Even distinct source paths can be aliases. A path count is never advice to erase a file.
+            let storage = if cfg!(target_arch = "wasm32") {
+                crate::i18n::tr("No files will be deleted from browser storage.")
+            } else {
+                crate::i18n::tr("No files will be deleted from disk.")
             };
-            if let Some(kept) = kept {
-                ui.label(egui::RichText::new(kept).color(t.text_dim));
+            ui.label(egui::RichText::new(storage).color(t.text_dim));
+            match *files {
+                0 => {}
+                1 => {
+                    ui.label(egui::RichText::new(crate::i18n::tr("This library will stop using one source path.")).color(t.text_dim));
+                }
+                n => {
+                    let count = crate::i18n::tr_format!("This library will stop using {files} source paths.", files = n);
+                    ui.label(egui::RichText::new(count).color(t.text_dim));
+                }
             }
-            ui.label(egui::RichText::new(crate::i18n::tr("Undo brings them back.")).color(t.text_dim));
+            if !paths.is_empty() {
+                kept_path_buttons(app, ui, paths, copy_result);
+            }
+            ui.label(egui::RichText::new(crate::i18n::tr("Undo returns the photos to Recently Deleted.")).color(t.text_dim));
         }
         Dialog::MovePhotos { .. } => move_photos_body(ui, t, dlg),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),

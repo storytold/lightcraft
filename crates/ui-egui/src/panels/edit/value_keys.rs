@@ -8,8 +8,10 @@
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::controls;
+use serde_json::{Value, json};
 
 use crate::LightcraftApp;
+use crate::i18n::tr;
 
 /// The Left/Right presses taken from the input this batch, for the shortcut pass to read back.
 #[derive(Clone, Default)]
@@ -17,7 +19,10 @@ struct HeldKeys(Vec<egui::Event>);
 
 /// The photo the waiting nudge was made for.
 #[derive(Clone)]
-struct NudgePhoto(PhotoId);
+struct NudgePhoto {
+    id: PhotoId,
+    from_command: bool,
+}
 
 fn held_key() -> egui::Id {
     egui::Id::unique("lc-hover-value-held")
@@ -51,8 +56,68 @@ fn develop_control(name: &str) -> bool {
     controls::find(name).is_some() || matches!(name, "wb.tempRel" | "wb.tintRel")
 }
 
+/// Walk the tracks in panel order, skipping closed sections and disabled controls. The hit
+/// registry names the real focus stops, including controls below the current scroll position.
+pub(crate) fn slider_command(app: &LightcraftApp, ctx: &egui::Context, command: &str, params: &Value) -> Result<Value, String> {
+    use craft::ui::runtime::focus::{self, FocusTarget};
+    let active = app.session.active().filter(|_| app.ui.view == crate::state::ViewMode::Detail && available(app, ctx));
+    let photo = active.ok_or_else(|| tr("Open a photo in Edit to use the sliders.").to_owned())?;
+    if crate::text_field::typing(ctx) {
+        return Err(tr("Finish typing before moving to a slider.").to_owned());
+    }
+    let rows: Vec<_> = app
+        .widget_hits
+        .iter()
+        .filter_map(|(id, hit)| {
+            let control = id.strip_prefix("slider:")?;
+            (hit.enabled && develop_control(control)).then_some((control, hit.id))
+        })
+        .collect();
+    let focused = focus::focused_rec(ctx).and_then(|rec| rows.iter().position(|(_, id)| *id == rec.stop.id));
+    if matches!(command, "develop.focusNextControl" | "develop.focusPreviousControl") {
+        if rows.is_empty() {
+            return Err(tr("Expand an Edit section to reach its sliders.").to_owned());
+        }
+        let index = if command == "develop.focusNextControl" {
+            focused.map_or(0, |i| (i + 1) % rows.len())
+        } else {
+            focused.unwrap_or(0).checked_sub(1).unwrap_or(rows.len() - 1)
+        };
+        let (control, id) = rows[index];
+        if !focus::request(ctx, FocusTarget::Id(id)) {
+            return Err(tr("This slider cannot take focus.").to_owned());
+        }
+        super::super::scroll_focus::reveal_requested(ctx, id);
+        return Ok(json!({"control": control}));
+    }
+    let (control, _) = rows[focused.ok_or_else(|| tr("Focus an Edit slider first.").to_owned())?];
+    let steps = match command {
+        "develop.decreaseFocused" => -1,
+        "develop.increaseFocusedLarge" => 5,
+        "develop.decreaseFocusedLarge" => -5,
+        _ => match params.get("delta") {
+            None => 1,
+            Some(n) => n
+                .as_i64()
+                .and_then(|i| i32::try_from(i).ok())
+                .filter(|i| *i != 0)
+                .ok_or_else(|| tr("The slider step count must be a non-zero integer.").to_owned())?,
+        },
+    };
+    // Let the actual row apply the nudge on its display scale and issue its usual undoable edit.
+    crate::widgets::queue_value_nudge(ctx, control, steps);
+    ctx.data_mut(|data| data.insert_temp(photo_key(), NudgePhoto { id: photo, from_command: true }));
+    ctx.request_repaint();
+    Ok(json!({"control": control, "queued": steps}))
+}
+
 /// Runs first among the Edit panel's key hooks (see `edit::prepare_keys`). A nudge belongs to this one host pass.
 pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    // An automation command can arrive between frames, before the next host input pass.
+    if crate::widgets::value_nudge_pending(ctx) && ctx.data(|data| data.get_temp::<NudgePhoto>(photo_key())).is_some_and(|p| p.from_command) {
+        guard(app, ctx);
+        return;
+    }
     crate::widgets::drop_value_nudge(ctx);
     ctx.data_mut(|data| {
         data.remove::<HeldKeys>(held_key());
@@ -114,7 +179,7 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
     }
     if steps != 0 {
         crate::widgets::queue_value_nudge(ctx, control, steps);
-        ctx.data_mut(|data| data.insert_temp(photo_key(), NudgePhoto(photo)));
+        ctx.data_mut(|data| data.insert_temp(photo_key(), NudgePhoto { id: photo, from_command: false }));
         ctx.request_repaint();
     }
 }
@@ -126,7 +191,7 @@ pub(crate) fn guard(app: &LightcraftApp, ctx: &egui::Context) {
         return;
     }
     let photo = ctx.data(|data| data.get_temp::<NudgePhoto>(photo_key()));
-    if !available(app, ctx) || photo.is_none_or(|photo| app.session.active() != Some(photo.0)) {
+    if !available(app, ctx) || photo.is_none_or(|photo| app.session.active() != Some(photo.id)) {
         crate::widgets::drop_value_nudge(ctx);
     }
 }
