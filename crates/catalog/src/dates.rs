@@ -165,7 +165,11 @@ pub struct DateHistogram {
 fn capture_day(value: &str) -> Option<&str> {
     // The same shapes the catalog stores and the grid headers group by day: four year digits, a
     // time with or without seconds, and any of the zone spellings.
-    tail_start(value)?;
+    // Imported RFC 3339 timestamps may use lowercase t or z. Keep their
+    // camera-local day without changing what the capture-time editor accepts.
+    if tail_start(value).is_none() {
+        chrono::DateTime::parse_from_rfc3339(value).ok()?;
+    }
     iso_seconds(value)?;
     let day = value.get(..10)?;
     if day.starts_with("0000") {

@@ -399,6 +399,8 @@ impl Headless {
 
     /// Run one frame.
     pub fn step(&mut self) {
+        // A hidden timeline keeps its partial count but cannot advance it.
+        self.app.caches.timeline_pending = false;
         (self.size, self.pixels_per_point) = bounded_viewport(self.size, self.pixels_per_point);
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
         raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.window_maximized);
@@ -453,6 +455,7 @@ impl Headless {
             || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
             || self.app.caches.album_recount_running()
+            || self.app.caches.timeline_pending
             || self.app.merge.busy()
             || self.app.scan.is_some()
             || self.app.sync.is_some()

@@ -471,9 +471,12 @@ by ISO date prefixes and an `undated` count. Sorting by name or rating leaves th
 alone. Missing or invalid capture dates contribute only to `undated`.
 
 In the app, run `view.timeline` with `{"on":true}` to show the chart above the grid.
+Opening the chart exits full-screen preview. Changing the filter or switching folders
+returns to the first page and cancels any unfinished range, even if the photos stay the same.
 The calendar button in the Filter Bar (`filter:timeline`) toggles it. An explicit `by`
 selects the same intervals as the query. The default `auto` goes from years to months
 to days as you choose bars. A large view shows progress until the count is complete.
+Headless snapshots wait for a visible chart to finish counting.
 
 Activate a bar such as `timeline:2024` or `timeline:2024-02` to filter by that date.
 Drag across bars for an inclusive range in either direction. With a keyboard, Tab to

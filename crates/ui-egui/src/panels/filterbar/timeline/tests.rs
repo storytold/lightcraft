@@ -14,6 +14,81 @@ fn click(h: &mut Headless, widget: &str) {
 }
 
 #[test]
+fn timeline_restarts_for_a_new_filter_or_folder_with_identical_photos() {
+    let library = SyntheticLibrary::with_photos("timeline-source", 26);
+    let mut app = library.app();
+    let ids = app.session.visible_cloned();
+    for (i, &id) in ids.iter().enumerate() {
+        app.session.catalog.apply(Op::SetRating { id, rating: 3 }).unwrap();
+        app.session.catalog.apply(Op::SetCaptured { id, captured: Some(format!("2024-01-{:02}T08:30:00", i + 1)) }).unwrap();
+    }
+    let folder = library.paths()[0].parent().unwrap();
+    app.run("library.source", json!({"kind":"libraryFolder", "path":folder.parent().unwrap()})).unwrap();
+    let mut h = Headless::new(app, [1500.0, 900.0], 1.0);
+    h.app.run("view.timeline", json!({"by":"day"})).unwrap();
+    h.step();
+    h.step();
+    let shown = |h: &Headless, name: &str| h.app.widgets.iter().any(|(id, _)| id == name);
+    for (command, params) in
+        [("library.source", json!({"kind":"libraryFolder","path":folder})), ("library.filter", json!({"rating":1,"ratingOp":"atLeast"}))]
+    {
+        let before = h.app.session.visible_cloned();
+        assert_eq!(before.len(), ids.len());
+        click(&mut h, "button:timelineNext");
+        let bar = h.app.widgets.iter().find(|(id, _)| id.starts_with("timeline:")).unwrap().0.clone();
+        let r = h.request("ui.clickWidget", json!({"id":bar,"shift":true}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert!(shown(&h, "button:timelineCancel"));
+        h.app.run(command, params).unwrap();
+        h.step();
+        h.step();
+        assert_eq!(h.app.session.visible(), before);
+        assert!(!shown(&h, "button:timelineCancel"), "{command} must discard the old range start");
+        assert!(shown(&h, "timeline:2024-01-01"), "{command} must return to the first page");
+    }
+}
+
+#[test]
+fn opening_the_timeline_from_full_screen_preview_reveals_the_chart() {
+    let library = SyntheticLibrary::new("timeline-preview");
+    let mut h = Headless::new(library.app(), [1200.0, 800.0], 1.0);
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.step();
+    assert!(h.app.ui.fullscreen);
+    h.app.run("view.timeline", json!({"on":true})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.app.widgets.iter().any(|(id, _)| id.starts_with("timeline:")));
+}
+
+#[test]
+fn a_headless_snapshot_waits_for_the_visible_timeline_to_finish_counting() {
+    use lightcraft_catalog::{Photo, Source};
+    let library = SyntheticLibrary::new("timeline-settle");
+    let mut app = library.app();
+    let source = Source::File { path: library.paths()[0].to_string_lossy().into_owned() };
+    // More slices than the harness's quiet frames, even with multiple layout passes.
+    // All share one generated file.
+    for _ in 0..super::SLICE * 45 {
+        let id = app.session.catalog.alloc_photo_id();
+        let mut photo = Photo::new(id, source.clone(), "a.png", "PNG", 64, 48, "");
+        photo.captured = Some("2025-03-10".into());
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.settle(T));
+    h.app.run("view.timeline", json!({"on":true})).unwrap();
+    h.step();
+    assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("timeline:")));
+    h.app.run("view.filterBar", json!({})).unwrap();
+    assert!(h.settle(T), "a hidden chart should not hold the snapshot open");
+    h.app.run("view.filterBar", json!({})).unwrap();
+    assert!(h.settle(T));
+    assert!(h.app.widgets.iter().any(|(id, _)| id == "timeline:2025"));
+}
+
+#[test]
 fn timeline_keeps_the_start_of_a_range_when_paging_to_another_month() {
     let library = SyntheticLibrary::with_photos("timeline-pages", 26);
     let mut app = library.app();

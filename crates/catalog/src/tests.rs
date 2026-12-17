@@ -40,8 +40,16 @@ fn capture_histogram_skips_bad_dates_and_keeps_leap_days_in_the_cameras_month() 
 #[test]
 fn capture_histogram_counts_every_time_shape_the_catalog_stores_and_refuses_signed_years() {
     let mut c = Catalog::new();
-    let stored = ["2024-02-29T12:00", "2024-02-29 12:00:00", "2024-02-29T12:00:00+0200", "2024-02-29T12:00+02:00", "2024-02-29T12:00:00+02"]
-        .map(|date| photo(&mut c, "stored.jpg", date));
+    let stored = [
+        "2024-02-29T12:00",
+        "2024-02-29 12:00:00",
+        "2024-02-29T12:00:00+0200",
+        "2024-02-29T12:00+02:00",
+        "2024-02-29T12:00:00+02",
+        "2024-02-29t12:00:00Z",
+        "2024-02-29T12:00:00z",
+    ]
+    .map(|date| photo(&mut c, "stored.jpg", date));
     let signed = photo(&mut c, "signed.jpg", "+024-02-29T12:00:00");
     let ids = [&stored[..], &[signed]].concat();
     let days = c.date_histogram(&ids, GroupBy::Day);

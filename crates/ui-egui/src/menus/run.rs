@@ -1438,6 +1438,9 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             bool_param(id, p, "on").map(|on| {
                 let open = on.unwrap_or(by.is_some() || !app.ui.filter_bar || app.ui.timeline.is_none());
                 if open {
+                    if app.ui.fullscreen {
+                        crate::panels::slideshow::end(app);
+                    }
                     app.ui.filter_bar = true;
                     app.ui.timeline = Some(by.or(app.ui.timeline).unwrap_or(GroupBy::Auto));
                     if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {

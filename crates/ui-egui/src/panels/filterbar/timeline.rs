@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use egui::{Align2, Rect, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::{Filter, GroupBy, PhotoId, dates::DateHistogram};
-use lightcraft_engine::LibrarySource;
+use lightcraft_engine::{Browse, LibrarySource, Session};
 use serde_json::{Value, json};
 
 use super::{filter_action, filter_choice, measuring};
@@ -30,6 +30,9 @@ pub(crate) struct Timeline {
     /// The filter and source of that list, to tell an edit of the catalog from a new view.
     filter: Filter,
     source: LibrarySource,
+    library: u64,
+    library_folder: Option<String>,
+    browse: Option<Browse>,
     scanned: usize,
     peak: usize,
     data: DateHistogram,
@@ -76,26 +79,31 @@ pub(in crate::panels) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, by: Gr
     let f = &app.session.filter;
     let level = resolution(by, f);
     let catalog = &app.session.catalog;
-    let source = app.session.source;
-    let chart = app.caches.timeline.get_or_insert_with(|| Timeline::new(generation, &ids, level, catalog, f, source));
-    if chart.data.by != level {
-        *chart = Timeline::new(generation, &ids, level, catalog, f, source);
+    let fresh = || Timeline::new(generation, &ids, level, &app.session);
+    let chart = app.caches.timeline.get_or_insert_with(fresh);
+    if chart.data.by != level || chart.library != app.session.library_generation() {
+        *chart = fresh();
     } else if chart.generation != generation {
+        // A new filter or folder starts a new range, even if it happens to contain
+        // exactly the same photos. A catalog edit alone keeps the user's place.
+        let same_view = chart.filter == *f
+            && chart.source == app.session.source
+            && chart.library_folder == app.session.library_folder
+            && chart.browse == app.session.browse;
+        let (first, anchor) = if same_view { (chart.first, chart.anchor.take()) } else { (0, None) };
         if *chart.ids == *ids && still_right(catalog, chart.revision, READS_CAPTURED) {
-            // Only something the counts do not read changed: keep them, and where the user was.
+            // Reuse the tally independently of the page and pending range.
             chart.generation = generation;
             chart.revision = catalog.revision;
-            chart.filter = f.clone();
-            chart.source = source;
+            chart.filter.clone_from(f);
+            chart.source = app.session.source;
+            chart.library_folder.clone_from(&app.session.library_folder);
+            chart.browse.clone_from(&app.session.browse);
         } else {
-            // Only a catalog edit leaves the user where they were; a new source or filter is a
-            // new list of bars, which starts at its first page.
-            let same_view = chart.filter == *f && chart.source == source;
-            let (first, anchor) = if same_view { (chart.first, chart.anchor.take()) } else { (0, None) };
-            *chart = Timeline::new(generation, &ids, level, catalog, f, source);
-            chart.first = first;
-            chart.anchor = anchor;
+            *chart = fresh();
         }
+        chart.first = first;
+        chart.anchor = anchor;
     }
     if chart.scanned < ids.len() {
         let end = (chart.scanned + SLICE).min(ids.len());
@@ -112,6 +120,7 @@ pub(in crate::panels) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, by: Gr
     let per_page = ((ui.available_width() / 84.0) as usize).clamp(1, 24);
     let total = chart.data.counts.len();
     let ready = chart.scanned == ids.len();
+    app.caches.timeline_pending = !ready;
     if ready {
         // A kept page may lie past the end of a smaller count.
         chart.first = chart.first.min(total.saturating_sub(1));
@@ -173,20 +182,17 @@ pub(in crate::panels) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, by: Gr
 }
 
 impl Timeline {
-    fn new(
-        generation: u64,
-        ids: &Arc<[PhotoId]>,
-        by: GroupBy,
-        catalog: &lightcraft_catalog::Catalog,
-        filter: &Filter,
-        source: LibrarySource,
-    ) -> Self {
+    fn new(generation: u64, ids: &Arc<[PhotoId]>, by: GroupBy, session: &Session) -> Self {
+        let catalog = &session.catalog;
         Self {
             generation,
             revision: catalog.revision,
             ids: ids.clone(),
-            filter: filter.clone(),
-            source,
+            filter: session.filter.clone(),
+            source: session.source,
+            library: session.library_generation(),
+            library_folder: session.library_folder.clone(),
+            browse: session.browse.clone(),
             scanned: 0,
             peak: 0,
             data: catalog.date_histogram(&[], by),
