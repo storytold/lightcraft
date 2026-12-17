@@ -844,6 +844,37 @@ impl crate::Session {
         level: SourceLevel,
     ) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
+        let reads = self.frame_reads(asked, level);
+        let loaded: Vec<Result<super::source::DecodedSource, String>> = reads.par_iter().map(FrameRead::load).collect();
+        loaded
+            .into_iter()
+            .zip(reads)
+            .map(|(r, read)| {
+                let FrameRead { id, photo, learns, stores, .. } = read;
+                let r = r.map(|r| {
+                    let image = r.image.clone();
+                    if learns && let Some(info) = &r.info {
+                        self.learn_as_shot_wb(id, info);
+                    }
+                    // read before the insert: the cache's budget may evict this very entry, and
+                    // the header facts alone lack the decoder's camera colour
+                    let facts = match r.info {
+                        Some(_) => r.info_or(photo.as_deref().map(source_info).unwrap_or_default()),
+                        None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
+                    };
+                    if stores {
+                        self.media.insert_source(id, level, r);
+                    }
+                    (image, facts)
+                });
+                (id, r)
+            })
+            .collect()
+    }
+
+    /// How to read each of `asked` at `level`, as [`Session::sources_with`] reads them, without reading any: the
+    /// reads can run on another thread ([`FrameRead::load`]) while the session stays in use.
+    pub(crate) fn frame_reads(&mut self, asked: &[(PhotoId, Option<Arc<DevelopSettings>>)], level: SourceLevel) -> Vec<FrameRead> {
         // (`learns`: whether the decode is of the photo as it is, so what it reads of the file is the file's: a camera
         // profile the photo doesn't have yet changes the as-shot white a decode reads)
         // (`stores`: whether the decode may take the photo's place in the cache. One made with another camera profile or
@@ -869,43 +900,43 @@ impl crate::Session {
             .collect();
         // (a smart preview keeps the file's own colour, no camera profile: a read made with another profile than the
         // photo's isn't served from it, whether it stands in for an offline original or an unreadable file)
-        let refs: Vec<(PhotoId, Option<SourceRef>, bool)> =
-            photos.iter().map(|(id, photo, _, _, profiled)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)), *profiled)).collect();
-        let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> = refs
-            .into_par_iter()
-            .map(|(id, r, other_profile)| {
-                let r = r.ok_or_else(|| "no such photo".to_string()).and_then(|mut r| {
-                    if other_profile {
-                        without_proxy(&mut r)?;
-                    }
-                    r.load_source()
-                });
-                (id, r)
-            })
-            .collect();
-        loaded
+        photos
             .into_iter()
-            .zip(photos)
-            .map(|((id, r), (_, photo, learns, stores, _))| {
-                let r = r.map(|r| {
-                    let image = r.image.clone();
-                    if learns && let Some(info) = &r.info {
-                        self.learn_as_shot_wb(id, info);
-                    }
-                    // read before the insert: the cache's budget may evict this very entry, and
-                    // the header facts alone lack the decoder's camera colour
-                    let facts = match r.info {
-                        Some(_) => r.info_or(photo.as_deref().map(source_info).unwrap_or_default()),
-                        None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
-                    };
-                    if stores {
-                        self.media.insert_source(id, level, r);
-                    }
-                    (image, facts)
-                });
-                (id, r)
+            .map(|(id, photo, learns, stores, other_profile)| {
+                let source = photo.as_ref().map(|p| self.media.source_ref(p, level));
+                FrameRead { id, photo, source, learns, stores, other_profile }
             })
             .collect()
+    }
+
+    /// Record what a worker's reads found of the photos' files that the catalog doesn't have yet (the as-shot white
+    /// balance), as [`Session::sources_with`] does for its own: `(photo, the decoder's facts)` of each read with `learns`.
+    pub(crate) fn learn_from_reads(&mut self, learned: &[(PhotoId, SourceInfo)]) {
+        for (id, info) in learned {
+            self.learn_as_shot_wb(*id, info);
+        }
+    }
+}
+
+/// One photo's read of a source at a level, made ready by [`Session::frame_reads`] to run without the session.
+pub(crate) struct FrameRead {
+    pub id: PhotoId,
+    photo: Option<Arc<Photo>>,
+    source: Option<SourceRef>,
+    /// The decode is of the photo as it is (see [`Session::frame_reads`]).
+    pub learns: bool,
+    stores: bool,
+    other_profile: bool,
+}
+
+impl FrameRead {
+    /// Decode the source.
+    pub fn load(&self) -> Result<super::source::DecodedSource, String> {
+        let mut r = self.source.clone().ok_or_else(|| "no such photo".to_string())?;
+        if self.other_profile {
+            without_proxy(&mut r)?;
+        }
+        r.load_source()
     }
 }
 
