@@ -416,6 +416,10 @@ pub struct Photo {
     /// unedited, and Reset returns to them.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::shared::deserialize_optional")]
     pub import_look: Option<Arc<DevelopSettings>>,
+    /// Import gave the photo Remove Hot Pixels on. Clearing history can't lose it. Omitted when false, which photos
+    /// imported before it was recorded also read as.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported_hot_pixels_on: bool,
     /// Assisted culling scores (`None` until analysed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Analysis>,
@@ -552,6 +556,7 @@ impl Photo {
             copy_of: None,
             copy_name: None,
             import_look: None,
+            imported_hot_pixels_on: false,
             analysis: None,
             preview_only: None,
             preview_checked: String::new(),
