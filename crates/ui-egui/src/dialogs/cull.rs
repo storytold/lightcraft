@@ -132,6 +132,11 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, dlg:
             scope = scope
         ))
         .show(ui);
+        Text::new(crate::i18n::tr(
+            "Focus is measured on the faces (or pets) of a photo where they are known, else on the camera's focus point, else on the whole frame. Run Detect Faces first to score the subject.",
+        ))
+        .shade(Shade::Muted)
+        .show(ui);
         ui.add_space(6.0);
         number(ui, "field:cullReject", "Reject below focus", reject_below, false);
         Text::new(crate::i18n::tr(if *reject_below > 0.0 {

@@ -448,6 +448,36 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
     assert_eq!(again.photo(id).unwrap().analysis, Some(b));
 }
 
+/// A v19 library (culling scores before the subject focus, #2276) reads its analysis as a frame
+/// score with no subject, and is rewritten in the current format; a subject score survives the
+/// round trip and an unmeasured one is not written.
+#[test]
+fn v19_analysis_loads_as_a_frame_score_and_is_upgraded() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 160, 120, "2026-01-01");
+    p.analysis = Some(Analysis { sharpness: 61.0, clipped: 0.01, group: Some(2), best: true, ..Default::default() });
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let snap = c.to_snapshot();
+    assert!(
+        !snap.contains("subject") && !snap.contains("focus_on") && !snap.contains("\"frame\""),
+        "nothing new is written for a frame score: {snap}"
+    );
+    let m = MemStore::new();
+    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":19,\"seq\":1,\"catalog\":{snap}}}\n").into_bytes());
+    let (_, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    let a = loaded.photo(id).unwrap().analysis.unwrap();
+    assert_eq!((a.sharpness, a.subject, a.focus_on, a.frame), (61.0, None, FocusOn::Frame, None));
+    assert_eq!(r.upgraded_from, Some(19));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    // a subject score round-trips
+    let mut c = loaded;
+    let b = Analysis { sharpness: 40.0, subject: Some(40.0), focus_on: FocusOn::Face, frame: Some(70.0), ..a };
+    c.apply(Op::SetAnalysis { id, analysis: Some(b) }).unwrap();
+    let again: Catalog = serde_json::from_str(&c.to_snapshot()).unwrap();
+    assert_eq!(again.photo(id).unwrap().analysis, Some(b));
+}
+
 #[test]
 fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
     let mut base = Catalog::new();
@@ -619,9 +649,10 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
-    /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 19;
+    /// v20: `Analysis.subject`, `Analysis.focus_on` and `Analysis.frame`; v19: `Negative.measure_border`; v18: `Op::Relink.kind`
+    /// and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`. Earlier fields include the lens lookup stamp (v16),
+    /// denoiser choice (v15), rank (v14) and Lens Blur (v13).
+    const NEWEST_FIELDS: u32 = 20;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
