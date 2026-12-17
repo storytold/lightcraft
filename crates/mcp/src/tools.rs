@@ -633,7 +633,22 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
     (v, unlisted)
 }
 
+/// Older engines ignore unknown import options, even for moves that remove the originals.
+/// Check the option in the receiving engine's command listing before transferring any files.
+fn require_import_option(b: &mut dyn Backend, option: &str) -> Result<(), String> {
+    let commands = b.call("engine.commands", json!({"forExecution":true}))?;
+    let params =
+        commands.as_array().and_then(|list| list.iter().find(|c| c["id"] == "library.import")).and_then(|c| c["params"].as_str()).unwrap_or_default();
+    if !params.contains(&format!("{option}?:")) {
+        return Err(format!("The connected LightCraft does not advertise {option}. Update the app before importing."));
+    }
+    Ok(())
+}
+
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+    if command == "library.import" && params["keywordsFromFolders"] == true {
+        require_import_option(b, "keywordsFromFolders")?;
+    }
     b.call("engine.execute", json!({"command": command, "params": params}))
 }
 

@@ -568,7 +568,7 @@ fn folder_keywords_follow_the_source_of_each_copy_and_keep_typed_spelling() {
         .execute(
             "library.import",
             &json!({"paths": [src], "mode": "copy", "destination": dest, "organize": "flat",
-                    "keywords": ["travel", "øresund"], "keywordsFromFolders": true}),
+                    "keywords": ["travel", "øresund", "ØRESUND"], "keywordsFromFolders": true}),
         )
         .unwrap();
     assert_eq!(ids(&report, "imported"), 2, "{report}");

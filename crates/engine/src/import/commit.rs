@@ -431,7 +431,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 }
                 for k in &opts.keywords {
                     let k = keywords::clean(k);
-                    if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+                    if !k.is_empty() && !p.meta.keywords.iter().any(|x| keywords::same(x, &k)) {
                         p.meta.keywords.push(k);
                     }
                 }
