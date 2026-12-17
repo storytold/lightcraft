@@ -1423,6 +1423,15 @@ fn merge_catalog_xmp(
     Ok(merged)
 }
 
+/// When the catalog's packet for `p` was read into it (`read`; [`crate::sidecar::merge_into`] records the profile the
+/// photo then had, [`lightcraft_catalog::Photo::sidecar_read_profile`]): the profile the photo has once the import's
+/// settings are all in is the one a later sidecar save compares with.
+fn profile_after_catalog_read(p: &mut Photo, read: bool) {
+    if read && let Some(at_read) = p.sidecar_read_profile.as_mut() {
+        *at_read = p.develop.profile.id.clone();
+    }
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1599,6 +1608,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         kept &= !back_to_file_import_look(&mut p, reset);
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
+        let mut read_xmp = false;
         if !src.xmp.is_empty() {
             let stored_frame = s.xmp.region_frame;
             // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
@@ -1610,7 +1620,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
             let before = p.develop.profile.clone();
             match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
-                Ok(merged) => kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile),
+                Ok(merged) => {
+                    read_xmp = true;
+                    kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile);
+                }
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
         }
@@ -1659,6 +1672,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // photo that step made)
             kept = from_file_step;
         }
+        profile_after_catalog_read(&mut p, read_xmp);
         kept_own_profile.insert(p.id, kept);
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
@@ -1700,6 +1714,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Op::SetCaptured { id: p.id, captured: p.captured.clone() },
             ]);
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
+            ops.extend(
+                (old.sidecar_read_profile != p.sidecar_read_profile)
+                    .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
+            );
         } else {
             imported += 1;
             ops.push(Op::AddPhoto { photo: Box::new(p) });

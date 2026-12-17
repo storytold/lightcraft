@@ -401,6 +401,15 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
             lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
         }
     }
+    let merged = merge_develop(p, sc, luts, now);
+    // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
+    // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`])
+    p.sidecar_read_profile = (!matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
+    merged
+}
+
+/// The develop half of [`merge_into`].
+fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
     let mut develop = match resolved_develop(sc, luts).as_ref() {
         Some(DevelopPatch::Full(s)) => (**s).clone(),
         Some(DevelopPatch::Partial(v)) => {
@@ -1019,10 +1028,11 @@ pub(crate) struct ProfileAtSave<'a> {
     /// The photo's profile is one this library knows ([`Session::profile_reference_known`]), so the reference beside
     /// develop settings of ours ([`DEVELOP_OWNED`]) is replaced as they are; otherwise the existing reference is kept.
     pub known: bool,
-    /// The profile the photo had when another app's sidecar (one without develop settings of ours) was read: our read
-    /// never applies the other app's reference (nor any profile: only its develop settings, [`merge_into`]), so it is
-    /// the profile import gave the photo ([`lightcraft_catalog::Photo::import_defaults`]).
-    pub at_read: &'a str,
+    /// The profile the photo had when another app's sidecar (one without develop settings of ours) was last read into
+    /// it, as recorded then ([`lightcraft_catalog::Photo::sidecar_read_profile`], [`merge_into`]): our read never
+    /// applies the other app's reference. `None` when no such read is recorded (the sidecar appeared after the
+    /// photo's last read and save, or the photo was catalogued before the record existed).
+    pub at_read: Option<&'a str>,
     /// The imported profiles, which the other app's reference is resolved against
     /// ([`crate::profile_refs::resolve`]).
     pub luts: &'a [crate::cmd::lut_profiles::LutProfile],
@@ -1035,7 +1045,8 @@ pub(crate) struct ProfileAtSave<'a> {
 /// of ours, the photo's first save after the other app's sidecar was read), the photo has another profile now than
 /// the one it had when the sidecar was read ([`ProfileAtSave::at_read`]) and than the one the reference resolves to
 /// here. Otherwise the reference is another app's, which our read never applied, and the photo's profile is the one
-/// it had beside it: a save that doesn't change the profile (a rating) keeps it.
+/// it had beside it: a save that doesn't change the profile (a rating) keeps it. With no read recorded there is no
+/// change to tell, and the reference is kept.
 fn look_reference_replaced(old: &str, fresh: &str, profile: &ProfileAtSave) -> bool {
     let parse = |t: &str| lightcraft_meta::parse_xmp(t.strip_prefix('\u{feff}').unwrap_or(t)).ok();
     let Some(old) = parse(old) else { return true };
@@ -1054,11 +1065,12 @@ fn look_reference_replaced(old: &str, fresh: &str, profile: &ProfileAtSave) -> b
         // the other app's settings and reference, which our read never applied: theirs while the photo keeps the
         // profile it had when they were read (or is given the one the reference names here)
         (None, Some(Some(now))) => {
+            let Some(at_read) = profile.at_read else { return false };
             let named = match crate::profile_refs::resolve(&look, profile.luts) {
                 crate::profile_refs::Resolved::Imported(id) | crate::profile_refs::Resolved::BuiltIn(id) => Some(id),
                 crate::profile_refs::Resolved::OtherAppBuiltIn | crate::profile_refs::Resolved::NotImported => None,
             };
-            now != profile.at_read && named.is_none_or(|id| id != now)
+            now != at_read && named.is_none_or(|id| id != now)
         }
         // (no profile of ours to compare with)
         (None, _) => false,
@@ -1673,12 +1685,17 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
-        let at_read = p.import_defaults().profile.id;
-        let profile = ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: &at_read, luts: &self.lut_profiles };
+        let read = p.sidecar_read_profile.is_some();
+        let profile =
+            ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: p.sidecar_read_profile.as_deref(), luts: &self.lut_profiles };
         let (data, merged, backup) =
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
+        // our develop settings now stand beside the reference: from here on they say which profile it stood beside
+        if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
+            log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
+        }
         Ok(SidecarSaved { path, merged, backup })
     }
 
@@ -1737,6 +1754,9 @@ impl Session {
         ];
         if q.captured != p.captured {
             ops.push(Op::SetCaptured { id, captured: q.captured.clone() });
+        }
+        if q.sidecar_read_profile != p.sidecar_read_profile {
+            ops.push(Op::SetSidecarReadProfile { id, profile: q.sidecar_read_profile.clone() });
         }
         if merged.develop {
             ops.extend(self.develop_op(id, (*q.develop).clone(), "Read Metadata from File"));
@@ -2250,7 +2270,8 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: "lc.color", luts: &[] }).is_err()
+            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
+                .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
@@ -2266,9 +2287,15 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, "not xml at all").unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        let (data, merged, backup) =
-            super::sidecar_contents(&path, fresh.clone(), "t", false, false, &super::ProfileAtSave { known: true, at_read: "lc.color", luts: &[] })
-                .unwrap();
+        let (data, merged, backup) = super::sidecar_contents(
+            &path,
+            fresh.clone(),
+            "t",
+            false,
+            false,
+            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] },
+        )
+        .unwrap();
         assert!(!merged && data == fresh);
         assert!(backup.is_some_and(|b| std::fs::read_to_string(b).unwrap() == "not xml at all"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -2289,7 +2316,8 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: "lc.color", luts: &[] }).is_err()
+            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
+                .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");

@@ -986,6 +986,76 @@ fn a_profile_change_before_the_first_save_removes_a_foreign_look_reference() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A photo imported without a sidecar is given another profile here; the other app then writes its sidecar (its own
+/// settings and profile reference, no develop settings of ours), and the photo reads it (Read Metadata from File keeps
+/// the photo's profile). A rating save then keeps the reference: the profile did not change between the read and the
+/// save. Before, the profile import gave the photo stood in for the one it had at the read, so the save took the
+/// earlier profile change for a change and removed the reference.
+#[test]
+fn a_rating_save_after_reading_another_apps_sidecar_keeps_its_look_reference() {
+    let (src, lib) = (temp_dir("foreignlook-read"), temp_dir("foreignlook-read-lib"));
+    let (mut s, photo, _) = read_their_sidecar_after_a_profile_change(&src, &lib);
+    s.execute("photo.increaseRating", &json!({})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let kept = sidecar_look_on_disk(&s, photo);
+    assert_eq!(kept.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "kept: {kept:?}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The profile a photo had when the other app's sidecar was read is kept in the library: after a restart between the
+/// read and the save, a rating save still keeps the reference, and a change back to the profile import gave the photo
+/// still removes it (the photo no longer has the profile it had beside the reference).
+#[test]
+fn the_profile_at_a_sidecar_read_survives_a_restart() {
+    for change in [false, true] {
+        let (src, lib) = (temp_dir(&format!("foreignlook-reopen-{change}")), temp_dir(&format!("foreignlook-reopen-lib-{change}")));
+        let (mut s, photo, imported_with) = read_their_sidecar_after_a_profile_change(&src, &lib);
+        s.persist().unwrap();
+        s.close_library().unwrap();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let ours = s.develop_of(photo).unwrap().profile.id.clone();
+        assert_eq!(s.catalog.photo(photo).unwrap().sidecar_read_profile.as_deref(), Some(ours.as_str()), "kept in the library");
+        s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+        if change {
+            s.execute("develop.profile", &json!({"id": imported_with, "amount": 100})).unwrap();
+        } else {
+            s.execute("photo.increaseRating", &json!({})).unwrap();
+        }
+        s.save_sidecar(photo).unwrap();
+        let look = sidecar_look_on_disk(&s, photo);
+        if change {
+            assert_eq!(look, None, "the profile changed after the read");
+        } else {
+            assert_eq!(look.as_ref().and_then(|l| l["name"].as_str()), Some("Their Profile"), "kept: {look:?}");
+        }
+        assert_eq!(s.catalog.photo(photo).unwrap().sidecar_read_profile, None, "the save wrote our settings beside it");
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+}
+
+/// A library at `lib` with a photo imported from `src` with no sidecar, then given another profile than import gave
+/// it (returned), then the other app's sidecar naming "Their Profile" read into it.
+fn read_their_sidecar_after_a_profile_change(src: &Path, lib: &Path) -> (Session, lightcraft_catalog::PhotoId, String) {
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    let imported_with = s.develop_of(photo).unwrap().profile.id.clone();
+    let ours = if imported_with == "lc.vivid" { "lc.color" } else { "lc.vivid" };
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": ours, "amount": 100})).unwrap();
+    let theirs = preset_naming_mb1("FEEDFACE").replace(r#"crs:Name="mb1 profile""#, r#"crs:Name="Their Profile""#);
+    std::fs::write(src.join("photo.xmp"), &theirs).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap().profile.id, ours, "the read keeps the photo's profile");
+    (s, photo, imported_with)
+}
+
 /// A sidecar's develop settings name an imported profile by this library's id, which another library may give
 /// another profile (ids come from group and name). Read in library B, the sidecar's `crs:Look` finds the profile
 /// again by its UUID, like a preset's reference, and wins over the id: the photo gets B's copy of the same profile,
