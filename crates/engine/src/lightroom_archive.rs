@@ -844,17 +844,17 @@ mod tests {
         let path = tempdir();
         let mut input = rich_data();
         input.photos[0].caption.clear();
-        let older = store(&path, &input).unwrap();
+        let older = store(&path, &input).unwrap().path;
         let decoded = crate::lightroom_fixture::read_archive(&older);
         assert!(decoded["photos"][0].get("caption").is_none(), "an empty caption is left out, as before captions were archived");
         let photo: CatalogPhoto = serde_json::from_value(decoded["photos"][0].clone()).unwrap();
         assert_eq!(photo.caption, "", "an archive without captions reads as captionless");
         assert_eq!(photo.uuid, "uuid-7");
-        assert_eq!(store(&path, &input).unwrap(), older);
+        assert_eq!(store(&path, &input).unwrap().path, older);
         assert_eq!(managed_count(&path), 1);
         // a caption still makes a new copy that keeps it
         input.photos[0].caption = "Only in IPTC".into();
-        let captioned = store(&path, &input).unwrap();
+        let captioned = store(&path, &input).unwrap().path;
         assert_ne!(captioned, older);
         assert_eq!(crate::lightroom_fixture::read_archive(&captioned)["photos"][0]["caption"], serde_json::json!("Only in IPTC"));
         fs::remove_dir_all(path).unwrap();

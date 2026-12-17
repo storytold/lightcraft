@@ -1415,6 +1415,13 @@ fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFra
     Ok(())
 }
 
+/// Lightroom's own caption, over the cached packet's (which can lack it or be older, #4043).
+fn apply_caption(p: &mut Photo, src: &CatalogPhoto) {
+    if !src.caption.is_empty() {
+        p.meta.caption = src.caption.clone();
+    }
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1595,9 +1602,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             }
         }
         // Lightroom's own caption, over the cached packet's (which can lack it or be older)
-        if !src.caption.is_empty() {
-            p.meta.caption = src.caption.clone();
-        }
+        apply_caption(&mut p, src);
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
         p.flag = match number(&src.image, "pick") {
             1 => Flag::Pick,
