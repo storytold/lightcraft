@@ -250,7 +250,11 @@ suggest names for the ones you have not:
   Naming a face also makes it one of the faces the others are compared with, so the suggestions improve as you go.
 - Faces come from the names other apps wrote into your photos (read from XMP), from Photo ▸ Metadata ▸ Detect Faces, or both. A face is
   aligned using the detector's five landmarks (eyes, nose, mouth corners) when it finds the same face, and cut out by its box
-  otherwise.
+  otherwise. Each face goes through the model twice, as it is and mirrored left to right, and the two results are averaged
+  (issue #1920): the same person then matches more often. On 1,800 LFW pairs with AuraFace v1, at its match bar of 0.40,
+  94.3 % of a person's pairs matched instead of 93.1 % (92.9 % instead of 89.3 % for faces 37 pixels wide, 82.4 % instead
+  of 76.8 % at 24 pixels), and no pair of two different people matched either way. It doubles the time the model takes per
+  face. Faces scanned before this are embedded again, once, by the next scan.
 - Everything stays on your computer. The embeddings (one short list of numbers per face) are cached in the library folder in
   `face-embeddings-<model id>.bin`, one file per model, so switching models back and forth does not start over; they are
   not part of the catalog and not written to XMP.
@@ -280,7 +284,8 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   when light (2 threads).
 - **Memory** limits the number of photos at once as much as the processor does: a photo in progress holds about 180 MB
   (peak memory grew by that much per extra worker), so at most half of the memory budget (a quarter of the RAM, at most
-  1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise) is given to them: about four photos at once on a default setup,
+  1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
+  smaller) is given to them: about four photos at once on a default setup,
   whatever the core count. Eight at once was not much faster and needed about twice the memory (a 2.0 GB peak against
   1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. A couple more photos wait behind
   the running ones, so a worker that finishes has its next photo at once.
@@ -376,7 +381,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?}` (a person's faces and the unnamed faces that look like them), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

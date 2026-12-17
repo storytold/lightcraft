@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::state::{Dialog, RightPanel, ViewMode};
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -17,7 +18,10 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 fn demo() -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    detail(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services))
+}
+
+fn detail(app: LightcraftApp) -> Headless {
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -56,6 +60,41 @@ fn rebound_shortcut_fires_and_the_old_key_does_not() {
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     let back = serde_json::from_str::<crate::UiState>(&saved).unwrap();
     assert_eq!(back.settings.keymap.get("view.survey").map(String::as_str), Some("Shift+K"));
+}
+
+#[test]
+fn perspective_shortcuts_leave_guided_and_undo_only_the_last_correction() {
+    use lightcraft_develop::Upright;
+    let library = SyntheticLibrary::new("keymap-perspective");
+    let mut h = detail(library.app());
+    let id = h.app.session.active().unwrap();
+    h.app.run("app.shortcuts", json!({})).unwrap();
+    h.step();
+    h.step();
+    click(&mut h, "check:shortcuts.showAll");
+    click(&mut h, "field:shortcutsSearch");
+    assert_eq!(h.request("ui.text", json!({"text":"perspective"}), T)["ok"], true);
+    h.step();
+    h.step();
+    click(&mut h, "button:shortcut-geometry.upright.full");
+    key(&mut h, "K", true);
+    assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "geometry.upright.full"), Some("Shift+K"));
+    assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
+    assert!(h.app.ui.dialog.is_none());
+    h.app.run("app.setShortcut", json!({"id":"geometry.upright.off","shortcut":"Shift+O"})).unwrap();
+    h.app.run("tool.guidedUpright", json!({})).unwrap();
+    assert_eq!(h.app.ui.tool, "guidedUpright");
+    key(&mut h, "K", true);
+    let full = h.app.session.develop_of(id).unwrap().geometry.clone();
+    assert_eq!(full.upright, Upright::Full);
+    assert!(full.upright_transform.is_some());
+    assert!(h.app.ui.tool.is_empty(), "a drag must no longer place perspective guides");
+    key(&mut h, "O", true);
+    let off = h.app.session.develop_of(id).unwrap().geometry.clone();
+    assert_eq!(off.upright, Upright::Off);
+    assert!(off.upright_transform.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.develop_of(id).unwrap().geometry, full);
 }
 
 #[test]
@@ -249,8 +288,9 @@ fn cmd_alt_shift_c_and_v_copy_and_paste_metadata() {
 fn opening_numeric_release_keeps_keys_in_the_editor() {
     use egui::{Event, Key, Modifiers, PointerButton};
 
+    let library = SyntheticLibrary::new("keymap-numeric-release");
     for terminal in [Key::Enter, Key::Escape] {
-        let mut h = demo();
+        let mut h = detail(library.app());
         h.app.run("photo.rate", json!({"rating": 0})).unwrap();
         h.app.run("develop.set", json!({"values": {"light.exposure": 0.7}})).unwrap();
         h.app.run("app.setShortcut", json!({"id": "photo.increaseRating", "shortcut": "Enter"})).unwrap();
@@ -297,8 +337,10 @@ fn opening_numeric_release_keeps_keys_in_the_editor() {
             assert_eq!(h.app.session.selection.ids, selection);
             assert_eq!((h.app.ui.view, h.app.ui.right, &h.app.ui.tool), (view, right, &tool));
             assert!(h.app.ui.dialog.is_none());
-            assert!(!h.view.ctx.egui_wants_keyboard_input());
             if next_frame {
+                // The key came in the pass that opened the editor, before the editor had the keyboard; the editor gives it
+                // back on the next pass (no hand presses another key within that frame).
+                assert!(!h.view.ctx.egui_wants_keyboard_input());
                 assert!(h.app.widgets.iter().all(|(id, _)| id != "sliderField:light.exposure"), "the editor is gone");
                 assert!(h.app.widgets.iter().any(|(id, _)| id == "sliderValue:light.exposure"));
             }
