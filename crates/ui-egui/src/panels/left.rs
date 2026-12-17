@@ -257,6 +257,40 @@ fn local_target(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Opt
     Ok(FocusedFolder::Local { place, path })
 }
 
+fn section_open(app: &LightcraftApp, s: SidebarSection) -> bool {
+    s.available() && !app.ui.sidebar.is_hidden(s) && !app.ui.sidebar.is_collapsed(s)
+}
+
+fn keyword_exists(nodes: &[KeywordNode], key: &str) -> bool {
+    nodes.iter().any(|n| (n.path == key && !n.children.is_empty()) || keyword_exists(&n.children, key))
+}
+
+fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: FocusedFolder) -> Option<FocusedFolder> {
+    let valid = match focused {
+        FocusedFolder::Library(ref path) => section_open(app, SidebarSection::Folders) && library_target(app, path).is_some(),
+        FocusedFolder::Local { ref place, ref path } => {
+            if !section_open(app, SidebarSection::Local) {
+                return None;
+            }
+            return local_target(app, ctx, path, Some(place)).ok();
+        }
+        FocusedFolder::Branch { kind, ref key, .. } => match kind {
+            "albumFolder" => {
+                section_open(app, SidebarSection::Albums)
+                    && key.parse().ok().map(AlbumId).and_then(|id| app.session.catalog.album(id)).is_some_and(|a| a.folder)
+            }
+            "date" => {
+                section_open(app, SidebarSection::ByDate)
+                    && app.caches.date_groups(&app.session.catalog).iter().any(|g| g.year == *key || g.months.iter().any(|(m, _)| m == key))
+            }
+            "keyword" => section_open(app, SidebarSection::Keywords) && keyword_exists(&app.caches.keyword_tree(&app.session.catalog), key),
+            _ => false,
+        },
+        FocusedFolder::Leaf => true,
+    };
+    valid.then_some(focused)
+}
+
 /// `folder.expandAll` / `folder.collapseAll {path?, kind?, place?}`: expand or collapse the
 /// focused sidebar branch (falling back to the active folder when focus is outside the sidebar)
 /// and all of its nested subfolders in the Library pane (#3629).
@@ -270,6 +304,9 @@ pub(crate) fn folder_branch_command(
     open: bool,
     p: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if !p.is_object() && !p.is_null() {
+        return Err("parameters must be a JSON object".into());
+    }
     let explicit_place = text_param(p, "place")?;
     let kind = text_param(p, "kind")?;
     let target = if let Some(path) = text_param(p, "path")? {
@@ -292,9 +329,16 @@ pub(crate) fn folder_branch_command(
         return Err("`place` requires `path`".into());
     } else if kind.is_some() {
         return Err("`kind` requires `path`".into());
-    } else if let Some(focused) =
+    } else if let Some(focused) = focused_folder(ctx)
         // a panel that is not drawn keeps the row that was focused when it last was
-        focused_folder(ctx).filter(|_| !app.ui.fullscreen && crate::docking::exposed(app, crate::docking::Panel::Library))
+        .filter(|_| !app.ui.fullscreen && crate::docking::exposed(app, crate::docking::Panel::Library))
+        .and_then(|f| {
+            let valid = revalidate_focused(app, ctx, f);
+            if valid.is_none() {
+                clear_focused_folder(ctx);
+            }
+            valid
+        })
     {
         focused
     } else if app.session.source == LibrarySource::LibraryFolder
