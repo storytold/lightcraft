@@ -3795,5 +3795,7 @@
   "Export time (HHMM)": "ექსპორტის დრო (HHMM)",
   "Insert variable": "ცვლადის ჩასმა",
   "Insert…": "ჩასმა…",
-  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})",
+  "Show this curve's effect": "ამ მრუდის ეფექტის ჩვენება",
+  "Hide this curve's effect": "ამ მრუდის ეფექტის დამალვა"
 }

@@ -3917,5 +3917,7 @@
   "Export time (HHMM)": "Exporttid (HHMM)",
   "Insert variable": "Infoga variabel",
   "Insert…": "Infoga…",
-  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "ingen  ({album}, {date}, {hour})",
+  "Show this curve's effect": "Visa kurvans effekt",
+  "Hide this curve's effect": "Dölj kurvans effekt"
 }

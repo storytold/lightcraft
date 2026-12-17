@@ -2579,5 +2579,7 @@
   "Export time (HHMM)": "Čas exportu (HHMM)",
   "Insert variable": "Vložit proměnnou",
   "Insert…": "Vložit…",
-  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})",
+  "Show this curve's effect": "Zobrazit účinek této křivky",
+  "Hide this curve's effect": "Skrýt účinek této křivky"
 }

@@ -199,6 +199,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     brief_info(app, ui.ctx(), id);
+    app.ui.forget_hidden_except(id);
     let d = (*photo.develop).clone();
     // Hide the mask handles along with their effects. Full-screen preview hides all tools.
     let right = if fullscreen || app.mask_effects_hidden() { RightPanel::None } else { app.ui.right };
@@ -1176,6 +1177,7 @@ fn camera_jpeg_shown(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, sho
 pub(super) fn view_edits(app: &LightcraftApp, job: lightcraft_engine::media::RenderJob) -> lightcraft_engine::media::RenderJob {
     let id = job.photo;
     let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
+    let job = job.with_hidden_curves(app.ui.curve_hidden_for(id));
     if Some(id) == app.session.active() && app.mask_effects_hidden() { job.without_masks() } else { job }
 }
 

@@ -3636,5 +3636,7 @@
   "Export time (HHMM)": "Exportzeit (HHMM)",
   "Insert variable": "Variable einfügen",
   "Insert…": "Einfügen…",
-  "none  ({album}, {date}, {hour})": "keine  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "keine  ({album}, {date}, {hour})",
+  "Show this curve's effect": "Wirkung dieser Kurve anzeigen",
+  "Hide this curve's effect": "Wirkung dieser Kurve ausblenden"
 }

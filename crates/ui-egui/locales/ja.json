@@ -2532,5 +2532,7 @@
   "Export time (HHMM)": "書き出し時刻 (HHMM)",
   "Insert variable": "変数を挿入",
   "Insert…": "挿入…",
-  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})",
+  "Show this curve's effect": "このカーブの効果を表示",
+  "Hide this curve's effect": "このカーブの効果を隠す"
 }

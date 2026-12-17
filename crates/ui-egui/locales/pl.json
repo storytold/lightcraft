@@ -2458,5 +2458,7 @@
   "Export time (HHMM)": "Czas eksportu (HHMM)",
   "Insert variable": "Wstaw zmienną",
   "Insert…": "Wstaw…",
-  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})",
+  "Show this curve's effect": "Pokaż efekt tej krzywej",
+  "Hide this curve's effect": "Ukryj efekt tej krzywej"
 }

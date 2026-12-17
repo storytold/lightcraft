@@ -24,7 +24,7 @@ use crate::widgets::{
 
 mod color_controls;
 pub(crate) use color_controls::frame_begin as color_frame_begin;
-mod curve;
+pub(crate) mod curve;
 mod grading;
 mod hdr_flow;
 mod histogram;

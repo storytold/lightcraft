@@ -2813,5 +2813,7 @@
   "Export time (HHMM)": "Giờ xuất (HHMM)",
   "Insert variable": "Chèn biến",
   "Insert…": "Chèn…",
-  "none  ({album}, {date}, {hour})": "không có  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "không có  ({album}, {date}, {hour})",
+  "Show this curve's effect": "Hiện hiệu ứng của đường cong này",
+  "Hide this curve's effect": "Ẩn hiệu ứng của đường cong này"
 }

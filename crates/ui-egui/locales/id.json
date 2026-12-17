@@ -2501,5 +2501,7 @@
   "Export time (HHMM)": "Waktu ekspor (HHMM)",
   "Insert variable": "Sisipkan variabel",
   "Insert…": "Sisipkan…",
-  "none  ({album}, {date}, {hour})": "tidak ada  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "tidak ada  ({album}, {date}, {hour})",
+  "Show this curve's effect": "Tampilkan efek kurva ini",
+  "Hide this curve's effect": "Sembunyikan efek kurva ini"
 }

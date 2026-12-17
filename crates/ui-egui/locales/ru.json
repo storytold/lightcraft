@@ -2739,5 +2739,7 @@
   "Export time (HHMM)": "Время экспорта (HHMM)",
   "Insert variable": "Вставить переменную",
   "Insert…": "Вставить…",
-  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})",
+  "Show this curve's effect": "Показать эффект этой кривой",
+  "Hide this curve's effect": "Скрыть эффект этой кривой"
 }

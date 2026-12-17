@@ -2537,5 +2537,7 @@
   "Export time (HHMM)": "匯出時間 (HHMM)",
   "Insert variable": "插入變數",
   "Insert…": "插入…",
-  "none  ({album}, {date}, {hour})": "無  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "無  ({album}, {date}, {hour})",
+  "Show this curve's effect": "顯示此曲線的效果",
+  "Hide this curve's effect": "隱藏此曲線的效果"
 }

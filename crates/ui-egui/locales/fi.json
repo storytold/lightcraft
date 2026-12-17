@@ -2487,5 +2487,7 @@
   "Export time (HHMM)": "Vientiaika (HHMM)",
   "Insert variable": "Lisää muuttuja",
   "Insert…": "Lisää…",
-  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})",
+  "Show this curve's effect": "Näytä tämän käyrän vaikutus",
+  "Hide this curve's effect": "Piilota tämän käyrän vaikutus"
 }
