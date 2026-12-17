@@ -34,6 +34,7 @@ struct PaintedText {
     text: String,
     rect: Rect,
     clip: Rect,
+    rows: usize,
 }
 fn drain(mut output: egui::FullOutput) {
     output.textures_delta.clear();
@@ -184,9 +185,12 @@ impl Fixture {
         });
         fn texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<PaintedText>) {
             match shape {
-                egui::Shape::Text(text) => {
-                    out.push(PaintedText { text: text.galley.job.text.clone(), rect: Rect::from_min_size(text.pos, text.galley.size()), clip })
-                }
+                egui::Shape::Text(text) => out.push(PaintedText {
+                    text: text.galley.job.text.clone(),
+                    rect: Rect::from_min_size(text.pos, text.galley.size()),
+                    clip,
+                    rows: text.galley.rows.len(),
+                }),
                 egui::Shape::Vec(shapes) => {
                     for shape in shapes {
                         texts(shape, clip, out);
@@ -388,8 +392,8 @@ impl Drop for Fixture {
 fn vignette_style_labels_keep_to_one_line() {
     for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default] {
         let f = Fixture::new(width, crate::i18n::Locale::En);
-        let heights = OPTIONS.map(|(_, label, _)| f.texts.iter().find(|text| text.text == label).expect("the label is drawn").rect.height());
-        assert!(heights.iter().all(|height| (height - heights[1]).abs() < 1.0), "width={width} heights={heights:?}");
+        let rows = OPTIONS.map(|(_, label, _)| f.texts.iter().find(|text| text.text == label).expect("the label is drawn").rows);
+        assert_eq!(rows, [1; 3], "width={width}");
     }
 }
 
