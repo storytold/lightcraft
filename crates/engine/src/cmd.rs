@@ -25,6 +25,7 @@ pub mod filters;
 mod focus;
 pub mod geocode;
 pub mod keywords;
+pub(crate) mod lens_choice;
 pub mod lens_refresh;
 pub mod library;
 pub mod lut_profiles;
@@ -36,9 +37,12 @@ mod masks;
 mod merge;
 pub mod metadata;
 pub mod missing;
+pub mod negative;
+pub(crate) use negative::{choice_needs_measuring, converts_alike, remeasure_for_choice};
 mod organize;
 mod prefs;
 mod preset_files;
+mod preset_groups;
 pub mod previews;
 mod print;
 mod query;
@@ -70,8 +74,8 @@ pub struct CommandSpec {
     pub run: Run,
     /// Record in the journal (false for queries).
     pub journal: bool,
-    /// `enabled` judges the selection (menus, shortcuts); a call that names its photos (`ids` /
-    /// `id`, see [`names_photos`]) skips it, and the command validates those photos itself.
+    /// `enabled` judges the selection (menus, shortcuts); a call that names its photos (`ids`,
+    /// `id` or `photos`, see [`names_photos`]) skips it, and the command validates those photos itself.
     /// Off unless a command opts in (`CommandSpec { explicit_targets: true, ..cmd!(…) }`).
     pub explicit_targets: bool,
     /// The command itself makes no edit to the catalog, settings, files, or clipboard and does not
@@ -87,7 +91,7 @@ pub struct CommandInfo {
     pub label: &'static str,
     pub menu: Vec<&'static str>,
     pub shortcut: Option<&'static str>,
-    pub params: &'static str,
+    pub params: std::borrow::Cow<'static, str>,
     pub enabled: bool,
     /// See [`CommandSpec::read_only`].
     pub read_only: bool,
@@ -98,12 +102,18 @@ pub struct CommandInfo {
 impl CommandSpec {
     pub fn info(&self, s: &Session) -> CommandInfo {
         let e = (self.enabled)(s);
+        // `Session::dispatch` checks an `interaction` serial on every command but the one that begins an interaction
+        let params = if self.id == "develop.beginInteraction" || self.params.contains("interaction?") {
+            std::borrow::Cow::Borrowed(self.params)
+        } else {
+            std::borrow::Cow::Owned(format!("{} (also `interaction?: number`, the serial develop.beginInteraction returned)", self.params))
+        };
         CommandInfo {
             id: self.id,
             label: self.label,
             menu: self.menu.to_vec(),
             shortcut: self.shortcut,
-            params: self.params,
+            params,
             enabled: e.is_ok(),
             read_only: self.read_only,
             disabled_reason: e.err(),
@@ -161,6 +171,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(edit::specs());
         v.extend(library::specs());
         v.extend(develop::specs());
+        v.extend(negative::specs());
         v.extend(color::specs());
         v.extend(curves::specs());
         v.extend(masks::specs());
@@ -178,6 +189,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(query::specs());
         v.extend(xmp::specs());
         v.extend(preset_files::specs());
+        v.extend(preset_groups::specs());
         v.extend(prefs::specs());
         v.extend(slideshow::specs());
         v.extend(export::specs());
@@ -187,6 +199,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(missing::specs());
         v.extend(recheck::specs());
         v.extend(lens_refresh::specs());
+        v.extend(lens_choice::specs());
         v.extend(sync::specs());
         v.extend(map::specs());
         v.extend(metadata::specs());
@@ -209,9 +222,9 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 
 // ---------- param helpers
 
-/// The call names its target photos (`ids` or `id`, not null) instead of using the selection.
+/// The call names its target photos (`ids`, `id` or `photos`, not null) instead of using the selection.
 pub(crate) fn names_photos(p: &Value) -> bool {
-    ["ids", "id"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
+    ["ids", "id", "photos"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
 }
 
 /// The call names its target photos in `ids`, whatever else it carries in `id` (`album.addPhotos`'s `id` is the album).
@@ -350,6 +363,34 @@ pub(crate) fn check_recipe(recipe: &[(String, f64)]) -> std::result::Result<(), 
 pub(crate) fn point(p: &Value, key: &str) -> Option<lightcraft_geom::Point> {
     let a = p.get(key)?.as_array()?;
     Some(lightcraft_geom::Point::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+}
+
+/// An optional `[x0, y0, x1, y1]` rectangle. Absent is `Ok(None)`; anything that is not four finite
+/// numbers with `x1 > x0` and `y1 > y0` is an error, so a caller is told its rectangle was not used.
+fn opt_rect(p: &Value, key: &str) -> std::result::Result<Option<lightcraft_geom::Rect>, String> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = || format!("{key} must be [x0, y0, x1, y1]: four finite numbers with x1 > x0 and y1 > y0");
+    let a = v.as_array().filter(|a| a.len() == 4).ok_or_else(bad)?;
+    let n: Vec<f64> = a.iter().filter_map(Value::as_f64).filter(|n| n.is_finite()).collect();
+    let [x0, y0, x1, y1] = n[..] else { return Err(bad()) };
+    if x1 > x0 && y1 > y0 { Ok(Some(lightcraft_geom::Rect::new(x0, y0, x1, y1))) } else { Err(bad()) }
+}
+
+/// An optional crop the caller sends as `{rect: [x0, y0, x1, y1], angle: degrees}`: the crop a
+/// straighten drag started from, where it was when the drag began. Absent is `Ok(None)`; anything
+/// else that is not that, a rect without its angle included, is an error. The angle is required
+/// with the rect because nothing downstream can tell whether a drawn crop was the largest of its
+/// aspect without the angle it was drawn at.
+pub(crate) fn opt_crop(p: &Value, key: &str) -> std::result::Result<Option<lightcraft_geom::CropGeometry>, String> {
+    let Some(o) = p.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let bad = || format!("{key} must be {{rect: [x0, y0, x1, y1], angle: degrees}}");
+    let angle = o.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).ok_or_else(bad)?;
+    let rect = opt_rect(o, "rect").map_err(|e| format!("{key}.{e}"))?.ok_or_else(bad)?;
+    Ok(Some(lightcraft_geom::CropGeometry { rect, angle }))
 }
 
 #[cfg(test)]

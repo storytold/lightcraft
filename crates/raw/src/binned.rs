@@ -98,7 +98,9 @@ impl RawImage {
                     (None, data) => {
                         let base = (a.y + y) * self.width + a.x + c.x;
                         for (x, o) in dst.iter_mut().enumerate() {
-                            *o = (data.get(base + x) - self.black.at(c.x + x, y, 0, 1)) * scale;
+                            // a NaN or infinite sample (a float DNG's) reads as black, as in `normalized`
+                            let n = (data.get(base + x) - self.black.at(c.x + x, y, 0, 1)) * scale;
+                            *o = if n.is_finite() { n } else { 0.0 };
                         }
                     }
                 }
@@ -197,6 +199,26 @@ mod tests {
         let xb = x.develop_binned(3, 0.99).unwrap().unwrap();
         assert_eq!((xb.width, xb.height), (8, 6));
         assert!((xb.get(4, 3)[2] - 0.3).abs() < 2e-3);
+    }
+
+    /// A float DNG's NaN or infinite sample reads as black in a binned preview, as in the full
+    /// demosaic ([`RawImage::normalized`]): never a NaN pixel the blurs after it smear along a row.
+    #[test]
+    fn non_finite_float_samples_bin_to_finite_pixels() {
+        let img = Rgb32f::filled(16, 16, [0.3, 0.3, 0.3]);
+        let mut raw = raw_from(&mosaic_from_rgb(&img, &Cfa::bayer("RGGB").unwrap()), 0.0, 1000.0);
+        let RawData::U16(d) = &raw.data else { panic!("u16 mosaic") };
+        let mut f: Vec<f32> = d.iter().map(|&v| v as f32).collect();
+        (f[0], f[5 * 16 + 9]) = (f32::NAN, f32::INFINITY);
+        raw.data = RawData::F32(f);
+        for keep_max in [true, false] {
+            let b = if keep_max { raw.develop_binned(2, 0.99).unwrap().unwrap() } else { raw.develop_binned_masked(2, 0.99).unwrap().unwrap().0 };
+            assert!(
+                b.data.iter().flatten().all(|v| v.is_finite()),
+                "keep_max {keep_max}: {:?}",
+                b.data.iter().find(|p| !p.iter().all(|v| v.is_finite()))
+            );
+        }
     }
 
     /// Issue #548: specular points that clip one green sample in some 8 × 8 blocks of a grey surface.
