@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### RGB Parade in the Waveform
+- The Waveform's settings menu has a new Channels choice, RGB Parade: the red, green and blue waveforms side by side,
+  each on a third of the plot and each across the whole photo's width, so it is easy to see which channel clips and
+  where a colour cast sits. Clipping marks and the dot for the pixel under the pointer appear in each third.
+  Scripts choose it with `view.waveform {"channels": "parade"}`.
+
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
 - A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.

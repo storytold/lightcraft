@@ -3,8 +3,9 @@
 //! many pixels of that column have that value. Which values are plotted is the Channels setting: the
 //! brightness (luma of the values in the colour space the scopes measure in: BT.709 for sRGB, in the pixels' own colours), the red, green and blue values
 //! drawn together on one plot (added, so equal channels come out white and a colour cast shows as coloured
-//! fringes), or one channel alone in its colour. The measurement holds every grid, so switching between
-//! them measures nothing again.
+//! fringes), the three channels side by side (the parade: red on the left third, green in the middle,
+//! blue on the right, each across the whole photo's width), or one channel alone in its colour. The
+//! measurement holds every grid, so switching between them measures nothing again.
 //! Lines mark 0, 25, 50, 75 and 100 %; short bars above the plot mark columns holding pure white
 //! pixels (in a channel mode, that channel at 100 %) and below it those holding pure black ones (at 0 %),
 //! which the line under the plot also says in words; a line and a dot (one per channel in RGB) mark the
@@ -51,14 +52,18 @@ const MAX_HEIGHT: f32 = 150.0;
 const LEVELS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
 /// The channels on offer, in the menu's order.
-const MODES: [WaveformChannels; 5] =
-    [WaveformChannels::Luma, WaveformChannels::Rgb, WaveformChannels::Red, WaveformChannels::Green, WaveformChannels::Blue];
+const MODES: [WaveformChannels; 6] =
+    [WaveformChannels::Luma, WaveformChannels::Rgb, WaveformChannels::Parade, WaveformChannels::Red, WaveformChannels::Green, WaveformChannels::Blue];
+
+/// The parade's channels, left to right.
+const PARADE: [WaveformChannels; 3] = [WaveformChannels::Red, WaveformChannels::Green, WaveformChannels::Blue];
 
 /// A mode's name (English; translated where shown).
 fn mode_label(mode: WaveformChannels) -> &'static str {
     match mode {
         WaveformChannels::Luma => "Luma",
         WaveformChannels::Rgb => "RGB",
+        WaveformChannels::Parade => "RGB Parade",
         WaveformChannels::Red => "Red",
         WaveformChannels::Green => "Green",
         WaveformChannels::Blue => "Blue",
@@ -70,13 +75,27 @@ fn channel_tones(t: &Tokens) -> [Color32; 3] {
     [t.scope_red, t.scope_green, t.scope_blue]
 }
 
-/// The grid a mode plots when it plots one: the luma grid for luma (and for RGB, which plots three).
+/// The grid a mode plots when it plots one: the luma grid for luma (and for RGB and the parade, which plot three).
 fn grid_of(scope: &Waveform, mode: WaveformChannels) -> &ColumnGrid {
     match mode {
         WaveformChannels::Red => &scope.red,
         WaveformChannels::Green => &scope.green,
         WaveformChannels::Blue => &scope.blue,
-        WaveformChannels::Luma | WaveformChannels::Rgb => &scope.luma,
+        WaveformChannels::Luma | WaveformChannels::Rgb | WaveformChannels::Parade => &scope.luma,
+    }
+}
+
+/// The part of `plot` that the parade's channel `k` (0 red, 1 green, 2 blue) is drawn in: a third of its width.
+fn parade_part(plot: Rect, k: usize) -> Rect {
+    let third = plot.width() / 3.0;
+    Rect::from_min_size(pos2(plot.left() + k as f32 * third, plot.top()), vec2(third, plot.height()))
+}
+
+/// The lines between the parade's thirds.
+fn paint_parade_dividers(p: &egui::Painter, plot: Rect, t: &Tokens) {
+    for k in 1..3 {
+        let x = parade_part(plot, k).left();
+        p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, t.scope_grid));
     }
 }
 
@@ -127,6 +146,9 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         ];
         let tex = density_texture(ui.ctx(), measured.key, scope, size, &t, set, &measured.space.scope_space());
         p.image(tex.id(), plot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        if set.channels == WaveformChannels::Parade {
+            paint_parade_dividers(&p, plot, &t);
+        }
         if set.clipping {
             paint_clipping(&p, plot, scope, set.channels, &t);
             if note.is_none() {
@@ -233,6 +255,9 @@ fn describe(mode: WaveformChannels) -> &'static str {
     match mode {
         WaveformChannels::Luma => "Brightness of the photo against position across it, from dark at the bottom to bright at the top",
         WaveformChannels::Rgb => "Red, green and blue values of the photo against position across it, from 0 at the bottom to 100 % at the top",
+        WaveformChannels::Parade => {
+            "Red, green and blue values of the photo side by side, each against position across it, from 0 at the bottom to 100 % at the top"
+        }
         WaveformChannels::Red => "Red values of the photo against position across it, from 0 at the bottom to 100 % at the top",
         WaveformChannels::Green => "Green values of the photo against position across it, from 0 at the bottom to 100 % at the top",
         WaveformChannels::Blue => "Blue values of the photo against position across it, from 0 at the bottom to 100 % at the top",
@@ -283,7 +308,7 @@ fn clipped_note(scope: &Waveform, mode: WaveformChannels) -> Option<String> {
                 black = percent(g.clipped_low, g.total)
             ))
         }
-        WaveformChannels::Rgb => {
+        WaveformChannels::Rgb | WaveformChannels::Parade => {
             let mut parts = Vec::new();
             for (name, g) in [(crate::i18n::tr("Red"), &scope.red), (crate::i18n::tr("Green"), &scope.green), (crate::i18n::tr("Blue"), &scope.blue)]
             {
@@ -337,10 +362,11 @@ fn paint_graticule(p: &egui::Painter, plot: Rect, t: &Tokens) {
     }
 }
 
-/// Whether column `col` holds a pixel clipped high and one clipped low, in the grids `mode` plots.
+/// Whether column `col` holds a pixel clipped high and one clipped low, in the grids `mode` plots (for the parade,
+/// in any of its three).
 fn clips(scope: &Waveform, mode: WaveformChannels, col: usize) -> (bool, bool) {
     match mode {
-        WaveformChannels::Rgb => {
+        WaveformChannels::Rgb | WaveformChannels::Parade => {
             let grids = [&scope.red, &scope.green, &scope.blue];
             (grids.iter().any(|g| g.clips_high(col)), grids.iter().any(|g| g.clips_low(col)))
         }
@@ -351,26 +377,44 @@ fn clips(scope: &Waveform, mode: WaveformChannels, col: usize) -> (bool, bool) {
     }
 }
 
-/// Bars above the columns that hold clipped-high pixels and below those that hold clipped-low ones.
+/// Bars above the columns that hold clipped-high pixels and below those that hold clipped-low ones; in the parade,
+/// over each third for its own channel.
 fn paint_clipping(p: &egui::Painter, plot: Rect, scope: &Waveform, mode: WaveformChannels, t: &Tokens) {
-    let column = plot.width() / scope.luma.columns as f32;
+    if mode == WaveformChannels::Parade {
+        for (k, channel) in PARADE.into_iter().enumerate() {
+            paint_clipping_in(p, parade_part(plot, k), scope, channel, t);
+        }
+    } else {
+        paint_clipping_in(p, plot, scope, mode, t);
+    }
+}
+
+/// The clipping bars of `mode` over `area`, its columns spread across its width.
+fn paint_clipping_in(p: &egui::Painter, area: Rect, scope: &Waveform, mode: WaveformChannels, t: &Tokens) {
+    let column = area.width() / scope.luma.columns as f32;
     for col in 0..scope.luma.columns {
-        let x = plot.left() + col as f32 * column;
+        let x = area.left() + col as f32 * column;
         let width = column.max(1.0);
         let (high, low) = clips(scope, mode, col);
         if high {
-            p.rect_filled(Rect::from_min_size(pos2(x, plot.top() - 4.0), vec2(width, 3.0)), 0.0, t.caution);
+            p.rect_filled(Rect::from_min_size(pos2(x, area.top() - 4.0), vec2(width, 3.0)), 0.0, t.caution);
         }
         if low {
-            p.rect_filled(Rect::from_min_size(pos2(x, plot.bottom() + 1.0), vec2(width, 3.0)), 0.0, t.caution);
+            p.rect_filled(Rect::from_min_size(pos2(x, area.bottom() + 1.0), vec2(width, 3.0)), 0.0, t.caution);
         }
     }
 }
 
 /// The pixel under the pointer: a line down its column and a dot at its value (one per channel in RGB, one for
-/// the channel alone), filled with its colour, in two strokes so it stands out over dark and light points alike.
-/// `fx` is its place across the photo (0..1).
+/// the channel alone; in the parade, a line and a dot in each third), filled with its colour, in two strokes so it
+/// stands out over dark and light points alike. `fx` is its place across the photo (0..1).
 fn paint_marker(p: &egui::Painter, plot: Rect, fx: f32, rgb: [u8; 3], mode: WaveformChannels, t: &Tokens, space: &ScopeSpace) {
+    if mode == WaveformChannels::Parade {
+        for (k, channel) in PARADE.into_iter().enumerate() {
+            paint_marker(p, parade_part(plot, k), fx, rgb, channel, t, space);
+        }
+        return;
+    }
     let x = plot.left() + fx.clamp(0.0, 1.0) * plot.width();
     p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, plot_ink(t).gamma_multiply(0.7)));
     let tones = channel_tones(t);
@@ -386,7 +430,8 @@ fn paint_marker(p: &egui::Painter, plot: Rect, fx: f32, rgb: [u8; 3], mode: Wave
             let [r, g, b] = space.to_srgb8(rgb);
             dot(luma_in(rgb, space), Color32::from_rgb(r, g, b));
         }
-        WaveformChannels::Rgb => (0..3).for_each(|c| dot(value(c), tones[c])),
+        // (the parade drew its three thirds above)
+        WaveformChannels::Rgb | WaveformChannels::Parade => (0..3).for_each(|c| dot(value(c), tones[c])),
         WaveformChannels::Red => dot(value(0), tones[0]),
         WaveformChannels::Green => dot(value(1), tones[1]),
         WaveformChannels::Blue => dot(value(2), tones[2]),
@@ -469,7 +514,8 @@ fn bin_color(scope: &Waveform, look: Look, cells: &mut dyn Iterator<Item = usize
             let [r, g, b] = trace_color([mean(sums[0]), mean(sums[1]), mean(sums[2])], &space, neutral, dark, color);
             Color32::from_rgba_unmultiplied(r, g, b, (opacity(density, gain) * 255.0) as u8)
         }
-        WaveformChannels::Rgb => {
+        // (`density_image` draws the parade a third at a time, each as its own channel)
+        WaveformChannels::Rgb | WaveformChannels::Parade => {
             let grids = [&scope.red, &scope.green, &scope.blue];
             let mut density = [0.0f32; 3];
             for i in cells {
@@ -504,16 +550,32 @@ fn bin_color(scope: &Waveform, look: Look, cells: &mut dyn Iterator<Item = usize
 
 /// The scope's cells binned into `size` (`[w, h]`, each at least 1 and at most the scope's columns and levels):
 /// a bin is as opaque as its busiest cell and (in luma) has the mean colour of the pixels in it; an empty bin is clear.
+/// The parade bins each third of the width as its own channel, every third holding all of the scope's columns.
 fn density_image(scope: &Waveform, size: [usize; 2], look: Look) -> egui::ColorImage {
     let (c, l) = (scope.luma.columns, scope.luma.levels);
     if c == 0 || l == 0 {
         return egui::ColorImage { size: [0, 0], source_size: vec2(0.0, 0.0), pixels: Vec::new() };
     }
     let (w, h) = (size[0].clamp(1, c), size[1].clamp(1, l));
+    // each output column's channel and its place among the columns of its part: `(look, first, width)`
+    let parts: Vec<(Look, usize, usize)> = if look.channels == WaveformChannels::Parade {
+        (0..w)
+            .map(|ox| {
+                let k = (ox * 3 / w).min(2);
+                let (start, end) = (k * w / 3, (k + 1) * w / 3);
+                let channels = PARADE.get(k).copied().unwrap_or(WaveformChannels::Red);
+                (Look { channels, ..look }, start, end.saturating_sub(start).max(1))
+            })
+            .collect()
+    } else {
+        vec![(look, 0, w); w]
+    };
     let mut pixels = Vec::with_capacity(w * h);
     for oy in 0..h {
-        for ox in 0..w {
-            let mut cells = (oy * l / h..(oy + 1) * l / h).flat_map(move |row| (ox * c / w..(ox + 1) * c / w).map(move |col| row * c + col));
+        for (ox, &(look, start, width)) in parts.iter().enumerate() {
+            let at = ox - start;
+            let cols = at * c / width..((at + 1) * c / width).max(at * c / width + 1).min(c);
+            let mut cells = (oy * l / h..(oy + 1) * l / h).flat_map(move |row| cols.clone().map(move |col| row * c + col));
             pixels.push(bin_color(scope, look, &mut cells));
         }
     }
@@ -628,6 +690,38 @@ mod tests {
         assert!(!rows.is_empty() && rows.iter().all(|&r| r == size[1] - 1), "green is only in the bottom row: {rows:?}");
         let red = density_image(&scope, size, Look { channels: WaveformChannels::Red, ..look(1.0) });
         assert!(lit(&red).iter().all(|&r| r < size[1] / 2), "red is in the upper half");
+    }
+
+    /// The parade draws each channel in its own third: pure red is high in the left third only, and green and blue
+    /// lie on the bottom row of theirs; a neutral grey sits at the same height in all three.
+    #[test]
+    fn the_parade_puts_each_channel_in_its_third() {
+        let scope = Waveform::of_srgb8(&Rgba8::from_fn(8, 4, |_, _| [200, 0, 0, 255]));
+        let size = [scope.luma.columns, scope.luma.levels];
+        let image = density_image(&scope, size, Look { channels: WaveformChannels::Parade, ..look(1.0) });
+        let [w, h] = image.size;
+        assert_eq!(image.size, size, "the parade keeps the plot's size");
+        let rows_in =
+            |k: usize| -> Vec<usize> { (0..h).filter(|&y| (k * w / 3..(k + 1) * w / 3).any(|x| image.pixels[y * w + x].a() > 0)).collect() };
+        let (red, green, blue) = (rows_in(0), rows_in(1), rows_in(2));
+        assert!(!red.is_empty() && red.iter().all(|&r| r < h / 2), "red is high in the left third: {red:?}");
+        assert!(!green.is_empty() && green.iter().all(|&r| r == h - 1), "green is at 0 in the middle third: {green:?}");
+        assert!(!blue.is_empty() && blue.iter().all(|&r| r == h - 1), "blue is at 0 in the right third: {blue:?}");
+        let reddest = (0..w / 3).flat_map(|x| (0..h).map(move |y| (x, y))).map(|(x, y)| image.pixels[y * w + x]).max_by_key(|p| p.a());
+        let reddest = reddest.unwrap_or_default();
+        assert!(reddest.r() > reddest.g() + 60 && reddest.r() > reddest.b() + 60, "the left third is drawn in red: {reddest:?}");
+        // every third spans the photo's whole width: a ramp from dark to bright rises across each of them
+        let ramp = Waveform::of_srgb8(&Rgba8::from_fn(64, 4, |x, _| {
+            let v = (x * 4) as u8;
+            [v, v, v, 255]
+        }));
+        let image = density_image(&ramp, [ramp.luma.columns, ramp.luma.levels], Look { channels: WaveformChannels::Parade, ..look(1.0) });
+        let [w, h] = image.size;
+        let top_lit = |x: usize| (0..h).find(|&y| image.pixels[y * w + x].a() > 0).unwrap_or(h);
+        for k in 0..3 {
+            let (first, last) = (k * w / 3 + 1, (k + 1) * w / 3 - 2);
+            assert!(top_lit(last) < top_lit(first), "third {k} rises from left to right");
+        }
     }
 
     /// In a channel mode the note names that channel's own clipping; in RGB only the channels that clip.
