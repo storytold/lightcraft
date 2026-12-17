@@ -27,6 +27,18 @@
 - In Recently Added the command now returns import-date headings, as the grid shows, and in Recently Deleted it
   returns none (issue #5926).
 
+### Canon RF 24–240mm lens profile corrections at 24 mm
+- A raw taken at 24 mm with the Canon RF24-240mm F4-6.3 IS USM could show "No lens profile found" even with the
+  matching lens database installed, because the distortion and the shading did not fit the correction's error limits
+  at f/4 and f/8. The distortion fit now tries a second fit weighted toward the largest errors (the same fit for all
+  three colour planes), and strong shading that a gain curve cannot follow is kept as the measured attenuation
+  instead. LightCraft retries missed profiles when the original is available. If an automatic profile has only
+  distortion or only shading and the database offers both, it also checks for the missing correction (part of #329).
+- Catalog format 20 stores strong lens shading as attenuation. Older versions can no longer open a library after
+  it has been upgraded to format 20. If LightCraft cannot make the backup, it defers the upgrade and older
+  versions can still open the unchanged library. While the upgrade is deferred, strong shading found automatically
+  waits for it, so the library stays readable by the previous version as far as lens shading goes.
+
 ### Highlights adapts to each photo's tonal range (process 18)
 - Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
   recovers more and reaches further into the upper midtones, and on a flat photo it acts more gently. A zoomed-in

@@ -721,6 +721,7 @@ pub struct Caches {
     pub faces_active: bool,
     pub faces_indexed: u64,
     pub faces_pending: u64,
+    pub faces_save_error: Option<String>,
     pub faces_next_pump: f64,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,

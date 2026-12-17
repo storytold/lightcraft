@@ -1138,9 +1138,10 @@ impl Session {
             match op {
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
-                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
-                    // made from them stay, and the photo isn't searched again
-                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                    // the same bytes on record (Convert to DNG keeps the raw's hash, or that it has none, and records the
+                    // DNG's size): the faces made from them stay, and the photo isn't searched again (issue #5680). A
+                    // Reload reads the file's hash, so other bytes still count as a change, hash on record or not
+                    if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);
                     }
                 }
