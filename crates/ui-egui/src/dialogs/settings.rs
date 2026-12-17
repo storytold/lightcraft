@@ -1,5 +1,5 @@
 //! The Settings dialog (⌘,): General, Import, Performance (incl. where AI masks run), Display,
-//! Interface, Slideshow, Map, Faces, AI Denoise, AI Defringe, AI Agents.
+//! Interface, Slideshow, Map, Faces, AI Denoise, AI Defringe, AI Agents, Accounts (where photos are shared to: Flickr).
 //!
 //! Changes apply immediately (no OK/Cancel). Where they are stored:
 //! - **app settings** ([`crate::state::AppSettings`]: startup view, delete confirmation, GPU,
@@ -65,12 +65,13 @@ pub const TABS: &[(&str, &str)] = &[
     ("denoise", "AI Denoise"),
     ("aidefringe", "AI Defringe"),
     ("agents", "AI Agents"),
+    ("accounts", "Accounts"),
 ];
 
 /// Preview cache sizes offered (MB; 0 = automatic: room for every photo of the library).
 const CACHE_SIZES: [u32; 8] = [512, 1024, 2048, 4096, 8192, 51_200, 204_800, 0];
 
-const LABEL_W: f32 = 150.0;
+pub(crate) const LABEL_W: f32 = 150.0;
 
 /// The page of `tab` (the tab bar in [`window`] switches `tab`).
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
@@ -86,6 +87,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "denoise" => crate::panels::denoise::settings_tab(app, ui, &t),
         "aidefringe" => crate::panels::aidefringe::settings_tab(app, ui, &t),
         "agents" => agents_tab(app, ui, &t),
+        "accounts" => crate::panels::flickr::settings_tab(app, ui, &t),
         _ => general_tab(app, ui, &t),
     }
 }

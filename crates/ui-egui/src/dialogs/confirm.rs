@@ -240,6 +240,17 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }),
         ),
         Dialog::ContactSheet { options } => app.run("app.contactSheet", json!(options)),
+        Dialog::FlickrUpload { opts } => {
+            // its album choice belongs to the account it opened under: with another signed in by
+            // now, nothing goes up until the person chooses again (a dialog set up without one,
+            // through the UI state, is the current account's)
+            let now = app.session.flickr_token().map(|t| t.token.as_str()).unwrap_or_default();
+            if !opts.account.is_empty() && now != opts.account {
+                return Err(crate::i18n::tr("The Flickr account changed since this dialog opened: close it and share again").to_string());
+            }
+            app.flickr.last_dialog = Some(opts.clone());
+            app.run("flickr.upload", opts.params())
+        }
         Dialog::SlideshowExport { settings } => app.run("app.slideshowExport", json!(settings)),
         Dialog::Print => app.run("app.print", json!({})),
         Dialog::CopySettings { groups } => app.run("develop.copy", json!({"groups": groups})),
