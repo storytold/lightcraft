@@ -106,7 +106,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let note_h = note_galley.as_ref().map_or(NOTE, |g| NOTE.max(g.size().y + 4.0));
     let (r, _) = ui.allocate_exact_size(vec2(width, header_h + MARK + plot_h + MARK + note_h), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(r, 0.0, t.button);
+    p.rect_filled(r, 0.0, t.field);
     // a hairline between it and the histogram above
     p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
     header(app, ui, r, &t, set, &labels, wraps);

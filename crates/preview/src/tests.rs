@@ -797,6 +797,20 @@ fn pool_wait_keeps_the_finished_job_for_try_recv() {
     assert!(p.try_recv().is_none());
 }
 
+/// A worker calls the wake only once the job's result can be received.
+#[test]
+fn pool_wake_runs_after_the_result_can_be_received() {
+    let mut p: JobPool<u8, u8> = JobPool::new(1);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(tx);
+    p.set_wake(std::sync::Arc::new(move || {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(());
+    }));
+    p.submit(1, 0, 1, Box::new(|| 7));
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "the wake ran");
+    assert_eq!(p.try_recv().map(|d| d.result), Some(7), "the result was already there");
+}
+
 /// Wait up to `secs` for `f` to hold.
 fn eventually(secs: u64, mut f: impl FnMut() -> bool) -> bool {
     let t0 = std::time::Instant::now();

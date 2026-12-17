@@ -28,12 +28,14 @@ fn renders_know_the_original_size_whichever_level_they_come_from() {
     // 512-px thumbnail level denoises like a scaled-down export
     let p = Photo::new(PhotoId(1), Source::File { path: "/photos/a.ARW".into() }, "a.ARW", "ARW", 6000, 4000, "");
     assert_eq!(source_info(&p).native_long, Some(6000));
+    assert_eq!(source_info(&p).native_size, Some((6000, 4000)));
     let decoded = SourceInfo { raw: true, as_shot_temp: 4800.0, ..Default::default() };
     let thumb = DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(decoded.clone()));
     let info = thumb.info_or(source_info(&p));
-    assert_eq!(info, SourceInfo { native_long: Some(6000), ..decoded }, "the decoder's facts, the catalog's size");
+    assert_eq!(info, SourceInfo { native_long: Some(6000), native_size: Some((6000, 4000)), ..decoded }, "the decoder's facts, the catalog's size");
     let unknown = Photo::new(PhotoId(2), Source::File { path: "/photos/b.jpg".into() }, "b.jpg", "JPEG", 0, 0, "");
     assert_eq!(source_info(&unknown).native_long, None);
+    assert_eq!(source_info(&unknown).native_size, None);
     assert_eq!(source_info(&Photo::new(PhotoId(3), Source::Demo { scene: 0 }, "d", "ARW", 600, 400, "")).native_long, None);
 }
 
@@ -136,6 +138,51 @@ fn retained_camera_color_evicts_the_oldest_thumbnail_source() {
     assert!(!cache.has_source(PhotoId(1), SourceLevel::Thumb), "shared models are charged to each source conservatively");
     assert!(cache.has_source(PhotoId(2), SourceLevel::Thumb), "the newest source fits after eviction");
     assert!(cache.held() <= cache.budget());
+}
+
+#[test]
+fn preview_without_masks_renders_the_global_edits_and_cannot_replace_the_saved_preview() {
+    use serde_json::json;
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 1.0}})).unwrap();
+    let global = s.loupe_job(id, 128, 128, true).unwrap();
+    for kind in ["radial", "linear"] {
+        s.execute("mask.add", &json!({"kind": kind})).unwrap();
+        s.execute("mask.adjust", &json!({"values": {"exposure": -2}})).unwrap();
+    }
+    let edited = s.loupe_job(id, 128, 128, true).unwrap();
+    let preview = edited.clone().without_masks();
+    assert_eq!(preview.settings, global.settings);
+    assert_ne!(preview.key, edited.key);
+    assert!(preview.view_cache.is_none() && preview.cache.is_none());
+    let light = |job: RenderJob| job.run().rendered.unwrap().image.data.iter().map(|p| u64::from(p[1])).sum::<u64>();
+    assert!(light(preview) > light(edited.clone()), "the darkening masks no longer affect the photo");
+    let restored = s.loupe_job(id, 128, 128, true).unwrap();
+    assert_eq!(restored.key, edited.key);
+    assert_eq!(restored.settings, edited.settings);
+}
+
+#[test]
+fn preview_without_masks_preserves_the_lens_blur_focus_selection() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("mask.add", &serde_json::json!({"kind":"linear"})).unwrap();
+    s.execute("mask.adjust", &serde_json::json!({"values":{"exposure":-2}})).unwrap();
+    let mut settings = (*s.develop_of(id).unwrap()).clone();
+    settings.lens_blur.enabled = true;
+    settings.lens_blur.amount = 90.0;
+    settings.lens_blur.focus_mask = s.active_mask;
+    s.set_develop(id, settings, "Focus on the gradient").unwrap();
+    let render = |job: RenderJob| job.run().rendered.unwrap().image.data;
+    let edited = s.loupe_job(id, 256, 256, true).unwrap();
+    let preview = render(edited.clone().without_masks());
+    assert!(preview != render(edited), "the local exposure must disappear");
+
+    // Hide the adjustment by hand. The gradient should still define what stays sharp.
+    s.execute("mask.visible", &serde_json::json!({"visible":false})).unwrap();
+    let global = render(s.loupe_job(id, 256, 256, true).unwrap());
+    assert!(preview == global, "hiding adjustments must keep Lens Blur focused on the same pixels");
 }
 
 #[test]
@@ -282,6 +329,9 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     };
     let undo_before = s.undo.len();
     let request = job.request;
+    let mut concurrent = job.clone();
+    concurrent.level = SourceLevel::Full;
+    let concurrent = concurrent.run();
     let r = job.run();
     let new = r.rendered.as_ref().unwrap().image.data.clone();
     // the old pipeline: the same settings against the relative-scale source facts of an older build
@@ -291,6 +341,8 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     assert_ne!(new, lightcraft_pipeline::render(&pixels, &decoded, &lightcraft_develop::DevelopSettings::for_raw(4986.0, -2.0), &request).image.data);
     // accepting the result records the as-shot white, journaled but not undoable, and the settings are untouched
     s.accept(&r);
+    s.accept(&concurrent);
+    assert!(s.media.has_source(id, SourceLevel::Full), "learning as-shot WB leaves a concurrent decode current");
     let p = s.catalog.photo(id).unwrap();
     assert_eq!(p.as_shot_wb, Some((4986.0, -2.0)));
     assert_eq!(*p.develop, d);
@@ -310,6 +362,56 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     // a catalog-only (proxy) render of the same settings before the decode gave the same pixels too
     let proxy = lightcraft_pipeline::render(&pixels, &header, &d, &request).image.data;
     assert_eq!(proxy, old, "a smart preview of an existing edit changed");
+}
+
+/// A loupe job with both caches whose original can't be read, so it renders from the Smart Preview in `dir`.
+#[cfg(not(target_arch = "wasm32"))]
+fn fallback_job(dir: &std::path::Path) -> RenderJob {
+    let path = dir.join("sample.lcsp");
+    let image = Rgb32f::new(64, 64);
+    std::fs::write(&path, crate::smart::encode(&image, None).unwrap()).unwrap();
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    let mut job = s.loupe_job(id, 64, 64, true).unwrap();
+    job.cache = s.thumb_job(id, 64).unwrap().cache;
+    job.source = SourceRef::File {
+        path: dir.join("offline.raw").to_string_lossy().into(),
+        max_edge: 64,
+        loader: None,
+        fallback: Some(path),
+        denoise: None,
+        camera_profile: None,
+        outliers: false,
+        lens: None,
+        reduced: None,
+    };
+    job
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_smart_preview_fallback_does_not_replace_the_original_render_cache() {
+    let dir = crate::tests::TestDir::new("proxy-fallback-cache");
+    let job = fallback_job(&dir);
+    let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
+    let (view_cache, view_key) = job.view_cache.clone().unwrap();
+    let result = job.run();
+    assert!(result.rendered.is_ok());
+    assert!(result.loaded.unwrap().from_proxy);
+    assert!(thumb_cache.get(thumb_key).is_none());
+    assert!(view_cache.get(view_key).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_build_from_a_smart_preview_fallback_keeps_nothing() {
+    let dir = crate::tests::TestDir::new("proxy-fallback-build");
+    let job = fallback_job(&dir);
+    let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
+    let (view_cache, view_key) = job.view_cache.clone().unwrap();
+    assert!(!crate::cmd::previews::run_photo(vec![job]));
+    assert!(thumb_cache.get(thumb_key).is_none());
+    assert!(view_cache.get(view_key).is_none());
 }
 
 #[test]

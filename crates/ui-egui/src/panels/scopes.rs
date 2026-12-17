@@ -148,7 +148,7 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let width = ui.available_width();
     let framed = egui::Frame::new()
-        .fill(t.button)
+        .fill(t.field)
         .inner_margin(egui::Margin { left: TABS_INSET, right: TABS_INSET, top: TABS_TOP, bottom: TABS_BOTTOM })
         .show(ui, |ui| {
             ui.set_width(width - f32::from(TABS_INSET) * 2.0);
@@ -194,7 +194,7 @@ fn request(app: &mut LightcraftApp, id: PhotoId) {
 fn job(app: &mut LightcraftApp, id: PhotoId) -> Option<lightcraft_engine::media::RenderJob> {
     let job = app.session.render_job(id, EDGE, EDGE, false, true)?;
     let job = if app.session.interaction.is_some() { job.draft() } else { job };
-    Some(job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_space(app.ui.scope_space).with_hidden_grading(app.ui.grading_hidden_for(id)))
+    Some(super::detail::view_edits(app, job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_space(app.ui.scope_space)))
 }
 
 /// The scopes' next render request for `id`, as (colour space, soft proof).

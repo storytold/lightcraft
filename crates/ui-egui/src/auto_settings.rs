@@ -60,7 +60,11 @@ impl Prepared {
                 }
             };
             let info = source.info_or(input.info);
-            let auto = lightcraft_pipeline::auto::auto_tone(&source.image, &info, &input.settings);
+            let auto = lightcraft_pipeline::auto::auto_tone(
+                &lightcraft_pipeline::negative::positive(&source.image, &input.settings),
+                &info,
+                &input.settings,
+            );
             let mut develop = (*input.settings).clone();
             develop.light.exposure = auto.exposure;
             develop.light.contrast = auto.contrast;
