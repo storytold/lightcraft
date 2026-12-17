@@ -85,8 +85,70 @@ pub struct Prepared {
     pub(super) items: Vec<PreparedItem>,
     pub(super) restore_checks: HashMap<PhotoId, RestoreCheck>,
     pub(super) replacements: HashMap<String, RestoreCheck>,
+    pub(super) held_paths: Option<Box<RestorePaths>>,
     /// Missing legacy DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
+}
+
+/// A relink must not claim another photo's file, even under a different name. Resolve
+/// identities once on the preparation thread, then check each replacement at commit.
+#[derive(Debug, Default)]
+pub(super) struct RestorePaths {
+    paths: std::collections::HashSet<String>,
+    identities: std::collections::HashSet<RestoreIdentity>,
+}
+
+#[derive(Debug, Hash, Eq, PartialEq)]
+enum RestoreIdentity {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    #[cfg(windows)]
+    FileId(u64, [u8; 16]),
+    #[cfg(not(unix))]
+    Resolved(String),
+}
+
+impl RestoreIdentity {
+    fn of(path: &str) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).ok()?;
+            Some(Self::Inode(meta.dev(), meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            if let Ok(file) = crate::read_file::open_for_read(path)
+                && let Some((volume, id)) = lightcraft_catalog::safe_file::open_file_id(&file)
+            {
+                return Some(Self::FileId(volume, id));
+            }
+            Some(Self::Resolved(std::fs::canonicalize(path).ok()?.to_string_lossy().to_lowercase()))
+        }
+    }
+}
+
+impl RestorePaths {
+    fn add(&mut self, path: String) {
+        self.identities.extend(RestoreIdentity::of(&path));
+        self.paths.insert(path);
+    }
+
+    /// The catalog owner may have added paths after the worker took its snapshot.
+    pub(super) fn include_changes(&mut self, s: &Session) {
+        for photo in s.catalog.photos() {
+            if let Source::File { path } = &photo.source
+                && !self.paths.contains(path)
+            {
+                self.add(path.clone());
+            }
+        }
+    }
+
+    pub(super) fn contains(&self, path: &str) -> bool {
+        self.paths.contains(path) || RestoreIdentity::of(path).is_some_and(|id| self.identities.contains(&id))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +185,8 @@ pub(super) struct RestoreStamp {
     modified: std::time::SystemTime,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(unix)]
+    born: Option<std::time::SystemTime>,
     #[cfg(windows)]
     created: u64,
 }
@@ -145,6 +209,8 @@ impl RestoreStamp {
             modified: meta.modified().ok()?,
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(unix)]
+            born: meta.created().ok(),
             #[cfg(windows)]
             created: meta.creation_time(),
         })
@@ -158,9 +224,7 @@ pub(super) fn restore_stamp(path: &str) -> Option<RestoreStamp> {
 /// Identity from the transfer's own file handle, so another file at its destination is never
 /// considered a redundant copy just because the path or bytes match.
 #[derive(Debug)]
-pub(super) struct CopyOutput {
-    #[cfg(unix)]
-    file: std::fs::File,
+pub(crate) struct CopyOutput {
     stamp: Option<RestoreStamp>,
     #[cfg(any(unix, windows))]
     verified_hash: Option<String>,
@@ -171,7 +235,7 @@ pub(super) struct CopyOutput {
 }
 
 impl CopyOutput {
-    pub(super) fn new(file: std::fs::File, expected: Option<&str>, path: &str) -> Self {
+    pub(crate) fn new(file: std::fs::File, expected: Option<&str>, path: &str) -> Self {
         #[cfg(not(windows))]
         let _ = path;
         #[cfg(windows)]
@@ -210,8 +274,6 @@ impl CopyOutput {
         let _ = expected;
         Self {
             stamp,
-            #[cfg(unix)]
-            file,
             #[cfg(any(unix, windows))]
             verified_hash,
             #[cfg(windows)]
@@ -227,10 +289,19 @@ impl CopyOutput {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::{fs, io};
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let source = Path::new(path);
+        // Keep only the stamp between preparation and commit, even for a whole card in
+        // one batch. Pin the inode again for this one removal, including the rename.
+        #[cfg(unix)]
+        let guard = lightcraft_catalog::safe_file::open_regular(source, fs::OpenOptions::new().read(true))?
+            .ok_or_else(|| io::Error::other("the copy disappeared before cleanup"))?;
         if !self.is_current(path, expected) {
             return Err(io::Error::other("the copy changed before cleanup"));
         }
-        let source = Path::new(path);
+        #[cfg(unix)]
+        if !lightcraft_catalog::safe_file::names_handle(source, &guard) {
+            return Err(io::Error::other("the copy changed before cleanup"));
+        }
         let parent = source.parent().ok_or_else(|| io::Error::other("missing parent directory"))?;
         let dir = parent.join(format!(".lc-clean-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let builder = &mut fs::DirBuilder::new();
@@ -240,7 +311,7 @@ impl CopyOutput {
         let claimed = dir.join("copy");
         let result = fs::rename(source, &claimed).and_then(|_| {
             #[cfg(unix)]
-            let ours = lightcraft_catalog::safe_file::names_handle(&claimed, &self.file);
+            let ours = lightcraft_catalog::safe_file::names_handle(&claimed, &guard);
             #[cfg(windows)]
             let ours = self.guard.as_ref().is_some_and(|file| lightcraft_catalog::safe_file::names_handle(&claimed, file));
             #[cfg(not(any(unix, windows)))]
@@ -259,7 +330,7 @@ impl CopyOutput {
         result
     }
 
-    pub(super) fn is_current(&self, path: &str, expected: Option<&str>) -> bool {
+    pub(crate) fn is_current(&self, path: &str, expected: Option<&str>) -> bool {
         // In particular, a symlink to the file we wrote is not an output that we own.
         let Some(stamp) = copy_path_stamp(path) else { return false };
         #[cfg(unix)]
@@ -267,7 +338,8 @@ impl CopyOutput {
             let unchanged = Some(stamp) == self.stamp;
             // A change time moved by a chmod, an extended attribute or a sync tool makes no other file:
             // the same inode is still ours when its bytes are the verified ones.
-            let same_file = self.stamp.is_some_and(|old| (old.identity.0, old.identity.1) == (stamp.identity.0, stamp.identity.1));
+            let same_file =
+                self.stamp.is_some_and(|old| (old.identity.0, old.identity.1, old.born) == (stamp.identity.0, stamp.identity.1, stamp.born));
             match expected {
                 None => unchanged,
                 Some(hash) => {
@@ -505,18 +577,12 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
 
 type RestoreResult = (RestoreCheck, Option<RestoreCheck>);
 
-/// A blocked share must not hold the import open after Cancel. The verification thread
-/// owns only read-only inputs. Dropping its receiver discards any late result.
 fn verify_restore(
     source: RestoreSource,
     incoming: Option<(String, String)>,
     previous: Option<RestoreCheck>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Option<RestoreResult> {
-    use std::sync::atomic::Ordering::Relaxed;
-    if cancel.load(Relaxed) {
-        return None;
-    }
     let work = move || {
         let RestoreSource { path, hash, format } = source;
         let mut original =
@@ -541,6 +607,16 @@ fn verify_restore(
         }
         (original, replacement)
     };
+    cancellable_restore(cancel, work)
+}
+
+/// A blocked share must not hold the import open after Cancel. The verification thread
+/// owns only read-only inputs. Dropping its receiver discards any late result.
+fn cancellable_restore<T: Send + 'static>(cancel: &std::sync::atomic::AtomicBool, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if cancel.load(Relaxed) {
+        return None;
+    }
     #[cfg(target_arch = "wasm32")]
     {
         Some(work())
@@ -771,7 +847,10 @@ impl ImportJob {
                 if let Some(raw) = p.imported_raw_hash() {
                     self.by_hash.entry(raw.to_owned()).or_insert(Some(p.id));
                 }
-                self.by_hash.insert(h.clone(), Some(p.id));
+                // Restoring a deleted master updates its same-source virtual copies too.
+                if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
+                    self.by_hash.insert(h.clone(), Some(p.id));
+                }
                 if p.deleted
                     && self.opts.on_deleted == OnDeleted::Restore
                     && let Source::File { path } = &p.source
@@ -812,7 +891,7 @@ impl ImportJob {
                 Some((id, true, hash)) if !local => match verdict {
                     // ✕ before its size was looked at: nothing is decided about it, so it isn't promoted
                     Some(BrowsedFile::Unchecked) => {}
-                    Some(BrowsedFile::Unchanged) if self.opts.convert_dng => {
+                    Some(BrowsedFile::Changed | BrowsedFile::Unchanged) if self.opts.convert_dng => {
                         // Size alone cannot justify discarding a generated output.
                         self.cache.remove(&f);
                         changed.insert(f.clone(), id);
@@ -868,14 +947,8 @@ impl ImportJob {
         PreparedItem::Promote(id, None)
     }
 
-    fn unverified_dng_path(&self, path: &str, info: &ProbeInfo) -> Option<PhotoId> {
-        let (id, _, _) = self.by_path.get(path)?;
-        let source = self.restore_sources.get(id)?;
-        (!self.opts.local
-            && source.format.eq_ignore_ascii_case("DNG")
-            && info.format.eq_ignore_ascii_case("DNG")
-            && info.content_hash.as_deref() != Some(&source.hash))
-        .then_some(*id)
+    fn can_transfer(&self, path: &str) -> bool {
+        !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
@@ -947,9 +1020,18 @@ impl ImportJob {
             };
             // (this file's place in the lookups above: files that failed to probe have none)
             let found_sidecar = found.next().flatten();
-            if let Some(id) = self.unverified_dng_path(&path, &info) {
+            if !opts.local
+                && let Some((id, _, _)) = self.by_path.get(&path)
+                && let Some(source) = self.restore_sources.get(id)
+                && info.content_hash.as_deref() != Some(&source.hash)
+            {
                 self.done.fetch_add(1, Relaxed);
-                plan.slots.push(Slot::Item(PreparedItem::UnverifiedDngPath { id, path, hash: info.content_hash }));
+                let item = if source.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") {
+                    PreparedItem::UnverifiedDngPath { id: *id, path, hash: info.content_hash }
+                } else {
+                    PreparedItem::Failed(path, "the file at this deleted photo's path has changed".into())
+                };
+                plan.slots.push(Slot::Item(item));
                 continue;
             }
             // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds
@@ -970,28 +1052,47 @@ impl ImportJob {
             let own_deleted = self.by_path.get(&path).filter(|_| !opts.local).and_then(|(id, _, _)| {
                 self.restore_sources.get(id).filter(|source| info.content_hash.as_deref() == Some(source.hash.as_str())).map(|_| *id)
             });
-            let duplicate_of = info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| match own_deleted {
+            let mut duplicate_of = info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| match own_deleted {
                 Some(id) => Some((h.clone(), Some(id))),
                 None => self.by_hash.get(h).map(|existing| (h.clone(), *existing)),
             });
             // A legacy conversion identified by its raw needs a new, verified DNG when
             // the old one is missing. Never relink DNG facts directly to the raw.
-            let duplicate_of = duplicate_of.filter(|(hash, id)| {
-                let Some(id) = id else { return true };
-                let Some(old) = self.restore_sources.get(id) else { return true };
-                if opts.convert_dng
-                    && mode == ImportMode::Copy
-                    && info.kind == MediaKind::Raw
-                    && !info.format.eq_ignore_ascii_case("DNG")
-                    && old.format.eq_ignore_ascii_case("DNG")
-                    && std::fs::metadata(&old.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    && !is_dng_file(&path)
-                {
-                    out.regenerate.insert(hash.clone(), *id);
-                    return false;
+            if let Some((hash, Some(id))) = &duplicate_of
+                && let Some(old) = self.restore_sources.get(id)
+                && opts.convert_dng
+                && mode == ImportMode::Copy
+                && info.kind == MediaKind::Raw
+                && !info.format.eq_ignore_ascii_case("DNG")
+                && old.format.eq_ignore_ascii_case("DNG")
+            {
+                // A modern record knows both hashes. Prefer the verified DNG when this import
+                // can convert it, or let Restore verify the old output in place.
+                if hash != &old.hash {
+                    if !changed.contains_key(&path) && self.can_transfer(&path) {
+                        duplicate_of = None;
+                    }
+                } else {
+                    let (old_path, input) = (old.path.clone(), path.clone());
+                    let Some(regenerate) = cancellable_restore(cancel, move || {
+                        std::fs::metadata(old_path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && !is_dng_file(&input)
+                    }) else {
+                        out.cut_short = true;
+                        break;
+                    };
+                    if regenerate {
+                        // A Local promotion or an in-place Add would bypass conversion and create an unrelated raw.
+                        if changed.contains_key(&path) || !self.can_transfer(&path) {
+                            self.done.fetch_add(1, Relaxed);
+                            plan.slots
+                                .push(Slot::Item(PreparedItem::Failed(path, "cannot regenerate the missing DNG from an in-place import".into())));
+                            continue;
+                        }
+                        out.regenerate.insert(hash.clone(), *id);
+                        duplicate_of = None;
+                    }
                 }
-                true
-            });
+            }
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
             // file is now (size, dimensions, content) as it joins the library
             if duplicate_of.is_none()
@@ -1029,10 +1130,7 @@ impl ImportJob {
                 continue;
             }
             let stored = match (mode, &self.copy_root) {
-                (ImportMode::Copy | ImportMode::Move, Some(root))
-                    if !crate::import_move::inside(Path::new(&path), root)
-                        && !self.lib_dir.as_ref().is_some_and(|l| crate::import_move::inside(Path::new(&path), l)) =>
-                {
+                (ImportMode::Copy | ImportMode::Move, Some(root)) if self.can_transfer(&path) => {
                     // the templates see the photo as it will be catalogued (undated: the import time)
                     let own = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     let mut q = Photo::new(PhotoId(0), Source::File { path: path.clone() }, &own, &info.format, 0, 0, &self.now);
@@ -1165,6 +1263,25 @@ impl ImportJob {
                 out.cut_short = true;
                 return false;
             };
+            if out.held_paths.is_none() && (replacement.is_some() || matches!(item, PreparedItem::Ready(_))) {
+                let paths: Vec<_> = self.by_path.keys().cloned().collect();
+                let running = std::sync::Arc::new(());
+                let active = std::sync::Arc::downgrade(&running);
+                out.held_paths = cancellable_restore(cancel, move || {
+                    let mut index = Box::<RestorePaths>::default();
+                    for path in paths {
+                        if active.strong_count() == 0 {
+                            break;
+                        }
+                        index.add(path);
+                    }
+                    index
+                });
+                if out.held_paths.is_none() {
+                    out.cut_short = true;
+                    return false;
+                }
+            }
             out.restore_checks.insert(id, check);
             if let Some(replacement) = replacement {
                 out.replacements.insert(replacement.path.clone(), replacement);

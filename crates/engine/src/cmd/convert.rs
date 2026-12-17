@@ -51,16 +51,28 @@ fn existing_dng_names(path: &str) -> Vec<PathBuf> {
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Convert a copied raw on an import worker and keep the verified file handle, which later
-/// identifies the output when the raw copy is cleaned up and when the catalog reconciles it.
+#[derive(Debug)]
+pub(crate) enum CopyDngError {
+    Changed,
+    Conversion(String),
+}
+
+/// The path of a verified raw copy may have been reused. Only give the resulting DNG the
+/// original raw's alias if the bytes supplied to the encoder really have that hash.
 pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
-    packet: String,
-) -> std::result::Result<(String, crate::media::ProbeInfo, std::fs::File), String> {
-    let (dng, _, _) = encode_verified_dng(file_bytes, path, packet)?;
-    write_verified_dng(path, &dng)
+    expected: Option<&str>,
+) -> std::result::Result<WrittenDng, CopyDngError> {
+    let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
+    if expected.is_some_and(|h| h != hash) {
+        return Err(CopyDngError::Changed);
+    }
+    let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
+    write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
 }
+
+type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
 
 /// A matching DNG whose path is free is preferred. When every match is taken, return the first
 /// match for the caller to handle. Probe the actual bytes of a reused file, including its own hash.
@@ -69,17 +81,19 @@ fn write_or_find_dng_for(
     path: &str,
     packet: String,
     taken: &dyn Fn(&str) -> bool,
-) -> std::result::Result<(String, crate::media::ProbeInfo, bool, String), String> {
+) -> std::result::Result<(WrittenDng, bool, String), String> {
     let file_bytes = s.media.file_bytes.as_ref();
-    let (dng, decoded, input_hash) = encode_verified_dng(file_bytes, path, packet)?;
+    let (bytes, input_hash) = raw_input(file_bytes, path)?;
+    let (dng, decoded) = encode_verified_dng(bytes, path, packet)?;
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
-        return Ok((existing, info, true, input_hash));
+        let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
+        return Ok(((existing, info, file), true, input_hash));
     }
     drop(decoded);
-    write_verified_dng(path, &dng).map(|(out, info, _)| (out, info, false, input_hash))
+    write_verified_dng(path, &dng).map(|written| (written, false, input_hash))
 }
 
-fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<(String, crate::media::ProbeInfo, std::fs::File), String> {
+fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<WrittenDng, String> {
     let info = crate::files::probe_bytes("converted.dng", dng)?;
     let (out, file) = lightcraft_catalog::safe_file::write_new_unique_open(&mut dng_names(path), dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
@@ -174,7 +188,7 @@ fn find_same_dng(
         }
         let bytes = match file_bytes {
             Some(r) => r(&cand).ok(),
-            None => std::fs::read(&cand).ok(),
+            None => crate::read_file::read_regular(&cand, crate::read_file::MAX_MEDIA_BYTES).ok(),
         };
         let Some(bytes) = bytes else { continue };
         let Ok(other) = lightcraft_raw::decode(&bytes) else { continue };
@@ -190,16 +204,16 @@ fn find_same_dng(
     first_taken
 }
 
-fn encode_verified_dng(
-    file_bytes: Option<&crate::merge::ByteReader>,
-    path: &str,
-    packet: String,
-) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage, String), String> {
+fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::result::Result<(Vec<u8>, String), String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
-        None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
+        None => crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?,
     };
     let input_hash = lightcraft_preview::hash_bytes(&bytes).to_string();
+    Ok((bytes, input_hash))
+}
+
+fn encode_verified_dng(bytes: Vec<u8>, path: &str, packet: String) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
     let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     crate::camera_preview::with_starting_colour(&mut raw, &bytes);
     drop(bytes);
@@ -209,18 +223,26 @@ fn encode_verified_dng(
     if !same_raw_samples(&back, &raw) {
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
-    Ok((dng, back, input_hash))
+    Ok((dng, back))
+}
+
+/// Keep the relinks and any Local removals together until the batch's final verification.
+struct PlannedConversion {
+    id: lightcraft_catalog::PhotoId,
+    original: String,
+    dng: DngRef,
+    reused: bool,
+    input_hash: String,
+    output_hash: String,
+    output: crate::import::CopyOutput,
+    ops: Vec<Op>,
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
-    let mut ops = Vec::new();
-    let mut converted = Vec::new();
-    let mut verified = std::collections::HashMap::new();
-    // the DNGs converted to so far in this batch
-    let mut batch: Vec<DngRef> = Vec::new();
+    let mut batch: Vec<PlannedConversion> = Vec::new();
     // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
     // not change until the batch is committed
     let holders = std::cell::OnceCell::new();
@@ -255,12 +277,13 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 .any(|o| (!o.local || o.deleted) && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(dng))
         };
         // earlier in this batch (nothing is committed yet)
-        let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.same_file_as(dng));
+        let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.dng.same_file_as(dng));
         match write_or_find_dng_for(s, path, packet, &|dng| {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
-            Ok((out, info, reused, input_hash)) => {
+            Ok(((out, info, file), reused, input_hash)) => {
+                let mut ops = Vec::new();
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let out_ref = DngRef::new(&out);
                 // another photo uses it already
@@ -292,22 +315,40 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
-                let start = ops.len();
+                let Some(output_hash) = info.content_hash.clone() else {
+                    skipped.push(json!([id.0, format!("its DNG {file_name} could not be verified")]));
+                    continue;
+                };
+                let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
                 relink_converted_source(&s.catalog, &ph, &out, &file_name, &info, &mut ops);
-                for op in &ops[start..] {
-                    if let Op::Relink { id, .. } = op
-                        && let Some(previous) = s.catalog.photo(*id)
-                        && super::missing::stored_hash(previous).is_none_or(|h| h == input_hash)
-                        && let Some(output) = &info.content_hash
-                    {
-                        verified.insert(*id, (path.clone(), input_hash.clone(), output.clone()));
-                    }
+                if input_hash != output_hash {
+                    ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
                 }
-                converted.push(json!({"id": id.0, "path": out, "original": path, "reused": reused}));
-                batch.push(out_ref);
+                batch.push(PlannedConversion { id, original: path.clone(), dng: out_ref, reused, input_hash, output_hash, output, ops });
             }
             Err(e) => skipped.push(json!([id.0, e])),
         }
+    }
+    let mut ops = Vec::new();
+    let mut converted = Vec::new();
+    let mut verified = std::collections::HashMap::new();
+    for plan in &mut batch {
+        // A later conversion may take long enough for an earlier output to change, even
+        // when we reused a DNG that was already on disk.
+        if !plan.output.is_current(&plan.dng.path, Some(&plan.output_hash)) {
+            skipped.push(json!([plan.id.0, format!("{} changed before conversion could be committed", plan.dng.path)]));
+            continue;
+        }
+        for op in &plan.ops {
+            if let Op::Relink { id, .. } = op
+                && let Some(previous) = s.catalog.photo(*id)
+                && super::missing::stored_hash(previous).is_none_or(|h| h == plan.input_hash)
+            {
+                verified.insert(*id, (plan.original.clone(), plan.input_hash.clone(), plan.output_hash.clone()));
+            }
+        }
+        converted.push(json!({"id": plan.id.0, "path": plan.dng.path, "original": plan.original, "reused": plan.reused}));
+        ops.append(&mut plan.ops);
     }
     if !ops.is_empty() {
         let n = converted.len();

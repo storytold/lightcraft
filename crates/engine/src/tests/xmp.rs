@@ -1979,6 +1979,9 @@ fn convert_to_dng_is_verified_and_atomic() {
     assert_eq!(names(), ["shot-2.dng", "shot.dng"], "no temp file left");
     let dng_hash = s.catalog.photo(id).unwrap().content_hash.clone();
     assert_ne!(dng_hash, raw_hash, "the DNG has its own file identity");
+    let matches = crate::import::scan(&mut s, std::slice::from_ref(&path));
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].existing, Some(id.0), "the original raw still matches its conversion");
     #[cfg(not(target_arch = "wasm32"))]
     let retained = |s: &Session| s.faces.index.contains(id.0, &rect) && s.faces.scanned.contains(id.0);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1996,6 +1999,10 @@ fn convert_to_dng_is_verified_and_atomic() {
         std::fs::write(&raw, b"replacement").unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(!retained(&s), "Undo must not keep the old faces for a replaced original");
+        s.faces.index.insert(id.0, &rect, vec![2.0]);
+        s.faces.scanned.insert(id.0);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(!s.faces.index.contains(id.0, &rect) && !s.faces.scanned.contains(id.0), "Redo must drop faces indexed on the replacement");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2154,6 +2161,46 @@ fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
         .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
     (s, id)
+}
+
+#[test]
+fn converting_skips_a_new_or_reused_dng_replaced_before_commit() {
+    for reuse in [false, true] {
+        let dir = super::TestDir::new(&format!("todng-batch-replaced-{reuse}"));
+        let (mut s, first) = shot_nef_session(&dir);
+        if reuse {
+            s.execute("photo.convertToDng", &json!({"ids":[first.0]})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let before = s.catalog.photo(first).unwrap().clone();
+        let other = dir.join("other.nef");
+        std::fs::write(&other, synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+        let result = s.execute("library.import", &json!({"paths":[other]})).unwrap();
+        let second = PhotoId(result["imported"][0].as_u64().unwrap());
+        s.catalog
+            .apply(lightcraft_catalog::Op::Relink {
+                id: second,
+                file_name: "other.nef".into(),
+                source: lightcraft_catalog::Source::File { path: other.to_string_lossy().into() },
+                format: Some("NEF".into()),
+                kind: None,
+            })
+            .unwrap();
+        let destination = dir.join("shot.dng");
+        let displaced = dir.join("displaced.dng");
+        s.media.file_bytes = Some(std::sync::Arc::new(move |path| {
+            if Path::new(path) == other {
+                std::fs::rename(&destination, &displaced).unwrap();
+                std::fs::write(&destination, b"other pixels").unwrap();
+            }
+            std::fs::read(path).map_err(|e| e.to_string())
+        }));
+        let report = s.execute("photo.convertToDng", &json!({"ids":[first.0, second.0]})).unwrap();
+        assert_eq!(report["skipped"][0][0], first.0, "{report}");
+        assert_eq!(report["converted"][0]["id"], second.0, "{report}");
+        assert_eq!(s.catalog.photo(first).unwrap(), &before);
+        assert_eq!(std::fs::read(dir.join("shot.dng")).unwrap(), b"other pixels");
+    }
 }
 
 /// A matching DNG is found past a number nothing has.
@@ -2878,7 +2925,7 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
             crate::export::Disk::with_exists(&|_| false),
         )
         .unwrap();
-        let (converted, _, _) = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), String::new()).unwrap();
+        let (converted, _, _) = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), None).unwrap();
         for (how, dng) in [("export", exported), ("convert", std::fs::read(&converted).unwrap())] {
             let back = lightcraft_raw::decode(&dng).unwrap();
             assert!(back.color.color_matrix[0].is_some() && back.color.illuminant[0] != 0, "{model} {how}: {:?}", back.color);
@@ -3315,4 +3362,29 @@ fn file_commands_act_on_named_photos_without_a_selection() {
     let r = s.execute("photo.reload", &json!({"ids": ids})).unwrap();
     assert_eq!(r["reloaded"], json!([id.0]), "{r}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn copy_as_dng_rejects_a_different_raw_supplied_to_the_encoder() {
+    let dir = super::TestDir::new("copy-encoder-changed");
+    let card = dir.join("original.orf");
+    let dest = dir.join("copies");
+    std::fs::write(&card, crate::files::tests::sensor_orf()).unwrap();
+    let mut s = Session::new().with_fs();
+    let copy = dest.join("original.orf");
+    let displaced = dir.join("displaced.orf");
+    let replacement = synthetic_dng_with(None, Default::default());
+    let other = replacement.clone();
+    s.media.file_bytes = Some(std::sync::Arc::new(move |path| {
+        assert_eq!(Path::new(path), copy);
+        std::fs::rename(path, &displaced).unwrap();
+        std::fs::write(path, &other).unwrap();
+        Ok(other.clone())
+    }));
+    let p = json!({"paths":[card], "mode":"copy", "destination":dest, "organize":"flat", "dng":true});
+    let result = s.execute("library.import", &p).unwrap();
+    assert!(s.catalog.is_empty(), "{result}");
+    assert_eq!(result["failed"].as_array().unwrap().len(), 1, "{result}");
+    assert!(!dest.join("original.dng").exists());
+    assert_eq!(std::fs::read(dest.join("original.orf")).unwrap(), replacement);
 }

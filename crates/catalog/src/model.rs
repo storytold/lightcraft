@@ -389,7 +389,7 @@ pub struct Photo {
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
-    /// Copy as DNG input and verified output. A later replacement must not claim the old raw.
+    /// Raw input and verified DNG output. A later replacement must not claim the old raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dng_origin: Option<Box<(String, String)>>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
@@ -508,10 +508,10 @@ pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String 
 }
 
 impl Photo {
-    /// An alias for duplicate detection only. Restore needs the actual stored file.
+    /// An alias for finding the converted photo. Restore must still verify the DNG itself.
     pub fn imported_raw_hash(&self) -> Option<&str> {
         let (raw, output) = self.dng_origin.as_deref()?;
-        (!self.deleted && self.copy_of.is_none() && self.content_hash.as_ref() == Some(output)).then_some(raw)
+        (self.copy_of.is_none() && self.content_hash.as_ref() == Some(output)).then_some(raw)
     }
 
     /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps; the cursor moves with
