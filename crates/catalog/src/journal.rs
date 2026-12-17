@@ -396,12 +396,17 @@ thread_local! {
     pub(crate) static RESYNC_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Total bytes of candidate suffixes `resync` may decode in one [`Journal::open`], across all its damaged lines: every
-/// attempt reads the rest of its line, so trying every candidate of a crafted line would make
+/// Total bytes of candidate suffixes `resync` may decode per damaged line: every
+/// attempt reads the rest of the line, so trying every candidate of a crafted line would make
 /// [`Journal::open`] quadratic in the line length (CWE-407). The budget is far above any
 /// fragment-plus-retry a failed append can leave, but caps the stall; past it the line reads as
 /// damage, which is handled safely.
 pub(crate) const MAX_SCAN: usize = 64 << 20;
+
+/// Total bytes of candidate suffixes `resync` may decode in one [`Journal::open`], across all its damaged lines (#5997):
+/// about two seconds of decoding, and far above what the fragments and retries of failed appends add up to in a real log,
+/// so a real log is not cut short by it. Past it the line reads as damage, which is handled safely.
+pub(crate) const MAX_OPEN_SCAN: usize = 1 << 30;
 
 /// A line that doesn't decode but ends with a whole record: a fragment of a failed append followed
 /// by the record that retried it (the retry re-encodes the same ops with the same `seq`s). Returns
@@ -435,12 +440,17 @@ fn resync(line: &[u8], last: u64, budget: &mut usize) -> Option<(usize, (u64, Op
         }
         from = pos + START.len();
     }
+    let mut scanned = 0usize;
     for &i in candidates.iter().rev() {
         if i == 0 {
             break; // the record must follow a fragment
         }
         let Some(suffix) = line.get(i..) else { continue };
-        let Some(left) = budget.checked_sub(suffix.len()) else { break }; // the budget is spent: stop trying further candidates
+        scanned = match scanned.checked_add(suffix.len()) {
+            Some(total) if total <= MAX_SCAN => total,
+            _ => break, // the line's budget is spent: stop trying further candidates
+        };
+        let Some(left) = budget.checked_sub(suffix.len()) else { break }; // so is the open's
         *budget = left;
         let Ok(text) = std::str::from_utf8(suffix) else { continue };
         #[cfg(test)]
@@ -719,7 +729,7 @@ impl Journal {
         let mut damaged_at: Option<usize> = None;
         let mut needs_newline = false;
         // one budget for every damaged line of this log, so a crafted log can't spend it again on each line (#5997)
-        let mut resync_budget = MAX_SCAN;
+        let mut resync_budget = MAX_OPEN_SCAN;
         while pos < log.len() {
             let (line_end, next, has_nl) = match log[pos..].iter().position(|b| *b == b'\n') {
                 Some(i) => (pos + i, pos + i + 1, true),
@@ -1346,10 +1356,10 @@ mod tests_resync {
         }
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
-        assert_eq!(resync(&line, 4, &mut MAX_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
         // a retry is still recognised past `last`: the fragment logs nothing valid, but the CRC
         // matches, so the double `Some` is only reached with `last >= 4`
-        assert_eq!(resync(&line, 100, &mut MAX_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 100, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
     }
 
     /// #5997: the scan budget is shared by the damaged lines of one log: what one line spends is gone for the next.
@@ -1386,6 +1396,6 @@ mod tests_resync {
         let mut line = Vec::from(b"torn fragment" as &[u8]);
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
-        assert_eq!(resync(&line, 4, &mut MAX_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
     }
 }
