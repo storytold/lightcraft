@@ -85,6 +85,8 @@ pub struct Prepared {
     pub(super) items: Vec<PreparedItem>,
     pub(super) restore_checks: HashMap<PhotoId, RestoreCheck>,
     pub(super) replacements: HashMap<String, RestoreCheck>,
+    /// Missing legacy DNGs whose input raw is being converted again in this batch.
+    pub(super) regenerate: HashMap<String, PhotoId>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +96,7 @@ struct RestoreSource {
     format: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct RestoreCheck {
     pub(super) path: String,
     pub(super) hash: String,
@@ -105,7 +107,7 @@ pub(super) struct RestoreCheck {
     // Windows does not expose the file change time through stable Rust. Hold the original
     // open without write or delete sharing from verification through catalog reconciliation.
     #[cfg(windows)]
-    _read_guard: Option<std::fs::File>,
+    _read_guard: Option<std::sync::Arc<std::fs::File>>,
 }
 
 impl RestoreCheck {
@@ -182,7 +184,7 @@ impl CopyOutput {
             drop(file);
             std::fs::OpenOptions::new()
                 .read(true)
-                .share_mode(1 | 4)
+                .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
                 .open(path)
                 .ok()
                 .filter(|f| identity.is_some() && lightcraft_catalog::safe_file::open_file_id(f) == identity)
@@ -231,12 +233,9 @@ impl CopyOutput {
         let source = Path::new(path);
         let parent = source.parent().ok_or_else(|| io::Error::other("missing parent directory"))?;
         let dir = parent.join(format!(".lc-clean-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
         builder.create(&dir)?;
         let claimed = dir.join("copy");
         let result = fs::rename(source, &claimed).and_then(|_| {
@@ -476,6 +475,11 @@ pub(super) fn normalize_import_path(path: &str) -> String {
     if cfg!(windows) { path.replace('\\', "/").to_lowercase() } else { path.to_owned() }
 }
 
+fn is_dng_file(path: &str) -> bool {
+    crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES)
+        .is_ok_and(|bytes| lightcraft_raw::probe(&bytes) == Some(lightcraft_raw::RawFormat::Dng))
+}
+
 fn check_file(path: String, hash: String) -> RestoreCheck {
     #[cfg(windows)]
     let read_guard = {
@@ -495,7 +499,7 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
         legacy_dng: None,
         is_dng: false,
         #[cfg(windows)]
-        _read_guard: read_guard,
+        _read_guard: read_guard.map(std::sync::Arc::new),
     }
 }
 
@@ -528,8 +532,7 @@ fn verify_restore(
                 && candidate.content_matches == Some(true)
                 && !cfg!(target_arch = "wasm32")
             {
-                candidate.is_dng = crate::read_file::read_regular(&input, crate::read_file::MAX_MEDIA_BYTES)
-                    .is_ok_and(|bytes| lightcraft_raw::probe_info(&bytes).is_ok_and(|r| r.format == lightcraft_raw::RawFormat::Dng));
+                candidate.is_dng = is_dng_file(&input);
                 if !candidate.is_dng && original.legacy_dng.is_none() && original.stamp.is_some() {
                     original.legacy_dng = probe_legacy_dng(&path, &input, &hash).filter(|_| original.stamp == restore_stamp(&path)).map(Box::new);
                 }
@@ -765,9 +768,7 @@ impl ImportJob {
             if !p.local
                 && let Some(h) = &p.content_hash
             {
-                if !self.opts.convert_dng
-                    && let Some(raw) = p.imported_raw_hash()
-                {
+                if let Some(raw) = p.imported_raw_hash() {
                     self.by_hash.entry(raw.to_owned()).or_insert(Some(p.id));
                 }
                 self.by_hash.insert(h.clone(), Some(p.id));
@@ -975,15 +976,21 @@ impl ImportJob {
             });
             // A legacy conversion identified by its raw needs a new, verified DNG when
             // the old one is missing. Never relink DNG facts directly to the raw.
-            let duplicate_of = duplicate_of.filter(|(_, id)| {
-                !(opts.convert_dng
+            let duplicate_of = duplicate_of.filter(|(hash, id)| {
+                let Some(id) = id else { return true };
+                let Some(old) = self.restore_sources.get(id) else { return true };
+                if opts.convert_dng
                     && mode == ImportMode::Copy
                     && info.kind == MediaKind::Raw
                     && !info.format.eq_ignore_ascii_case("DNG")
-                    && id.and_then(|id| self.restore_sources.get(&id)).is_some_and(|old| {
-                        old.format.eq_ignore_ascii_case("DNG")
-                            && std::fs::metadata(&old.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    }))
+                    && old.format.eq_ignore_ascii_case("DNG")
+                    && std::fs::metadata(&old.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && !is_dng_file(&path)
+                {
+                    out.regenerate.insert(hash.clone(), *id);
+                    return false;
+                }
+                true
             });
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
             // file is now (size, dimensions, content) as it joins the library
@@ -1152,7 +1159,7 @@ impl ImportJob {
                 out.cut_short = true;
                 return false;
             }
-            let previous = out.restore_checks.remove(&id);
+            let previous = out.restore_checks.get(&id).cloned();
             let result = verify_restore(source.clone(), incoming, previous, cancel);
             let Some((check, replacement)) = result else {
                 out.cut_short = true;

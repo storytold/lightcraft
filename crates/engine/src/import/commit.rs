@@ -570,6 +570,56 @@ fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<Str
     (hashes, paths)
 }
 
+/// A missing legacy DNG can be replaced only by the verified conversion of its known raw.
+fn restore_regenerated(
+    s: &Session,
+    ready: &ReadyFile,
+    regenerate: &HashMap<String, PhotoId>,
+    owners: &HashMap<String, PhotoId>,
+    restored: &std::collections::HashSet<PhotoId>,
+    ops: &mut Vec<Op>,
+) -> Option<PhotoId> {
+    let input = ready.input_hash.as_ref()?;
+    let id = *regenerate.get(input)?;
+    if !ready.generated_dng || restored.contains(&id) || owners.contains_key(ready.info.content_hash.as_ref()?) {
+        return None;
+    }
+    let photo = s.catalog.photo(id)?;
+    let Source::File { path: old } = &photo.source else { return None };
+    if !photo.deleted || !photo.format.eq_ignore_ascii_case("DNG") || crate::cmd::missing::stored_hash(photo) != Some(input) {
+        return None;
+    }
+    if !same_import_file(old, &ready.stored) && !std::fs::metadata(old).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    ops.push(crate::cmd::missing::relink_op(id, &ready.stored));
+    repair_dng_facts(photo, &ready.info, ops);
+    ops.push(Op::SetDeleted { id, deleted: false });
+    Some(id)
+}
+
+fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
+    let mut index = HashMap::new();
+    for photo in s.catalog.photos().filter(|p| !p.local) {
+        if let Some(hash) = &photo.content_hash {
+            index.entry(hash.clone()).or_insert(photo.id);
+        }
+    }
+    index
+}
+
+fn apply_import_metadata(s: &Session, opts: &ImportOptions, p: &mut Photo) {
+    if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
+        crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
+    }
+    for k in &opts.keywords {
+        let k = lightcraft_catalog::keywords::clean(k);
+        if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+            p.meta.keywords.push(k);
+        }
+    }
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -591,15 +641,6 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut restored = std::collections::HashSet::new();
-    let legacy: HashMap<_, _> = if opts.convert_dng && opts.on_deleted == OnDeleted::Restore {
-        s.catalog
-            .photos()
-            .filter(|p| p.deleted && p.format.eq_ignore_ascii_case("DNG"))
-            .filter_map(|p| Some((crate::cmd::missing::stored_hash(p)?.to_owned(), p.id)))
-            .collect()
-    } else {
-        HashMap::new()
-    };
     let mut existing_by_hash = None;
     let mut held_paths = None;
     for mut it in prepared.items {
@@ -613,17 +654,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             }
             PreparedItem::Ready(r) if !opts.local => {
                 let (path, stored, backup) = (r.path.clone(), r.stored.clone(), r.backup.clone());
-                if r.generated_dng
-                    && let Some(id) = r.input_hash.as_ref().and_then(|h| legacy.get(h)).copied()
-                    && !restored.contains(&id)
-                    && let Some(photo) = s.catalog.photo(id)
-                    && let Source::File { path: old } = &photo.source
-                    && (same_import_file(old, &stored) || std::fs::metadata(old).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
-                    && !r.info.content_hash.as_ref().is_some_and(|h| new_hash.contains_key(h))
-                {
-                    ops.push(crate::cmd::missing::relink_op(id, &stored));
-                    repair_dng_facts(photo, &r.info, &mut ops);
-                    ops.push(Op::SetDeleted { id, deleted: false });
+                if let Some(id) = restore_regenerated(s, &r, &prepared.regenerate, &new_hash, &restored, &mut ops) {
                     restored.insert(id);
                     report.restored.push(id.0);
                     new_hash.extend(r.info.content_hash.into_iter().chain(r.input_hash).map(|h| (h, id)));
@@ -657,15 +688,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 let existing = existing.or_else(|| {
                     let h = hash.as_ref()?;
                     new_hash.get(h).copied().or_else(|| {
-                        let index = existing_by_hash.get_or_insert_with(|| {
-                            let mut index = HashMap::new();
-                            for photo in s.catalog.photos().filter(|p| !p.local) {
-                                if let Some(hash) = &photo.content_hash {
-                                    index.entry(hash.clone()).or_insert(photo.id);
-                                }
-                            }
-                            index
-                        });
+                        let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s));
                         index.get(h).copied()
                     })
                 });
@@ -740,15 +763,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         warning
                     }));
                 }
-                if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
-                    crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
-                }
-                for k in &opts.keywords {
-                    let k = lightcraft_catalog::keywords::clean(k);
-                    if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
-                        p.meta.keywords.push(k);
-                    }
-                }
+                apply_import_metadata(s, opts, &mut p);
                 if let Some(preset) = &opts.preset {
                     let d = std::sync::Arc::new(crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p)));
                     let label = format!("Preset: {}", preset.name);
