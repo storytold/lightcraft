@@ -844,6 +844,26 @@ mod sdk_export_tests {
         ask(h, "ui.clickWidget", json!({"id": id}));
     }
 
+    /// Wheel the dialog in steps until the widget lies inside its window, settling after each step, as the
+    /// import dialog's tests do. One wheel gesture of the dialog's height is not relied on to land.
+    fn reveal(h: &mut Headless, id: &str) {
+        for _ in 0..30 {
+            let widget = h.app.widgets.iter().find(|(key, _)| key == id).unwrap_or_else(|| panic!("missing {id}")).1;
+            let window = h.app.widgets.iter().find(|(key, _)| key == "dialog:window").unwrap().1;
+            let dy = if widget.bottom() > window.bottom() - 30.0 {
+                -300.0
+            } else if widget.top() < window.top() + 30.0 {
+                300.0
+            } else {
+                return;
+            };
+            ask(h, "ui.move", json!({"x": window.center().x, "y": window.center().y}));
+            ask(h, "ui.scroll", json!({"dy": dy}));
+            assert!(h.settle(T), "the dialog settles after a scroll step");
+        }
+        panic!("{id} could not be scrolled into its window");
+    }
+
     fn choose_format(h: &mut Headless, key: &str) {
         click(h, "dropdown:exportFormat");
         click(h, &format!("exportFormat:{key}"));
@@ -934,10 +954,7 @@ mod sdk_export_tests {
         // Loading the preview pushes the template into the scrollable part of the dialog.
         assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(id, _)| id == "image:exportWatermarkPreview")));
         h.settle(T);
-        let dialog = h.app.widgets.iter().find(|(id, _)| id == "dialog:window").unwrap().1;
-        ask(&mut h, "ui.move", json!({"x":dialog.center().x, "y":dialog.center().y}));
-        ask(&mut h, "ui.scroll", json!({"dy": -dialog.height()}));
-        h.settle(T);
+        reveal(&mut h, "field:exportWmText");
         // The single-line edit helper commits with Enter, which here would insert a line break.
         click(&mut h, "field:exportWmText");
         ask(&mut h, "ui.key", json!({"key":"A", "cmd":true, "ctrl":true}));

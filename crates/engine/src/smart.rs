@@ -115,6 +115,10 @@ struct SmartFacts {
     relative_wb: bool,
     legacy_relative_wb: bool,
     lens: Option<lightcraft_develop::EmbeddedLens>,
+    // Older readers expect a five-element gain array inside the lens. An unknown coefficient shape
+    // would discard the whole tail, including white balance and mattes. They ignore this sibling field.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_fact")]
+    lens_attenuation: Option<lightcraft_develop::EmbeddedVignette>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
     /// `SourceInfo::default_tone`. Smart previews are built without the photo's camera profile, so this is `None` for
@@ -124,21 +128,22 @@ struct SmartFacts {
     default_tone: Option<f32>,
     /// Apple ProRAW's profile curve for Lightroom's tone chain (absent before version 4: such a
     /// proxy renders ProRAW on the camera-curve path, retaining V16 behavior).
-    #[serde(default, deserialize_with = "lenient_proraw")]
+    #[serde(default, deserialize_with = "lenient_fact")]
     proraw: Option<lightcraft_pipeline::proraw::ProRawTone>,
     /// The semantic mattes whose bytes follow the facts, in this order.
     #[serde(default)]
     mattes: Vec<StoredMatte>,
 }
 
-/// Deserialize an optional ProRAW curve leniently so a damaged or incompatible curve is ignored
+/// Deserialize optional curves leniently so a damaged or incompatible curve is ignored
 /// instead of discarding the rest of `SmartFacts` and its stored mattes.
-fn lenient_proraw<'de, D>(deserializer: D) -> Result<Option<lightcraft_pipeline::proraw::ProRawTone>, D::Error>
+fn lenient_fact<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
+    T: serde::de::DeserializeOwned,
     D: serde::Deserializer<'de>,
 {
     let value: Option<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
-    Ok(value.and_then(|v| serde_json::from_value::<lightcraft_pipeline::proraw::ProRawTone>(v).ok()))
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// One stored matte's shape; its `len` bytes of 0..255 alpha follow the facts.
@@ -166,7 +171,10 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
     }
     let t = bytes.get(bytes.len() - tail..)?;
     let n = u32::from_le_bytes(t.get(..4)?.try_into().ok()?) as usize;
-    let facts: SmartFacts = serde_json::from_slice(t.get(4..4 + n)?).ok()?;
+    let mut facts: SmartFacts = serde_json::from_slice(t.get(4..4 + n)?).ok()?;
+    if let Some(lens) = &mut facts.lens {
+        lens.vignette = lens.vignette.or(facts.lens_attenuation);
+    }
     // a real preview holds a handful (sky, people, skin…); thousands would multiply the render's per-pixel work
     if facts.mattes.len() > MAX_STORED_MATTES {
         return None;
@@ -249,13 +257,17 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             .as_deref()
             .map(|m| m.iter().map(|(kind, a)| StoredMatte { kind: kind.code(), w: a.width, h: a.height, len: a.data.len() }).collect())
             .unwrap_or_default();
+        let mut lens = i.lens;
+        let lens_attenuation =
+            lens.as_mut().and_then(|l| l.vignette.take_if(|v| matches!(v.k, lightcraft_develop::VignettePolynomial::Attenuation { .. })));
         let facts = SmartFacts {
             raw: i.raw,
             as_shot_temp: i.as_shot_temp,
             as_shot_tint: i.as_shot_tint,
             relative_wb: i.relative_wb,
             legacy_relative_wb: i.legacy_relative_wb,
-            lens: i.lens,
+            lens,
+            lens_attenuation,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
             default_tone: i.default_tone,

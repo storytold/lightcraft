@@ -92,7 +92,15 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
-            for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
+            // an entry that can't be unpacked fails the zip: reported, never passed over as empty
+            let entries = match crate::preset_import::read_zip(&b) {
+                Ok(e) => e,
+                Err(e) => {
+                    failed.push(json!([stem(path), e]));
+                    continue;
+                }
+            };
+            for (inner, data) in entries {
                 if inner.to_ascii_lowercase().ends_with(".cube") {
                     let ip = Path::new(&inner);
                     if data.len() as u64 > MAX_CUBE_BYTES {
