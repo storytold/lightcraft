@@ -6,7 +6,7 @@ use super::{AlbumId, LibrarySource, PhotoId, Result, Session, Value, bad};
 fn merge_filter(base: &lightcraft_catalog::Filter, patch: &Value, c: &str) -> Result<lightcraft_catalog::Filter> {
     let mut v = serde_json::to_value(base).unwrap_or_default();
     lightcraft_develop::presets::deep_merge(&mut v, patch);
-    let mut f: lightcraft_catalog::Filter = serde_json::from_value(v).map_err(|e| bad(c, e.to_string()))?;
+    let mut f = crate::cmd::filters::command_filter(c, v)?;
     if let Some(rules) = f.rule_set.as_mut() {
         rules.upgrade();
     }
