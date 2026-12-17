@@ -217,9 +217,12 @@ pub enum Op {
         id: PhotoId,
         file_name: String,
         source: Source,
-        /// The file's format when it changes too (Convert to DNG).
+        /// The file's format when it changes too (Convert to DNG or a fresh probe).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<String>,
+        /// A fresh probe's media kind; omitted by older journals and path-only moves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<MediaKind>,
     },
     /// What a photo's file is now (after it changed on disk: Reload).
     SetContent {
@@ -243,7 +246,7 @@ pub enum Op {
         id: PhotoId,
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     },
-    /// The lens database a lens-profile lookup read a photo's file against and found no profile in (see
+    /// Database and lookup rules used in a failed attempt to find or complete a lens profile (see
     /// [`Photo::lens_checked`]; empty = none). Bookkeeping: nothing a tally or a render depends on.
     SetLensChecked {
         id: PhotoId,
@@ -256,6 +259,12 @@ pub enum Op {
     SetAsShotWb {
         id: PhotoId,
         wb: Option<(f64, f64)>,
+    },
+    /// Source white balance verified from the file when its camera and catalog metadata disagree.
+    SetSourceWb {
+        id: PhotoId,
+        wb: Option<(f64, f64)>,
+        relative: Option<bool>,
     },
     /// The name shown for a colour label (`None` = its colour's name).
     SetLabelName {
@@ -351,8 +360,8 @@ impl Aspects {
     pub const ANALYSIS: Aspects = Aspects(1 << 7);
     /// Whether it is in the library at all: added, removed, deleted, restored, taken in from Local.
     pub const PRESENCE: Aspects = Aspects(1 << 8);
-    /// The keyword list (keywords on their own and their attributes): of no photo, and read by no rule, filter or
-    /// sort, only by what lists keywords (the keyword tree, export names).
+    /// The keyword list (keywords on their own and their attributes).
+    /// Changes to searchable synonyms also invalidate queries across photos.
     pub const KEYWORD_LIST: Aspects = Aspects(1 << 9);
     /// The photo's keywords. An op that changes them says [`Aspects::META`] too, so what reads all the metadata
     /// needs no more; what reads only keywords (the keyword tree and index) reads this one, and a title, a place
@@ -980,9 +989,12 @@ impl Catalog {
                 self.changes.now = Aspects::ALL;
                 self.touch(*id);
             }
-            Op::SetDeleted { .. } | Op::SetLocal { .. } | Op::SetContent { .. } | Op::SetEmbeddedLens { .. } | Op::SetAsShotWb { .. } => {
-                self.changes.now = Aspects::ALL
-            }
+            Op::SetDeleted { .. }
+            | Op::SetLocal { .. }
+            | Op::SetContent { .. }
+            | Op::SetEmbeddedLens { .. }
+            | Op::SetAsShotWb { .. }
+            | Op::SetSourceWb { .. } => self.changes.now = Aspects::ALL,
             Op::SetRating { .. } => self.changes.now = Aspects::RATING,
             Op::SetFlag { .. } => self.changes.now = Aspects::FLAG,
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
@@ -991,6 +1003,7 @@ impl Catalog {
                 self.changes.now = if same { Aspects::META } else { Aspects::META.with(Aspects::KEYWORDS) }
             }
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
+            Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetLensChecked { .. } => self.changes.now = Aspects::NONE,
@@ -1013,7 +1026,7 @@ impl Catalog {
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
             | Op::SetFolderRecord { .. } => self.changes.broad = self.revision.saturating_add(1),
-            // (no photo matches, counts or sorts by it: only lists of keywords change)
+            // A change to synonyms also affects searches, checked below.
             Op::SetKeyword { .. } => self.changes.keyword_list = self.revision.saturating_add(1),
         }
         Ok(match op {
@@ -1251,14 +1264,16 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetCaptured { id, captured: std::mem::replace(&mut p.captured, captured) }
             }
-            Op::Relink { id, file_name, source, format } => {
+            Op::Relink { id, file_name, source, format, kind } => {
                 if let Some(p) = self.photos.get(&id) {
                     self.index.file_changed(id, file_path(&p.source), file_path(&source));
                 }
                 let p = self.photo_mut(id)?;
                 let old_name = std::mem::replace(&mut p.file_name, file_name);
                 let old_format = format.map(|f| std::mem::replace(&mut p.format, f));
-                let old = Op::Relink { id, file_name: old_name, source: std::mem::replace(&mut p.source, source), format: old_format };
+                let old_kind = kind.map(|k| std::mem::replace(&mut p.kind, k));
+                let old =
+                    Op::Relink { id, file_name: old_name, source: std::mem::replace(&mut p.source, source), format: old_format, kind: old_kind };
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 old
             }
@@ -1289,6 +1304,13 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetAsShotWb { id, wb: std::mem::replace(&mut p.as_shot_wb, wb) }
             }
+            Op::SetSourceWb { id, wb, relative } => {
+                if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
+                    return Err(CatalogError::Invalid("as-shot white balance is not a number".into()));
+                }
+                let p = self.photo_mut(id)?;
+                Op::SetSourceWb { id, wb: std::mem::replace(&mut p.as_shot_wb, wb), relative: std::mem::replace(&mut p.source_relative_wb, relative) }
+            }
             Op::SetFile { id, file_name, source } => {
                 if file_name.trim().is_empty() {
                     return Err(CatalogError::Invalid("empty file name".into()));
@@ -1316,6 +1338,13 @@ impl Catalog {
                     return Err(CatalogError::Invalid("keyword names can't be empty".into()));
                 }
                 let key = path.to_lowercase();
+                let before = self.keyword_list.get(&key).map(|k| k.info.synonyms.as_slice()).unwrap_or_default();
+                let after = info.as_ref().map(|i| i.synonyms.as_slice()).unwrap_or_default();
+                // A search or a smart album can now match different photos
+                // without the op directly touching any one of them.
+                if before != after {
+                    self.changes.broad = self.revision.saturating_add(1);
+                }
                 let old = match info {
                     Some(info) => self.keyword_list.insert(key, keywords::ListedKeyword { path: path.clone(), info }),
                     None => self.keyword_list.remove(&key),
@@ -1600,6 +1629,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetEmbeddedLens { .. }
         | Op::SetLensChecked { .. }
         | Op::SetAsShotWb { .. }
+        | Op::SetSourceWb { .. }
         | Op::SetRating { .. }
         | Op::SetFlag { .. }
         | Op::SetLabel { .. }

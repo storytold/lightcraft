@@ -351,7 +351,8 @@ impl Op {
             | Op::SetContent { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetLensChecked { id, .. }
-            | Op::SetAsShotWb { id, .. } => out(*id),
+            | Op::SetAsShotWb { id, .. }
+            | Op::SetSourceWb { id, .. } => out(*id),
             Op::AddAlbum { album } => {
                 album.photos.iter().for_each(|p| out(*p));
                 album.cover.into_iter().for_each(&mut *out);

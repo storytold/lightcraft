@@ -156,6 +156,19 @@ fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Contex
     input.click();
 }
 
+/// Start the write in the button gesture. Only the resolved promise confirms a clipboard change.
+fn copy_file_paths(paths: &[String], finished: Box<dyn FnOnce(bool)>) {
+    let clipboard = window().filter(|w| w.is_secure_context()).map(|w| w.navigator().clipboard());
+    let Some(clipboard) = clipboard.filter(|c| !c.is_null() && !c.is_undefined()) else {
+        finished(false);
+        return;
+    };
+    let write = clipboard.write_text(&paths.join("\n"));
+    wasm_bindgen_futures::spawn_local(async move {
+        finished(wasm_bindgen_futures::JsFuture::from(write).await.is_ok());
+    });
+}
+
 /// Offer `bytes` as a download named after `path`.
 fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
     let e = |e: JsValue| format!("download failed: {e:?}");
@@ -252,6 +265,7 @@ fn services(
     };
     Services {
         local_places: None,
+        copy_file_paths: Some(Box::new(copy_file_paths)),
         picker: None,
         pick_display_profile: None,
         screen_profile: None,

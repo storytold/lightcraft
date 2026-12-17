@@ -39,6 +39,8 @@ pub enum RightPanel {
     Profiles,
     /// Assisted Culling's bursts, to arrange by hand (Window ▸ Bursts).
     Bursts,
+    /// Convert Negative (Photo ▸ Convert Negative).
+    Negative,
 }
 
 impl RightPanel {
@@ -49,7 +51,16 @@ impl RightPanel {
     }
 
     pub fn is_edit_tool(self) -> bool {
-        matches!(self, RightPanel::Edit | RightPanel::Profiles | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye)
+        matches!(
+            self,
+            RightPanel::Edit
+                | RightPanel::Profiles
+                | RightPanel::Crop
+                | RightPanel::Remove
+                | RightPanel::Masking
+                | RightPanel::RedEye
+                | RightPanel::Negative
+        )
     }
 }
 

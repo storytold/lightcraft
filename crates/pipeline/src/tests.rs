@@ -797,7 +797,7 @@ fn normalize_wb_marks_kelvin_raws_and_converts_relative_values_once() {
 }
 
 /// A dual-illuminant (A / D65) camera colour model, its pixels developed for `temp` / `tint`.
-fn camera_color(temp: f64, tint: f64) -> std::sync::Arc<crate::CameraColor> {
+pub(super) fn camera_color(temp: f64, tint: f64) -> std::sync::Arc<crate::CameraColor> {
     use lightcraft_color::Mat3;
     let tags = lightcraft_raw::ColorData {
         illuminant: [17, 21],
