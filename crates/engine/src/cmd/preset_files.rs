@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::mask_effect_files as mef;
 use super::{CommandSpec, always, bad, cmd, str_param};
-use crate::preset_import::{group_from_dir, read_presets_and_profiles};
+use crate::preset_import::{group_from_dir, read_presets_and_profiles, read_with_effects};
 use crate::presets::{LCPRESET_EXT, expand_preset_paths, to_lcpreset};
 use crate::{Result, Session};
 
@@ -45,24 +45,26 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             };
             let lower = f.to_ascii_lowercase();
-            let maybe_local = [".lrtemplate", ".xmp", ".zip", ".lceffect"].iter().any(|x| lower.ends_with(x));
-            let before = effects.len() + effect_failed.len();
-            let local = maybe_local && mef::found_in(&f, &bytes, rel.as_deref().and_then(mef::group_for_dir), &mut effects, &mut effect_failed);
-            // a zip may hold develop presets as well
-            if local && !lower.ends_with(".zip") {
-                continue;
-            }
-            let dir_group = rel.and_then(|d| group_from_dir(&d));
+            let effect_group = || rel.as_deref().and_then(mef::group_for_dir);
+            let dir_group = rel.as_deref().and_then(group_from_dir);
             // (the profiles of a file are kept even when its presets fail: a zip with a profile
             // and a damaged preset gives the profile and reports the preset)
-            let read = read_presets_and_profiles(&f, &bytes, dir_group);
+            let read = if lower.ends_with(".zip") {
+                // a zip may hold develop presets and profiles as well as mask effects: each entry goes to one reader
+                let take_effect = mef::zip_effects(&f, effect_group(), &mut effects, &mut effect_failed);
+                read_with_effects(&f, &bytes, dir_group, take_effect)
+            } else {
+                if [".lrtemplate", ".xmp", ".lceffect"].iter().any(|x| lower.ends_with(x))
+                    && mef::found_in(&f, &bytes, effect_group(), &mut effects, &mut effect_failed)
+                {
+                    continue;
+                }
+                read_presets_and_profiles(&f, &bytes, dir_group)
+            };
             profiles.extend(read.profiles);
             // a zip's entries that couldn't be read, next to those that could
             failed.extend(read.entry_errors.into_iter().map(|(entry, e)| json!([format!("{f}/{entry}"), e])));
             let parsed = read.presets;
-            if local && parsed.is_err() && effects.len() + effect_failed.len() > before {
-                continue;
-            }
             match parsed {
                 Ok(list) => found.extend(list.into_iter().map(|it| (it, f.clone()))),
                 Err(e) => failed.push(json!([f, e])),

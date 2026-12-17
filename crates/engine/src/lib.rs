@@ -1171,9 +1171,10 @@ impl Session {
             match op {
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
-                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
-                    // made from them stay, and the photo isn't searched again
-                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                    // the same bytes on record (Convert to DNG keeps the raw's hash, or that it has none, and records the
+                    // DNG's size): the faces made from them stay, and the photo isn't searched again (issue #5680). A
+                    // Reload reads the file's hash, so other bytes still count as a change, hash on record or not
+                    if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);
                     }
                 }
@@ -1655,9 +1656,17 @@ impl Session {
         let moves = self.file_moves(op);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let mut shares = self.stem_shares(fs, &moves);
-        rename::overlay_shares(&mut shares, &entry.stem_shares);
-        if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
+        let (mut shares, displaces) = self.stem_shares(fs, &moves);
+        // (a file recorded as owner of a stem it had no packet at yet stays the owner only while the library still ranks
+        // it first there: a file that ranks higher now owns the packet, and it is not this photo's to take)
+        let decided: rename::StemShares = entry
+            .stem_shares
+            .iter()
+            .filter(|((a, b), share)| !(**share == rename::StemShare::Owner && rename::share_of(&shares, a, b) == Some(rename::StemShare::Sibling)))
+            .map(|(k, s)| (k.clone(), *s))
+            .collect();
+        rename::overlay_shares(&mut shares, &decided);
+        if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
@@ -1998,6 +2007,15 @@ impl Session {
             // photo whose mixer was different would keep its others, a matrix neither photo had.
             if o.contains_key("channel_mixer") {
                 o.insert("channel_mixer".into(), new_json["channel_mixer"].clone());
+            }
+            // The crop rectangle is defined in the frame rotated by the straighten angle, so the two go
+            // over together: a rectangle alone would land in the wrong place on a photo whose angle
+            // differs, and Constrain Crop does not refit a carried rectangle. The aspect lock and the
+            // flips stay leaf-wise.
+            if let Some(c) = o.get_mut("crop").and_then(Value::as_object_mut)
+                && c.contains_key("geometry")
+            {
+                c.insert("geometry".into(), new_json["crop"]["geometry"].clone());
             }
             // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
             // photo's whole measurement (null when it was cleared), never the leaves that changed.

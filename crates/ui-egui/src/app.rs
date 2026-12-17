@@ -18,6 +18,7 @@ mod prefs;
 mod screenshot;
 mod shell;
 
+pub(crate) use frame::FullscreenCursor;
 #[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
@@ -130,6 +131,7 @@ impl LightcraftApp {
             missing_count_test_delay: None,
             shadow: None,
             drawing_offscreen: false,
+            fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
             pointer_cleanup: false,
@@ -191,6 +193,7 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
+            lightroom_waiting: Vec::new(),
             lightroom_queue: None,
             lightroom_results: Vec::new(),
             review_pending: None,
@@ -344,6 +347,7 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        self.end_stale_mask_preview();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
@@ -389,6 +393,46 @@ impl LightcraftApp {
                 i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
             let until = self.tick_now() + TOAST_SECONDS;
             self.ui.kept_wb_toast = Some((message, until));
+        }
+    }
+
+    /// The toast for a command that measured several frames: how many could not be measured (a conversion of a
+    /// selection, a paste or a sync), or how many a roll measurement used.
+    fn toast_measurements(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        // several frames, some of which could not be measured (a conversion of a selection, a paste or a sync)
+        if matches!(id, "develop.negative" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
+            && let Some(list) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).filter(|l| !l.is_empty())
+        {
+            // one frame: the reason, as a conversion of one photo says it
+            let why = if let [one] = list.as_slice() { one.get("reason").and_then(Value::as_str) } else { None };
+            let message = match why {
+                Some(why) => i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why),
+                None => i18n::tr_format!(
+                    "{count} frame{} could not be measured, so the film preset's levels are used.",
+                    i18n::plural_s(list.len()),
+                    count = list.len()
+                ),
+            };
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
+        if id == "develop.negativeRoll"
+            && let Some(v) = r.as_ref().ok()
+        {
+            let measured = v.get("measured").and_then(Value::as_array).map_or(0, Vec::len);
+            let skipped = v.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+            let message = if skipped == 0 {
+                i18n::tr_format!("Measured {count} frame{} as a roll.", i18n::plural_s(measured), count = measured)
+            } else {
+                i18n::tr_format!(
+                    "Measured {count} frame{} as a roll. {skipped} could not be measured.",
+                    i18n::plural_s(measured),
+                    count = measured,
+                    skipped = skipped
+                )
+            };
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
         }
     }
 
@@ -478,6 +522,7 @@ impl LightcraftApp {
             let until = self.tick_now() + 6.0;
             self.ui.toast = Some((message, until, None));
         }
+        self.toast_measurements(id, r);
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");

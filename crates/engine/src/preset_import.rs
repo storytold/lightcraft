@@ -623,19 +623,29 @@ pub struct ReadFile {
 /// what it held that could be read (a zip holding good presets or profiles and a damaged one gives
 /// the good ones and names the damaged one).
 pub fn read_presets_and_profiles(name: &str, bytes: &[u8], group: Option<String>) -> ReadFile {
+    read_with_effects(name, bytes, group, |_, _| false)
+}
+
+/// [`read_presets_and_profiles`] for a file that may hold mask effects too: a ZIP can contain mask effects
+/// beside develop presets and profiles, and each entry belongs to just one reader. `take_effect(entry, bytes)`
+/// takes an entry of a zip as a mask effect (true: it is one, read or reported by the effect reader); the other
+/// entries are read here. A zip that gave mask effects only is not a failure. Individual failures are kept
+/// alongside the successes of either reader.
+pub(crate) fn read_with_effects(name: &str, bytes: &[u8], group: Option<String>, mut take_effect: impl FnMut(&str, &[u8]) -> bool) -> ReadFile {
     let mut profiles = Vec::new();
     let mut entry_errors = Vec::new();
-    let presets = read(name, bytes, group.clone(), group, &mut profiles, &mut entry_errors);
+    let presets = read(name, bytes, group.clone(), group, &mut take_effect, &mut profiles, &mut entry_errors);
     ReadFile { presets, profiles, entry_errors }
 }
 
 /// `look_group`: the group a profile (a Look) read here goes to when it names none; `group` the one a preset does.
-/// They differ inside a zip ([`zip_look_group`]).
+/// They differ inside a zip ([`zip_look_group`]). `take_effect`: see [`read_with_effects`] (asked of a zip's entries).
 fn read(
     name: &str,
     bytes: &[u8],
     group: Option<String>,
     look_group: Option<String>,
+    take_effect: &mut dyn FnMut(&str, &[u8]) -> bool,
     profiles: &mut Vec<crate::look_profiles::LookFile>,
     entry_errors: &mut Vec<(String, String)>,
 ) -> Result<Vec<Imported>, String> {
@@ -647,11 +657,16 @@ fn read(
             let mut out = Vec::new();
             let mut errors = Vec::new();
             let profiles_before = profiles.len();
+            let mut local = false;
             let entries = read_zip(bytes)?;
             // what the archive's entries left of the unpack budget: the Luminar packs inside it
             // (archives themselves) unpack within it, not each with a budget of its own
             let mut budget = MAX_ZIP_TOTAL.saturating_sub(entries.iter().map(|(_, d)| d.len()).sum());
             for (inner, data) in entries {
+                if take_effect(&inner, &data) {
+                    local = true;
+                    continue;
+                }
                 let iext = Path::new(&inner).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
                 if !(PRESET_EXTS.contains(&iext.as_str()) || iext == crate::presets::LCPRESET_EXT) || iext == "zip" {
                     continue;
@@ -666,15 +681,15 @@ fn read(
                     crate::preset_luminar::read_mplumpack_within(&inner, &data, &mut budget)
                 } else {
                     // (zips inside are passed over above: no entry errors come from below)
-                    read(&inner, &data, dir_group, zip_look_group(&inner, &stem), profiles, &mut Vec::new())
+                    read(&inner, &data, dir_group, zip_look_group(&inner, &stem), &mut |_, _| false, profiles, &mut Vec::new())
                 };
                 match read {
                     Ok(v) => out.extend(v),
                     Err(e) => errors.push((inner, e)),
                 }
             }
-            // nothing could be read: the archive fails, with each entry's reason
-            if out.is_empty() && profiles.len() == profiles_before {
+            // nothing could be read (and no mask effect was taken): the archive fails, with each entry's reason
+            if out.is_empty() && profiles.len() == profiles_before && !local {
                 return Err(if errors.is_empty() {
                     "no presets in this archive".into()
                 } else {
