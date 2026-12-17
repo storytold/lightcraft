@@ -94,7 +94,7 @@ pub fn swap(app: &mut LightcraftApp) -> Result<Value, String> {
 /// Show photo `id` on one side of the pair: `side` "select" or "candidate", else the side that is
 /// active (the one the Edit panel and the rating keys act on). A photo already on the other side
 /// swaps the two. The photo becomes the active one, so what is edited is always on screen.
-pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>) -> Result<Value, String> {
+pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_selection: bool) -> Result<Value, String> {
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
@@ -111,7 +111,15 @@ pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>) -> Re
         (true, false, false) => (id, cand),
         (false, false, false) => (sel, id),
     };
-    select_pair(app, a, b, id);
+    if keep_selection {
+        // Survey and the second comparison are drawn from this selection. Add both
+        // sides, ending on the rating target, without replacing the other tiles.
+        let other = if id == a { b } else { a };
+        app.session.execute("library.select", &json!({"ids":[other, id], "mode":"add"})).map_err(|e| e.to_string())?;
+        app.ui.compare = Some((a.0, b.0));
+    } else {
+        select_pair(app, a, b, id);
+    }
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
 

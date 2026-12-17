@@ -201,13 +201,16 @@ fn loupe(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 /// Draw a fitted render specific to this window, without disturbing another
-/// view's zoom, pan, or work in progress for the same photo.
-fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, slot: Slot) -> Option<Rect> {
+/// view's zoom, pan, or work in progress for the same photo. Return the drawn
+/// rectangle and the key we need, even when drawing an older texture.
+fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, slot: Slot) -> (Option<Rect>, Option<u64>) {
     // a render sized for this window
     let ppp = ui.ctx().pixels_per_point();
     let side = super::detail::texture_side(ui.ctx()).clamp(64, 4096);
     let (w, h) = (((area.width() * ppp) as usize).clamp(64, side), ((area.height() * ppp) as usize).clamp(64, side));
-    if let Some(job) = app.session.loupe_job(id, w, h, true).map(|j| app.renderer.job_for(slot, j))
+    let job = app.session.loupe_job(id, w, h, true).map(|j| app.renderer.job_for(slot, j));
+    let requested = job.as_ref().map(|j| j.key);
+    if let Some(job) = job
         && app.renderer.textures.get(&slot).is_none_or(|t| t.key != job.key)
         && !app.renderer.is_pending(slot)
     {
@@ -219,12 +222,13 @@ fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, sl
     // Main can be explicitly zoomed while this automatic Fit view is open. Do not borrow
     // its nearest sampler: use the smooth thumbnail until this window's render is ready.
     let tex = mine(slot).or_else(|| app.renderer.main_for_fit(id, [area.width() * ppp, area.height() * ppp])).or_else(|| app.renderer.thumb(id));
-    tex.map(|t| {
+    let drawn = tex.map(|t| {
         // (the frame's size: a GPU-resident render's `tex` is only a placeholder)
         let [tw, th] = t.size.map(|n| n.max(1));
         let s = (area.width() / tw as f32).min(area.height() / th as f32);
         let r = Rect::from_center_size(area.center(), vec2(tw as f32 * s, th as f32 * s));
         ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         r
-    })
+    });
+    (drawn, requested)
 }

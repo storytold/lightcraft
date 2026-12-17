@@ -221,8 +221,10 @@ The views are `loupe`, `grid`, `compare` and `survey`. Choosing a view or mode o
 unless `show` is false. With no arguments the window toggles. The two windows share the selection,
 filters and sort order. Activate `secondPhoto:<id>` to select a grid photo or make a compared or
 surveyed photo active. The second comparison keeps its left and right photos as you switch between
-them. When the main window is in Compare, activation works like its filmstrip and puts the active
-photo on screen. Tab and Shift+Tab scroll through the second grid without changing the selection.
+them. When the main window is in Compare, activating a tile puts that photo on screen.
+Compare and Survey keep the other photos selected (`compare.set` with `keepSelection: true`).
+Grid replaces the selection with the new pair, like the main filmstrip.
+Tab and Shift+Tab scroll through the second grid without changing the selection.
 
 A mode by itself selects Loupe. In `normal` it follows the active photo. In `live` a hovered or
 focused grid or filmstrip thumbnail takes precedence. In `locked` it holds the current selection's

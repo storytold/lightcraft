@@ -111,7 +111,11 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slo
         let m = ui.input(|i| i.modifiers);
         let result = if app.ui.view == crate::state::ViewMode::Compare {
             // Just as in the main filmstrip, the rating target must stay on screen.
-            if m.command || m.shift { compare::select_with_modifier(app, id, !m.command) } else { app.run("compare.set", json!({"id":id.0})) }
+            if m.command || m.shift {
+                compare::select_with_modifier(app, id, !m.command)
+            } else {
+                app.run("compare.set", json!({"id":id.0, "keepSelection":slot.is_some()}))
+            }
         } else {
             let mode = if m.command {
                 "toggle"
@@ -133,7 +137,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slo
 /// What [`paint_tile`] drew, for [`paint_status`] to say what is missing from it.
 enum Painted {
     Thumbnail { rect: Rect, failure: Option<String> },
-    Render { slot: Slot, area: Rect, drawn: Rect },
+    Render { slot: Slot, area: Rect, drawn: Rect, requested: Option<u64> },
 }
 
 fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog::Photo, cell: Rect, slot: Option<Slot>) -> Painted {
@@ -150,9 +154,10 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
     }
     if let Some(slot) = slot {
         compare::request_thumb(app, id);
-        let drawn = super::fit_photo(app, ui, id, image, slot).unwrap_or(image);
+        let (drawn, requested) = super::fit_photo(app, ui, id, image, slot);
+        let drawn = drawn.unwrap_or(image);
         thumbnails::selection_ring(ui.painter(), &t, drawn, state);
-        Painted::Render { slot, area: image, drawn }
+        Painted::Render { slot, area: image, drawn, requested }
     } else {
         app.renderer.second_grid.insert(id);
         let flags = thumbnails::ThumbFlags { state, onscreen: true, ppp: ui.ctx().pixels_per_point(), aspect: thumbnails::photo_aspect(Some(photo)) };
@@ -171,7 +176,7 @@ fn paint_status(app: &LightcraftApp, ui: &mut egui::Ui, photo: &lightcraft_catal
                 crate::thumb::second_failure(app, ui, photo, rect, error);
             }
         }
-        Painted::Render { slot, area, drawn } => {
+        Painted::Render { slot, area, drawn, requested } => {
             let r = &app.renderer;
             let key = r.textures.get(&slot).filter(|t| t.photo == id).map(|t| t.key);
             let dragging = app.session.interaction.is_some() && app.session.selection.active == Some(id);
@@ -185,7 +190,9 @@ fn paint_status(app: &LightcraftApp, ui: &mut egui::Ui, photo: &lightcraft_catal
                 }
                 detail::rendering_overdue(wait, [key, None, None, None], coming, now)
             });
-            let failed = (!rendering && key.is_none() && (!r.is_pending(slot) || r.retrying(slot))).then(|| r.failure_of(slot, id)).flatten();
+            let failed = requested
+                .filter(|&wanted| !rendering && key != Some(wanted) && (!r.is_pending(slot) || r.retrying(slot)))
+                .and_then(|wanted| r.failure_for_key(slot, id, wanted));
             let over = drawn.intersect(area);
             let over = if over.is_positive() { over } else { area };
             let Slot::SecondTile(i) = slot else { return };

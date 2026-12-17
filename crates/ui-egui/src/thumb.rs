@@ -382,18 +382,24 @@ pub(crate) fn spoken_rating(rating: u8) -> String {
 
 /// What the failure mark says on hover: why the photo has no thumbnail, in plain words, where to
 /// go from there, and the error itself. (The loupe's pill uses the same two headlines.)
-pub(crate) fn failure_text(offline: bool, error: &str) -> String {
+fn failure_text(surface: Surface, offline: bool, error: &str) -> String {
     if online_only(error) {
         // not a failure: the grid doesn't download an online-only original for its thumbnail
         let head = crate::i18n::tr("Online only · no preview kept");
-        let hint = crate::i18n::tr("Open the photo to download it, or build its previews.");
+        let hint = crate::i18n::tr(if surface == Surface::Second {
+            "Open the photo in the main window to download it, or build its previews."
+        } else {
+            "Open the photo to download it, or build its previews."
+        });
         return format!("{head}\n{hint}");
     }
-    let (head, hint) = if offline {
-        (crate::i18n::tr("Original offline · no smart preview"), crate::i18n::tr("Right-click → Locate Missing File… to find it again."))
-    } else {
-        (crate::i18n::tr("This photo can't be opened"), crate::i18n::tr("Right-click → Reload from Disk to try again."))
-    };
+    let head = crate::i18n::tr(if offline { "Original offline · no smart preview" } else { "This photo can't be opened" });
+    let hint = crate::i18n::tr(match (surface, offline) {
+        (Surface::Second, true) => "In the main window’s grid, right-click the photo and choose Locate Missing File… to find it again.",
+        (Surface::Second, false) => "In the main window’s grid, right-click the photo and choose Reload from Disk to try again.",
+        (_, true) => "Right-click → Locate Missing File… to find it again.",
+        (_, false) => "Right-click → Reload from Disk to try again.",
+    });
     format!("{head}\n{hint}\n{error}")
 }
 
@@ -489,7 +495,7 @@ pub(crate) fn online_only(error: &str) -> bool {
     error == lightcraft_engine::media::ONLINE_ONLY
 }
 
-/// The failure mark of a thumbnail in the second window's grid, with the same hover text.
+/// The failure mark of a thumbnail in the second grid, with recovery steps for the main window.
 pub(crate) fn second_failure(app: &LightcraftApp, ui: &mut egui::Ui, photo: &Photo, rect: Rect, error: String) {
     let th = Thumb { surface: Surface::Second, photo, rect, stack: None, marks: false, extras: false, hot: false, failure: None, surround: false };
     let t = Tokens::get(ui.ctx());
@@ -506,7 +512,7 @@ fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, 
     let target = icon.expand(4.0).intersect(th.rect);
     register(ui, th.surface.widget(Mark::Failed, id), target);
     let offline = matches!(&th.photo.source, lightcraft_catalog::Source::File { path } if app.session.media.availability.is_offline(path));
-    let text = failure_text(offline, error);
+    let text = failure_text(th.surface, offline, error);
     let resp = ui.interact(target, egui::Id::unique((th.surface, "thumb-failed", id.0)), Sense::hover()).on_hover_text(&text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.replace('\n', ": ")));
 }
@@ -1030,12 +1036,12 @@ mod tests {
 
     #[test]
     fn a_missing_original_points_at_locate_and_anything_else_at_reload() {
-        let missing = failure_text(true, "No such file");
+        let missing = failure_text(Surface::Grid, true, "No such file");
         assert!(missing.contains("Original offline") && missing.contains("Locate Missing File") && missing.ends_with("No such file"), "{missing}");
-        let broken = failure_text(false, "bad header");
+        let broken = failure_text(Surface::Grid, false, "bad header");
         assert!(broken.contains("can't be opened") && broken.contains("Reload from Disk") && !broken.contains("Locate"), "{broken}");
         // an online-only original isn't broken: the grid just doesn't download it
-        let cloud = failure_text(false, lightcraft_engine::media::ONLINE_ONLY);
+        let cloud = failure_text(Surface::Grid, false, lightcraft_engine::media::ONLINE_ONLY);
         assert!(cloud.contains("Online only") && !cloud.contains("can't be opened") && !cloud.contains("Reload"), "{cloud}");
     }
 }

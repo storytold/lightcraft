@@ -2,6 +2,30 @@ use super::*;
 use lightcraft_catalog::{Catalog, Op, Photo, Source};
 
 #[test]
+fn a_second_window_tile_warns_about_a_failed_edit_over_an_older_texture() {
+    use crate::{headless::Headless, tests_fixtures::SyntheticLibrary};
+    use serde_json::json;
+    let library = SyntheticLibrary::with_photos("second-failed-edit", 2);
+    let mut h = Headless::new(library.app(), [1280.0, 900.0], 1.0);
+    h.app.run("view.secondWindow", json!({"view":"compare"})).unwrap();
+    assert!(h.settle(std::time::Duration::from_secs(30)));
+    let slot = Slot::SecondTile(0);
+    let r = &mut h.app.renderer;
+    // The failed edit requested the current key. An older image stays on screen.
+    let texture = r.textures.get_mut(&slot).unwrap();
+    let (id, current) = (texture.photo, texture.key);
+    texture.key = current.wrapping_add(1);
+    r.failed.insert(slot, (current, "unreadable image".into(), r.catalog_rev, id));
+    let warning = |h: &Headless| h.app.widgets.iter().any(|(name, _)| name == "second:renderFailed:0");
+    h.step();
+    assert!(warning(&h));
+    // Undoing the edit can make the displayed texture current again.
+    h.app.renderer.textures.get_mut(&slot).unwrap().key = current;
+    h.step();
+    assert!(!warning(&h));
+}
+
+#[test]
 fn render_failures_identify_the_file_for_thumbnail_and_view_slots() {
     let source = Source::File { path: "/photos/trip/IMG_0042.nef".into() };
     for slot in [Slot::Thumb(PhotoId(42)), Slot::Main, Slot::Before, Slot::Compare(1), Slot::Region] {

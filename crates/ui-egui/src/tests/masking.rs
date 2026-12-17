@@ -1832,6 +1832,10 @@ fn second_window_grid_and_comparisons_select_without_changing_the_main_view() {
     assert!(h.app.session.selection.contains(ids[1]));
     assert_eq!(h.app.renderer.textures[&Slot::SecondTile(0)].photo, ids[1], "the left photo stays on the left");
     assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2]);
+    let updated = h.request("ui.set", json!({"brushSize": 0.15}), T);
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert!(h.settle(SETTLE));
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2], "an unrelated setting keeps the active photo on the right");
     exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
     h.settle(SETTLE);
     let pair = |h: &Headless| [0, 1].map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo);
@@ -1854,6 +1858,29 @@ fn second_window_grid_and_comparisons_select_without_changing_the_main_view() {
     exec(&mut h, "view.secondWindow", json!({"show":false}));
     h.settle(SETTLE);
     assert!(h.app.renderer.wanted(Slot::Second).is_none());
+}
+
+#[test]
+fn second_window_survey_and_compare_keep_the_selection_when_activating_a_main_compare_photo() {
+    let library = SyntheticLibrary::with_photos("second-compare-selection", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1]],"active":ids[0]}));
+    exec(&mut h, "view.compare", json!({}));
+    crate::panels::compare::select_with_modifier(&mut h.app, ids[2], false).unwrap();
+    let selected = h.app.session.selection.ids.clone();
+    assert_eq!(selected.len(), 3);
+    for (view, pick) in [("survey", ids[1]), ("survey", ids[2]), ("compare", ids[0])] {
+        exec(&mut h, "view.secondWindow", json!({"view":view}));
+        assert!(h.settle(SETTLE));
+        let r = h.request("ui.clickWidget", json!({"id":format!("secondPhoto:{}",pick.0)}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.settle(SETTLE));
+        assert_eq!(h.app.session.selection.ids, selected);
+        assert_eq!(h.app.session.active(), Some(pick));
+        let (a, b) = h.app.ui.compare.unwrap();
+        assert!([a, b].contains(&pick.0), "the rating target must stay visible");
+    }
 }
 
 #[test]

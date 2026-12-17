@@ -1515,6 +1515,12 @@ impl Renderer {
         self.failed.get(&slot).filter(|f| f.3 == photo).map(|f| f.1.as_str())
     }
 
+    /// A failed edit can leave a usable texture from another edit of the same photo.
+    /// Only the failure of the requested render belongs over that texture.
+    pub(crate) fn failure_for_key(&self, slot: Slot, photo: PhotoId, key: u64) -> Option<&str> {
+        self.failed.get(&slot).filter(|f| f.3 == photo && f.0 == key).map(|f| f.1.as_str())
+    }
+
     /// Whether `slot`'s pending render asks again for the key that last failed (a library change
     /// to its photo retries it): what is on screen stays what the failure left until it answers.
     pub fn retrying(&self, slot: Slot) -> bool {
