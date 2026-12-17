@@ -88,6 +88,7 @@ fn each_result_reaches_its_photos_virtual_copies_and_no_others() {
             checked: String::new(),
             lookup: String::new(),
             complete_only: false,
+            automatic: false,
         };
         (m, Ok(crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() }))
     });
@@ -177,6 +178,7 @@ fn photos_get_their_profile_when_the_database_arrives() {
         checked: "stale".into(),
         lookup: String::new(),
         complete_only: false,
+        automatic: false,
     };
     let ok = crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() };
     assert!(crate::cmd::lens_refresh::apply(&mut s, vec![(stale, Ok(ok))]).unwrap().is_empty());
@@ -267,6 +269,7 @@ fn a_preview_only_result_is_not_remembered_as_a_lookup() {
         checked: "1:new".into(),
         lookup: String::new(),
         complete_only: false,
+        automatic: false,
     };
     let preview = crate::media::ProbeInfo { preview_only: Some("a raw variant we can't decode yet".into()), ..Default::default() };
     crate::cmd::lens_refresh::apply(&mut s, vec![(miss(1), Ok(preview.clone())), (miss(2), Ok(preview))]).unwrap();
@@ -669,11 +672,11 @@ fn relinking_to_the_same_content_keeps_the_miss_stamp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// One sweep searches the database once per (camera, lens) pair, whether the database knows the lens or not: a
-/// library of many raws and virtual copies sharing a few pairs costs a few searches, not one per photo (#3999). The
+/// One sweep searches the database once per (camera, lens maker, lens) triple, whether the database knows the lens or not: a
+/// library of many raws and virtual copies sharing a few triples costs a few searches, not one per photo (#3999). The
 /// photos listed are the ones each photo's own search would list.
 #[test]
-fn a_sweep_searches_each_camera_and_lens_pair_once() {
+fn a_sweep_searches_each_camera_and_lens_triple_once() {
     let mut s = Session::new();
     // 40 raws: two known pairs (one on another body), one unknown lens, and each raw with a virtual copy
     let lenses = ["50mm F1.8", "50mm F1.8", "300mm F4", "50mm F1.8"];
@@ -689,9 +692,10 @@ fn a_sweep_searches_each_camera_and_lens_pair_once() {
     }
     let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
     let mut searches: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
-    let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, &crate::lens_profiles::stamp(&db), |camera, lens| {
+    let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, &crate::lens_profiles::stamp(&db), |camera, lens_make, lens| {
         *searches.entry((camera.to_string(), lens.to_string())).or_default() += 1;
-        crate::cmd::lens_refresh::coverage(&db, camera, lens)
+        assert_eq!(lens_make, "", "these photos name no lens maker");
+        crate::cmd::lens_refresh::coverage(&db, camera, lens_make, lens)
     });
     assert_eq!(searches.len(), 3, "three distinct pairs: {searches:?}");
     assert!(searches.values().all(|&n| n == 1), "each searched once, the unknown lens too: {searches:?}");
@@ -703,7 +707,7 @@ fn a_sweep_searches_each_camera_and_lens_pair_once() {
     assert_eq!(listed, crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false), "missing lists the same photos");
     // the next sweep (a database loaded or replaced meanwhile) searches again
     let mut again = 0;
-    crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, "stamp", |_, _| {
+    crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, "stamp", |_, _, _| {
         again += 1;
         crate::cmd::lens_refresh::Coverage::Unknown
     });
@@ -722,10 +726,11 @@ fn virtual_copies_share_their_originals_search() {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
     let mut searched = Vec::new();
-    let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, Some(&[PhotoId(2), PhotoId(3), PhotoId(4)]), false, "stamp", |camera, lens| {
-        searched.push((camera.to_string(), lens.to_string()));
-        crate::cmd::lens_refresh::Coverage::Known
-    });
+    let listed =
+        crate::cmd::lens_refresh::missing_with(&s.catalog, Some(&[PhotoId(2), PhotoId(3), PhotoId(4)]), false, "stamp", |camera, _, lens| {
+            searched.push((camera.to_string(), lens.to_string()));
+            crate::cmd::lens_refresh::Coverage::Known
+        });
     assert_eq!(searched, [("Testcam TC-1".to_string(), "50mm F1.8".to_string())]);
     assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the original, listed once");
 }
@@ -1102,4 +1107,30 @@ fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing(
     let fresh = crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false);
     crate::cmd::lens_refresh::apply(&mut s, nothing(fresh[0].clone())).unwrap();
     assert!(!s.catalog.photo(PhotoId(1)).unwrap().lens_checked.is_empty(), "a read of the current file is remembered");
+}
+
+/// Two profiles share a lens name; the lens maker the file names picks between them. A partial profile is
+/// judged against the one of its own maker, not the other.
+#[test]
+fn the_sweep_judges_a_partial_profile_against_its_lens_makers_profile() {
+    use crate::cmd::lens_refresh::missing;
+    let db = lightcraft_lensdb::LensDb::parse(
+        r#"<lensdatabase>
+  <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1</cropfactor></camera>
+  <lens><maker>Alpha</maker><model>50mm f/1.8</model><mount>T</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>
+  <lens><maker>Beta</maker><model>50mm f/1.8</model><mount>T</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="50" k1="-0.01" />
+    <vignetting model="pa" focal="50" aperture="1.8" k1="-0.5" k2="0" k3="0"/></calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let mut s = Session::new();
+    for (id, make) in [(1, "Alpha"), (2, "Beta")] {
+        let mut p = with_lens(raw(id, "50mm F1.8", true), Some(lens(-0.01)), false);
+        p.meta.lens_make = make.into();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [2], "only the maker whose profile has shading is retried");
+    assert!(listed[0].automatic);
 }

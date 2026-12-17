@@ -184,11 +184,12 @@ fn spec_of(lens: &str) -> Option<[f64; 4]> {
 /// specification, also the camera's built-in lens [`lookup`] takes ([`LensDb::find_built_in_lens`]), a profile named
 /// by focal length included. `None` without a database or a match.
 pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
-    display_name(profile_for(db, camera, lens)?)
+    display_name(profile_for(db, camera, "", lens)?)
 }
 
-/// The candidate for a catalog lookup. Only probing the file can confirm the fit for a particular shot.
-pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens: &str) -> Option<&'a lightcraft_lensdb::Profile> {
+/// The candidate for a catalog lookup, by the lens maker too (empty: any). Only probing the file can confirm the fit
+/// for a particular shot.
+pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens_make: &str, lens: &str) -> Option<&'a lightcraft_lensdb::Profile> {
     let cam = camera_named(db, camera);
     let lens = lens.trim();
     let p = match (lens, spec_of(lens)) {
@@ -197,9 +198,11 @@ pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens: &str) -> Optio
         // built-in lens), not another maker's lens of that specification on another mount, which scores high by name
         (_, Some(spec)) if cam.is_some_and(|c| c.mount.starts_with(char::is_lowercase)) => {
             let name = lightcraft_lensdb::spec_name(spec);
-            db.find_lens_named(None, &name, cam).or_else(|| db.find_built_in_lens(&name, cam?)).or_else(|| db.find_lens(None, lens, cam))?
+            db.find_lens_named(Some(lens_make), &name, cam)
+                .or_else(|| db.find_built_in_lens(&name, cam?))
+                .or_else(|| db.find_lens(Some(lens_make), lens, cam))?
         }
-        (_, spec) => db.find_lens(None, lens, cam).or_else(|| db.find_built_in_lens(&lightcraft_lensdb::spec_name(spec?), cam?))?,
+        (_, spec) => db.find_lens(Some(lens_make), lens, cam).or_else(|| db.find_built_in_lens(&lightcraft_lensdb::spec_name(spec?), cam?))?,
     };
     Some(p)
 }

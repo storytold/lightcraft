@@ -31,6 +31,10 @@ pub struct Missing {
     pub lookup: String,
     /// A routine retry for a partial automatic profile can fill a gap but must never remove an existing correction.
     pub complete_only: bool,
+    /// Listed by a library-wide sweep nobody asked for by photo (`ids` `None`). While the library's format upgrade is
+    /// deferred, [`apply`] leaves such a photo alone when its lens data needs that upgrade to be saved, so the sweep
+    /// never makes a save write the upgrade (or fail trying); it is listed again once the library is upgraded.
+    pub automatic: bool,
 }
 
 /// Each photo's virtual copies, gathered in one pass over the catalog.
@@ -46,7 +50,7 @@ fn copies_of(cat: &Catalog) -> std::collections::HashMap<PhotoId, Vec<PhotoId>> 
 
 /// What a lookup of the file behind `p` keys on, across the photo and its virtual copies (`copies`, from
 /// [`copies_of`]; they share the file, and a reload of either clears the stamps): the file's content and size, the
-/// camera, lens and focal length, and the current database profile. A change to any of them makes a lookup
+/// camera, lens maker, lens and focal length, and the current database profile. A change to any of them makes a lookup
 /// that read the file before it stale.
 fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<PhotoId, Vec<PhotoId>>) -> String {
     let mut family: Vec<&Photo> =
@@ -57,11 +61,12 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<Photo
         .map(|p| {
             let m = &p.meta;
             format!(
-                "{}|{:?}|{}|{}|{}|{:?}|{:?}",
+                "{}|{:?}|{}|{}|{}|{}|{:?}|{:?}",
                 p.id.0,
                 p.content_hash,
                 p.file_size,
                 m.camera,
+                m.lens_make,
                 m.lens,
                 m.focal_mm,
                 p.embedded_lens.as_ref().map(|_| crate::media::lens_key(p))
@@ -83,8 +88,8 @@ pub(crate) enum Coverage {
     WarpAndVignette,
 }
 
-pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens: &str) -> Coverage {
-    match crate::lens_profiles::profile_for(db, camera, lens) {
+pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens_make: &str, lens: &str) -> Coverage {
+    match crate::lens_profiles::profile_for(db, camera, lens_make, lens) {
         Some(p) if !p.vignetting.is_empty() && ((p.rectilinear && !p.distortion.is_empty()) || !p.tca.is_empty()) => Coverage::WarpAndVignette,
         Some(_) => Coverage::Known,
         // A compact with several possible lenses needs its file's lens specification to pick one.
@@ -108,25 +113,25 @@ pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens: &str)
 /// fit is remembered just like a miss. File corrections and manually chosen profiles never enter this retry.
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
-    missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens| coverage(db, camera, lens))
+    missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens_make, lens| coverage(db, camera, lens_make, lens))
 }
 
-/// [`missing`], with `checked` the database's stamp ([`crate::lens_profiles::stamp`]) and `known(camera, lens)` saying
+/// [`missing`], with `checked` the database's stamp ([`crate::lens_profiles::stamp`]) and `known(camera, lens_make, lens)` saying
 /// whether the database knows a lens by name, or for an empty `lens` the camera's built-in lens. `known` is asked once
-/// per distinct (camera, lens) pair in a call, hit or miss, and its answer reused for every photo with that pair,
-/// virtual copies included: each search scores every lens in the database, and a large library shares a handful of
-/// pairs (#3999). The answers live only for this call, so the next call (a database loaded or replaced meanwhile) asks
+/// per distinct (camera, lens maker, lens) triple in a call, hit or miss, and its answer reused for every photo with that
+/// triple, virtual copies included: each search scores every lens in the database, and a large library shares a handful
+/// of triples (#3999). The answers live only for this call, so the next call (a database loaded or replaced meanwhile) asks
 /// again.
 pub(crate) fn missing_with(
     cat: &Catalog,
     ids: Option<&[PhotoId]>,
     again: bool,
     checked: &str,
-    mut known: impl FnMut(&str, &str) -> Coverage,
+    mut known: impl FnMut(&str, &str, &str) -> Coverage,
 ) -> Vec<Missing> {
     // a photo and its virtual copies list the photo once, in library order
     let mut seen = std::collections::HashSet::new();
-    let mut pairs: std::collections::HashMap<(&str, &str), Coverage> = std::collections::HashMap::new();
+    let mut triples: std::collections::HashMap<(&str, &str, &str), Coverage> = std::collections::HashMap::new();
     let sweep = ids.is_none() && !again;
     let copies = copies_of(cat);
     cat.photos()
@@ -135,11 +140,11 @@ pub(crate) fn missing_with(
         .filter(|p| p.develops_raw())
         .filter(|p| seen.insert(p.id))
         .filter(|&p| {
-            let (camera, lens) = (p.meta.camera.as_str(), p.meta.lens.trim());
+            let (camera, lens_make, lens) = (p.meta.camera.as_str(), p.meta.lens_make.trim(), p.meta.lens.trim());
             if sweep && p.lens_checked == checked {
                 return false;
             }
-            let mut candidate = || *pairs.entry((camera, lens)).or_insert_with(|| known(camera, lens));
+            let mut candidate = || *triples.entry((camera, lens_make, lens)).or_insert_with(|| known(camera, lens_make, lens));
             match &p.embedded_lens {
                 None => (lens.is_empty() && again) || candidate() != Coverage::Unknown,
                 Some(l) if again => l.source == LensSource::Database,
@@ -153,6 +158,7 @@ pub(crate) fn missing_with(
                 checked: checked.to_string(),
                 lookup: lookup_key(cat, p, &copies),
                 complete_only: sweep && p.embedded_lens.is_some(),
+                automatic: ids.is_none(),
             })
         })
         .collect()
@@ -168,7 +174,9 @@ pub fn probe(probe: &FileProbe, list: Vec<Missing>) -> Vec<(Missing, std::result
 /// that is journaled but isn't an undo step: a profile found (or a different one from a replaced database), a
 /// database profile the database no longer gives removed, and the lens's name where the catalog had none. A file read
 /// whole that gave no profile or could not complete a partial one stamps its photos with the database it was read against ([`Missing::checked`]); a
-/// result that couldn't be read stamps nothing (it is tried again next time). Returns the photos that gained or
+/// result that couldn't be read stamps nothing (it is tried again next time). An [`Missing::automatic`] result whose
+/// lens data the library's journal can't hold before its deferred format upgrade is skipped whole (no lens data, name
+/// or stamp). Returns the photos that gained or
 /// changed a profile.
 pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeInfo, String>)>) -> Result<Vec<PhotoId>> {
     let mut ops = Vec::new();
@@ -207,6 +215,9 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
             let from_database = p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
             if !incomplete && (info.embedded_lens.is_some() || from_database) {
                 let mine = crate::cmd::convert::lens_ops(id, p, &info);
+                if item.automatic && s.library.as_ref().is_some_and(|lib| lib.journal().needs_snapshot_for(&mine)) {
+                    continue;
+                }
                 if !mine.is_empty() {
                     ops.extend(mine);
                     changed.push(id);

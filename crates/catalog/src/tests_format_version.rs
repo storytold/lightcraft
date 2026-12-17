@@ -571,10 +571,11 @@ fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
     }
 }
 
-/// Both automatic and hand-picked profiles used five gain coefficients before v20. If the upgrade
-/// is deferred, an older reader must reject measured attenuation in the journal rather than read it as gain.
+/// Both automatic and hand-picked profiles used five gain coefficients before v20. A library whose upgrade
+/// is deferred must not journal measured attenuation, which an older reader would refuse the whole library for;
+/// it is journaled once a snapshot has upgraded the library.
 #[test]
-fn vignette_gain_and_deferred_attenuation_replay() {
+fn vignette_gain_loads_and_attenuation_waits_for_the_upgrade() {
     use lightcraft_develop::LensSource;
     use serde_json::json;
     for (version, source) in [(16_u32, LensSource::Database), (17, LensSource::Chosen), (18, LensSource::Chosen), (19, LensSource::Chosen)] {
@@ -597,19 +598,39 @@ fn vignette_gain_and_deferred_attenuation_replay() {
         assert_eq!(serde_json::to_value(loaded).unwrap()["vignette"]["k"], gain);
 
         lens["vignette"]["k"] = json!({"attenuation":[-0.8, -0.3, 0.05]});
-        let change = Op::SetEmbeddedLens { id, lens: Some(serde_json::from_value(lens).unwrap()) };
+        let boxed: Box<lightcraft_develop::EmbeddedLens> = serde_json::from_value(lens).unwrap();
+        let change = Op::SetEmbeddedLens { id, lens: Some(boxed.clone()) };
+        let batch = Op::Batch { ops: vec![change.clone()] };
+        let mut added = (**catalog.photo(id).unwrap()).clone();
+        added.embedded_lens = Some(boxed);
+        let add = Op::AddPhoto { photo: Box::new(added) };
+        for op in [&change, &batch, &add] {
+            assert!(journal.needs_snapshot_for(std::slice::from_ref(op)), "v{version}: attenuation needs the upgrade first");
+            assert!(journal.append(std::slice::from_ref(op)).is_err());
+            assert!(files.get(LOG).is_none_or(|log| log.is_empty()), "v{version}: nothing reached the log");
+        }
+        let rating = Op::SetRating { id, rating: 4 };
+        assert!(!journal.needs_snapshot_for(std::slice::from_ref(&rating)));
+        journal.append(std::slice::from_ref(&rating)).unwrap();
+        drop(journal);
+
+        // the plain store upgrades the library; then the attenuation is journaled and replays
+        let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
+        assert_eq!(snapshot_version(&files), u64::from(VERSION));
+        assert!(!journal.needs_snapshot_for(std::slice::from_ref(&change)));
         journal.append(std::slice::from_ref(&change)).unwrap();
         drop(journal);
         let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
-        assert_eq!(journal::decode_record(log.trim_end()), Some((3, change)));
-        let record: serde_json::Value = serde_json::from_str(&log).unwrap();
+        let last = log.lines().last().unwrap();
+        assert_eq!(journal::decode_record(last), Some((4, change)));
+        let record: serde_json::Value = serde_json::from_str(last).unwrap();
         let k = &record["op"]["lens"]["vignette"]["k"];
         assert_eq!(k, &json!({"attenuation":[-0.8, -0.3, 0.05]}));
         assert!(serde_json::from_value::<[f64; 5]>(k.clone()).is_err(), "older readers must reject the new coefficient shape");
 
         let (_, replayed, report) = Journal::open(Box::new(files.clone())).unwrap();
-        assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
-        assert_eq!(snapshot_version(&files), u64::from(VERSION));
+        assert_eq!((report.upgraded_from, report.replayed), (None, 1));
         let restored = replayed.photo(id).unwrap().embedded_lens.as_deref().unwrap();
         assert_eq!(restored.source, source);
         assert_eq!(restored.vignette.unwrap().gain_at_radius_squared(1.0), lightcraft_develop::EmbeddedVignette::MIN_ATTENUATION.recip());

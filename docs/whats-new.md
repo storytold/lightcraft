@@ -31,7 +31,8 @@
   distortion or only shading and the database offers both, it also checks for the missing correction (part of #329).
 - Catalog format 20 stores strong lens shading as attenuation. Older versions can no longer open a library after
   it has been upgraded to format 20. If LightCraft cannot make the backup, it defers the upgrade and older
-  versions can still open the unchanged library.
+  versions can still open the unchanged library. While the upgrade is deferred, strong shading found automatically
+  waits for it, so the library stays readable by the previous version as far as lens shading goes.
 
 ### Highlights adapts to each photo's tonal range (process 18)
 - Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
