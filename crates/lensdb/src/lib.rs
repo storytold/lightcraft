@@ -52,7 +52,7 @@ fn warp_error_limit(removed: f64) -> f64 {
     if !removed.is_finite() {
         return MAX_WARP_ERROR;
     }
-    (WARP_ERROR_SHARE * removed).min(MAX_STRONG_WARP_ERROR).max(MAX_WARP_ERROR)
+    (WARP_ERROR_SHARE * removed).clamp(MAX_WARP_ERROR, MAX_STRONG_WARP_ERROR)
 }
 
 #[derive(Debug, Clone, PartialEq)]
