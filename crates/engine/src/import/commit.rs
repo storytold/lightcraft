@@ -522,6 +522,13 @@ fn restore_duplicate(
                 }
             } else {
                 ops.push(crate::cmd::missing::relink_op(photo.id, path));
+                if photo.imported_raw_hash().is_some() {
+                    // The replacement is byte-identical to this family's recorded DNG.
+                    let siblings = s.catalog.photos().filter(|p| {
+                        p.copy_of == Some(photo.id) && p.content_hash == photo.content_hash && crate::cmd::convert::shares_reload_source(p, photo)
+                    });
+                    ops.extend(siblings.map(|p| crate::cmd::missing::relink_op(p.id, path)));
+                }
             }
         }
     }
@@ -556,6 +563,21 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
     });
     let mut hashes =
         super::scan::library_hashes(s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)), converted);
+    // A same-source virtual copy also has the DNG hash. Match the deleted master,
+    // just as preparation did when it found the incoming raw's alias.
+    if opts.on_deleted == OnDeleted::Restore {
+        for (hash, owner) in &mut hashes {
+            if let Some(copy) = s.catalog.photo(*owner)
+                && let Some(master) = copy.copy_of.and_then(|id| s.catalog.photo(id))
+                && master.deleted
+                && master.imported_raw_hash().is_some()
+                && master.content_hash.as_ref() == Some(hash)
+                && crate::cmd::convert::shares_reload_source(copy, master)
+            {
+                *owner = master.id;
+            }
+        }
+    }
     for item in items {
         if let PreparedItem::Promote(id, fresh) = item
             && let Some(hash) = promotion_hash(s, *id, fresh.as_deref())
