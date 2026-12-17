@@ -9,7 +9,11 @@
 //! The moves themselves are [`super::rules_move`]'s; this module draws and reads the editor's side of
 //! them.
 
-use egui::{Color32, CursorIcon, Id, Key, Modifiers, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use craft::behavior::{Metrics, MoveMods, NavMove, PressPhase, Sense as GripSense};
+use craft::ui::contract::{Common, Component, Cx, Focus as _, Input, NoValue, Outcome, Pointer as _, Props as _, Role, Show as _};
+use craft::ui::runtime::focus::{self, ActivateKeys, FocusRequest, FocusTarget, KeepKeys, KeyUse};
+use craft::ui::style::{ComponentStyle, StyleCx};
+use egui::{Color32, CursorIcon, Id, Key, Rect, Response, RichText, Stroke, StrokeKind, Ui, pos2, vec2};
 use lightcraft_catalog::rules::{Kind, album_rule_id, bool_label, bool_value, choice_label, field_kind, field_label, ops_for};
 use lightcraft_catalog::{Match, Rule, RuleSet};
 use serde_json::Value;
@@ -143,8 +147,6 @@ struct State {
     drag: Option<Drag>,
     /// An arrow key pressed on the grip of this row.
     key_move: Option<(Vec<usize>, Dir)>,
-    /// The grip to bring into view (it took the focus after a move).
-    refocus: Option<Id>,
     /// The smart album dialog ([`crate::state::Dialog::SmartRules`]'s `instance`) the state above belongs to.
     instance: Option<u64>,
 }
@@ -163,13 +165,31 @@ pub(crate) fn grip_id(salt: &str) -> Id {
     Id::unique(("ruleGrip", salt))
 }
 
-/// Says which dialog the editor about to be drawn is in (its `instance`): a drag that began in another one, and
-/// the grip a move there left to be brought into view, are given up, however alike the rules of the two are.
+/// A move's one-shot focus request, kept on the app so it survives an SDK sizing pass or replay.
+#[derive(Default)]
+pub(crate) struct Refocus {
+    instance: Option<u64>,
+    grip: Option<Id>,
+}
+
+impl Refocus {
+    pub(crate) fn bind(&mut self, instance: u64) {
+        if self.instance != Some(instance) {
+            self.instance = Some(instance);
+            self.grip = None;
+        }
+    }
+}
+
+fn real(ui: &Ui) -> bool {
+    !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) && ui.is_enabled() && ui.is_visible()
+}
+
+/// Says which dialog the editor is in: a drag that began in another one is given up.
 pub fn bind(ctx: &egui::Context, instance: u64) {
     with_state(ctx, |s| {
         if s.instance != Some(instance) {
             s.drag = None;
-            s.refocus = None;
             s.instance = Some(instance);
         }
     });
@@ -233,47 +253,113 @@ pub(crate) fn spoken(row: &Row) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, ComponentStyle)]
+struct GripStyle {
+    #[style(metrics)]
+    metrics: Metrics,
+}
+
+#[derive(Component)]
+struct GripStop {
+    #[common]
+    common: Common,
+    direction: Option<Dir>,
+}
+
+struct GripOutput {
+    response: Response,
+    direction: Option<Dir>,
+    cancelled: bool,
+}
+
+impl Outcome for GripOutput {
+    type Value = NoValue;
+
+    fn response(&self) -> &Response {
+        &self.response
+    }
+}
+
+impl Component for GripStop {
+    const ROLE: Role = Role::BUTTON;
+    const SHOWS_LABEL: bool = false;
+    const PARTS: bool = false;
+    const OVERLAYS: bool = false;
+    const KEYS: KeyUse = KeyUse::of(Input::Pointer).with_moves().with_keep(KeepKeys::BlockArrows).with_activate(ActivateKeys::Neither);
+    type Style = GripStyle;
+    type Output = GripOutput;
+
+    fn style(_: &StyleCx<'_>, _: GripStopStyleKey) -> GripStyle {
+        GripStyle { metrics: Metrics::new() }
+    }
+
+    fn sense(&self) -> GripSense {
+        GripSense::CLICK | GripSense::DRAG | GripSense::FOCUS
+    }
+
+    fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        while let Some((movement, mods)) = cx.intents().take_move() {
+            if mods == MoveMods::PLAIN {
+                self.direction = match movement {
+                    NavMove::Up => Some(Dir::Up),
+                    NavMove::Down => Some(Dir::Down),
+                    NavMove::Back => Some(Dir::Out),
+                    NavMove::Forward => Some(Dir::In),
+                    _ => continue,
+                };
+                break;
+            }
+        }
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> GripOutput {
+        GripOutput { response: cx.response.clone(), direction: self.direction, cancelled: matches!(cx.press().phase, PressPhase::Cancel { .. }) }
+    }
+}
+
 /// The grip at the start of a row: drag it, or Tab to it and use the arrow keys. While its row is
 /// dragged the rest of the row fades (call it first in the row).
-pub fn grip(ui: &mut Ui, row: &Row) {
+pub(super) fn grip(ui: &mut Ui, row: &Row, refocus: &mut Refocus) {
     let ctx = ui.ctx().clone();
     let t = Tokens::get(&ctx);
-    let (rect, _) = ui.allocate_exact_size(vec2(GRIP_W, ui.spacing().interact_size.y), Sense::hover());
+    let (_, rect) = ui.allocate_space(vec2(GRIP_W, ui.spacing().interact_size.y));
     let id = grip_id(row.salt);
-    let resp = ui.interact(rect, id, Sense::click_and_drag());
-    register(ui, format!("ruleGrip:{}", row.salt), rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, spoken(row)));
-    let (dragging_this, dragging) = with_state(&ctx, |s| (s.drag.as_ref().is_some_and(|d| d.from == row.path), s.drag.is_some()));
-    if resp.drag_started_by(egui::PointerButton::Primary) {
+    let real = real(ui);
+    let other_focus = ctx.memory(|m| m.focused()).is_some_and(|f| f != id);
+    let mut stop = GripStop { common: Common::new(), direction: None }.id(id).label(spoken(row));
+    let restore = real && refocus.grip == Some(id);
+    if restore {
+        stop = stop.request_focus(FocusRequest::Take);
+    }
+    let GripOutput { response: resp, direction, cancelled } = stop.show_at(ui, rect);
+    if real {
+        register(ui, format!("ruleGrip:{}", row.salt), rect);
+    }
+    if restore && resp.has_focus() {
+        refocus.grip = None;
+        resp.scroll_to_me(None);
+    }
+    let (dragging_this, dragging) = with_state(&ctx, |s| {
+        let owns_drag = s.drag.as_ref().is_some_and(|d| d.from == row.path);
+        if real && cancelled && owns_drag {
+            s.drag = None;
+        }
+        (owns_drag && s.drag.is_some(), s.drag.is_some())
+    });
+    if real && resp.drag_started_by(egui::PointerButton::Primary) {
         let label = (row.label)();
-        // only a widget that has the focus before the grip takes it can hand back a rounded number
-        let other_focus = ctx.memory(|m| m.focused()).is_some_and(|f| f != id);
+        // Only a widget that had focus before the grip can hand back a rounded number.
         with_state(&ctx, |s| s.drag = Some(Drag { from: row.path.to_vec(), label, base: None, settled: !other_focus }));
         // the dragged row's grip takes the focus, so after the drop it follows the row (a focus left
         // on another row's grip or field would stay at its old place, on whichever row lands there)
-        resp.request_focus();
-    }
-    if with_state(&ctx, |s| s.refocus.take_if(|f| *f == id)).is_some() {
-        resp.scroll_to_me(None);
+        focus::request(&ctx, FocusTarget::Id(id));
     }
     let focused = resp.has_focus();
-    if focused && !dragging {
-        // the arrow keys are this widget's: not the focus moving to the next one
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false })
-        });
-        let pressed = ui.input_mut(|i| {
-            [(Key::ArrowUp, Dir::Up), (Key::ArrowDown, Dir::Down), (Key::ArrowLeft, Dir::Out), (Key::ArrowRight, Dir::In)]
-                .into_iter()
-                .find(|(key, _)| i.consume_key(Modifiers::NONE, *key))
-                .map(|(_, dir)| dir)
-        });
-        if let Some(dir) = pressed {
-            // egui picked a neighbor to focus from this same key (the first one after the focus moved
-            // here, or a repeat in the frame after a move, before the lock above applies): cancel that
-            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
-            with_state(&ctx, |s| s.key_move = Some((row.path.to_vec(), dir)));
-        }
+    if real
+        && !dragging
+        && let Some(dir) = direction
+    {
+        with_state(&ctx, |s| s.key_move = Some((row.path.to_vec(), dir)));
     }
     let color = if dragging_this {
         t.accent
@@ -297,17 +383,21 @@ pub fn grip(ui: &mut Ui, row: &Row) {
 
 /// The end of the editor's frame (its top list, `salt`, being `rs`): does what the grips asked for.
 /// A key press moves its row; a drag shows where it would land and moves it on release.
-pub fn finish(ui: &mut Ui, rs: &mut RuleSet, salt: &str) {
+pub(super) fn finish(ui: &mut Ui, rs: &mut RuleSet, salt: &str, refocus: &mut Refocus) {
+    if !real(ui) {
+        return;
+    }
     let ctx = ui.ctx().clone();
     let (rows, key_move, drag) = with_state(&ctx, |s| (std::mem::take(&mut s.rows), s.key_move.take(), s.drag.clone()));
     if let Some((from, dir)) = key_move {
         if let Some(dest) = key_dest(rs, &from, dir)
             && let Some(at) = move_node(rs, &from, &dest)
         {
-            // the row's grip is where the focus follows it; it is drawn at its new place next frame
-            let id = grip_id(&row_salt(salt, &at));
-            ctx.memory_mut(|m| m.request_focus(id));
-            with_state(&ctx, |s| s.refocus = Some(id));
+            // If the destination stop is already registered, the next pass routes a held arrow there immediately.
+            // A new stop (moving into or out of a group) still needs the one-shot request when it is drawn.
+            let target = grip_id(&row_salt(salt, &at));
+            focus::request(&ctx, FocusTarget::Id(target));
+            refocus.grip = Some(target);
             ctx.request_repaint();
         }
         return;
@@ -362,9 +452,7 @@ pub fn finish(ui: &mut Ui, rs: &mut RuleSet, salt: &str) {
             && ctx.memory(|m| m.has_focus(grip_id(&row_salt(salt, &drag.from))))
         {
             // the grip that had the focus is drawn at the row's new place next frame: the focus follows it
-            let id = grip_id(&row_salt(salt, &at));
-            ctx.memory_mut(|m| m.request_focus(id));
-            with_state(&ctx, |s| s.refocus = Some(id));
+            refocus.grip = Some(grip_id(&row_salt(salt, &at)));
             ctx.request_repaint();
         }
         end(&ctx);
@@ -447,14 +535,14 @@ mod tests {
     /// dialog drawn next doesn't scroll to it, while the same one still does.
     #[test]
     fn a_pending_refocus_is_given_up_for_another_dialog() {
-        let ctx = egui::Context::default();
+        let mut refocus = Refocus::default();
         let grip = grip_id("rules-1");
-        bind(&ctx, 1);
-        with_state(&ctx, |s| s.refocus = Some(grip));
-        bind(&ctx, 1);
-        assert_eq!(with_state(&ctx, |s| s.refocus), Some(grip), "the same dialog keeps it");
-        bind(&ctx, 2);
-        assert_eq!(with_state(&ctx, |s| s.refocus), None, "another dialog doesn't");
+        refocus.bind(1);
+        refocus.grip = Some(grip);
+        refocus.bind(1);
+        assert_eq!(refocus.grip, Some(grip), "the same dialog keeps it");
+        refocus.bind(2);
+        assert_eq!(refocus.grip, None, "another dialog doesn't");
     }
 
     fn row(path: &[usize], top: f32, bottom: f32, group: bool) -> RowRec {

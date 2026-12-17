@@ -121,7 +121,9 @@ pub fn normalize_iso(s: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GroupBy {
-    /// Day headers, or months/years when the thumbnails are small (decided by the UI).
+    /// Day headers, or months/years when the thumbnails are small (decided by the UI). Where it
+    /// shows days, neighbouring days of one or two photos in the same month fold into one header
+    /// (see [`date_runs_of`]); busy days keep their own.
     #[default]
     Auto,
     None,
@@ -154,14 +156,20 @@ impl GroupBy {
 /// A run of consecutive photos with the same date (one header in the grid).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DateRun {
-    /// `2026-09-30` / `2026-09` / `2026`, or empty for photos without a usable date.
+    /// `2026-09-30` / `2026-09` / `2026`, or empty for photos without a usable date. A fold of
+    /// sparse days ([`GroupBy::Auto`]) is the month (`2026-09`) when it covers all of it, else
+    /// the ISO 8601 interval of its first and last day (`2026-09-01/2026-09-18`).
     pub key: String,
-    /// "Wednesday, 30 September 2026" / "September 2026" / "2026" / "Unknown Date".
+    /// "Wednesday, 30 September 2026" / "September 2026" / "2026" / "Unknown Date" / for an
+    /// interval "September 2026, 1–18".
     pub label: String,
     /// Index of the first photo in the list.
     pub start: usize,
     pub count: usize,
 }
+
+/// Days with at most this many photos fold into their neighbours under [`GroupBy::Auto`].
+const SPARSE_DAY_MAX: usize = 2;
 
 /// A capture time for display: `2022-03-30T22:11:11` → "March 30, 2022 at 10:11:11 PM" (the
 /// date alone when there is no time; the input unchanged when it doesn't parse).
@@ -190,6 +198,14 @@ pub fn group_label(key: &str) -> String {
     // `get` rather than `[..]`: a non-ASCII key must not split a character
     let year = key.get(..4).unwrap_or(key);
     match key.len() {
+        // `2026-09-01/2026-09-18`: the days of a fold that is part of a month
+        21 => {
+            let day = |r: std::ops::Range<usize>| key.get(r).and_then(|d| d.parse::<u32>().ok());
+            match (key.get(10..11), month(key), day(8..10), day(19..21)) {
+                (Some("/"), Some(m), Some(a), Some(b)) => format!("{m} {year}, {a}–{b}"),
+                _ => key.to_string(),
+            }
+        }
         10 => match (weekday(key), month(key), key.get(8..10).and_then(|d| d.parse::<u32>().ok())) {
             (Some(w), Some(m), Some(d)) => format!("{w}, {d} {m} {year}"),
             _ => key.to_string(),
@@ -203,13 +219,13 @@ pub fn group_label(key: &str) -> String {
 impl Catalog {
     /// Split `ids` (the grid order) into runs of the same day / month / year for `key`'s date.
     /// Members of a stack share the group of the stack's first photo in the list, so a stack is
-    /// never split by a header. Empty for sort keys without a date and for [`GroupBy::None`]
-    /// ([`GroupBy::Auto`] means days here).
+    /// never split by a header. Empty for sort keys without a date and for [`GroupBy::None`].
+    /// [`GroupBy::Auto`] means days with the sparse neighbouring ones folded (see [`date_runs_of`]).
     pub fn date_runs(&self, ids: &[PhotoId], key: SortKey, by: GroupBy) -> Vec<DateRun> {
         if !groups_by_date(key, by) || ids.is_empty() {
             return Vec::new();
         }
-        date_runs_of(ids, &self.stack_index(), |_, id| self.date_group(id, key, by))
+        date_runs_of(ids, &self.stack_index(), by, |_, id| self.date_group(id, key, by))
     }
 
     /// The date group of photo `id` on its own for [`Catalog::date_runs`] (`2026-09-30` /
@@ -233,10 +249,16 @@ pub fn groups_by_date(key: SortKey, by: GroupBy) -> bool {
 }
 
 /// [`Catalog::date_runs`] from each photo's own group (`group(position, id)`, see
-/// [`Catalog::date_group`]) and the stack index ([`Catalog::stack_index`]).
+/// [`Catalog::date_group`]) and the stack index ([`Catalog::stack_index`]). Under
+/// [`GroupBy::Auto`] the day runs are then folded: a stretch of two or more neighbouring runs of
+/// one or two photos (a full day each) in the same month becomes one run, keyed by the month if
+/// no other run has that month, else by the interval of its first and last day. A lone sparse
+/// day, a day a stack splits into several runs, a busier day and the undated photos stay as
+/// they are. Every photo is in exactly one run, in list order.
 pub fn date_runs_of<K: AsRef<str>>(
     ids: &[PhotoId],
     stacks: &std::collections::HashMap<PhotoId, (crate::StackId, usize)>,
+    by: GroupBy,
     mut group: impl FnMut(usize, PhotoId) -> K,
 ) -> Vec<DateRun> {
     let mut runs: Vec<DateRun> = Vec::new();
@@ -255,7 +277,57 @@ pub fn date_runs_of<K: AsRef<str>>(
             _ => runs.push(DateRun { label: group_label(k), key: k.to_string(), start: i, count: 1 }),
         }
     }
-    runs
+    if by == GroupBy::Auto { fold_sparse_days(runs) } else { runs }
+}
+
+/// A day run that may fold: a full day of at most [`SPARSE_DAY_MAX`] photos, in one run only
+/// (`per_day`: runs per key; a stack can split a day). Its month is the key's `YYYY-MM`.
+fn sparse_month<'a>(r: &'a DateRun, per_day: &std::collections::HashMap<&str, usize>) -> Option<&'a str> {
+    let sparse = r.count <= SPARSE_DAY_MAX && r.key.len() == 10 && per_day.get(r.key.as_str()) == Some(&1);
+    if sparse { r.key.get(..7) } else { None }
+}
+
+/// The folds of [`date_runs_of`].
+fn fold_sparse_days(runs: Vec<DateRun>) -> Vec<DateRun> {
+    // how many runs each month has, to tell a whole month from a part of one
+    let mut per_month: std::collections::HashMap<&str, usize> = Default::default();
+    for m in runs.iter().filter_map(|r| r.key.get(..7)) {
+        *per_month.entry(m).or_default() += 1;
+    }
+    // how many runs each day has: a day a stack split into several runs must not fold
+    let mut per_day: std::collections::HashMap<&str, usize> = Default::default();
+    for r in &runs {
+        *per_day.entry(r.key.as_str()).or_default() += 1;
+    }
+    let mut out = Vec::with_capacity(runs.len());
+    let mut i = 0;
+    while i < runs.len() {
+        let mut j = i + 1;
+        let month = runs.get(i).and_then(|r| sparse_month(r, &per_day));
+        if let Some(m) = month {
+            while runs.get(j).and_then(|r| sparse_month(r, &per_day)) == Some(m) {
+                j += 1;
+            }
+        }
+        let stretch = runs.get(i..j).unwrap_or_default();
+        let folded = month.filter(|_| stretch.len() >= 2).and_then(|m| fold(stretch, per_month.get(m) == Some(&stretch.len())));
+        match folded {
+            Some(run) => out.push(run),
+            None => out.extend(stretch.iter().cloned()),
+        }
+        i = j;
+    }
+    out
+}
+
+/// One run for a stretch of sparse days of one month (`whole`: the stretch is all of the month's
+/// runs). The interval spans the earliest and latest day in it, whatever the list's direction.
+fn fold(stretch: &[DateRun], whole: bool) -> Option<DateRun> {
+    let first = stretch.first()?;
+    let lo = stretch.iter().map(|r| r.key.as_str()).min()?;
+    let hi = stretch.iter().map(|r| r.key.as_str()).max()?;
+    let key = if whole { first.key.get(..7)?.to_string() } else { format!("{lo}/{hi}") };
+    Some(DateRun { label: group_label(&key), key, start: first.start, count: stretch.iter().map(|r| r.count).sum() })
 }
 
 #[cfg(test)]
@@ -298,6 +370,15 @@ mod tests {
         assert_eq!(shift_iso("9999-12-31T23:59:58", 1).as_deref(), Some("9999-12-31T23:59:59"));
         assert_eq!(normalize_iso("2026-04-01 10:05").as_deref(), Some("2026-04-01T10:05:00"));
         assert_eq!(normalize_iso("2026-02-30"), None);
+    }
+
+    #[test]
+    fn a_fold_of_days_is_labelled_with_its_month_and_days() {
+        assert_eq!(group_label("2026-09-01/2026-09-18"), "September 2026, 1–18");
+        // an interval that doesn't read is shown as it is, never sliced mid-character
+        assert_eq!(group_label("2026-13-01/2026-09-18"), "2026-13-01/2026-09-18");
+        assert_eq!(group_label("2026-09-01é2026-09-1"), "2026-09-01é2026-09-1");
+        assert_eq!(group_label("2026-09-0é/2026-09-1"), "2026-09-0é/2026-09-1");
     }
 
     #[test]
@@ -412,7 +493,11 @@ mod tests {
         );
         assert_eq!(day[0].label, "Wednesday, 30 September 2026");
         assert_eq!(day[4].label, "Unknown Date");
-        assert_eq!(c.date_runs(&ids, SortKey::CaptureDate, GroupBy::Auto), day);
+        // Auto is days with the sparse neighbours of a month folded: here all of September
+        assert_eq!(
+            shape(&c.date_runs(&ids, SortKey::CaptureDate, GroupBy::Auto)),
+            vec![("2026-09".into(), 0, 3), ("2026-08-01".into(), 3, 1), ("2025-12-31".into(), 4, 1), (String::new(), 5, 1)]
+        );
         assert_eq!(
             shape(&c.date_runs(&ids, SortKey::CaptureDate, GroupBy::Month)),
             vec![("2026-09".into(), 0, 3), ("2026-08".into(), 3, 1), ("2025-12".into(), 4, 1), (String::new(), 5, 1)]
@@ -435,5 +520,98 @@ mod tests {
             shape(&c.date_runs(&arranged, SortKey::CaptureDate, GroupBy::Day))[..2],
             [("2026-09-30".into(), 0, 3), ("2026-08-01".into(), 3, 1)]
         );
+    }
+
+    /// A stack can put one day into several runs; such a day stays as it is under Auto.
+    #[test]
+    fn a_day_split_by_a_stack_does_not_fold() {
+        let mut c = Catalog::new();
+        let mut ids = Vec::new();
+        for t in ["2026-09-18T10:00:00", "2026-09-18T11:00:00", "2026-09-18T12:00:00", "2026-09-10T10:00:00", "2026-09-10T11:00:00"] {
+            let id = c.alloc_photo_id();
+            let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a.jpg", "JPEG", 3, 2, "2026-10-01T00:00:00");
+            p.captured = Some(t.to_string());
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            ids.push(id);
+        }
+        let [a18, c18, d18, b10, e10] = [ids[0], ids[1], ids[2], ids[3], ids[4]];
+        // B10 heads an expanded stack with A18, so A18 takes the 10th: runs 10 x2, 18 x2, 10 x1
+        let op = c.group_ops(b10, &[b10, a18], false).unwrap();
+        c.apply(op).unwrap();
+        let shown = [b10, a18, c18, d18, e10];
+        let shape = |r: &[DateRun]| r.iter().map(|r| (r.key.clone(), r.count)).collect::<Vec<_>>();
+        let day = c.date_runs(&shown, SortKey::CaptureDate, GroupBy::Day);
+        assert_eq!(shape(&day), vec![("2026-09-10".into(), 2), ("2026-09-18".into(), 2), ("2026-09-10".into(), 1)]);
+        assert_eq!(c.date_runs(&shown, SortKey::CaptureDate, GroupBy::Auto), day);
+    }
+
+    /// Under Auto, neighbouring sparse days of one month share a header, in either direction of
+    /// the list; every other grouping stays one header per day.
+    #[test]
+    fn auto_folds_neighbouring_sparse_days_of_a_month() {
+        // (day, photos that day), in list order
+        let days: [(&str, usize); 9] = [
+            ("2026-09-18", 1),
+            ("2026-09-17", 2),
+            ("2026-09-10", 3),
+            ("2026-09-05", 1),
+            ("2026-09-01", 1),
+            ("2026-08-20", 1),
+            ("2026-07-03", 1),
+            ("2026-07-02", 1),
+            ("", 1),
+        ];
+        let mut c = Catalog::new();
+        let mut ids = Vec::new();
+        for (day, n) in days {
+            for k in 0..n {
+                let id = c.alloc_photo_id();
+                let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a.jpg", "JPEG", 3, 2, "2026-10-01T00:00:00");
+                p.captured = (!day.is_empty()).then(|| format!("{day}T{:02}:00:00", 10 + k));
+                c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+                ids.push(id);
+            }
+        }
+        let keys = |r: &[DateRun]| r.iter().map(|r| (r.key.as_str().to_string(), r.count)).collect::<Vec<_>>();
+        let key_count = |k: &str, n: usize| (k.to_string(), n);
+        let covers_in_order = |r: &[DateRun], total: usize| {
+            let mut next = 0;
+            for run in r {
+                assert_eq!(run.start, next, "{run:?}");
+                next += run.count;
+            }
+            assert_eq!(next, total);
+        };
+        let forward = c.date_runs(&ids, SortKey::CaptureDate, GroupBy::Auto);
+        assert_eq!(
+            keys(&forward),
+            vec![
+                key_count("2026-09-17/2026-09-18", 3),
+                key_count("2026-09-10", 3),
+                key_count("2026-09-01/2026-09-05", 2),
+                key_count("2026-08-20", 1),
+                key_count("2026-07", 2),
+                key_count("", 1),
+            ]
+        );
+        assert_eq!(forward[0].label, "September 2026, 17–18");
+        assert_eq!(forward[4].label, "July 2026");
+        assert_eq!(forward[3].label, "Thursday, 20 August 2026");
+        covers_in_order(&forward, ids.len());
+
+        let reversed_ids: Vec<_> = ids.iter().rev().copied().collect();
+        let backward = c.date_runs(&reversed_ids, SortKey::CaptureDate, GroupBy::Auto);
+        let mut expected = keys(&forward);
+        expected.reverse();
+        assert_eq!(keys(&backward), expected, "the same headings in the other direction");
+        covers_in_order(&backward, ids.len());
+        // the month is split by a busy day, so neither half claims the whole month
+        assert!(forward.iter().chain(&backward).all(|r| r.key != "2026-09"));
+
+        // explicit grouping never folds
+        let day = c.date_runs(&ids, SortKey::CaptureDate, GroupBy::Day);
+        assert_eq!(day.len(), days.len());
+        assert!(day.iter().all(|r| r.key.len() == 10 || r.key.is_empty()));
+        covers_in_order(&day, ids.len());
     }
 }

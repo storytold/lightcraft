@@ -141,7 +141,7 @@ fn a_listing_that_cannot_say_leaves_the_disk_to_decide() {
     }
     let in_ = |d: &Path, n: &str| d.join(n).to_string_lossy().to_string();
     let mut l = listed_folders::ListedFolders::default();
-    let file = |n: &str| (std::ffi::OsString::from(n), crate::walk::EntryKind::File);
+    let file = |n: &str| (std::ffi::OsString::from(n), crate::walk::EntryKind::File(None));
     l.note(&partial, vec![file("a.jpg")], false, modified(&partial));
     l.note(&accents, vec![file("é.jpg"), file("a.jpg")], true, modified(&accents));
     l.note(&whole, vec![file("a.jpg"), file("b.xmp")], true, modified(&whole));
@@ -221,7 +221,7 @@ fn a_file_the_listing_does_not_know_is_still_checked() {
     settle(&root);
     let mut job = job(SidecarNaming::Stem);
     // (the folder is as listed: its time is the one the listing holds)
-    job.listed.note(&root, vec![("known.jpg".into(), crate::walk::EntryKind::File)], true, modified(&root));
+    job.listed.note(&root, vec![("known.jpg".into(), crate::walk::EntryKind::File(None))], true, modified(&root));
     let (known, unknown) = (root.join("known.jpg"), root.join("unknown.jpg"));
     let files = job.expand(&[known.to_string_lossy().to_string(), unknown.to_string_lossy().to_string()]);
     assert_eq!(files, [known.to_string_lossy().to_string(), unknown.join("inner.jpg").to_string_lossy().to_string()]);
@@ -387,7 +387,7 @@ fn a_folder_without_a_listed_time_costs_no_look() {
     let root = scratch("no-time");
     std::fs::write(root.join("a.jpg"), b"x").unwrap();
     let mut l = ListedFolders::default();
-    l.note(&root, vec![("a.jpg".into(), crate::walk::EntryKind::File)], true, None);
+    l.note(&root, vec![("a.jpg".into(), crate::walk::EntryKind::File(None))], true, None);
     assert!(!l.is_known_file(&root.join("a.jpg")));
     assert_eq!(l.looked.load(Relaxed), 0);
     let _ = std::fs::remove_dir_all(&root);

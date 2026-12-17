@@ -40,6 +40,29 @@ fn drag(h: &mut Headless, id: &str, dx: f32, dy: f32) {
     h.settle(T);
 }
 
+/// Scrolls the settings pane until `id` shows (its middle is inside its clipped hit area), as a person scrolls to a
+/// control below the pane's edge: the framework's settings rows are taller, and Page Setup starts below the fold of a
+/// 900 pt window.
+fn reveal(h: &mut Headless, id: &str) {
+    for _ in 0..16 {
+        let target = rect(h, id);
+        let seen = h.app.widget_hits.iter().rev().find(|(w, _)| w == id).map(|(_, hit)| hit.interact_rect).expect("a registered hit");
+        if seen.contains(target.center()) {
+            return;
+        }
+        // below the pane's edge: scroll down; above it: up
+        let dy = if target.center().y > seen.center().y { -60.0 } else { 60.0 };
+        // the wheel over the pane's column, halfway down the window
+        let at = egui::pos2(target.center().x, h.size.y * 0.5);
+        let r = h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.scroll", json!({"dy": dy}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+    }
+    panic!("{id} never scrolled into view");
+}
+
 fn cmd(h: &mut Headless, id: &str, params: Value) -> Value {
     let r = h.request("engine.execute", json!({"command": id, "params": params}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
@@ -90,17 +113,15 @@ fn style_buttons_and_checkboxes_run_print_set() {
     click(&mut h, "check:printZoomFill");
     click(&mut h, "check:printStroke");
     assert!(h.app.session.print.image.zoom_to_fill && h.app.session.print.image.stroke_enabled);
-    // (the page settings are below the Template Browser: the settings column is scrolled to them)
-    let column = rect(&h, "check:printStroke").center();
-    h.request("ui.move", json!({"x": column.x, "y": column.y}), T);
-    h.request("ui.scroll", json!({"dy": -200.0}), T);
-    h.settle(T);
+    reveal(&mut h, "button:printOrientation-1");
     click(&mut h, "button:printOrientation-1");
     assert_eq!(h.app.session.print.layout.page.orientation, lightcraft_engine::print::layout::Orientation::Landscape);
     let p = rect(&h, "print:page");
     assert!(p.width() > p.height(), "the page is drawn landscape");
+    reveal(&mut h, "button:printUnits-2");
     click(&mut h, "button:printUnits-2");
     assert_eq!(h.app.session.print.guides.units, lightcraft_engine::print::layout::Unit::Millimeters);
+    reveal(&mut h, "check:printShowGrid");
     click(&mut h, "check:printShowGrid");
     assert!(h.app.session.print.guides.show_page_grid);
 }
@@ -290,7 +311,7 @@ fn the_template_browser_makes_folders_and_saves_into_one() {
     assert_eq!(h.app.session.print_template_folders, ["Weddings"]);
     assert!(h.app.ui.print.folder_edit.is_none());
     assert!(has(&h, "printTemplateFolder-1"));
-    assert_eq!(h.app.ui.print.save_folder.as_deref(), Some("Weddings"), "a new folder is where Save goes");
+    assert_eq!(h.app.ui.print.save_folder, SaveFolder::Named("Weddings".into()), "a new folder is where Save goes");
     // a name taken is refused, and the field stays open
     click(&mut h, "button:printTemplateNewFolder");
     h.app.ui.print.folder_edit.as_mut().unwrap().name = "weddings".into();
@@ -302,7 +323,8 @@ fn the_template_browser_makes_folders_and_saves_into_one() {
 
     h.app.ui.print.template_name = "Sheet".into();
     click(&mut h, "button:printSaveTemplate");
-    h.app.ui.print.save_folder = None;
+    // nothing picked: Save puts this one where it belongs on its own, User Templates
+    h.app.ui.print.save_folder = SaveFolder::Unpicked;
     h.app.ui.print.template_name = "Plain".into();
     click(&mut h, "button:printSaveTemplate");
     assert_eq!(template_folders(&h), [("Sheet".into(), Some("Weddings".into())), ("Plain".into(), None)]);
@@ -639,3 +661,58 @@ fn picture_package_and_custom_package_pages_can_print_cut_guide() {
         scroll(&mut h, 600.0);
     }
 }
+
+/// The mean brightness (0–765) of the photo as the print page paints it: the pixels inside the
+/// image the page draws from the photo's thumbnail.
+fn page_photo_brightness(h: &Headless, id: lightcraft_catalog::PhotoId) -> f32 {
+    let page = rect(h, "print:page");
+    let tex = h.app.renderer.thumb(id).expect("the photo has a thumbnail").id();
+    let shown = h
+        .view
+        .painted_shapes()
+        .iter()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Mesh(m) if m.texture_id == tex && page.contains_rect(m.calc_bounds()) => Some(m.calc_bounds()),
+            _ => None,
+        })
+        .expect("the page draws the photo's thumbnail")
+        .shrink(2.0);
+    let img = h.paint();
+    let w = img.size[0];
+    let (mut sum, mut n) = (0.0f32, 0.0f32);
+    for y in shown.top() as usize..shown.bottom() as usize {
+        for x in shown.left() as usize..shown.right() as usize {
+            let c = img.pixels[y * w + x];
+            sum += f32::from(c.r()) + f32::from(c.g()) + f32::from(c.b());
+            n += 1.0;
+        }
+    }
+    assert!(n > 100.0, "the photo covers part of the page: {shown:?}");
+    sum / n
+}
+
+/// A photo edited where no grid or filmstrip shows it (Detail with the filmstrip hidden) has a
+/// thumbnail from before the edit. The print page shows the photo as it is now (#4849).
+#[test]
+fn the_print_page_shows_an_edit_made_after_the_thumbnail() {
+    let mut h = demo(Services::default());
+    let id = h.app.session.visible_cloned()[0];
+    cmd(&mut h, "library.select", json!({"ids": [id.0]}));
+    let before = h.app.renderer.textures.get(&crate::render::Slot::Thumb(id)).map(|t| t.key).expect("the grid drew the photo's thumbnail");
+    open_print(&mut h);
+    h.settle(T);
+    let unedited = page_photo_brightness(&h, id);
+    h.app.ui.dialog = None;
+    h.settle(T);
+    assert_eq!(h.request("ui.set", json!({"view": "detail"}), T)["ok"], true);
+    h.app.ui.filmstrip = false;
+    h.settle(T);
+    cmd(&mut h, "develop.set", json!({"control": "light.exposure", "value": 2.0}));
+    let stale = h.app.renderer.textures.get(&crate::render::Slot::Thumb(id)).map(|t| t.key);
+    assert_eq!(stale, Some(before), "nothing on screen asked for the edited thumbnail yet");
+    open_print(&mut h);
+    h.settle(T);
+    let edited = page_photo_brightness(&h, id);
+    assert!(edited > unedited * 1.2, "the print page shows the photo 2 EV brighter, not as it was before the edit ({edited} vs {unedited})");
+}
+use crate::dialogs::print_view::SaveFolder;
