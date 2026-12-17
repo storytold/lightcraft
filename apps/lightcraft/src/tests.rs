@@ -1411,6 +1411,7 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
             fallback: None,
             denoise: None,
             camera_profile: None,
+            record_default_tone: false,
             outliers: false,
             lens: None,
             reduced: None,

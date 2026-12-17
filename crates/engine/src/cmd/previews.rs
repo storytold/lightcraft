@@ -900,10 +900,20 @@ struct SmartCounts {
 fn original_only(source: crate::media::SourceRef) -> Option<crate::media::SourceRef> {
     use crate::media::SourceRef;
     match source {
-        // (a smart preview keeps the file's own colour: an imported camera profile is applied when the original is read)
-        SourceRef::File { path, max_edge, loader, denoise, outliers, lens, .. } => {
-            Some(SourceRef::File { path, max_edge, loader, fallback: None, denoise, camera_profile: None, outliers, lens, reduced: None })
-        }
+        // (a smart preview keeps the file's own colour: an imported camera profile is applied when the original is read.
+        // It records the camera's offset on the default curve of a profile without a tone curve, for a read with one.)
+        SourceRef::File { path, max_edge, loader, denoise, outliers, lens, .. } => Some(SourceRef::File {
+            path,
+            max_edge,
+            loader,
+            fallback: None,
+            denoise,
+            camera_profile: None,
+            record_default_tone: true,
+            outliers,
+            lens,
+            reduced: None,
+        }),
         SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy && !d.reduced => Some(SourceRef::Loaded(d)),
         source @ SourceRef::Demo { .. } => Some(source),
         _ => None,
@@ -1374,6 +1384,7 @@ mod tests {
             fallback: None,
             denoise: None,
             camera_profile: None,
+            record_default_tone: false,
             outliers: false,
             lens: None,
             reduced: None,
@@ -1513,7 +1524,7 @@ mod smart_provenance_tests {
             SourceRef::Loaded(Box::new(reduced)),
             SourceRef::Loaded(Box::new(loaded.clone())),
             SourceRef::Fit { from: Box::new(loaded), max_edge: 24 },
-            SourceRef::Smart { path: legacy.clone() },
+            SourceRef::Smart { path: legacy.clone(), profile: None },
         ];
         for (i, source) in sources.into_iter().enumerate() {
             let target = dir.join(format!("missing-{i}.lcsp"));
@@ -1522,7 +1533,7 @@ mod smart_provenance_tests {
             assert_eq!((counts.built, counts.repaired, counts.failed.len()), (0, 0, 1));
             assert!(!target.exists());
         }
-        let source = SourceRef::Smart { path: legacy.clone() };
+        let source = SourceRef::Smart { path: legacy.clone(), profile: None };
         let counts =
             smart_run(&dir, false, false, vec![(PhotoId(1), legacy.clone(), Some(source), Ages { look: true, source: true })], None).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.failed.len()), (1, 0, 0));

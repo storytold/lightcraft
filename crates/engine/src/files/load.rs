@@ -268,8 +268,10 @@ fn load_bytes_now(
             (dcp.is_none() && camera_look.is_none()).then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data)).flatten().map(Arc::new);
         let local_tone = local_tone(&raw);
         // From process V18 a profile without a tone curve of its own (Adobe Standard) renders with the fitted
-        // default curve, shifted by the camera's measured exposure offset (`lightcraft_pipeline::default_tone`).
-        let default_tone = dcp.filter(|p| p.color.profile.tone_curve.is_none()).map(|_| {
+        // default curve, shifted by the camera's measured exposure offset (`lightcraft_pipeline::default_tone`). A smart
+        // preview, developed without the profile, records it whatever the profile (`RawDecode::record_default_tone`).
+        let curveless = dcp.is_some_and(|p| p.color.profile.tone_curve.is_none());
+        let default_tone = (curveless || with.record_default_tone).then(|| {
             let m = &raw.metadata;
             lightcraft_pipeline::default_tone::camera_ev(m.make.as_deref().unwrap_or(""), m.model.as_deref().unwrap_or(""))
         });

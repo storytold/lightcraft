@@ -221,7 +221,7 @@ impl WorkerCore {
                     (Source::File { .. }, Some(bytes)) => {
                         let outliers = job.settings.removes_hot_pixels();
                         let lens = job.chosen_lens();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, lens: lens.as_ref() };
+                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, lens: lens.as_ref(), record_default_tone: false };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
                         DecodedSource { outliers, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }

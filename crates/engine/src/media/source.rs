@@ -112,6 +112,10 @@ pub struct RawDecode<'a> {
     /// render applies: the camera look is fitted with it, as with a profile the decode looks up itself, unless the file
     /// has its own correction (what its camera JPEG shows).
     pub lens: Option<&'a lightcraft_develop::EmbeddedLens>,
+    /// Record [`SourceInfo::default_tone`] whatever the camera profile: the camera's offset on the default curve of a
+    /// profile without a tone curve. A smart preview, built without the photo's profile, keeps it for a read made with
+    /// such a profile ([`DecodedSource::read_with`]).
+    pub record_default_tone: bool,
 }
 
 /// Decodes a file into a linear Rec.2020 image no larger than `max_edge` (set by the app), as the third argument says.
@@ -189,6 +193,9 @@ pub struct DecodedSource {
     /// Developed from a smaller copy of the raw image that the file keeps ([`ReducedLoader`]), not from the image
     /// itself: good for a thumbnail, never for an export.
     pub reduced: bool,
+    /// A smart preview's recorded [`SourceInfo::default_tone`] ([`RawDecode::record_default_tone`]). Held out of `info`,
+    /// which gets it only for a read made with a camera profile without a tone curve ([`Self::read_with`]).
+    pub proxy_default_tone: Option<f32>,
 }
 
 impl DecodedSource {
@@ -203,7 +210,20 @@ impl DecodedSource {
             lens: None,
             from_proxy: false,
             reduced: false,
+            proxy_default_tone: None,
         }
+    }
+
+    /// This source for a read made with the camera profile `profile`: a smart preview's facts get its recorded default
+    /// curve offset when the profile has no tone curve, as a decode of the original with the profile does, and lose it
+    /// otherwise. Any other source is as it is.
+    pub(crate) fn read_with(mut self, profile: Option<&DcpProfile>) -> Self {
+        if self.from_proxy
+            && let Some(info) = self.info.as_mut()
+        {
+            info.default_tone = self.proxy_default_tone.filter(|_| profile.is_some_and(|p| p.color.profile.tone_curve.is_none()));
+        }
+        self
     }
 
     /// Whether this source can stand for one decoded with the chosen profile `lens` ([`RawDecode::lens`]): a raw decode
@@ -327,6 +347,8 @@ pub enum SourceRef {
         denoise: Option<(DenoiseSpec, PairLoader)>,
         /// The photo's imported camera profile (id and profile): its raw file is developed with it.
         camera_profile: Option<(String, Arc<DcpProfile>)>,
+        /// [`RawDecode::record_default_tone`]: a smart preview's build.
+        record_default_tone: bool,
         /// Replace a raw's single outlier photosites before developing it (`detail.nr_outliers`).
         outliers: bool,
         /// The profile chosen by hand for the photo ([`RawDecode::lens`]).
@@ -337,6 +359,9 @@ pub enum SourceRef {
     /// A smart preview standing in for a missing original.
     Smart {
         path: std::path::PathBuf,
+        /// The read's imported camera profile ([`DecodedSource::read_with`]): the proxy's pixels keep the file's own
+        /// colour, but its facts follow whether the profile has a tone curve.
+        profile: Option<Arc<DcpProfile>>,
     },
 }
 
@@ -358,8 +383,13 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, lens, reduced } => {
-                let with = RawDecode { dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()), outliers: *outliers, lens: lens.as_deref() };
+            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, record_default_tone, outliers, lens, reduced } => {
+                let with = RawDecode {
+                    dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()),
+                    outliers: *outliers,
+                    lens: lens.as_deref(),
+                    record_default_tone: *record_default_tone,
+                };
                 let made_lens = lens.as_deref().copied();
                 let made_with = camera_profile.as_ref().map(|(id, _)| id.clone());
                 let plain = || match (reduced, loader) {
@@ -403,6 +433,7 @@ impl SourceRef {
                                     lens: made_lens,
                                     from_proxy: false,
                                     reduced: false,
+                                    proxy_default_tone: None,
                                 })
                             })
                         } else {
@@ -415,13 +446,13 @@ impl SourceRef {
                 return match (r, fallback) {
                     #[cfg(not(target_arch = "wasm32"))]
                     (Err(e), Some(sp)) if denoise.as_ref().is_none_or(|(spec, _)| spec.make.is_none()) && crate::smart::is_valid(sp) => {
-                        crate::smart::load(sp).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                        crate::smart::load(sp).map(|d| d.read_with(with.dcp)).map_err(|e2| format!("{e}; smart preview: {e2}"))
                     }
                     (r, _) => r,
                 };
             }
             #[cfg(not(target_arch = "wasm32"))]
-            SourceRef::Smart { path } => return crate::smart::load(path),
+            SourceRef::Smart { path, profile } => return crate::smart::load(path).map(|d| d.read_with(profile.as_deref())),
             #[cfg(target_arch = "wasm32")]
             SourceRef::Smart { .. } => return Err("smart previews are not available here".into()),
         };

@@ -82,10 +82,12 @@ const ENC_FIELD: &str = "enc";
 /// reads as 0, which makes every proxy from before this version stale. Version 2 is the first to
 /// record the field at all (a version 1 proxy is stored at JPEG quality 92, which this build
 /// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
-/// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17). A stale
-/// proxy whose original is offline is kept as it is (see [`is_stale`]).
+/// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17); version 5
+/// records every raw's offset on the default curve of a camera profile without a tone curve
+/// (`SourceInfo::default_tone`, process V18). A stale proxy whose original is offline is kept as
+/// it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 4;
+pub(crate) const ENCODE_VERSION: u64 = 5;
 
 /// The version of how a raw's preview-size source is decoded from its sensor data, apart from the camera-look fit
 /// (`camera_preview::LOOK_VERSION`). A smart preview keeps that source, so a raw's proxy written by an older one is
@@ -117,11 +119,14 @@ struct SmartFacts {
     lens: Option<lightcraft_develop::EmbeddedLens>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
-    /// `SourceInfo::default_tone`. Smart previews are built without the photo's camera profile, so this is `None` for
-    /// them today and an offline photo renders on its stored camera tone (`docs/default-tone.md`); recorded so a
-    /// preview built with the profile can carry it without a format change.
+    /// `SourceInfo::default_tone` as a raw developed with a camera profile without a tone curve has it: the camera's
+    /// offset on process V18's default curve (`docs/default-tone.md`), recorded for every raw from version 5
+    /// (`RawDecode::record_default_tone`). The proxy is built without the photo's profile and is shared by photos of the
+    /// same file, so [`load`] holds it out of the facts and a read with such a profile puts it back
+    /// (`DecodedSource::read_with`). Under a key of its own: builds before version 5 read `default_tone`, which no
+    /// build wrote a value to, as the photo's own fact and would give every raw the curve.
     #[serde(default)]
-    default_tone: Option<f32>,
+    default_tone_ev: Option<f32>,
     /// Apple ProRAW's profile curve for Lightroom's tone chain (absent before version 4: such a
     /// proxy renders ProRAW on the camera-curve path, retaining V16 behavior).
     #[serde(default, deserialize_with = "lenient_proraw")]
@@ -258,7 +263,7 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             lens: i.lens,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
-            default_tone: i.default_tone,
+            default_tone_ev: i.default_tone,
             proraw: i.proraw.as_deref().cloned(),
             mattes: matte_list,
         };
@@ -281,7 +286,8 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
 }
 
 /// Decode a smart preview back into a source image, its stored camera tone curve and the stored
-/// decoder facts (an invalid curve or tail is ignored, like a missing one).
+/// decoder facts (an invalid curve or tail is ignored, like a missing one). Their `default_tone` is
+/// the camera's recorded offset, for any camera profile: [`load`] holds it out for each read to gate.
 pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
     let rest = bytes.strip_prefix(MAGIC).ok_or("not a smart preview")?;
     let nl = rest.iter().position(|b| *b == b'\n').ok_or("bad smart preview")?;
@@ -308,7 +314,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         lens: f.lens,
         camera_color: f.camera_color.map(Arc::new),
         camera_tone: tone,
-        default_tone: f.default_tone,
+        default_tone: f.default_tone_ev,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
         proraw: f.proraw.map(Arc::new),
@@ -676,11 +682,13 @@ pub fn mark_source_checked(dir: &Path) -> Result<(), String> {
     mark(dir, SOURCE_MARKER, &[u64::from(SOURCE_VERSION)], None)
 }
 
-/// Load the proxy at `path`.
+/// Load the proxy at `path`. Its recorded default curve offset is held out of the facts until a read with a camera
+/// profile without a tone curve asks for it (`DecodedSource::read_with`): a read that doesn't keeps the camera tone.
 pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    decode(&b).map(|(image, camera_tone, info)| crate::media::DecodedSource {
+    decode(&b).map(|(image, camera_tone, mut info)| crate::media::DecodedSource {
         image: Arc::new(image),
+        proxy_default_tone: info.as_mut().and_then(|i| i.default_tone.take()),
         info,
         camera_tone,
         denoised: None,

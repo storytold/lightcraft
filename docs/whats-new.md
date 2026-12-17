@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Offline photos keep the default base curve of their camera profile (process 18)
+- A raw developed with an imported camera profile that has no tone curve of its own (such as Adobe Standard) now has
+  the same base tone with its original offline as online, also when you change its profile while it is offline.
+  Before, offline it rendered on the photo's own camera tone.
+- Opening a library rebuilds its smart previews once, from the originals that are online. One whose original is
+  offline then is rebuilt by the next File ▸ Previews ▸ Build Smart Previews with the original back.
+
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
 - A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
