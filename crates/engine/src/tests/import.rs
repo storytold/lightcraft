@@ -1829,6 +1829,26 @@ fn auto_import_reserves_a_copy_until_the_worker_finishes() {
 }
 
 #[test]
+fn auto_import_releases_a_deferred_copy_when_the_album_disappears() {
+    let root = temp_dir("auto-expired-album");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    write_png(&watch.join("arrival.png"), 5);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let album = s.execute("album.create", &json!({"name":"Incoming"})).unwrap()["id"].clone();
+    s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"album":"Incoming"})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let work = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    assert_eq!(work["import"]["album"], album);
+    s.execute("album.delete", &json!({"ids":[album]})).unwrap();
+    assert!(s.execute("library.import", &work["import"]).is_err());
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_failed_manual_copy_does_not_finish_a_watched_arrival() {
     let root = temp_dir("auto-manual-skip");
     let (lib, watch) = (root.join("Library"), root.join("Watch"));
@@ -1849,10 +1869,8 @@ fn a_failed_manual_copy_does_not_finish_a_watched_arrival() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[test]
-fn auto_import_reuses_the_copy_after_a_rejected_catalog_batch() {
+fn rejected_watched_copy(root: &Path) -> (Session, PhotoId) {
     use lightcraft_catalog::{Op, Photo, Source};
-    let root = temp_dir("auto-rejected");
     let (lib, watch) = (root.join("Library"), root.join("Watch"));
     write_png(&watch.join("arrival.png"), 4);
     let mut s = Session::new().with_fs();
@@ -1863,8 +1881,75 @@ fn auto_import_reuses_the_copy_after_a_rejected_catalog_batch() {
     let blocker = Photo::new(id, Source::File { path: "occupied.png".into() }, "occupied.png", "PNG", 1, 1, CLOCK);
     s.catalog.apply(Op::AddPhoto { photo: Box::new(blocker) }).unwrap();
     s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert!(s.execute("library.autoImportScan", &json!({})).is_err());
+    assert!(lib.join("Originals/arrival.png").is_file());
+    (s, id)
+}
+
+#[test]
+fn auto_import_retries_the_original_placement_across_a_layout_change() {
+    use lightcraft_catalog::{Op, Source};
+    let root = temp_dir("auto-layout-retry");
+    let (mut s, id) = rejected_watched_copy(&root);
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    s.execute("library.autoImport", &json!({"organize":"month"})).unwrap();
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("expected a copy") };
+    let originals = root.join("Library/Originals");
+    assert_eq!(Path::new(path), originals.join("arrival.png"));
+    assert_eq!(originals.read_dir().unwrap().count(), 1);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_retries_never_adopt_a_hard_link_to_the_arrival() {
+    use lightcraft_catalog::{Op, Source};
+    let root = temp_dir("auto-linked-retry");
+    let (mut s, id) = rejected_watched_copy(&root);
+    let source = root.join("Watch/arrival.png");
+    let previous = root.join("Library/Originals/arrival.png");
+    std::fs::remove_file(&previous).unwrap();
+    std::fs::hard_link(&source, &previous).unwrap();
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("expected a copy") };
+    let original = std::fs::read(&source).unwrap();
+    std::fs::write(&source, b"changed after import").unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_retries_verify_the_placement_against_the_current_probe() {
+    let root = temp_dir("auto-probe-retry");
+    let (mut s, id) = rejected_watched_copy(&root);
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+    let probe = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = probe(path)?;
+        // The probe saw different bytes from the arrival now on disk.
+        info.content_hash = Some(lightcraft_preview::hash_bytes(b"different at probe time").to_string());
+        Ok(info)
+    }));
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "failed"), 1, "{retry}");
+    assert!(s.catalog.photo(id).is_none());
+    assert_eq!(root.join("Library/Originals").read_dir().unwrap().count(), 1);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_reuses_the_copy_after_a_rejected_catalog_batch() {
+    use lightcraft_catalog::{Op, Source};
+    let root = temp_dir("auto-rejected");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    let (mut s, id) = rejected_watched_copy(&root);
     let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({}));
-    assert!(scan(&mut s).is_err());
     let out = lib.join("Originals");
     let copy = out.join("arrival.png");
     assert!(copy.is_file());

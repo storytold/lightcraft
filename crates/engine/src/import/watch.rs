@@ -92,10 +92,37 @@ impl Session {
     }
 }
 
-/// Only reuse the exact placement, in the same layout, while it is still an
-/// independent regular copy of this arrival. A changed file is left alone.
-pub(super) fn reusable(source: &Path, dir: &Path, previous: &Path) -> bool {
-    previous.parent() == Some(dir)
-        && previous.symlink_metadata().is_ok_and(|m| m.is_file())
-        && crate::import_move::same_bytes(source, previous).unwrap_or(false)
+/// Finish a copy in its original location even if the layout for future
+/// arrivals changed. Only reuse independent bytes inside this library.
+pub(super) fn reusable(source: &Path, root: &Path, previous: &Path, probe_hash: Option<&str>) -> bool {
+    let Ok(base) = root.canonicalize() else { return false };
+    if !previous.starts_with(root)
+        || !previous.canonicalize().is_ok_and(|p| p.starts_with(base))
+        || !independent(previous)
+        || crate::import_move::compare_key(source) == crate::import_move::compare_key(previous)
+    {
+        return false;
+    }
+    let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
+    crate::import_move::same_probed_bytes(source, previous, expect).unwrap_or(false)
+}
+
+fn independent(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() == 1
+    }
+    #[cfg(windows)]
+    {
+        crate::read_file::open_regular(path).and_then(|file| winapi_util::file::information(&file)).is_ok_and(|info| info.number_of_links() == 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }

@@ -146,11 +146,6 @@ pub(super) fn run_transfers(
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
     let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
-    if matches!(how, How::Watched { .. })
-        && let Err(e) = crate::import_move::prepare_directory(&root, &dir)
-    {
-        return PreparedItem::TransferFailed(path, format!("{}: {e}", dir.display()));
-    }
     let mut placed = None;
     let mut converted = false;
     let mut stored = match how {
@@ -162,11 +157,18 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             }
             Err(e) => return PreparedItem::TransferFailed(path, e),
         },
-        How::Watched { previous: Some(ref old) } if super::watch::reusable(Path::new(&path), &dir, old) => old.to_string_lossy().into_owned(),
-        How::Watched { .. } => match copy_into(&dir, &path, None, info.content_hash.as_deref()) {
-            Ok(p) => p,
-            Err(e) => return PreparedItem::TransferFailed(path, e),
-        },
+        How::Watched { previous: Some(ref old) } if super::watch::reusable(Path::new(&path), &root, old, info.content_hash.as_deref()) => {
+            old.to_string_lossy().into_owned()
+        }
+        How::Watched { .. } => {
+            if let Err(e) = crate::import_move::prepare_directory(&root, &dir) {
+                return PreparedItem::TransferFailed(path, format!("{}: {e}", dir.display()));
+            }
+            match copy_into(&dir, &path, None, info.content_hash.as_deref()) {
+                Ok(p) => p,
+                Err(e) => return PreparedItem::TransferFailed(path, e),
+            }
+        }
         How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
             Ok(p) => p,
             Err(e) => return PreparedItem::TransferFailed(path, e),

@@ -530,11 +530,18 @@ fn open_input(path: &Path) -> io::Result<(File, u64)> {
 
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.
 pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    same_probed_bytes(a, b, None)
+}
+
+/// When the probe supplied a hash, verify it in the same pass. Two matching
+/// files alone cannot prove that the probe saw those bytes.
+pub(crate) fn same_probed_bytes(a: &Path, b: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<bool> {
     let (mut fa, len_a) = open_input(a)?;
     let (mut fb, len_b) = open_input(b)?;
     if len_a != len_b {
         return Ok(false);
     }
+    let mut digest = expect.map(|_| lightcraft_preview::Hasher128::new());
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
         let (na, nb) = (fill(&mut fa, &mut ba)?, fill(&mut fb, &mut bb)?);
@@ -542,7 +549,10 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
             return Ok(false);
         }
         if na == 0 {
-            return Ok(true);
+            return Ok(digest.map(|h| h.finish()) == expect);
+        }
+        if let Some(hash) = &mut digest {
+            hash.update(ba.get(..na).unwrap_or(&[]));
         }
     }
 }

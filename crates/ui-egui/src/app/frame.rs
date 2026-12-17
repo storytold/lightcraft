@@ -169,7 +169,7 @@ impl LightcraftApp {
                     if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
                         return;
                     }
-                    app.ui.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
+                    app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
                     let p = serde_json::json!({"listing": listing, "start": false});
                     let Ok(r) = app.session.execute("library.autoImportScan", &p) else { return };
                     let Some(mut params) = r.get("import").cloned().filter(|_| app.import.is_none()) else { return };

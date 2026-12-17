@@ -376,7 +376,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             }
             Err(e) => {
                 let unfinished = app.session.finish_auto_import(task.params["watchBatch"].as_u64());
-                if !unfinished.is_empty() && !app.ui.auto_import_retries.record(unfinished, app.tick_now()) {
+                if !unfinished.is_empty() && !app.auto_import_retries.record(unfinished, app.tick_now()) {
                     return;
                 }
                 log::warn!("import: {e}");
@@ -642,7 +642,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     if task.auto || task.browse {
         if task.auto && !task.cancelled && task.failed > 0 {
             let other_failures = task.failed > unfinished.len();
-            let first = app.ui.auto_import_retries.record(unfinished, app.tick_now());
+            let first = app.auto_import_retries.record(unfinished, app.tick_now());
             if !first && !other_failures && task.imported == 0 && task.warnings.is_empty() {
                 return;
             }
