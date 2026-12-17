@@ -324,6 +324,42 @@ fn a_masks_curve_takes_the_point_curve_presets_and_resets() {
     assert!(mask_curve(&h, mask).is_empty());
 }
 
+/// A mask's Curve follows the overlay rules of its sliders (`panels::detail::overlay_mask`): a mask whose only
+/// setting is its curve shows its effect rather than its overlay, and a drag on its curve hides even an overlay
+/// switched on with O until the point is let go.
+#[test]
+fn a_masks_curve_is_judged_without_the_overlay() {
+    use crate::panels::detail::view_overlay;
+    use lightcraft_pipeline::Overlay;
+    let (mut h, mask) = mask_curve_open();
+    let shown = |h: &mut Headless| {
+        h.app.ui.mask_hover = None;
+        h.app.ui.mask_hover_prev = None;
+        matches!(view_overlay(&h.app, &develop(h)), Overlay::Mask { .. })
+    };
+    assert!(shown(&mut h), "a new mask without settings shows its overlay");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": S_CURVE, "mask": mask}));
+    assert!(!shown(&mut h), "with a curve it shows its effect");
+    let r = h.request("ui.key", json!({"key": "o"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(shown(&mut h), "O shows it");
+    // press on the curve's middle and drag: ui.pointer takes positions relative to the photo
+    h.step();
+    let img = h.app.image_rect.expect("the photo on screen");
+    let graph = h.app.widgets.iter().find(|(id, _)| id == "maskCurve").expect("the mask's curve").1;
+    let at = |kind: &str, dy: f32| json!({"kind": kind, "x": (graph.center().x - img.left()) / img.width(), "y": (graph.center().y + dy - img.top()) / img.height()});
+    for event in [at("down", 0.0), at("move", -6.0), at("move", -12.0)] {
+        let r = h.request("ui.pointer", json!({"events": [event]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    }
+    assert!(!shown(&mut h), "nothing shows while a point of the mask's curve is dragged");
+    let r = h.request("ui.pointer", json!({"events": [at("up", -12.0)]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(shown(&mut h), "it comes back when the point is let go");
+}
+
 /// A click, or a drag begun, on empty graph level with a point but too far above or below it to
 /// grab it, used to add a second point on top of the first, closer than a drag lets two points get
 /// (0.01): the curve fell off a cliff between them. Nothing is added now (and a refused drag

@@ -473,7 +473,10 @@ pub(crate) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         };
         // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
         if let Some((i, added)) = grabbed {
-            let _ = app.run("develop.beginInteraction", json!({"label": target.label()}));
+            if app.run("develop.beginInteraction", json!({"label": target.label()})).is_ok() && !photo {
+                // a mask's curve at work hides the mask overlay, as its sliders do (`detail::adjusting`)
+                app.ui.dragging_control = Some(crate::panels::detail::MASK_CURVE_DRAG.into());
+            }
             dragging = Some(i);
             new_pts = added;
         }
@@ -508,6 +511,9 @@ pub(crate) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     // silent preview that Undo cannot take back)
     if commit_interaction(app, ui, dragging.is_some(), drag_ended) {
         dragging = None;
+        if app.ui.dragging_control.as_deref() == Some(crate::panels::detail::MASK_CURVE_DRAG) {
+            app.ui.dragging_control = None;
+        }
     }
     ui.data_mut(|dd| dd.insert_temp(drag_id, dragging));
     curve_footer(app, ui, d, target);
