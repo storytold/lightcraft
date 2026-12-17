@@ -103,9 +103,33 @@ fn resolve_served_file(dir: &Path, canonical_root: &Path, entry: &str, required:
     Ok(Some(src))
 }
 
+/// Check each component before descending, including dangling links. Staging removes the
+/// entire ui tree before creating any manifest-derived directories.
+fn validate_font_output(out: &Path) -> Result<(), String> {
+    for path in [out.to_owned(), out.join("fonts"), out.join("fonts/ui")] {
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        #[cfg(windows)]
+        let redirected = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT, including junctions
+        };
+        #[cfg(not(windows))]
+        let redirected = metadata.is_symlink();
+        if redirected || !metadata.is_dir() {
+            return Err(format!("{}: expected a plain directory for web font output", path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// Copy non-embedded craft-fonts faces into `<out>/fonts/ui/<rel>` (matching `Embed::serve` in
 /// `crates/engine/build.rs`), publishing each licence file as `.txt`.
 fn copy_served_fonts(out: &Path) -> Result<usize, String> {
+    validate_font_output(out)?;
     let served_dir = out.join("fonts/ui");
     match std::fs::remove_dir_all(&served_dir) {
         Ok(()) => (),
@@ -202,6 +226,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
     let wasm = target_dir.join(TARGET).join(if dev { "debug" } else { profile }).join("lightcraft_web.wasm");
     let out = target_dir.join(SITE_DIR);
+    validate_font_output(&out)?;
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut b = Command::new("wasm-bindgen");
     b.arg(&wasm).args(["--target", "web", "--no-typescript", "--out-name", "lightcraft_web", "--out-dir"]).arg(&out);
@@ -394,6 +419,42 @@ fn handle(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn copy_served_fonts_rejects_redirected_output_before_cleanup() {
+        let base = std::env::temp_dir().join(format!("lightcraft-font-links-{}", std::process::id()));
+        for component in ["site", "site/fonts", "site/fonts/ui"] {
+            let link = base.join(component);
+            let outside = base.join("outside");
+            let sentinel = outside.join(match component {
+                "site" => "fonts/ui/keep",
+                "site/fonts" => "ui/keep",
+                _ => "keep",
+            });
+            std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+            std::fs::write(&sentinel, b"keep").unwrap();
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            #[cfg(windows)]
+            {
+                // A junction needs no Developer Mode or symlink privilege.
+                let status = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-Command", "New-Item -ItemType Junction -Path $env:LINK_PATH -Target $env:LINK_TARGET | Out-Null"])
+                    .env("LINK_PATH", &link)
+                    .env("LINK_TARGET", &outside)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            let error = copy_served_fonts(&base.join("site")).unwrap_err();
+            assert!(error.contains("expected a plain directory"), "{error}");
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+            assert!(std::fs::symlink_metadata(&link).is_ok());
+            std::fs::remove_dir_all(&base).unwrap();
+        }
+    }
 
     #[test]
     fn served_paths_stay_inside_the_site() {
