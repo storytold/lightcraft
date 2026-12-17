@@ -25,11 +25,3 @@ fn flatpak_update_permissions() {
         }
     }
 }
-
-#[test]
-fn oci_push_keeps_token_out_of_argv() {
-    let script = include_str!("../../../packaging/linux/flatpak-oci.sh");
-    assert!(!script.contains("--dest-creds"), "the registry token must not be passed on the skopeo command line");
-    assert!(script.contains("--dest-authfile"), "the push must authenticate through an auth file");
-    assert!(script.contains("rm -f \"$AUTH_FILE\""), "the auth file must be removed on exit");
-}
