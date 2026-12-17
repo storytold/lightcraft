@@ -847,7 +847,7 @@ struct SmartJob {
 }
 
 /// Shared with catalog edits for the lifetime of a discard. A worker holds this
-/// lock only while deciding which path to remove. SMART_WRITE serializes disk changes.
+/// lock through each unlink so Undo and a library switch cannot overtake the decision.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) struct DiscardRetention {
@@ -1033,7 +1033,7 @@ fn smart_run(
                 if guard.counts.contains_key(path) {
                     continue;
                 }
-                drop(guard);
+                // Keep the retention guard through the unlink, including on cancellation.
                 match std::fs::remove_file(path) {
                     Ok(()) => n.removed += 1,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1740,7 +1740,7 @@ mod smart_provenance_tests {
             SourceRef::Loaded(Box::new(reduced)),
             SourceRef::Loaded(Box::new(loaded.clone())),
             SourceRef::Fit { from: Box::new(loaded), max_edge: 24 },
-            SourceRef::Smart { path: cached_path.clone(), decoded: None },
+            SourceRef::Smart { path: cached_path.clone() },
         ];
         let ages = Ages { look: true, source: true };
         for (i, source) in sources.into_iter().enumerate() {
@@ -1750,7 +1750,7 @@ mod smart_provenance_tests {
             assert_eq!((counts.built, counts.repaired, counts.failed.len()), (0, 0, 1));
             assert!(!target.exists());
         }
-        let source = SourceRef::Smart { path: cached_path, decoded: None };
+        let source = SourceRef::Smart { path: cached_path };
         let counts = smart_run(&dir, false, None, vec![job(&dir, &cached, source, ages)], None).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.failed.len()), (1, 0, 0));
         assert_eq!(std::fs::read(&legacy).unwrap(), bytes);

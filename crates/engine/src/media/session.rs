@@ -13,13 +13,14 @@ impl crate::Session {
 
     fn source_wb_key(&self, p: &Photo, source: Option<&SourceRef>) -> u64 {
         let (Some(dir), Source::File { path }) = (&self.media.smart_dir, &p.source) else { return 0 };
-        if !p.develops_raw() || p.relative_wb() || !self.media.availability.is_offline(path) {
+        if !p.develops_raw() || p.relative_wb() {
             return 0;
         }
         let proxy = match source {
-            Some(SourceRef::Loaded(decoded) | SourceRef::Fit { from: decoded, .. }) if decoded.from_proxy => true,
+            Some(SourceRef::Loaded(decoded) | SourceRef::Fit { from: decoded, .. }) => decoded.from_proxy,
             Some(SourceRef::Smart { .. }) => true,
-            _ => self.media.smart_availability.exists(dir, p),
+            Some(_) => false,
+            None => self.media.availability.is_offline(path) && self.media.smart_availability.exists(dir, p),
         };
         if !proxy {
             // Keep the original's cached render available when there is no Smart Preview.
@@ -404,9 +405,13 @@ impl crate::Session {
     /// profile and lens profile in use are part of it (as of the render's own key, [`Self::variant_key`]):
     /// a view rendered before the photo's AI Denoise result was there is not shown as the denoised one.
     pub(crate) fn view_keys(&self, p: &Photo, apply_crop: bool) -> (Hash128, Option<Hash128>) {
+        self.view_keys_for(p, apply_crop, None)
+    }
+
+    fn view_keys_for(&self, p: &Photo, apply_crop: bool, source: Option<&SourceRef>) -> (Hash128, Option<Hash128>) {
         let settings_hash = p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop);
         let original = self.original_view_key(p, apply_crop, settings_hash, self.aidefringe_salt(p));
-        let smart_wb = self.smart_wb_key(p);
+        let smart_wb = self.source_wb_key(p, source);
         (Self::with_smart_wb(original, smart_wb), (smart_wb != 0).then_some(original))
     }
 
@@ -449,7 +454,8 @@ impl crate::Session {
     pub fn loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
         let p = self.catalog.photo(id)?;
-        let (key, original) = self.view_keys(p, apply_crop);
+        // The proxy can still be decoded in memory after a build invalidated its availability.
+        let (key, original) = self.view_keys_for(p, apply_crop, Some(&job.source));
         job.view_cache = Some((self.media.rendered.clone(), key));
         job.original_keys.view = original;
         Some(job)
