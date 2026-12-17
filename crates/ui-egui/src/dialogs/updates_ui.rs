@@ -443,6 +443,32 @@ mod tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
+    fn startup_prompt_keeps_cursor_visible_in_fullscreen_preview() {
+        let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("fullscreen-cursor-update", 1);
+        let mut app = lib.app();
+        app.ui.settings.gpu = false;
+        app.services.local_places = Some(Vec::new());
+        let no_pins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("no-launcher-pins.json");
+        app.updates_rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_pins_path(no_pins);
+        let release = craft_update::Release {
+            tag: "v99.0.0".into(),
+            version: craft_update::parse_version("99.0.0"),
+            name: "LightCraft 99.0.0".into(),
+            html_url: "https://github.com/storytold/lightcraft/releases/tag/v99.0.0".into(),
+            ..Default::default()
+        };
+        offer_and_wait(&mut app.updates_rt.updater, release);
+        app.ui.fullscreen = true;
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        for _ in 0..210 {
+            h.step();
+        }
+        assert!(h.app.ui.fullscreen && h.app.updates_rt.updater.prompt_open());
+        assert_ne!(h.last_cursor, egui::CursorIcon::None, "startup update prompt keeps cursor visible while idle");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn result_window_shows_every_status_but_idle() {
         let shown = [
             Status::Checking,

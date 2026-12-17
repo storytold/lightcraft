@@ -270,29 +270,39 @@ fn effect_group_from_dir(dir: &str) -> Option<String> {
     group_from_dir(&kept.join("/"))
 }
 
+/// Take local presets from a ZIP, leaving the other entries for the develop preset reader.
+pub(super) fn zip_effects(
+    file: &str,
+    dir_group: Option<String>,
+    out: &mut Vec<Found>,
+    failed: &mut Vec<(String, String)>,
+) -> impl FnMut(&str, &[u8]) -> bool {
+    let zip_group = effect_group_from_dir(&stem_of(file)).or(dir_group);
+    move |inner, data| {
+        let Some(parsed) = parse_bytes(inner, data) else { return false };
+        let label = format!("{file}/{inner}");
+        match parsed {
+            Ok(list) => {
+                let inner_dir = inner.rsplit_once('/').map(|(d, _)| d).unwrap_or_default();
+                let group = effect_group_from_dir(inner_dir).or_else(|| zip_group.clone());
+                push(out, list, &label, format!("{file}/{inner_dir}"), group, inner);
+            }
+            Err(e) => failed.push((label, e)),
+        }
+        true
+    }
+}
+
 /// Effects found in `bytes` of file `file` (a `.zip` is opened: the local presets inside).
 /// `dir_group`: the group the file's folder gives. Errors are `(file, message)`.
 pub fn found_in(file: &str, bytes: &[u8], dir_group: Option<String>, out: &mut Vec<Found>, failed: &mut Vec<(String, String)>) -> bool {
     let dir = std::path::Path::new(file).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     if ext_of(file) == "zip" {
         let Ok(entries) = read_zip(bytes) else { return false };
-        let zip_group = effect_group_from_dir(&stem_of(file)).or(dir_group);
+        let mut take_effect = zip_effects(file, dir_group, out, failed);
         let mut any = false;
         for (inner, data) in entries {
-            let inner_dir = inner.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
-            let group = effect_group_from_dir(&inner_dir).or_else(|| zip_group.clone());
-            let label = format!("{file}/{inner}");
-            match parse_bytes(&inner, &data) {
-                Some(Ok(list)) => {
-                    any = true;
-                    push(out, list, &label, format!("{file}/{inner_dir}"), group, &inner);
-                }
-                Some(Err(e)) => {
-                    any = true;
-                    failed.push((label, e));
-                }
-                None => {}
-            }
+            any |= take_effect(&inner, &data);
         }
         return any;
     }

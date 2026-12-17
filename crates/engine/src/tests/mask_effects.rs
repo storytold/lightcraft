@@ -247,13 +247,34 @@ fn lightroom_folder_import_groups_by_dividers_and_round_trips() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
-#[test]
-fn zips_and_camera_raw_xmp_presets_import() {
-    let lib = temp_dir("zip");
-    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+const LOCAL_XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
 <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Local" crs:LocalSaturation="-0.5">
  <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Mute</rdf:li></rdf:Alt></crs:Name>
 </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+
+#[test]
+fn mask_effect_in_a_zip_does_not_hide_a_damaged_preset() {
+    let lib = temp_dir("mixed-zip");
+    let path = lib.join("bundle.zip");
+    let broken = "Looks/Broken.lcpreset";
+    let data = b"{";
+    let reason = crate::presets::parse_preset_file(broken, data).unwrap_err();
+    let zip = crate::preset_import::tests::zip(&[("Mute.xmp", LOCAL_XMP.as_bytes()), (broken, data)], true);
+    std::fs::write(&path, zip).unwrap();
+    let mut s = Session::with_demo();
+    for dry in [true, false] {
+        let r = s.execute("preset.import", &json!({"paths": [path], "dryRun": dry})).unwrap();
+        assert_eq!(r["effects"][0]["name"], "Mute", "{r}");
+        assert_eq!(r["failed"], json!([[format!("{}/{broken}", path.display()), reason]]));
+        assert_eq!(s.mask_effects.is_empty(), dry);
+    }
+    let _ = std::fs::remove_dir_all(lib);
+}
+
+#[test]
+fn zips_and_camera_raw_xmp_presets_import() {
+    let lib = temp_dir("zip");
+    let xmp = LOCAL_XMP;
     let develop_xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
 <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="0.5" crs:Name="Bright"/></rdf:RDF></x:xmpmeta>"#;
     let brush = lr_local("Brush A", "\t\tshadows2012 = 0.5,");
@@ -267,6 +288,7 @@ fn zips_and_camera_raw_xmp_presets_import() {
     let r = s.execute("preset.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"].as_array().unwrap().len(), 1, "the develop XMP: {r}");
     assert_eq!(r["effects"].as_array().unwrap().len(), 2);
+    assert_eq!(r["failed"], json!([]));
     let got: Vec<(String, String)> = s.mask_effects.iter().map(|e| (e.name.clone(), e.group.clone())).collect();
     assert_eq!(got, [("Brush A".to_string(), "Skin Kit".to_string()), ("Mute".into(), "Skin Kit".into())]);
     assert_eq!(s.mask_effects[1].adjust.saturation, -50.0);

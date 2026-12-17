@@ -571,6 +571,18 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
 /// Read the presets in file `name` (`bytes`); `group` names the group when the file doesn't
 /// (its folder). Zip bundles are read recursively.
 pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<Vec<Imported>, String> {
+    read_with_effects(name, bytes, group, |_, _| false, &mut Vec::new())
+}
+
+/// A ZIP can contain both mask effects and develop presets. Each entry belongs to just one
+/// reader. Keep individual failures alongside any successes from either reader.
+pub(crate) fn read_with_effects(
+    name: &str,
+    bytes: &[u8],
+    group: Option<String>,
+    mut take_effect: impl FnMut(&str, &[u8]) -> bool,
+    entry_errors: &mut Vec<(String, String)>,
+) -> Result<Vec<Imported>, String> {
     let path = Path::new(name);
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Preset".into());
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -578,11 +590,16 @@ pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<V
         "zip" => {
             let mut out = Vec::new();
             let mut errors = Vec::new();
+            let mut local = false;
             let entries = read_zip(bytes)?;
             // what the archive's entries left of the unpack budget: the Luminar packs inside it
             // (archives themselves) unpack within it, not each with a budget of its own
             let mut budget = MAX_ZIP_TOTAL.saturating_sub(entries.iter().map(|(_, d)| d.len()).sum());
             for (inner, data) in entries {
+                if take_effect(&inner, &data) {
+                    local = true;
+                    continue;
+                }
                 let iext = Path::new(&inner).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
                 if !(PRESET_EXTS.contains(&iext.as_str()) || iext == crate::presets::LCPRESET_EXT) || iext == "zip" {
                     continue;
@@ -596,12 +613,17 @@ pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<V
                 };
                 match read {
                     Ok(v) => out.extend(v),
-                    Err(e) => errors.push(format!("{inner}: {e}")),
+                    Err(e) => errors.push((inner, e)),
                 }
             }
-            if out.is_empty() {
-                return Err(if errors.is_empty() { "no presets in this archive".into() } else { errors.join("; ") });
+            if out.is_empty() && !local {
+                return Err(if errors.is_empty() {
+                    "no presets in this archive".into()
+                } else {
+                    errors.iter().map(|(inner, e)| format!("{inner}: {e}")).collect::<Vec<_>>().join("; ")
+                });
             }
+            entry_errors.extend(errors);
             Ok(out)
         }
         "lmp" => crate::preset_luminar::read_lmp(name, bytes, group).map(|i| vec![i]),

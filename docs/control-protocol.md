@@ -124,7 +124,7 @@ filmstrip is visible.
 | `ui.scroll` | `{dx, dy, source?, unit?, phase?, cmd?, ctrl?, shift?, alt?}` | Wheel / two-finger scroll at the current pointer; pans over the image, modifier-scroll zooms. `source` is `unknown` (default), `wheel`, `trackpad` or `momentum`; `unit` is `point` (default), `line` or `page`; `phase` is `move` (default), `start`, `end` or `cancel`. Wheel/line events drive the grid/filmstrip one-third wheel step and the loupe's notch zoom; trackpad/momentum phases drive kinetic scrolling and rubber-band boundaries. Invalid values are refused and queue nothing |
 | `ui.zoom` | `{factor}` | Pinch zoom at the current pointer (positive scale multiplier; 1 = unchanged). Position it first with `ui.move` or `ui.hoverWidget` |
 | `ui.set` | partial UI state, e.g. `{"view": "detail"}` | Resulting UI state |
-| `ui.dialog.confirm` / `ui.dialog.cancel` | — | Close the open dialog (confirm runs its action; Synchronize Folder on a folder that is up to date answers `{"upToDate": true}` and starts nothing) |
+| `ui.dialog.confirm` / `ui.dialog.cancel` | — | Close the open dialog (confirm runs its action; Synchronize Folder with no actions returns `{"upToDate": true}` after a Full scan or `{"mode":"fast","namesUnchanged":true,"sidecars":…}` after a Fast scan. Use `engine.execute` with `view.syncMode` and `{"mode":"fast"}` or `{"mode":"full"}` to remember the choice and restart an open scan) |
 | `ui.resize` | `{width, height}` | Resize the window |
 | `ui.dropFiles` | `{paths: [..], hover?}` | Files dragged from the file manager. `hover: true` makes every following frame report `paths` as hovered over the window (the drop card appears, `ui.widgets` lists `dropOverlay`) until another `ui.dropFiles` replaces them; `{paths: [], hover: true}` ends the hover. Without `hover` the files are dropped: the hover ends and the next frame receives them as dropped files, exactly as an OS drop arrives (photos and folders open the import review, or import at once with Settings ▸ Import ▸ Import dropped files without review). An empty path stands for a file whose path the platform doesn't tell |
 | `ui.zoomFactor` | `{factor}` | Set the interface scale (0.5–3; egui's zoom keys are off, Cmd+= / Cmd+- zoom the photo) |
@@ -181,6 +181,23 @@ out as `Custom` values first, because a number merged into such a mode would oth
 reads it (the panel would show 5800 while the photo stayed at as shot); a partial that names a `mode` itself stays
 authoritative. Partials naming both fields mean the same as before.
 
+With a photo open in Detail and the Masking panel visible, `view.maskEffects` toggles
+its mask adjustments for preview.
+Pass `{"show": false}` to see the global edits alone or `{"show": true}` to restore the
+individual mask visibility settings. Lens Blur keeps its focus selection even when the mask's
+local adjustments are hidden. The command returns `show`. A new edit, changing photos or leaving
+Masking ends the preview. Exports always use the saved adjustments.
+
+In Compare, `compare.topBottom` switches between side by side and top and bottom.
+Pass `{"on": true}` to place the Select above the Candidate or `{"on": false}` to put it on
+the left. Omit `on` to toggle. The result reports `on`. The two photos keep their roles,
+active selection, zoom and pan. The layout preference is saved with the UI.
+
+Set `view.vectorscope` to `{"orientation": "redRight"}` to turn the plot so red points
+right, or `{"orientation": "standard"}` for the default axes. The setting is remembered.
+It moves the density, guides and hover marker together in the selected colour space,
+leaving the measurements, magnification and visibility unchanged.
+
 Image navigation is also available directly as the UI command `view.navigate`, with
 `{zoom?: "fit" | "fill" | {"percent": number}, pan?: [x, y]}`. Percentage zoom accepts fractional
 values greater than 0 and at most 1600; pan is the normalized image centre, with coordinates from 0 to 1.
@@ -188,6 +205,11 @@ Pinching keeps the image point under the pointer steady and zooms between Fit an
 scrolling pans in both axes and respects the operating system's scrolling direction and momentum.
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
+
+`view.compositionGrid` toggles the rule-of-thirds guides in single-photo Detail and Survey.
+Pass `{"on": true}` or `{"on": false}` to set the switch explicitly. The result reports `on`.
+The guides follow the displayed photo and stay off in Crop. They last for the current session
+and leave the photo, edit history and exports unchanged.
 
 The camera's focus point ([focus-points.md](focus-points.md)) is `meta.focus` in `photo.inspect`: `{rect: {x0, y0,
 x1, y1}, mode?, area?, tracking?}`, normalized to the upright photo (absent when the file records none).
@@ -205,6 +227,13 @@ With several photos selected, the Info panel's Show Metadata For is `view.infoSe
 `settings.infoSelectedPhotos`): off (Target Photo) shows the active photo's values and saves edits to it alone, on (Selected Photos, the default)
 shows the values the selected photos share, leaves each text field and GPS where they differ empty with a Mixed hint,
 and shows Mixed as the Copyright Status when the statuses differ.
+
+The second display accepts `view.secondWindow {show?, mode?, id?}`. With no arguments it
+toggles the window. Choosing a mode opens it unless `show` is false. In `normal` it follows
+the active photo. In `live` a hovered or focused grid or filmstrip thumbnail takes precedence.
+In `locked` it holds the current selection's active photo or the given photo `id` until
+another mode or reference is chosen. Changing libraries clears the lock. The command and
+`ui.inspect.secondWindow` report `{show, mode, id}` with the target photo or null.
 
 The interface theme is `view.appearance {mode?: "auto" | "light" | "dark"}` (no mode: the next one,
 Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) and `view.theme {theme:
@@ -381,6 +410,17 @@ For MCP, use `lightcraft-cli mcp --connect 127.0.0.1:7980`: `command_run` reache
 `lightcraft://library`, `lightcraft://photo/active`, `lightcraft://develop/active` and
 `lightcraft://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine
 session; use connect mode for feedback from edits in the desktop app.
+
+In Detail with Edit open, `develop.focusNextControl` and `develop.focusPreviousControl`
+move keyboard focus between enabled slider tracks in expanded sections and return the
+`control` name. Press `.` or `,` to move, or click a track to start there. Use `=` or `+`
+to increase and `-` to decrease. Shift multiplies the step by five. These keys leave
+text entry alone. Grid thumbnail sizing and map zoom keep their usual keys.
+`develop.nudgeFocused {delta: -2}` queues two steps down on the focused track and returns
+the `control` and signed step count `queued`. Omit `delta` for one step up. A step uses
+the slider's display scale and stops at its limit. The row applies the edit on the next
+draw, so read back the active photo after the frame. Use `develop.adjust` for edits
+without an open panel.
 
 The import review's **Thumbnail size** slider is `slider:importThumbSize` in `ui.widgets`.
 `engine.execute {command: "view.importThumbSize", params: {size: 240}}` sets its size in points

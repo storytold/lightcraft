@@ -4,7 +4,8 @@
 //! ```text
 //! LightCraft Library/
 //!   catalog.snap   catalog.log      (lightcraft-catalog journal)
-//!   presets.json   view.json        (user presets + favourites; last source/sort/selection)
+//!   presets.json   view.json        (user presets + favourites, made and starred preset groups;
+//!                                    last source/sort/selection)
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
 //!   thumbs/        (rendered thumbnail cache, safe to delete)
 //!   Originals/     (photos imported with "copy into library")
@@ -251,6 +252,13 @@ fn disk_gate(folder: Option<&OpenedFolder>) -> Option<lightcraft_preview::WriteG
 struct PresetsFile {
     user: Vec<Preset>,
     favorites: Vec<String>,
+    /// Groups the user made by name, which stay while empty. Left out when there are none, so a
+    /// library that uses none keeps the file it had.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<String>,
+    /// Groups starred by name, listed first. Left out when there are none, as `groups` is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    favorite_groups: Vec<String>,
     /// Favourite profiles, and the recently applied ones (newest first).
     profile_favorites: Vec<String>,
     profile_recent: Vec<String>,
@@ -446,6 +454,23 @@ struct PrefsFile {
     captured_owned: Vec<serde_json::Value>,
 }
 
+/// The groups `presets.json` names: those the user made, which stay while empty, and the starred
+/// ones. A function of its own to keep `open_stores` within the complexity limit.
+fn restore_preset_groups(presets: &mut crate::presets::PresetList, groups: Vec<String>, favorite_groups: Vec<String>) {
+    // the file may have been edited by hand: the same limits as `preset.createGroup`
+    for g in groups {
+        let g = g.trim();
+        if !g.is_empty() && g.chars().count() <= crate::presets::MAX_GROUP_NAME {
+            presets.add_created_group(g.to_string());
+        }
+    }
+    // as stored: the star of a group with spaces around its name stays on it
+    for g in favorite_groups {
+        presets.set_favorite_group(&g, true);
+    }
+    presets.prune_favorite_groups();
+}
+
 fn presets_json(s: &Session) -> String {
     #[cfg(test)]
     PRESETS_SERIALIZED.with(|c| c.set(c.get() + 1));
@@ -453,6 +478,8 @@ fn presets_json(s: &Session) -> String {
     let f = PresetsFile {
         user: presets.iter().filter(|p| !p.builtin).cloned().collect(),
         favorites: presets.iter().filter(|p| p.builtin && p.favorite).map(|p| p.id.clone()).collect(),
+        groups: presets.created_groups().iter().cloned().collect(),
+        favorite_groups: presets.favorite_groups().iter().cloned().collect(),
         profile_favorites: s.profile_favorites.clone(),
         profile_recent: s.profile_recent.clone(),
     };
@@ -560,6 +587,8 @@ pub enum LibraryWarningKind {
     Settings,
     /// The saved map source can't be used (an Esri layer without an ArcGIS key): the map shows OpenStreetMap.
     MapSource,
+    /// XMP writes in the library being left could not finish.
+    Sidecars,
 }
 
 /// A warning about the open library: what it is about, and the text to show.
@@ -963,6 +992,27 @@ impl Session {
         self.save_settings_before_switch()
     }
 
+    /// A retry uses a library-local photo ID. Give the old library a last
+    /// chance to write it before the same number can name a different photo.
+    fn finish_sidecar_retries(&mut self) -> Result<Option<LibraryWarning>> {
+        if self.interaction.as_ref().is_some_and(|drag| drag.deferred_sidecar) {
+            // Opening directly, without close_library, discards the preview.
+            self.cancel_interaction()?;
+        }
+        if self.unsaved_sidecars.is_empty() {
+            return Ok(None);
+        }
+        self.retry_unsaved_sidecars();
+        if self.unsaved_sidecars.is_empty() {
+            return Ok(None);
+        }
+        self.unsaved_sidecars.clear();
+        Ok(Some(LibraryWarning {
+            kind: LibraryWarningKind::Sidecars,
+            text: "Some XMP sidecars in the previous library could not be written. Reopen that library and use Save Metadata to File when the folder is writable.".into(),
+        }))
+    }
+
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
     /// folder they write to, when they write to one: the thumbnail cache asks it too.
     fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
@@ -971,6 +1021,7 @@ impl Session {
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
+        let sidecar_notice = self.finish_sidecar_retries()?;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -1069,6 +1120,7 @@ impl Session {
             self.media.smart_dir = Some(d.clone());
         }
         // presets
+        self.presets.clear_group_names();
         if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
             for p in &mut self.presets {
                 p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
@@ -1090,6 +1142,7 @@ impl Session {
                 }
                 self.presets.push(u);
             }
+            restore_preset_groups(&mut self.presets, f.groups, f.favorite_groups);
             let known = |id: &String| {
                 crate::presets::profile(id).is_some()
                     || self.lut_profiles.iter().any(|p| &p.id == id)
@@ -1159,6 +1212,7 @@ impl Session {
                 .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
                 .chain(settings.warnings.into_iter().map(|text| LibraryWarning { kind: LibraryWarningKind::Settings, text }))
                 .chain(map_notice.map(|text| LibraryWarning { kind: LibraryWarningKind::MapSource, text }))
+                .chain(sidecar_notice)
                 .collect(),
             warnings_reported: 0,
             blocked: settings.blocked,
@@ -1333,6 +1387,13 @@ impl Session {
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
             }
         }
+        let _ = self.save_presets_if_due();
+        Ok(())
+    }
+
+    /// Write presets.json if the preset list (presets, made groups, stars) changed since it was last
+    /// written. A failed write stays due, retried by the next command and the frame loop.
+    fn save_presets_if_due(&mut self) -> std::result::Result<(), String> {
         let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self) && !l.blocked.contains(&"presets.json"));
         if !due {
             return Ok(());
@@ -1350,6 +1411,7 @@ impl Session {
             log::error!("library: presets: {e}");
             lib.presets_error = Some(format!("presets: {e}"));
             lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            return Err(e.to_string());
         } else {
             if lib.presets_error.take().is_some() {
                 log::info!("library: presets written to disk");
@@ -1568,9 +1630,10 @@ impl Session {
         true
     }
 
-    /// Before another library replaces this one: its pending prefs.json / locations.json writes
-    /// (which photos' GPS is LightCraft's, a saved location) are lost once it is replaced, so they
-    /// are tried once more and the open fails if one still can't be written. A prefs.json
+    /// Before another library replaces this one: its pending prefs.json / locations.json /
+    /// presets.json writes (which photos' GPS is LightCraft's, a saved location, a preset or preset
+    /// group) are lost once it is replaced, so they are tried once more and the open fails if one
+    /// still can't be written. A prefs.json
     /// unreadable at open is never written: it doesn't hold the switch back.
     fn save_settings_before_switch(&mut self) -> Result<()> {
         // (its log was flushed just before: ownership of what is in it is confirmed)
@@ -1587,6 +1650,9 @@ impl Session {
             && let Err(e) = self.save_locations()
         {
             return Err(EngineError::NotSaved(format!("the open library's saved locations aren't on disk yet, so it stays open: {e}")));
+        }
+        if let Err(e) = self.save_presets_if_due() {
+            return Err(EngineError::NotSaved(format!("the open library's presets aren't on disk yet, so it stays open: {e}")));
         }
         Ok(())
     }
