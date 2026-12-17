@@ -967,6 +967,11 @@ impl Session {
         // last-resort guard: a panic in a command is that command's error, not a crash
         let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
+        // (a command that removed a waiting Subject / Background mask or component, Reset Edits or a paste
+        // included, must not leave its request to fill a later mask that takes the same id)
+        if self.depth == 0 {
+            self.forget_stale_subject_requests();
+        }
         // an Auto white balance that stayed as it was (its photo's pixels didn't load) is told, not only logged
         if self.depth == 0 && !self.auto_wb_kept.is_empty() {
             let mut kept: Vec<u64> = std::mem::take(&mut self.auto_wb_kept).iter().map(|p| p.0).collect();

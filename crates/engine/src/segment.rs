@@ -805,7 +805,7 @@ impl Session {
         }
     }
 
-    /// After an undo, a redo or a masks edit: forget the Find Subject requests whose component isn't
+    /// After an undo, a redo or a command (a masks edit, Reset Edits, a paste): forget the Find Subject requests whose component isn't
     /// waiting at its place any more (the step removed its mask or component), so their result never fills
     /// another mask that takes the same id later, a plain Object mask included.
     pub(crate) fn forget_stale_subject_requests(&mut self) {
@@ -1263,7 +1263,19 @@ mod tests {
         }
         assert!(messages.len() >= 2, "{messages:?}");
         assert!(s.segmenter.subjects.is_empty() && s.segmenter.pending_clicks().is_none());
+        reset_forgets_a_waiting_subject(&mut s, id);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Reset Edits removes a waiting Subject mask: its request goes with it, so a plain Object mask
+    /// that takes the freed id isn't filled by it.
+    #[cfg(feature = "sam")]
+    fn reset_forgets_a_waiting_subject(s: &mut Session, id: PhotoId) {
+        s.execute("mask.add", &serde_json::json!({"kind": "subject"})).unwrap();
+        assert_eq!(s.segmenter.subjects.len(), 1);
+        s.execute("develop.reset", &serde_json::json!({})).unwrap();
+        assert!(s.develop_of(id).unwrap().masks.is_empty(), "the reset removed the mask");
+        assert!(s.segmenter.subjects.is_empty(), "its request is forgotten");
     }
 
     /// A Subject result for a request that isn't the component's latest (its mask undone and a new
