@@ -2292,3 +2292,44 @@ fn switching_the_conversion_on_again_by_the_eye_or_undo_retries_a_failed_measure
     let retry = s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
     assert!(retry["notMeasured"].is_string(), "{retry}");
 }
+
+/// A batch reads its frames without caching them, so the failure it remembers must not need a cached preview.
+#[test]
+fn converting_listed_flat_scans_without_a_cached_preview_reports_them_once() {
+    use crate::media::SourceLevel;
+    let flat = || lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![flat(), flat()]);
+    let params = json!({"photos": ids});
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let run = crate::cmd::negative::ConvertPlan::new(&mut s, &params).unwrap().run(&never, &|_, _| {}).unwrap();
+    for id in &ids {
+        s.media.forget(crate::PhotoId(*id));
+    }
+    let first = run.apply(&mut s).unwrap();
+    assert_eq!(first["notMeasured"].as_array().map(Vec::len), Some(2), "{first}");
+    assert!(ids.iter().all(|id| !s.media.has_source(crate::PhotoId(*id), SourceLevel::Preview)));
+    let plan = crate::cmd::negative::ConvertPlan::new(&mut s, &params).unwrap();
+    assert_eq!(plan.frames(), 0, "neither frame is read again");
+    let again = plan.run(&never, &|_, _| {}).unwrap().apply(&mut s).unwrap();
+    assert!(again.get("notMeasured").is_none(), "{again}");
+    // the same pixels decoded later are still the failed scan; other pixels are not
+    let id = crate::PhotoId(ids[0]);
+    s.media.insert(id, SourceLevel::Preview, std::sync::Arc::new(flat()));
+    let edit = s.execute("develop.negative", &json!({"photos": [ids[0]], "preset": "Gold 200"})).unwrap();
+    assert!(edit.get("notMeasured").is_none(), "{edit}");
+    s.media.insert(id, SourceLevel::Preview, std::sync::Arc::new(roll_frame(0.0)));
+    s.execute("develop.negative", &json!({"photos": [ids[0]]})).unwrap();
+    assert!(negative_of(&s, ids[0]).measured.is_some(), "the replacement scan is measured");
+}
+
+#[test]
+fn a_paste_that_cannot_measure_a_flat_scan_reports_it_once() {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![roll_frame(0.0), flat]);
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    let pasted = s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(pasted["notMeasured"][0]["id"], json!(ids[1]), "{pasted}");
+    let edit = s.execute("develop.negative", &json!({"preset": "Portra 400"})).unwrap();
+    assert!(edit.get("notMeasured").is_none(), "{edit}");
+}

@@ -38,6 +38,7 @@ mod tone_match;
 pub use cache::DenoiseIndex;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
+pub(crate) use cache::scan_fingerprint;
 pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
 pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
 pub(crate) use session::FrameRead;
@@ -72,6 +73,9 @@ pub struct MediaCache {
     /// Decoded previews, last use ([`lightcraft_preview::next_tick`]) and any frame that failed
     /// automatic film measurement. The failure expires with the pixels.
     previews: Vec<(PhotoId, DecodedSource, u64, Option<NegativeFrame>)>,
+    /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
+    /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
+    unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
     /// The last full-resolution originals (exports, zoomed views; ~300 MB each at 24 MP), with
     /// their last use. Normally one; see [`Self::set_full_capacity`].
     full: Vec<(PhotoId, DecodedSource, u64)>,

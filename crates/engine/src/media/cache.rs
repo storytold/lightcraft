@@ -57,6 +57,7 @@ impl Default for MediaCache {
             settings_hashes: SettingsHashes::default(),
             thumbs: Lru::new(THUMB_SOURCE_BYTES.min(budget)),
             previews: Vec::new(),
+            unmeasurable_scans: HashMap::new(),
             full: Vec::new(),
             full_capacity: 1,
             on_screen: None,
@@ -76,6 +77,19 @@ impl Default for MediaCache {
             camera_profiles: HashMap::new(),
         }
     }
+}
+
+/// What identifies a scan's pixels without holding them ([`MediaCache::remember_unmeasurable_frame`]).
+pub(crate) fn scan_fingerprint(image: &Rgb32f) -> lightcraft_preview::Hash128 {
+    let mut h = Hasher128::new();
+    h.u64(image.width as u64).u64(image.height as u64);
+    let mut buf = Vec::with_capacity(4096 * 12);
+    for chunk in image.data.chunks(4096) {
+        buf.clear();
+        buf.extend(chunk.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        h.update(&buf);
+    }
+    h.finish()
 }
 
 /// Memory for rendered previews out of the cache share: a quarter of it, so a big budget keeps
@@ -114,6 +128,7 @@ impl MediaCache {
         self.settings_hashes = SettingsHashes::default();
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
+        self.unmeasurable_scans.clear();
         self.full.clear();
     }
 
@@ -243,6 +258,7 @@ impl MediaCache {
 
     pub(crate) fn unmeasurable(&self, id: PhotoId, frame: super::NegativeFrame) -> bool {
         self.previews.iter().any(|entry| entry.0 == id && entry.3 == Some(frame))
+            || self.unmeasurable_scans.get(&id).is_some_and(|(failed, _)| *failed == frame)
     }
 
     /// Drop the failed measurement of photo `id`'s preview: the conversion went on or off, so the next
@@ -251,14 +267,13 @@ impl MediaCache {
         for entry in self.previews.iter_mut().filter(|e| e.0 == id) {
             entry.3 = None;
         }
+        self.unmeasurable_scans.remove(&id);
     }
 
-    /// [`Self::remember_unmeasurable`] for a failure found on a read that did not go through the cache: it marks the
-    /// photo's cached preview, if it has one (the same file gives the same pixels).
-    pub(crate) fn remember_unmeasurable_frame(&mut self, id: PhotoId, frame: super::NegativeFrame) {
-        if let Some(entry) = self.previews.iter_mut().find(|e| e.0 == id) {
-            entry.3 = Some(frame);
-        }
+    /// [`Self::remember_unmeasurable`] for a failure found on a read that may not be in the cache: it holds whether
+    /// or not the photo has a cached preview, until one with other pixels than `scan` ([`scan_fingerprint`]) arrives.
+    pub(crate) fn remember_unmeasurable_frame(&mut self, id: PhotoId, frame: super::NegativeFrame, scan: lightcraft_preview::Hash128) {
+        self.unmeasurable_scans.insert(id, (frame, scan));
     }
 
     pub(crate) fn remember_unmeasurable(&mut self, id: PhotoId, image: &Arc<Rgb32f>, frame: super::NegativeFrame) {
@@ -282,6 +297,12 @@ impl MediaCache {
                     .iter()
                     .find(|e| e.0 == id && (Arc::ptr_eq(&e.1.image, &img.image) || (e.3.is_some() && *e.1.image == *img.image)))
                     .and_then(|e| e.3);
+                if let Some((_, scan)) = self.unmeasurable_scans.get(&id)
+                    && !self.previews.iter().any(|e| e.0 == id && Arc::ptr_eq(&e.1.image, &img.image))
+                    && *scan != scan_fingerprint(&img.image)
+                {
+                    self.unmeasurable_scans.remove(&id);
+                }
                 self.previews.retain(|e| e.0 != id);
                 self.previews.push((id, img, tick, failed));
                 let cap = if self.preview_capacity == 0 { 4 } else { self.preview_capacity };
@@ -303,6 +324,7 @@ impl MediaCache {
     pub fn forget(&mut self, id: PhotoId) {
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
+        self.unmeasurable_scans.remove(&id);
         self.full.retain(|e| e.0 != id);
     }
 
