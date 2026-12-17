@@ -1731,6 +1731,31 @@ fn an_old_import_template_can_keep_the_event_tag_as_text() {
 }
 
 #[test]
+fn import_event_is_not_required_when_the_library_adds_in_place() {
+    use lightcraft_catalog::MemStore;
+    let root = temp_dir("import-event-add");
+    let mut s = Session::new().with_fs();
+    let stores = crate::library::LibraryStores {
+        dir: root.join("Library"),
+        catalog: Box::new(MemStore::new()),
+        files: Box::new(MemStore::new()),
+        on_disk: false,
+    };
+    s.open_library_in(stores, false).unwrap();
+    for (mode, seed) in [("copy", 1), ("move", 2)] {
+        let src = root.join(format!("{mode}.png"));
+        write_png(&src, seed);
+        let args = json!({"paths":[src], "mode":mode, "organize":"{event}", "rename":"{event}-{name}"});
+        let report = s.execute("library.import", &args).unwrap();
+        assert_eq!(ids(&report, "imported"), 1, "{report}");
+        assert!(src.is_file());
+        assert!(s.catalog.photos().any(|photo| matches!(&photo.source,lightcraft_catalog::Source::File {path} if Path::new(path)==src)));
+    }
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn import_event_is_literal_in_folder_and_file_names_and_lasts_one_import() {
     let root = temp_dir("import-event");
     let src = root.join("Card");
