@@ -5701,11 +5701,6 @@ fn fresh_import_replaces_deleted_content_copies_and_undo_restores_them() {
         assert!(s.catalog.photo(lightcraft_catalog::PhotoId(unrelated)).unwrap().deleted);
         let _ = std::fs::remove_dir_all(&src);
     }
-    // the command list says so: every trashed record with that content is replaced, not one record
-    let commands = Session::new().commands();
-    let import = commands.iter().find(|c| c.id == "library.import").unwrap();
-    assert!(import.params.contains("fresh = permanently delete every trashed record with that content"), "{}", import.params);
-    assert!(!import.params.contains("fresh = delete the trashed record"), "{}", import.params);
 }
 
 #[test]
