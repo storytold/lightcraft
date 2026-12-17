@@ -211,13 +211,18 @@ fn component(m: &XmpValue, container: &str, aspect: f64) -> Result<Value, String
             if pts.is_empty() {
                 return Err("empty brush".into());
             }
-            let erase = num(m, "crs:MaskValue").is_some_and(|v| v <= 0.0);
+            let mask_value = num(m, "crs:MaskValue");
+            let erase = mask_value.is_some_and(|v| v <= 0.0);
+            // an erase stroke is stored with `MaskValue` 0 (or negative); its coverage is capped at
+            // its density, so it takes full density and removes what earlier strokes painted
+            let density = if erase { 100.0 } else { (mask_value.unwrap_or(1.0) * 100.0).clamp(0.0, 100.0) };
             json!({"kind": "brush", "strokes": [{
                 "points": pts,
                 "size": num(m, "crs:Radius").unwrap_or(0.03).clamp(0.001, 1.0),
-                "feather": (num(m, "crs:CenterWeight").unwrap_or(0.5) * 100.0).clamp(0.0, 100.0),
+                // `CenterWeight` is the brush's hardness (0 fully soft, 1 fully hard), the opposite of feather
+                "feather": ((1.0 - num(m, "crs:CenterWeight").unwrap_or(0.5)) * 100.0).clamp(0.0, 100.0),
                 "flow": (num(m, "crs:Flow").unwrap_or(1.0) * 100.0).clamp(0.0, 100.0),
-                "density": (num(m, "crs:MaskValue").unwrap_or(1.0).abs() * 100.0).clamp(0.0, 100.0),
+                "density": density,
                 "erase": erase,
             }]})
         }
