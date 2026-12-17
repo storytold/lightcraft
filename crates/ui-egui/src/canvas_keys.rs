@@ -49,8 +49,15 @@ pub fn position_text(x: f64, y: f64) -> String {
 }
 
 /// The focusable stand-in for a handle drawn at `at`, named `name` with `value` (its position or
-/// size), registered for the control channel as `canvasHandle:<key>`.
+/// size), registered for the control channel as `canvasHandle:<key>`. Shows it, then reads the keys.
+/// A caller that moves the handle by the keys shows it at the moved place: [`read_keys`], then [`show`].
 pub fn handle(ui: &mut Ui, key: &str, name: &str, value: String, at: Pos2) -> HandleKeys {
+    show(ui, key, name, value, at);
+    read_keys(ui, key)
+}
+
+/// Show the stand-in for a handle drawn at `at` (see [`handle`]), with a focus ring when it has the focus.
+pub fn show(ui: &mut Ui, key: &str, name: &str, value: String, at: Pos2) {
     let id = id(key);
     let rect = Rect::from_center_size(at, vec2(14.0, 14.0));
     let resp = ui.interact(rect, id, egui::Sense::focusable_noninteractive());
@@ -60,9 +67,8 @@ pub fn handle(ui: &mut Ui, key: &str, name: &str, value: String, at: Pos2) -> Ha
         node.set_value(value);
     });
     crate::widgets::register(ui, format!("canvasHandle:{key}"), rect);
-    let mut out = HandleKeys::default();
     if !resp.has_focus() {
-        return out;
+        return;
     }
     mark_focused(ui.ctx(), id);
     // the arrows move the handle: egui keeps them from moving the focus to the nearest widget
@@ -72,6 +78,15 @@ pub fn handle(ui: &mut Ui, key: &str, name: &str, value: String, at: Pos2) -> Ha
     // a ring shows where the focus is
     ui.painter().circle_stroke(at, 9.0, egui::Stroke::new(2.0, ui.visuals().selection.stroke.color));
     ui.painter().circle_stroke(at, 11.0, egui::Stroke::new(1.0, egui::Color32::BLACK));
+}
+
+/// What the keys did to the stand-in registered as `key`: nothing unless it has the focus. The arrows,
+/// Return and Space are consumed.
+pub fn read_keys(ui: &Ui, key: &str) -> HandleKeys {
+    let mut out = HandleKeys::default();
+    if !ui.memory(|m| m.has_focus(id(key))) {
+        return out;
+    }
     ui.input_mut(|i| {
         let shift = i.modifiers.shift;
         let m = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };

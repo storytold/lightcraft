@@ -70,6 +70,8 @@ mod model_download;
 pub mod open_path;
 pub mod originals;
 mod pdf;
+#[cfg(not(target_arch = "wasm32"))]
+mod person_suggestions;
 pub mod prep;
 pub mod preset_import;
 pub mod preset_luminar;
@@ -163,6 +165,26 @@ pub(crate) struct BeforeStep {
     oldest: Option<UndoEntry>,
 }
 
+/// The Lens Blur fields an edit supplied (a paste, sync, Auto Sync or preset), which stay in the frame they came in
+/// when the edit also changes the photo's orientation. The default keeps none: all the photo's own Lens Blur
+/// geometry turns with it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LensBlurKeep {
+    pub(crate) area: bool,
+    pub(crate) shape: bool,
+    pub(crate) focus_strokes: bool,
+    pub(crate) blur_strokes: bool,
+}
+
+impl LensBlurKeep {
+    /// The fields the partial settings `partial` names under `lens_blur`.
+    pub(crate) fn of_partial(partial: &Value) -> Self {
+        let lens_blur = partial.get("lens_blur");
+        let has = |key: &str| lens_blur.is_some_and(|l| l.get(key).is_some());
+        Self { area: has("area"), shape: has("shape"), focus_strokes: has("focus_strokes"), blur_strokes: has("blur_strokes") }
+    }
+}
+
 /// One step a command has just committed ([`Session::committed_step`]), to take back if the command then fails.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CommittedStep {
@@ -173,6 +195,9 @@ pub(crate) struct CommittedStep {
     /// Where the step's op waits in the queue for the library's log, while it hasn't been written.
     pending: Option<usize>,
 }
+
+/// Verified input path, input hash and output hash for each conversion and its virtual copies.
+type ConversionHashes = HashMap<PhotoId, (String, String, String)>;
 
 /// One undo step: the inverse op and a label.
 #[derive(Clone, Debug)]
@@ -194,7 +219,7 @@ pub struct UndoEntry {
     /// Session-only selection displaced by removing photos from the displayed album.
     album_selection: Option<Box<(lightcraft_catalog::AlbumId, Selection)>>,
     /// The file bytes changed in a verified lossless DNG conversion, but its sensor data was kept.
-    pub(crate) preserve_faces: bool,
+    pub(crate) preserve_faces: Option<Arc<ConversionHashes>>,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -247,6 +272,8 @@ pub struct Interaction {
     pub original: Arc<DevelopSettings>,
     /// The timestamp paired with the original settings, including an originally unedited photo.
     pub original_edited: Option<String>,
+    /// A committed edit to this photo needs XMP once its live preview is gone.
+    pub deferred_sidecar: bool,
     /// Whether an edit during the interaction changed the crop itself. If none did, the crop the
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
@@ -848,11 +875,48 @@ impl Session {
         }
         let empty = Value::Object(Default::default());
         let params = if params.is_null() { &empty } else { params };
+        // the serial is the check's, not the command's: a command that refuses unknown keys never sees it, and a
+        // journaled call doesn't carry a serial that a replay would find ended
+        let stripped;
+        let params = if id != "develop.beginInteraction" && params.get("interaction").is_some() {
+            self.check_interaction_param(id, params)?;
+            stripped = {
+                let mut p = params.clone();
+                if let Some(o) = p.as_object_mut() {
+                    o.remove("interaction");
+                }
+                p
+            };
+            &stripped
+        } else {
+            params
+        };
         self.run_command(id, (journal && spec.journal).then_some(params), |s| (spec.run)(s, params)).map_err(|e| match e {
             // a shared parameter check ([`Session::targets`]) names the command it ran for
             EngineError::BadParams { cmd, msg } if cmd.is_empty() => EngineError::BadParams { cmd: id.to_string(), msg },
             e => e,
         })
+    }
+
+    /// Reject a command that names an `interaction` serial when that interaction is not the live
+    /// one. Calls that omit `interaction` (or pass `null`) keep the legacy behaviour.
+    fn check_interaction_param(&self, cmd: &str, params: &Value) -> Result<()> {
+        let Some(v) = params.get("interaction").filter(|v| !v.is_null()) else {
+            return Ok(());
+        };
+        let serial =
+            v.as_u64().ok_or_else(|| EngineError::BadParams { cmd: cmd.to_string(), msg: "`interaction` must be a non-negative integer".into() })?;
+        // serials count up from 1: 0 and anything past the last one issued never named an interaction
+        if serial == 0 || serial > self.interaction_serial {
+            return Err(EngineError::BadParams { cmd: cmd.to_string(), msg: format!("unknown interaction {serial}") });
+        }
+        match self.interaction_serial() {
+            Some(current) if current == serial => Ok(()),
+            Some(current) => {
+                Err(EngineError::BadParams { cmd: cmd.to_string(), msg: format!("interaction {serial} was replaced by interaction {current}") })
+            }
+            None => Err(EngineError::BadParams { cmd: cmd.to_string(), msg: format!("interaction {serial} has ended") }),
+        }
     }
 
     /// A build that ended is replaced by the next one before a frontend announced it: keep it (at most 16; the oldest
@@ -939,7 +1003,7 @@ impl Session {
         }
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
-            if r.is_ok() && !skip && self.xmp.auto_write && self.interaction.is_none() && self.pending_log.len() > log_start {
+            if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
                 self.auto_write_sidecars_since(log_start);
             }
         }
@@ -981,12 +1045,12 @@ impl Session {
     /// [`Session::commit`] for an op that brings its own white balance (a History step or version
     /// restore, a read of a sidecar): an Auto one is kept as it comes, not worked out again.
     pub(crate) fn commit_keeping_wb(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Keep, false)
+        self.commit_op(label, op, true, AutoWb::Keep, None)
     }
 
     /// A completed source read must leave newer pending reads usable.
     pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
-        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, false)
+        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, None)
     }
 
     /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
@@ -1006,11 +1070,18 @@ impl Session {
     }
 
     /// Convert verified equivalent sensor samples without discarding face results or the scan record.
-    pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Refresh, true)
+    pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op, verified: ConversionHashes) -> Result<()> {
+        self.commit_op(label, op, true, AutoWb::Refresh, Some(Arc::new(verified)))
     }
 
-    fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb, preserve_faces: bool) -> Result<()> {
+    fn commit_op(
+        &mut self,
+        label: &str,
+        mut op: Op,
+        invalidate_reads: bool,
+        auto_wb: AutoWb,
+        preserve_faces: Option<Arc<ConversionHashes>>,
+    ) -> Result<()> {
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
         // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
         self.auto_wb_memo.clear();
@@ -1022,7 +1093,7 @@ impl Session {
             self.end_interaction()?;
         }
         let fwd = op.clone();
-        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces) {
+        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref()) {
             Ok(inv) => (inv, None),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
                 let remaining = *remaining;
@@ -1065,7 +1136,7 @@ impl Session {
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
     fn apply_catalog(&mut self, op: Op) -> Result<Op> {
-        self.apply_through(op, Catalog::apply, true, false)
+        self.apply_through(op, Catalog::apply, true, None)
     }
 
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
@@ -1075,7 +1146,7 @@ impl Session {
         op: Op,
         apply: fn(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>,
         invalidate_reads: bool,
-        preserve_faces: bool,
+        preserve_faces: Option<&ConversionHashes>,
     ) -> Result<Op> {
         // Retain only the affected IDs while the catalog consumes the operation. Cloning an
         // import batch here would clone every photo, although commit already keeps the journal copy.
@@ -1175,8 +1246,8 @@ impl Session {
             self.media.forget(id);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if !preserve_faces {
-            for id in replaced {
+        for id in replaced {
+            if !preserve_faces.is_some_and(|verified| verified.contains_key(&id)) {
                 self.faces.content_replaced(id);
             }
         }
@@ -1198,6 +1269,18 @@ impl Session {
         result
     }
 
+    /// Changes when face embeddings or their display boxes are inserted, replaced, or cleared.
+    pub fn face_index_generation(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.faces.index.generation
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
     /// The box to cut a face's picture from: the detector's, when the scan has looked at the face (every face is then shown
     /// equally close, however loosely or tightly its own region was drawn), else the region's own box.
     pub fn face_view(&self, id: PhotoId, rect: lightcraft_geom::Rect) -> lightcraft_geom::Rect {
@@ -1214,7 +1297,7 @@ impl Session {
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         let fwd = op.clone();
-        let applied = self.apply_through(op, Catalog::apply, false, false);
+        let applied = self.apply_through(op, Catalog::apply, false, None);
         let changed = match &applied {
             Ok(_) => &fwd,
             Err(EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. })) => remaining,
@@ -1266,7 +1349,7 @@ impl Session {
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
         // Folder moves, partially applied file steps and lossless conversions stay on their own.
-        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces) {
+        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some()) {
             return;
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
@@ -1280,7 +1363,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares,
             album_selection: None,
-            preserve_faces: false,
+            preserve_faces: None,
         });
     }
 
@@ -1296,7 +1379,7 @@ impl Session {
         // per photo: its path before each step that sets it, in order
         let mut paths: HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
         for (i, step) in steps.iter().enumerate() {
-            for (id, before) in rename::file_sources(&step.op) {
+            for (id, before, _) in rename::file_sources(&step.op) {
                 paths.entry(id).or_default().push((i, before));
             }
         }
@@ -1458,7 +1541,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
-            preserve_faces: e.preserve_faces,
+            preserve_faces: e.preserve_faces.clone(),
         });
         Ok(e.label)
     }
@@ -1486,7 +1569,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: e.stem_shares.clone(),
             album_selection: None,
-            preserve_faces: e.preserve_faces,
+            preserve_faces: e.preserve_faces.clone(),
         })
     }
 
@@ -1529,7 +1612,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
-            preserve_faces: e.preserve_faces,
+            preserve_faces: e.preserve_faces.clone(),
         });
         Ok(e.label)
     }
@@ -1582,9 +1665,17 @@ impl Session {
         let moves = self.file_moves(op);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let mut shares = self.stem_shares(fs, &moves);
-        rename::overlay_shares(&mut shares, &entry.stem_shares);
-        if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
+        let (mut shares, displaces) = self.stem_shares(fs, &moves);
+        // (a file recorded as owner of a stem it had no packet at yet stays the owner only while the library still ranks
+        // it first there: a file that ranks higher now owns the packet, and it is not this photo's to take)
+        let decided: rename::StemShares = entry
+            .stem_shares
+            .iter()
+            .filter(|((a, b), share)| !(**share == rename::StemShare::Owner && rename::share_of(&shares, a, b) == Some(rename::StemShare::Sibling)))
+            .map(|(k, s)| (k.clone(), *s))
+            .collect();
+        rename::overlay_shares(&mut shares, &decided);
+        if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
@@ -1596,9 +1687,32 @@ impl Session {
             entry.retry_inverse = inverses;
             return Err(EngineError::Other(format!("can't move the files back: {message}")));
         }
-        match self.apply_through(op.clone(), Catalog::apply, true, entry.preserve_faces) {
-            Ok(inv) => {
+        // The kept raw or generated DNG can be replaced while its history entry is pending.
+        let mut verified = entry.preserve_faces.as_deref().cloned();
+        if let Some(hashes) = &mut verified {
+            let mut reads = HashMap::new();
+            if let Op::Batch { ops } = &op {
+                for step in ops {
+                    if let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = step
+                        && let Some((original, raw, dng)) = hashes.get(id)
+                    {
+                        let expected = if path == original { raw } else { dng };
+                        let actual = reads.entry(path).or_insert_with(|| cmd::missing::file_hash(path));
+                        if actual.as_ref() != Some(expected) {
+                            hashes.remove(id);
+                        }
+                    }
+                }
+            } else {
+                hashes.clear();
+            }
+        }
+        match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
+            Ok(mut inv) => {
                 self.remember_committed_develop(op);
+                if !moves.is_empty() {
+                    rename::repair_inverse_names(&mut inv);
+                }
                 match folder {
                     Some(f) if f.on_disk => cmd::browse::follow_folder(self, &f.from, &f.to),
                     Some(f) => relocate::follow_located(self, &f.from, &f.to),
@@ -1621,20 +1735,29 @@ impl Session {
                     self.remember_committed_develop(remaining);
                     self.pending_log.push(entry.op.clone());
                 }
-                let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-                let moved_back = rename::move_all_shared(fs, &back, &shares);
+                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, &moves, &shares, rename::file_sources(op), false);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
                     EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining }) => EngineError::Catalog(CatalogError::PartlyApplied {
                         cause,
-                        remaining: Box::new(rename::rest_after_move_back(*remaining, &moved_back)),
+                        remaining: Box::new(rename::rest_after_move_back(*remaining, &moved_back, corrections)),
                     }),
-                    e => e,
+                    // A rejected history op cannot be retried to undo its
+                    // own corrections. Give those changes to the opposite stack.
+                    EngineError::Catalog(cause) if !corrections.is_empty() => EngineError::Catalog(CatalogError::PartlyApplied {
+                        cause: Box::new(cause),
+                        remaining: Box::new(Op::Batch { ops: corrections }),
+                    }),
+                    e => {
+                        corrections.append(&mut entry.retry_inverse);
+                        entry.retry_inverse = corrections;
+                        e
+                    }
                 };
                 if let Err(mut be) = moved_back {
                     entry.retry_sidecars.append(&mut be.pending_sidecars);
-                    let moved = format!("the files could not all be moved back: {}", be.message);
+                    let moved = if be.files_back { be.message } else { format!("the files could not all be moved back: {}", be.message) };
                     return Err(match e {
                         // (what is left of the rollback must reach the undo and redo stacks all the same)
                         EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining }) => EngineError::Catalog(CatalogError::PartlyApplied {
@@ -1914,6 +2037,15 @@ impl Session {
             if o.contains_key("channel_mixer") {
                 o.insert("channel_mixer".into(), new_json["channel_mixer"].clone());
             }
+            // The crop rectangle is defined in the frame rotated by the straighten angle, so the two go
+            // over together: a rectangle alone would land in the wrong place on a photo whose angle
+            // differs, and Constrain Crop does not refit a carried rectangle. The aspect lock and the
+            // flips stay leaf-wise.
+            if let Some(c) = o.get_mut("crop").and_then(Value::as_object_mut)
+                && c.contains_key("geometry")
+            {
+                c.insert("geometry".into(), new_json["crop"]["geometry"].clone());
+            }
             // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
             // photo's whole measurement (null when it was cleared), never the leaves that changed.
             // Switching the conversion on sends it too, also through the section eye, where the
@@ -1923,14 +2055,16 @@ impl Session {
             let switched_on =
                 !lightcraft_pipeline::negative::enabled(old) && lightcraft_pipeline::negative::enabled(new) && new.negative.measured.is_some();
             let carries = switched_on
-                || o.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured") || n.contains_key("measure_neutral"));
+                || o.get("negative")
+                    .and_then(Value::as_object)
+                    .is_some_and(|n| n.contains_key("measured") || n.contains_key("measure_neutral") || n.contains_key("measure_border"));
             if carries {
                 let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
                 if let Some(n) = n.as_object_mut() {
                     // (no measurement before or after is no change to it: only the choice goes, and
                     // a target that has a measurement keeps its choice, see `auto_sync_ops`)
                     let unmeasured = old.negative.measured.is_none() && new.negative.measured.is_none();
-                    for k in ["measured", "measure_neutral"] {
+                    for k in ["measured", "measure_neutral", "measure_border"] {
                         if k == "measured" && unmeasured {
                             continue;
                         }
@@ -1973,12 +2107,14 @@ impl Session {
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
                     synced.negative.measure_neutral = d.negative.measure_neutral;
+                    synced.negative.measure_border = d.negative.measure_border;
                 }
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
                 let synced = self.fit_constrained_crop(x, synced);
-                (synced != *d).then(|| self.develop_op(x, synced, label)).flatten()
+                let keep = LensBlurKeep::of_partial(&delta);
+                (synced != *d).then(|| self.develop_op_with_lens_blur(x, synced, label, keep)).flatten()
             })
             .collect()
     }
@@ -2003,6 +2139,14 @@ impl Session {
 
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
+        self.develop_op_with_lens_blur(id, settings, label, LensBlurKeep::default())
+    }
+
+    /// [`Session::develop_op`] for an edit that may bring Lens Blur geometry in (a paste, sync,
+    /// Auto Sync or preset). `keep` names the Lens Blur fields the edit supplied: those stay in the
+    /// frame they came in, while the others (kept from the photo's own settings) turn with an
+    /// orientation change like the photo does.
+    pub(crate) fn develop_op_with_lens_blur(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep) -> Option<Op> {
         self.catalog.photo(id)?;
         let mut settings = settings;
         self.pin_denoiser(id, &mut settings);
@@ -2011,7 +2155,8 @@ impl Session {
         // the photo, not them); masks it brought in (paste, sync, a preset, a history step, a
         // sidecar), under the settings they came with, where they render now. Kept masks also
         // turn with an orientation change the edit makes (a sync or paste of the Crop group), and
-        // so do kept heal spots and red-eye corrections, which are in the same oriented frame.
+        // so do kept heal spots, red-eye corrections and Lens Blur geometry, which are in the same
+        // oriented frame.
         let before = match &self.interaction {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
@@ -2030,17 +2175,52 @@ impl Session {
                 }
             }
         }
-        // Spots and red eyes turn from the photo's current settings, not `before`: an open
-        // interaction's original is stale once an edit is committed mid-drag (Rotate Right then
-        // Left would then be Normal to Normal), and `rotate()` reads `develop_of` too.
+        // Spots, red eyes and the Lens Blur area and strokes turn from the photo's current
+        // settings, not `before`: an open interaction's original is stale once an edit is
+        // committed mid-drag (Rotate Right then Left would then be Normal to Normal), and
+        // `rotate()` reads `develop_of` too.
         if let Some(now) = self.develop_of(id)
             && let Some(t) = orientation_change(now.orientation, settings.orientation)
         {
             let kept_spot = |s: &lightcraft_develop::Spot| now.spots.contains(s);
             let kept_eye = |e: &lightcraft_develop::RedEye| now.red_eye.contains(e);
-            if (settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
+            // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval
+            // turns with the photo by becoming the other one
+            if !keep.shape
+                && settings.lens_blur.shape == now.lens_blur.shape
+                && settings.lens_blur.area.is_none()
+                && now.lens_blur.area.is_none()
+                && !t.to_parts().1.is_multiple_of(2)
+            {
+                settings.lens_blur.shape = match settings.lens_blur.shape {
+                    lightcraft_develop::FocusShape::Wide => lightcraft_develop::FocusShape::Tall,
+                    lightcraft_develop::FocusShape::Tall => lightcraft_develop::FocusShape::Wide,
+                    other => other,
+                };
+            }
+            let turn_area = !keep.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
+            let turn_focus = !keep.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
+            let turn_blur = !keep.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
+            if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
                 && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
             {
+                if turn_area && let Some(area) = &mut settings.lens_blur.area {
+                    lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
+                }
+                if turn_focus {
+                    for stroke in &mut settings.lens_blur.focus_strokes {
+                        if now.lens_blur.focus_strokes.contains(stroke) {
+                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+                        }
+                    }
+                }
+                if turn_blur {
+                    for stroke in &mut settings.lens_blur.blur_strokes {
+                        if now.lens_blur.blur_strokes.contains(stroke) {
+                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+                        }
+                    }
+                }
                 for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
                     lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
                 }
@@ -2107,6 +2287,7 @@ impl Session {
             auto_unresolved: false,
             original,
             original_edited,
+            deferred_sidecar: false,
             crop_edited: false,
             superseded: None,
         });
@@ -2162,13 +2343,19 @@ impl Session {
             if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) || *cur != *start {
                 self.apply_silent(Op::SetDevelop { id: i.photo, settings: start, label: i.label, edited: start_edited })?;
             }
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
             return Ok(());
         }
         // Restore the start silently, then commit the final value as one step. A conversion that changed works its Auto
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
-        self.set_develop(i.photo, last, &i.label)
+        self.set_develop(i.photo, last, &i.label)?;
+        // Inside a command, its ordinary auto-write already covers this commit.
+        if self.depth == 0 {
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+        }
+        Ok(())
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
@@ -2180,6 +2367,7 @@ impl Session {
                 None => (i.original, i.original_edited),
             };
             self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
         }
         Ok(())
     }

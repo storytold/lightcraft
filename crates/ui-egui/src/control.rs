@@ -26,6 +26,10 @@ pub type ControlResponse = Value;
 /// response belongs to the snapshotted library, never a different library opened meanwhile.
 fn smart_preview_status(app: &mut LightcraftApp, params: &Value, reply: Sender<Value>) -> Outcome {
     const LABEL: &str = "Smart Preview Status";
+    // A disconnected client may retry while its previous filesystem probe is still blocked.
+    if app.tasks.is_running(LABEL) {
+        return err("photo.smartPreview is already checking availability");
+    }
     let job = match lightcraft_engine::cmd::previews::smart_status_job(&app.session, params) {
         Ok(job) => job,
         Err(e) => return err(e.to_string()),
@@ -161,6 +165,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "canvasRect": app.canvas_rect.map(rect_json),
         "imageRect": app.image_rect.map(rect_json),
         "scroll": {"grid": app.grid_scroll, "filmstrip": app.film_scroll},
+        "secondWindow": crate::panels::second::inspect(app),
         "active": app.session.active().map(|p| p.0),
         "selection": app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>(),
         "activeMask": app.session.active_mask,
@@ -506,6 +511,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.collapsed_sidebar.clear();
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
+                    u.second_follow = app.ui.second_follow;
+                    u.masks_hidden = app.ui.masks_hidden.clone();
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;
@@ -522,9 +529,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_photo = app.ui.crop_pan_photo;
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
+                    // the Map view's state that isn't saved (a copied position, Show Map approvals)
+                    u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
-                    crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
+                    crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    app.end_stale_mask_preview();
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn
                         app.ui.note_right();

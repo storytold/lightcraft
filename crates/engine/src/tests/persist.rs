@@ -658,7 +658,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         retry_sidecars: Vec::new(),
         stem_shares: Default::default(),
         album_selection: None,
-        preserve_faces: false,
+        preserve_faces: None,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -726,7 +726,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         retry_sidecars: Vec::new(),
         stem_shares: Default::default(),
         album_selection: None,
-        preserve_faces: false,
+        preserve_faces: None,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };
@@ -778,6 +778,25 @@ fn opening_another_library_over_unsaved_settings_fails_and_keeps_this_one() {
     s.open_library_in(other, false).unwrap();
     let prefs = files.files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
     assert!(String::from_utf8_lossy(&prefs).contains(&id.0.to_string()), "written before the switch");
+}
+
+/// The same for presets.json: a preset group made while it can't be written isn't dropped by
+/// opening another library, which fails until it is written.
+#[test]
+fn opening_another_library_over_unsaved_presets_fails_and_keeps_this_one() {
+    let files = Flaky::default();
+    let mut s = open_files(&files);
+    files.set_failing(true);
+    s.execute("preset.createGroup", &json!({"name": "Clients"})).unwrap();
+    let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    let e = s.open_library_in(other, false).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert!(s.presets.created_groups().contains("Clients"), "this library's group is still held");
+    files.set_failing(false);
+    let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(other, false).unwrap();
+    let presets = files.files.files.lock().unwrap().get("presets.json").cloned().unwrap_or_default();
+    assert!(String::from_utf8_lossy(&presets).contains("Clients"), "written before the switch");
 }
 
 /// Opening another library while this one's changes are still queued (the catalog log couldn't

@@ -106,7 +106,18 @@ impl PreviewPath {
     /// Existing but incompatible/damaged proxies must not make the opening refresh look complete.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn needs_refresh(&self, is_stale: impl FnOnce(&Path) -> bool) -> bool {
-        self.candidates().iter().any(|path| path.exists()) && self.load_with_path().map_or(true, |(path, _)| is_stale(&path))
+        // An opening scan checks framing, interpretation and versions. Full JPEG validation
+        // belongs to the worker about to reuse or render the pixels.
+        let mut found = self.legacy_sensor_orf && self.candidates().iter().any(|path| path.exists());
+        for path in self.load_candidates() {
+            if path.exists() {
+                found = true;
+                if is_valid(&path) && self.raw.is_none_or(|raw| stored_raw(&path) == Some(raw)) {
+                    return is_stale(&path);
+                }
+            }
+        }
+        found
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -143,7 +154,18 @@ fn load_compatible(path: &Path, expected: Option<bool>) -> Result<crate::media::
 /// Locate any existing proxy for retention/repair, in either layout or identity.
 /// Use `PreviewPath` loading to check whether its pixels are compatible.
 pub fn file_path(dir: &Path, p: &Photo) -> PathBuf {
-    PreviewPath::new(dir, p).resolve()
+    let current = PreviewPath::new(dir, p).resolve();
+    if let Some(raw) = raw_interpretation(p) && !current.exists() {
+        // Undo may have changed the interpretation since the last Build. Only retention
+        // considers this other identity, never loading, rendering or discarding.
+        let mut other = p.clone();
+        other.preview_only = raw.then(String::new);
+        let retained = PreviewPath::new(dir, &other).resolve();
+        if retained.exists() {
+            return retained;
+        }
+    }
+    current
 }
 
 /// Resolve a sharded path to an older flat file when present. Call only off the UI thread:
@@ -268,6 +290,11 @@ struct SmartFacts {
     lens: Option<lightcraft_develop::EmbeddedLens>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
+    /// `SourceInfo::default_tone`. Smart previews are built without the photo's camera profile, so this is `None` for
+    /// them today and an offline photo renders on its stored camera tone (`docs/default-tone.md`); recorded so a
+    /// preview built with the profile can carry it without a format change.
+    #[serde(default)]
+    default_tone: Option<f32>,
     /// Apple ProRAW's profile curve for Lightroom's tone chain (absent before version 4: such a
     /// proxy renders ProRAW on the camera-curve path, retaining V16 behavior).
     #[serde(default, deserialize_with = "lenient_proraw")]
@@ -415,6 +442,7 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             lens: i.lens,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
+            default_tone: i.default_tone,
             proraw: i.proraw.as_deref().cloned(),
             mattes: matte_list,
         };
@@ -487,10 +515,12 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         lens: f.lens,
         camera_color: f.camera_color.map(Arc::new),
         camera_tone: tone,
+        default_tone: f.default_tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
         proraw: f.proraw.map(Arc::new),
         native_long: None,
+        native_size: None,
     });
     Ok((img, tone, info))
 }

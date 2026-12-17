@@ -8,11 +8,20 @@ impl crate::Session {
     /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
     fn smart_wb_key(&self, p: &Photo) -> u64 {
+        self.source_wb_key(p, None)
+    }
+
+    fn source_wb_key(&self, p: &Photo, source: Option<&SourceRef>) -> u64 {
         let (Some(dir), Source::File { path }) = (&self.media.smart_dir, &p.source) else { return 0 };
         if !p.develops_raw() || p.relative_wb() || !self.media.availability.is_offline(path) {
             return 0;
         }
-        if !self.media.smart_availability.exists(dir, p) {
+        let proxy = match source {
+            Some(SourceRef::Loaded(decoded) | SourceRef::Fit { from: decoded, .. }) => decoded.from_proxy,
+            Some(SourceRef::Smart { .. }) => true,
+            _ => self.media.smart_availability.exists(dir, p),
+        };
+        if !proxy {
             // Keep the original's cached render available when there is no Smart Preview.
             return 0;
         }
@@ -106,7 +115,7 @@ impl crate::Session {
         let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
         let lens = super::quick::lens_key(&p);
-        let smart_wb = self.smart_wb_key(&p);
+        let smart_wb = self.source_wb_key(&p, Some(&source));
         let key = settings_hash
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -269,7 +278,7 @@ impl crate::Session {
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
             ai_defringe.as_ref(),
         );
-        let smart_wb = self.smart_wb_key(&p);
+        let smart_wb = self.source_wb_key(&p, Some(&source));
         let denoised = |ck: Hash128| {
             if denoise_salt == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish() }
         };
@@ -339,7 +348,7 @@ impl crate::Session {
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
             ai_defringe.as_ref(),
         );
-        let smart_wb = self.smart_wb_key(&p);
+        let smart_wb = self.source_wb_key(&p, Some(&source));
         let ck = Self::with_smart_wb(base, smart_wb);
         let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), view: None };
         // (a raw's embedded preview has no correction: a corrected tile is rendered)
@@ -840,6 +849,37 @@ impl crate::Session {
         level: SourceLevel,
     ) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
+        let reads = self.frame_reads(asked, level);
+        let loaded: Vec<Result<super::source::DecodedSource, String>> = reads.par_iter().map(FrameRead::load).collect();
+        loaded
+            .into_iter()
+            .zip(reads)
+            .map(|(r, read)| {
+                let FrameRead { id, photo, learns, stores, .. } = read;
+                let r = r.map(|r| {
+                    let image = r.image.clone();
+                    if learns && let Some(info) = &r.info {
+                        self.learn_as_shot_wb(id, info);
+                    }
+                    // read before the insert: the cache's budget may evict this very entry, and
+                    // the header facts alone lack the decoder's camera colour
+                    let facts = match r.info {
+                        Some(_) => r.info_or(photo.as_deref().map(source_info).unwrap_or_default()),
+                        None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
+                    };
+                    if stores {
+                        self.media.insert_source(id, level, r);
+                    }
+                    (image, facts)
+                });
+                (id, r)
+            })
+            .collect()
+    }
+
+    /// How to read each of `asked` at `level`, as [`Session::sources_with`] reads them, without reading any: the
+    /// reads can run on another thread ([`FrameRead::load`]) while the session stays in use.
+    pub(crate) fn frame_reads(&mut self, asked: &[(PhotoId, Option<Arc<DevelopSettings>>)], level: SourceLevel) -> Vec<FrameRead> {
         // (`learns`: whether the decode is of the photo as it is, so what it reads of the file is the file's: a camera
         // profile the photo doesn't have yet changes the as-shot white a decode reads)
         // (`stores`: whether the decode may take the photo's place in the cache. One made with another camera profile or
@@ -865,43 +905,43 @@ impl crate::Session {
             .collect();
         // (a smart preview keeps the file's own colour, no camera profile: a read made with another profile than the
         // photo's isn't served from it, whether it stands in for an offline original or an unreadable file)
-        let refs: Vec<(PhotoId, Option<SourceRef>, bool)> =
-            photos.iter().map(|(id, photo, _, _, profiled)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)), *profiled)).collect();
-        let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> = refs
-            .into_par_iter()
-            .map(|(id, r, other_profile)| {
-                let r = r.ok_or_else(|| "no such photo".to_string()).and_then(|mut r| {
-                    if other_profile {
-                        without_proxy(&mut r)?;
-                    }
-                    r.load_source()
-                });
-                (id, r)
-            })
-            .collect();
-        loaded
+        photos
             .into_iter()
-            .zip(photos)
-            .map(|((id, r), (_, photo, learns, stores, _))| {
-                let r = r.map(|r| {
-                    let image = r.image.clone();
-                    if learns && let Some(info) = &r.info {
-                        self.learn_as_shot_wb(id, info);
-                    }
-                    // read before the insert: the cache's budget may evict this very entry, and
-                    // the header facts alone lack the decoder's camera colour
-                    let facts = match r.info {
-                        Some(_) => r.info_or(photo.as_deref().map(source_info).unwrap_or_default()),
-                        None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
-                    };
-                    if stores {
-                        self.media.insert_source(id, level, r);
-                    }
-                    (image, facts)
-                });
-                (id, r)
+            .map(|(id, photo, learns, stores, other_profile)| {
+                let source = photo.as_ref().map(|p| self.media.source_ref(p, level));
+                FrameRead { id, photo, source, learns, stores, other_profile }
             })
             .collect()
+    }
+
+    /// Record what a worker's reads found of the photos' files that the catalog doesn't have yet (the as-shot white
+    /// balance), as [`Session::sources_with`] does for its own: `(photo, the decoder's facts)` of each read with `learns`.
+    pub(crate) fn learn_from_reads(&mut self, learned: &[(PhotoId, SourceInfo)]) {
+        for (id, info) in learned {
+            self.learn_as_shot_wb(*id, info);
+        }
+    }
+}
+
+/// One photo's read of a source at a level, made ready by [`Session::frame_reads`] to run without the session.
+pub(crate) struct FrameRead {
+    pub id: PhotoId,
+    photo: Option<Arc<Photo>>,
+    source: Option<SourceRef>,
+    /// The decode is of the photo as it is (see [`Session::frame_reads`]).
+    pub learns: bool,
+    stores: bool,
+    other_profile: bool,
+}
+
+impl FrameRead {
+    /// Decode the source.
+    pub fn load(&self) -> Result<super::source::DecodedSource, String> {
+        let mut r = self.source.clone().ok_or_else(|| "no such photo".to_string())?;
+        if self.other_profile {
+            without_proxy(&mut r)?;
+        }
+        r.load_source()
     }
 }
 

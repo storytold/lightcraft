@@ -832,6 +832,7 @@ fn launch_build(
 /// One proxy job, including its compatible older identity and applicable versions.
 #[cfg(not(target_arch = "wasm32"))]
 struct SmartJob {
+    refresh_only: bool,
     id: lightcraft_catalog::PhotoId,
     path: crate::smart::PreviewPath,
     source: Option<crate::media::SourceRef>,
@@ -840,7 +841,7 @@ struct SmartJob {
 }
 
 /// Shared with catalog edits for the lifetime of a discard. A worker holds this
-/// lock only while checking and removing one path.
+/// lock only while deciding which path to remove. SMART_WRITE serializes disk changes.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) struct DiscardRetention {
@@ -1004,12 +1005,16 @@ fn smart_run(
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
     }
-    for SmartJob { id, path, source, ages, availability } in jobs {
+    for SmartJob { id, path, source, ages, availability, refresh_only } in jobs {
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
             break;
         }
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let candidates = path.candidates();
+        // A discard can finish between the opening scan and this writer taking SMART_WRITE.
+        if refresh_only && !candidates.iter().any(|candidate| candidate.exists()) {
+            continue;
+        }
         // Read either the new shard or a pre-upgrade flat file, without making new work
         // depend on having the original online.
         if let Some(retention) = discard {
@@ -1022,6 +1027,7 @@ fn smart_run(
                 if guard.counts.contains_key(path) {
                     continue;
                 }
+                drop(guard);
                 match std::fs::remove_file(path) {
                     Ok(()) => n.removed += 1,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1169,7 +1175,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         // Decode the original afresh, with the photo's hot-pixel setting. Cached sources may
         // carry an imported profile or predate the lens database captured by smart_run.
         let source = (!discard).then(|| s.media.origin_ref_of(&ph, crate::media::SourceLevel::Preview.max_edge()));
-        jobs.push(SmartJob { id, path, source, ages: Ages::of(&ph), availability: s.media.smart_availability.clone() });
+        jobs.push(SmartJob { refresh_only: false, id, path, source, ages: Ages::of(&ph), availability: s.media.smart_availability.clone() });
     }
     let custom = s.smart_previews_dir.is_some();
     let retention = discard.then(|| Arc::new(std::sync::Mutex::new(DiscardRetention::new(&dir, selected, &jobs, &s.catalog))));
@@ -1274,6 +1280,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
     let jobs: Vec<SmartJob> = photos
         .iter()
         .map(|p| SmartJob {
+            refresh_only: true,
             id: p.id,
             path: crate::smart::PreviewPath::new(&dir, p),
             source: Some(s.media.origin_ref_of(p, max_edge)),
@@ -1396,7 +1403,12 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
 /// Snapshot a status query without filesystem work. The returned job checks both the original
 /// and proxy on its caller's thread, so desktop control requests can run it on a worker.
 pub fn smart_status_job(s: &Session, p: &Value) -> Result<impl FnOnce() -> Value + Send + 'static> {
-    let id = s.targets(p)?.first().copied().ok_or_else(|| bad("photo.smartPreview", "no photo"))?;
+    const COMMAND: &str = "photo.smartPreview";
+    let targets = s.targets(p).map_err(|error| match error {
+        crate::EngineError::BadParams { cmd, msg } if cmd.is_empty() => bad(COMMAND, msg),
+        other => other,
+    })?;
+    let id = targets.first().copied().ok_or_else(|| bad(COMMAND, "no photo"))?;
     let photo = s.catalog.photo(id);
     let original = photo.and_then(|p| match &p.source {
         lightcraft_catalog::Source::File { path } => Some(path.clone()),
@@ -1620,7 +1632,25 @@ mod smart_provenance_tests {
     }
 
     fn job(dir: &Path, photo: &Photo, source: SourceRef, ages: Ages) -> SmartJob {
-        SmartJob { id: photo.id, path: PreviewPath::new(dir, photo), source: Some(source), ages, availability: Default::default() }
+        SmartJob { refresh_only: false, id: photo.id, path: PreviewPath::new(dir, photo), source: Some(source), ages, availability: Default::default() }
+    }
+
+    #[test]
+    fn opening_refresh_cannot_recreate_a_discarded_proxy() {
+        let dir = temp("discard-before-refresh").unwrap();
+        let photo = rendered_photo(&dir, 1, "original.jpg");
+        let source = crate::media::DecodedSource::new(Arc::new(lightcraft_raster::Rgb32f::new(32, 24)), None);
+        let mut queued = job(&dir, &photo, SourceRef::Loaded(Box::new(source)), Ages::of(&photo));
+        queued.refresh_only = true;
+        let path = queued.path.write_path().to_owned();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"incomplete").unwrap();
+        assert!(queued.path.needs_refresh(|_| false));
+        std::fs::remove_file(&path).unwrap();
+        let result = smart_run(&dir, true, None, vec![queued], None).unwrap();
+        assert_eq!(result.built, 0);
+        assert!(result.failed.is_empty());
+        assert!(!path.exists());
     }
 
     #[test]

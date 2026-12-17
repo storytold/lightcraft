@@ -62,6 +62,11 @@ pub(super) fn library_hashes<'a>(
         return by_hash;
     }
     for p in photos {
+        if let Some(raw) = p.imported_raw_hash()
+            && wanted.contains(raw)
+        {
+            by_hash.entry(raw.to_owned()).or_insert(p.id);
+        }
         if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())
         {
@@ -287,7 +292,7 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
             // (nanoseconds since the epoch fit a u64 until 2554; earlier times count as the epoch)
             Some(t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)))
         }),
-        SortKey::ImportDate | SortKey::EditDate | SortKey::Rating | SortKey::FileName => {
+        SortKey::ImportDate | SortKey::EditDate | SortKey::Rating | SortKey::Flag | SortKey::FileName => {
             files.sort_by(|a, b| directed(cmp_name(&name(a), &name(b))));
             !cancel.load(Relaxed)
         }
