@@ -46,6 +46,20 @@ pub const AHEAD: usize = 2;
 /// Seconds the playback controls stay after the pointer last moved.
 pub const CONTROLS_SECS: f64 = 2.5;
 
+/// Enter photo-only Full Screen Preview (`F`), requesting native window full screen when the
+/// window is not already full screen so the OS title bar is hidden (#3564).
+pub(crate) fn begin_full_screen_preview(app: &mut LightcraftApp) {
+    let was_fullscreen = app.ui.window_fullscreen.unwrap_or(app.window_is_fullscreen);
+    app.fullscreen_preview_entered_window = !was_fullscreen;
+    if !was_fullscreen {
+        app.ui.window_fullscreen = Some(true);
+    }
+    app.ui.fullscreen = true;
+    app.ui.zoom = crate::state::Zoom::Fit;
+    app.ui.tool.clear();
+    app.end_drag();
+}
+
 /// A running slideshow.
 #[derive(Clone, Debug)]
 pub struct Run {
@@ -96,11 +110,19 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
     Ok(out)
 }
 
-/// End the slideshow (back to the view it started from, on the last photo shown).
+/// End the photo presentation (slideshow or preview), release its slides, and restore any native
+/// window full-screen state that Full Screen Preview acquired.
 pub fn end(app: &mut LightcraftApp) {
     app.ui.slideshow = None;
     app.ui.fullscreen = false;
     app.renderer.release_slides(&[]);
+    if std::mem::take(&mut app.fullscreen_preview_entered_window) {
+        if app.ui.window_fullscreen == Some(true) && !app.window_is_fullscreen {
+            app.ui.window_fullscreen = None;
+        } else {
+            app.ui.window_fullscreen = Some(false);
+        }
+    }
 }
 
 /// The slideshow's own commands (the playback controls and their keys).

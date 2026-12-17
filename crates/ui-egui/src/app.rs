@@ -226,6 +226,8 @@ impl LightcraftApp {
             slideshow_export_reported: true,
             hover_preview: None,
             window_is_fullscreen: false,
+            fullscreen_preview_entered_window: false,
+            window_maximized_before_fullscreen: false,
             gpu_applied: None,
             gpu_notice: false,
             disk_space_notice: false,
@@ -1239,10 +1241,14 @@ impl LightcraftApp {
         self.sync_theme(&ctx);
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
+        self.flush_window_fullscreen(&ctx);
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
         // Capture for the next input pass using the sidebar visibility and focus just drawn.
         crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
+        if !ctx.will_discard() && self.flush_window_fullscreen(&ctx) {
+            ctx.request_repaint();
+        }
         self.capture_ui_completion(&ctx);
     }
 }

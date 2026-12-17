@@ -597,8 +597,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
+                    let ends_full_screen = app.ui.fullscreen && !u.fullscreen;
+                    u.window_fullscreen = app.ui.window_fullscreen;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    if ends_full_screen {
+                        crate::panels::slideshow::end(app);
+                    }
                     app.end_stale_mask_preview();
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn

@@ -1,0 +1,291 @@
+//! Full-screen preview (`F`, `view.fullScreenPreview`) hides the OS title bar by requesting
+//! native window full screen when windowed, and restores the windowed state on exit without
+//! disturbing pre-existing or manual window full-screen toggles (#3564).
+
+use std::time::Duration;
+
+use egui::{Event, Key, Modifiers, ViewportCommand};
+use serde_json::json;
+
+use crate::headless::Headless;
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_secs(10);
+
+fn demo_app(tag: &str) -> (crate::tests::fixtures::SyntheticLibrary, Headless) {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_photos(tag, 2);
+    let mut app = lib.app();
+    app.ui.settings.gpu = false;
+    app.services.local_places = Some(Vec::new());
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    (lib, h)
+}
+
+fn key_down(h: &mut Headless, k: Key) {
+    h.app.synthetic.push(Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+}
+
+fn key_up(h: &mut Headless, k: Key) {
+    h.app.synthetic.push(Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+}
+
+fn key(h: &mut Headless, k: Key) {
+    key_down(h, k);
+    key_up(h, k);
+}
+
+fn run(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_json::Value {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+    r["result"].clone()
+}
+
+#[test]
+fn f_enters_native_fullscreen_and_f_or_escape_restores_windowed_state() {
+    let (_lib, mut h) = demo_app("fullscreen-window-toggle");
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen);
+    h.window_commands.clear();
+
+    // Single key-down step must enter both preview and native full screen immediately.
+    key_down(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen, "F enters full-screen preview");
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen, "F enters native window full screen on the same frame");
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true)]);
+    key_up(&mut h, Key::F);
+
+    // Pressing F again exits preview and restores the windowed state on the same frame.
+    h.window_commands.clear();
+    key_down(&mut h, Key::F);
+    assert!(!h.app.ui.fullscreen, "second F exits full-screen preview");
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen, "second F restores windowed state");
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false)]);
+    key_up(&mut h, Key::F);
+
+    // Re-enter with F, then exit with Escape.
+    h.window_commands.clear();
+    key(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen && h.app.window_is_fullscreen && h.window_fullscreen);
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true)]);
+
+    h.window_commands.clear();
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen, "Escape exits full-screen preview");
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen, "Escape restores windowed state");
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false)]);
+}
+
+#[test]
+fn full_screen_preview_preserves_preexisting_window_fullscreen() {
+    let (_lib, mut h) = demo_app("fullscreen-window-preexisting");
+    run(&mut h, "view.enterFullScreen", json!({"on": true}));
+    h.step();
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen);
+    h.window_commands.clear();
+
+    key(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen, "F enters full-screen preview");
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen);
+    assert!(h.window_commands.is_empty(), "preview does not re-request fullscreen when already active");
+
+    key(&mut h, Key::F);
+    assert!(!h.app.ui.fullscreen, "F exits full-screen preview");
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen, "exiting preview preserves pre-existing native fullscreen");
+    assert!(h.window_commands.is_empty());
+
+    key(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen);
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen, "Escape exits full-screen preview");
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen, "Escape also preserves pre-existing native fullscreen");
+    assert!(h.window_commands.is_empty());
+}
+
+#[test]
+fn manual_window_fullscreen_toggle_during_preview_takes_ownership() {
+    let (_lib, mut h) = demo_app("fullscreen-window-manual");
+
+    // Enter preview (native fullscreen ON), then manually toggle window fullscreen OFF via Ctrl/Cmd+Shift+F.
+    key(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen && h.app.window_is_fullscreen && h.window_fullscreen);
+    h.window_commands.clear();
+
+    let result = run(&mut h, "view.enterFullScreen", json!({}));
+    assert_eq!(result["windowFullscreen"], false);
+    h.step();
+    assert!(h.app.ui.fullscreen, "manual window toggle does not exit photo preview");
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen, "manual toggle takes window back to windowed");
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false)]);
+
+    h.window_commands.clear();
+    key(&mut h, Key::F);
+    assert!(!h.app.ui.fullscreen);
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen);
+    assert!(h.window_commands.is_empty(), "leaving preview after manual toggle off sends no redundant Fullscreen(false)");
+
+    // Enter preview (native fullscreen ON), toggle OFF then back ON manually, then exit via Escape.
+    key(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen && h.app.window_is_fullscreen && h.window_fullscreen);
+    let r_off = run(&mut h, "view.enterFullScreen", json!({}));
+    assert_eq!(r_off["windowFullscreen"], false);
+    h.step();
+    let r_on = run(&mut h, "view.enterFullScreen", json!({}));
+    assert_eq!(r_on["windowFullscreen"], true);
+    h.step();
+    assert!(h.app.ui.fullscreen && h.app.window_is_fullscreen && h.window_fullscreen);
+
+    h.window_commands.clear();
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen, "Escape exits photo preview");
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen, "manual fullscreen ON stays in effect after leaving preview");
+    assert!(h.window_commands.is_empty());
+}
+
+#[test]
+fn exiting_preview_via_other_commands_or_ui_set_restores_windowed_state() {
+    let (_lib, mut h) = demo_app("fullscreen-window-exits");
+
+    for (label, exit_fn) in [
+        (
+            "view.colorMixer",
+            Box::new(|h: &mut Headless| {
+                run(h, "view.colorMixer", json!({"tab": "mixer"}));
+            }) as Box<dyn FnOnce(&mut Headless)>,
+        ),
+        (
+            "photo.convertNegative",
+            Box::new(|h: &mut Headless| {
+                run(h, "photo.convertNegative", json!({}));
+            }),
+        ),
+        (
+            "tool.enablePainting",
+            Box::new(|h: &mut Headless| {
+                run(h, "tool.enablePainting", json!({}));
+            }),
+        ),
+        (
+            "ui.set fullscreen false",
+            Box::new(|h: &mut Headless| {
+                let r = h.request("ui.set", json!({"fullscreen": false}), T);
+                assert_eq!(r["ok"], true, "{r}");
+            }),
+        ),
+    ] {
+        run(&mut h, "view.fullScreenPreview", json!({}));
+        h.step();
+        assert!(h.app.ui.fullscreen && h.app.window_is_fullscreen && h.window_fullscreen, "{label}: entered preview");
+        h.window_commands.clear();
+
+        exit_fn(&mut h);
+        h.step();
+        assert!(!h.app.ui.fullscreen, "{label}: exited preview");
+        assert!(!h.app.window_is_fullscreen && !h.window_fullscreen, "{label}: restored windowed state");
+        assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false)], "{label}: sent Fullscreen(false)");
+    }
+
+    // Pending window_fullscreen survives ui.set before the frame runs.
+    h.window_commands.clear();
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    assert_eq!(h.app.ui.window_fullscreen, Some(true));
+    let r = h.request("ui.set", json!({"zoom": "fit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true)], "pending fullscreen request survives ui.set");
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen);
+
+    // Ownership survives a later ui.set so exiting still restores windowed mode.
+    h.window_commands.clear();
+    let r = h.request("ui.set", json!({"zoom": "fit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.window_commands.is_empty());
+
+    run(&mut h, "view.fullScreenPreview", json!({}));
+    h.step();
+    assert!(!h.app.ui.fullscreen);
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen, "restoration survives ui.set");
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false)]);
+}
+
+#[test]
+fn full_screen_preview_without_active_photo_and_rapid_same_frame_toggles() {
+    // Without an active photo, pressing F is a no-op and must not hijack native full screen.
+    let mut empty_app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });
+    empty_app.ui.settings.gpu = false;
+    empty_app.services.local_places = Some(Vec::new());
+    let mut empty = Headless::new(empty_app, [1000.0, 700.0], 1.0);
+    empty.settle(SETTLE);
+    assert_eq!(empty.app.session.active(), None);
+    empty.window_commands.clear();
+    let r = empty.request("ui.key", json!({"key": "f"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!empty.app.ui.fullscreen);
+    assert!(!empty.app.window_is_fullscreen && !empty.window_fullscreen);
+    assert!(empty.window_commands.is_empty(), "F without active photo queues no fullscreen request");
+
+    let (_lib, mut h) = demo_app("fullscreen-window-rapid");
+    h.window_commands.clear();
+
+    // Toggling on and off before a frame flushes cancels the pending request without Fullscreen(false).
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    assert!(!h.app.ui.fullscreen);
+    assert_eq!(h.app.ui.window_fullscreen, None, "rapid toggle cancels unsent native fullscreen request");
+    h.step();
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen);
+    assert!(h.window_commands.is_empty());
+
+    // Toggling three times in one frame nets a single Fullscreen(true), and exit emits Fullscreen(false).
+    for _ in 0..3 {
+        assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    }
+    assert!(h.app.ui.fullscreen);
+    h.step();
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true)]);
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen);
+
+    h.window_commands.clear();
+    run(&mut h, "view.fullScreenPreview", json!({}));
+    h.step();
+    assert!(!h.app.ui.fullscreen);
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false)]);
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen);
+
+    // Direct slideshow keeps its existing non-fullscreen window behavior.
+    h.window_commands.clear();
+    run(&mut h, "view.slideshow", json!({"interval": 60, "fadeDuration": 0, "manual": true}));
+    h.step();
+    assert!(h.app.ui.fullscreen && h.app.ui.slideshow.is_some());
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen);
+    assert!(h.window_commands.iter().all(|c| !matches!(c, ViewportCommand::Fullscreen(_))));
+    run(&mut h, "slideshow.end", json!({}));
+    h.step();
+    assert!(!h.app.ui.fullscreen && !h.app.window_is_fullscreen && !h.window_fullscreen);
+}
+
+#[test]
+fn windows_maximized_window_unmaximizes_for_fullscreen_and_remaximizes_on_exit() {
+    let (_lib, mut h) = demo_app("fullscreen-window-win-max");
+    h.view.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.window_maximized = true;
+    h.step();
+    h.window_commands.clear();
+
+    key_down(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen);
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen);
+    assert!(!h.window_maximized, "Windows un-maximizes before entering borderless full screen (winit#4756)");
+    assert_eq!(h.window_commands, vec![ViewportCommand::Maximized(false), ViewportCommand::Fullscreen(true)]);
+    key_up(&mut h, Key::F);
+
+    h.window_commands.clear();
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen);
+    assert!(!h.app.window_is_fullscreen && !h.window_fullscreen);
+    assert!(h.window_maximized, "Windows re-maximizes after leaving full screen");
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false), ViewportCommand::Maximized(true)]);
+}

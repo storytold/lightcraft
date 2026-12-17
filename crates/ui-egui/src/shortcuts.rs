@@ -357,18 +357,23 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
 /// window when the app takes the frame's output (`LightcraftApp::open_requested_links`).
 pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::commands::CommandInput {
     use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
+    use craft::ui::shell::ScreenModeCommands;
     let uses = |sc: &str| {
         let chord = parse(sc);
         chord.is_some()
             && (bindable().iter().any(|b| binding(keymap, b.id, b.default).and_then(parse) == chord)
                 || ALIASES.iter().any(|(alias, _, _)| parse(alias) == chord))
     };
-    let unbound: Vec<&'static str> = [(NavCommand::NextPane, "F6"), (NavCommand::PreviousPane, "Shift+F6"), (NavCommand::FocusMenuBar, "F10")]
+    let mut unbound: Vec<&'static str> = [(NavCommand::NextPane, "F6"), (NavCommand::PreviousPane, "Shift+F6"), (NavCommand::FocusMenuBar, "F10")]
         .into_iter()
         .filter(|(_, sc)| uses(sc))
         .map(|(command, _)| command.id())
         .chain([QuitCommand::Quit.id()])
         .collect();
+    // LightCraft keeps AppShell in Standard mode (`app/shell.rs`) and owns F / Shift+F:
+    // unbind the framework's screen-mode cycle commands so pressing F with no active photo
+    // (or remapped) or Shift+F never triggers a spurious OS full-screen transition.
+    unbound.extend([ScreenModeCommands::Cycle.id(), ScreenModeCommands::CycleBack.id()]);
     // One `Arc` per unbound set: the runtime rebuilds its keymap only when the `Arc` changes.
     static LAST: std::sync::Mutex<Option<(Vec<&'static str>, std::sync::Arc<craft::keymap::Overrides>)>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
