@@ -231,6 +231,10 @@ pub struct AppSettings {
     /// (`view.reduceMotion`; see [`crate::motion`]). `None`: follow the system's Reduce Motion until
     /// the user chooses.
     pub reduce_motion: Option<bool>,
+    /// Settings ▸ Interface ▸ Show application logo in title bar (`view.appLogo`, Windows only):
+    /// when false, hides the application icon in the native title bar while keeping the taskbar and
+    /// Alt-Tab icons and the system menu.
+    pub show_app_logo: bool,
     /// The answer to the first-launch offer of the lens database (Download / Not Now; Settings ▸ General ▸ Lens
     /// profiles changes it). A value this version doesn't read asks again.
     #[serde(deserialize_with = "lenient")]
@@ -299,6 +303,7 @@ impl Default for AppSettings {
             frame_method: "auto".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
+            show_app_logo: true,
             lens_database: Default::default(),
             temp_scale: Default::default(),
         }

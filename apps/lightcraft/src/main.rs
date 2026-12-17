@@ -301,6 +301,16 @@ impl eframe::App for App {
         {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
+        #[cfg(windows)]
+        if self.0.title_bar_icon_hideable {
+            let want = self.0.ui.settings.show_app_logo;
+            if self.0.caption_icon_visible != want
+                && let Some(native) = craft::window::native::NativeWindow::of_handle(frame)
+                && native.set_caption_icon_visible(want)
+            {
+                self.0.caption_icon_visible = want;
+            }
+        }
         self.0.ui(ui);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -740,6 +750,7 @@ fn main() -> eframe::Result {
                 app.alt_asks_for_library = matches!(launch, Launch::Open { alt_asks: true, .. });
                 lightcraft_ui_egui::i18n::set_language(app.ui.language);
                 app.integrated_titlebar = cfg!(target_os = "macos");
+                app.title_bar_icon_hideable = cfg!(windows);
                 app.notices.extend(prefs_warning.map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)));
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));

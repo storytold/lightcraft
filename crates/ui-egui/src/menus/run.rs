@@ -744,6 +744,18 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.settings.reduce_motion = if follow == Some(true) { None } else { Some(on.unwrap_or(!app.reduce_motion())) };
             Ok(json!({"on": app.reduce_motion(), "followsSystem": app.ui.settings.reduce_motion.is_none()}))
         }
+        "view.appLogo" => {
+            // {on?}; no params toggles. Shows or hides the application icon in the native title bar (Windows).
+            if !app.title_bar_icon_hideable {
+                return Some(Err("view.appLogo: hiding the title-bar application logo is not supported on this platform".into()));
+            }
+            let on = match bool_param(id, p, "on") {
+                Ok(on) => on,
+                Err(e) => return Some(Err(e)),
+            };
+            app.ui.settings.show_app_logo = on.unwrap_or(!app.ui.settings.show_app_logo);
+            Ok(json!({"on": app.ui.settings.show_app_logo}))
+        }
         "view.faceBoxes" => {
             app.ui.face_boxes = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.face_boxes);
             Ok(json!({"show": app.ui.face_boxes}))
