@@ -7,6 +7,11 @@
   (issue #6035). It is now read, so the photo opens close to the camera's JPEG; thumbnails and smart previews are
   redrawn.
 
+### Colour edits and floating-point DNGs
+- A black-and-white photo no longer changes with Color Mixer settings left over from when it was in colour.
+- A floating-point DNG that LightCraft writes stores its white level as a whole number, as the DNG format requires,
+  so strict readers accept it.
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
