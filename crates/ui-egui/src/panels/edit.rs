@@ -21,6 +21,7 @@ use crate::widgets::{
     BAND_COLORS, PANEL_LEFT, SliderOut, divider, flyout_row, hex, panel_margin, panel_row, register, section_header, slider, text_button,
     text_button_quiet,
 };
+use craft::theme::TypeRole;
 
 mod color_controls;
 pub(crate) use color_controls::frame_begin as color_frame_begin;
@@ -207,7 +208,7 @@ fn vignette_style(
 /// and shown whole on hover. The line keeps its height for a photo that names no camera, so the controls below stay
 /// in place from one photo to the next.
 fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) {
-    let font = t.font(12.5);
+    let font = Tokens::role(ui, TypeRole::Body);
     let height = ui.ctx().fonts_mut(|f| f.row_height(&font));
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::Frame::NONE.inner_margin(panel_margin(gap.section, 0.0)).show(ui, |ui| {
@@ -252,7 +253,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // header: Edit + Auto / B&W / HDR
     let mut reset_clicked = false;
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    ui.painter().text(pos2(hr.left() + PANEL_LEFT, hr.bottom() - 10.0), Align2::LEFT_CENTER, crate::i18n::tr("Edit"), t.semibold(15.0), t.text);
+    ui.painter().text(
+        pos2(hr.left() + PANEL_LEFT, hr.bottom() - 10.0),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr("Edit"),
+        Tokens::role(ui, TypeRole::Heading),
+        t.text,
+    );
     egui::Frame::NONE.inner_margin(panel_margin(gap.item, gap.section)).show(ui, |ui| {
         let tip = reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac);
         let clicks = header_buttons(ui, crate::is_bw(&d), d.hdr.enabled, &tip);
@@ -282,7 +289,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if app.session.auto_sync && n > 1 {
         egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n)).color(t.accent).size(12.0));
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n))
+                        .font(Tokens::role(ui, TypeRole::Label))
+                        .color(t.accent),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if text_button_quiet(ui, "autoSyncOff", crate::i18n::tr("Turn Off"), false).clicked() {
                         let _ = app.run("develop.autoSync", json!({"on": false}));
@@ -295,12 +306,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // profile row
     egui::Frame::NONE.inner_margin(panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr("Profile")).font(t.font(13.0)).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr("Profile")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
             // a long name is cut short before Browse Profiles: a wider row would widen the whole panel's
             // content, and the sliders below would run past its edge
             let max = ui.available_width() - 28.0 - ui.spacing().item_spacing.x;
-            let r = crate::widgets::dropdown_within(ui, "profile", crate::i18n::profile_label(&d.profile.id, name), t.font(15.0), t.text_label, max);
+            let r = crate::widgets::dropdown_within(
+                ui,
+                "profile",
+                crate::i18n::profile_label(&d.profile.id, name),
+                Tokens::role(ui, TypeRole::Body),
+                t.text_label,
+                max,
+            );
             // a speculative pass (egui sizing, an SDK measure) shows no menu: its rows would claim the real run's ids
             if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
                 use craft::ui::contract::ShowContainer as _;
@@ -379,7 +397,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // White balance row
         egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr("White Balance")).font(t.font(13.0)).color(t.text_dim));
+                ui.label(egui::RichText::new(crate::i18n::tr("White Balance")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
                 color_controls::preset(app, ui, d.wb.mode);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let active = app.ui.tool == "wbPicker";
@@ -430,7 +448,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if open {
                 egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
                     let note = crate::i18n::tr("Vibrance and Saturation can change the strength of the B&W mix.");
-                    ui.label(egui::RichText::new(note).color(t.text_label));
+                    ui.label(egui::RichText::new(note).font(Tokens::role(ui, TypeRole::Body)).color(t.text_label));
                 });
                 strength(app, ui);
             }
@@ -501,7 +519,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if lp && let Some(p) = app.session.catalog.photo(id).cloned() {
                 let text = crate::lens_db::readout(app, &p);
                 if !text.is_empty() {
-                    let r = ui.label(egui::RichText::new(text).size(11.0).color(Tokens::get(ui.ctx()).text_dim));
+                    let r = ui.label(egui::RichText::new(text).font(Tokens::role(ui, TypeRole::Caption)).color(Tokens::get(ui.ctx()).text_dim));
                     crate::widgets::register(ui, "optics:lensProfile", r.rect);
                 }
                 lens_profile_choice(app, ui, id, &p);

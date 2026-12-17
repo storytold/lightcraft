@@ -69,7 +69,7 @@ struct DenseTextButton {
 impl DenseTextButton {
     fn new(ui: &Ui, label: &str, active: bool, face: Face) -> Self {
         let t = Tokens::get(ui.ctx());
-        let galley = ui.painter().layout_no_wrap(label.to_owned(), t.semibold(11.5), t.text);
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), crate::widgets::text_button_font(ui), t.text);
         Self { common: Common::new(), palette: Palette::from(&t), active, face, galley, opacity: ui.opacity() }
             .label(label.to_owned())
             .selected(active)
