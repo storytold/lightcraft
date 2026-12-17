@@ -73,6 +73,10 @@ pub enum Dialog {
         parent: Option<u64>,
         #[serde(default = "yes")]
         include_selected: bool,
+        /// Photos the new album takes instead of the selection (a map pin's, from Create Album…).
+        /// `None` when the dialog was not given a list, so the selection decides; `Some([])` is an empty album.
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
     },
     RenameAlbum {
         id: u64,
@@ -272,6 +276,9 @@ pub enum Dialog {
         preset_name: String,
         limit_kb: u32,
         dir: String,
+        /// Library and selected photos captured before checking a previous export folder.
+        #[serde(skip)]
+        photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>,
     },
     /// Photo Merge (HDR / Panorama / HDR Panorama) options; the preview lives in the app.
     Merge {
@@ -351,6 +358,15 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
+    /// Confirm deleting a preset group and the user presets in it.
+    DeletePresetGroup {
+        name: String,
+        /// The presets it holds as asked: the deletion is refused if they changed meanwhile, a swap too.
+        ids: Vec<String>,
+        /// The library it was asked in (`Session::library_generation`): another one opened
+        /// meanwhile can have a group of that name.
+        library: u64,
+    },
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,
@@ -426,6 +442,10 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCounts {
+    #[serde(default)]
+    pub mode: lightcraft_engine::sync::SyncMode,
+    #[serde(default)]
+    pub sidecars: usize,
     /// The folder isn't there (moved, renamed, or on a disk that isn't connected).
     #[serde(default)]
     pub offline: bool,

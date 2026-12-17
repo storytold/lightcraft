@@ -8,7 +8,7 @@ mod settings;
 mod view;
 
 pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
-pub use map::MapUi;
+pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
     AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
     LOUPE_EDGE_CEILING, LOUPE_EDGE_STEP, LaunchLibrary, LightTheme, LightroomImport, MIN_TEXTURE_SIDE, PHOTOCRAFT, PREVIEW_LIMITS, RECENT_LIBRARIES,
@@ -19,6 +19,16 @@ pub use view::{
     LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN,
     THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
 };
+
+/// Which photo to show on the second display. Photo ids only apply
+/// to the open library, so a lock lives for that session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecondFollow {
+    #[default]
+    Normal,
+    Live,
+    Locked(lightcraft_catalog::PhotoId),
+}
 
 /// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
 /// once ([`ScopeStack`]).
@@ -118,10 +128,20 @@ pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
     [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::Rec2020]
 };
 
+/// The orientation of the vectorscope's chroma axes. The underlying measurement stays the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VectorscopeOrientation {
+    #[default]
+    Standard,
+    RedRight,
+}
+
 /// How the vectorscope draws (its settings menu, `view.vectorscope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VectorscopeSettings {
+    pub orientation: VectorscopeOrientation,
     /// The skin tone line and its band.
     pub skin_tones: bool,
     /// The dashed rings at fixed saturations (off unless asked for).
@@ -151,6 +171,7 @@ impl VectorscopeSettings {
 impl Default for VectorscopeSettings {
     fn default() -> Self {
         VectorscopeSettings {
+            orientation: VectorscopeOrientation::Standard,
             skin_tones: true,
             rings: false,
             targets: true,
@@ -368,6 +389,8 @@ pub struct UiState {
     /// a settings file from before #3638 kept them on when they only drew a frame, and every photo
     /// opened painted after the update (#3888). The control channel still reads and sets them.
     pub show_clipping: bool,
+    /// Session-only thirds over the loupe and Survey photos, independent of Crop's guides.
+    pub composition_grid: bool,
     pub histogram: bool,
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
     /// Waveform); with two or more on they are tabs.
@@ -402,6 +425,9 @@ pub struct UiState {
     /// or component row the pointer is on. Not kept between sessions: the photo opens without it.
     #[serde(skip)]
     pub mask_overlay: bool,
+    /// A preview of one revision only. Leaving Masking or editing the photo restores its masks.
+    #[serde(skip)]
+    pub masks_hidden: Option<(lightcraft_catalog::PhotoId, std::sync::Arc<lightcraft_develop::DevelopSettings>)>,
     /// The mask whose pin or component row the pointer is on, this frame and the last (the overlay
     /// shows it), with the photo it is on: a mask of the same id on another photo is another mask.
     /// Not the mask's own row: there its effect is judged.
@@ -445,6 +471,12 @@ pub struct UiState {
     /// so they stay folded ([`UiState::sanitized`] moves them over), never written.
     #[serde(skip_serializing)]
     pub collapsed_sidebar: Vec<String>,
+    /// The order generation `sidebar` was saved in ([`crate::sidebar::ORDER_VERSION`]). Settings
+    /// without it hold generation 0; [`UiState::sanitized`] moves Folders above Local once in a
+    /// layout still in generation 0's usual order, then records the current one, so a person who
+    /// later drags Folders back keeps that order.
+    #[serde(default, deserialize_with = "lenient_generation")]
+    pub sidebar_order_version: u32,
     /// A face's name being typed in the loupe.
     #[serde(skip)]
     pub name_edit: Option<NameEdit>,
@@ -452,7 +484,7 @@ pub struct UiState {
     #[serde(skip)]
     pub person_page: Option<String>,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
-    /// Escape goes back there (not to the grid).
+    /// Escape goes back there (not to the grid), also after stepping to other photos, until the loupe is left.
     #[serde(skip)]
     pub person_from: Option<(Option<String>, u64)>,
     /// The last person page left: the People view offers a way back to it next to its title.
@@ -481,9 +513,13 @@ pub struct UiState {
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
-    /// again), and whether the window had focus last frame.
+    /// again).
     #[serde(skip)]
     pub external_edits: Vec<u64>,
+    /// Those whose read failure has been reported, so each focus doesn't report it again.
+    #[serde(skip)]
+    pub external_failed: Vec<u64>,
+    /// Whether the window had focus last frame.
     #[serde(skip)]
     pub was_focused: bool,
     /// When the watched folder was last scanned (monotonic app time, so a hidden window keeps
@@ -494,12 +530,13 @@ pub struct UiState {
     /// starts and once when the folder can be read again, and shown in Settings ▸ Import.
     #[serde(skip)]
     pub auto_import_error: Option<(String, String)>,
-    /// When the automatic XMP writes that failed were last tried again (monotonic app time), and how
-    /// many were waiting then.
+    /// When the automatic XMP writes that failed were last tried again (monotonic app time).
     #[serde(skip)]
     pub sidecar_retry_at: f64,
+    /// The library generation for which the UI reported waiting writes. A new
+    /// library's empty queue says nothing about whether those writes succeeded.
     #[serde(skip)]
-    pub sidecars_waiting: usize,
+    pub sidecars_waiting_in: Option<u64>,
     /// The cards and cameras already seen (volume roots) while Settings → Import → "Show the
     /// import review when a camera or card is connected" is on; `None` = not looked yet.
     #[serde(skip)]
@@ -584,7 +621,7 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "straighten", "remove",
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
@@ -640,6 +677,11 @@ pub struct UiState {
     pub lights_out: LightsOut,
     /// Window ▸ Second Window.
     pub second_window: bool,
+    #[serde(skip)]
+    pub second_follow: SecondFollow,
+    /// Grid or filmstrip thumbnail under the pointer or keyboard focus this frame.
+    #[serde(skip)]
+    pub second_hover: Option<lightcraft_catalog::PhotoId>,
     /// The keyword painter: clicking a photo in the grid toggles this keyword on it.
     #[serde(skip)]
     pub keyword_painter: Option<String>,
@@ -687,12 +729,18 @@ pub struct UiState {
     /// Compare view: (select, candidate) photo ids.
     #[serde(skip)]
     pub compare: Option<(u64, u64)>,
+    /// Keep the Select above the Candidate across Compare sessions.
+    pub compare_top_bottom: bool,
     /// Reference view: the reference photo.
     #[serde(skip)]
     pub reference: Option<u64>,
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The "Auto white balance kept" warning a command left, with its expiry. It is drawn (and announced) under the
+    /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
+    #[serde(skip)]
+    pub kept_wb_toast: Option<(String, f64)>,
     /// The result of the last Find Missing Photos (it searches in the background).
     #[serde(skip)]
     pub last_find_missing: Option<serde_json::Value>,
@@ -790,8 +838,28 @@ impl UiState {
         if let Some(back) = self.untoggle() {
             return back;
         }
-        let back = self.tool_return.take().unwrap_or(RightPanel::Edit);
+        let back = self.tool_fallback();
+        self.tool_return = None;
+        back
+    }
+
+    fn tool_fallback(&self) -> RightPanel {
+        let back = self.tool_return.unwrap_or(RightPanel::Edit);
         if back.is_tool() { RightPanel::Edit } else { back }
+    }
+
+    fn recorded_panel(&self) -> Option<RightPanel> {
+        self.toggle_return.last().filter(|&&(opened, ..)| opened == self.right).map(|&(_, before, ..)| before)
+    }
+
+    /// A locked workspace may switch back to the previous tool. Refuse only a toggle that
+    /// would remove the Tools column, before consuming its return history or editing visibility.
+    pub(crate) fn refuses_panel_toggle(&mut self, p: RightPanel, exposed: bool) -> bool {
+        if self.docking.as_ref().is_none_or(|w| !w.locked) || self.right != p || !exposed {
+            return false;
+        }
+        self.note_right();
+        self.recorded_panel().unwrap_or_else(|| if p.is_tool() { self.tool_fallback() } else { RightPanel::None }) == RightPanel::None
     }
 
     /// A panel toggle (`panel.info`, `panel.masking`…) for `p`: when `p` is on show (`exposed`: not hidden behind
@@ -827,11 +895,9 @@ impl UiState {
     /// What the toggle that opened the panel on show replaced (see [`UiState::toggle_panel`]), with its own tool
     /// memory and on-canvas tool put back, or `None` when that panel wasn't opened by a toggle.
     fn untoggle(&mut self) -> Option<RightPanel> {
-        let &(opened, before, tool_return, _) = self.toggle_return.last()?;
-        if opened != self.right {
-            return None;
-        }
-        if let Some((.., Some(tool))) = self.toggle_return.pop() {
+        let before = self.recorded_panel()?;
+        let (_, _, tool_return, tool) = self.toggle_return.pop()?;
+        if let Some(tool) = tool {
             self.tool = tool;
         }
         self.tool_return = tool_return;
@@ -881,6 +947,7 @@ impl Default for UiState {
             open_flyouts: vec![],
             single_panel: false,
             show_clipping: false,
+            composition_grid: false,
             histogram: true,
             scopes: ScopeStack::default(),
             legacy_scope: None,
@@ -895,6 +962,7 @@ impl Default for UiState {
             proof_intent: lightcraft_engine::proof::ProofIntent::Perceptual,
             proof_paper_ink: false,
             mask_overlay: false,
+            masks_hidden: None,
             mask_hover: None,
             mask_hover_prev: None,
             mask_overlay_hidden: Vec::new(),
@@ -913,6 +981,7 @@ impl Default for UiState {
             face_boxes: true,
             sidebar: Default::default(),
             collapsed_sidebar: Vec::new(),
+            sidebar_order_version: crate::sidebar::ORDER_VERSION,
             name_edit: None,
             person_page: None,
             person_from: None,
@@ -930,11 +999,12 @@ impl Default for UiState {
             alt_held: false,
             crop_angle_from: None,
             external_edits: Vec::new(),
+            external_failed: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
             auto_import_error: None,
             sidecar_retry_at: 0.0,
-            sidecars_waiting: 0,
+            sidecars_waiting_in: None,
             known_cards: None,
             search: String::new(),
             focus_search: false,
@@ -983,6 +1053,8 @@ impl Default for UiState {
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
+            second_follow: SecondFollow::Normal,
+            second_hover: None,
             keyword_painter: None,
             keyword_painter_text: String::new(),
             keywording_view: KeywordingView::default(),
@@ -1002,8 +1074,10 @@ impl Default for UiState {
             local_roots: Vec::new(),
             local_browse_root: None,
             compare: None,
+            compare_top_bottom: false,
             reference: None,
             toast: None,
+            kept_wb_toast: None,
             last_find_missing: None,
             last_find_missing_result: None,
             #[cfg(test)]
@@ -1152,9 +1226,12 @@ impl UiState {
         // (a settings file from before Density has none: the default fills it in)
         self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
         self.sidebar.adopt_collapsed(&std::mem::take(&mut self.collapsed_sidebar));
+        self.sidebar.adopt_order_version(self.sidebar_order_version);
+        self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);
         self.dialog = None;
         self.fullscreen = false;
         self.show_clipping = false;
+        self.composition_grid = false;
         // (a hand-edited settings file may name a space the scopes don't offer)
         if !SCOPE_SPACES.contains(&self.scope_space) {
             self.scope_space = lightcraft_engine::pipeline::OutputSpace::Srgb;
@@ -1185,6 +1262,13 @@ impl UiState {
     pub fn record_startup_dialog_seen(&mut self) {
         self.seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
     }
+}
+
+/// A generation number read leniently: what isn't a whole number that fits reads as 0, the
+/// generation of settings from before the number was written.
+fn lenient_generation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
 }
 
 /// A list of ids read leniently: what isn't a list is none, and what isn't text in it is left out.

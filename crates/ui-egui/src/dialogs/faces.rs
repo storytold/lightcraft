@@ -47,7 +47,16 @@ impl FaceButton {
 
 /// SDK activation stays intact through tooltip chains; the app retains its automation ids.
 fn face_button(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -> FaceButton {
-    let shown = Button::new(crate::i18n::tr(label).to_owned()).id_salt(("faces", id)).enabled(enabled).show(ui);
+    show_face_button(ui, id, enabled, Button::new(crate::i18n::tr(label).to_owned()))
+}
+
+/// [`face_button`] with no fill or border until hovered, for the setup banner.
+fn quiet_face_button(ui: &mut egui::Ui, id: &str, label: &str) -> FaceButton {
+    show_face_button(ui, id, true, Button::new(crate::i18n::tr(label).to_owned()).variant(craft::theme::Variant::GHOST))
+}
+
+fn show_face_button(ui: &mut egui::Ui, id: &str, enabled: bool, button: Button<'_>) -> FaceButton {
+    let shown = button.id_salt(("faces", id)).enabled(enabled).show(ui);
     control_response(ui, id, &shown.response);
     FaceButton { activated: !measuring(ui) && shown.clicked(), response: shown.response }
 }
@@ -198,7 +207,7 @@ pub fn setup_banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(crate::i18n::tr(message)).font(t.font(12.5)).color(t.text_dim));
-            let r = face_button(ui, "faces:setup", button, true);
+            let r = quiet_face_button(ui, "faces:setup", button);
             if r.clicked() {
                 take_step(app, ui.ctx(), step);
             }
