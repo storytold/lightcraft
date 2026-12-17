@@ -162,6 +162,15 @@ impl ReadyFile {
 }
 
 impl Prepared {
+    /// Add the files of a later batch to this one, to commit them together.
+    pub fn absorb(&mut self, other: Prepared) {
+        self.items.extend(other.items);
+        self.scanned += other.scanned;
+        self.cut_short |= other.cut_short;
+        self.skipped.unreadable += other.skipped.unreadable;
+        self.skipped.unsupported += other.skipped.unsupported;
+    }
+
     /// Forget the thumbnail sources read for Auto white balance, as when no file decoded.
     #[cfg(test)]
     pub(crate) fn forget_auto_reads(&mut self) {

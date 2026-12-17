@@ -1,12 +1,17 @@
 use super::scan::{busy_synchronizing, running};
 use super::{ImportDialog, ImportUprightMode, ImportWarning, ImportWarningCode, LightcraftApp, Ordering, Value, json, recipe_items};
 
-/// Files per batch in the browser build. It has no worker, so [`lightcraft_engine::import::ImportJob::prepare_files`]
-/// runs on the UI thread, and a file may end with a thumbnail decode for Auto white balance: one file per frame keeps
-/// a frame to one decode, and each batch joins the catalog as it is ready, so the progress window updates. The
-/// desktop's worker uses [`lightcraft_engine::import::batch_size`].
+/// Most files prepared in one frame in the browser build, the size of [`lightcraft_engine::import::batch_size`] there.
+/// The build has no worker, so [`lightcraft_engine::import::ImportJob::prepare_files`] runs on the UI thread, and a
+/// file may end with a thumbnail decode for Auto white balance. A frame prepares files one at a time until
+/// [`FRAME_BUDGET`] is spent or this many are done, and the files of one frame join the catalog together.
 #[cfg(target_arch = "wasm32")]
-const BATCH: usize = 1;
+const BATCH: usize = 8;
+
+/// Time a frame may spend preparing files in the browser: under a 16.7 ms frame at 60 Hz, leaving room for drawing.
+/// A frame overruns it by at most one file's decode; files that decode nothing take 8 per frame.
+#[cfg(target_arch = "wasm32")]
+const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// A running import (see the module docs). The file-system work — expanding folders, probing,
 /// reading sidecars, copying or placing files — runs on a worker thread
@@ -198,9 +203,16 @@ impl ImportRun {
                 if files.is_empty() {
                     return None;
                 }
-                let n = files.len().min(BATCH);
-                let batch: Vec<String> = files.drain(..n).collect();
-                Some(vec![job.prepare_files(batch, &self.cancel)])
+                let start = web_time::Instant::now();
+                // one commit per frame: the files prepared in it join the catalog together
+                let mut out = lightcraft_engine::import::Prepared::default();
+                let mut n = 0;
+                while n < BATCH && (n == 0 || start.elapsed() < FRAME_BUDGET) {
+                    let Some(f) = files.pop_front() else { break };
+                    out.absorb(job.prepare_files(vec![f], &self.cancel));
+                    n += 1;
+                }
+                Some(vec![out])
             }
         }
     }
