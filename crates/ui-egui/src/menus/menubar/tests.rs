@@ -790,7 +790,7 @@ fn find_missing_waited_timeout_behavior() {
 
     // Clean up the running task so no worker hangs
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
-    assert!(crate::tasks::wait_for(&mut app, &ctx, "Find Missing Photos", std::time::Duration::from_secs(5)));
+    assert!(crate::tasks::wait_for(&mut app, &ctx, "Find Missing Photos", crate::headless::test_wait(std::time::Duration::from_secs(5))));
     assert!(!app.tasks.is_running("Find Missing Photos"));
 
     let _ = std::fs::remove_dir_all(&dir);
