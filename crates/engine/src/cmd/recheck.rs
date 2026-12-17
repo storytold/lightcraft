@@ -9,7 +9,7 @@
 //! sensor decoding is adopted in a build with the same app version. Supported ORFs keep a stamp too.
 //!
 //! The work is split so the app can probe on a worker thread: [`stale`] lists what to probe (no
-//! file-system calls), [`probe`] reads the files without the session, and [`apply`] applies the
+//! file-system calls), [`probe_job`] reads the files and upgrades existing offline previews, and [`apply`] applies the
 //! results as LightCraft's own bookkeeping (journaled, not an undo step). Agents and tests use
 //! `library.recheckPreviewOnly`, which does all three at once.
 
@@ -53,6 +53,38 @@ pub fn file_probe(s: &Session) -> Option<FileProbe> {
 pub fn probe(probe: &FileProbe, stale: Vec<Stale>) -> Vec<(Stale, std::result::Result<ProbeInfo, String>)> {
     let paths: Vec<String> = stale.iter().map(|x| x.path.clone()).collect();
     stale.into_iter().zip(crate::import::probe_with(probe, &paths)).collect()
+}
+
+/// The worker leaves a photo on its previous interpretation if its offline preview could not be upgraded.
+pub struct Checked {
+    pub results: Vec<(Stale, std::result::Result<ProbeInfo, String>)>,
+    pub deferred: Vec<(PhotoId, String)>,
+}
+
+/// Prepare the recheck worker without touching the file system, including for unavailable preview drives.
+pub fn probe_job(s: &mut Session, fp: FileProbe, stale: Vec<Stale>) -> impl FnOnce() -> Checked + Send + use<> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let upgrades: Vec<_> = stale.iter().enumerate().filter_map(|(i, item)| super::previews::orf_upgrade(s, item.id).map(|job| (i, job))).collect();
+    #[cfg(target_arch = "wasm32")]
+    let _ = s;
+    move || {
+        let checked = Checked { results: probe(&fp, stale), deferred: Vec::new() };
+        #[cfg(not(target_arch = "wasm32"))]
+        let checked = {
+            let mut checked = checked;
+            for (i, upgrade) in upgrades {
+                if let Some((item, result)) = checked.results.get_mut(i)
+                    && let Ok(info) = result
+                    && let Err(reason) = upgrade(info)
+                {
+                    checked.deferred.push((item.id, reason.clone()));
+                    *result = Err(reason);
+                }
+            }
+            checked
+        };
+        checked
+    }
 }
 
 /// What a recheck changed.
@@ -112,7 +144,11 @@ fn recheck(s: &mut Session, p: &Value) -> Result<Value> {
     let fp = file_probe(s).ok_or_else(|| bad(C, "this session has no file access"))?;
     let listed = stale(s, all);
     let n = listed.len();
-    let mut r = apply_results(s, probe(&fp, listed), all)?.to_json();
+    let checked = probe_job(s, fp, listed)();
+    let mut r = apply_results(s, checked.results, all)?.to_json();
+    if !checked.deferred.is_empty() {
+        r["deferred"] = json!(checked.deferred);
+    }
     r["checked"] = json!(n);
     Ok(r)
 }
@@ -123,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Recheck Preview-Only Raws",
         [],
         None,
-        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app does this in the background when a library opens; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata (except legacy shutter text, which is repaired), develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now)}",
+        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app does this in the background when a library opens; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata (except legacy shutter text, which is repaired), develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now), deferred?: [[id, reason]] (existing offline preview could not be upgraded)}",
         always,
         recheck
     )]

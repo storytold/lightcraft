@@ -618,6 +618,15 @@ fn orf_decoder_upgrades_keep_edits_and_require_explicit_rechecking_of_current_st
             assert!(x.photo().preview_only.is_some());
         }
         let params = if auto { json!({}) } else { json!({"ids": [x.id.0], "all": true}) };
+        if auto {
+            let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+            let result = x.s.execute(command, &params).unwrap();
+            assert!(result["cleared"].as_array().unwrap().is_empty());
+            assert_eq!(result["deferred"][0][0], x.id.0, "{result}");
+            assert!(result["deferred"][0][1].as_str().unwrap().contains("sensor read interrupted"));
+            assert!(x.photo().preview_only_stale() && x.status(), "the previous offline edit remains usable for a retry");
+            x.s.media.file_loader = loader;
+        }
         x.s.execute(command, &params).unwrap();
         let after = x.photo();
         assert!(after.develops_raw());
@@ -628,6 +637,10 @@ fn orf_decoder_upgrades_keep_edits_and_require_explicit_rechecking_of_current_st
         assert_ne!(sensor, preview);
         assert_eq!(sensor, crate::smart::sharded_file_path(&dir, x.s.catalog.photo(copy).unwrap()));
         std::fs::remove_file(&x.file).unwrap();
+        if command == "library.recheckPreviewOnly" {
+            assert!(x.offline_source().unwrap().info.unwrap().raw, "recheck must retain offline access through a sensor proxy");
+            std::fs::remove_file(&sensor).unwrap();
+        }
         assert!(x.offline_source().is_err(), "preview pixels cannot satisfy the new sensor interpretation");
         assert_eq!(x.build()["built"], 0);
         std::fs::write(&x.file, &original).unwrap();

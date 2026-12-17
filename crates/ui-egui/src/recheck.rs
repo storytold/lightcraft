@@ -23,12 +23,18 @@ pub fn tick(app: &mut LightcraftApp) {
     if stale.is_empty() {
         return;
     }
-    let work = move || recheck::probe(&probe, stale);
-    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, results| {
+    let work = recheck::probe_job(&mut app.session, probe, stale);
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, checked: recheck::Checked| {
         if app.session.library_generation() != library {
             return;
         }
-        match recheck::apply(&mut app.session, results) {
+        match recheck::apply(&mut app.session, checked.results) {
+            Ok(_) if !checked.deferred.is_empty() => {
+                app.toast_error(
+                    ctx,
+                    crate::i18n::tr("Some ORF photos still use their previous Smart Previews. Reconnect the originals and recheck the photos."),
+                );
+            }
             Ok(r) => {
                 let n = r.cleared.len();
                 if n == 1 {

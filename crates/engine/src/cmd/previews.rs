@@ -959,7 +959,7 @@ struct SmartCounts {
     newer_kept: usize,
     removed: usize,
     /// `[[id, why]]`
-    failed: Vec<Value>,
+    failed: Vec<(lightcraft_catalog::PhotoId, String)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -969,7 +969,7 @@ impl SmartCounts {
             st.failed.fetch_add(1, Ordering::Relaxed);
             *st.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why.clone());
         }
-        self.failed.push(json!([id.0, why]));
+        self.failed.push((id, why));
     }
 }
 
@@ -1002,7 +1002,6 @@ fn smart_run(
     jobs: Vec<SmartJob>,
     state: Option<(&PreviewBuild, &TaskGuard)>,
 ) -> std::result::Result<SmartCounts, String> {
-    let mut n = SmartCounts::default();
     if discard.is_none() {
         // a chosen folder on another drive must be there: never recreate it on this one
         if custom {
@@ -1011,12 +1010,58 @@ fn smart_run(
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
     }
+    Ok(smart_jobs(dir, discard, jobs, state, None))
+}
+
+/// A recheck must keep an existing offline edit usable as it switches from JPEG to sensor
+/// pixels. Capture only file references here. All file checks and decoding run on the worker.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn orf_upgrade(
+    s: &mut Session,
+    id: lightcraft_catalog::PhotoId,
+) -> Option<impl FnOnce(&crate::media::ProbeInfo) -> std::result::Result<(), String> + Send + use<>> {
+    let dir = s.media.smart_dir.clone()?;
+    let photo = s.catalog.photo(id)?.clone();
+    if photo.preview_only.is_none() || !photo.format.eq_ignore_ascii_case("ORF") {
+        return None;
+    }
+    let source = s.media.origin_ref_of(&photo, crate::media::SourceLevel::Preview.max_edge());
+    let availability = s.media.smart_availability.clone();
+    Some(move |info: &crate::media::ProbeInfo| {
+        if info.preview_only.is_some() || !info.format.eq_ignore_ascii_case("ORF") || info.kind != lightcraft_catalog::MediaKind::Raw {
+            return Ok(());
+        }
+        let previous = crate::smart::PreviewPath::new(&dir, &photo);
+        let mut sensor = (*photo).clone();
+        sensor.preview_only = None;
+        sensor.content_hash.clone_from(&info.content_hash);
+        sensor.file_size = info.file_size;
+        let path = crate::smart::PreviewPath::new(&dir, &sensor);
+        let job = SmartJob { refresh_only: false, id, path, source: Some(source), ages: Ages::of(&sensor), availability };
+        let counts = smart_jobs(&dir, None, vec![job], None, Some(&previous));
+        counts.failed.into_iter().next().map_or(Ok(()), |(_, reason)| Err(reason))
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_jobs(
+    dir: &std::path::Path,
+    discard: Option<&std::sync::Mutex<DiscardRetention>>,
+    jobs: Vec<SmartJob>,
+    state: Option<(&PreviewBuild, &TaskGuard)>,
+    previous: Option<&crate::smart::PreviewPath>,
+) -> SmartCounts {
+    let mut n = SmartCounts::default();
     for SmartJob { id, path, source, ages, availability, refresh_only } in jobs {
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
             break;
         }
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let candidates = path.candidates();
+        // Only migrate a usable old preview. A discard may have run since the probe.
+        if previous.is_some_and(|old| old.load().is_err()) {
+            continue;
+        }
         // A discard can finish between the opening scan and this writer taking SMART_WRITE.
         if refresh_only && !candidates.iter().any(|candidate| candidate.exists()) {
             continue;
@@ -1137,7 +1182,7 @@ fn smart_run(
             task.progress(done as u64, st.total as u64);
         }
     }
-    Ok(n)
+    n
 }
 
 /// Smart previews: build (from the original, at preview size) or discard the proxies that keep
@@ -1939,7 +1984,7 @@ mod smart_provenance_tests {
                     assert_eq!(counts.stale_kept, 1);
                 } else {
                     assert_eq!(counts.failed.len(), 1);
-                    assert!(counts.failed[0][1].as_str().unwrap().contains("lens database changed"));
+                    assert!(counts.failed[0].1.contains("lens database changed"));
                 }
 
                 // The same change inside the actual background refresh cannot stamp the new DB checked.
