@@ -177,6 +177,24 @@ fn photos_get_their_profile_when_the_database_arrives() {
     assert!(s.execute("library.refreshLensProfiles", &json!({"ids": "x"})).is_err());
 }
 
+/// #6010: a raw only browsed under Local is looked up when asked for by id (Enable Lens Corrections), and its result is
+/// kept; the library-wide lookup still leaves it out.
+#[test]
+fn a_photo_browsed_under_local_is_looked_up_when_asked_for_by_id() {
+    let mut s = Session::new();
+    let mut p = raw(1, "50mm F1.8", false);
+    p.local = true;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    assert!(crate::cmd::lens_refresh::missing(&s.catalog, &db, None, false).is_empty(), "the sweep skips Local photos");
+    let listed = crate::cmd::lens_refresh::missing(&s.catalog, &db, Some(&[PhotoId(1)]), false);
+    assert_eq!(listed.len(), 1, "asked for by id");
+    let ok = crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() };
+    let found = crate::cmd::lens_refresh::apply(&mut s, listed.into_iter().map(|m| (m, Ok(ok.clone()))).collect()).unwrap();
+    assert_eq!(found, [PhotoId(1)]);
+    assert!(s.catalog.photo(PhotoId(1)).unwrap().embedded_lens.is_some());
+}
+
 /// Issue #3767: a Nikon DSLR raw names no lens, only its specification, which the catalog keeps as "50.0 mm f/1.8".
 /// The database knows that by name (any maker's 50 mm f/1.8 scores), so the library-wide lookup lists the photo; but
 /// the file's own lookup takes only a profile named exactly by the specification and finds none. That outcome is
