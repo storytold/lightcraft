@@ -255,12 +255,13 @@ are refused. Esc puts the picked gradient down. `mask.add` and `mask.addComponen
 `radial` place one without a drag.
 
 After `mask.invert` or `mask.duplicate` with `{"invert": true}`, Add, Subtract and Intersect operate on the
-visible selection. The inversion stays with the components that existed at the time. For example, adding a
-brush to an inverted gradient selects the painted area together with the inverted gradient. Inverting again
+visible selection. The inversion stays with the components that existed at the time. For example, an Add brush
+on an inverted gradient selects the painted area together with the inverted gradient. Inverting again
 complements that combined selection. `mask.brushStroke` paints into the last brush after the latest such
-inversion, or adds a new Add brush when there is none. A stroke takes that brush's operation: painted into an Add
-brush it grows the visible selection, painted into a Subtract brush it takes from it. The Masking panel's component
-list shows "Inverted above" where an inversion sits between components.
+inversion, or adds a new Add brush when there is none. A stroke takes that brush's operation and inversion: a
+painting stroke into an uninverted Add brush grows the visible selection and into an uninverted Subtract brush takes
+from it; an erase stroke, an inverted brush or a later `mask.invert` reverses that effect. The Masking panel's
+component list shows "Inverted above" where an inversion sits between components.
 
 ### When the library can't be saved
 
