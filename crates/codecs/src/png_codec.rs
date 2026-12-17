@@ -16,9 +16,7 @@ fn err(e: impl std::fmt::Display) -> Error {
 }
 
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR") && bytes.len() >= 24 {
-        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if let Some((w, h)) = craft_image_codecs::png_probe::declared_dimensions(bytes) {
         check_size(F, w as u64, h as u64, opts)?;
     }
     let ic_opts = craft_image_codecs::DecodeOptions {
@@ -30,128 +28,68 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         },
         keep_orientation: true,
     };
-    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, bytes, &ic_opts).map_err(|e| match e {
+    let mut img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, bytes, &ic_opts).map_err(|e| match e {
         craft_image_codecs::CodecError::LimitExceeded(_) => Error::TooLarge(0, 0),
         other => err(other),
     })?;
     let (w, h) = (img.width(), img.height());
     check_size(F, w as u64, h as u64, opts)?;
+    // the file's bit depth, before HDR samples are made float below
+    let file_bits = if img.sample_type() == craft_image_codecs::SampleType::U8 { 8 } else { 16 };
+    // PQ or HLG (an HDR PNG, LightCraft's own HDR export among them): decoded to linear light as
+    // the shared decoders do for AVIF (1.0 = BT.2408's 203 cd/m² white, highlights above it), its
+    // `cICP` then naming linear light on its primaries. An `iCCP` beside it described the encoded
+    // samples, not linear light: it is dropped (PNG's own rule: `cICP` wins over `iCCP`). Gray is
+    // made neutral RGB first, which is what the shared conversion takes.
+    let file_gray = img.layout().is_gray();
+    if let Some(c) = img.cicp.filter(|c| c.is_hdr()) {
+        if file_gray {
+            let rgb = if img.layout().has_alpha() { craft_image_codecs::ChannelLayout::Rgba } else { craft_image_codecs::ChannelLayout::Rgb };
+            img = img.convert(rgb, img.sample_type());
+        }
+        img = craft_image_codecs::cicp::linearize(img, c).map_err(err)?;
+        img.icc = None;
+    }
     let model = if img.layout().is_gray() { Model::Gray } else { Model::Rgb };
     let alpha = img.layout().has_alpha();
-    let (samples, depth) = match img.sample_type() {
-        craft_image_codecs::SampleType::U16 => (Buf::U16(img.to_u16_samples().ok_or_else(|| err("expected 16-bit samples"))?), 16),
-        _ => (Buf::U8(img.as_u8().ok_or_else(|| err("expected 8-bit samples"))?.to_vec()), 8),
-    };
-    let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf: samples, bit_depth: depth };
-
     let cicp_hint = img.cicp.as_ref().and_then(|c| SourceSpace::from_cicp(c.primaries, c.transfer));
     let hint = cicp_hint.or_else(|| container_hint_from_chunks(bytes));
-    let xmp = img.meta.xmp.filter(|x| x.len() <= MAX_TEXT_CHUNK);
-    let exif = img.meta.exif.map(|e| if e.starts_with(b"Exif\0\0") { e[6..].to_vec() } else { e });
-    let meta = Meta { icc: img.icc, exif, xmp, hint, ..Default::default() };
-    finish(F, raw, meta, (w, h), opts)
+    let xmp = img.meta.xmp.take().filter(|x| x.len() <= MAX_TEXT_CHUNK);
+    let exif = img.meta.exif.take().map(|e| if e.starts_with(b"Exif\0\0") { e[6..].to_vec() } else { e });
+    let meta = Meta { icc: img.icc.take(), exif, xmp, hint, ..Default::default() };
+    let (buf, bit_depth) = match img.sample_type() {
+        craft_image_codecs::SampleType::U8 => (Buf::U8(img.into_data()), 8),
+        craft_image_codecs::SampleType::U16 => (Buf::U16(img.to_u16_samples().ok_or_else(|| err("expected 16-bit samples"))?), 16),
+        // (only HDR samples made linear above)
+        craft_image_codecs::SampleType::F32 => (Buf::F32(img.to_f32_samples().ok_or_else(|| err("expected float samples"))?), file_bits),
+        _ => return Err(err("expected 8-bit samples")),
+    };
+    let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf, bit_depth };
+    let mut decoded = finish(F, raw, meta, (w, h), opts)?;
+    // PNG samples are integer, also when HDR decoding made them float (and gray, when it made them RGB)
+    decoded.float = false;
+    decoded.grayscale = file_gray;
+    Ok(decoded)
 }
 
-/// Stored dimensions and EXIF orientation (`eXIf`, wherever it is) from the chunk headers, without
-/// inflating the image data. Refused, as a decode would refuse it: an invalid IHDR, an indexed
-/// image without a palette, no IDAT, or a file that ends before the chunk after the last IDAT
-/// begins (truncated image data). Chunk CRCs and the deflate stream are not checked.
+/// Stored dimensions and EXIF orientation without inflating pixels.
 pub(crate) fn header(b: &[u8]) -> Result<(u32, u32, u16)> {
-    if !b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(err("bad signature"));
-    }
-    let be32 = |p: usize| b.get(p..p.checked_add(4)?).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
-    if be32(8) != Some(13) || b.get(12..16) != Some(b"IHDR") {
-        return Err(err("missing IHDR"));
-    }
-    let ihdr = b.get(16..29).ok_or_else(|| err("truncated IHDR"))?;
-    let (w, h) = (u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]), u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]));
-    let (depth, color, compression, filter, interlace) = (ihdr[8], ihdr[9], ihdr[10], ihdr[11], ihdr[12]);
-    if w > i32::MAX as u32 || h > i32::MAX as u32 {
-        return Err(err("dimensions out of range"));
-    }
-    check_size(F, w as u64, h as u64, &DecodeOptions::default())?;
-    let depth_ok = match color {
-        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
-        3 => matches!(depth, 1 | 2 | 4 | 8),
-        2 | 4 | 6 => matches!(depth, 8 | 16),
-        _ => false,
-    };
-    if !depth_ok || compression != 0 || filter != 0 || interlace > 1 {
-        return Err(err("invalid IHDR"));
-    }
-    let (mut p, mut palette, mut idat, mut after_idat, mut exif) = (8usize, false, false, false, None);
-    while let Some(len) = be32(p) {
-        let Some(kind) = p.checked_add(4).and_then(|k| b.get(k..k.checked_add(4)?)) else { break };
-        if idat && kind != b"IDAT" {
-            // a chunk follows the image data: the IDAT run is complete
-            after_idat = true;
-        }
-        if kind == b"IEND" {
-            break;
-        }
-        let start = p.saturating_add(8);
-        let data = (len <= i32::MAX as u32).then(|| start.checked_add(len as usize).and_then(|end| b.get(start..end))).flatten();
-        let Some(data) = data else {
-            if after_idat {
-                break; // a damaged chunk after the image data: a decode ignores it too
+    let (w, h, orientation) =
+        craft_image_codecs::png_probe::header_with_max_pixels(b, DecodeOptions::default().max_pixels).map_err(|error| match error {
+            craft_image_codecs::CodecError::LimitExceeded(_) => {
+                let (w, h) = craft_image_codecs::png_probe::declared_dimensions(b).unwrap_or((0, 0));
+                Error::TooLarge(w as u64, h as u64)
             }
-            return Err(err("truncated"));
-        };
-        match kind {
-            b"PLTE" => palette = true,
-            b"IDAT" if after_idat => {} // a stray IDAT after other chunks: the first run is the image
-            b"IDAT" => {
-                if color == 3 && !palette {
-                    return Err(err("indexed image without a palette"));
-                }
-                idat = true;
-            }
-            b"eXIf" if exif.is_none() => exif = Some(data.strip_prefix(b"Exif\0\0").unwrap_or(data)),
-            _ => {}
-        }
-        p = start.saturating_add(data.len()).saturating_add(4);
-    }
-    if !idat {
-        return Err(err("no image data"));
-    }
-    if !after_idat {
-        return Err(err("truncated image data"));
-    }
-    Ok((w, h, exif.map(crate::exif::summarize).unwrap_or_default().orientation.unwrap_or(1)))
+            other => err(other),
+        })?;
+    Ok((w, h, orientation))
 }
 
 fn container_hint_from_chunks(b: &[u8]) -> Option<SourceSpace> {
-    if !b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-    let mut has_srgb = false;
-    let mut gamma: Option<f32> = None;
-    let mut chrm: Option<[f64; 8]> = None;
-    let mut p = 8usize;
-    while let Some(len_bytes) = b.get(p..p + 4) {
-        let len = u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
-        let Some(kind) = b.get(p + 4..p + 8) else { break };
-        let Some(payload) = b.get(p + 8..p + 8 + len) else { break };
-        if kind == b"sRGB" {
-            has_srgb = true;
-        } else if kind == b"gAMA" && payload.len() == 4 {
-            let v = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as f32 / 100_000.0;
-            if v > 0.0 && v.is_finite() {
-                gamma = Some(v);
-            }
-        } else if kind == b"cHRM" && payload.len() == 32 {
-            let mut vals = [0.0f64; 8];
-            for (i, dst) in vals.iter_mut().enumerate() {
-                let raw = i32::from_be_bytes([payload[i * 4], payload[i * 4 + 1], payload[i * 4 + 2], payload[i * 4 + 3]]);
-                *dst = raw as f64 / 100_000.0;
-            }
-            chrm = Some(vals);
-        } else if kind == b"IDAT" || kind == b"IEND" {
-            break;
-        }
-        p = p.saturating_add(12).saturating_add(len);
-    }
+    let chunks = craft_image_codecs::png_probe::color_chunks(b)?;
+    let has_srgb = chunks.srgb;
+    let gamma = chunks.gamma;
+    let chrm = chunks.chromaticities;
     if has_srgb {
         return Some(SourceSpace::named(NamedSpace::Srgb, SpaceOrigin::Container));
     }
@@ -190,6 +128,50 @@ fn rgb_to_xyz_d50_checked(space: &RgbSpace) -> Option<Mat3> {
 mod tests {
     use crate::DecodeOptions;
 
+    /// An IFD0 with two Orientation entries (1, then 6): `read_header` and `decode` read it with
+    /// the same reader, so they agree on the orientation.
+    #[test]
+    fn header_and_decode_agree_on_conflicting_orientation_entries() {
+        let image = craft_image_codecs::Image::from_u8(2, 3, craft_image_codecs::ChannelLayout::Gray, vec![0; 6]).unwrap();
+        let base = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        let mut exif = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        for value in [1u16, 6] {
+            exif.extend_from_slice(&0x0112u16.to_le_bytes());
+            exif.extend_from_slice(&3u16.to_le_bytes());
+            exif.extend_from_slice(&1u32.to_le_bytes());
+            exif.extend_from_slice(&value.to_le_bytes());
+            exif.extend_from_slice(&[0, 0]);
+        }
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        let mut png = base.clone();
+        let iend = png.len() - 12;
+        png.splice(iend..iend, png_chunk(*b"eXIf", &exif));
+        let header = crate::read_header(&png).unwrap();
+        let decoded = crate::decode(&png, DecodeOptions::default()).unwrap();
+        assert_eq!((header.width, header.height), (2, 3));
+        assert_eq!(header.orientation, decoded.orientation);
+    }
+
+    #[test]
+    fn exif_orientation_mutation_parity() {
+        let image = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Gray, vec![0]).unwrap();
+        let base = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        let exif = crate::exif::minimal_exif(6);
+        for at in 0..exif.len() {
+            for value in [0, 255] {
+                let mut data = exif.clone();
+                data[at] = value;
+                let mut png = base.clone();
+                let iend = png.len() - 12;
+                png.splice(iend..iend, png_chunk(*b"eXIf", &data));
+                let old = crate::exif::legacy_reference(&data);
+                let shared = crate::exif::summarize(&data);
+                assert_eq!((shared.orientation, shared.thumbnail, shared.adobe_rgb_hint), (old.orientation, old.thumbnail, old.adobe_rgb_hint));
+                assert_eq!(super::header(&png).unwrap().2, old.orientation.unwrap_or(1), "at {at}, value {value}");
+            }
+        }
+    }
+
     /// A compressed text chunk is expanded by `png` through our own cap: an XMP document
     /// bigger than it is dropped, not inflated. Compressing an 8 MiB string is a few
     /// kilobytes — the reverse of what the unbounded `get_text()` path allowed.
@@ -207,6 +189,68 @@ mod tests {
         let out = png_with_compressed_xmp(&"<?xpacket?><xmp/>".repeat(100));
         let d = crate::decode(&out, DecodeOptions::default()).unwrap();
         assert!(d.xmp.as_deref().is_some_and(|x| x.contains("xmp/")));
+    }
+
+    /// A PQ PNG whose `iCCP` (an sRGB profile, there for readers without `cICP`) sits beside its
+    /// `cICP`: the profile described the encoded samples, so it is not applied to (or reported
+    /// for) the linear light the decode makes. The file's own bit depth and integer samples are
+    /// reported, not the float buffer's.
+    #[test]
+    fn pq_png_with_an_iccp_profile_decodes_to_linear_rec2020_without_it() {
+        use crate::space::{NamedSpace, Trc};
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, cicp::Cicp};
+        let pq = Cicp { primaries: 9, transfer: Cicp::TRANSFER_PQ, matrix: 0, full_range: true };
+        // PQ's code for BT.2408's 203 cd/m² reference white, decoded as 1.0
+        let white = 0.5807f32;
+        let images = [
+            (Image::from_u16(2, 1, ChannelLayout::Rgb, &[(white * 65535.0).round() as u16; 6]).unwrap(), 16),
+            (Image::from_u8(2, 1, ChannelLayout::Rgb, vec![(white * 255.0).round() as u8; 6]).unwrap(), 8),
+        ];
+        for (mut img, bits) in images {
+            img.cicp = Some(pq);
+            img.icc = Some(crate::icc::write_named(NamedSpace::Srgb));
+            let png = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap();
+            assert!(png.windows(4).any(|w| w == b"iCCP") && png.windows(4).any(|w| w == b"cICP"), "fixture carries both");
+            let d = crate::decode(&png, DecodeOptions::default()).unwrap();
+            assert_eq!(d.icc, None, "{bits}-bit: the profile of the encoded samples is dropped");
+            assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{bits}-bit: {:?}", d.space);
+            assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{bits}-bit: {:?}", d.space);
+            let px = d.image.row(0)[0];
+            assert!(px.iter().all(|&v| (v - 1.0).abs() < 0.03), "{bits}-bit: {px:?}");
+            assert_eq!((d.bit_depth, d.float), (bits, false), "{bits}-bit: the file's sample format");
+        }
+    }
+
+    /// A grayscale (and gray + alpha) PQ or HLG PNG decodes to the same linear light as an RGB
+    /// one: a neutral grey on Rec. 2020 primaries, alpha kept, reported as the file's grayscale.
+    #[test]
+    fn gray_pq_and_hlg_pngs_decode_to_linear_rec2020() {
+        use crate::space::{NamedSpace, Trc};
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, cicp::Cicp};
+        // BT.2408's 203 cd/m² reference white, decoded as 1.0: PQ 0.5807, HLG 0.75
+        for (transfer, white) in [(Cicp::TRANSFER_PQ, 0.5807f32), (Cicp::TRANSFER_HLG, 0.75)] {
+            let cicp = Cicp { primaries: 9, transfer, matrix: 0, full_range: true };
+            for layout in [ChannelLayout::Gray, ChannelLayout::GrayA] {
+                let n = 2 * layout.channels();
+                let samples = |v: u16, max: u16| (0..n).map(|i| if layout.has_alpha() && i % 2 == 1 { max } else { v }).collect::<Vec<_>>();
+                let images = [
+                    (Image::from_u16(2, 1, layout, &samples((white * 65535.0).round() as u16, 65535)).unwrap(), 16),
+                    (Image::from_u8(2, 1, layout, samples((white * 255.0).round() as u16, 255).iter().map(|&v| v as u8).collect()).unwrap(), 8),
+                ];
+                for (mut img, bits) in images {
+                    img.cicp = Some(cicp);
+                    let png = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap();
+                    assert!(png.windows(4).any(|w| w == b"cICP"), "fixture carries cICP");
+                    let d = crate::decode(&png, DecodeOptions::default()).unwrap();
+                    let what = format!("{bits}-bit {layout:?}, transfer {transfer}");
+                    assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{what}: {:?}", d.space);
+                    assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{what}: {:?}", d.space);
+                    let px = d.image.row(0)[0];
+                    assert!(px.iter().all(|&v| (v - 1.0).abs() < 0.03), "{what}: {px:?}");
+                    assert_eq!((d.bit_depth, d.float, d.grayscale, d.has_alpha), (bits, false, true, layout.has_alpha()), "{what}");
+                }
+            }
+        }
     }
 
     /// A little-endian PNG with one compressed iTXt chunk carrying `payload` as XMP.

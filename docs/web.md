@@ -54,13 +54,17 @@ gzip size (5.25 MB). `wasm-opt -Oz`, when installed, shrinks it further.
 
 **Fonts.** The browser has no system fonts to fall back on, so CJK text comes from
 [craft-fonts](https://github.com/storytold/craft-fonts), the optional `CRAFT_FONTS_DIR` build
-input (`CRAFT_FONTS_DIR=../craft-fonts cargo xtask web`; release builds always set it). On wasm32
-`crates/engine/build.rs` embeds BIZ UDPGothic Regular (UI and watermark fallback) and Noto Sans
-Thai Regular (~214 KiB, for Thai file and folder names in every UI language). The web
-bundle also ships Noto Sans CJK SC Regular as `lightcraft_zh_hans.otf` and loads it before the UI
-starts. Keeping the 16 MB Chinese face separate leaves the module under Cloudflare's 25 MiB
-per-file limit (the older Japanese-only module measured 21.8 MB). Without `CRAFT_FONTS_DIR`, the
-web build still works, but Chinese and Japanese text lack glyphs.
+input (`CRAFT_FONTS_DIR=../craft-fonts CRAFT_FONTS_REQUIRED=1 cargo xtask web`; release builds
+always set both, and without `CRAFT_FONTS_REQUIRED` a face missing from the manifest is only a
+warning). On wasm32 `crates/engine/build.rs` embeds BIZ UDPGothic Regular (UI and watermark
+fallback), Noto Sans Thai Regular (~214 KiB) and Noto Sans Hebrew Regular (~65 KiB), for Thai and
+Hebrew file and folder names in every UI language (a Hebrew name's words stay in logical order,
+see [localization-parity](localization-parity.md)), and Noto Sans Georgian Regular for the
+Georgian interface. The web bundle also ships Noto Sans CJK SC Regular as `lightcraft_zh_hans.otf`
+and loads it before the UI starts. Keeping the 16 MB Chinese face separate leaves the module under
+Cloudflare's 25 MiB per-file limit (the older Japanese-only module measured 21.8 MB). Without
+`CRAFT_FONTS_DIR`, the web build still works, but Chinese, Japanese, Thai, Georgian and Hebrew
+text lack glyphs.
 
 ## Deploying: headers
 
@@ -93,12 +97,8 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     the background within a frame or two, each file replaced atomically, in modification order
     (`apps/lightcraft-web/src/files.rs`). View state and UI prefs are saved every second when they
     change (a tab can close without notice).
-  - Known limitation: the browser storage has no file locks, so two tabs of the same origin open
-    the same library and the last one to write a snapshot wins (the desktop app and the CLI lock
-    a library folder: `catalog.lock`, issue #99). Use one tab at a time; a guard through the Web
-    Locks API (`navigator.locks`) is still to do.
   - `originals/<content hash>`: the bytes of every imported photo. The catalog refers to them as
-    `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (≤ 768 MB)
+    `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (768 MiB eviction budget)
     and loads the rest on demand (the active photo is prefetched).
   - `thumbs/<key>.jpg` + `thumbs/index.json`: the rendered-thumbnail cache, with the desktop's
     budget (2 GB, least recently used pruned to 80 %).
@@ -106,6 +106,16 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   A new library starts with the procedural demo photos. URL options: `?store=idb` forces
   IndexedDB, `?store=memory` keeps nothing, `?reset` deletes the stored library first (after a
   confirmation: it deletes every imported photo too).
+
+  For a temporary embedded session use `?host=parent&store=memory&workers=0` (the parameters can appear in any order).
+  Inline rendering lets the app read imported photos from memory. Default render workers cannot fetch
+  those originals without a storage backend. The originals cache evicts older entries to meet a 768 MiB budget. A single larger
+  original stays in memory after the others are evicted. An evicted original cannot be reloaded from browser storage. Keep the source files.
+  Reloading discards the temporary catalog, edits and settings. The frame takes no library Web Lock.
+  Backup and restore are unavailable. A same-origin host receives exports in a `lightcraft:save` message. For a cross-origin parent or a frame with an opaque origin, exports download instead.
+  The `lightcraft:dirty` signal tracks pending writes, flushes and save errors. Even a periodic UI
+  settings write can turn it on. Without a backend to flush those writes, it can stay on after
+  export. A false signal also gives no guarantee that temporary work will survive a reload.
 - **Keeping the library safe** (experimental: the library lives only in this browser):
   - The app asks for persistent storage (`navigator.storage.persist()`); when the browser doesn't
     grant it, a notice says the library may be evicted under storage pressure.
