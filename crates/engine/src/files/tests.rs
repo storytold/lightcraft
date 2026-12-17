@@ -220,8 +220,9 @@ fn as_shot_physical_is_the_files_white_on_every_scale() {
     let meta = |make: &str, model: &str| lightcraft_meta::Metadata { make: Some(make.into()), model: Some(model.into()), ..Default::default() };
     let mul = Some([2.2f32, 1.0, 1.6]);
     let d65 = lightcraft_color::D65;
-    // a relative camera: the scale says 6500 / 0, the file's white is its own temperature
-    let rel = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), mul, &meta("SONY", "ILCE-7M2"));
+    // a relative camera: the scale says 6500 / 0, the file's white is its own temperature (the DSC-R1 sits
+    // outside Sony's preset coverage, the one body its BRANDS entry skips)
+    let rel = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), mul, &meta("SONY", "DSC-R1"));
     assert!(rel.relative);
     assert_eq!(rel.as_shot(d65), (6500.0, 0.0));
     let white = lightcraft_color::cct::temp_tint_to_xy(5200.0, 5.0);
