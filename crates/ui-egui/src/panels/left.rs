@@ -22,9 +22,10 @@ mod sections;
 #[cfg(test)]
 mod style_tests;
 
-use albums::albums_rows;
 pub(crate) use albums::drag_auto_scroll;
 pub(crate) use albums::forget_hover;
+pub(crate) use albums::top_level_drop_target;
+pub(crate) use albums::{SIDEBAR_ALBUMS, albums_rows};
 pub use albums::{album_drag_feedback, auto_scroll_speed};
 pub(crate) use dates::browse_all_photos;
 use dates::date_rows;
@@ -38,6 +39,7 @@ pub(crate) use rows::disclosure_name;
 pub(crate) use rows::{INDENT_STEP, MIN_INDENT_STEP, indent_step, step_for};
 use rows::{LIBFOLDER_REVEALED, SCROLL_TO_ROW, SideEvent, SideRow, SideSpec, content_width, set_tree_open, settle_layout, side_list};
 pub(crate) use sections::PlacedSection;
+pub(crate) use sections::adopt_drags;
 pub use sections::section_drag_feedback;
 
 /// Where the sidebar's visible part ends this frame (its inner right edge while the sidebar
@@ -156,7 +158,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 let at = match s {
                     SidebarSection::Albums => {
                         let rows = app.session.catalog.albums().filter(|a| a.parent.is_none()).count();
-                        section(app, ui, s, rows, |app, ui| albums_rows(app, ui, reveal))
+                        section(app, ui, s, rows, |app, ui| albums_rows(app, ui, reveal, SIDEBAR_ALBUMS))
                     }
                     SidebarSection::Local => {
                         let Some(local) = &local else { continue };

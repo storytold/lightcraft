@@ -210,6 +210,20 @@ fn a_check_from_the_listing_is_the_check_from_the_disk() {
 }
 
 #[test]
+fn fast_sync_uses_listed_names_even_without_sizes_or_access_to_the_sidecar() {
+    let mut c = Catalog::new();
+    let mut known = photo(&mut c, Path::new("/trip/a.jpg"));
+    Arc::make_mut(&mut known).file_size = 100;
+    let missing = photo(&mut c, Path::new("/trip/b.jpg"));
+    let mut l = listing(&[("/trip", &[("a.jpg", File(None)), ("a.xmp", File(None))], true)]);
+    l.mode = SyncMode::Fast;
+    let naming = owner(SidecarNaming::Stem);
+    let checked = check_photos(&[(known, naming), (missing, naming)], &c, &l, &SyncProgress::default());
+    assert_eq!(checked, [(Check::Sidecar, false), (Check::Missing, false)]);
+    assert_eq!(l.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
 fn recorded_sizes_survive_an_offline_folder_and_unknown_sizes_count_the_lookup() {
     let dir = crate::tests_xmp::temp_dir("sync-offline-listing");
     let contents = b"original photo";
@@ -224,6 +238,7 @@ fn recorded_sizes_survive_an_offline_folder_and_unknown_sizes_count_the_lookup()
         None,
         crate::walk::Limits::default(),
         Some(&mut |d, entries, complete, _| l.note(d, entries, complete, || false)),
+        None,
     );
     std::fs::remove_dir_all(&dir).unwrap();
     let recorded = contents.len() as u64;

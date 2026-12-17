@@ -53,8 +53,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             r
         }
-        Dialog::NewAlbum { name, folder, parent, include_selected } => {
-            created_in(app, "album.create", json!({"name": name, "folder": folder, "addSelected": !folder && *include_selected, "parent": parent}))
+        Dialog::NewAlbum { name, folder, parent, include_selected, ids } => {
+            // (the photos a map pin's Create Album… gave, else the selection when included)
+            let mut params = json!({"name": name, "folder": folder, "addSelected": !folder && *include_selected, "parent": parent});
+            if let Some(ids) = ids.as_ref().filter(|_| !folder) {
+                params["ids"] = json!(ids);
+            }
+            created_in(app, "album.create", params)
         }
         Dialog::RenameAlbum { id, name } => app.run("album.rename", json!({"id": id, "name": name})),
         Dialog::TextPrompt { value, command, params, key, .. } => {
@@ -67,10 +72,21 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                         .file_name()
                         .is_some_and(|f| f.to_string_lossy() == value.as_str() || f.to_string_lossy() == value.trim())
                 });
-            if kept {
+            // Rename Group opens with the group's exact name the same way: one with spaces at its ends, confirmed
+            // unchanged, would otherwise reach the engine trimmed, as a rename to another name
+            let kept_group = command == "preset.renameGroup" && params["name"].as_str() == Some(value.as_str());
+            if kept || kept_group {
                 return Ok(serde_json::Value::Null);
             }
             let mut p = params.clone();
+            // Rename Group records the library it was asked in: another one opened meanwhile can have a group of that name
+            if command == "preset.renameGroup"
+                && let Some(map) = p.as_object_mut()
+                && let Some(library) = map.remove("library")
+                && library.as_u64() != Some(app.session.library_generation())
+            {
+                return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was renamed").to_string());
+            }
             p[key.as_str()] = json!(value.trim());
             app.run(command, p)
         }
@@ -291,6 +307,12 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             crate::panels::mask_effects::save_confirm(app, name, group, fields, *amount, *brush)
         }
         Dialog::DeleteEffects { names } => app.run("mask.deleteEffect", json!({"names": names})),
+        Dialog::DeletePresetGroup { name, ids, library } => {
+            if *library != app.session.library_generation() {
+                return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was deleted").to_string());
+            }
+            app.run("preset.deleteGroup", json!({"name": name, "expect": ids}))
+        }
         Dialog::RemoveFolder { path, disk, .. } => app.run("library.removeFolder", json!({"path": path, "disk": disk})),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::confirm(app, d),
         Dialog::About

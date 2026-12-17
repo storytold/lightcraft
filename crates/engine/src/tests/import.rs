@@ -937,7 +937,7 @@ fn browsing_breaks_ties_by_name_in_the_views_direction() {
     };
     assert_eq!(order(SortKey::CaptureDate, false), ["y.png", "x.png", "z.png"]);
     assert_eq!(order(SortKey::CaptureDate, true), ["z.png", "x.png", "y.png"]);
-    for key in [SortKey::ImportDate, SortKey::EditDate, SortKey::Rating] {
+    for key in [SortKey::ImportDate, SortKey::EditDate, SortKey::Rating, SortKey::Flag] {
         assert_eq!(order(key, true), ["x.png", "y.png", "z.png"], "{key:?}");
         assert_eq!(order(key, false), ["z.png", "y.png", "x.png"], "{key:?}");
     }
@@ -2113,6 +2113,25 @@ fn cube_import_without_a_library_leaves_no_temp_copy() {
     drop(s);
     assert!(!leak.exists(), "{} left behind", leak.display());
     lightcraft_pipeline::lut::unregister(&id);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A profile pack's zip that can't be opened (an interrupted download) is reported in `failed`
+/// with the reason, not passed over as an empty pack (#5649).
+#[test]
+fn a_truncated_profile_zip_is_reported_as_failed() {
+    let src = temp_dir("cubetruncated");
+    let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    let whole = crate::preset_import::tests::zip(&[("Pack/look.cube", cube.as_bytes())], true);
+    let zip = src.join("pack.zip");
+    std::fs::write(&zip, &whole[..whole.len() / 2]).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("profile.import", &json!({"paths": [zip.to_string_lossy()]})).unwrap();
+    assert!(r["imported"].as_array().unwrap().is_empty(), "{r}");
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{r}");
+    assert_eq!(failed[0][0], "pack", "{r}");
+    assert!(!failed[0][1].as_str().unwrap().is_empty(), "a reason is given: {r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
