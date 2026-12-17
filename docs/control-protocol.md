@@ -348,7 +348,8 @@ uses the edited scope preview as it appears in sRGB, with D65 white, like
 Pixel Values. Switch back to RGB for the clipping buttons and status, EXIF strip,
 tonal-zone drags and HDR stop scale. J still toggles clipping warnings in Lab.
 Hiding the plot or switching to Lab during a tonal-zone drag commits the edit
-as one undo step.
+as one undo step. If saving fails, the command reports the error and keeps the
+RGB plot visible. The edit remains in memory.
 
 Use `engine.execute` with `view.setHistogram` and
 `{"show":true,"mode":"lab","l":true,"a":false,"b":true}` for L* and b*.
@@ -356,7 +357,7 @@ At least one Lab channel must stay selected. The choices persist across
 mode changes. Omitted settings stay as they are. An empty object returns
 the current settings. Check for `view.setHistogram` in `engine.commands`
 before configuring an older window. Use `view.histogram` with no arguments
-to toggle visibility.
+to toggle visibility. This toggle returns `null`.
 
 ## External controllers
 

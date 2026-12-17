@@ -30,7 +30,9 @@ fn histogram_settings_preserve_a_visible_channel_and_never_toggle_on_replay() {
     assert!(h.app.ui.histogram);
     assert_eq!(h.app.ui.histogram_mode, crate::state::HistogramMode::Rgb);
     assert_eq!(h.app.ui.lab_channels, [false, true, true]);
-    h.app.run("view.histogram", json!({})).unwrap();
+    let toggle = h.request("engine.execute", json!({"command":"view.histogram"}), T);
+    assert_eq!(toggle["ok"], true, "{toggle}");
+    assert!(toggle["result"].is_null(), "legacy toggle response: {toggle}");
     assert!(!h.app.ui.histogram);
 }
 

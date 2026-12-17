@@ -238,12 +238,18 @@ fn histogram_command(app: &mut LightcraftApp, command: &str, p: &Value) -> Resul
     if !channels.contains(&true) {
         return Err(format!("{command}: keep at least one Lab channel visible"));
     }
-    let show = bool_param(command, p, "show")?.unwrap_or(if setting { app.ui.histogram } else { !app.ui.histogram });
+    let visibility = bool_param(command, p, "show")?;
+    let toggle = !setting && visibility.is_none();
+    let show = visibility.unwrap_or(if toggle { !app.ui.histogram } else { app.ui.histogram });
+    let mode = mode.unwrap_or(app.ui.histogram_mode);
+    crate::panels::histogram::prepare_change(app, show, mode)?;
     app.ui.histogram = show;
-    app.ui.histogram_mode = mode.unwrap_or(app.ui.histogram_mode);
+    app.ui.histogram_mode = mode;
     app.ui.lab_channels = channels;
-    crate::panels::histogram::sync_drag(app);
-    Ok(json!({"show":show,"mode":app.ui.histogram_mode,"l":channels[0],"a":channels[1],"b":channels[2]}))
+    if toggle {
+        return Ok(Value::Null);
+    }
+    Ok(json!({"show":show,"mode":mode,"l":channels[0],"a":channels[1],"b":channels[2]}))
 }
 
 /// An optional `space` parameter, the colour space the scopes measure in: absent or null is `None`, one of
