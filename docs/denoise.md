@@ -6,6 +6,17 @@ preserves Amount and mixes none of the cleaned picture. It affects only the requ
 photo, independently of Auto Sync, and is undoable. Manual luminance and colour noise
 reduction remain separate controls.
 
+**Denoise Method** chooses the built-in denoiser or an installed model for the active photo.
+You can choose a method with AI Denoise switched off. The first time you use AI
+Denoise on a photo, it remembers the current default. The choice travels with its
+edit history and saved versions. Changing the default later leaves those edits
+alone. If the chosen model is missing, reinstall that version or choose another
+method for the photo before exporting with AI Denoise. On an older library's
+first upgrade, previous denoise edits are assigned the denoiser that the old
+version would use. Existing built-in products can be reused. External models
+rebuild their cached pictures on demand because older products did not identify
+the manifest version or processing parameters.
+
 ## The built-in denoiser
 
 AI Denoise needs no set-up. Unless you choose a model of your own (below), it runs the
@@ -132,8 +143,7 @@ ISO 6400 up.
 
 ## Models and terms (optional)
 
-**No model weights are bundled.** Choosing a model replaces the built-in denoiser; **Stop using**
-(or removing the model) goes back to it. Models live in the per-user `denoise-models` folder
+**No model weights are bundled.** Choosing a model in Settings makes it the default for new edits. Models live in the per-user `denoise-models` folder
 (override with `LIGHTCRAFT_DENOISE_MODELS`). Settings provides **Install from file…**
 for a user-supplied ONNX file with a `denoise-model.json` beside it. The default build
 offers no model downloads. The separate `rawnind-model` Cargo feature enables the
@@ -287,7 +297,8 @@ the tile's samples as little-endian half floats, byte-shuffled (low bytes, then 
 
 ## Commands and limits
 
-UI, CLI, control channel and MCP dispatch `denoise.toggle`, `denoise.settings`,
+UI, CLI, control channel and MCP dispatch `denoise.toggle`, `denoise.photo.info`,
+`denoise.photo.model`, `denoise.settings`,
 `denoise.queue`, `.cancel`, `.status`, `.pump`, `.clear`, and `denoise.models.*`
 (`list`, `install`, `download`, `downloads`, `downloadCancel`, `test`, `remove`,
 `select`). The develop control is `enhance.denoise`.

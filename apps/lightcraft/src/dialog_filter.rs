@@ -134,7 +134,8 @@ mod tests {
     }
 
     /// Every dialog filter goes through the helper: no source file in `src/` calls rfd's own
-    /// `add_filter`.
+    /// `add_filter`, and none but `platform.rs` makes an rfd dialog (one made elsewhere has no parent
+    /// window on Linux and no ⌘V on macOS).
     #[test]
     fn no_dialog_bypasses_the_helper() {
         let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
@@ -146,6 +147,11 @@ mod tests {
                 } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("dialog_filter.rs") {
                     let src = std::fs::read_to_string(&path).unwrap();
                     assert!(!src.contains(".add_filter("), "{} calls rfd's add_filter; use add_filter_nocase", path.display());
+                    assert!(
+                        path.ends_with("platform.rs") || !src.contains("rfd::FileDialog"),
+                        "{} makes an rfd dialog of its own; use platform::file_dialog",
+                        path.display()
+                    );
                     helper_used |= src.contains(".add_filter_nocase(");
                 }
             }
