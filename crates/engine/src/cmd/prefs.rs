@@ -95,17 +95,28 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
         }
         changed = true;
     }
-    s.import_defaults = d;
+    let mut forget_days = s.forget_local_days;
     if let Some(v) = p.get("forgetLocalDays") {
         let days = v.as_u64().ok_or_else(|| bad(ID, "forgetLocalDays must be a whole number of days (0 = never)"))?;
-        s.forget_local_days = days.min(36_500) as u32;
+        forget_days = days.min(36_500) as u32;
         changed = true;
     }
+    let mut cache_mb = s.cache_mb;
     if let Some(mb) = p.get("cacheMb") {
         let mb = mb.as_u64().ok_or_else(|| bad(ID, "cacheMb must be a number of megabytes"))?;
-        s.set_cache_mb(mb.clamp(0, 1 << 20) as u32)?;
-    } else if changed {
-        s.save_prefs()?;
+        cache_mb = mb.clamp(0, 1 << 20) as u32;
+        changed = true;
+    }
+    if changed {
+        // Auto Import reads the live policy. A failed save must leave it using the last
+        // accepted rules, even if this request also changed the cache or retention period.
+        let before = (std::mem::replace(&mut s.import_defaults, d), s.forget_local_days, s.cache_mb);
+        s.forget_local_days = forget_days;
+        s.cache_mb = cache_mb;
+        s.save_prefs_or_undo(|s| (s.import_defaults, s.forget_local_days, s.cache_mb) = before)?;
+        if p.get("cacheMb").is_some() {
+            s.apply_cache_budget();
+        }
     }
     Ok(current(s))
 }

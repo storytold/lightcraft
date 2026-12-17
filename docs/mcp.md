@@ -300,6 +300,11 @@ only if the file and sidecar both lack one. It takes precedence over the general
 default. Explicit metadata presets still apply. The import tool's `useCreatorRules` parameter
 overrides the preference for one import. The default is off.
 
+Before using an older version without camera rules, save the `creatorRules` and
+`useCreatorRules` values from the `import` section of `library.preferences {}`.
+That version can drop both values when it writes preferences. After upgrading again,
+restore them with `library.preferences` before resuming unattended imports.
+
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
 replace the selection with that one photo and make it active. Without `id`,

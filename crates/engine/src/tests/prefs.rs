@@ -98,6 +98,34 @@ fn raw_and_other_defaults_are_applied_on_import() {
 }
 
 #[test]
+fn failed_creator_rule_saves_keep_the_previous_import_policy_until_retry() {
+    let lib = temp_dir("creator-retry");
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let blocked = lib.join("prefs.json.tmp");
+    let rule = |creator: &str| json!({"useCreatorRules":true, "creatorRules":[{"make":"Studio", "model":"X2", "creator":creator}]});
+    for update in [json!({"import":rule("First")}), json!({"import":rule("Second"), "cacheMb":300, "forgetLocalDays":7})] {
+        let before = s.execute("library.preferences", &json!({})).unwrap();
+        let budget = s.media.rendered.disk().unwrap().budget();
+        let invalid = json!({"import":update["import"], "cacheMb":"invalid"});
+        assert!(s.execute("library.preferences", &invalid).is_err());
+        assert_eq!(s.execute("library.preferences", &json!({})).unwrap(), before);
+
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(s.execute("library.preferences", &update).is_err());
+        std::fs::remove_dir(&blocked).unwrap();
+        assert_eq!(s.execute("library.preferences", &json!({})).unwrap(), before);
+        assert_eq!(s.media.rendered.disk().unwrap().budget(), budget);
+        assert!(s.unsaved().is_none(), "a later save must not silently activate the failed change");
+
+        let saved = s.execute("library.preferences", &update).unwrap();
+        assert_eq!(saved["import"]["creatorRules"], update["import"]["creatorRules"]);
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(lib);
+}
+
+#[test]
 fn preferences_persist_with_the_library() {
     let lib = temp_dir("lib");
     {

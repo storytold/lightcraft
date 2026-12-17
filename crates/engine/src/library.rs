@@ -1742,11 +1742,15 @@ impl Session {
     /// Saved with the library preferences.
     pub fn set_cache_mb(&mut self, mb: u32) -> Result<()> {
         self.cache_mb = mb;
+        self.apply_cache_budget();
+        self.save_prefs()
+    }
+
+    pub(crate) fn apply_cache_budget(&mut self) {
         if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) {
             let (dir, gate) = (lib.thumbs_dir(), disk_gate(lib.folder.as_ref()));
             self.media.set_disk_cache_bytes(&dir, self.cache_bytes(), gate);
         }
-        self.save_prefs()
     }
 
     /// Save, then start compacting in the background (natively; synchronously elsewhere): after
