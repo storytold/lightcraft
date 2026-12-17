@@ -12,6 +12,8 @@ const MODE: &str = "dropdown:maskOverlayMode";
 const TRACK: &str = "slider:ui.maskOverlayOpacity";
 const FIELD: &str = "sliderField:ui.maskOverlayOpacity";
 const PINS: &str = "check:maskPins";
+/// The button of the overlay row that opens the options these tests drive.
+const OPTIONS: &str = "button:maskOverlayOptions";
 
 #[derive(Clone, Copy, Debug)]
 enum Probe {
@@ -79,8 +81,18 @@ impl Fixture {
             f.frame(vec![]);
         }
         assert_eq!(f.snapshot(), before, "passive installed parent preserves photo/develop/history and view preferences");
+        f.show_options();
         assert!(f.rects.contains_key(MODE) && f.rects.contains_key(PINS));
         f
+    }
+    /// Opens the overlay options as a user does, with their button in the overlay row (nothing when they are open).
+    fn show_options(&mut self) {
+        if !self.rects.contains_key(MODE) {
+            self.click(OPTIONS);
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+        }
     }
     fn frame(&mut self, mut events: Vec<Event>) {
         assert!(self.app.session.library.is_none() && self.app.session.library_folder.is_none());
@@ -440,6 +452,8 @@ fn overlay_parent_disabled_measurement_and_sizing_cannot_edit_or_replay() {
         f.probe = Probe::Real;
         f.frame(vec![]);
         assert_eq!(f.snapshot(), before, "speculative input must not replay after normal rendering resumes");
+        // (a popover that was not drawn for real comes back closed)
+        f.show_options();
         // A deliberate fresh action, not a state setter, still works after the inert passes.
         f.click(PINS);
         let mut expected = before["prefs"].clone();

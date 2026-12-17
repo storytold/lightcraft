@@ -254,7 +254,7 @@ fn gradients_are_placed_by_keyboard() {
     exec(&mut h, "tool.linear", json!({"draw": true}));
     h.step();
     let mid = h.app.session.active_mask.expect("a selected mask");
-    let r = h.request("ui.clickWidget", json!({"id": format!("button:maskPlus:{mid}")}), T);
+    let r = h.request("ui.clickWidget", json!({"id": "button:maskAddComp"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();

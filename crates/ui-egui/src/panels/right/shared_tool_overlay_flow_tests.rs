@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 
 const FACE: &str = "dropdown:toolOverlay";
 const PINS: &str = "check:maskPins";
+/// The Masking panel's overlay row button that opens the overlay options, where Show Pins and the tool overlay are.
+const OPTIONS: &str = "button:maskOverlayOptions";
 const AFTER: &str = "fixture:after-tool-panel";
 
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +95,10 @@ impl Fixture {
         let document = f.document();
         f.settle();
         assert_eq!(f.document(), document, "passive actual parent cannot edit model/history");
+        if panel == RightPanel::Masking && masks {
+            // Show Pins and the tool overlay are in the overlay options: a user opens them first
+            f.click(OPTIONS);
+        }
         f
     }
     fn frame(&mut self, mut events: Vec<Event>) {
