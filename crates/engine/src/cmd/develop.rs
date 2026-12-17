@@ -259,6 +259,15 @@ fn wb_partial_names_a_field(partial: &Value) -> bool {
     partial.get("wb").and_then(Value::as_object).is_some_and(|wb| ["mode", "temp", "tint", "scale"].iter().any(|k| wb.contains_key(*k)))
 }
 
+/// Whether a preset whose settings are `preset`, applied to a photo that has `before`, gives `next`, keeps the white
+/// balance numbers it names as they are: it names numbers and no mode, the photo is on Auto and the preset leaves its
+/// conversion alone. `preset.apply` stores them without the photo's own Auto, and the previews show the same.
+pub(crate) fn preset_keeps_wb_numbers(preset: &Value, before: &DevelopSettings, next: &DevelopSettings) -> bool {
+    preset.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"))
+        && before.wb.mode == WbMode::Auto
+        && super::converts_alike(before, next)
+}
+
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
 /// [`prepare_photo_for_wb_partial`] prepares the photo for.
 pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
@@ -1670,7 +1679,6 @@ pub fn specs() -> Vec<CommandSpec> {
             let (mut kept, mut masks_skipped) = (0usize, 0usize);
             // a preset that names white balance numbers and no mode, applied to a photo on Auto: the numbers are set (Auto
             // keeps its mode and reads them back), as `develop.merge` does; the photo's own Auto is worked out for the rest
-            let numbers_only = preset.settings.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
             let mut numbers: Vec<PhotoId> = Vec::new();
             for id in ids {
                 let Some(before) = s.develop_of(id) else { continue };
@@ -1685,7 +1693,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
                     continue;
                 }
-                if numbers_only && before.wb.mode == WbMode::Auto && super::converts_alike(&before, &next) {
+                if preset_keeps_wb_numbers(&preset.settings, &before, &next) {
                     numbers.push(id);
                 }
                 let keep = crate::LensBlurKeep::of_partial(&preset.settings);

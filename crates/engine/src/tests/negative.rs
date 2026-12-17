@@ -1308,6 +1308,89 @@ mod auto_wb_follows {
         assert_eq!(s.auto_wb_memo.len(), 1, "no read for a step");
         assert_eq!(s.auto_wb_memo[0].1.light.exposure, 0.0, "the entry is the first read's");
     }
+
+    /// The same, for edits that go through the commit: what was worked out for the preview stands across them.
+    #[test]
+    fn a_preset_preview_keeps_its_auto_across_committed_edits() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        let preset = lightcraft_develop::Preset {
+            id: "user.0.auto-foreign".into(),
+            name: "Auto foreign".into(),
+            group: "User Presets".into(),
+            settings: json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
+            favorite: false,
+            builtin: false,
+        };
+        let first = s.preset_applied(id, &preset, 1.0).unwrap();
+        assert_eq!(s.auto_wb_memo.len(), 1);
+        for step in 1..4 {
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": f64::from(step) * 0.1})).unwrap();
+            assert_eq!(s.auto_wb_memo.len(), 1, "a committed exposure edit keeps the entry (step {step})");
+            assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, first.wb, "step {step}");
+        }
+        assert_eq!(s.auto_wb_memo[0].1.light.exposure, 0.0, "no read for a step");
+    }
+
+    /// The preview of a preset that names white balance numbers and no mode, on an Auto photo, shows what a click
+    /// stores: the numbers as the preset names them.
+    #[test]
+    fn a_numbers_only_preset_previews_what_it_applies() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        (d.wb.mode, d.wb.temp, d.wb.tint) = (lightcraft_develop::WbMode::Auto, 4189.0, -29.0);
+        s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
+        let preset = lightcraft_develop::Preset {
+            id: "user.0.warm".into(),
+            name: "Warm".into(),
+            group: "User Presets".into(),
+            settings: json!({"wb": {"temp": 8000.0}}),
+            favorite: false,
+            builtin: false,
+        };
+        let shown = s.preset_applied(id, &preset, 1.0).unwrap();
+        s.presets.push(preset);
+        s.execute("preset.apply", &json!({"id": "user.0.warm"})).unwrap();
+        let stored = s.develop_of(id).unwrap().wb;
+        assert_eq!(shown.wb, stored);
+        assert_ne!(stored.temp, 4189.0, "the preset's number is set");
+    }
+}
+
+/// Copy Before to After keeps the active photo's Auto numbers, and gives each photo Auto Sync carries the edit to its
+/// own Auto on its new positive.
+#[test]
+fn copy_before_to_after_gives_the_synced_photos_their_own_auto() {
+    use super::autosync_wb::{close, raw_as_shot, three_raws};
+    use lightcraft_develop::WbMode;
+    let (mut s, [a, b, _]) = three_raws();
+    raw_as_shot(&mut s, b, 3300.0, -12.0, false, 1.4);
+    // a: As Shot, converted, its Before unconverted; b: converted on an Auto that belongs to another positive
+    let set = |s: &mut Session, id: lightcraft_catalog::PhotoId, f: &dyn Fn(&mut lightcraft_develop::DevelopSettings)| {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        f(&mut d);
+        s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
+    };
+    set(&mut s, a, &|d| d.wb.mode = WbMode::AsShot);
+    let before = s.develop_of(a).unwrap();
+    s.before.insert(a, before);
+    set(&mut s, a, &|d| d.negative.enabled = true);
+    set(&mut s, b, &|d| {
+        d.negative.enabled = true;
+        (d.wb.mode, d.wb.temp, d.wb.tint) = (WbMode::Auto, 5187.0, 3.0);
+    });
+    s.execute("beforeAfter.copyBeforeToAfter", &json!({})).unwrap();
+    assert!(!s.develop_of(a).unwrap().negative.enabled);
+    let d = s.develop_of(b).unwrap();
+    assert!(!d.negative.enabled, "the conversion went to the synced photo");
+    assert_eq!(d.wb.mode, WbMode::Auto);
+    let src = s.source_now(b, crate::media::SourceLevel::Thumb).unwrap();
+    let own = lightcraft_pipeline::auto::auto_wb(&src, &s.source_info(b));
+    let shown = lightcraft_pipeline::local::effective_wb(&s.source_info(b), &d);
+    assert!(close(shown, own), "the synced photo's Auto is its own: {shown:?}, expected {own:?}");
 }
 
 /// A straightened crop is measured as the render shows it, not as the box of the unturned scan.

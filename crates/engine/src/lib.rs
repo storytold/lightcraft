@@ -1093,8 +1093,8 @@ impl Session {
 
     fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb, kept_wb: &[PhotoId]) -> Result<()> {
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
-        // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
-        self.auto_wb_memo.clear();
+        // (what was worked out for the preset panel stands across an edit that changes only develop settings and goes
+        // with any other: `Session::preset_applied` decides when it reads the memo)
         if auto_wb == AutoWb::Refresh {
             self.refresh_auto_wb_in(&mut op, kept_wb);
         }
@@ -1835,7 +1835,10 @@ impl Session {
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
             AutoWb::Refresh => self.commit(label, op),
-            AutoWb::Keep | AutoWb::Numbers => self.commit_keeping_wb(label, op),
+            // (the Auto numbers are the active photo's own; the photos Auto Sync carried the edit to get theirs, as a
+            // `set_develop` would give them)
+            AutoWb::Keep => self.commit_keeping_wb_of(label, op, &[id]),
+            AutoWb::Numbers => self.commit_keeping_wb(label, op),
         }
     }
 

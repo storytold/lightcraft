@@ -274,7 +274,10 @@ impl Session {
         // a preset that names only the balance choice measures the scan again, as `preset.apply` does
         let names = preset.settings.get("negative").and_then(serde_json::Value::as_object).is_some_and(|n| n.contains_key("measured"));
         let remeasure = crate::cmd::choice_needs_measuring(&current, &d, names);
-        if !remeasure && !crate::needs_own_auto(&current, &d) {
+        // (a preset that names white balance numbers and no mode, on a photo on Auto, stores them as they are:
+        // `preset.apply` keeps them, and so does the preview)
+        let keeps_numbers = crate::cmd::preset_keeps_wb_numbers(&preset.settings, &current, &d);
+        if !remeasure && (keeps_numbers || !crate::needs_own_auto(&current, &d)) {
             return Some(d);
         }
         let profiles = self.media.camera_profiles_stamp();
@@ -314,6 +317,8 @@ impl Session {
             log::warn!("Measuring photo {} for a preview: {e}", id.0);
             d = (*current).clone();
             Some(web_time::Instant::now())
+        } else if crate::cmd::preset_keeps_wb_numbers(&preset.settings, &current, &d) {
+            None
         } else if let Err(e) = self.refresh_auto_wb(id, &current, &mut d) {
             log::warn!("Auto white balance on photo {}: {e}", id.0);
             Some(web_time::Instant::now())
