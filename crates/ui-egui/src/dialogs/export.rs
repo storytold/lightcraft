@@ -3,30 +3,51 @@ use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 
 mod core;
 
-/// Watermark previews whose render is still on its worker thread. The headless harness waits for them
-/// ([`crate::headless::Headless::busy`]): a render that lands after a test has scrolled to a field moves
-/// every row under the preview, and the field is no longer where the test clicks.
-static PREVIEWS_RENDERING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many watermark previews for `ctx` are still rendering on their worker threads. The headless
+/// harness waits for them ([`crate::headless::Headless::busy`]): a render that lands after a test has
+/// scrolled to a field moves every row under the preview, and the field is no longer where the test clicks.
+/// Counted per context, so one harness's preview does not hold up another harness running in the same process.
+pub(crate) fn previews_rendering(ctx: &egui::Context) -> bool {
+    previews_counter(ctx).load(std::sync::atomic::Ordering::SeqCst) > 0
+}
 
-/// Is a watermark preview still rendering on its worker thread?
-pub(crate) fn previews_rendering() -> bool {
-    PREVIEWS_RENDERING.load(std::sync::atomic::Ordering::SeqCst) > 0
+/// The counter behind [`previews_rendering`], kept in `ctx`'s temporary data.
+fn previews_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<std::sync::Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique("watermark-previews-rendering")).clone()
+    })
 }
 
 /// One preview render on its worker, counted from the start of the render until the worker
 /// ends. A thread that fails to start drops the closure unrun, which ends the count too.
-struct PreviewRender;
+struct PreviewRender(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
 impl PreviewRender {
-    fn start() -> Self {
-        PREVIEWS_RENDERING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self
+    fn start(ctx: &egui::Context) -> Self {
+        let counter = previews_counter(ctx);
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter)
     }
 }
 
 impl Drop for PreviewRender {
     fn drop(&mut self) {
-        PREVIEWS_RENDERING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod preview_rendering_tests {
+    use super::{PreviewRender, previews_rendering};
+
+    #[test]
+    fn a_preview_rendering_in_one_context_is_not_pending_work_in_another() {
+        let (rendering_ctx, other_ctx) = (egui::Context::default(), egui::Context::default());
+        let rendering = PreviewRender::start(&rendering_ctx);
+        assert!(previews_rendering(&rendering_ctx), "the preview's own context sees its render");
+        assert!(!previews_rendering(&other_ctx), "another context's harness is not held up by it");
+        drop(rendering);
+        assert!(!previews_rendering(&rendering_ctx), "the render is no longer pending once it ends");
     }
 }
 
@@ -114,7 +135,7 @@ pub(super) fn watermark_preview(
                 *base.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (1, Some(Err("no such photo".into())));
             } else {
                 let (out, repaint) = (base.clone(), ctx.clone());
-                let rendering = PreviewRender::start();
+                let rendering = PreviewRender::start(&ctx);
                 let work = move || {
                     // (counted until the last picture is stored, or the thread never starts)
                     let _rendering = rendering;
