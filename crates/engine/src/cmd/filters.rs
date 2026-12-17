@@ -82,6 +82,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the filter is empty: set some filters first"));
     }
     let preset = FilterPreset { name: name.clone(), filter: s.filter.clone() };
+    s.prepare_filter_save(&preset.filter)?;
     match s.filter_presets.iter_mut().find(|f| f.name.eq_ignore_ascii_case(&name)) {
         Some(f) => *f = preset,
         None => s.filter_presets.push(preset),

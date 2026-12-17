@@ -108,6 +108,52 @@ fn release(h: &mut Headless, at: Pos2) {
 }
 
 #[test]
+fn smart_album_preview_includes_the_saved_missing_condition_until_removed() {
+    let mut s = lightcraft_engine::Session::with_demo();
+    let ids = s.visible_cloned();
+    s.execute("photo.rate", &json!({"rating": 0, "ids": ids})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 5, "ids": &ids[..2]})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [ids[0]], "caption": ""})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [ids[1]], "caption": "Sunset"})).unwrap();
+    let id = s.execute("album.createSmart", &json!({"name":"Uncaptioned","rules":{"missing":"caption"}})).unwrap()["id"].as_u64().unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let count = |h: &Headless| {
+        h.view
+            .accesskit
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                let text = node.label().or(node.value())?;
+                if !text.contains("match ·") {
+                    return None;
+                }
+                text.split_whitespace().next()?.parse::<u64>().ok()
+            })
+            .expect("visible matching photo count")
+    };
+    for remove in [false, true] {
+        h.app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
+        set_rules(&mut h, vec![rule(5)]);
+        assert_eq!(count(&h), 1, "only one five-star photo has a blank caption");
+        if remove {
+            let toggle = widget(&h, "field:smartMissing").center();
+            pointer(&mut h, toggle, Some(true));
+            h.step();
+            release(&mut h, toggle);
+            assert_eq!(count(&h), 2);
+        }
+        let expected = count(&h);
+        let dlg = h.app.ui.dialog.take().unwrap();
+        assert_eq!(crate::dialogs::confirm_dialog(&mut h.app, &dlg).unwrap()["count"], expected);
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.catalog.album_count(lightcraft_catalog::AlbumId(id)), 1);
+}
+
+#[test]
 fn a_saved_no_match_smart_album_keeps_its_filters_until_explicitly_enabled() {
     use lightcraft_catalog::AlbumId;
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });

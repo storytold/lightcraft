@@ -1027,6 +1027,12 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
+    /// A preset can outlive a session in the same way as an album. Older
+    /// readers of the library would silently ignore a missing-field filter.
+    pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
+        self.behind.is_some_and(|version| version < VERSION) && filter.tests_missing_metadata()
+    }
+
     /// Older readers would lose source facts (below format 18) or silently drop a smart album
     /// constraint (below the current format). Wait for a current snapshot before writing these
     /// changes to the log.
@@ -1040,8 +1046,8 @@ impl Journal {
             match op {
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if version < SOURCE_FACTS_FORMAT_VERSION => return true,
                 Op::AddPhoto { photo } if version < SOURCE_FACTS_FORMAT_VERSION && photo.source_relative_wb.is_some() => return true,
-                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(crate::Filter::tests_missing_metadata) => return true,
-                Op::SetAlbumRules { rules, .. } if rules.tests_missing_metadata() => return true,
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => return true,
+                Op::SetAlbumRules { rules, .. } if self.needs_snapshot_for_filter(rules) => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }

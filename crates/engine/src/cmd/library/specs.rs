@@ -1099,6 +1099,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(r) => merge_rules(&lightcraft_catalog::Filter::default(), r, "album.createSmart", &s.catalog, None)?,
                     None => view_rules(s),
                 };
+                s.prepare_filter_save(&rules)?;
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
                 let id = s.catalog.alloc_album_id();
                 let album = Album { parent, smart: Some(Box::new(rules)), ..Album::new(id, name) };
@@ -1174,13 +1175,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     if replace && p.get("rules").and_then(|r| r.get("album")).is_none() {
                         r.album = album;
                     }
-                    // nor one for the missing metadata a saved view was limited to
-                    // (`missing: null` drops it)
+                    // Keep a saved missing field unless the editor explicitly
+                    // removes it with `missing: null`.
                     if replace && p.get("rules").and_then(|r| r.get("missing")).is_none() {
                         r.missing = missing;
                     }
                     r
                 };
+                s.prepare_filter_save(&rules)?;
                 let set = Op::SetAlbumRules { id, rules: Box::new(rules) };
                 // a new name goes with the rules: one step, applied (and undone) together
                 let rename = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty() && s.catalog.album(id).is_some_and(|a| a.name != *n));
