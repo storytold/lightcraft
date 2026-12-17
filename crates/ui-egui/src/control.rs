@@ -496,6 +496,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    crate::panels::histogram::sync_drag(app);
                     app.end_stale_mask_preview();
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn

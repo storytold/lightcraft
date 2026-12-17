@@ -242,6 +242,7 @@ fn histogram_command(app: &mut LightcraftApp, command: &str, p: &Value) -> Resul
     app.ui.histogram = show;
     app.ui.histogram_mode = mode.unwrap_or(app.ui.histogram_mode);
     app.ui.lab_channels = channels;
+    crate::panels::histogram::sync_drag(app);
     Ok(json!({"show":show,"mode":app.ui.histogram_mode,"l":channels[0],"a":channels[1],"b":channels[2]}))
 }
 

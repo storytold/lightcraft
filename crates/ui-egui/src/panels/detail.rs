@@ -175,6 +175,8 @@ pub enum Gesture {
     HistogramDrag {
         control: &'static str,
         value: f64,
+        /// Library generation and serial of the interaction the drag began.
+        owner: (u64, u64),
     },
 }
 

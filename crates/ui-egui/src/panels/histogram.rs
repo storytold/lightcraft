@@ -142,6 +142,7 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
     // origin, so a drag is judged by where it started
     let hovered = resp.hover_pos().and_then(zone_of);
     let pressed = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()).and_then(zone_of);
+    sync_drag(app);
     let was_dragging = matches!(app.gesture, Some(Gesture::HistogramDrag { .. }));
     // a drag cut short — the release went elsewhere, the panel closed — leaves the interaction open:
     // with no button held the gesture is over, as the crop tool's gestures decide too
@@ -154,12 +155,13 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
         && let Some(zone) = pressed
         && let Some(spec) = zone.spec()
         && app.run("develop.beginInteraction", json!({"label": spec.label})).is_ok()
+        && let Some(owner) = interaction(app)
     {
         app.ui.dragging_control = Some(spec.id.to_string());
-        app.gesture = Some(Gesture::HistogramDrag { control: zone.control, value: value_of(app, id, spec) });
+        app.gesture = Some(Gesture::HistogramDrag { control: zone.control, value: value_of(app, id, spec), owner });
     }
     // 2. the drag moves the locked zone's control, wherever the pointer has gone since
-    if let Some(Gesture::HistogramDrag { control, value }) = app.gesture.clone()
+    if let Some(Gesture::HistogramDrag { control, value, owner }) = app.gesture.clone()
         && let Some(spec) = controls::find(control)
     {
         if resp.dragged() || resp.drag_stopped() {
@@ -176,7 +178,7 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
                 resp.drag_delta().x
             };
             let next = dragged(spec, value, dx, width, ui.input(|i| i.modifiers.shift));
-            app.gesture = Some(Gesture::HistogramDrag { control, value: next });
+            app.gesture = Some(Gesture::HistogramDrag { control, value: next, owner });
             let v = quantized(spec, next);
             if value_of(app, id, spec) != v {
                 let _ = app.run("develop.set", json!({"control": control, "value": v}));
@@ -210,11 +212,27 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
     Some(Active { zone, value: value_of(app, id, spec), dragging })
 }
 
+fn interaction(app: &LightcraftApp) -> Option<(u64, u64)> {
+    Some((app.session.library_generation(), app.session.interaction_serial()?))
+}
+
+/// A hidden or replaced RGB plot will never see the pointer release. Commit its
+/// drag now, unless another client has already started a different interaction.
+pub(crate) fn sync_drag(app: &mut LightcraftApp) {
+    let Some(Gesture::HistogramDrag { owner, .. }) = app.gesture else { return };
+    if interaction(app) != Some(owner) {
+        app.gesture = None;
+        app.ui.dragging_control = None;
+    } else if !app.ui.histogram || app.ui.histogram_mode == crate::state::HistogramMode::Lab {
+        finish(app);
+    }
+}
+
 /// End the histogram drag: the interaction commits the whole drag as one undo step.
 fn finish(app: &mut LightcraftApp) {
     app.gesture = None;
     app.ui.dragging_control = None;
-    let _ = app.run("develop.endInteraction", json!({}));
+    app.end_drag();
 }
 
 /// A control's value on the photo, or its default when the photo has no settings yet.

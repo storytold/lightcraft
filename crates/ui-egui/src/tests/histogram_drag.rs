@@ -109,6 +109,64 @@ fn dragging_the_exposure_zone_moves_the_exposure_in_one_undo_step() {
     assert_eq!(value(&h, "light.exposure"), 0.0);
 }
 
+/// A control command can replace the plot while the user is still holding the pointer.
+#[test]
+fn leaving_the_rgb_histogram_commits_the_in_flight_edit_once() {
+    use egui::{Event, Modifiers, PointerButton};
+
+    for (command, next, replaced) in [
+        ("view.setHistogram", json!({"mode":"lab"}), false),
+        ("view.setHistogram", json!({"show":false}), false),
+        ("view.histogram", json!({}), false),
+        ("ui.set", json!({"histogramMode":"lab"}), false),
+        ("view.setHistogram", json!({"mode":"lab"}), true),
+    ] {
+        let mut h = edit_panel();
+        let plot = rect(&h, "histogram");
+        let start = plot.center();
+        let end = start + egui::vec2(plot.width() * 0.1, 0.0);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let before = values(&h);
+        let undo = h.app.session.undo.len();
+        h.events.extend([Event::PointerMoved(start), button(start, true)]);
+        h.step();
+        h.events.push(Event::PointerMoved(start.lerp(end, 0.5)));
+        h.step();
+        h.events.push(Event::PointerMoved(end));
+        h.step();
+        let changed = values(&h);
+        assert_ne!(before, changed);
+        assert!(h.app.run("view.setHistogram", json!({"mode": "lab", "show": "off"})).is_err());
+        assert!(h.app.session.interaction.is_some(), "a refused change leaves the drag alone");
+        h.app.run("view.setHistogram", json!({"mode": "rgb"})).unwrap();
+        assert!(h.app.session.interaction.is_some(), "the same plot remains interactive");
+        let other = if replaced {
+            h.app.run("develop.beginInteraction", json!({"label":"Other edit"})).unwrap();
+            Some(h.app.session.interaction_serial().unwrap())
+        } else {
+            None
+        };
+        if command == "ui.set" {
+            let reply = h.request(command, next, T);
+            assert_eq!(reply["ok"], true, "{reply}");
+        } else {
+            h.app.run(command, next).unwrap();
+        }
+        assert_eq!(h.app.session.interaction_serial(), other, "{command} must retire only the plot's own drag");
+        h.events.push(button(end, false));
+        h.step();
+        assert_eq!(h.app.session.interaction_serial(), other);
+        assert!(h.app.ui.dragging_control.is_none());
+        assert_eq!(values(&h), changed);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        if replaced {
+            h.app.run("develop.endInteraction", json!({})).unwrap();
+        }
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(values(&h), before);
+    }
+}
+
 /// The zone a press landed in stays locked for the whole drag: dragging from Exposure across the
 /// Shadows and Blacks zones still only moves the Exposure.
 #[test]
