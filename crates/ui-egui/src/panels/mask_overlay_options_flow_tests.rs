@@ -187,10 +187,11 @@ impl Fixture {
         self.click(MODE);
     }
     fn choice(&mut self, view: MaskView) {
-        let layer = self.hits.get(MODE).unwrap().layer_id;
+        // (neither the mode's own face nor the overlay row's button, which names the mode too)
+        let faces = [MODE, OPTIONS].map(|id| self.hits.get(id).unwrap().layer_id);
         let caption = super::menu_label(view.label());
         let rows: Vec<_> =
-            self.texts.iter().filter(|(s, r)| s == caption && self.ctx.layer_id_at(r.center()).is_some_and(|at| at != layer)).collect();
+            self.texts.iter().filter(|(s, r)| s == caption && self.ctx.layer_id_at(r.center()).is_some_and(|at| !faces.contains(&at))).collect();
         assert_eq!(rows.len(), 1, "one actual popup row {caption:?}: {:?}", self.texts);
         self.click_at(rows[0].1.center());
     }

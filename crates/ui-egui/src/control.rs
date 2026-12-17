@@ -472,6 +472,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
                     u.second_follow = app.ui.second_follow;
                     u.masks_hidden = app.ui.masks_hidden.clone();
+                    u.mask_create_open = app.ui.mask_create_open;
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;

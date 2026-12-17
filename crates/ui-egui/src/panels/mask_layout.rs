@@ -131,9 +131,11 @@ fn options_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let clicked = resp.clicked() && !measuring(ui);
     // the popover is as wide as the panel's rows, so the opacity row has its room
     let width = ui.max_rect().width().clamp(220.0, 320.0);
+    // (the popover is a layer of its own: a disabled panel has to disable it too)
+    let enabled = ui.is_enabled();
     super::super::mask_effects::popover(ui, key, "Overlay options", &resp.response, clicked, |ui| {
         ui.set_width(width);
-        super::overlay_options(app, ui);
+        ui.add_enabled_ui(enabled, |ui| super::overlay_options(app, ui));
         false
     });
 }
