@@ -70,11 +70,18 @@ struct AutoCa {
 }
 
 impl AutoCa {
+    fn enabled(render: &RenderJob) -> bool {
+        render.settings.optics.remove_ca && render.settings.section_enabled("optics")
+    }
+
     fn prepare(render: &mut RenderJob) -> Result<Option<Self>, String> {
-        if !render.settings.optics.remove_ca || !render.settings.section_enabled("optics") {
+        if !Self::enabled(render) {
             return Ok(None);
         }
         let source = render.source.load_source()?;
+        if source.from_proxy || source.reduced {
+            return Err("Crop suggestions with automatic chromatic aberration correction need the original photo".into());
+        }
         let mut pixels = source.image_for(render.settings.denoise_amount());
         if let Some(correction) = &render.ai_defringe {
             pixels = correction.apply(&pixels)?;
@@ -102,7 +109,20 @@ impl Job {
         if !(1.0 / lightcraft_geom::MAX_RATIO..=lightcraft_geom::MAX_RATIO).contains(&aspect) {
             return Err("Crop suggestions need an aspect ratio between 1:20 and 20:1".into());
         }
-        let render = s.render_job(id, PREVIEW, PREVIEW, false, false).ok_or("Cannot prepare the photo preview")?;
+        let mut render = s.render_job(id, PREVIEW, PREVIEW, false, false).ok_or("Cannot prepare the photo preview")?;
+        // The thumbnail can be too short to measure lateral CA, or yield a
+        // different estimate. Keep the small, uncropped output request but
+        // decode the same source as a native export on the worker.
+        let native = (photo.width.max(1) as usize, photo.height.max(1) as usize);
+        let loaded_native = render.settings.denoise_amount() == 0.0
+            && render.settings.ai_defringe_amount() == 0.0
+            && matches!(&render.source, SourceRef::Loaded(src) if !src.reduced && !src.from_proxy && (src.image.width,src.image.height) == native);
+        if AutoCa::enabled(&render) && !loaded_native {
+            let export = s.export_job(id, native.0, native.1, render.request.space, render.request.depth)?;
+            render.source = export.source;
+            render.level = export.level;
+            render.ai_defringe = export.ai_defringe;
+        }
         Ok(Self { render, target: target(s, &photo), photo, aspect, keep: 1.0 - max_trim })
     }
 
@@ -401,6 +421,45 @@ mod tests {
         assert_ne!(rendered.crop.rect.intersect(&face), face, "automatic CA would cut into the recorded face");
         s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(corrected), label: "Correct".into(), edited: None }).unwrap();
         assert!(suggest(&mut s).is_empty(), "every safe square would have to be full height");
+    }
+
+    #[test]
+    fn a_wide_crop_must_keep_faces_after_the_exports_full_size_ca_estimate() {
+        use crate::media::SourceLevel;
+        use lightcraft_catalog::{Op, Source};
+        use lightcraft_raster::{Rgb32f, resample};
+
+        // Original panorama with a magnified red channel. At thumbnail size
+        // the short edge is too small to measure the shift.
+        let full = Arc::new(Rgb32f::from_fn(1920, 96, |x, y| {
+            let grid = |scale: f64| {
+                let u = (x as f64 - 959.5) * 0.095 / scale;
+                let v = (y as f64 - 47.5) * 0.12 / scale;
+                (0.5 + 0.4 * (8.0 * u.cos() * v.cos()).tanh()) as f32
+            };
+            [grid(1.002), grid(1.0), grid(1.0)]
+        }));
+        let thumb = Arc::new(resample::fit(&full, 512, 512, resample::Filter::Lanczos3));
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let mut p = Photo::new(id, Source::File { path: "wide.jpg".into() }, "wide.jpg", "JPEG", 1920, 96, "2026-01-01T00:00:00");
+        let face = Rect::new(0.42, 0.0, 0.58, 1.0);
+        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None });
+        Arc::make_mut(&mut p.develop).optics.remove_ca = false;
+        let mut corrected = (*p.develop).clone();
+        corrected.optics.remove_ca = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.media.insert(id, SourceLevel::Full, full.clone());
+        s.media.insert(id, SourceLevel::Thumb, thumb.clone());
+        let suggest = |s: &mut Session| Job::prepare(s, id, Some(12.0), 0.45).unwrap().run().unwrap().choices;
+        let plain = suggest(&mut s);
+        let mut trial = corrected.clone();
+        trial.crop.geometry.rect = as_rect(plain.first().expect("a full-height crop fits").rect);
+        let crop = |pixels| lightcraft_pipeline::frame_for(pixels, &Default::default(), &trial, true).crop.rect;
+        assert_eq!(crop(&thumb).intersect(&face), face);
+        assert_ne!(crop(&full).intersect(&face), face);
+        s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(corrected), label: "Correct".into(), edited: None }).unwrap();
+        assert!(suggest(&mut s).is_empty(), "the original needs a tighter crop than its thumbnail");
     }
 
     #[test]
