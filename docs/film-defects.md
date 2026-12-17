@@ -53,7 +53,7 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
   photo, 0 to 1). Only that rectangle is searched.
 - `add: false` only reports.
 - At most 400 spots per run. Findings inside an existing spot are left out, so a second run adds
-  nothing. A stroke longer than 16 radii is cut into several spots.
+  only what the cap left out of the first. A stroke longer than 16 radii is cut into several spots.
 - Each spot has its source chosen on the scan, beside the defect and clear of every other finding.
 - Result: `{spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow,
   soft, parallel, duplicate}, capped}`.

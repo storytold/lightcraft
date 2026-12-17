@@ -21,6 +21,10 @@ use crate::{PhotoId, Result, Session};
 /// Most spots one run adds.
 pub const MAX_SPOTS: usize = 400;
 
+/// How many findings the detector keeps per spot a run may add: findings inside an existing spot are
+/// dropped afterwards, so the spot limit is enforced after that and this one only bounds the work.
+const FINDINGS_PER_SPOT: usize = 4;
+
 /// Feather of the spots a run adds: the defect lies inside the 0.76 of the radius that replaces fully.
 const FEATHER: f64 = 30.0;
 
@@ -127,7 +131,11 @@ pub(crate) fn tiff_px_per_mm(path: &str) -> Option<f32> {
     f.seek(SeekFrom::Start(x_res?)).ok()?;
     let mut r = [0u8; 8];
     f.read_exact(&mut r).ok()?;
-    let value = f64::from(u32_of([r[0], r[1], r[2], r[3]])) / f64::from(u32_of([r[4], r[5], r[6], r[7]]).max(1));
+    let denominator = u32_of([r[4], r[5], r[6], r[7]]);
+    if denominator == 0 {
+        return None;
+    }
+    let value = f64::from(u32_of([r[0], r[1], r[2], r[3]])) / f64::from(denominator);
     let per_inch = match unit {
         2 => value,
         3 => value * 2.54,
@@ -147,36 +155,26 @@ fn inverse(o: Orientation) -> Orientation {
 
 /// Finds the defects of the scan the plan names. Needs no session.
 pub fn run(plan: &Plan, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + Sync)) -> std::result::Result<Detected, String> {
+    run_capped(plan, cancel, progress, MAX_SPOTS)
+}
+
+/// [`run`] adding at most `max_spots`.
+pub(crate) fn run_capped(
+    plan: &Plan,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    max_spots: usize,
+) -> std::result::Result<Detected, String> {
     let loaded = plan.source.load_source()?;
+    if loaded.from_proxy {
+        return Err("only a smart preview is available, and it is too small to search for film defects: reconnect the original".into());
+    }
     let img = &loaded.image;
     let info = loaded.info_or(plan.info.clone());
     let o = plan.settings.orientation;
     let (w, h) = (img.width, img.height);
     let (ow, oh) = if o.swaps_axes() { (h, w) } else { (w, h) };
     let (ow, oh) = (ow as f64, oh as f64);
-    // the marked area as a rectangle of the scan (the bounding box of its corners)
-    let area = plan.area.map(|a| {
-        let corners = [(a[0], a[1]), (a[2], a[1]), (a[0], a[3]), (a[2], a[3])]
-            .map(|(x, y)| film_dust::to_oriented(inverse(o), ow as usize, oh as usize, (x * ow, y * oh)));
-        let xs = corners.map(|c| c.0);
-        let ys = corners.map(|c| c.1);
-        [
-            xs.iter().cloned().fold(f64::INFINITY, f64::min),
-            ys.iter().cloned().fold(f64::INFINITY, f64::min),
-            xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-            ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-        ]
-    });
-    let options = film_dust::Options {
-        sensitivity: plan.sensitivity,
-        area,
-        max_findings: MAX_SPOTS,
-        px_per_mm: plan.px_per_mm.unwrap_or(w.max(h) as f32 / 36.0),
-    };
-    let found = film_dust::detect(img, &options, cancel, progress);
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
     // scan pixels -> the spots' normalized coordinates: orientation, then the lens and perspective warp
     let frame = lightcraft_pipeline::geometry::Frame::with_lens(w, h, &plan.settings, false, info.lens.as_ref());
     let warp = frame.warp.as_ref().filter(|wp| wp.moves_pixels());
@@ -189,10 +187,54 @@ pub fn run(plan: &Plan, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + 
         Point::new(x / ow, y / oh)
     };
     let long = ow.max(oh);
-    // a piece inside an existing spot's footprint is left out, so a second run adds nothing
+    // the marked area as a rectangle of the scan: its outline through the warp and the inverse
+    // orientation, widened by a margin because the warp bends its edges; the spots found there are
+    // checked against the area itself below
+    let area = plan.area.map(|a| {
+        let at = |t: f64| [a[0] + (a[2] - a[0]) * t, a[1] + (a[3] - a[1]) * t];
+        let outline = (0..=8).flat_map(|i| {
+            let t = f64::from(i) / 8.0;
+            [(at(t)[0], a[1]), (at(t)[0], a[3]), (a[0], at(t)[1]), (a[2], at(t)[1])]
+        });
+        let scan: Vec<(f64, f64)> = outline
+            .map(|(x, y)| {
+                let p = Point::new(x * ow, y * oh);
+                let p = warp.map_or(p, |wp| wp.to_source(p, 1));
+                film_dust::to_oriented(inverse(o), ow as usize, oh as usize, (p.x, p.y))
+            })
+            .collect();
+        let margin = 0.02 * long;
+        let (mut lo, mut hi) = ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY));
+        for c in &scan {
+            (lo, hi) = ((lo.0.min(c.0), lo.1.min(c.1)), (hi.0.max(c.0), hi.1.max(c.1)));
+        }
+        [lo.0 - margin, lo.1 - margin, hi.0 + margin, hi.1 + margin]
+    });
+    let options = film_dust::Options {
+        sensitivity: plan.sensitivity,
+        area,
+        max_findings: max_spots.saturating_mul(FINDINGS_PER_SPOT),
+        px_per_mm: plan.px_per_mm.unwrap_or(w.max(h) as f32 / 36.0),
+    };
+    let found = film_dust::detect(img, &options, cancel, progress);
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    // a piece inside an existing spot's footprint is left out, so a second run adds only what the
+    // cap left out of the first
     let existing: Vec<(Vec<Point>, f64)> = plan.settings.spots.iter().map(|sp| (sp.points.clone(), sp.size * long)).collect();
     let duplicates = std::cell::Cell::new(0usize);
     let keep = |piece: &film_dust::Piece| {
+        if let Some(a) = plan.area {
+            // (the search region is wider than the area, and the warp bends it)
+            let within = |q: &(f32, f32)| {
+                let n = norm(*q);
+                n.x >= a[0] && n.x <= a[2] && n.y >= a[1] && n.y <= a[3]
+            };
+            if !piece.points.iter().any(within) {
+                return false;
+            }
+        }
         let inside = piece
             .points
             .iter()
@@ -208,7 +250,7 @@ pub fn run(plan: &Plan, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + 
         }
         !covered
     };
-    let (pieces, capped) = film_dust::pieces(img, &found.findings, (SPOT_SIZE.0 * long) as f32, (SPOT_SIZE.1 * long) as f32, MAX_SPOTS, &keep);
+    let (pieces, capped) = film_dust::pieces(img, &found.findings, (SPOT_SIZE.0 * long) as f32, (SPOT_SIZE.1 * long) as f32, max_spots, &keep);
     let spots = pieces
         .iter()
         .map(|piece| {
