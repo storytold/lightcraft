@@ -114,7 +114,8 @@ fn sam_available(s: &Session) -> bool {
 fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, MaskOp)>, c: &str) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let (point, from) = super::develop::subject_point(s, id, c)?;
-    let invert = (kind == "background") != bool_or(p, "invert", false);
+    // (`invert` is a component's: mask.add ignores it for every kind, as it does without SAM 3)
+    let invert = (kind == "background") != (into.is_some() && bool_or(p, "invert", false));
     // (not inverted while it waits: an inverted empty component would select the whole photo;
     // the result sets it)
     let waiting = MaskComponent {
@@ -260,6 +261,8 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     d.lens_blur.focus_mask = focus.filter(|f| d.masks.iter().any(|m| m.id == *f));
     s.set_develop(id, d, label)?;
     s.active_mask = active;
+    // (a deleted mask's Find Subject request must not fill a later mask that takes its id)
+    s.forget_stale_subject_requests();
     Ok(json!({"activeMask": active}))
 }
 
@@ -625,7 +628,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let (mut hint, mut ex, edge) = (hint.clone(), ex.clone(), *edge);
                 // clicks still on their way to the model count too
-                if let Some(pending) = s.segmenter.pending_clicks().filter(|q| (q.photo, q.mask, q.comp) == (id, mid, k)) {
+                if let Some(pending) = s.segmenter.pending_clicks_at(id, mid, k) {
                     (hint, ex) = (pending.hint.clone(), pending.exclude.clone());
                 }
                 if hint.len() + ex.len() >= MAX_CLICKS {

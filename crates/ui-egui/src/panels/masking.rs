@@ -424,7 +424,10 @@ pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
                     return;
                 }
                 // a long name is cut short (with …) before the options button, not past the panel
-                let text = format!("{op}{label}{}", if c.invert { crate::i18n::tr(" (inverted)") } else { "" });
+                // (a SAM Background's label already says it is inverted)
+                let named_inverted =
+                    c.name.is_none() && matches!(&c.shape, MaskShape::Prompt { text, .. } if text == lightcraft_engine::segment::SUBJECT_PROMPT);
+                let text = format!("{op}{label}{}", if c.invert && !named_inverted { crate::i18n::tr(" (inverted)") } else { "" });
                 let room = (ui.available_width() - crate::widgets::text_button_size(ui, "…") - ui.spacing().item_spacing.x).max(0.0);
                 let ink = ui.visuals().text_color();
                 let galley = one_line(ui.painter(), &text, egui::TextStyle::Body.resolve(ui.style()), ink, room);
