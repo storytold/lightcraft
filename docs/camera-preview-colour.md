@@ -307,6 +307,8 @@ is recorded here yet. Whether they should come before the file-local fit for the
 
 ## Smart previews and the look version
 
+**Before downgrading**, check that you can reconnect your originals. For raw files that can switch between sensor data and an embedded preview, LightCraft keeps separate Smart Previews for the two interpretations. Older builds that look up previews by file content alone cannot find the new files. To keep editing offline, use a build that understands those names. To use the older build, reconnect the originals and run Build Smart Previews in that build before going offline.
+
 A smart preview keeps the result of the fit twice: the colour matrix is baked into its pixels and the tone and chroma curves are stored in its header. When the fit changes, a preview built earlier keeps the old look until it is rebuilt, and the render cache version does not reach it (renders are keyed on the library's files, proxies are files of their own).
 
 Version 27 introduced resolved-profile geometry for non-CR3 files. Version 28 extends it to eligible CR3s for file-local fits, pooled calibration and merge/DNG colour tags. Render cache version 89 invalidates thumbnails fitted with the earlier geometry. Existing Smart Previews keep the lens database identity recorded when their originals were decoded.
