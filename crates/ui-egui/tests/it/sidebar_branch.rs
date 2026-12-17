@@ -727,7 +727,8 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
             refused += 1;
         }
     }
-    // The By Date and Keywords headers and the Keywords list (entered on no row yet) are three stops
-    // of the cycle: each must refuse, where a fallback to the selected folder would have acted.
-    assert!(refused >= 3, "refused {refused}, acted {acted}");
+    // The By Date and Keywords headers, the By Date list (no date picked) and the Keywords list
+    // (entered on no row yet) are four stops of the cycle: each must refuse, where a fallback to the
+    // selected folder would have acted.
+    assert!(refused >= 4, "refused {refused}, acted {acted}");
 }
