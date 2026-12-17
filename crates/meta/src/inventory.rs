@@ -308,7 +308,7 @@ fn heif_items(bytes: &[u8], out: &mut Found) -> Read {
 
 fn psd(bytes: &[u8], out: &mut Found) -> Read {
     let head = craft_psd::Head::from_bytes(bytes).map_err(|_| BAD_RESOURCES)?;
-    head.resources.iter().try_for_each(|r| resource(r.id, &r.data, out))
+    head.resources.iter().try_for_each(|r| resource(r.id, &r.name, &r.data, out))
 }
 
 /// A stream of Photoshop image resources: a JPEG's APP13 segment, or the one a TIFF keeps in tag 34377.
@@ -323,16 +323,19 @@ fn resources(b: &[u8], out: &mut Found) -> Read {
         let (id, name_at) = take(b, id_at, 2).map_err(bad)?;
         let (name_len, _) = take(b, name_at, 1).map_err(bad)?;
         // the name, its length byte included, and the data are padded to an even size
-        let (_, len_at) = take(b, name_at, number(name_len).saturating_add(1).next_multiple_of(2)).map_err(bad)?;
+        let (name, len_at) = take(b, name_at, number(name_len).saturating_add(1).next_multiple_of(2)).map_err(bad)?;
         let (len, data_at) = take(b, len_at, 4).map_err(bad)?;
         let (data, end) = take(b, data_at, number(len)).map_err(bad)?;
-        resource(number(id) as u16, data, out)?;
+        resource(number(id) as u16, name.get(1..).unwrap_or_default(), data, out)?;
         at = end.saturating_add(data.len() & 1);
     }
     Ok(())
 }
 
-fn resource(id: u16, data: &[u8], out: &mut Found) -> Read {
+fn resource(id: u16, name: &[u8], data: &[u8], out: &mut Found) -> Read {
+    if name.iter().any(|b| !b.is_ascii_whitespace() && *b != 0) {
+        out.insert(Field::Block(format!("a name on Photoshop image resource {id}"))); // of a path, usually
+    }
     match id {
         1028 => iptc(data, out),
         1058 | 1059 => tiff(crate::strip_exif_header(data), out),
@@ -557,6 +560,14 @@ mod tests {
         assert!(fields(&jpeg_of(&[blank, named("Second")])).contains(&Field::Xmp("dc:title".into())));
         let maker = Metadata { make: Some("Maker".into()), ..Default::default() };
         assert!(fields(&jpeg_of(&[exif_segment(&Metadata::default()), exif_segment(&maker)])).contains(&Field::Exif(t::MAKE)));
+    }
+
+    /// A resource can have a name of its own, a path's for one.
+    #[test]
+    fn a_named_image_resource_is_listed() {
+        let path = [&b"8BIM\x07\xd0\x05Uncle\0\0\0\x02"[..], &[0, 6]].concat();
+        let found = fields(&jpeg_of(&[app13(&[path, image_resource(2001, &[0, 6])])]));
+        assert_eq!(found, [Field::Resource(2000), Field::Resource(2001), Field::Block("a name on Photoshop image resource 2000".into())]);
     }
 
     /// A JFXX, Exif or Photoshop thumbnail is a JPEG that can have metadata of its own (review of #1704).

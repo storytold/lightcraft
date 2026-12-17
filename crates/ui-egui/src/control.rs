@@ -707,7 +707,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         return Err(NO_EXPORT_FOLDER.into());
     }
     let to = Destination { dir: dir.clone(), exact };
-    let other = other_metadata(app.session.last_export.as_ref(), &opts);
+    let (other, format) = (other_metadata(app.session.last_export.as_ref(), &opts), opts.format);
     // Add to Apple Photos: refused here, before anything is written, when it can't be done
     let after = app.session.after_export(&opts)?;
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
@@ -738,6 +738,8 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         o.remove("ids");
         o.remove("path");
         o.insert("dir".into(), json!(dir));
+        // `path` may have said it: without it, these would be a JPEG's settings
+        o.entry("format").or_insert_with(|| json!(format));
         if let Some(other) = other {
             o.insert(OTHER_METADATA.into(), json!(other.name()));
         }
