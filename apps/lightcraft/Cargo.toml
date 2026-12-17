@@ -63,8 +63,8 @@ lightcraft-testkit = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
-# the explicit Nightly AppUserModelID, before any window exists (`process_identity`)
-winsafe = { version = "0.0.29", features = ["shell"] }
+# the explicit Nightly AppUserModelID (`process_identity`) and DWM transition control during full-screen switches
+winsafe = { version = "0.0.29", features = ["dwm", "shell", "user"] }
 # the colour profile of the monitor showing the window (`win_screen_profile`)
 lightcraft-wincolor = { workspace = true }
 raw-window-handle = "0.6"

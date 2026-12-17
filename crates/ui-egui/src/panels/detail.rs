@@ -186,7 +186,7 @@ pub enum Gesture {
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
-    let fullscreen = app.ui.fullscreen;
+    let fullscreen = app.presenting_fullscreen();
     let show_film = app.ui.filmstrip && !fullscreen;
     let film_h = if show_film { crate::state::film_height(app.ui.film_height, full.height()) } else { 0.0 };
     let canvas = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
@@ -1824,7 +1824,7 @@ pub(crate) fn all_masks_showable(d: &DevelopSettings, busy: bool) -> bool {
 /// visualized range, Visualize Spots, the clipping warnings).
 pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcraft_pipeline::Overlay {
     use lightcraft_pipeline::{MaskView, Overlay};
-    if app.ui.fullscreen {
+    if app.presenting_fullscreen() {
         return Overlay::None;
     }
     // Lightroom's temporary previews: clipping, greyscale, sharpening detail / mask

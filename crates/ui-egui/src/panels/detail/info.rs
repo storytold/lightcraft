@@ -101,10 +101,11 @@ pub(super) fn info_overlay_extent(app: &LightcraftApp, p: &egui::Painter, photo:
 /// the loupe it starts below the filter pill when a filter is active (#3837), as the Before label
 /// does.
 fn info_overlay_top(app: &LightcraftApp, t: &Tokens) -> f32 {
-    let controls = app.ui.fullscreen && app.integrated_titlebar && !app.window_is_fullscreen;
+    let fullscreen = app.presenting_fullscreen();
+    let controls = fullscreen && app.integrated_titlebar && !app.window_is_fullscreen;
     if controls {
         t.top_bar_h
-    } else if !app.ui.fullscreen && filter_pill_shown(app) {
+    } else if !fullscreen && filter_pill_shown(app) {
         FILTER_PILL_INSET + FILTER_PILL_HEIGHT + INFO_OVERLAY_BELOW_PILL
     } else {
         INFO_OVERLAY_TOP

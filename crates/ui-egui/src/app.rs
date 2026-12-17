@@ -228,6 +228,7 @@ impl LightcraftApp {
             window_is_fullscreen: false,
             fullscreen_preview_entered_window: false,
             window_maximized_before_fullscreen: false,
+            window_fullscreen_transition: None,
             gpu_applied: None,
             gpu_notice: false,
             disk_space_notice: false,
