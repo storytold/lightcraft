@@ -592,7 +592,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
                 })
                 .collect();
-            s.commit("Reset", Op::Batch { ops })?;
+            // (an import look brings its own white balance, Auto numbers worked out on this photo: they are kept as they are)
+            s.commit_keeping_wb("Reset", Op::Batch { ops })?;
             ok()
         }),
         CommandSpec {
@@ -645,7 +646,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
-            edit_naming_wb(s, "develop.resetControl", spec.label, c.starts_with("wb."), |d| {
+            // (a white balance control reset on a photo on Auto sets its number and keeps the mode: the numbers are stored as
+            // they are, not worked out on the photo again)
+            let wb = c.starts_with("wb.");
+            edit_naming_wb_as(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
@@ -1664,6 +1668,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let ids = s.targets(&json!({"ids": p.get("ids")}))?;
             let mut ops = Vec::new();
             let (mut kept, mut masks_skipped) = (0usize, 0usize);
+            // a preset that names white balance numbers and no mode, applied to a photo on Auto: the numbers are set (Auto
+            // keeps its mode and reads them back), as `develop.merge` does; the photo's own Auto is worked out for the rest
+            let numbers_only = preset.settings.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
+            let mut numbers: Vec<PhotoId> = Vec::new();
             for id in ids {
                 let Some(before) = s.develop_of(id) else { continue };
                 // the same composition, white balance preparation and final scale as previews and import
@@ -1677,6 +1685,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
                     continue;
                 }
+                if numbers_only && before.wb.mode == WbMode::Auto && super::converts_alike(&before, &next) {
+                    numbers.push(id);
+                }
                 let keep = crate::LensBlurKeep::of_partial(&preset.settings);
                 ops.extend(s.develop_op_with_lens_blur(id, next, &format!("Preset: {}", preset.name), keep));
             }
@@ -1688,7 +1699,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if masks_skipped > 0 {
                 log::debug!("preset.apply: {masks_skipped} preset mask(s) did not parse and were skipped");
             }
-            s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
+            s.commit_keeping_wb_of(&format!("Preset: {}", preset.name), Op::Batch { ops }, &numbers)?;
             ok()
         }),
         cmd!("preset.create", "Create Preset", ["Photo"], None, "{name, group?, groups?: [settingsGroup]}", has_active, |s, p| {

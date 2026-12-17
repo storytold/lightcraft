@@ -283,14 +283,10 @@ impl ScanReader {
                     }
                     None => {
                         cut = true;
-                        let (what, reason) = match &a.scan {
-                            Some(_) => ("measured", "cancelled before its scan was measured"),
-                            None => ("read", "cancelled before its Auto white balance was read"),
-                        };
-                        if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Failed(String::new(), String::new())) {
+                        let what = if a.scan.is_some() { "measured" } else { "read" };
+                        if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Cancelled) {
                             r.undo_disk();
                             log::info!("import: {} was not {what}: cancelled", r.stored);
-                            *slot = PreparedItem::Failed(r.path, reason.into());
                         }
                     }
                 }

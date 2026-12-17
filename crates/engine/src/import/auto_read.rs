@@ -224,9 +224,12 @@ impl AutoReader {
     }
 
     /// Whether the settings of the new photo `r` may end on an Auto a read has to work out: the import's preset names
-    /// it, or its sidecar states no white balance for a preset to replace (or selects Auto without numbers).
+    /// it, or its sidecar states no white balance for a preset to replace and either the default preset that applies
+    /// to the file names Auto or the sidecar selects Auto without numbers.
     fn settings_may_need_read(&self, r: &super::job::ReadyFile) -> bool {
-        self.own_preset || !r.sidecar.as_ref().is_some_and(|sc| sc.names_wb())
+        self.own_preset
+            || (!r.sidecar.as_ref().is_some_and(|sc| sc.names_wb())
+                && (self.look_may_need_read(r) || r.sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone())))
     }
 
     /// The thumbnail source of `r` decoded with `camera_profile`.
@@ -271,7 +274,7 @@ impl AutoReader {
     /// commit keeps the preset's numbers for it.
     ///
     /// A Cancel stops the decoding. A file that was to be read and was not is not imported with the preset's numbers
-    /// as its Auto: it comes back as a failure (its copy, if a Move placed one, is rolled back), and the result is
+    /// as its Auto: it is left out of the import, not reported as a failure (its copy, if a Move placed one, is rolled back), and the result is
     /// `true`: the batch is cut short.
     pub(super) fn read(&self, items: &mut [PreparedItem], cancel: &std::sync::atomic::AtomicBool) -> bool {
         use rayon::prelude::*;
@@ -313,9 +316,8 @@ impl AutoReader {
                 }
                 None => {
                     cut = true;
-                    if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Failed(String::new(), String::new())) {
+                    if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Cancelled) {
                         r.undo_disk();
-                        *slot = PreparedItem::Failed(r.path, "cancelled before its Auto white balance was read".into());
                     }
                 }
             }

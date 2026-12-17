@@ -101,6 +101,9 @@ pub(super) enum PreparedItem {
         file: Option<Box<FileFacts>>,
     },
     Failed(String, String),
+    /// A file a Cancel stopped before its Auto white balance or scan was read: what the import wrote for it is removed,
+    /// and it is neither imported nor reported as a failure (the file is as good as it was).
+    Cancelled,
     Kept(Kept),
     Ready(Box<ReadyFile>),
 }

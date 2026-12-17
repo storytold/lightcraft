@@ -1190,6 +1190,124 @@ mod auto_wb_follows {
         assert_eq!(s.develop_of(b).unwrap().wb, b_before);
         assert_eq!(s.undo.len(), undo, "no step for a drag that came back");
     }
+
+    /// Auto numbers an edit brings for the photo itself are stored as they are, not worked out on the photo again. The photo
+    /// is unreadable here, so a refresh would keep the white balance it had (and name the photo).
+    mod numbers_kept {
+        use std::sync::Arc;
+
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        use lightcraft_develop::{WbMode, WhiteBalance};
+        use serde_json::json;
+
+        use super::unreadable_auto;
+        use crate::Session;
+
+        fn wb(s: &Session, id: PhotoId) -> WhiteBalance {
+            s.develop_of(id).unwrap().wb
+        }
+
+        fn set_wb(s: &mut Session, id: PhotoId, mode: WbMode, temp: f64, tint: f64) {
+            let mut d = (*s.develop_of(id).unwrap()).clone();
+            (d.wb.mode, d.wb.temp, d.wb.tint) = (mode, temp, tint);
+            s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(d), label: "x".into(), edited: None }).unwrap();
+        }
+
+        #[test]
+        fn copying_the_before_settings_to_after_restores_their_auto_numbers() {
+            for swap in [false, true] {
+                let (mut s, id) = unreadable_auto();
+                let auto = s.develop_of(id).unwrap();
+                s.before.insert(id, auto);
+                set_wb(&mut s, id, WbMode::Custom, 7000.0, 5.0);
+                s.execute(if swap { "beforeAfter.swap" } else { "beforeAfter.copyBeforeToAfter" }, &json!({})).unwrap();
+                let w = wb(&s, id);
+                assert_eq!((w.mode, w.temp, w.tint), (WbMode::Auto, 5500.0, 3.0), "swap: {swap}");
+            }
+        }
+
+        #[test]
+        fn resetting_a_white_balance_control_on_an_auto_photo_resets_it() {
+            let (mut s, id) = unreadable_auto();
+            let r = s.execute("develop.resetControl", &json!({"control": "wb.temp"})).unwrap();
+            assert!(r.get("autoWbKept").is_none(), "{r}");
+            let w = wb(&s, id);
+            assert_eq!((w.mode, w.tint), (WbMode::Auto, 3.0));
+            assert_ne!(w.temp, 5500.0, "the temperature was reset");
+        }
+
+        #[test]
+        fn a_preset_that_names_a_number_and_no_mode_sets_it_on_an_auto_photo() {
+            let (mut s, id) = unreadable_auto();
+            s.presets.push(lightcraft_develop::Preset {
+                id: "user.0.warm".into(),
+                name: "Warm".into(),
+                group: "User Presets".into(),
+                settings: json!({"wb": {"temp": 8000.0}}),
+                favorite: false,
+                builtin: false,
+            });
+            let r = s.execute("preset.apply", &json!({"id": "user.0.warm"})).unwrap();
+            assert!(r.get("autoWbKept").is_none(), "{r}");
+            let w = wb(&s, id);
+            assert_eq!((w.mode, w.temp, w.tint), (WbMode::Auto, 8000.0, 3.0));
+        }
+
+        #[test]
+        fn resetting_edits_keeps_the_auto_numbers_of_the_import_look() {
+            let mut s = Session::new();
+            let id = PhotoId(1);
+            let mut p = Photo::new(
+                id,
+                Source::File { path: "/lightcraft-no-such-dir/IMG_001.jpg".into() },
+                "IMG_001.jpg",
+                "JPEG",
+                600,
+                400,
+                "2026-01-01T00:00:00",
+            );
+            let mut look = (*p.develop).clone();
+            (look.wb.mode, look.wb.temp, look.wb.tint) = (WbMode::Auto, 5500.0, 3.0);
+            p.import_look = Some(Arc::new(look));
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            set_wb(&mut s, id, WbMode::Custom, 9000.0, 20.0);
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            let r = s.execute("develop.reset", &json!({})).unwrap();
+            assert!(r.get("autoWbKept").is_none(), "{r}");
+            let w = wb(&s, id);
+            assert_eq!((w.mode, w.temp, w.tint), (WbMode::Auto, 5500.0, 3.0));
+        }
+    }
+
+    /// A preview of an Auto preset asks the photo's pixels once, not at every step of a slider drag: an edit that
+    /// changes no pixel, camera profile or conversion keeps the Auto that was worked out.
+    #[test]
+    fn a_preset_preview_keeps_its_auto_across_edits_that_change_no_pixel() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        let preset = lightcraft_develop::Preset {
+            id: "user.0.auto-foreign".into(),
+            name: "Auto foreign".into(),
+            group: "User Presets".into(),
+            settings: json!({"wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
+            favorite: false,
+            builtin: false,
+        };
+        let first = s.preset_applied(id, &preset, 1.0).unwrap();
+        assert_eq!(s.auto_wb_memo.len(), 1);
+        assert_ne!((first.wb.temp, first.wb.tint), (3000.0, 40.0), "the photo's own Auto");
+        for step in 1..4 {
+            let mut d = (*s.develop_of(id).unwrap()).clone();
+            d.light.exposure = f64::from(step) * 0.1;
+            s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "x".into(), edited: None }).unwrap();
+            let again = s.preset_applied(id, &preset, 1.0).unwrap();
+            assert_eq!(again.wb, first.wb, "step {step}");
+            assert_eq!(again.light.exposure, f64::from(step) * 0.1, "the preview carries the edit");
+        }
+        assert_eq!(s.auto_wb_memo.len(), 1, "no read for a step");
+        assert_eq!(s.auto_wb_memo[0].1.light.exposure, 0.0, "the entry is the first read's");
+    }
 }
 
 /// A straightened crop is measured as the render shows it, not as the box of the unturned scan.

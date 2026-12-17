@@ -253,6 +253,13 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
 /// How long a preview whose photo didn't load stands before the photo is read again.
 pub(crate) const AUTO_WB_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Whether the Auto white balance worked out for settings `a` is the one for `b`: the same white balance as asked, the
+/// same positive of the scan, and the same camera profile and hot pixel setting the file is read with. Other settings
+/// (a slider, a crop) change no pixel the Auto is measured on.
+fn same_auto(a: &DevelopSettings, b: &DevelopSettings) -> bool {
+    a.wb == b.wb && crate::cmd::converts_alike(a, b) && a.profile == b.profile && a.removes_hot_pixels() == b.removes_hot_pixels()
+}
+
 impl Session {
     /// The settings after applying `preset` to photo `id` at `amount`: [`Session::preset_composed`], and
     /// for a photo on Auto that the preset converts differently, the Auto white balance of that positive
@@ -272,17 +279,32 @@ impl Session {
         }
         let profiles = self.media.camera_profiles_stamp();
         let denoised = self.denoise.generation;
-        if self.auto_wb_memo_at != self.catalog.revision || self.auto_wb_memo_profiles != profiles || self.auto_wb_memo_denoise != denoised {
+        // (an edit that changes only develop settings, a slider step say, leaves the pixels as they were: the entries
+        // that ask for the same Auto stand, see `same_auto`)
+        let develop_only = self.auto_wb_memo_at == self.catalog.revision
+            || self
+                .catalog
+                .aspects_since(self.auto_wb_memo_at)
+                .is_some_and(|a| a == lightcraft_catalog::Aspects::NONE || a == lightcraft_catalog::Aspects::DEVELOP);
+        if !develop_only || self.auto_wb_memo_profiles != profiles || self.auto_wb_memo_denoise != denoised {
             self.auto_wb_memo.clear();
         }
+        self.auto_wb_memo_at = self.catalog.revision;
         // (a failed one is dropped once it is old enough, to be tried again)
         self.auto_wb_memo.retain(|(_, _, _, failed, _)| failed.is_none_or(|at| at.elapsed() < AUTO_WB_RETRY));
         // (keyed by whether the scan is measured again too: a preset that names the current measurement composes to
         // the same settings as one that doesn't, and only the second one measures)
-        if let Some((_, _, done, _, _)) =
-            self.auto_wb_memo.iter().find(|(photo, asked, _, _, again)| *photo == id && *asked == d && *again == remeasure)
+        if let Some((_, asked, done, _, _)) = self
+            .auto_wb_memo
+            .iter()
+            .find(|(photo, asked, _, _, again)| *photo == id && *again == remeasure && (*asked == d || (!remeasure && same_auto(asked, &d))))
         {
-            return Some(done.clone());
+            if *asked == d {
+                return Some(done.clone());
+            }
+            // (the Auto is the only thing the read changes)
+            d.wb = done.wb;
+            return Some(d);
         }
         let asked = d.clone();
         // (a photo whose pixels don't load is remembered too, with the white balance it had: it is tried once

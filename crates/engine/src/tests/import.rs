@@ -6285,6 +6285,27 @@ fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// A file is read for an Auto white balance only when its own settings may end on one: an Auto default preset for raws
+/// makes no read of a rendered file, and one for rendered files none of a raw.
+#[test]
+fn a_file_is_read_for_auto_only_when_the_default_preset_that_applies_to_it_names_auto() {
+    use crate::import::{ImportJob, ImportOptions};
+    let src = temp_dir("auto-wb-default-for-kind");
+    write_png_sized(&src.join("one.png"), 40, 512, 341);
+    let reads = |raw: Option<&str>, other: Option<&str>| {
+        let mut s = Session::new().with_fs();
+        s.presets.push(auto_foreign_preset());
+        s.import_defaults.raw_preset = raw.map(Into::into);
+        s.import_defaults.other_preset = other.map(Into::into);
+        let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+        let path = src.join("one.png").to_string_lossy().into_owned();
+        job.prepare(&[path], &std::sync::atomic::AtomicBool::new(false)).auto_reads_with_pixels().len()
+    };
+    assert_eq!(reads(Some("user.0.auto-foreign"), None), 0, "only the raw default names Auto: a PNG is not read");
+    assert_eq!(reads(None, Some("user.0.auto-foreign")), 1, "the default for this file names Auto");
+    let _ = std::fs::remove_dir_all(src);
+}
+
 /// A synchronous import is one prepare and one commit: one Undo step however many files it lists, and a TIFF listed
 /// before the raw of its name does not take the raw's stem sidecar, however far apart they are in the list.
 #[test]
@@ -6320,8 +6341,8 @@ fn a_long_import_is_one_undo_step_and_the_raw_keeps_its_stem_sidecar() {
     let _ = std::fs::remove_dir_all(src);
 }
 
-/// After a Cancel, a file that was to be read for its Auto is not imported with the preset's numbers: it comes back as
-/// a failure, and the batch says it was cut short. Without the Cancel the same file is imported on its own Auto.
+/// After a Cancel, a file that was to be read for its Auto is not imported with the preset's numbers: it is left out
+/// of the import and not reported as a failure, and the batch says it was cut short. Without the Cancel the same file is imported on its own Auto.
 #[test]
 fn a_cancel_before_the_auto_reads_imports_no_photo_on_the_presets_numbers() {
     use crate::import::{ImportJob, ImportOptions, commit_prepared};
@@ -6340,7 +6361,7 @@ fn a_cancel_before_the_auto_reads_imports_no_photo_on_the_presets_numbers() {
     assert!(cut, "the reads were not made");
     let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
     assert!(report.imported.is_empty(), "{:?}", report.imported);
-    assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert!(s.catalog.photos().all(|p| p.develop.wb.temp != 3000.0), "no photo keeps the preset's numbers");
     let _ = std::fs::remove_dir_all(src);
 }
@@ -6602,7 +6623,7 @@ fn a_measurement_made_with_a_deleted_camera_profile_is_not_stored() {
 }
 
 /// A Copy import cancelled during the Auto reads leaves no copy, and no backup copy it made, for the files whose read was
-/// skipped: they are reported as failures. A backup that was already there before the import stays.
+/// skipped: they are not imported, and not reported as failures. A backup that was already there before the import stays.
 #[test]
 fn a_cancel_during_the_auto_reads_of_a_copy_removes_its_copies_and_backups() {
     use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
@@ -6627,7 +6648,7 @@ fn a_cancel_during_the_auto_reads_of_a_copy_removes_its_copies_and_backups() {
     assert!(dest.join("one.png").is_file() && backup.join("one.png").is_file(), "the copies were made by the prepare");
     assert!(prepared.read_autos(&job, &std::sync::atomic::AtomicBool::new(true)), "the reads were not made");
     let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
-    assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
+    assert!(report.failed.is_empty() && report.imported.is_empty(), "{:?}", report.failed);
     let left: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().collect();
     assert!(left.is_empty(), "no copy stays in the destination: {left:?}");
     assert!(!backup.join("one.png").exists(), "the backup this import made is removed");
@@ -6636,7 +6657,7 @@ fn a_cancel_during_the_auto_reads_of_a_copy_removes_its_copies_and_backups() {
 }
 
 /// A Copy import cancelled during the scan reads leaves no copy, and no backup copy it made, for the files whose scan was
-/// not measured: they are reported as failures. A backup that was already there before the import stays.
+/// not measured: they are not imported, and not reported as failures. A backup that was already there before the import stays.
 #[test]
 fn a_cancel_during_the_scan_reads_of_a_copy_removes_its_copies_and_backups() {
     use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
@@ -6662,7 +6683,7 @@ fn a_cancel_during_the_scan_reads_of_a_copy_removes_its_copies_and_backups() {
     assert!(dest.join("one.png").is_file() && backup.join("one.png").is_file(), "the copies were made by the prepare");
     assert!(prepared.read_scans(&job, &std::sync::atomic::AtomicBool::new(true)), "the scans were not read");
     let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
-    assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
+    assert!(report.failed.is_empty() && report.imported.is_empty(), "{:?}", report.failed);
     let left: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().collect();
     assert!(left.is_empty(), "no copy stays in the destination: {left:?}");
     assert!(!backup.join("one.png").exists(), "the backup this import made is removed");

@@ -1059,12 +1059,19 @@ impl Session {
     /// [`Session::commit`] for an op that brings its own white balance (a History step or version
     /// restore, a read of a sidecar): an Auto one is kept as it comes, not worked out again.
     pub(crate) fn commit_keeping_wb(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Keep)
+        self.commit_op(label, op, true, AutoWb::Keep, &[])
+    }
+
+    /// [`Session::commit`] for a batch in which the photos `kept` bring white balance numbers on an Auto photo that
+    /// are stored as they are (a preset that names numbers and no mode): the other photos of the batch get their own
+    /// Auto as with `commit`.
+    pub(crate) fn commit_keeping_wb_of(&mut self, label: &str, op: Op, kept: &[PhotoId]) -> Result<()> {
+        self.commit_op(label, op, true, AutoWb::Refresh, kept)
     }
 
     /// A completed source read must leave newer pending reads usable.
     pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
-        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh)
+        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, &[])
     }
 
     /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
@@ -1084,12 +1091,12 @@ impl Session {
         }
     }
 
-    fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb) -> Result<()> {
+    fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb, kept_wb: &[PhotoId]) -> Result<()> {
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
         // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
         self.auto_wb_memo.clear();
         if auto_wb == AutoWb::Refresh {
-            self.refresh_auto_wb_in(&mut op);
+            self.refresh_auto_wb_in(&mut op, kept_wb);
         }
         let album_order = self.album_removal_order(&op);
         if album_order.is_some() {
@@ -1867,14 +1874,15 @@ impl Session {
     /// in parallel, as their new settings leave them, and the History steps a batch pushes for
     /// them carry the refreshed settings too. A photo whose pixels don't load keeps its white
     /// balance and is noted in [`Session::auto_wb_kept`]. (The edits that bring their own white
-    /// balance don't come here: [`AutoWb::Keep`].)
-    fn refresh_auto_wb_in(&mut self, op: &mut Op) {
+    /// balance don't come here: [`AutoWb::Keep`]; nor do the photos `kept`, whose Auto numbers are stored as they are.)
+    fn refresh_auto_wb_in(&mut self, op: &mut Op, kept: &[PhotoId]) {
         use lightcraft_develop::WbMode;
         let mut needy: Vec<(usize, PhotoId, Arc<DevelopSettings>, Arc<DevelopSettings>)> = Vec::new();
         let mut at = 0;
         visit_set_develop(op, &mut |o| {
             if let Op::SetDevelop { id, settings, .. } = o {
                 if settings.wb.mode == WbMode::Auto
+                    && !kept.contains(id)
                     && let Some(before) = self.develop_of(*id)
                     && needs_own_auto(&before, settings)
                 {
