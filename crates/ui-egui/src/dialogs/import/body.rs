@@ -467,7 +467,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
         let t = Tokens::get(ui.ctx());
         ui.label(
             egui::RichText::new(crate::i18n::tr(
-                "Keywords, creator rules and presets apply only to new files. Photos already in Local keep their settings.",
+                "Keywords and presets apply only to new files. Camera rules can also fill missing creator credits on photos already in Local.",
             ))
             .color(t.text_dim)
             .small(),

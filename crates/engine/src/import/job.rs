@@ -48,6 +48,8 @@ pub struct ImportJob {
     /// path → the size the record of a browsed (Local) file has: a file of another size has been replaced since
     /// it was browsed ([`super::files::browsed_files_changed`])
     local_sizes: HashMap<String, u64>,
+    /// Local photos needing a current camera and sidecar before inferring a credit.
+    creator_checks: Option<std::collections::HashSet<PhotoId>>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
     pub(super) by_hash: HashMap<String, Option<PhotoId>>,
     pub(super) probe: Option<crate::media::FileProbe>,
@@ -85,8 +87,8 @@ pub struct Prepared {
 
 #[derive(Debug)]
 pub(super) enum PreparedItem {
-    /// A Local (browsed) record imported for real; with what its file is now when the file was replaced since it was
-    /// browsed (the record is brought up to date).
+    /// A Local record imported for real, with the current probe if its size
+    /// changed or a new credit needs to be checked.
     Promote(PhotoId, Option<Box<ProbeInfo>>),
     Duplicate {
         path: String,
@@ -251,6 +253,8 @@ impl ImportJob {
             return Err(crate::cmd::bad("library.import", e));
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
+        let check_creators =
+            !opts.local && opts.use_creator_rules.unwrap_or(s.import_defaults.use_creator_rules) && !s.import_defaults.creator_rules.is_empty();
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
@@ -262,6 +266,7 @@ impl ImportJob {
             stem_rivals: None,
             by_path: HashMap::new(),
             local_sizes: HashMap::new(),
+            creator_checks: check_creators.then(std::collections::HashSet::new),
             by_hash: HashMap::new(),
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
@@ -346,6 +351,11 @@ impl ImportJob {
                 self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
                 if p.local {
                     self.local_sizes.insert(path.clone(), p.file_size);
+                    if let Some(checks) = &mut self.creator_checks
+                        && p.meta.creator.trim().is_empty()
+                    {
+                        checks.insert(p.id);
+                    }
                 }
             }
             // (a copy that was only browsed in Local isn't in the library)
@@ -358,13 +368,88 @@ impl ImportJob {
         Some(library)
     }
 
+    // Keep an unchanged Local file in its original place in the promotion
+    // order, including for content deduplication. Recheck just the cameras
+    // needed for missing credits, bypassing scan results keyed by size.
+    fn check_local_cameras(
+        &mut self,
+        files: &[String],
+        verdicts: &mut [Option<BrowsedFile>],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> HashMap<PhotoId, (String, ProbeInfo)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (Some(checks), Some(probe)) = (&self.creator_checks, &self.probe) else { return HashMap::new() };
+        let mut paths = Vec::new();
+        let mut pending = Vec::new();
+        for (path, verdict) in files.iter().zip(verdicts) {
+            let Some((id, true, _)) = self.by_path.get(path) else { continue };
+            if !checks.contains(id) || *verdict == Some(BrowsedFile::Unchecked) {
+                continue;
+            }
+            self.cache.remove(path);
+            // A changed file already goes through the full probe below.
+            if *verdict == Some(BrowsedFile::Unchanged) {
+                paths.push(path.clone());
+                pending.push((*id, verdict));
+            }
+        }
+        self.read_total.fetch_add(paths.len(), Relaxed);
+        let probes = probe_all(Some(probe), &paths, &self.read_done, cancel);
+        paths
+            .into_iter()
+            .zip(probes)
+            .zip(pending)
+            .filter_map(|((path, result), (id, verdict))| {
+                if cancel.load(Relaxed) {
+                    *verdict = Some(BrowsedFile::Unchecked);
+                    return None;
+                }
+                Some((id, (path, result.ok()?)))
+            })
+            .collect()
+    }
+
+    /// Resolve the shared sidecar with all incoming files present, only
+    /// reading credits for photos that actually join the library.
+    fn check_local_sidecars(
+        &self,
+        out: &mut Prepared,
+        stems: &crate::sidecar::ImportStems,
+        mut checked: HashMap<PhotoId, (String, ProbeInfo)>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) {
+        if checked.is_empty() {
+            return;
+        }
+        let promotions: Vec<_> = out
+            .items
+            .iter_mut()
+            .filter_map(|item| {
+                let PreparedItem::Promote(id, fresh) = item else { return None };
+                let (path, info) = checked.remove(id)?;
+                Some((fresh, path, info))
+            })
+            .collect();
+        let paths: Vec<_> = promotions.iter().map(|(_, path, _)| path.as_str()).collect();
+        let packets = sidecars_of(&paths, cancel, |path| self.listed.find_for_import(stems, self.naming, path));
+        for ((fresh, _, mut info), packet) in promotions.into_iter().zip(packets) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if let Some(credit) = packet.as_deref().and_then(crate::sidecar::promotion_creator) {
+                info.meta.creator = credit;
+            }
+            *fresh = Some(Box::new(info));
+        }
+    }
+
     /// The batch's files the library already knows of, by path: a duplicate, a browsed file promoted (or a replaced
     /// one probed again, noted in `changed`), the others left in `todo` to be probed.
     fn sort_by_library(
         &mut self,
         files: Vec<String>,
         verdicts: Vec<Option<BrowsedFile>>,
-        local: bool,
+        checked: &HashMap<PhotoId, (String, ProbeInfo)>,
         out: &mut Prepared,
         changed: &mut HashMap<String, PhotoId>,
         todo: &mut Vec<String>,
@@ -372,7 +457,7 @@ impl ImportJob {
         use std::sync::atomic::Ordering::Relaxed;
         for (f, verdict) in files.into_iter().zip(verdicts) {
             match self.by_path.get(f.as_str()).cloned() {
-                Some((id, true, hash)) if !local => match verdict {
+                Some((id, true, hash)) if !self.opts.local => match verdict {
                     // ✕ before its size was looked at: nothing is decided about it, so it isn't promoted
                     Some(BrowsedFile::Unchecked) => {}
                     Some(BrowsedFile::Changed) => {
@@ -380,6 +465,7 @@ impl ImportJob {
                         todo.push(f);
                     }
                     Some(BrowsedFile::Unchanged) | None => {
+                        let hash = checked.get(&id).map_or(hash, |(_, info)| info.content_hash.clone());
                         out.items.push(self.promote_browsed(f, id, hash));
                         self.done.fetch_add(1, Relaxed);
                     }
@@ -429,8 +515,9 @@ impl ImportJob {
         let browsed: Vec<(&str, u64)> =
             files.iter().filter(|f| is_browsed(f)).map(|f| (f.as_str(), self.local_sizes.get(f.as_str()).copied().unwrap_or(0))).collect();
         let mut looked_at = browsed_files_changed(&browsed, cancel).into_iter();
-        let verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
-        self.sort_by_library(files, verdicts, opts.local, &mut out, &mut changed, &mut todo);
+        let mut verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
+        let checked = self.check_local_cameras(&files, &mut verdicts, cancel);
+        self.sort_by_library(files, verdicts, &checked, &mut out, &mut changed, &mut todo);
 
         // files a preceding scan already probed are not read again (a network share is slow to read),
         // as long as they are still there, as they were: a file gone or changed since is probed again
@@ -451,8 +538,13 @@ impl ImportJob {
         // and never the raw's packet (issue #1905), in this batch or a later one.
         let arriving = || todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind)));
         let rivals = self.stem_rivals.get_or_insert_default();
-        let stems = crate::sidecar::ImportStems::against(rivals, arriving());
+        let current = out.items.iter().filter_map(|item| {
+            let PreparedItem::Promote(id, _) = item else { return None };
+            checked.get(id).map(|(path, info)| (path.as_str(), info.kind))
+        });
+        let stems = crate::sidecar::ImportStems::against(rivals, arriving().chain(current));
         rivals.add(arriving());
+        self.check_local_sidecars(&mut out, &stems, checked, cancel);
         // The sidecar of every file that was probed, looked up for the batch at once: each is a few
         // names asked of the disk, which on a network share made a folder of thousands of photos wait
         // a round trip per name, one name after another.
@@ -508,6 +600,13 @@ impl ImportJob {
             if duplicate_of.is_none()
                 && let Some(id) = changed.remove(&path)
             {
+                // Reuse the batch's stem ownership. Only the credit is being
+                // filled, so leave all the browsed photo's other edits alone.
+                if self.creator_checks.as_ref().is_some_and(|ids| ids.contains(&id))
+                    && let Some(credit) = found_sidecar.as_deref().and_then(crate::sidecar::promotion_creator)
+                {
+                    info.meta.creator = credit;
+                }
                 if let Some(h) = &info.content_hash {
                     self.by_hash.insert(h.clone(), Some(id));
                 }

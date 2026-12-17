@@ -210,6 +210,14 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
     parse_sidecar_with(xmp, target, lightcraft_meta::RegionFrame::Detect)
 }
 
+/// Read just the creator when promoting a Local photo. A blank sidecar
+/// value leaves the embedded credit in place.
+pub(crate) fn promotion_creator(path: &Path) -> Option<String> {
+    let bytes = crate::read_file::read_regular(path, SIDECAR_READ_MAX).ok()?;
+    let packet = lightcraft_meta::parse_xmp(std::str::from_utf8(&bytes).ok()?).ok()?;
+    packet.metadata.artist.filter(|name| !name.trim().is_empty())
+}
+
 /// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.
 pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcraft_meta::RegionFrame) -> std::result::Result<SidecarData, String> {
     let d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;

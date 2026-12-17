@@ -265,18 +265,20 @@ impl Session {
 /// browsing, use the new probe for both the reload and the camera match.
 fn promote(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, use_creator_rules: bool, ops: &mut Vec<Op>) {
     let before_reload = ops.len();
-    if let Some(info) = fresh {
+    let Some(photo) = s.catalog.photo(id).filter(|p| p.local) else { return };
+    if let Some(info) = fresh.filter(|info| crate::cmd::convert::file_changed(photo, info)) {
         let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
         crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, &mut Vec::new(), targets, |target| target == id);
     }
-    let Some(photo) = s.catalog.photo(id).filter(|p| p.local) else { return };
-    let source = fresh.map_or(&photo.meta, |info| &info.meta);
-    // A browsed record already includes sidecar credits and user edits.
+    // Never infer a new credit from a cached Local camera. Keep the
+    // catalog credit first, then current XMP/embedded credit, then a rule.
     if use_creator_rules
+        && !s.import_defaults.creator_rules.is_empty()
         && photo.meta.creator.trim().is_empty()
-        && let Some(rule) = s.import_defaults.camera_creator(source)
+        && let Some(source) = fresh.map(|info| &info.meta)
+        && let Some(credit) =
+            (!source.creator.trim().is_empty()).then_some(source.creator.as_str()).or_else(|| s.import_defaults.camera_creator(source))
     {
-        let credit = if source.creator.trim().is_empty() { rule } else { &source.creator };
         // Keep any metadata the reload just filled, on this photo only.
         let reloaded = ops[before_reload..].iter_mut().find_map(|op| match op {
             Op::SetMeta { id: target, meta } if *target == id => Some(meta),

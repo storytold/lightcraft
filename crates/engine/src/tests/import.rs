@@ -1742,6 +1742,54 @@ fn camera_creator_rules_apply_when_a_browsed_photo_joins_the_library() {
 }
 
 #[test]
+fn camera_creator_promotion_reads_the_current_camera_and_sidecar_even_at_the_same_size() {
+    let dir = temp_dir("creator-promotion-current");
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    s.execute(
+        "library.preferences",
+        &json!({"import":{
+            "useCreatorRules":true, "creatorRules":[
+                {"make":"Studio", "model":"X2", "creator":"First team"},
+                {"make":"Studio", "model":"Y2", "creator":"Second team"}
+            ]
+        }}),
+    )
+    .unwrap();
+    let write = |path: &Path, seed, model: &str| {
+        let camera = lightcraft_meta::Metadata { make: Some("Studio".into()), model: Some(model.into()), ..Default::default() };
+        write_png_with_metadata(path, seed, None, Some(&lightcraft_meta::write_xmp(&camera, None)));
+    };
+    let credit = |path: &Path, name: &str| {
+        let packet = lightcraft_meta::Metadata { artist: Some(name.into()), ..Default::default() };
+        std::fs::write(path.with_extension("xmp"), lightcraft_meta::write_xmp(&packet, None)).unwrap();
+    };
+    let [a, b, c, d] = ["camera.png", "sidecar.png", "replaced.png", "edited.png"].map(|name| dir.join(name));
+    write(&a, 1, "X2");
+    write(&b, 2, "X2");
+    write_png(&c, 3);
+    write(&d, 4, "X2");
+    credit(&d, "Original");
+    let paths = json!([a, b, c, d]);
+    s.execute("library.import", &json!({"paths":paths,"local":true})).unwrap();
+    let size = std::fs::metadata(&a).unwrap().len();
+    write(&a, 1, "Y2");
+    assert_eq!(std::fs::metadata(&a).unwrap().len(), size);
+    write(&c, 3, "Y2");
+    for path in [&b, &c, &d] {
+        credit(path, "External");
+    }
+    s.execute("library.import", &json!({"paths":paths})).unwrap();
+    let credits = [&a, &b, &c, &d].map(|path| {
+        let photo = s.catalog.photos().find(|p| p.file_name == path.file_name().unwrap().to_string_lossy()).unwrap();
+        assert!(!photo.local);
+        photo.meta.creator.clone()
+    });
+    assert_eq!(credits, ["Second team", "External", "External", "Original"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn camera_creator_rules_credit_new_photos_without_overwriting_embedded_or_sidecar_creators() {
     let dir = temp_dir("camera-creators");
     let lib = dir.join("library");
