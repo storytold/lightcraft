@@ -60,10 +60,11 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<Photo
         .join(";")
 }
 
-/// Library raws with a file, no lens profile and a lens the database `db` knows by name (`ids`: only these; virtual
-/// copies follow the photo they were copied from). With `again` (the database's files were replaced, or an agent
-/// asked for every photo), also the raws whose profile came from the database (the new data may give another one, or
-/// none) and the raws whose file named no lens when they were imported (a newer LightCraft may read their lens).
+/// Library raws with a file, no lens profile and a lens the database `db` knows by name, or no lens name and a camera
+/// whose built-in lens it knows (`ids`: only these; virtual copies follow the photo they were copied from). With
+/// `again` (the database's files were replaced, or an agent asked for every photo), also the raws whose profile came
+/// from the database (the new data may give another one, or none) and the other raws whose file named no lens when
+/// they were imported (a newer LightCraft may read their lens).
 ///
 /// A library-wide listing (`ids` `None`, not `again`) leaves out the photos whose file was already read against
 /// this database and gave no profile ([`Photo::lens_checked`], issue #3767): knowing a lens by name here doesn't
@@ -72,14 +73,18 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<Photo
 /// every time a library opens. Photos asked for by id (Enable Lens Corrections ticked) are read regardless.
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
-    missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens| crate::lens_profiles::profile_name(db, camera, lens).is_some())
+    missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens| match lens {
+        "" => crate::lens_profiles::has_built_in_lens(db, camera),
+        _ => crate::lens_profiles::profile_name(db, camera, lens).is_some(),
+    })
 }
 
 /// [`missing`], with `checked` the database's stamp ([`crate::lens_profiles::stamp`]) and `known(camera, lens)` saying
-/// whether the database knows a lens by name. `known` is asked once per distinct (camera, lens) pair in a call, hit or
-/// miss, and its answer reused for every photo with that pair, virtual copies included: each search scores every lens
-/// in the database, and a large library shares a handful of pairs (#3999). The answers live only for this call, so
-/// the next call (a database loaded or replaced meanwhile) asks again.
+/// whether the database knows a lens by name, or for an empty `lens` the camera's built-in lens. `known` is asked once
+/// per distinct (camera, lens) pair in a call, hit or miss, and its answer reused for every photo with that pair,
+/// virtual copies included: each search scores every lens in the database, and a large library shares a handful of
+/// pairs (#3999). The answers live only for this call, so the next call (a database loaded or replaced meanwhile) asks
+/// again.
 pub(crate) fn missing_with(
     cat: &Catalog,
     ids: Option<&[PhotoId]>,
@@ -101,7 +106,7 @@ pub(crate) fn missing_with(
         .filter(|&p| {
             let (camera, lens) = (p.meta.camera.as_str(), p.meta.lens.trim());
             match &p.embedded_lens {
-                None if lens.is_empty() => again,
+                None if lens.is_empty() && again => true,
                 None if sweep && p.lens_checked == checked => false,
                 None => *pairs.entry((camera, lens)).or_insert_with(|| known(camera, lens)),
                 Some(_) => again && from_database(p),

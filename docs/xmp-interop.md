@@ -13,6 +13,15 @@ other tools), and let LightCraft pick up edits made elsewhere.
 | Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
 | Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
 
+During a slider drag, automatic writes and retries for that photo wait until the preview ends.
+If you cancel or return the slider to its starting value, a rating or other edit committed during
+the drag still reaches XMP with the restored settings. Edits and retries for other photos
+continue during the drag, even when one command changes several photos.
+
+When switching libraries, LightCraft retries waiting writes against the previous library.
+If any still fail, it reports them and stops retrying. Reopen that library and use
+**Save Metadata to File** when the folder is writable.
+
 What we write (standard namespaces, so other tools can read the metadata):
 
 | Field | XMP property |
@@ -43,7 +52,12 @@ LightCraft wrote before another app rejected the photo. Develop settings come fr
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that will be recalculated, and other
-unmapped adjustments; they do not change the source packet or become catalog edits.
+unmapped adjustments; they do not change the source packet or become catalog edits. The toast at the end of the
+import groups warnings that say the same thing about different photos into one counted line. It lists at most six
+lines and eight field names per line, each list ending in “+N more”. A counted line names no photos: every warning,
+with its photo’s path, is also written to the log (Help ▸ Open Log Folder), and `library.import`’s report lists them
+all. Pressing the toast dismisses it, and the press does not reach what is under it. Its ✕ button is reachable with
+Tab and responds to Return or Space (#3050).
 
 Manual rereading and undo leave the JPEG original unchanged. Manual rereading also leaves sidecar files unchanged,
 even with automatic XMP writing on. With automatic XMP writing off (the default), undo/redo leave sidecars unchanged;
@@ -108,6 +122,13 @@ With stem naming, `IMG_0001.CR3` and `IMG_0001.JPG` map to the same `IMG_0001.xm
 library share a stem, the stem sidecar belongs to one of them — a raw first, otherwise the first by file name — and
 the others write and read `<file>.xmp` (`IMG_0001.JPG.xmp`), falling back to the stem sidecar for reading when they
 have none. So saving one photo never overwrites the other's metadata (`Session::sidecar_naming`).
+
+With stem naming, Rename Photos and Move to Folder refuse a destination where the arriving photo would take
+another catalogued photo's existing stem sidecar. For example, if `b.jpg` already owns `b.xmp`, choose a different
+name for an incoming RAW instead of renaming it to `b.dng`. Undo and redo check again because a sidecar may
+have appeared since the original move. If the JPEG acquired `b.xmp` while the RAW was away, rename `b.xmp`
+to `b.jpg.xmp` in the same folder and retry Undo or Redo. If `b.jpg.xmp` already exists, preserve it and move
+`b.xmp` to a safe location outside the folder before retrying.
 
 An import ranks the files it is adding the same way, before they are catalogued: a TIFF or JPEG arriving beside a
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
@@ -223,7 +244,7 @@ application's renderer and is not mapped: the photo keeps LightCraft's own proce
 | `ShadowTint`, `RedHue/Saturation`, `GreenHue/Saturation`, `BlueHue/Saturation` | `calibration.shadows_tint`, `calibration.red_hue/red_sat`, … | Calibration panel, 1:1 |
 | `PerspectiveVertical/Horizontal/Rotate/Scale/Aspect/X/Y` | `geometry.vertical/horizontal/rotate/scale/aspect/offset_x/offset_y` | |
 | `PerspectiveUpright` | `geometry.upright` | 0 off, 1 auto, 2 level, 3 vertical, 4 full, 5 guided; saved `UprightTransform_*` matrices are not imported, so photo import reports that Lightroom geometry was not preserved and the selected mode will be recalculated |
-| `HasCrop`, `CropLeft/Top/Right/Bottom`, `CropAngle` | `crop.geometry` | normalized edges → rect; angle in degrees; `HasCrop="False"` → no crop |
+| `HasCrop`, `CropLeft/Top/Right/Bottom`, `CropAngle` | `crop.geometry` | normalized edges → rect; angle in degrees; `HasCrop="False"` → no crop; the output dimensions other tools write beside it (`CropHeight` / `CropWidth` in `CropUnit` units) are ignored while the crop is consumed - the edges carry the rect - and `CropUnit` / `CropUnits` are unit labels only |
 
 Values pass through our control specs, so anything outside our slider ranges gets clamped.
 Lightroom's deferred numeric value `-999999` is omitted before mapping or clamping, including in
@@ -249,6 +270,16 @@ either order. The look's embedded `Parameters` are not read.
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
 process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
 own settings). Local adjustments and spot removal are read as described below.
+
+**Reported, not applied:** the legacy leftovers (`Defringe`, `Smoothness`, the process-version 2010 channel curves
+`ToneCurveRed/Green/Blue` - the old master `ToneCurve` is read when the packet has no 2012 curve), the ACR HDR display fields (`SDRBlend` and its siblings, `HDRMaxValue`,
+`ToneMapStrength`), `ChromaticAberrationR/B`, `MoireFilter`, `ToggleStyleAmount` / `ToggleStyleDigest`, the
+lens-profile strengths away from their default (`LensProfileDistortionScale`, `LensProfileVignettingScale`,
+`LensProfileChromaticAberrationScale`), a used `PointColors` set, `LookName`, `Highlight2012`,
+`DepthBasedCorrections` / `DepthMapInfo` and a stray top-level `RangeMaskMapInfo` reach the import report as
+unmapped adjustments. The packet bookkeeping beside them
+(auto-defaults, preview cache, file handling, profile match keys, `Converter`, `What`) is ignored silently. The
+coverage test in `crates/engine/src/crs/tests.rs` keeps every field of the Adobe registry in one of those buckets.
 
 ## Spot removal
 
