@@ -1087,6 +1087,12 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
                 .or_else(|| selected.map(str::to_owned))
         })
         .flatten();
+    if focused_key.is_none() && out.response.has_focus() {
+        // Focus is in the sidebar but on no row yet (a section header, or a list just entered by Tab):
+        // a branch shortcut must refuse rather than fall back to the selected folder. A list that
+        // does name a row replaces this with that row.
+        super::set_focused_folder(ui.ctx(), super::FocusedFolder::Leaf);
+    }
     SideOut { shown, events, response: Some(out.response.clone()), focused_key }
 }
 
