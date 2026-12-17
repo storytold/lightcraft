@@ -339,6 +339,76 @@ fn face_arrows_use_shift_at_the_press_even_after_a_release_in_the_same_frame() {
 }
 
 #[test]
+fn a_repeated_face_arrow_does_not_swallow_undo_in_the_same_frame() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 1);
+    let original = h.app.session.catalog.photo(id).unwrap().meta.regions.clone();
+    let press = |key, modifiers, repeat| egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers };
+    h.events.push(press(egui::Key::ArrowRight, egui::Modifiers::NONE, false));
+    h.step();
+    assert_ne!(h.app.session.catalog.photo(id).unwrap().meta.regions, original);
+    h.events.extend([
+        press(egui::Key::ArrowRight, egui::Modifiers::NONE, true),
+        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+        press(egui::Key::Z, egui::Modifiers::COMMAND, false),
+    ]);
+    h.step();
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, original);
+}
+
+#[test]
+fn a_face_name_draft_cannot_revive_when_an_identical_box_takes_its_slot_between_frames() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 2);
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    let first = meta.regions[0].clone();
+    meta.regions.insert(1, first.clone());
+    h.app.session.commit("duplicate imported boxes", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    focus(&mut h, &format!("face:{}:0", id.0));
+    key(&mut h, "enter", false);
+    h.step();
+    h.step();
+    h.events.push(egui::Event::Text("River".into()));
+    h.step();
+    assert_eq!(h.app.ui.name_edit.as_ref().unwrap().text, "River");
+    h.app.run("photo.removeRegion", json!({"id":id,"index":0})).unwrap();
+    h.app.run("photo.setRegion", json!({"id":id,"index":1,"rect":first.rect})).unwrap();
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, [first.clone(), first]);
+}
+
+#[test]
+fn a_face_moved_away_from_focus_announces_its_new_geometry_once() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 2);
+    let announcements = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().unwrap();
+        tree.nodes
+            .iter()
+            .filter(|(node_id, node)| {
+                *node_id != tree.focus
+                    && node.live() == Some(egui::accesskit::Live::Polite)
+                    && node.label().is_some_and(|s| s.contains("face box"))
+                    && node.value().is_some_and(|s| s.contains("width"))
+            })
+            .count()
+    };
+    assert_eq!(announcements(&h), 0);
+    let mut rect = h.app.session.catalog.photo(id).unwrap().meta.regions[1].rect;
+    rect.x1 += 0.1;
+    h.app.run("photo.setRegion", json!({"id":id,"index":1,"rect":rect})).unwrap();
+    h.step();
+    assert_eq!(announcements(&h), 1);
+    h.step();
+    assert_eq!(announcements(&h), 0);
+    assert!(h.view.ctx.memory(|m| m.has_focus(canvas_keys::id(&format!("face:{}:0", id.0)))));
+}
+
+#[test]
 fn a_repeated_face_delete_does_not_swallow_undo_in_the_same_frame() {
     let mut h = detail("panel.edit");
     let id = h.app.session.active().unwrap();

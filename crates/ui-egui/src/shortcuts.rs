@@ -540,7 +540,9 @@ pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
 fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
-    if crate::canvas_keys::box_overlay_focused(ctx) {
+    // Keep the face box's keys in pressed_in, without suppressing a
+    // separate shortcut delivered in the same frame.
+    if crate::canvas_keys::box_focus(ctx).is_some() {
         return false;
     }
     // a row of the Map view's saved-locations list keeps the keys it acts on (F2 renames it, not the photos)
@@ -723,7 +725,7 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut input = ctx.input(|i| i.clone());
     input.events = held;
     let popup_open = popup_open(app, ctx);
-    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false, false);
+    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false, None);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
         let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
@@ -778,8 +780,8 @@ fn pressed_commands(
         }
         !window_edits.is_empty()
     });
-    let box_delete = crate::canvas_keys::box_owns_delete(ctx);
-    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent, box_delete))
+    let box_focus = crate::canvas_keys::box_focus(ctx);
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent, box_focus))
 }
 
 /// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's
@@ -808,13 +810,18 @@ fn pressed_in(
     window_escape: bool,
     popup_open: bool,
     escape_spent: bool,
-    box_delete: bool,
+    box_focus: Option<crate::canvas_keys::BoxFocus>,
 ) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
     let mut fire: Vec<String> = Vec::new();
-    // A held Delete can repeat in the same frame as an independent Undo.
-    // Keep only the unmodified press for the face overlay.
+    // After removal the overlay keeps only Delete and Backspace.
     let pressed = |m: Modifiers, k: Key| {
-        if box_delete && m.is_none() && matches!(k, Key::Delete | Key::Backspace) {
+        if box_focus.is_some() && m.is_none() && matches!(k, Key::Delete | Key::Backspace) {
+            return false;
+        }
+        if box_focus == Some(crate::canvas_keys::BoxFocus::Handle)
+            && (m.is_none() || m == Modifiers::SHIFT)
+            && matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Space)
+        {
             return false;
         }
         matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE)

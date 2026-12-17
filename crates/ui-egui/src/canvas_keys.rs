@@ -51,9 +51,23 @@ pub fn focus_box_overlay(ctx: &egui::Context, id: Id) {
     });
 }
 
-pub fn box_overlay_focused(ctx: &egui::Context) -> bool {
-    let Some(id) = ctx.memory(|m| m.focused()) else { return false };
-    ctx.data(|d| d.get_temp::<Id>(Id::unique("lc-box-overlay"))) == Some(id)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BoxFocus {
+    Overlay,
+    Handle,
+}
+
+pub fn box_focus(ctx: &egui::Context) -> Option<BoxFocus> {
+    let id = ctx.memory(|m| m.focused())?;
+    ctx.data(|d| {
+        if d.get_temp::<Id>(Id::unique("lc-box-overlay")) == Some(id) {
+            Some(BoxFocus::Overlay)
+        } else if d.get_temp::<Id>(Id::unique("lc-box-delete")) == Some(id) {
+            Some(BoxFocus::Handle)
+        } else {
+            None
+        }
+    })
 }
 
 // The modifiers can change again before this frame is drawn.
@@ -69,11 +83,6 @@ pub fn box_delete(ui: &Ui, id: Id) -> bool {
         i.events.retain(|e| !plain_box_delete(e));
         i.events.len() != before
     })
-}
-
-pub fn box_owns_delete(ctx: &egui::Context) -> bool {
-    let Some(focused) = ctx.memory(|m| m.focused()) else { return false };
-    ctx.data(|d| d.get_temp::<Id>(Id::unique("lc-box-delete"))) == Some(focused) && ctx.input(|i| i.events.iter().any(plain_box_delete))
 }
 
 /// What the keys did to a focused handle this frame.

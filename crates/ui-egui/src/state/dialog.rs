@@ -71,6 +71,18 @@ pub struct NameEdit {
     pub fresh: bool,
 }
 
+impl NameEdit {
+    /// Once the slot changes, even Undo or an identical replacement cannot
+    /// prove it holds the face whose name the user began typing.
+    pub(crate) fn check_target(&mut self, photo: Option<&lightcraft_catalog::Photo>) -> bool {
+        if self.original.as_ref().is_some_and(|target| photo.is_some_and(|p| target.matches(p, self.index))) {
+            return true;
+        }
+        self.original = None;
+        false
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {

@@ -287,7 +287,24 @@ fn face_keys(
         height = ((norm.y1 - norm.y0) * 100.0).round()
     );
     canvas_keys::show(ui, &key, &name, value, visible.center());
+    // Keep the flag through any discarded layout pass in the same frame.
+    // Inserting or removing a region can shift unrelated faces between slots.
+    let frame = ui.ctx().cumulative_frame_nr();
+    let count = regions.photo.meta.regions.len();
+    let changed = ui.data_mut(|d| {
+        let (last, size, announced) =
+            d.get_temp_mut_or_insert_with::<(lightcraft_geom::Rect, usize, Option<u64>)>(id.with("geometry"), || (norm, count, None));
+        if *last != norm && *size == count {
+            *announced = Some(frame);
+        }
+        *last = norm;
+        *size = count;
+        *announced == Some(frame)
+    });
     if !ui.memory(|m| m.has_focus(id)) {
+        if changed {
+            ui.ctx().accesskit_node_builder(id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
         return FaceKeys::default();
     }
     let activate = ui.input_mut(canvas_keys::activate);
@@ -729,7 +746,7 @@ pub(super) fn region_overlay(
             }
         }
         if editing_this && let Some(e) = editing.as_mut() {
-            let same_face = e.original.as_ref().is_some_and(|t| t.matches(photo, index));
+            let same_face = e.check_target(Some(photo));
             let candidates = hint.filter(|_| same_face).map(|h| h.candidates.as_slice()).unwrap_or(&[]);
             match crate::panels::faces::name_editor(
                 ui.ctx(),
