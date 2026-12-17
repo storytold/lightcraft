@@ -26,12 +26,13 @@ pub(super) struct Transfer {
     pub(super) path: String,
     pub(super) info: ProbeInfo,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
+    pub(super) root: PathBuf,
     pub(super) dir: PathBuf,
     pub(super) how: How,
     /// Copy as DNG.
     pub(super) dng: bool,
-    /// [`ImportOptions::backup`]: (the destination root `dir` is inside, the backup folder).
-    pub(super) backup: Option<(PathBuf, PathBuf)>,
+    /// [`ImportOptions::backup`]: the backup folder.
+    pub(super) backup: Option<PathBuf>,
 }
 
 pub(super) enum How {
@@ -95,7 +96,7 @@ pub(super) fn run_transfers(
         }
         let path = t.path.clone();
         // last-resort guard: a panic is this file's failure, not the import's
-        let item = crate::guard::catch("import", || run_transfer(t, file_bytes)).unwrap_or_else(|e| PreparedItem::Failed(path, e));
+        let item = crate::guard::catch("import", || run_transfer(t, file_bytes)).unwrap_or_else(|e| PreparedItem::TransferFailed(path, e));
         done.fetch_add(1, Relaxed);
         Some(item)
     };
@@ -142,7 +143,10 @@ pub(super) fn run_transfers(
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, dir, how, dng, backup } = t;
+    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
+    if let Err(e) = crate::import_move::prepare_directory(&root, &dir) {
+        return PreparedItem::TransferFailed(path, format!("{}: {e}", dir.display()));
+    }
     let mut placed = None;
     let mut converted = false;
     let mut stored = match how {
@@ -152,11 +156,11 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                 placed = Some(pl);
                 dst
             }
-            Err(e) => return PreparedItem::Failed(path, e),
+            Err(e) => return PreparedItem::TransferFailed(path, e),
         },
         How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
             Ok(p) => p,
-            Err(e) => return PreparedItem::Failed(path, e),
+            Err(e) => return PreparedItem::TransferFailed(path, e),
         },
     };
     if dng {
@@ -177,8 +181,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
     }
-    let backup =
-        backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
+    let backup = backup.map(|to| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
     PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup }))
 }
 
@@ -261,6 +264,24 @@ impl Session {
     }
 }
 
+/// Both scan routes finish here. A completed copy, duplicate or unreadable
+/// source is final, but a failed transfer stays eligible for the next scan.
+fn finished_watch_paths(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> Vec<String> {
+    if opts.mode != super::ImportMode::Copy || opts.on_deleted != OnDeleted::Skip || s.auto_import_seen.is_empty() {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .filter_map(|item| match item {
+            PreparedItem::Ready(file) => Some(&file.path),
+            PreparedItem::Duplicate { path, .. } | PreparedItem::Failed(path, _) => Some(path),
+            PreparedItem::TransferFailed(..) | PreparedItem::Kept(_) | PreparedItem::Promote(..) => None,
+        })
+        .filter(|path| s.auto_import_seen.contains_key(*path))
+        .cloned()
+        .collect()
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -291,6 +312,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut restored = std::collections::HashSet::new();
     let mut existing_by_hash = None;
     let mut held_paths = None;
+    let finished = finished_watch_paths(s, opts, &prepared.items);
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id, fresh) => {
@@ -362,7 +384,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     }
                 }
             }
-            PreparedItem::Failed(path, e) => report.failed.push((path, e)),
+            PreparedItem::Failed(path, e) | PreparedItem::TransferFailed(path, e) => report.failed.push((path, e)),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
                 let ReadyFile { path, stored, info, sidecar, placed: pl, backup } = *r;
@@ -463,6 +485,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
         return Err(e);
     }
+    // A failed catalog commit must not mark the source as complete.
+    s.auto_import_seen.extend(finished.into_iter().map(|path| (path, u64::MAX)));
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &mut report);
     }

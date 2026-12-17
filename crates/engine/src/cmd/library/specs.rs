@@ -1496,6 +1496,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("library.autoImport", "the {event} tag requires a manual import"));
                 }
                 let missing = missing_date("library.autoImport", p)?;
+                let before = s.import_defaults.clone();
                 if let Some(f) = p.get("folder") {
                     s.import_defaults.auto_folder = match f.as_str().map(str::trim).filter(|f| !f.is_empty()) {
                         Some(f) if std::path::Path::new(f).is_dir() || cfg!(target_arch = "wasm32") => Some(f.to_string()),
@@ -1515,7 +1516,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(a) = p.get("album") {
                     s.import_defaults.auto_album = a.as_str().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string);
                 }
-                s.save_prefs()?;
+                s.save_prefs_or_undo(|s| s.import_defaults = before)?;
                 let d = &s.import_defaults;
                 Ok(json!({"folder": d.auto_folder, "copy": d.auto_copy, "album": d.auto_album,
                           "organize": d.auto_organize.as_deref().unwrap_or("date"), "missingDate": d.auto_missing_date}))
@@ -1526,7 +1527,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Import Now",
             [],
             None,
-            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return the `library.import` params as `import` instead of importing)} — add the watched folder's new photos (files the library doesn't have yet; partial / still-copying files wait for the next scan) → {imported, folder, warnings?: [{path, code, profile?, mode?, fields?}], import?}",
+            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return the `library.import` params as `import` instead of importing)} — add the watched folder's new photos (partial files wait, failed copies retry on the next scan) → {imported, folder, failed?: [[path, error]], warnings?: [{path, code, profile?, mode?, fields?}], import?}",
             always,
             |s, p| {
                 let Some(folder) = s.import_defaults.auto_folder.clone() else { return Ok(json!({"imported": [], "folder": null})) };
@@ -1549,7 +1550,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     if known.contains(&ps) {
                         continue;
                     }
-                    // each file is tried once (a non-photo isn't retried every scan)
+                    // A completed or deliberately skipped file is not tried again.
                     if s.auto_import_seen.get(&ps) == Some(&u64::MAX) {
                         continue;
                     }
@@ -1578,17 +1579,25 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                 }
                 for f in &fresh {
-                    s.auto_import_seen.insert(f.clone(), u64::MAX);
+                    // A copy becomes final only after commit_prepared handles it.
+                    // Keep the stable size until then, including for worker imports.
+                    if !s.import_defaults.auto_copy || !crate::import::is_supported(std::path::Path::new(f)) {
+                        s.auto_import_seen.insert(f.clone(), u64::MAX);
+                    }
                 }
                 if p.get("start").and_then(Value::as_bool) == Some(false) {
                     // the caller imports them (the app: on a worker thread)
                     return Ok(json!({"imported": [], "folder": folder, "import": params}));
                 }
                 let sel = s.selection.clone();
-                let r = s.execute("library.import", &params)?;
+                let r = s.execute("library.import", &params);
                 // arriving photos don't take over the selection
                 s.selection = sel;
+                let r = r?;
                 let mut result = json!({"imported": r["imported"], "folder": folder});
+                if r["failed"].as_array().is_some_and(|files| !files.is_empty()) {
+                    result["failed"] = r["failed"].clone();
+                }
                 if let Some(warnings) = r.get("warnings") {
                     result["warnings"] = warnings.clone();
                 }

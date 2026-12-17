@@ -1201,6 +1201,46 @@ fn auto_import_notes_a_watched_folder_it_cannot_read() {
     assert!(h.step_until(T, |h| photos(h) == 1), "and the photo arrives");
 }
 
+#[test]
+fn import_example_keeps_the_missing_capture_date_after_another_scan() {
+    let dir = Scratch::new("example-date");
+    let mut h = app(&dir);
+    let candidates = lightcraft_engine::import::scan(&mut h.app.session, &[dir.path("trip/a.png")]);
+    let mut opts = crate::import::ImportDialog::new(candidates);
+    opts.copy = true;
+    opts.destination = dir.path("Output");
+    opts.organize = "yearMonth".into();
+    opts.missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    let example = crate::import::example_destination(&h.app, &opts).unwrap();
+    assert!(example.contains("Unknown Date"), "{example}");
+    h.app.run("library.importPreview", json!({"paths":[dir.path("trip/b.png")]})).unwrap();
+    assert_eq!(crate::import::example_destination(&h.app, &opts), Some(example));
+}
+
+#[test]
+fn auto_import_shows_a_placement_failure_and_retries_after_repair() {
+    let dir = Scratch::new("auto-layout-task");
+    let mut h = app(&dir);
+    let lib = dir.0.join("Library");
+    h.app.session.open_library(&lib, false).unwrap();
+    let blocked = lib.join("Originals/Unknown Date");
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::write(&blocked, "not a folder").unwrap();
+    h.app.session.import_defaults.auto_copy = true;
+    h.app.session.import_defaults.auto_missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    second_auto_import_listing(&mut h, &dir);
+    apply_auto_import_listing(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.as_str()).unwrap_or_default();
+    assert!(toast.contains("Auto Import") && toast.contains("failed"), "{toast}");
+    assert_eq!(photos(&h), 0);
+    std::fs::remove_file(&blocked).unwrap();
+    assert!(h.step_until(SETTLE, |h| photos(h) == 1));
+    assert!(blocked.join("w.png").is_file());
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+}
+
 /// Auto Import's second listing of `watch/w.png` on its worker thread (the first notes the file's size; the
 /// second, size unchanged, imports it).
 fn second_auto_import_listing(h: &mut Headless, dir: &Scratch) {

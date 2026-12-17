@@ -626,7 +626,14 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
 
 /// The end of an automatic import or of one that only browses: a toast only when there is something to warn about.
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
-    if !task.warnings.is_empty() {
+    if task.auto && task.failed > 0 {
+        let mut msg = crate::i18n::tr_format!("Auto Import: {} added, {} failed", task.imported, task.failed);
+        if !task.warnings.is_empty() {
+            msg.push_str("\n\n");
+            msg.push_str(&xmp_warnings_text(&task.warnings));
+        }
+        app.toast_for(ctx, msg, 8.0);
+    } else if !task.warnings.is_empty() {
         app.toast_for(ctx, xmp_warnings_text(&task.warnings), 8.0);
     } else if task.auto && task.imported > 0 {
         app.toast(ctx, crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported)));

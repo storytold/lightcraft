@@ -75,6 +75,7 @@ fn auto_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         Organize::Flat => "flat",
         Organize::Template(_) => "custom",
     };
+    let draft = egui::Id::unique(("auto-template", app.session.library.as_ref().map(|l| &l.dir)));
     let picked = row(ui, t, "Folders", |ui| organize_picker(ui, "settingsAutoOrganize", key));
     if let Some(next) = picked.filter(|next| next != key) {
         let value = if next == "custom" { DEFAULT_FOLDER_TEMPLATE } else { &next };
@@ -82,11 +83,12 @@ fn auto_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             app.toast(ui.ctx(), e);
             return;
         }
+        ui.data_mut(|m| m.remove::<(String, String)>(draft));
         layout = Organize::parse(value).unwrap_or_default();
     }
     if let Organize::Template(saved) = &layout {
-        let id = egui::Id::unique(("auto-template", app.session.library.as_ref().map(|l| &l.dir), saved));
-        let mut template = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| saved.clone());
+        let mut template =
+            ui.data(|m| m.get_temp::<(String, String)>(draft)).filter(|(base, _)| base == saved).map_or_else(|| saved.clone(), |(_, edit)| edit);
         let shown = row(ui, t, "Template", |ui| {
             let edit = crate::text_field::TextField::singleline("field:settingsAutoTemplate", &mut template)
                 .label(crate::i18n::tr("Template"))
@@ -95,7 +97,13 @@ fn auto_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             field(ui, edit)
         });
         if !auto_import_measuring(ui) {
-            ui.data_mut(|m| m.insert_temp(id, template.clone()));
+            ui.data_mut(|m| {
+                if &template == saved {
+                    m.remove::<(String, String)>(draft);
+                } else {
+                    m.insert_temp(draft, (saved.clone(), template.clone()));
+                }
+            });
         }
         let valid = if lightcraft_engine::import::uses_event(&template) {
             Err(crate::i18n::tr("The {event} tag needs a manual import.").to_owned())
@@ -109,12 +117,14 @@ fn auto_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 return;
             }
         };
-        if shown.committed()
-            && !auto_import_measuring(ui)
-            && &value != saved
-            && let Err(e) = app.run("library.autoImport", json!({"organize":value}))
-        {
-            app.toast(ui.ctx(), e);
+        if shown.committed() && !auto_import_measuring(ui) {
+            ui.data_mut(|m| m.remove::<(String, String)>(draft));
+            if &value != saved
+                && let Err(e) = app.run("library.autoImport", json!({"organize":value}))
+            {
+                app.toast(ui.ctx(), e);
+                return;
+            }
         }
         layout = Organize::Template(value);
         hint(ui, t, "Each / starts a folder level. Use tags such as {date:%Y-%m}, {camera} or {folder}.");

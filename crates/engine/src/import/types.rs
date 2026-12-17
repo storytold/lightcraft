@@ -180,6 +180,10 @@ pub struct ImportCandidate {
     pub height: u32,
     pub file_size: u64,
     pub captured: Option<String>,
+    /// The displayed date came from the file's modification time. A review
+    /// must keep this distinction even when a later scan replaces its probes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub date_from_file: bool,
     /// `"path"` (already in the library), `"content"` (same bytes in the library or earlier in this
     /// list): skipped by the import.
     pub duplicate: Option<String>,

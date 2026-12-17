@@ -110,6 +110,33 @@ fn injected(f: Fault) -> bool {
     }
 }
 
+/// Create each level of an import layout only after checking its parent.
+/// The chosen root can itself be a link. A layout must stay below its target.
+pub(crate) fn prepare_directory(root: &Path, dir: &Path) -> io::Result<()> {
+    let outside = || io::Error::other(format!("{} is outside the chosen import folder {}", dir.display(), root.display()));
+    let relative = dir.strip_prefix(root).map_err(|_| outside())?;
+    fs::create_dir_all(root)?;
+    if relative.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let base = fs::canonicalize(root)?;
+    let mut parent = base.clone();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else { return Err(outside()) };
+        let child = parent.join(name);
+        if let Err(e) = fs::create_dir(&child)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        parent = fs::canonicalize(child)?;
+        if !parent.starts_with(&base) {
+            return Err(outside());
+        }
+    }
+    Ok(())
+}
+
 /// Is `path` inside `dir` (as written, or once symlinks and `..` are resolved)?
 pub(crate) fn inside(path: &Path, dir: &Path) -> bool {
     if path.starts_with(dir) {
@@ -294,7 +321,7 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
     if let Some(dir) = dst.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("backup copy: {}: {e}", dir.display()))?;
+        prepare_directory(backup, dir).map_err(|e| format!("backup copy: {}: {e}", dir.display()))?;
     }
     // (tests: the backup's copy comes out bad, not the main one)
     #[cfg(test)]
@@ -310,6 +337,9 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
     match r {
         Ok(()) => Ok(dst),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_symlink(&dst) => {
+            Err(format!("the backup copy {} is a symbolic link", dst.display()))
+        }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match same_bytes(file, &dst) {
             Ok(true) => Ok(dst),
             Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),

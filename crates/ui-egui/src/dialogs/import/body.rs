@@ -858,7 +858,7 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
     q.captured = c.captured.clone();
     // the probe's metadata, so {camera}, {title}… preview as they will import
     let probe = app.session.import_probes.get(&c.path);
-    let has_capture = probe.map_or(c.captured.is_some(), |info| info.captured.is_some());
+    let has_capture = c.captured.is_some() && !c.date_from_file;
     if let Some(info) = probe {
         q.meta = info.meta.clone();
     }

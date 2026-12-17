@@ -1781,6 +1781,87 @@ fn import_event_is_literal_in_folder_and_file_names_and_lasts_one_import() {
 }
 
 #[test]
+fn a_failed_auto_import_save_keeps_the_previous_layout_for_the_next_arrival() {
+    let root = temp_dir("auto-layout-save");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    write_png(&watch.join("arrival.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let saved = s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"yearMonth", "missingDate":"unknown"})).unwrap();
+    let blocked = lib.join("prefs.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let update = json!({"organize":"flat","missingDate":"zero","album":"Trips"});
+    assert!(s.execute("library.autoImport", &update).is_err());
+    std::fs::remove_dir(&blocked).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let report = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert!(lib.join("Originals/Unknown Date/arrival.png").is_file());
+    assert_eq!(s.execute("library.autoImport", &json!({})).unwrap(), saved);
+    assert_eq!(s.execute("library.autoImport", &update).unwrap()["organize"], "flat");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_reports_and_retries_only_the_files_it_could_not_place() {
+    for worker in [false, true] {
+        let root = temp_dir(if worker { "auto-placement-task" } else { "auto-placement" });
+        let (lib, watch) = (root.join("Library"), root.join("Watch"));
+        let file = watch.join("arrival.png");
+        write_png(&file, 3);
+        std::fs::write(watch.join("unreadable.png"), "not an image").unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"yearMonth", "missingDate":"unknown"})).unwrap();
+        let blocked = lib.join("Originals/Unknown Date");
+        std::fs::create_dir_all(lib.join("Originals")).unwrap();
+        std::fs::write(&blocked, "occupied").unwrap();
+        let scan = |s: &mut Session| {
+            let r = s.execute("library.autoImportScan", &json!({"start":!worker})).unwrap();
+            if let Some(params) = r.get("import") { s.execute("library.import", params).unwrap() } else { r }
+        };
+        assert_eq!(ids(&scan(&mut s), "imported"), 0);
+        let first = scan(&mut s);
+        let failed = first["failed"].as_array().unwrap();
+        assert!(failed.iter().any(|entry| entry[0] == json!(file)), "{first}");
+        assert!(failed.iter().any(|entry| entry[0] == json!(watch.join("unreadable.png"))), "{first}");
+        assert!(file.is_file());
+        std::fs::remove_file(&blocked).unwrap();
+        let again = scan(&mut s);
+        assert_eq!(ids(&again, "imported"), 1, "{again}");
+        assert!(again["failed"].as_array().is_none_or(Vec::is_empty), "{again}");
+        assert!(blocked.join("arrival.png").is_file());
+        assert!(s.execute("library.autoImportScan", &json!({"start":false})).unwrap().get("import").is_none());
+        s.close_library().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_import_keeps_the_chosen_layout_inside_originals() {
+    let root = temp_dir("auto-layout-root");
+    let (lib, watch, other) = (root.join("Library"), root.join("Watch"), root.join("Other"));
+    write_png(&watch.join("arrival.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"Trips/{date:%Y}"})).unwrap();
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&other, lib.join("Originals/Trips")).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let report = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert!(other.read_dir().unwrap().next().is_none(), "{report}");
+    assert_eq!(ids(&report, "failed"), 1, "{report}");
+    s.execute("library.autoImport", &json!({"organize":"flat"})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert!(lib.join("Originals/arrival.png").is_file());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date() {
     let root = temp_dir("auto-layout");
     let lib = root.join("Library");
