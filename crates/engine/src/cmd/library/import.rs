@@ -39,7 +39,7 @@ pub(super) fn organization(cmd: &str, p: &Value) -> Result<crate::import::Organi
 }
 
 pub(super) fn missing_date(cmd: &str, p: &Value) -> Result<crate::import::MissingDate> {
-    let Some(value) = p.get("missingDate") else { return Ok(Default::default()) };
+    let Some(value) = p.get("missingDate").filter(|v| !v.is_null()) else { return Ok(Default::default()) };
     serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "missingDate must be file, unknown or zero"))
 }
 

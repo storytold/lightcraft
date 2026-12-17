@@ -76,15 +76,23 @@ fn auto_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         Organize::Template(_) => "custom",
     };
     let draft = egui::Id::unique(("auto-template", app.session.library.as_ref().map(|l| &l.dir)));
+    // (the last saved custom template: picking a preset and then Custom again brings it back)
+    let last = egui::Id::unique(("auto-last-template", app.session.library.as_ref().map(|l| &l.dir)));
+    if let Organize::Template(saved) = &layout
+        && !auto_import_measuring(ui)
+    {
+        ui.data_mut(|m| m.insert_temp(last, saved.clone()));
+    }
     let picked = row(ui, t, "Folders", |ui| organize_picker(ui, "settingsAutoOrganize", key));
     if let Some(next) = picked.filter(|next| next != key) {
-        let value = if next == "custom" { DEFAULT_FOLDER_TEMPLATE } else { &next };
+        let value =
+            if next == "custom" { ui.data(|m| m.get_temp::<String>(last)).unwrap_or_else(|| DEFAULT_FOLDER_TEMPLATE.to_owned()) } else { next };
         if let Err(e) = app.run("library.autoImport", json!({"organize":value})) {
             app.toast(ui.ctx(), e);
             return;
         }
         ui.data_mut(|m| m.remove::<(String, String)>(draft));
-        layout = Organize::parse(value).unwrap_or_default();
+        layout = Organize::parse(&value).unwrap_or_default();
     }
     if let Organize::Template(saved) = &layout {
         let mut template =

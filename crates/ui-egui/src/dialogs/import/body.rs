@@ -858,7 +858,19 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
     q.captured = c.captured.clone();
     // the probe's metadata, so {camera}, {title}… preview as they will import
     let probe = app.session.import_probes.get(&c.path);
-    let has_capture = c.captured.is_some() && !c.date_from_file;
+    // The probe knows whether the file itself has a capture date. A scanned candidate says when its
+    // date came from the file. A browsed one has only the catalog's date, which can be the file's
+    // own: without a probe its folder can't be told, so no example is given where it would matter.
+    let has_capture = match probe {
+        Some(info) => info.captured.is_some(),
+        None if c.local => {
+            if d.missing_date != lightcraft_engine::import::MissingDate::File && organize != lightcraft_engine::import::Organize::Flat {
+                return None;
+            }
+            true
+        }
+        None => c.captured.is_some() && !c.date_from_file,
+    };
     if let Some(info) = probe {
         q.meta = info.meta.clone();
     }
