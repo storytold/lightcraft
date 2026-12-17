@@ -226,10 +226,10 @@ fn pagination_usize(value: u64) -> usize {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view", always, |s, p| {
+        cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view; omit sort to use the current library.sort", always, |s, p| {
             let ids = if p.get("filter").is_some() || p.get("sort").is_some() {
                 let f = p.get("filter").map(|f| super::filters::command_filter("catalog.query", f.clone())).transpose()?.unwrap_or_default();
-                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
+                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or(s.sort);
                 s.catalog.query(&f, &so)
             } else {
                 s.visible_cloned()
@@ -477,5 +477,30 @@ mod pagination_tests {
         assert_eq!(pagination_usize(u64::MAX), usize::MAX);
         #[cfg(target_pointer_width = "32")]
         assert_eq!(pagination_usize(u64::from(u32::MAX) + 1), usize::MAX);
+    }
+
+    #[test]
+    fn catalog_query_with_album_filter_uses_library_sort_when_sort_is_omitted() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+
+        let mut s = Session::new();
+        for (id, name, date) in [(1, "c.jpg", "2026-01-03T10:00:00"), (2, "a.jpg", "2026-01-01T10:00:00"), (3, "b.jpg", "2026-01-02T10:00:00")] {
+            let photo = Photo::new(PhotoId(id), Source::Demo { scene: id as u32 }, name, "JPEG", 100, 100, date);
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("album.addPhotos", &json!({"id": album, "ids": [1, 2, 3]})).unwrap();
+
+        s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+
+        let names =
+            |res: Value| -> Vec<String> { res["photos"].as_array().unwrap().iter().map(|p| p["fileName"].as_str().unwrap().to_string()).collect() };
+
+        let by_session_sort = s.execute("catalog.query", &json!({"filter": {"album": album}})).unwrap();
+        assert_eq!(names(by_session_sort), vec!["a.jpg", "b.jpg", "c.jpg"]);
+
+        let by_explicit_sort =
+            s.execute("catalog.query", &json!({"filter": {"album": album}, "sort": {"key": "fileName", "ascending": false}})).unwrap();
+        assert_eq!(names(by_explicit_sort), vec!["c.jpg", "b.jpg", "a.jpg"]);
     }
 }
