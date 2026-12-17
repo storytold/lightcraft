@@ -2,11 +2,13 @@
 
 ## Unreleased
 
-### RGB Parade in the Waveform
-- The Waveform's settings menu has a new Channels choice, RGB Parade: the red, green and blue waveforms side by side,
-  each on a third of the plot and each across the whole photo's width, so it is easy to see which channel clips and
-  where a colour cast sits. Clipping marks and the dot for the pixel under the pointer appear in each third.
-  Scripts choose it with `view.waveform {"channels": "parade"}`.
+### RGB Parade
+- Window ▸ RGB Parade (also in the histogram's right-click menu) shows a new scope under the histogram: the red,
+  green and blue waveforms side by side, each on a third of the plot and each across the whole photo's width, so it
+  is easy to see which channel clips and where a colour cast sits. Clipping marks and the dot for the pixel under the
+  pointer appear in each third. It can be on together with the Waveform and the Vectorscope, as tabs, and its
+  settings menu sets the graticule, the clipping marks, the gain and the colour space.
+  Scripts use `view.parade`.
 
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.

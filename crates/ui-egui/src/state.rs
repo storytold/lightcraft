@@ -39,6 +39,15 @@ pub enum Scope {
     Vectorscope,
     /// Luma against position across the photo.
     Waveform,
+    /// The red, green and blue waveforms side by side.
+    Parade,
+}
+
+impl Scope {
+    /// The scopes a build from before the RGB Parade knows: the only ones a settings file names in the stack's
+    /// `on` and `front`, which those builds read strictly (an unknown name there would make them set the whole
+    /// file aside).
+    const OLDER_BUILDS_KNOW: [Scope; 2] = [Scope::Vectorscope, Scope::Waveform];
 }
 
 /// Which scopes are on under the histogram, in the order they were turned on, and which of them is in front
@@ -46,6 +55,12 @@ pub enum Scope {
 /// draw ([`VectorscopeSettings`], [`WaveformSettings`]), so a later placement (a floating or docked scope)
 /// can be added here without a new save format. Never holds a scope twice, and `front` is always one of `on`
 /// (also after a hand-edited settings file is read).
+///
+/// The control channel (`ui.get`, `ui.set`) sees the whole stack in `on` and `front`. The settings file is written
+/// so that builds from before the RGB Parade still read it ([`UiState::settings_json`]): there `on` and `front` name
+/// only the scopes those builds know ([`Scope::OLDER_BUILDS_KNOW`]), and `tabs` and `frontTab`, which they ignore,
+/// hold the whole stack. This build reads `tabs` when it is there (a file it saved) and `on` otherwise, skipping a
+/// scope name it does not know in either.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RawScopeStack", rename_all = "camelCase")]
 pub struct ScopeStack {
@@ -53,25 +68,70 @@ pub struct ScopeStack {
     front: Option<Scope>,
 }
 
-/// What a settings file says of a [`ScopeStack`], before it is made consistent.
-#[derive(Default, Deserialize)]
+/// What a settings file says of a [`ScopeStack`], before it is made consistent. Scope names are read one by one, so
+/// one this build does not know (a later build's) is skipped instead of failing the file.
+#[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct RawScopeStack {
-    on: Vec<Scope>,
-    front: Option<Scope>,
+    on: Vec<serde_json::Value>,
+    front: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tabs: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    front_tab: Option<serde_json::Value>,
+}
+
+/// The scope `v` names, `None` for one this build does not know.
+fn scope_named(v: &serde_json::Value) -> Option<Scope> {
+    Scope::deserialize(v).ok()
 }
 
 impl From<RawScopeStack> for ScopeStack {
     fn from(raw: RawScopeStack) -> Self {
+        let (names, front) = match raw.tabs {
+            Some(tabs) => (tabs, raw.front_tab),
+            None => (raw.on, raw.front),
+        };
         let mut on: Vec<Scope> = Vec::new();
-        for s in raw.on {
+        for s in names.iter().filter_map(scope_named) {
             if !on.contains(&s) {
                 on.push(s);
             }
         }
         // (a front that is not on, or none among scopes that are, falls to the last one turned on)
-        let front = raw.front.filter(|f| on.contains(f)).or_else(|| on.last().copied());
+        let front = front.as_ref().and_then(scope_named).filter(|f| on.contains(f)).or_else(|| on.last().copied());
         ScopeStack { on, front }
+    }
+}
+
+impl ScopeStack {
+    /// The stack as the settings file holds it, readable by builds from before the RGB Parade.
+    fn for_settings_file(&self) -> RawScopeStack {
+        let stack = self;
+        let name = |s: Scope| serde_json::to_value(s).unwrap_or_default();
+        let known = |s: &Scope| Scope::OLDER_BUILDS_KNOW.contains(s);
+        let older = || stack.on.iter().copied().filter(known);
+        // (with a newer scope in front, an older build brings forward the last of the others it knows)
+        let older_front = stack.front.filter(known).or_else(|| older().next_back());
+        let newer = stack.on.iter().any(|s| !known(s));
+        RawScopeStack {
+            on: older().map(name).collect(),
+            front: older_front.map(name),
+            tabs: newer.then(|| stack.on.iter().copied().map(name).collect()),
+            front_tab: newer.then(|| stack.front.map(name)).flatten(),
+        }
+    }
+}
+
+impl UiState {
+    /// The settings as the settings file (`ui.json`, the browser's stored copy) holds them: as they serialize, with
+    /// the scope stack written so that builds from before the RGB Parade still read the file ([`ScopeStack`]).
+    pub fn settings_json(&self) -> serde_json::Result<serde_json::Value> {
+        let mut saved = serde_json::to_value(self)?;
+        if let Some(fields) = saved.as_object_mut() {
+            fields.insert("scopes".into(), serde_json::to_value(self.scopes.for_settings_file())?);
+        }
+        Ok(saved)
     }
 }
 
@@ -192,8 +252,6 @@ pub enum WaveformChannels {
     Luma,
     /// The red, green and blue values, drawn together on one plot.
     Rgb,
-    /// The red, green and blue values side by side, each on a third of the plot's width.
-    Parade,
     Red,
     Green,
     Blue,
@@ -228,6 +286,32 @@ impl WaveformSettings {
 impl Default for WaveformSettings {
     fn default() -> Self {
         WaveformSettings { channels: WaveformChannels::Luma, color: true, graticule: true, clipping: true, gain: 1.0 }
+    }
+}
+
+/// How the RGB Parade draws (its settings menu, `view.parade`): the red, green and blue waveforms side by side, in
+/// their own colours.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ParadeSettings {
+    /// Lines at 0, 25, 50, 75 and 100 %, labelled 0, 50 and 100.
+    pub graticule: bool,
+    /// Marks above the columns that hold a channel at 100 % and below those that hold it at 0, over that channel.
+    pub clipping: bool,
+    /// How brightly the points are drawn ([`WaveformSettings::GAINS`]); the photo is unchanged.
+    pub gain: f32,
+}
+
+impl ParadeSettings {
+    /// The gain, 1 for a value that is none of [`WaveformSettings::GAINS`] (a hand-edited settings file).
+    pub fn gain_factor(&self) -> f32 {
+        if WaveformSettings::GAINS.contains(&self.gain) { self.gain } else { 1.0 }
+    }
+}
+
+impl Default for ParadeSettings {
+    fn default() -> Self {
+        ParadeSettings { graticule: true, clipping: true, gain: 1.0 }
     }
 }
 
@@ -395,7 +479,7 @@ pub struct UiState {
     pub composition_grid: bool,
     pub histogram: bool,
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
-    /// Waveform); with two or more on they are tabs.
+    /// Waveform, RGB Parade); with two or more on they are tabs.
     pub scopes: ScopeStack,
     /// Legacy: the one scope an older settings file saved. Only read: [`UiState::sanitized`] turns it on and in
     /// front in `scopes` when it loads, and it is never written.
@@ -403,8 +487,9 @@ pub struct UiState {
     pub legacy_scope: Option<Scope>,
     pub vectorscope: VectorscopeSettings,
     pub waveform: WaveformSettings,
-    /// The colour space both scopes and the pixel readout measure in ([`SCOPE_SPACES`]); sRGB unless
-    /// chosen (either scope's settings menu, `view.vectorscope` / `view.waveform` `space`).
+    pub parade: ParadeSettings,
+    /// The colour space the scopes and the pixel readout measure in ([`SCOPE_SPACES`]); sRGB unless
+    /// chosen (any scope's settings menu, `view.vectorscope` / `view.waveform` / `view.parade` `space`).
     pub scope_space: lightcraft_engine::pipeline::OutputSpace,
     /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
     /// Pixel Values), and how it writes them.
@@ -955,6 +1040,7 @@ impl Default for UiState {
             legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
             waveform: WaveformSettings::default(),
+            parade: ParadeSettings::default(),
             scope_space: lightcraft_engine::pipeline::OutputSpace::Srgb,
             pixel_values: true,
             pixel_format: PixelFormat::default(),
@@ -1423,5 +1509,79 @@ mod scope_stack_tests {
         assert!(s.is_empty() && s.front().is_none(), "a front that is not on");
         let s: ScopeStack = serde_json::from_str(r#"{"on":["vectorscope"]}"#).unwrap();
         assert_eq!(s.front(), Some(Scope::Vectorscope), "some scope is in front when any is on");
+        let s: ScopeStack = serde_json::from_str(r#"{"tabs":["waveform","later"],"frontTab":"later"}"#).unwrap();
+        assert_eq!((s.on(), s.front()), (&[Scope::Waveform][..], Some(Scope::Waveform)), "a scope this build doesn't know is skipped");
+    }
+
+    /// A settings file saved with the RGB Parade on, and in front, still reads in a build from before it (which knows
+    /// two scopes and five waveform channels, and sets aside a file naming anything else there), with the other scopes
+    /// on in their order; this build reads the parade back where it was.
+    #[test]
+    fn a_stack_with_the_parade_stays_readable_by_older_builds() {
+        use serde::Deserialize;
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum OldScope {
+            Vectorscope,
+            Waveform,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct OldStack {
+            on: Vec<OldScope>,
+            front: Option<OldScope>,
+        }
+        #[derive(Debug, Default, PartialEq, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum OldChannels {
+            #[default]
+            Luma,
+            Rgb,
+            Red,
+            Green,
+            Blue,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct OldWaveform {
+            channels: OldChannels,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct OldUi {
+            scopes: OldStack,
+            waveform: OldWaveform,
+        }
+
+        let mut ui = super::UiState::default();
+        ui.scopes.show(Scope::Vectorscope);
+        ui.scopes.show(Scope::Parade);
+        ui.scopes.show(Scope::Waveform);
+        assert!(ui.scopes.bring_to_front(Scope::Parade));
+        ui.parade = super::ParadeSettings { graticule: false, clipping: false, gain: 2.0 };
+        let saved = ui.settings_json().unwrap().to_string();
+
+        let old: OldUi = serde_json::from_str(&saved).unwrap_or_else(|e| panic!("an older build reads it: {e}"));
+        assert_eq!(old.scopes.on, [OldScope::Vectorscope, OldScope::Waveform], "the scopes it knows, in their order");
+        assert!(old.scopes.front.is_some(), "one of them in front");
+        assert_eq!(old.waveform.channels, OldChannels::Luma, "the waveform's channels are ones it knows");
+
+        let back: super::UiState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back.scopes, ui.scopes, "this build reads the whole stack back");
+        assert_eq!(back.parade, ui.parade);
+    }
+
+    /// A settings file from before the RGB Parade reads with it off and at its defaults, and a stack of only the
+    /// older scopes is saved as such a file was.
+    #[test]
+    fn an_older_settings_file_reads_with_the_parade_off() {
+        let ui: super::UiState =
+            serde_json::from_str(r#"{"scopes":{"on":["vectorscope","waveform"],"front":"vectorscope"},"waveform":{"channels":"rgb"}}"#).unwrap();
+        assert_eq!((ui.scopes.on(), ui.scopes.front()), (&[Scope::Vectorscope, Scope::Waveform][..], Some(Scope::Vectorscope)));
+        assert!(!ui.scopes.is_on(Scope::Parade));
+        assert_eq!(ui.parade, super::ParadeSettings::default());
+        let saved = ui.settings_json().unwrap();
+        assert_eq!(saved["scopes"], serde_json::json!({"on": ["vectorscope", "waveform"], "front": "vectorscope"}), "saved as before");
     }
 }

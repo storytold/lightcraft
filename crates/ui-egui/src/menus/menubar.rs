@@ -321,6 +321,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.pixelValues",
             "view.vectorscope",
             "view.waveform",
+            "view.parade",
             "view.navigator",
             "---",
             "view.secondWindow",

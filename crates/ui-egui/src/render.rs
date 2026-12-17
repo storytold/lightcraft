@@ -134,7 +134,8 @@ impl ScopeMeasurement {
                     })
                     .collect();
             }
-            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
+            // (the parade plots the waveform's channel grids)
+            crate::state::Scope::Waveform | crate::state::Scope::Parade => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
         }
         Self { photo, key, scope, space, vectorscopes, waveform }
     }

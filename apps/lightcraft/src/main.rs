@@ -741,7 +741,7 @@ fn main() -> eframe::Result {
                 // what's on disk now: only changes are written
                 let writer = PrefsWriter {
                     path: if in_memory { None } else { prefs_path() },
-                    written: serde_json::to_vec_pretty(&app.ui).unwrap_or_default(),
+                    written: app.ui.settings_json().and_then(|saved| serde_json::to_vec_pretty(&saved)).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
                     keep_file: keep_prefs_file,
                     start: Some(

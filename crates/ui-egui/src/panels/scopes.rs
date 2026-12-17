@@ -1,4 +1,4 @@
-//! The scopes under the Edit panel's histogram (Window ▸ Vectorscope, Waveform).
+//! The scopes under the Edit panel's histogram (Window ▸ Vectorscope, Waveform, RGB Parade).
 //!
 //! Any number of scopes can be on at once ([`crate::state::ScopeStack`]): one is drawn as it is, two or more as
 //! tabs of a strip over the plot of the one in front. Only that one is measured, so a scope behind a tab costs
@@ -44,7 +44,7 @@ pub(crate) struct ScopeRow {
     pub tab_widget: &'static str,
 }
 
-pub(crate) const SCOPES: [ScopeRow; 2] = [
+pub(crate) const SCOPES: [ScopeRow; 3] = [
     ScopeRow {
         scope: Scope::Vectorscope,
         command: "view.vectorscope",
@@ -64,6 +64,16 @@ pub(crate) const SCOPES: [ScopeRow; 2] = [
         hidden_message: "Waveform hidden",
         front_message: "Waveform in front",
         tab_widget: "scopeTab:waveform",
+    },
+    ScopeRow {
+        scope: Scope::Parade,
+        command: "view.parade",
+        label: "RGB Parade",
+        widget: "histogramMenu:parade",
+        shown_message: "RGB Parade shown",
+        hidden_message: "RGB Parade hidden",
+        front_message: "RGB Parade in front",
+        tab_widget: "scopeTab:parade",
     },
 ];
 
@@ -129,6 +139,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     match front {
         Scope::Vectorscope => vectorscope::show(app, ui, id),
         Scope::Waveform => waveform::show(app, ui, id),
+        Scope::Parade => waveform::show_parade(app, ui, id),
     }
 }
 
@@ -345,7 +356,7 @@ pub(super) fn space_rows(
 }
 
 /// A polite live region whose text is the colour space the scopes measure in, so a screen reader says it when
-/// the choice changes (from either scope's menu, or `view.vectorscope` / `view.waveform` `space`) while the
+/// the choice changes (from any scope's menu, or `view.vectorscope` / `view.waveform` / `view.parade` `space`) while the
 /// focus stays where it is. Text that stays the same is not read again.
 fn announce_space(ui: &mut egui::Ui, space: lightcraft_engine::pipeline::OutputSpace) {
     let text = crate::i18n::tr_format!("Scopes measure in {space}", space = crate::i18n::tr(space.label()));

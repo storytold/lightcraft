@@ -192,7 +192,8 @@ impl PrefsWriter {
         if let Some(workspace) = &ui.docking {
             lightcraft_ui_egui::docking::validate(workspace)?;
         }
-        let bytes = serde_json::to_vec_pretty(ui).map_err(|e| e.to_string())?;
+        // (as the settings file holds them: readable by older builds too)
+        let bytes = ui.settings_json().and_then(|saved| serde_json::to_vec_pretty(&saved)).map_err(|e| e.to_string())?;
         if bytes == self.written {
             return Ok(());
         }

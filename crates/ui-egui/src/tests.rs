@@ -106,6 +106,7 @@ mod open_lightroom;
 mod panel_keys;
 mod panel_restore;
 pub(super) mod panels;
+mod parade;
 mod point_pick_keys;
 mod ported_fills;
 mod preset_favorites;

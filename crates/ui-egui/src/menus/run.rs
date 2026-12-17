@@ -283,7 +283,7 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
-/// `view.waveform {show?, channels?: "luma" | "rgb" | "parade" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`: shows or hides the waveform
+/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`: shows or hides the waveform
 /// under the histogram and sets how it draws, as `view.vectorscope` does: with no params it toggles, a setting alone
 /// leaves it on or off as it is, and a bad value changes nothing. `space` is the one colour space all the scopes
 /// measure in, as for `view.vectorscope`. It and the vectorscope can be on together.
@@ -298,8 +298,7 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
         }
     }
     if let Some(c) = p.get("channels").filter(|v| !v.is_null()) {
-        set.channels =
-            serde_json::from_value(c.clone()).map_err(|_| format!("{COMMAND}: `channels` must be luma, rgb, parade, red, green or blue"))?;
+        set.channels = serde_json::from_value(c.clone()).map_err(|_| format!("{COMMAND}: `channels` must be luma, rgb, red, green or blue"))?;
         changed = true;
     }
     if let Some(g) = p.get("gain").filter(|v| !v.is_null()) {
@@ -317,6 +316,38 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
     scope_set(app, crate::state::Scope::Waveform, show);
     Ok(scope_result(app, crate::state::Scope::Waveform, set))
+}
+
+/// `view.parade {show?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
+/// shows or hides the RGB Parade (the red, green and blue waveforms side by side) under the histogram and sets how it
+/// draws, as `view.waveform` does: with no params it toggles, a setting alone leaves it on or off as it is, and a bad
+/// value changes nothing. `space` is the one colour space all the scopes measure in. It, the waveform and the
+/// vectorscope can be on together.
+fn parade_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    const COMMAND: &str = "view.parade";
+    let mut set = app.ui.parade;
+    let mut changed = false;
+    for (key, field) in [("graticule", &mut set.graticule), ("clipping", &mut set.clipping)] {
+        if let Some(on) = bool_param(COMMAND, p, key)? {
+            *field = on;
+            changed = true;
+        }
+    }
+    if let Some(g) = p.get("gain").filter(|v| !v.is_null()) {
+        set.gain = g
+            .as_f64()
+            .map(|g| g as f32)
+            .filter(|g| crate::state::WaveformSettings::GAINS.contains(g))
+            .ok_or_else(|| format!("{COMMAND}: `gain` must be 0.25, 0.5, 1, 2 or 4"))?;
+        changed = true;
+    }
+    let space = scope_space_param(COMMAND, p)?;
+    changed |= space.is_some();
+    let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Parade, changed)?;
+    app.ui.parade = set;
+    app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
+    scope_set(app, crate::state::Scope::Parade, show);
+    Ok(scope_result(app, crate::state::Scope::Parade, set))
 }
 
 /// Whether the scope `scope` is on after a `view.*` command of it: `show` when given, else (no params) toggled,
@@ -347,7 +378,7 @@ fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde
     out
 }
 
-/// `view.scopeFront {scope: "vectorscope" | "waveform"}`: bring a scope that is on to the front of the tabs under the
+/// `view.scopeFront {scope: "vectorscope" | "waveform" | "parade"}`: bring a scope that is on to the front of the tabs under the
 /// histogram. A scope that is off, or one that is unknown, is an error and changes nothing. Returns the scope in front
 /// and the ones that are on, in order.
 fn scope_front_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
@@ -355,7 +386,7 @@ fn scope_front_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     let scope = p
         .get("scope")
         .and_then(|s| serde_json::from_value::<crate::state::Scope>(s.clone()).ok())
-        .ok_or_else(|| format!("{COMMAND}: `scope` must be vectorscope or waveform"))?;
+        .ok_or_else(|| format!("{COMMAND}: `scope` must be vectorscope, waveform or parade"))?;
     if !app.ui.scopes.bring_to_front(scope) {
         return Err(format!("{COMMAND}: the {} is not on; turn it on first", crate::i18n::tr(crate::panels::scopes::label_of(scope))));
     }
@@ -1258,6 +1289,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
+        "view.parade" => parade_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
         "view.maskEffects" => bool_param(id, p, "show").and_then(|show| {
             let photo = app.mask_preview_photo().ok_or("view.maskEffects needs a photo with masks in the Masking panel")?;
