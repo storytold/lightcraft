@@ -164,7 +164,7 @@ fn header_row(app: &mut LightcraftApp, ui: &mut egui::Ui, has_masks: bool) {
         if !measuring(&controls) {
             controls.ctx().accesskit_node_builder(new.response.id, |node| node.set_expanded(open));
         }
-        if new.clicked() {
+        if new.clicked() && !measuring(&controls) {
             app.ui.mask_create_open = !open;
         }
     }

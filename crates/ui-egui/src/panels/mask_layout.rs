@@ -42,7 +42,8 @@ pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId,
         if !open && group_specs(group).any(|s| local_get(&m.adjust, s.id).abs() > f64::EPSILON) {
             changed_mark(ui, head.rect, group.id);
         }
-        if head.clicked() {
+        // (a pass that only measures the panel sees the click too: it would toggle twice)
+        if head.clicked() && !measuring(ui) {
             app.ui.toggle_mask_group(group.id);
         }
         if open {
