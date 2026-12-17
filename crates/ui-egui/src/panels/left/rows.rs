@@ -59,6 +59,10 @@ impl Said {
     pub(super) fn is_open(self) -> bool {
         self.open
     }
+
+    pub(super) fn at(self) -> u64 {
+        self.at
+    }
 }
 
 /// The later of two sayings.

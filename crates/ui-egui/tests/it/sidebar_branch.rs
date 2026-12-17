@@ -408,6 +408,8 @@ fn local_automation_selects_and_returns_overlapping_place() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["place"], base_s, "explicit place addresses the Home/base occurrence");
     assert!(h.step_until(T, |h| has(h, &raw_row)), "overlapping Pictures occurrence inside base expanded");
+    click(&mut h, &toggle("folder", &base_s), false);
+    assert!(h.step_until(T, |h| !has(h, &raw_row)), "closing Home/base hides the inner Pictures expansion");
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -477,6 +479,120 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     frames(&mut h);
     let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
     assert_eq!(r["result"]["path"], "/2025", "{r}");
+
+    for cmd in ["folder.expandAll", "folder.collapseAll"] {
+        for bad in [json!([]), json!("bad"), json!(42), json!(true)] {
+            let r = h.request("engine.execute", json!({"command": cmd, "params": bad}), T);
+            assert_eq!(r["ok"], false, "{cmd} must reject non-object params {bad}: {r}");
+        }
+    }
+
+    let r = h.request("ui.set", json!({"leftPanel": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+
+    // Focusing a Local root while another is selected, then hiding the focused root between frames,
+    // invalidates stale focus and falls back to the selected root; hiding the selected one too fails.
+    let stale_base = std::env::temp_dir().join(format!("lc-stale-focus-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stale_base);
+    let keep_root = stale_base.join("a-keep");
+    let stale_root = stale_base.join("b-stale");
+    let stale2_root = stale_base.join("c-stale");
+    std::fs::create_dir_all(keep_root.join("nested")).unwrap();
+    std::fs::create_dir_all(stale_root.join("child")).unwrap();
+    std::fs::create_dir_all(stale2_root.join("child")).unwrap();
+    let keep_s = keep_root.to_string_lossy().to_string();
+    let stale_s = stale_root.to_string_lossy().to_string();
+    let stale2_s = stale2_root.to_string_lossy().to_string();
+    h.app.run("local.addRoot", json!({"path": keep_s})).unwrap();
+    h.app.run("local.addRoot", json!({"path": stale_s})).unwrap();
+    frames(&mut h);
+    click(&mut h, &format!("source:local:{keep_s}"), false);
+    press_key(&mut h, "Down", &[]);
+    frames(&mut h);
+    h.app.run("local.hide", json!({"path": stale_s})).unwrap();
+    let ok = h.app.run("folder.expandAll", json!({})).expect("stale focus clears and falls back to selected root");
+    assert_eq!(ok["path"], keep_s, "{ok}");
+
+    h.app.run("local.addRoot", json!({"path": stale2_s})).unwrap();
+    frames(&mut h);
+    click(&mut h, &format!("source:local:{stale2_s}"), false);
+    h.app.run("local.hide", json!({"path": stale2_s})).unwrap();
+    assert!(h.app.run("folder.expandAll", json!({})).is_err(), "hiding the focused+selected Local root fails expandAll");
+    let _ = std::fs::remove_dir_all(&stale_base);
+
+    // Focusing a non-branch row (All Photos) continues to refuse branch expansion.
+    click(&mut h, "source:all", false);
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
+    assert_eq!(r["ok"], false, "focusing All Photos (leaf) must refuse expandAll: {r}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn browsed_folder_under_hidden_ancestor_expands_under_transient_place() {
+    let base = std::env::temp_dir().join(format!("lc-hidden-ancestor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let photos = home.join(".dot/Photos");
+    let raw = photos.join("Trip/RAW");
+    let child = raw.join("Selects");
+    let shoot = home.join(".dot2/Shoot");
+    let shoot_child = shoot.join("Selects");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir_all(&shoot_child).unwrap();
+    let home_s = home.to_string_lossy().to_string();
+    let photos_s = photos.to_string_lossy().to_string();
+    let raw_s = raw.to_string_lossy().to_string();
+    let child_s = child.to_string_lossy().to_string();
+    let shoot_s = shoot.to_string_lossy().to_string();
+    let shoot_child_s = shoot_child.to_string_lossy().to_string();
+
+    let mut h = start(library(&[]));
+    h.app.run("local.addRoot", json!({"path": home_s})).unwrap();
+    frames(&mut h);
+
+    // Part A: Local section collapsed, transient browse_root established on Photos then navigated to Photos/Trip/RAW.
+    click(&mut h, "sidebarSectionChevron:local", false);
+    assert!(!has(&h, &format!("source:local:{home_s}")), "Local section starts collapsed");
+    let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": photos_s}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.ui.local_browse_root.as_deref() == Some(photos_s.as_str())));
+
+    let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": raw_s}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["kind"], "local", "{r}");
+    assert_eq!(r["result"]["place"], photos_s, "transient place below hidden ancestor is selected: {r}");
+    assert_eq!(r["result"]["path"], raw_s, "{r}");
+
+    click(&mut h, "sidebarSectionChevron:local", false);
+    assert!(
+        h.step_until(T, |h| has(h, &format!("source:local:{raw_s}")) && has(h, &format!("source:local:{child_s}"))),
+        "expanding Local shows both the browsed folder and its expanded child under the transient place"
+    );
+
+    // Part B: leftPanel hidden so local_now has not run for the new path yet; dot_ancestors resolves the transient place.
+    let r = h.request("ui.set", json!({"leftPanel": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+    let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": shoot_s}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["kind"], "local", "{r}");
+    assert_eq!(r["result"]["place"], shoot_s, "dot_ancestors picks transient place before local_now runs: {r}");
+    assert_eq!(r["result"]["path"], shoot_s, "{r}");
+
+    let r = h.request("ui.set", json!({"leftPanel": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(
+        h.step_until(T, |h| has(h, &format!("source:local:{shoot_child_s}"))),
+        "reopening Library shows Shoot expanded under its transient place"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
