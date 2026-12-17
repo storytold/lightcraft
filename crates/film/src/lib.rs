@@ -43,7 +43,7 @@ pub mod tone;
 pub use analysis::{Analysis, ValueHistogram};
 pub use color::Encoding;
 pub use look::{Look, WbPreset};
-pub use measure::{MeasureOptions, Measurement};
+pub use measure::{Frame, MeasureOptions, Measurement, Pool, measure_pooled};
 pub use preset::{PRESETS, Preset, SCAN_SPREAD, Sliders};
 pub use tone::Tone;
 
