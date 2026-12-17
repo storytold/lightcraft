@@ -2299,9 +2299,11 @@ fn external_edit_again_after_renaming_the_original_reuses_its_stacked_copy() {
 /// Review of #5593: the first copy was changed outside the app and the library still holds its old content
 /// hash, so import calls the new render a duplicate of it. Edit In must not delete that render and hand
 /// back the changed copy as if it were the render; whether named or stacked, a copy is reused only while
-/// its file holds exactly the render's bytes. The second Edit In succeeds with a new copy: the changed copy's
-/// record is brought up to date with its file, and the render is added. Before, it failed ("the edit copy
-/// could not be added") and the render was deleted.
+/// its file holds exactly the render's bytes. The second Edit In succeeds with a new copy: the changed copy is
+/// reloaded from disk as Reload from Disk does it, with a virtual copy that shares its file, and the render is
+/// added, all as one undo step. Before, it failed ("the edit copy could not be added") and the render was deleted;
+/// then the changed copy was given only its file's hash and size, keeping its old dimensions and leaving its
+/// virtual copy as it was.
 #[test]
 fn external_edit_again_never_reuses_a_copy_changed_behind_a_stale_hash() {
     for unstack in [false, true] {
@@ -2313,25 +2315,44 @@ fn external_edit_again_never_reuses_a_copy_changed_behind_a_stale_hash() {
         let orig = s.active().unwrap();
         let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
         let first_path = first["path"].as_str().unwrap().to_string();
+        let first_id = PhotoId(first["id"].as_u64().unwrap());
+        assert_eq!((s.catalog.photo(first_id).unwrap().width, s.catalog.photo(first_id).unwrap().height), (40, 24));
+        let vc = s.execute("photo.virtualCopy", &json!({"ids": [first_id.0]})).unwrap();
+        let vc = PhotoId(vc["ids"][0].as_u64().unwrap());
         if unstack {
             s.execute("stack.ungroup", &json!({"ids": [orig.0]})).unwrap();
         }
-        let painted = b"edited in another app".to_vec();
-        std::fs::write(&first_path, &painted).unwrap();
+        // another editor crops the copy to 20x10 and saves over it
+        let (w, h) = (20usize, 10usize);
+        let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 11) as u8, (i / w * 13) as u8, 200, 255]).collect();
+        let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+        let cropped = lightcraft_codecs::encode_tiff(
+            &lightcraft_codecs::EncodeImage::rgba8(&img),
+            lightcraft_codecs::TiffCompression::default(),
+            &lightcraft_codecs::EncodeMeta::default(),
+        )
+        .unwrap();
+        std::fs::write(&first_path, &cropped).unwrap();
+        let undo_before = s.undo.len();
         let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap_or_else(|e| panic!("unstack {unstack}: {e}"));
+        assert_eq!(s.undo.len(), undo_before + 1, "unstack {unstack}: Edit In is one undo step");
         assert_ne!(again["path"], first["path"], "unstack {unstack}: the changed copy is not the render: {again}");
         assert_ne!(again["id"], first["id"], "unstack {unstack}: a new copy: {again}");
         let path = again["path"].as_str().unwrap();
         let bytes = std::fs::read(path).unwrap();
-        assert_ne!(bytes, painted, "unstack {unstack}");
-        let copy = s.catalog.photo(lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap())).expect("the new copy is in the library");
+        assert_ne!(bytes, cropped, "unstack {unstack}");
+        let copy = s.catalog.photo(PhotoId(again["id"].as_u64().unwrap())).expect("the new copy is in the library");
         assert_eq!(copy.source, lightcraft_catalog::Source::File { path: path.to_string() }, "unstack {unstack}: its file is the render");
         assert!(s.catalog.stack_of(copy.id).is_some_and(|st| st.top() == copy.id && st.photos.contains(&orig)), "unstack {unstack}: on top");
-        // the changed copy's record now says what its file holds, so a later import doesn't take the render for it
-        let changed = s.catalog.photo(lightcraft_catalog::PhotoId(first["id"].as_u64().unwrap())).unwrap();
-        assert_eq!(changed.content_hash, crate::cmd::missing::file_hash(&first_path), "unstack {unstack}");
-        assert_eq!(changed.file_size, painted.len() as u64, "unstack {unstack}");
-        assert_eq!(std::fs::read(&first_path).unwrap(), painted, "unstack {unstack}: the changed copy is left alone");
+        // the changed copy and its virtual copy now say what their file holds, as Reload from Disk records it, so a
+        // later import doesn't take the render for them
+        for id in [first_id, vc] {
+            let changed = s.catalog.photo(id).unwrap();
+            assert_eq!(changed.content_hash, crate::cmd::missing::file_hash(&first_path), "unstack {unstack}: {id:?}");
+            assert_eq!(changed.file_size, cropped.len() as u64, "unstack {unstack}: {id:?}");
+            assert_eq!((changed.width, changed.height), (20, 10), "unstack {unstack}: {id:?} has the cropped file's size");
+        }
+        assert_eq!(std::fs::read(&first_path).unwrap(), cropped, "unstack {unstack}: the changed copy is left alone");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

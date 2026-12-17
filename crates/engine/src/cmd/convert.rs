@@ -384,9 +384,21 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         ..Default::default()
     };
     let mut copies = Vec::new();
+    // one undo step for what Edit In did (a copy refreshed from its file, the render added, stacked): even when a later
+    // photo fails, what was done for the earlier ones is one step
+    let commits = s.commits();
+    let mut made = Ok(());
     for id in ids {
-        copies.push(edit_copy(s, p, id, &opts)?);
+        match edit_copy(s, p, id, &opts) {
+            Ok(copy) => copies.push(copy),
+            Err(e) => {
+                made = Err(e);
+                break;
+            }
+        }
     }
+    s.merge_undo(usize::try_from(s.commits().wrapping_sub(commits)).unwrap_or(usize::MAX), "Edit Copy for External Editor");
+    made?;
     let new: Vec<lightcraft_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lightcraft_catalog::PhotoId).collect();
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
@@ -424,13 +436,23 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
     let mut r = s.execute("library.import", &json!({"paths": [out]}))?;
     // A library photo import took the render for by content, while its file holds other bytes now: an editor saved over
-    // that file, and the content hash the library stored for it went stale. That record is brought up to date with its
-    // file (its hash and size, as Reload from Disk records them), and the render is added again: it is no copy of
-    // anything the library has. (Import compares hashes only: reading every matched file again would double the
-    // reading of a card imported twice. Several photos may hold the stale hash: each is brought up to date in turn.)
+    // that file, and the content hash the library stored for it went stale. That photo is reloaded from disk, by Reload
+    // from Disk itself (`photo.reload`: everything its file says now, its size, dimensions, content hash and what it
+    // reads of the file, for it and the virtual copies that share the file), and the render is added again: it is no
+    // copy of anything the library has. (Import compares hashes only: reading every matched file again would double the
+    // reading of a card imported twice. Several photos may hold the stale hash: each is reloaded in turn.)
     for _ in 0..MAX_STALE_MATCHES {
         let Some(stale) = r["imported"].get(0).is_none().then(|| stale_content_match(s, &r, &out)).flatten() else { break };
-        s.commit("Reload from Disk", stale)?;
+        let reloaded = s.execute("photo.reload", &json!({"ids": [stale.0]}))?;
+        if let Some(failed) = reloaded["failed"].get(0) {
+            let _ = std::fs::remove_file(&out);
+            let (path, why) = (failed["path"].as_str().unwrap_or_default(), failed["error"].as_str().unwrap_or("it could not be read"));
+            return Err(bad(C, format!("{path} changed on disk since the library read it, and could not be read again: {why}")));
+        }
+        // (a reload that changed nothing would leave import where it was)
+        if !reloaded["reloaded"].as_array().is_some_and(|ids| ids.iter().any(|i| i.as_u64() == Some(stale.0))) {
+            break;
+        }
         r = s.execute("library.import", &json!({"paths": [out]}))?;
     }
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
@@ -484,28 +506,17 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     Ok(json!({"path": out, "id": new, "original": id.0}))
 }
 
-/// The op that brings the library photo `r` (the import of the render `out`) matched by content up to date with its
-/// file, when that file holds other bytes than the render now (its stored content hash went stale): its content hash
-/// and size become its file's, the rest kept. `None` when import matched no photo by content, or the photo's file
+/// The library photo `r` (the import of the render `out`) matched by content, when its file holds other bytes than the
+/// render now (its stored content hash went stale). `None` when import matched no photo by content, or the photo's file
 /// can't be read or still holds the render.
-fn stale_content_match(s: &Session, r: &Value, out: &str) -> Option<Op> {
+fn stale_content_match(s: &Session, r: &Value, out: &str) -> Option<lightcraft_catalog::PhotoId> {
     let dup = r["duplicates"].get(0)?;
     let ph = s.catalog.photo(lightcraft_catalog::PhotoId(dup["existing"].as_u64()?))?;
     let Source::File { path } = &ph.source else { return None };
     if path == out || crate::import_move::same_bytes(Path::new(out), Path::new(path)).unwrap_or(true) {
         return None;
     }
-    let content_hash = Some(crate::cmd::missing::file_hash(path)?);
-    let file_size = std::fs::metadata(path).ok().filter(|m| m.is_file())?.len();
-    (content_hash != ph.content_hash).then(|| Op::SetContent {
-        id: ph.id,
-        width: ph.width,
-        height: ph.height,
-        file_size,
-        content_hash,
-        preview_only: ph.preview_only.clone(),
-        preview_checked: ph.preview_checked.clone(),
-    })
+    Some(ph.id)
 }
 
 /// Why Edit In's render was not added to the library (`r`, its import's report), for the error it returns.
