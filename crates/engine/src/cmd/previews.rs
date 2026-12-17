@@ -42,6 +42,8 @@ pub struct PreviewBuild {
     /// Started by the background preparation ([`crate::prep`]): it yields to the photo on screen,
     /// and a build the user (or an import) asks for replaces it.
     pub background: bool,
+    /// A background build held while the face scan runs (set by [`crate::prep`] every tick): its lanes wait.
+    pub held: AtomicBool,
     /// The photos in build order (ids), and where the user is among them: the next photo built
     /// is the nearest one not built yet from there, in the direction of travel
     /// ([`PreviewBuild::focus_on`]).
@@ -67,6 +69,7 @@ impl PreviewBuild {
             "skipped": self.skipped.load(Ordering::Relaxed),
             "shared": self.shared.load(Ordering::Relaxed),
             "background": self.background,
+            "held": self.held.load(Ordering::Relaxed),
             "error": self.error(),
         })
     }
@@ -511,8 +514,8 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            // the background preparation waits while the photo on screen is being made
-            if state.background && crate::prep::wait_for_foreground(&state.cancel) {
+            // the background preparation waits while the photo on screen is being made, and while it is held
+            if state.background && crate::prep::wait_for_foreground(&state.cancel, &state.held) {
                 break;
             }
             let next = {
@@ -1275,7 +1278,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             build
         ),
-        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, background, running, cancelled, what, error} | null", always, |s, _| {
+        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, background, held, running, cancelled, what, error} | null — `held`: the background preparation's own build waits while the face scan has photos left", always, |s, _| {
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
         cmd!(read "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = photos kept decoded ready to edit, scope)", always, |s, _| {

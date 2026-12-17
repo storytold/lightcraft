@@ -74,6 +74,12 @@
   be written to at all (or is a link) is refused before any photo is imported, naming it, since the import index must
   be saved there; a failed import-index write now names the file instead of reporting "invalid parameters".
 
+### Background previews wait for the face scan
+- While faces are being found, the background preparation (Settings ▸ Performance) no longer builds the previews of
+  every photo in view at the same time: both decode and develop each photo, and side by side they slowed the scan and
+  the window. A preparation already under way pauses, and the previews are built once the scan is done, also when you
+  are back in the grid by then (issue #5466).
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
