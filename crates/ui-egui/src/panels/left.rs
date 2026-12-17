@@ -322,7 +322,10 @@ pub(crate) fn folder_branch_command(
             None if explicit_place.is_some() => local_target(app, ctx, path, explicit_place)?,
             None => match library_target(app, path) {
                 Some(target) => target,
-                None => local_target(app, ctx, path, None).map_err(|_| format!("`{path}` is not a folder in Folders or Local"))?,
+                None => local_target(app, ctx, path, None).map_err(|e| {
+                    // (a listing still on its way is not a refusal: the caller can try again)
+                    if e.contains(local::LISTING_PENDING) { e } else { format!("`{path}` is not a folder in Folders or Local") }
+                })?,
             },
         }
     } else if explicit_place.is_some() {
