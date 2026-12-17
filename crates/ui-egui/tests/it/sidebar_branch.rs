@@ -420,6 +420,8 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     let base = std::env::temp_dir().join(format!("lc-refuse-local-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("shoot/RAW")).unwrap();
+    std::fs::create_dir_all(base.join(".private")).unwrap();
+    std::fs::write(base.join("notes.txt"), "").unwrap();
     let base_s = base.to_string_lossy().to_string();
     let outside = base.with_extension("outside").to_string_lossy().to_string();
 
@@ -435,6 +437,9 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
 
     for params in [
         json!({"kind": "local", "path": outside}),
+        json!({"kind": "local", "path": base.join("does-not-exist").to_string_lossy()}),
+        json!({"kind": "local", "path": base.join("notes.txt").to_string_lossy()}),
+        json!({"kind": "local", "path": base.join(".private").to_string_lossy()}),
         json!({"kind": "local", "path": base.join("shoot").to_string_lossy(), "place": base.parent().unwrap().join("..").to_string_lossy()}),
         json!({"kind": "libraryFolder", "path": "/nowhere"}),
         json!({"path": "/nowhere"}),

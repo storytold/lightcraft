@@ -109,6 +109,9 @@ const RESTORE: &str = "local:restoreHidden";
 /// a huge OS root like Home cannot spawn unbounded directory-listing threads (#3629).
 const MAX_LOCAL_EXPAND_DIRS: usize = 256;
 
+/// How many levels below its place a Local folder still gets a row.
+const MAX_ROW_DEPTH: usize = if MAX_DEPTH < 8 { MAX_DEPTH } else { 8 };
+
 fn local_places_cache_id() -> egui::Id {
     egui::Id::unique("local-places-cache")
 }
@@ -160,10 +163,16 @@ pub(super) fn row_for(app: &LightcraftApp, ctx: &egui::Context, path: &str, plac
             .ok_or_else(|| format!("`{path}` is not in any Local place"))?,
     };
     let names = folder_rest(path, &place).ok_or_else(|| format!("path `{path}` is not within place `{place}`"))?;
+    let unlisted = || format!("`{path}` is not a folder listed in Local");
+    if names.len() > MAX_ROW_DEPTH {
+        return Err(unlisted());
+    }
     let mut row = place.clone();
     for name in names {
-        // joined as `list_subfolders` gets them from the directory listing
-        row = std::path::Path::new(&row).join(name).to_string_lossy().into_owned();
+        // only what the sidebar's own listing holds has a row (not a file, a hidden folder or a
+        // missing one), keyed as that listing spells it
+        let joined = std::path::Path::new(&row).join(name).to_string_lossy().into_owned();
+        row = list_subfolders(&row).iter().find(|(_, p)| same_folder(p, &joined)).ok_or_else(unlisted)?.1.clone();
     }
     Ok((place, row))
 }
@@ -221,7 +230,7 @@ fn flatten(
     let id = format!("local:{path}");
     rows.push(SideRow::new(id, "folder", name).key(key.clone()).depth(depth).group(open, format!("folderToggle:{path}")).tip(path));
     meta.insert(key, Meta { path: path.to_string(), name: name.to_string(), depth, transient, place: place.to_string() });
-    if open && depth < MAX_DEPTH.min(8) {
+    if open && depth < MAX_ROW_DEPTH {
         for (n, p) in subfolders(ui, path).iter() {
             flatten(ui, place, n, p, depth + 1, current, reveal, false, rows, meta, inside, expand_budget);
         }
