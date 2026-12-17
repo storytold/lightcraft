@@ -23,7 +23,34 @@ fn camera_creator_cancellation_drops_only_the_unfinished_promotion() {
     let cancel = std::sync::atomic::AtomicBool::new(true);
     job.check_local_sidecars(&mut batch, &stems, checked, &cancel);
     assert!(batch.cut_short);
-    assert!(matches!(batch.items.as_slice(),[PreparedItem::Promote(id, _)] if *id==ready));
+    assert!(matches!(batch.items.as_slice(),[PreparedItem::Promote(id, ..)] if *id==ready));
+}
+
+#[test]
+fn camera_creator_cancellation_releases_only_duplicates_of_unfinished_promotions() {
+    use super::{ImportJob, PhotoId, Prepared, PreparedItem, ProbeInfo};
+    let mut s = Session::new();
+    let mut job = ImportJob::new(&mut s, Default::default()).unwrap();
+    let (ready, pending) = (PhotoId(1), PhotoId(2));
+    let mut batch = Prepared { scanned: 4, ..Default::default() };
+    for (name, id, hash) in
+        [("ready.jpg", ready, "ready"), ("pending.jpg", pending, "later"), ("retry.jpg", PhotoId(3), "later"), ("known.jpg", PhotoId(4), "ready")]
+    {
+        batch.items.push(job.promote_browsed(name.into(), id, Some(hash.into())));
+    }
+    let checked = [(pending, ("pending.jpg".to_owned(), ProbeInfo::default()))].into_iter().collect();
+    let stems = crate::sidecar::ImportStems::against(&Default::default(), std::iter::empty());
+    job.check_local_sidecars(&mut batch, &stems, checked, &std::sync::atomic::AtomicBool::new(true));
+    let duplicates: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            PreparedItem::Duplicate { path, existing, .. } => Some((path.as_str(), *existing)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(duplicates, [("known.jpg", Some(ready))]);
+    assert!(matches!(job.promote_browsed("retry.jpg".into(), PhotoId(3), Some("later".into())), PreparedItem::Promote(..)));
 }
 
 /// Synthetic raw, bounded decoder and camera JPEG, with reads counted independently of pixels.

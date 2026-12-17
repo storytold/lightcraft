@@ -1742,6 +1742,42 @@ fn camera_creator_rules_apply_when_a_browsed_photo_joins_the_library() {
 }
 
 #[test]
+fn camera_creator_promotion_does_not_follow_a_relink_before_commit() {
+    use crate::import::{ImportJob, commit_prepared};
+    let dir = temp_dir("creator-relink");
+    let (a, twin, replacement) = (dir.join("a.png"), dir.join("twin.png"), dir.join("b.png"));
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    s.execute(
+        "library.preferences",
+        &json!({"import":{
+            "useCreatorRules":true,"creatorRules":[{"make":"Studio","model":"X2","creator":"Team"}]
+        }}),
+    )
+    .unwrap();
+    let camera = lightcraft_meta::Metadata { make: Some("Studio".into()), model: Some("X2".into()), ..Default::default() };
+    write_png_with_metadata(&a, 1, None, Some(&lightcraft_meta::write_xmp(&camera, None)));
+    std::fs::copy(&a, &twin).unwrap();
+    write_png(&replacement, 2);
+    s.execute("library.import", &json!({"paths":[a,twin],"local":true})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    let req = crate::cmd::library::import_params(&s, &json!({"paths":[a,twin]})).unwrap();
+    let mut job = ImportJob::new(&mut s, req.opts).unwrap();
+    let prepared = job.prepare(&req.paths, &std::sync::atomic::AtomicBool::new(false));
+    s.execute("photo.relink", &json!({"id":id.0,"path":replacement})).unwrap();
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.local && photo.meta.creator.is_empty(), "a different file must be checked before joining");
+    assert!(report.imported.is_empty() && report.duplicates.is_empty());
+    assert!(report.failed.iter().any(|(path, _)| Path::new(path) == a));
+    let retry = s.execute("library.import", &json!({"paths":[replacement,twin]})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 2, "{retry}");
+    assert!(s.catalog.photo(id).unwrap().meta.creator.is_empty());
+    assert!(s.catalog.photos().any(|p| p.file_name == "twin.png" && p.meta.creator == "Team"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn camera_creator_promotion_keeps_a_failed_read_local_for_retry() {
     let dir = temp_dir("creator-promotion-retry");
     let path = dir.join("a.png");

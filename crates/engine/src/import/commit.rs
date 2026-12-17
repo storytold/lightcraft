@@ -295,6 +295,29 @@ fn promote(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, use_creator_rule
     ops.push(Op::SetLocal { id, local: false });
 }
 
+/// Relink keeps the ID, but the worker's probe and sidecar belong to the
+/// original file. Duplicates may depend on that same promotion, including
+/// one prepared in an earlier batch that never joined the library.
+fn check_promotions(catalog: &lightcraft_catalog::Catalog, items: &mut [PreparedItem]) {
+    let mut promoting = std::collections::HashSet::new();
+    for item in items {
+        let (path, reason) = match item {
+            PreparedItem::Promote(id, path, _) => {
+                if matches!(catalog.photo(*id).map(|p| &p.source), Some(Source::File { path: current }) if current == path) {
+                    promoting.insert(*id);
+                    continue;
+                }
+                (path, "The file changed during import. Retry with its current location.")
+            }
+            PreparedItem::Duplicate { path, existing: Some(id), .. } if !promoting.contains(id) && catalog.photo(*id).is_none_or(|p| p.local) => {
+                (path, "The matching photo did not join the library. Retry this file.")
+            }
+            _ => continue,
+        };
+        *item = PreparedItem::Failed(std::mem::take(path), reason.into());
+    }
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -328,9 +351,13 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut restored = std::collections::HashSet::new();
     let mut existing_by_hash = None;
     let mut held_paths = None;
-    for it in prepared.items {
+    let mut items = prepared.items;
+    if !opts.local {
+        check_promotions(&s.catalog, &mut items);
+    }
+    for it in items {
         match it {
-            PreparedItem::Promote(id, fresh) => {
+            PreparedItem::Promote(id, _, fresh) => {
                 promote(s, id, fresh.as_deref(), !opts.local && use_creator_rules, &mut ops);
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file

@@ -91,7 +91,7 @@ pub struct Prepared {
 pub(super) enum PreparedItem {
     /// A Local record imported for real, with the current probe if its size
     /// changed or a new credit needs to be checked.
-    Promote(PhotoId, Option<Box<ProbeInfo>>),
+    Promote(PhotoId, String, Option<Box<ProbeInfo>>),
     Duplicate {
         path: String,
         existing: Option<PhotoId>,
@@ -439,19 +439,21 @@ impl ImportJob {
             .items
             .iter()
             .filter_map(|item| {
-                let PreparedItem::Promote(id, _) = item else { return None };
+                let PreparedItem::Promote(id, ..) = item else { return None };
                 checked.get(id).map(|(path, _)| path.as_str())
             })
             .collect();
         let mut packets = sidecars_of(&paths, cancel, |path| self.listed.find_for_import(stems, self.naming, path)).into_iter();
         // A cancelled worker still hands off the completed part of the batch.
         // Only release reservations for promotions that didn't get their check.
+        let mut unfinished = std::collections::HashSet::new();
         out.items.retain_mut(|item| {
-            let PreparedItem::Promote(id, fresh) = item else { return true };
+            let PreparedItem::Promote(id, _, fresh) = item else { return true };
             let Some((path, mut info)) = checked.remove(id) else { return true };
             let packet = packets.next().flatten();
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 out.cut_short = true;
+                unfinished.insert(*id);
                 if let Some((_, local, hash)) = self.by_path.get_mut(&path) {
                     *local = true;
                     if let Some(h) = hash {
@@ -466,6 +468,11 @@ impl ImportJob {
             *fresh = Some(Box::new(info));
             true
         });
+        // A later file can be a duplicate solely because of an earlier
+        // promotion in this same batch. Cancellation undoes that decision.
+        if !unfinished.is_empty() {
+            out.items.retain(|item| !matches!(item, PreparedItem::Duplicate { existing: Some(id), .. } if unfinished.contains(id)));
+        }
     }
 
     /// The batch's files the library already knows of, by path: a duplicate, a browsed file promoted (or a replaced
@@ -516,8 +523,8 @@ impl ImportJob {
             self.by_hash.insert(h.clone(), Some(id));
         }
         // a file that was only browsed (Local) joins the library when it is imported for real
-        self.by_path.insert(f, (id, false, hash));
-        PreparedItem::Promote(id, None)
+        self.by_path.insert(f.clone(), (id, false, hash));
+        PreparedItem::Promote(id, f, None)
     }
 
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
@@ -564,7 +571,7 @@ impl ImportJob {
         let arriving = || todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind)));
         let rivals = self.stem_rivals.get_or_insert_default();
         let current = out.items.iter().filter_map(|item| {
-            let PreparedItem::Promote(id, _) = item else { return None };
+            let PreparedItem::Promote(id, ..) = item else { return None };
             checked.get(id).map(|(path, info)| (path.as_str(), info.kind))
         });
         let stems = crate::sidecar::ImportStems::against(rivals, arriving().chain(current));
@@ -635,9 +642,9 @@ impl ImportJob {
                 if let Some(h) = &info.content_hash {
                     self.by_hash.insert(h.clone(), Some(id));
                 }
-                self.by_path.insert(path, (id, false, info.content_hash.clone()));
+                self.by_path.insert(path.clone(), (id, false, info.content_hash.clone()));
                 self.done.fetch_add(1, Relaxed);
-                plan.slots.push(Slot::Item(PreparedItem::Promote(id, Some(Box::new(info)))));
+                plan.slots.push(Slot::Item(PreparedItem::Promote(id, path, Some(Box::new(info)))));
                 continue;
             }
             // the XMP sidecar (or a file's embedded XMP), read before copying: its capture time files
