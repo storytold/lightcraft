@@ -80,7 +80,9 @@ HOST_BIN="$CARGO_TARGET_DIR/release"
 # into them) and for the host, since a cross build cannot run it. A --skip-build run builds it only when
 # it is missing, so a job that built the binaries itself does not need to build it again.
 if [[ "$SKIP_BUILD" = 0 || ! -x "$HOST_BIN/examples/man-and-completions" ]]; then
-  (cd "$ROOT" && cargo build --release --locked -p lightcraft-cli --example man-and-completions)
+  # CARGO_BUILD_TARGET (inherited from the environment) would make this a foreign-target build and move its
+  # output out of $HOST_BIN, so it is cleared here as packaging/freebsd/package.sh does.
+  (cd "$ROOT" && env -u CARGO_BUILD_TARGET cargo build --release --locked -p lightcraft-cli --example man-and-completions)
 fi
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"

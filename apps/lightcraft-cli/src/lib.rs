@@ -86,9 +86,10 @@ pub fn command() -> clap::Command {
 /// Run the CLI with these arguments (the first is the program name) and return the exit code:
 /// 0 on success, 2 for a usage error, 1 for any other failure.
 ///
-/// Results go to `out` and diagnostics to `err`. Two things write to the process streams
-/// directly: `mcp` (its protocol replies, on stdout, read from stdin) and the progress lines of
-/// `calibrate`, which are printed from worker threads.
+/// Results go to `out` and diagnostics to `err`. Three things write to the process streams
+/// directly: `mcp` (its protocol replies, on stdout, read from stdin), the progress lines of
+/// `calibrate` (printed from worker threads) and the log of `denoise-serve` (printed from its
+/// connection threads).
 pub fn run<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -103,11 +104,19 @@ where
         Ok(cli) => cli,
         Err(e) => {
             let shown = e.render().to_string();
-            let _ = if e.use_stderr() { write!(err, "{shown}") } else { write!(out, "{shown}") };
-            return e.exit_code();
+            let written = if e.use_stderr() { write!(err, "{shown}") } else { write!(out, "{shown}") };
+            // `--help` and `--version` succeed (exit 0), so a stdout that cannot take them fails the run
+            // like any other result; a closed pipe does not (docs/cli.md).
+            return match written {
+                Err(w) if e.exit_code() == 0 && w.kind() != std::io::ErrorKind::BrokenPipe => {
+                    let _ = writeln!(err, "lightcraft-cli: writing the output failed: {w}");
+                    1
+                }
+                _ => e.exit_code(),
+            };
         }
     };
-    let mut io = Io { out, err, failure: None };
+    let mut io = Io { out, err, failure: None, closed: false };
     match dispatch(&mut io, cli.command) {
         Ok(()) => match io.failure.take() {
             None => 0,
@@ -167,10 +176,14 @@ fn attach_connect_addresses(args: Vec<OsString>) -> Vec<OsString> {
 }
 
 /// A word that can be the address after a bare `--connect`: a port, or `host:port` without `=`, a
-/// path separator (so `C:\photos` or `/a:1` stays a word of its own).
+/// path separator (so `C:\photos` or `/a:1` stays a word of its own). An option (`--typo:1`) is never
+/// an address, so it is left for the parser to refuse.
 fn looks_like_address(word: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    digits(word) || (!word.contains(['=', '/', '\\']) && word.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && digits(port)))
+    digits(word)
+        || (!word.starts_with('-')
+            && !word.contains(['=', '/', '\\'])
+            && word.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && digits(port)))
 }
 
 /// An argument as text, for the engine calls that take strings.
@@ -182,13 +195,14 @@ fn texts(paths: &[PathBuf]) -> Result<Vec<String>, CliError> {
     paths.iter().map(|p| text(p)).collect()
 }
 
-/// Raw files below `path` (or `path` itself), skipping hidden and NAS metadata folders.
+/// Raw files below `path` (or `path` itself), skipping hidden and NAS metadata folders. Returns
+/// whether the walk stopped early, so the caller can say so on its own stream.
 ///
 /// Folders go through the engine's bounded walk ([`lightcraft_engine::walk::files_in`]): it enters
 /// a folder reached through a link once at most and stops at a depth and an entry budget. A
 /// folder of links pointing back at their parents made the old recursive walk re-read the same
 /// folders exponentially often before its depth limit cut it off (CWE-400).
-fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
+fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) -> bool {
     let is_raw = |p: &Path| {
         p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["arw", "nef", "nrw", "raf", "crw"].iter().any(|x| e.eq_ignore_ascii_case(x)))
     };
@@ -196,7 +210,7 @@ fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
         if is_raw(path) {
             out.push(path.to_path_buf());
         }
-        return;
+        return false;
     }
     // (hidden entries are left out by the walk; `@eaDir` and other NAS metadata folders and files
     // here, folders before they are listed so their entries do not use up the walk's budget)
@@ -208,17 +222,17 @@ fn raw_files(path: &Path, out: &mut Vec<std::path::PathBuf>) {
         |p| is_raw(p) && !nas_metadata(p) && p.is_file(),
         |p| !nas_metadata(p),
     );
-    if walked.truncated {
-        eprintln!("calibrate: {} has more folders or entries than a walk looks at; the rest is left out", path.display());
-    }
     out.extend(walked.files);
+    walked.truncated
 }
 
 fn calibrate(io: &mut Io, args: CalibrateArgs) -> Result<(), CliError> {
     let CalibrateArgs { max, out, inputs } = args;
     let mut files = Vec::new();
     for input in &inputs {
-        raw_files(Path::new(input), &mut files);
+        if raw_files(Path::new(input), &mut files) {
+            errln!(io, "calibrate: {} has more folders or entries than a walk looks at; the rest is left out", input.display());
+        }
     }
     files.sort();
     files.dedup();
@@ -459,10 +473,15 @@ struct Step {
 }
 
 /// Parse `CMD [key=value | {json}]… CMD …` into steps. A token without `=` that doesn't start
-/// with `{` begins a new command; values are JSON when they parse, else strings.
+/// with `{` begins a new command; values are JSON when they parse, else strings. An option-looking
+/// word (`--keep-going` after a command, which clap has already passed on as a word) is refused here,
+/// before any backend is opened.
 fn parse_steps(tokens: &[String]) -> Result<Vec<Step>, String> {
     let mut steps: Vec<Step> = Vec::new();
     for t in tokens {
+        if t.starts_with('-') {
+            return Err(format!("`{t}` is an option, and options must come before the first command"));
+        }
         if t.starts_with('{') {
             let v: Value = serde_json::from_str(t).map_err(|e| format!("bad JSON params `{t}`: {e}"))?;
             let step = steps.last_mut().ok_or_else(|| format!("params `{t}` before any command"))?;
@@ -571,8 +590,9 @@ fn run_commands(io: &mut Io, args: RunArgs) -> Result<(), CliError> {
                 json!({"command": s.id, "ok": false, "error": e})
             }
         };
-        writeln!(io.out, "{line}").map_err(|e| e.to_string())?;
-        if failed > 0 && !keep_going {
+        io.line(&line.to_string());
+        // a reader that has gone, or a result that could not be written, ends the run: no more commands
+        if io.stopped() || (failed > 0 && !keep_going) {
             break;
         }
     }
@@ -851,7 +871,10 @@ fn snapshot(io: &mut Io, args: SnapshotArgs) -> Result<(), CliError> {
                 o.insert("ms".into(), json!((ts.elapsed().as_secs_f64() * 1e4).round() / 10.0));
                 o.insert("t".into(), json!((t0.elapsed().as_secs_f64() * 1e4).round() / 10.0));
             }
-            writeln!(io.out, "{reply}").map_err(|e| e.to_string())?;
+            io.line(&reply.to_string());
+            if io.stopped() {
+                break;
+            }
             if method == Some("ui.screenshot") {
                 errln!(
                     io,
@@ -893,20 +916,21 @@ fn commands(io: &mut Io, args: ListArgs) -> Result<(), CliError> {
         list.sort_by(|a, b| a["id"].as_str().unwrap_or("").cmp(b["id"].as_str().unwrap_or("")));
     }
     if args.json {
-        writeln!(io.out, "{}", serde_json::to_string_pretty(&cmds).unwrap_or_default()).map_err(|e| e.to_string())?;
+        io.line(&serde_json::to_string_pretty(&cmds).unwrap_or_default());
         return Ok(());
     }
     for c in cmds.as_array().into_iter().flatten() {
         let sc = c["shortcut"].as_str().map(|s| format!("  [{s}]")).unwrap_or_default();
-        writeln!(
-            io.out,
+        io.line(&format!(
             "{:<28} {}{sc}\n{:<28} params: {}",
             c["id"].as_str().unwrap_or(""),
             c["label"].as_str().unwrap_or(""),
             "",
             c["params"].as_str().unwrap_or("")
-        )
-        .map_err(|e| e.to_string())?;
+        ));
+        if io.stopped() {
+            break;
+        }
     }
     Ok(())
 }
@@ -915,20 +939,21 @@ fn controls(io: &mut Io, args: ListArgs) -> Result<(), CliError> {
     let mut s = Session::new();
     let v = s.execute("develop.controls", &json!({})).map_err(|e| e.to_string())?;
     if args.json {
-        writeln!(io.out, "{}", serde_json::to_string_pretty(&v).unwrap_or_default()).map_err(|e| e.to_string())?;
+        io.line(&serde_json::to_string_pretty(&v).unwrap_or_default());
         return Ok(());
     }
     for c in v.as_array().into_iter().flatten() {
-        writeln!(
-            io.out,
+        io.line(&format!(
             "{:<28} {:<22} {} .. {} (default {})",
             c["id"].as_str().unwrap_or(""),
             c["label"].as_str().unwrap_or(""),
             c["min"],
             c["max"],
             c["default"]
-        )
-        .map_err(|e| e.to_string())?;
+        ));
+        if io.stopped() {
+            break;
+        }
     }
     Ok(())
 }

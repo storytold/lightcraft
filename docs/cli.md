@@ -43,7 +43,9 @@ These are usage errors (exit 2), checked before anything is imported, opened or 
 
 `--connect` takes an optional address: `--connect HOST:PORT` or `--connect PORT` (a port on
 127.0.0.1) are understood, and a word that is neither (a command id such as `ui.inspect`, or a path
-with a `/` or `\`) is not taken for the address.
+with a `/` or `\`) is not taken for the address. An address whose port is not 1 to 65535, or whose
+host is neither a name nor an IP address in brackets, is a usage error (exit 2); the host is not resolved
+before the command starts.
 
 ## `mcp`: which LightCraft it talks to
 

@@ -327,3 +327,70 @@ fn a_library_or_import_that_fails_ends_the_run_with_exit_1() {
     assert_eq!(code, 1, "{err}");
     assert!(out.is_empty(), "{out}");
 }
+
+#[test]
+fn an_option_after_the_first_run_command_is_refused_before_anything_runs() {
+    let (code, out, err) = go(&["run", "--demo", "engine.commands", "--bogus"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("--bogus"), "{err}");
+}
+
+#[test]
+fn a_connect_address_is_checked_before_anything_is_tried() {
+    for args in [
+        &["run", "--connect=65536", "ui.inspect"][..],
+        &["run", "--connect=0", "ui.inspect"],
+        &["run", "--connect=:7980", "ui.inspect"],
+        &["run", "--connect=--typo:1", "ui.inspect"],
+        &["run", "--connect", "--typo:123", "ui.inspect"],
+    ] {
+        let (code, out, err) = go(args);
+        assert_eq!(code, 2, "{args:?}: {err}");
+        assert!(out.is_empty(), "{args:?}: {out}");
+    }
+}
+
+/// A stdout that refuses every write with `kind`.
+struct Refusing(std::io::ErrorKind);
+
+impl std::io::Write for Refusing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(self.0.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stdout_that_refuses_a_result_fails_the_run_and_a_closed_pipe_does_not() {
+    let mut err = Vec::new();
+    for args in [&["commands"][..], &["commands", "--json"], &["controls"], &["--version"]] {
+        let refused =
+            run(std::iter::once("lightcraft-cli").chain(args.iter().copied()), &mut Refusing(std::io::ErrorKind::PermissionDenied), &mut err);
+        assert_eq!(refused, 1, "{args:?}: {}", String::from_utf8_lossy(&err));
+        let closed = run(std::iter::once("lightcraft-cli").chain(args.iter().copied()), &mut Refusing(std::io::ErrorKind::BrokenPipe), &mut err);
+        assert_eq!(closed, 0, "{args:?}: {}", String::from_utf8_lossy(&err));
+    }
+}
+
+#[test]
+fn render_size_zero_is_full_size_and_a_size_past_the_engine_limit_is_a_usage_error() {
+    let dir = work("render-size");
+    let (input, out) = (dir.join("in.png"), dir.join("out.png"));
+    gradient(&input);
+    let (i, o) = (input.to_str().unwrap_or(""), out.to_str().unwrap_or(""));
+    let (code, _, err) = go(&["render", i, "-o", o, "--size", "1000000001"]);
+    assert_eq!(code, 2, "{err}");
+    let (code, _, err) = go(&["render", i, "-o", o, "--size", "0"]);
+    assert_eq!(code, 0, "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_bracket_zero_asks_for_detection_and_is_not_a_usage_error() {
+    let (code, _, err) = go(&["merge", "hdr-panorama", "--bracket", "0", "/no/such/photo.dng"]);
+    assert_ne!(code, 2, "{err}");
+}

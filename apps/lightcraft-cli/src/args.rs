@@ -55,12 +55,33 @@ pub enum Command {
 }
 
 /// `--connect` takes an optional address, written `--connect=ADDR`; a bare port means that port on
-/// the loopback address.
+/// the loopback address. The syntax and the port range are checked here; the host is not resolved.
 fn address(text: &str) -> Result<String, String> {
+    const EXPECTED: &str = "an address, such as 127.0.0.1:7980 or a port";
     if text.is_empty() {
-        return Err("an address, such as 127.0.0.1:7980 or a port".into());
+        return Err(EXPECTED.into());
     }
-    Ok(if text.bytes().all(|b| b.is_ascii_digit()) { format!("127.0.0.1:{text}") } else { text.to_string() })
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(format!("127.0.0.1:{}", port(text)?));
+    }
+    let (host, port_text) = text.rsplit_once(':').ok_or(EXPECTED)?;
+    let host_ok = match host.strip_prefix('[') {
+        // a bracketed IPv6 address
+        Some(inner) => {
+            inner.strip_suffix(']').is_some_and(|v6| !v6.is_empty() && v6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.'))
+        }
+        None => !host.is_empty() && !host.starts_with('-') && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'),
+    };
+    if !host_ok {
+        return Err(format!("`{text}` is not {EXPECTED}"));
+    }
+    port(port_text)?;
+    Ok(text.to_string())
+}
+
+/// A TCP port from 1 to 65535.
+fn port(text: &str) -> Result<u16, String> {
+    text.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| format!("`{text}` is not a port from 1 to 65535"))
 }
 
 #[derive(Debug, Args)]
@@ -169,8 +190,8 @@ pub struct RenderArgs {
     /// Apply a preset (see `commands` and presets.list).
     #[arg(long, value_name = "ID")]
     pub preset: Option<String>,
-    /// Long edge in pixels (default: full size, cropped).
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    /// Long edge in pixels, 0 to 1000000000 (0 is full size, cropped, as is the default).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(0..=1_000_000_000))]
     pub size: Option<u64>,
     /// JPEG, AVIF and JPEG XL quality.
     #[arg(long, value_name = "Q", default_value_t = 92, value_parser = clap::value_parser!(u8).range(1..=100))]
@@ -280,8 +301,8 @@ pub struct MergeArgs {
     /// Do not align the frames first.
     #[arg(long)]
     pub no_align: bool,
-    /// Bracket size (HDR panorama).
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    /// Bracket size (HDR panorama); 0 detects it from the EXIF, as omitting the option does.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(0..))]
     pub bracket: Option<u64>,
     /// Panorama projection.
     #[arg(long, value_enum)]
