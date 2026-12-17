@@ -409,6 +409,10 @@ impl std::fmt::Debug for PlansMemo {
     }
 }
 
+/// Most bytes of shared grids a snapshot may copy into its masks when it is read (see [`resolve_grids`]): far above
+/// what a real library holds, since values that share a grid share the copy.
+const MAX_GRID_EXPANSION: usize = 1 << 30;
+
 /// What [`resolve_grids`] has made of each value with references so far: the value as read (held
 /// here so its address stays its own), what it resolved to and how many dangling references it
 /// held. Holders that shared a value before resolving share the result, whatever else is between
@@ -425,7 +429,11 @@ type ResolvedGrids = std::collections::HashMap<*const DevelopSettings, (Arc<Deve
 /// holders stays shared: [`Arc::make_mut`] would copy it for each. A value with references is
 /// resolved once (`done`): every holder that held it takes the same result, which is handed to
 /// [`shared::settings`], so holders that are equal once resolved share one value too.
-fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[String], dangling: usize, done: &mut ResolvedGrids) -> usize {
+///
+/// Each resolved value copies its grids' bytes, so `budget` bounds the bytes copied in all: a mask that would pass it
+/// is left empty and counted with the dangling ones. A snapshot of a few MB of references could otherwise expand to
+/// tens of GB (#5998).
+fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[String], dangling: usize, done: &mut ResolvedGrids, budget: &mut usize) -> usize {
     let mut referenced = false;
     settings.visit_seg_masks(&mut |m| referenced |= m.grid.is_some());
     if !referenced {
@@ -440,7 +448,11 @@ fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[String], dangling
     Arc::make_mut(settings).visit_seg_masks_mut(&mut |m| {
         if let Some(i) = m.grid.take() {
             match (m.data.is_empty(), grids.get(i as usize)) {
-                (true, Some(data)) => m.data = data.clone(),
+                (true, Some(data)) if data.len() <= *budget => {
+                    *budget -= data.len();
+                    m.data = data.clone();
+                }
+                (true, Some(_)) => dangled += 1,
                 (true, None) => dangled += 1,
                 (false, _) => {}
             }
@@ -1467,14 +1479,15 @@ impl Catalog {
         let grids = std::mem::take(&mut self.grids);
         let mut dangling = 0usize;
         let mut done = ResolvedGrids::new();
+        let mut budget = MAX_GRID_EXPANSION;
         for p in self.photos.values_mut() {
             let photo = Arc::make_mut(p);
             for settings in photo.settings_holders_mut() {
-                dangling = resolve_grids(settings, &grids, dangling, &mut done);
+                dangling = resolve_grids(settings, &grids, dangling, &mut done, &mut budget);
             }
         }
         if dangling > 0 {
-            changed.push(format!("{dangling} segmentation grid reference(s) pointed past the shared table: cleared"));
+            changed.push(format!("{dangling} segmentation grid reference(s) pointed past the shared table (or over the expansion limit): cleared"));
         }
         for (id, p) in self.photos.iter_mut() {
             if p.id != *id {
