@@ -150,33 +150,16 @@ fn a_preset_saved_from_the_previous_export_drops_its_unfit_depth() {
 #[test]
 fn stored_export_settings_omit_invalid_copyright_url_with_warning() {
     use crate::export::ExportPreset;
-    use std::sync::Mutex;
 
-    struct WarnCapture;
-    static CAPTURED: Mutex<Option<Vec<String>>> = Mutex::new(None);
-    impl log::Log for WarnCapture {
-        fn enabled(&self, m: &log::Metadata<'_>) -> bool {
-            m.level() <= log::Level::Warn
-        }
-        fn log(&self, r: &log::Record<'_>) {
-            if r.level() == log::Level::Warn
-                && let Ok(mut guard) = CAPTURED.lock()
-                && let Some(buf) = guard.as_mut()
-            {
-                buf.push(r.args().to_string());
-            }
-        }
-        fn flush(&self) {}
-    }
-    static LOGGER: WarnCapture = WarnCapture;
-    let _ = log::set_logger(&LOGGER);
-    log::set_max_level(log::LevelFilter::Warn);
-
-    let capture_warns = |f: &mut dyn FnMut()| -> Vec<String> {
-        *CAPTURED.lock().unwrap() = Some(Vec::new());
-        f();
-        CAPTURED.lock().unwrap().take().unwrap_or_default()
-    };
+    // The warning text comes from `stored_url_warning`, which `known_keys` logs: checked here directly,
+    // since a test can't own the process-wide logger when other tests share the binary.
+    let warns = |url: serde_json::Value| ExportOptions::stored_url_warning(&url).unwrap_or_default();
+    assert!(warns(json!("javascript:alert(1)")).contains("rights.copyrightUrl"));
+    assert!(warns(json!("ftp://example.com/license")).contains("rights.copyrightUrl"));
+    assert!(warns(json!(123)).contains("non-string rights.copyrightUrl"));
+    assert_eq!(ExportOptions::stored_url_warning(&json!("https://example.com/license")), None);
+    assert_eq!(ExportOptions::stored_url_warning(&json!("")), None);
+    assert_eq!(ExportOptions::stored_url_warning(&serde_json::Value::Null), None);
 
     let mut s = Session::with_demo();
     let id = s.active().unwrap();
@@ -197,14 +180,7 @@ fn stored_export_settings_omit_invalid_copyright_url_with_warning() {
 
     // Stored preset with javascript:alert(1) turns the override into "" (omit), keeps other rights, warns,
     // and writes no WebStatement despite the photo's valid catalog URL.
-    let mut expanded = serde_json::Value::Null;
-    let warnings = capture_warns(&mut || {
-        expanded = s.export_params(&json!({"preset": "Legacy"})).unwrap();
-    });
-    assert!(
-        warnings.iter().any(|w| w.contains("rights.copyrightUrl")),
-        "expected a warning about invalid stored rights.copyrightUrl, got {warnings:?}"
-    );
+    let expanded = s.export_params(&json!({"preset": "Legacy"})).unwrap();
     assert_eq!(expanded["rights"]["copyrightUrl"], json!(""));
     let opts = ExportOptions::from_params(&expanded).unwrap();
     let rights = opts.rights.as_ref().expect("other rights fields must be kept");
@@ -224,11 +200,7 @@ fn stored_export_settings_omit_invalid_copyright_url_with_warning() {
         "longEdge": 64,
         "rights": {"copyright": "© Prev", "copyrightUrl": "ftp://example.com/license"}
     });
-    let mut cleaned = serde_json::Value::Null;
-    let prev_warnings = capture_warns(&mut || {
-        cleaned = ExportOptions::known_keys_only(&prev);
-    });
-    assert!(prev_warnings.iter().any(|w| w.contains("rights.copyrightUrl")), "expected a warning for Export with Previous, got {prev_warnings:?}");
+    let cleaned = ExportOptions::known_keys_only(&prev);
     assert_eq!(cleaned["rights"]["copyrightUrl"], json!(""));
     let prev_opts = ExportOptions::from_params(&cleaned).unwrap();
     assert_eq!(prev_opts.rights.as_ref().and_then(|r| r.copyright.as_deref()), Some("© Prev"));
@@ -262,11 +234,7 @@ fn stored_export_settings_omit_invalid_copyright_url_with_warning() {
     // A valid https:// URL in a stored preset is kept without warning.
     s.export_presets
         .push(ExportPreset { name: "ValidUrl".into(), params: json!({"format": "jpeg", "rights": {"copyrightUrl": "https://example.com/license"}}) });
-    let mut valid_expanded = serde_json::Value::Null;
-    let valid_warnings = capture_warns(&mut || {
-        valid_expanded = s.export_params(&json!({"preset": "ValidUrl"})).unwrap();
-    });
-    assert!(!valid_warnings.iter().any(|w| w.contains("rights.copyrightUrl")), "unexpected warning: {valid_warnings:?}");
+    let valid_expanded = s.export_params(&json!({"preset": "ValidUrl"})).unwrap();
     assert_eq!(
         ExportOptions::from_params(&valid_expanded).unwrap().rights.as_ref().and_then(|r| r.copyright_url.as_deref()),
         Some("https://example.com/license")

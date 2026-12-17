@@ -169,6 +169,17 @@ impl ExportOptions {
         p
     }
 
+    /// The warning [`ExportOptions::known_keys`] logs for a stored `rights.copyrightUrl` it drops: a
+    /// string that fails validation, or a value that isn't a string. `None` for a valid URL or `null`.
+    pub(crate) fn stored_url_warning(url: &serde_json::Value) -> Option<String> {
+        match url.as_str().map(crate::cmd::metadata::validate_url) {
+            Some(Ok(_)) => None,
+            Some(Err(why)) => Some(format!("export settings: ignoring invalid rights.copyrightUrl ({why})")),
+            None if url.is_null() => None,
+            None => Some("export settings: ignoring non-string rights.copyrightUrl".into()),
+        }
+    }
+
     /// [`ExportOptions::known_keys_only`] keeping `bitDepth`, for a preset whose format may only be
     /// known once the call's own params (`path`) are merged in.
     pub(crate) fn known_keys(p: &serde_json::Value) -> serde_json::Value {
@@ -184,20 +195,14 @@ impl ExportOptions {
                 // Stored presets and `lastExport` from before #5198 may hold a non-http(s) URL;
                 // turn an invalid string override into the explicit empty override ("") so the
                 // export still omits the catalog's URL instead of falling back to it.
-                if let Some(url) = r.get("copyrightUrl")
-                    && !url.is_null()
+                if let Some((warning, is_string)) = r.get("copyrightUrl").and_then(|url| Self::stored_url_warning(url).map(|w| (w, url.is_string())))
                 {
-                    match url.as_str().map(crate::cmd::metadata::validate_url) {
-                        Some(Ok(_)) => {}
-                        Some(Err(why)) => {
-                            log::warn!("export settings: ignoring invalid rights.copyrightUrl ({why})");
-                            r.insert("copyrightUrl".into(), serde_json::Value::String(String::new()));
-                        }
-                        None => {
-                            log::warn!("export settings: ignoring non-string rights.copyrightUrl");
-                            r.remove("copyrightUrl");
-                            drop_empty_rights = r.is_empty();
-                        }
+                    log::warn!("{warning}");
+                    if is_string {
+                        r.insert("copyrightUrl".into(), serde_json::Value::String(String::new()));
+                    } else {
+                        r.remove("copyrightUrl");
+                        drop_empty_rights = r.is_empty();
                     }
                 }
             }
