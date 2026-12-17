@@ -960,6 +960,32 @@ fn a_rating_save_keeps_a_foreign_look_reference() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// The other app's sidecar (no develop settings of ours) names a profile (`crs:Look`) this library hasn't imported. The
+/// photo is imported and switched to another profile before its sidecar is first saved: the save removes the
+/// reference, which names a profile the photo no longer uses (the other app would keep showing it). Before, a
+/// reference beside the other app's settings was kept whatever the photo's profile, as long as the old packet had no
+/// settings of ours.
+#[test]
+fn a_profile_change_before_the_first_save_removes_a_foreign_look_reference() {
+    let src = temp_dir("foreignlook-first");
+    let lib = temp_dir("foreignlook-first-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let theirs = preset_naming_mb1("FEEDFACE").replace(r#"crs:Name="mb1 profile""#, r#"crs:Name="Their Profile""#);
+    std::fs::write(src.join("photo.xmp"), &theirs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    let before = s.develop_of(photo).unwrap().profile.clone();
+    let other = if before.id == "lc.vivid" { "lc.color" } else { "lc.vivid" };
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": other, "amount": 100})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    assert_eq!(sidecar_look_on_disk(&s, photo), None, "the photo no longer uses the profile the reference names");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A sidecar's develop settings name an imported profile by this library's id, which another library may give
 /// another profile (ids come from group and name). Read in library B, the sidecar's `crs:Look` finds the profile
 /// again by its UUID, like a preset's reference, and wins over the id: the photo gets B's copy of the same profile,
