@@ -115,6 +115,12 @@ impl LightcraftApp {
         self.flush_window_fullscreen(ctx);
     }
 
+    /// Effective native window full-screen state, accounting for any queued or in-flight request
+    /// that the host viewport has not yet reported back.
+    pub(crate) fn effective_window_fullscreen(&self) -> bool {
+        self.ui.window_fullscreen.or_else(|| self.window_fullscreen_transition.map(|t| t.target)).unwrap_or(self.window_is_fullscreen)
+    }
+
     /// Whether a native window full-screen transition is currently in flight (used by the Windows
     /// host to suppress DWM restore/maximize animations while the window changes state).
     pub fn window_fullscreen_transitioning(&self) -> bool {
@@ -123,28 +129,23 @@ impl LightcraftApp {
 
     /// Whether `draw_window` and the loupe should present the full-screen preview layout on this
     /// frame. While a queued `ViewportCommand::Fullscreen` has not yet landed on the host window,
-    /// this holds the previous layout so the UI never flashes once at the old window size and
-    /// jumps a second time when the OS resize arrives.
+    /// this holds `hold_preview` (the layout drawn on the previous frame) so preview entry/exit
+    /// never flashes at the wrong window size and native-only toggles keep their current layout.
     pub(crate) fn presenting_fullscreen(&self) -> bool {
-        if let Some((target, _, _, _)) = self.window_fullscreen_transition
-            && self.ui.fullscreen == target
-        {
-            return !target;
-        }
-        self.ui.fullscreen
+        self.window_fullscreen_transition.map_or(self.ui.fullscreen, |t| t.hold_preview)
     }
 
     /// Clear `window_fullscreen_transition` once the host viewport reports the target state and
     /// (on a real desktop host) the window resize has landed, or once the bounded fallback
     /// deadline expires (e.g. under a tiling WM that ignores fullscreen or keeps the same size).
     pub(super) fn sync_window_fullscreen_transition(&mut self, ctx: &egui::Context) {
-        let Some((target, expect_maximized, start_size, deadline)) = self.window_fullscreen_transition else {
+        let Some(transition) = self.window_fullscreen_transition else {
             return;
         };
         let (host_fs, host_max, size) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized, i.content_rect().size()));
-        let size_ready = self.headless_host || (size - start_size).length_sq() > 1.0;
-        let landed = host_fs == Some(target) && (!expect_maximized || host_max == Some(true)) && size_ready;
-        if landed || self.tick_now() >= deadline {
+        let size_ready = self.headless_host || (size - transition.start_size).length_sq() > 1.0;
+        let landed = host_fs == Some(transition.target) && (!transition.expect_maximized || host_max == Some(true)) && size_ready;
+        if landed || self.tick_now() >= transition.deadline {
             self.window_fullscreen_transition = None;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
@@ -181,7 +182,13 @@ impl LightcraftApp {
         }
         self.window_is_fullscreen = on;
         if host_fs == Some(!on) {
-            self.window_fullscreen_transition = Some((on, restored_maximized, start_size, self.tick_now() + 0.15));
+            self.window_fullscreen_transition = Some(crate::WindowFullscreenTransition {
+                target: on,
+                expect_maximized: restored_maximized,
+                hold_preview: self.last_presented_fullscreen,
+                start_size,
+                deadline: self.tick_now() + 0.15,
+            });
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
         } else {
             self.window_fullscreen_transition = None;

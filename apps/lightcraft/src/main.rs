@@ -140,6 +140,19 @@ struct HostWindow {
     dwm_transitions_hold_frames: u8,
 }
 
+impl HostWindow {
+    fn new(ctx: egui::Context, textures: Option<WindowTextures>) -> Self {
+        Self {
+            ctx,
+            textures,
+            #[cfg(windows)]
+            dwm_transitions_disabled: false,
+            #[cfg(windows)]
+            dwm_transitions_hold_frames: 0,
+        }
+    }
+}
+
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
 /// the window ever showed its owner the interruption notice.
 struct NightlyExit {
@@ -315,8 +328,7 @@ impl eframe::App for App {
                 ui.ctx().request_repaint();
             }
             let want = window.dwm_transitions_hold_frames > 0;
-            if want != window.dwm_transitions_disabled {
-                set_windows_dwm_transitions_disabled(frame, want);
+            if want != window.dwm_transitions_disabled && set_windows_dwm_transitions_disabled(frame, want) {
                 window.dwm_transitions_disabled = want;
             }
         }
@@ -373,18 +385,20 @@ fn stop_background_work_at_exit(app: &mut LightcraftApp, render_wait: std::time:
 /// leaving borderless full screen, so a maximized window's `SW_RESTORE`/`SW_MAXIMIZE` sequence
 /// does not visibly shrink and bounce.
 #[cfg(windows)]
-fn set_windows_dwm_transitions_disabled(frame: &eframe::Frame, disabled: bool) {
+fn set_windows_dwm_transitions_disabled(frame: &eframe::Frame, disabled: bool) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(window_handle) = frame.window_handle() else { return };
-    let RawWindowHandle::Win32(handle) = window_handle.as_raw() else { return };
+    let Ok(window_handle) = frame.window_handle() else { return false };
+    let RawWindowHandle::Win32(handle) = window_handle.as_raw() else { return false };
     let target = handle.hwnd.get();
+    let mut applied = false;
     let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
         if hwnd.ptr() as isize == target {
-            let _ = hwnd.DwmSetWindowAttribute(winsafe::DwmAttr::TransitionsForceDisabled(disabled));
+            applied = hwnd.DwmSetWindowAttribute(winsafe::DwmAttr::TransitionsForceDisabled(disabled)).is_ok();
             return false;
         }
         true
     });
+    applied
 }
 
 /// Import files passed on the command line once the library is open. Preserve an explicit Detail
@@ -873,14 +887,7 @@ fn main() -> eframe::Result {
                 Ok(Box::new(App(
                     app,
                     writer,
-                    Some(HostWindow {
-                        ctx: cc.egui_ctx.clone(),
-                        textures: window_textures,
-                        #[cfg(windows)]
-                        dwm_transitions_disabled: false,
-                        #[cfg(windows)]
-                        dwm_transitions_hold_frames: 0,
-                    }),
+                    Some(HostWindow::new(cc.egui_ctx.clone(), window_textures)),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
                     menu,
@@ -995,7 +1002,7 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
         let ctx = egui::Context::default();
         let inner = LightcraftApp::new(Session::new(), Services::default());
         inner.install_framework(&ctx);
-        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow::new(ctx.clone(), None)), NightlyExit::none());
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.0.logic(ui.ctx());

@@ -104,6 +104,28 @@ fn full_screen_preview_preserves_preexisting_window_fullscreen() {
     assert!(!h.app.ui.fullscreen, "Escape exits full-screen preview");
     assert!(h.app.window_is_fullscreen && h.window_fullscreen, "Escape also preserves pre-existing native fullscreen");
     assert!(h.window_commands.is_empty());
+
+    // Exiting native fullscreen from workspace must not flash photo-only preview on the request frame.
+    let _ = h.app.run("view.enterFullScreen", json!({"on": false}));
+    h.step();
+    assert!(h.app.window_fullscreen_transitioning());
+    assert!(!h.app.presenting_fullscreen(), "native-only exit from workspace keeps workspace layout");
+    h.step();
+    assert!(!h.app.window_fullscreen_transitioning() && !h.app.presenting_fullscreen());
+
+    // Entering preview while a manual enterFullScreen(true) is still in flight preserves fullscreen on exit.
+    let _ = h.app.run("view.enterFullScreen", json!({"on": true}));
+    h.step();
+    assert!(h.app.window_fullscreen_transitioning());
+    h.app.window_is_fullscreen = false; // simulate stale host report before OS acknowledges
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    assert!(h.app.ui.fullscreen && h.app.window_is_fullscreen && h.window_fullscreen);
+    h.window_commands.clear();
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen);
+    assert!(h.app.window_is_fullscreen && h.window_fullscreen, "in-flight manual fullscreen stays active after preview exit");
+    assert!(h.window_commands.is_empty());
 }
 
 #[test]
