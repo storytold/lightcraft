@@ -193,13 +193,24 @@ fn select_for_preview(app: &mut LightcraftApp, params: Value) -> Result<(), Stri
     Ok(())
 }
 
-pub(crate) fn begin_preview(app: &mut LightcraftApp, view: ViewMode) -> Result<PreviewSelection, String> {
-    if !matches!(view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::Detail) || app.session.selection.ids.len() < 2 {
-        return Ok(PreviewSelection::default());
+/// An earlier attempt may already have queued the edit or auto-version.
+/// A selection command with no new edits can succeed even if that write
+/// still fails. Retry it before changing the target or leaving preview.
+fn finish_preview_edit(app: &mut LightcraftApp) -> Result<(), String> {
+    if app.session.unsaved().is_some() {
+        app.session.persist().map_err(|e| e.to_string())?;
     }
     if app.session.interaction.is_some() {
         app.run("develop.endInteraction", json!({}))?;
     }
+    Ok(())
+}
+
+pub(crate) fn begin_preview(app: &mut LightcraftApp, view: ViewMode) -> Result<PreviewSelection, String> {
+    if !matches!(view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::Detail) || app.session.selection.ids.len() < 2 {
+        return Ok(PreviewSelection::default());
+    }
+    finish_preview_edit(app)?;
     let order = app.session.selection.ids.clone();
     let Some(&first) = order.first() else { return Ok(PreviewSelection::default()) };
     let members: std::collections::HashSet<_> = order.iter().copied().collect();
@@ -213,8 +224,8 @@ pub(crate) fn begin_preview(app: &mut LightcraftApp, view: ViewMode) -> Result<P
 pub(crate) fn finish_preview(app: &mut LightcraftApp) -> Result<(), String> {
     // Saving an interaction can fail after a command's in-memory changes.
     // Finish it separately, before the one-photo selection can be replaced.
-    if app.ui.previewing_selection() && app.session.interaction.is_some() {
-        app.run("develop.endInteraction", json!({}))?;
+    if app.ui.previewing_selection() {
+        finish_preview_edit(app)?;
     }
     let preview = &app.ui.preview_selection;
     if !preview.order.is_empty() && preview.library == app.session.library_generation() {

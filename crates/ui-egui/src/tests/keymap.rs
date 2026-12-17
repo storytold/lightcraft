@@ -717,6 +717,58 @@ fn opening_preview_keeps_the_shortlist_if_an_edit_cannot_be_saved() {
 }
 
 #[test]
+fn a_failed_preview_exit_does_not_open_an_editing_tool_behind_the_photo() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("photo.rate", json!({"ids":[ids[1]],"rating":4})).unwrap();
+    h.app.run("photo.rate", json!({"ids":[ids[0]],"rating":1})).unwrap();
+    h.app.run("library.select", json!({"ids":&ids[..2]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+    h.app.session.filter.rating = 3;
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let tab = h.app.ui.mixer_tab.clone();
+    let panel = h.app.ui.right;
+    let before = h.app.session.develop_of(ids[0]);
+    for (command, args) in [("view.colorMixer", json!({"tab":"point"})), ("photo.convertNegative", json!({})), ("view.back", json!({}))] {
+        assert!(h.app.run(command, args).is_err(), "{command} accepted a failed handoff");
+        assert!(h.app.ui.previewing_selection());
+        assert_eq!(h.app.session.selected(), vec![ids[0]]);
+        assert_eq!(h.app.session.develop_of(ids[0]), before);
+        assert_eq!(h.app.ui.mixer_tab, tab);
+        assert_eq!(h.app.ui.right, panel);
+    }
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    h.app.run("view.colorMixer", json!({})).unwrap();
+    assert!(!h.app.ui.fullscreen);
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+}
+
+#[test]
+fn a_negative_selector_cannot_follow_a_preview_to_another_eligible_photo() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
+    let ids = h.app.session.visible_cloned();
+    for &id in &ids[..2] {
+        h.app.run("library.select", json!({"ids":[id]})).unwrap();
+        h.app.run("develop.negative", json!({"advanced":true,"measure":false})).unwrap();
+        assert!(crate::panels::negative::selectors_available(&h.app));
+    }
+    h.app.run("photo.rate", json!({"ids":[ids[1]],"rating":4})).unwrap();
+    h.app.run("photo.rate", json!({"ids":[ids[0]],"rating":1})).unwrap();
+    h.app.run("library.select", json!({"ids":&ids[..2],"active":ids[0]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.app.run("library.filter", json!({"rating":3})).unwrap();
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    assert!(h.app.run("tool.negBase", json!({})).is_err());
+    assert!(h.app.ui.tool.is_empty());
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    h.app.run("tool.negBase", json!({})).unwrap();
+    assert_eq!(h.app.ui.tool, "negBase");
+}
+
+#[test]
 fn closing_preview_can_retry_if_leaving_the_active_photo_cannot_save_a_version() {
     let store = super::unsaved::Flaky::default();
     let mut h = preview_with_store(&store);
@@ -730,6 +782,11 @@ fn closing_preview_can_retry_if_leaving_the_active_photo_cannot_save_a_version()
     // The filter changed while the edited frame was still on screen.
     h.app.session.filter.rating = 3;
     store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(crate::panels::compare::finish_preview(&mut h.app).is_err());
+    assert!(h.app.ui.previewing_selection());
+    assert_eq!(h.app.session.selected(), vec![ids[0]]);
+    // The automatic version was queued on the first attempt. A second
+    // selection may have nothing new to write while that version is pending.
     assert!(crate::panels::compare::finish_preview(&mut h.app).is_err());
     assert!(h.app.ui.previewing_selection());
     assert_eq!(h.app.session.selected(), vec![ids[0]]);
