@@ -75,6 +75,7 @@
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
+//! | 20 | capture-time manual edit | `Photo.captured_manual`, `Op::SetCaptured.manual` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -132,7 +133,7 @@ const DENOISER_FORMAT_VERSION: u32 = 15;
 const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -687,6 +688,11 @@ impl Journal {
                 report.repaired = catalog.repair();
                 for r in &report.repaired {
                     log::warn!("{SNAPSHOT}: {r}");
+                }
+                // Catalogs created before format v20 didn't track whether capture times were file-derived
+                // or manual user edits. Mark snapshot capture times as manual so reloads preserve them.
+                if version < 20 {
+                    catalog.mark_captured_manual_for_upgrade();
                 }
                 (catalog, s.seq, Some(version))
             }

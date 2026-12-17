@@ -197,7 +197,7 @@ fn export_subfolder_tokens_are_expanded_per_photo() {
     let mut s = Session::with_demo();
     let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
     for (&id, captured) in ids.iter().zip(["2025-12-31T12:00:00", "2026-01-01T12:00:00"]) {
-        s.catalog.apply(Op::SetCaptured { id, captured: Some(captured.into()) }).unwrap();
+        s.catalog.apply(Op::SetCaptured { id, captured: Some(captured.into()), manual: false }).unwrap();
     }
     let o = ExportOptions::from_params(&json!({
         "format": "png", "width": 32, "naming": "photo", "startNumber": 7,

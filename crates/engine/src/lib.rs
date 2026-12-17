@@ -1181,7 +1181,9 @@ impl Session {
                         }
                     }
                 }
-                Op::SetCaptured { id, captured } if invalidate_reads && self.catalog.photo(*id).is_some_and(|p| p.captured != *captured) => {
+                Op::SetCaptured { id, captured, manual }
+                    if invalidate_reads && self.catalog.photo(*id).is_some_and(|p| p.captured != *captured || p.captured_manual != *manual) =>
+                {
                     reads_only.push(*id);
                 }
                 Op::Batch { ops } => pending.extend(ops),

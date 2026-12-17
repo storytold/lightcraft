@@ -122,7 +122,7 @@ fn the_selected_photos_are_marked_on_the_track_and_auto_tag_tags_them_in_one_ste
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
     // two photos in the Walk's time (camera clock UTC), one between the tracks
     for (id, t) in ids.iter().zip(["2026-05-01T10:00:30", "2026-05-01T12:00:30", "2026-05-01T13:00:00"]) {
-        h.app.session.commit("t", Op::SetCaptured { id: PhotoId(*id), captured: Some(t.into()) }).unwrap();
+        h.app.session.commit("t", Op::SetCaptured { id: PhotoId(*id), captured: Some(t.into()), manual: false }).unwrap();
     }
     h.app.run("photo.removeGps", json!({"ids": ids})).unwrap();
     h.app.run("map.trackLog", json!({"gpx": TWO_TRACKS, "offset": "+00:00"})).unwrap();
