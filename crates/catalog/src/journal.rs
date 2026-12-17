@@ -51,7 +51,7 @@
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
-//! source facts before v18, measured lens shading before v20.)
+//! source facts before v18, measured lens shading before v20, DNG origins before v21.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -76,6 +76,7 @@
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
 //! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
+//! | 21 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -134,9 +135,10 @@ const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
 /// refuses the whole library on one.
 const ATTENUATION_FORMAT_VERSION: u32 = 20;
+const DNG_ORIGIN_FORMAT_VERSION: u32 = 21;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -851,7 +853,7 @@ impl Journal {
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again). Only ops older readers cannot replay (source facts before v18, lens shading
-            // before v20) must wait for an upgrade ([`Journal::needs_snapshot_for`]): refusing every append would
+            // before v20, DNG origins before v21) must wait for an upgrade ([`Journal::needs_snapshot_for`]): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
@@ -1048,16 +1050,19 @@ impl Journal {
     }
 
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
-    /// must upgrade it first: source facts before v18, measured lens shading before v20. Always
+    /// must upgrade it first: source facts before v18, measured lens shading before v20, DNG origins before v21. Always
     /// false when the library is in this build's format. Other format changes need not block
     /// writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
         let shading = behind < ATTENUATION_FORMAT_VERSION;
+        let origin = behind < DNG_ORIGIN_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
+                Op::SetDngOrigin { .. } if origin => return true,
+                Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
                 Op::AddPhoto { photo } if facts && photo.source_relative_wb.is_some() => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
@@ -1075,7 +1080,7 @@ impl Journal {
             return Ok(());
         }
         if self.needs_snapshot_for(ops) {
-            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts or lens shading")));
+            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts, lens shading or DNG origins")));
         }
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
