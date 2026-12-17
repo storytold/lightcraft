@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### The loupe says who is in the photo
+- The loupe's toolbar lists the people in the photo from left to right, then how many faces have no name, without
+  turning on the face boxes. The line shortens when there is little room, with all of it in its tooltip. A click on it
+  shows or hides the face boxes. The Face boxes button moved beside it, from the right end of the toolbar to the left.
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no

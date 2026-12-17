@@ -1,8 +1,10 @@
 # Faces
 
 LightCraft reads the face names other apps (Lightroom, digiKam…) write into your photos, shows them in the loupe
-(boxes you can switch off, resize and remove) and groups photos by person in the People view. This page is about the
-*models* that find and recognise faces by themselves.
+(boxes you can switch off, resize and remove) and groups photos by person in the People view. The loupe toolbar says who
+is in the photo, beside the face-boxes button: the names left to right, each once, then how many faces are not named. A
+click on that text shows or hides the boxes. This page is about the *models* that find and recognise faces by
+themselves.
 
 ## Nothing is bundled; every model is an opt-in download
 
