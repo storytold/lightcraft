@@ -454,7 +454,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     _ => {}
                 }
                 // the import review, the rule editor and the one-line prompts stay open on an error, as with their buttons
-                if (r.is_err()
+                if ((r.is_err()
                     && matches!(
                         d,
                         crate::state::Dialog::Import { .. }
@@ -467,7 +467,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                             | crate::state::Dialog::PasteSettings { .. }
                     ))
                     || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
-                    || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d))
+                    || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d)))
+                    // a refused paste that opened the model download offer leaves that offer in place
+                    && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
                 {
                     app.ui.dialog = Some(d);
                 }

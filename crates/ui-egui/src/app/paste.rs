@@ -1,9 +1,20 @@
 //! Shared feedback for every paste entry point, including commands invoked without a UI context.
 
-use super::{CommandError, LightcraftApp, TOAST_SECONDS, Value, i18n};
+use super::{AiModel, CommandError, ErrorKind, LightcraftApp, TOAST_SECONDS, Value, i18n, state};
 
 impl LightcraftApp {
     pub(super) fn paste_feedback(&mut self, result: &Result<Value, CommandError>) {
+        // A missing SAM 3 model is answered with the download offer, as for every other AI mask entry
+        // point. It takes the place of Paste Selected Settings, which has nothing to retry before the
+        // model is installed; the toast still says why the paste was refused.
+        if let Err(e) = result
+            && lightcraft_engine::segment::Segmenter::AVAILABLE
+            && e.kind == ErrorKind::ModelMissing(AiModel::Sam3)
+            && matches!(self.ui.dialog, None | Some(state::Dialog::PasteSettings { .. }))
+        {
+            self.ui.dialog = None;
+            self.offer_sam_download(None);
+        }
         let (text, seconds) = match result {
             Err(e) => (e.message.clone(), 6.0),
             // Queuing is not completion: background progress belongs only in Activity.
@@ -67,6 +78,24 @@ mod tests {
         let mut app = app();
         app.paste_feedback(&Ok(json!({"changed": 2})));
         assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Settings pasted"));
+    }
+
+    #[test]
+    fn a_missing_model_refusal_offers_the_download() {
+        for open_paste_dialog in [false, true] {
+            let mut app = app();
+            if open_paste_dialog {
+                app.ui.dialog = Some(state::Dialog::PasteSettings { groups: vec!["masks".into()] });
+            }
+            let missing = CommandError { message: "The SAM 3 model is not installed".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
+            app.paste_feedback(&Err(missing));
+            assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("The SAM 3 model is not installed"));
+            if lightcraft_engine::segment::Segmenter::AVAILABLE {
+                assert_eq!(app.ui.dialog, Some(state::Dialog::SamModel { then: None, error: None }));
+            } else {
+                assert_eq!(app.ui.dialog.is_some(), open_paste_dialog, "no offer without AI masks in this build");
+            }
+        }
     }
 
     #[test]

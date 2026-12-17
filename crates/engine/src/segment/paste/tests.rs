@@ -538,6 +538,22 @@ fn a_library_switch_discards_queued_results_even_when_photo_ids_are_reused() {
     assert_eq!(s.develop_of(target).unwrap(), before);
     assert!(!s.segmenter.busy());
     assert!(s.activity.list().is_empty());
+
+    // Pastes of a closed library, in flight or queued, neither delay nor count against a new paste.
+    let model = DamagedModel::new();
+    let second = s.catalog.photos().find(|p| p.id != target).unwrap().id;
+    s.segmenter.background = true;
+    s.segmenter.dir = Some(model.0.clone());
+    s.segmenter.paste = Some(completed_paste(&s, &[target]));
+    for _ in 0..MAX_PASTES - 1 {
+        s.segmenter.paste_queue.push_back(completed_paste(&s, &[target]));
+    }
+    s.library_identity = Arc::new(());
+    let result = s.execute("develop.paste", &json!({"ids": [second.0]})).unwrap();
+    assert_eq!(result["pending"], true);
+    assert_eq!(result["queued"], false, "the closed library's pastes are not ahead of it");
+    assert!(s.segmenter.paste_queue.is_empty());
+    assert_eq!(s.activity.list().len(), 1, "only the new paste has an Activity row");
 }
 
 #[cfg(feature = "sam")]

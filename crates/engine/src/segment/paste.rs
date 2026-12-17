@@ -92,7 +92,9 @@ impl Session {
     }
 
     #[cfg(feature = "sam")]
-    fn check_paste_queue(&self, ids: &[PhotoId], copied_ai: usize) -> Result<()> {
+    fn check_paste_queue(&mut self, ids: &[PhotoId], copied_ai: usize) -> Result<()> {
+        // Pastes of a closed library will only be thrown away: they must not count against the limits.
+        self.drop_stale_pastes();
         let pending = || self.segmenter.paste.iter().chain(&self.segmenter.paste_queue);
         if pending().count() >= MAX_PASTES {
             return Err(crate::EngineError::Other("At most 64 AI mask pastes can be pending. Wait or cancel a paste in Activity first.".into()));
@@ -415,7 +417,23 @@ mod tests;
 
 #[cfg(feature = "sam")]
 impl Session {
+    /// Drop the pastes captured in another library than the open one (a library switch or close only
+    /// replaces `library_identity`). Their destinations are gone, so they can never apply. Dropping
+    /// a paste ends its Activity row and its queue slot. How many were dropped.
+    pub(super) fn drop_stale_pastes(&mut self) -> usize {
+        let identity = &self.library_identity;
+        let before = self.segmenter.paste_queue.len() + usize::from(self.segmenter.paste.is_some());
+        if self.segmenter.paste.as_ref().is_some_and(|p| !Arc::ptr_eq(&p.library, identity)) {
+            self.segmenter.paste = None;
+        }
+        self.segmenter.paste_queue.retain(|p| Arc::ptr_eq(&p.library, identity));
+        before - self.segmenter.paste_queue.len() - usize::from(self.segmenter.paste.is_some())
+    }
+
     pub(super) fn poll_mask_paste(&mut self, polled: &mut Polled) {
+        if self.drop_stale_pastes() > 0 {
+            polled.messages.push("Dropped AI mask pastes from a closed library; no settings were changed.".into());
+        }
         let mut cancelled = false;
         self.segmenter.paste_queue.retain(|pending| {
             if pending.task.is_cancelled() {
