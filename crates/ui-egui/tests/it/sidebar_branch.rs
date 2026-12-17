@@ -425,13 +425,22 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     let base_s = base.to_string_lossy().to_string();
     let outside = base.with_extension("outside").to_string_lossy().to_string();
 
-    // two folders in each year, so both years start closed and Down from 2025 lands on 2026
-    let mut h = start(library(&[
+    // two folders in each year, so both years start closed and Down from 2025 lands on 2026;
+    // omit built-in Local places so a temp dir inside Home (e.g. on Windows) cannot match Home
+    let session = library(&[
         ("/2025/01/one.jpg", &[], "2025-01-05T10:00:00"),
         ("/2025/02/two.jpg", &[], "2025-02-05T10:00:00"),
         ("/2026/01/three.jpg", &[], "2026-01-05T10:00:00"),
         ("/2026/02/four.jpg", &[], "2026-02-05T10:00:00"),
-    ]));
+    ]);
+    let mut h = Headless::new(
+        LightcraftApp::new(session, Services { png: None, local_places: Some(Vec::new()), ..Default::default() }),
+        [1400.0, 1400.0],
+        1.0,
+    );
+    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(Duration::from_secs(120));
     h.app.run("local.addRoot", json!({"path": base_s})).unwrap();
     frames(&mut h);
 
