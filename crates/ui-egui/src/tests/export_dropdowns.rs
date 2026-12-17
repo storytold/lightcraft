@@ -214,6 +214,14 @@ fn an_export_of_originals_keeps_the_choice_for_rendered_files() {
     choose(&mut h, "dropdown", "exportFormat", "original");
     assert_eq!(opts(&h).metadata, M::None, "chosen before the JPEG went out");
     h.app.ui.dialog = None;
+
+    // an export whose format only its path names: the choice belongs to that format
+    run(&mut h, "app.export", json!({"path": "/lc-metadata-choice/Scan.tif", "metadata": "allExceptCamera", "background": true}));
+    assert!(h.step_until(T, |h| h.app.export.is_none()), "the export finishes");
+    run(&mut h, "dialog.export", json!({}));
+    h.settle(T);
+    assert_eq!((opts(&h).format, opts(&h).metadata), (F::Tiff, M::AllExceptCamera), "the format the path named");
+    h.app.ui.dialog = None;
 }
 
 /// Review of #1704: the Metadata choice a preset states is shown and used for its format, originals included, and

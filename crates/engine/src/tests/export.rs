@@ -1766,16 +1766,17 @@ fn an_original_is_refused_for_metadata_lightcraft_has_no_field_for() {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&[40, 80, 120]));
     let plain = lightcraft_codecs::encode_psd(&image, &Default::default()).unwrap();
-    // image resource 1028 with one dataset, put before the resources the file has
-    let with_iptc = |dataset: u8, text: &[u8]| {
-        let iptc = [&[0x1c, 2, dataset, 0, text.len() as u8][..], text].concat();
-        let block = [&b"8BIM\x04\x04\0\0"[..], &(iptc.len() as u32).to_be_bytes(), &iptc, &[0][..iptc.len() % 2]].concat();
+    // an image resource, put before the ones the file has
+    let with_resource = |id: u16, data: &[u8]| {
+        let block = [&b"8BIM"[..], &id.to_be_bytes(), &[0, 0], &(data.len() as u32).to_be_bytes(), data, &[0][..data.len() % 2]].concat();
         let mut bytes = plain.clone();
         let at = 30 + u32::from_be_bytes(bytes[26..30].try_into().unwrap()) as usize;
         let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) + block.len() as u32;
         bytes.splice(at..at + 4, [&len.to_be_bytes()[..], &block].concat());
         bytes
     };
+    // 1028 with one dataset
+    let with_iptc = |dataset: u8, text: &[u8]| with_resource(1028, &[&[0x1c, 2, dataset, 0, text.len() as u8][..], text].concat());
     let xmp = |body: &str| {
         let packet = format!(
             "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
@@ -1822,6 +1823,11 @@ fn an_original_is_refused_for_metadata_lightcraft_has_no_field_for() {
         ("a place shown", shown(place), &["none", "copyright"], &["allExceptCamera", "all"]),
         ("a field in a place shown", shown(&format!("{place}{secret}")), but_all, all),
         ("a second program", xmp(programs), but_all, all),
+        ("a channel's name", with_resource(1006, b"\x05Uncle"), but_all, all),
+        ("a channel's Unicode name", with_resource(1045, b"\0\0\0\x02\0A\0b"), but_all, all),
+        ("the version info's programs", with_resource(1057, b"\0\0\0\x01\x01\0\0\0\x01\0A\0\0\0\x01\0B\0\0\0\x01"), but_all, all),
+        ("a clipping path's name", with_resource(2999, b"\x05Uncle"), but_all, all),
+        ("the resolution", with_resource(1005, &[0, 72, 0, 0, 0, 1, 0, 1, 0, 72, 0, 0, 0, 1, 0, 1]), &[], &every),
     ] {
         for policy in refused {
             let err = export(&bytes, json!({"metadata": policy})).expect_err(what);

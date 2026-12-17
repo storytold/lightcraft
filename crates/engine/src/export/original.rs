@@ -133,11 +133,11 @@ fn iptc(record: u8, dataset: u8) -> Needs {
 }
 
 /// Image resource ids of the Photoshop file format. A document's layers, channels, guides, thumbnail and print setup
-/// are its picture; ids not listed (a URL list, a plug-in's own data, an unknown one) may hold anything.
+/// are its picture; ids not listed (channel names, a URL list, a plug-in's own data, an unknown one) may hold anything.
 fn resource(id: u16) -> Needs {
     match id {
-        1005..=1007 | 1010..=1016 | 1024 | 1026 | 1032 | 1033 | 1036 | 1037 | 1039 | 1041 | 1043..=1045 | 1049 | 1053 | 1057 => Needs::Nothing,
-        1061 | 1062 | 1064 | 1069 | 1072 | 1077 | 1078 | 2000..=2999 => Needs::Nothing,
+        1005 | 1007 | 1010..=1016 | 1024 | 1026 | 1032 | 1033 | 1036 | 1037 | 1039 | 1041 | 1043 | 1044 | 1049 | 1053 => Needs::Nothing,
+        1061 | 1062 | 1064 | 1069 | 1072 | 1077 | 1078 | 2000..=2997 => Needs::Nothing,
         // copyright flag, copyright URL
         1034 | 1035 => Needs::Copyright,
         _ => Needs::All,
