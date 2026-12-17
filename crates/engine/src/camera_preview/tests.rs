@@ -3791,6 +3791,23 @@ fn dng_tone_fit_keeps_the_files_colour_and_follows_the_camera_tone() {
     assert!(!clips_more(&sensor, &reference, &fitted, &fitted), "a tone never clips more than itself");
 }
 
+/// A bright patch beyond the measured knots can keep detail in the rendered shoulder even when
+/// the legacy extrapolation puts the whole patch at white. A genuinely clipped fit still fails.
+#[test]
+fn dng_highlight_gate_uses_the_rendered_shoulder() {
+    let mut sensor = Rgb32f::new(32, 32);
+    let mut reference = sensor.clone();
+    let tone = sampled(|x| 2.0 * x, 0.005, 0.4);
+    let steep = sampled(|x| 2.4 * x, 0.005, 0.4);
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let y = 0.7 + 0.1 * (i % 32) as f32 / 31.0;
+        *src = [y; 3];
+        *dst = [tone.apply_rolloff(y); 3];
+    }
+    assert!(!look_fit::dng_clips_more(&sensor, &reference, &tone, None));
+    assert!(look_fit::dng_clips_more(&sensor, &reference, &steep, None));
+}
+
 /// The highlight gate compares the share of near-white pixels of the fitted tone with the plain render's and the
 /// camera preview's, in one direction only: clipping what the camera clips is not refused.
 #[test]
