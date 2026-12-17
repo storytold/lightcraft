@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Library files are never read or locked through a link
+- Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
+  (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
+  longer read, so a private file can't be copied into the library as a damaged settings file, and a link at
+  `catalog.lock` is no longer locked or, when dangling, created. Appending to `catalog.log` and cutting it back, which
+  already refused a link, now also refuse one put there while the file is being opened. A link, or anything else that
+  isn't a regular file, at a catalog file's name keeps the library from opening, with a message naming it, until it is
+  removed. At a settings file's name it is left alone: the defaults are used with a warning, and that file isn't
+  overwritten until the link is removed. At `catalog.lock` the library still opens, but without its lock, so a
+  second program could open it too until the entry is removed; a warning names the file and says to remove it. A hard
+  link is a regular file and is used as before.
+
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
 - A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
