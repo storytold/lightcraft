@@ -685,3 +685,49 @@ fn focused_leaf_keyword_refuses_instead_of_acting_on_selected_folder() {
     press_key(&mut h, "Left", &["cmd"]);
     assert!(has(&h, "source:libfolder:/2025/01/RAW"), "Cmd/Ctrl+Left on focused leaf keyword must not collapse /2025");
 }
+
+/// Focus that is in the sidebar but on no row (a section header, or a list just entered by Tab)
+/// is not "outside the sidebar": the branch commands refuse there instead of acting on the
+/// selected folder, which may be in another section and off screen.
+#[test]
+fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus() {
+    let session = library(&[("/2025/01/RAW/one.jpg", &["Alpha|Beta"], "2025-01-05T10:00:00")]);
+    let mut h = Headless::new(
+        LightcraftApp::new(session, Services { png: None, local_places: Some(Vec::new()), ..Default::default() }),
+        [1400.0, 1400.0],
+        1.0,
+    );
+    let r = h.request(
+        "ui.set",
+        json!({
+            "view": "photoGrid",
+            "leftPanel": true,
+            "sidebar": [{"id": "albums", "hidden": true}, "folders", {"id": "local", "hidden": true}, "byDate", "keywords"]
+        }),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(Duration::from_secs(120));
+
+    click(&mut h, "source:libfolder:/2025", false);
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+
+    let (mut refused, mut acted) = (0, 0);
+    for _ in 0..12 {
+        press_key(&mut h, "Tab", &[]);
+        let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
+        if r["ok"] == true {
+            acted += 1;
+            let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            frames(&mut h);
+        } else {
+            refused += 1;
+        }
+    }
+    // The By Date and Keywords headers and the Keywords list (entered on no row yet) are three stops
+    // of the cycle: each must refuse, where a fallback to the selected folder would have acted.
+    assert!(refused >= 3, "refused {refused}, acted {acted}");
+}
