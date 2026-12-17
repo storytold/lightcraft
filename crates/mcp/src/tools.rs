@@ -965,8 +965,10 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     }
                     if let Err(e) = exec(b, "develop.merge", p) {
                         // one call is one change: the slider values already applied are taken back (#5727)
-                        if values.is_some() {
-                            let _ = exec(b, "edit.undo", json!({}));
+                        if values.is_some()
+                            && let Err(u) = exec(b, "edit.undo", json!({}))
+                        {
+                            return Err(format!("{e} (the slider values could not be taken back: {u}; check the photo before retrying)"));
                         }
                         return Err(e);
                     }
