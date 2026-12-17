@@ -326,6 +326,8 @@ pub fn write_new_unique_open(candidates: &mut dyn Iterator<Item = PathBuf>, data
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name to write"));
     };
     let (tmp, _, mut file) = write_temp(&first, true, false, &mut |w| w.write_all(data))?;
+    #[cfg(windows)]
+    require_new_output_id(&tmp, &file)?;
     let r = (|| {
         // Kept (issue #134 point 4): these files replace raws (Convert / Copy as DNG) or become
         // library photos (merges). On a local disk the read usually comes from the cache, but on a
@@ -438,6 +440,26 @@ pub fn open_file_id(file: &File) -> Option<(u64, [u8; 16])> {
         let (volume, index) = windows_file_id(file).ok()?;
         (index != 0).then_some((volume, u128::from(index).to_le_bytes()))
     })
+}
+
+/// A new output needs a stable identity for verified publication and cleanup. If the
+/// volume provides neither kind of file ID, discard just the file we made by handle.
+/// Never compare two unknown IDs as equal or remove an unverified directory entry.
+#[cfg(windows)]
+pub fn require_new_output_id(path: &Path, file: &File) -> io::Result<()> {
+    if open_file_id(file).is_none() {
+        return Err(discard_unidentified_output(path, file));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn discard_unidentified_output(path: &Path, file: &File) -> io::Error {
+    let reason = format!("{}: the destination did not provide a file ID for verification", path.display());
+    match lightcraft_wincolor::discard_open_output(file) {
+        Ok(()) => io::Error::new(io::ErrorKind::Unsupported, reason),
+        Err(e) => io::Error::other(format!("{reason}; could not remove the new file ({e})")),
+    }
 }
 
 /// Check publication against the handle that passed readback. Never follow a substituted symlink.
@@ -694,6 +716,23 @@ mod tests {
         fs::rename(&path, dir.join("old")).unwrap();
         fs::write(&path, b"replaced").unwrap();
         assert!(!names_handle(&path, &file));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unidentifiable_output_is_discarded_by_handle_without_removing_a_replacement() {
+        let dir = temp("missing-file-id");
+        let path = dir.join("output");
+        let old = dir.join("old");
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        fs::rename(&path, &old).unwrap();
+        fs::write(&path, b"other").unwrap();
+        let err = discard_unidentified_output(&path, &file);
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        drop(file);
+        assert!(!old.exists());
+        assert_eq!(fs::read(path).unwrap(), b"other");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(windows)]
