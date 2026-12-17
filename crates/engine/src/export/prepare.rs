@@ -280,6 +280,10 @@ fn prepare_guarded(
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
         let meta = export_metadata(p, &session.catalog, o);
+        let mut opts = o.clone();
+        if let Some(wm) = &mut opts.watermark {
+            wm.expand_text(p, opts.rights.as_deref());
+        }
         let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
         let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
         job.request.exact_size = true;
@@ -297,7 +301,7 @@ fn prepare_guarded(
         } else {
             None
         };
-        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone(), locations_unknown })), weight)
+        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts, locations_unknown })), weight)
     } else {
         let lightcraft_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));

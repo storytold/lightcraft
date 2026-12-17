@@ -29,3 +29,7 @@ The scopes' colour space choice (#5362) labels its spaces **sRGB**, **Display P3
 ## Film fields
 
 The three metadata fields for scanned film (#5897) are labelled **Film stock**, **Film camera** and **Film lens**, in an Info panel group labelled **Film**, with a **Film stock from library** (and camera, lens) menu under each field. The stored ids are `filmStock`, `filmCamera` and `filmLens`, and the XMP properties `lc:filmStock`, `lc:filmCamera` and `lc:filmLens`. Each label is the plain word for what the field records. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since no product or feature name is used. The export option that writes the film camera and lens as the file's camera and lens is labelled **Film camera and lens in Exif** (`filmCameraAsExif`); Exif is the name of the metadata standard the fields belong to, not a product name.
+
+## Measure Selection as a Roll and Negative Measurement
+
+The button that measures several selected scans of film negatives together (#5780) is labelled **Measure Selection as a Roll**, and the settings group that holds a scan's measurement in the copy, paste, sync and preset checklists is **Negative Measurement** (its partner is **Convert Negative**). Both are plain descriptive words for what they do: a roll is a roll of film, and the measurement is the scan's measurement. They use no other product's feature name. Checked 2026-12-16 against the naming standard's rules; no trademark search was run, since no product name is used.
