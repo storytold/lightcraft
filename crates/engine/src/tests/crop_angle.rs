@@ -308,3 +308,23 @@ fn a_crop_shrunk_by_straightening_grows_back_towards_0() {
     let g = geometry(&s);
     assert!(close(g, CropGeometry::default()), "two separate drags: back to the full photo at 0°, got {g:?}");
 }
+
+/// Issue #5909: the crop rectangle is defined in the rotated frame, so Auto Sync carries it with the
+/// angle. An edit of only A's rectangle leaves B with A's rectangle and A's angle, not A's
+/// rectangle in B's own rotated frame.
+#[test]
+fn auto_sync_carries_the_crop_rectangle_with_its_angle() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    let (a, b) = (ids[0], ids[1]);
+    s.selection = crate::Selection { ids: vec![b], active: Some(b) };
+    s.execute("crop.straighten", &json!({"angle": 7.0})).unwrap();
+    let b_angle = s.develop_of(b).unwrap().crop.geometry.angle;
+    s.selection = crate::Selection { ids: vec![a, b], active: Some(a) };
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    assert_ne!(s.develop_of(a).unwrap().crop.geometry.angle, b_angle, "the angles differ");
+    s.execute("crop.set", &json!({"rect": [0.2, 0.2, 0.7, 0.8]})).unwrap();
+    let (ga, gb) = (s.develop_of(a).unwrap().crop.geometry, s.develop_of(b).unwrap().crop.geometry);
+    assert_eq!(gb.rect, ga.rect, "the rectangle reached B");
+    assert_eq!(gb.angle, ga.angle, "and its angle came with it");
+}
