@@ -260,8 +260,16 @@ fn section_open(app: &LightcraftApp, s: SidebarSection) -> bool {
     s.available() && !app.ui.sidebar.is_hidden(s) && !app.ui.sidebar.is_collapsed(s)
 }
 
-fn keyword_exists(nodes: &[KeywordNode], key: &str) -> bool {
-    nodes.iter().any(|n| (n.path == key && !n.children.is_empty()) || keyword_exists(&n.children, key))
+fn find_keyword<'a>(nodes: &'a [KeywordNode], key: &str) -> Option<&'a KeywordNode> {
+    for n in nodes {
+        if n.path == key {
+            return Some(n);
+        }
+        if let Some(found) = find_keyword(&n.children, key) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: FocusedFolder) -> Option<FocusedFolder> {
@@ -282,7 +290,16 @@ fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: Foc
                 section_open(app, SidebarSection::ByDate)
                     && app.caches.date_groups(&app.session.catalog).iter().any(|g| g.year == *key || g.months.iter().any(|(m, _)| m == key))
             }
-            "keyword" => section_open(app, SidebarSection::Keywords) && keyword_exists(&app.caches.keyword_tree(&app.session.catalog), key),
+            "keyword" => {
+                if !section_open(app, SidebarSection::Keywords) {
+                    return None;
+                }
+                return match find_keyword(&app.caches.keyword_tree(&app.session.catalog), key) {
+                    Some(n) if !n.children.is_empty() => Some(focused),
+                    Some(_) => Some(FocusedFolder::Leaf),
+                    None => None,
+                };
+            }
             _ => false,
         },
         FocusedFolder::Leaf => true,

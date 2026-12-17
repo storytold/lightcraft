@@ -436,6 +436,7 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     let base = std::env::temp_dir().join(format!("lc-refuse-local-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("shoot/RAW")).unwrap();
+    std::fs::create_dir_all(base.join("fresh/deep")).unwrap();
     std::fs::create_dir_all(base.join(".private")).unwrap();
     std::fs::write(base.join("notes.txt"), "").unwrap();
     let base_s = base.to_string_lossy().to_string();
@@ -481,6 +482,21 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     let r = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": spelled}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["path"], base.join("shoot").to_string_lossy().to_string(), "the path the row is keyed by");
+
+    // Explicit Local path without `kind`: an uncached folder reports pending rather than unknown, then resolves to `local`.
+    let uncached = base.join("fresh/deep");
+    let uncached_s = uncached.to_string_lossy().to_string();
+    let first = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"path": uncached_s}}), T);
+    if first["ok"] == false {
+        assert!(
+            first["error"].as_str().unwrap_or("").contains("still being listed in Local"),
+            "uncached no-kind Local path must report pending listing: {first}"
+        );
+    }
+    let ok = execute(&mut h, "folder.expandAll", json!({"path": uncached_s}));
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["result"]["kind"], "local", "{ok}");
+    assert_eq!(ok["result"]["path"], uncached_s, "{ok}");
 
     // Focus 2026 with 2025 selected, then close the Library panel: the selected folder is the target again.
     click(&mut h, "source:libfolder:/2025", false);
@@ -609,4 +625,63 @@ fn browsed_folder_under_hidden_ancestor_expands_under_transient_place() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn focused_leaf_keyword_refuses_instead_of_acting_on_selected_folder() {
+    let session = library(&[("/2025/01/RAW/one.jpg", &["Alpha|Beta", "Zebra"], "2025-01-05T10:00:00")]);
+    let mut h = Headless::new(
+        LightcraftApp::new(session, Services { png: None, local_places: Some(Vec::new()), ..Default::default() }),
+        [1400.0, 1400.0],
+        1.0,
+    );
+    let r = h.request(
+        "ui.set",
+        json!({
+            "view": "photoGrid",
+            "leftPanel": true,
+            "sidebar": [{"id": "albums", "hidden": true}, "folders", {"id": "local", "hidden": true}, {"id": "byDate", "hidden": true}, "keywords"]
+        }),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(Duration::from_secs(120));
+
+    click(&mut h, "source:libfolder:/2025", false);
+    assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::LibraryFolder);
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/2025"));
+    press_key(&mut h, "Right", &["cmd"]);
+    assert!(has(&h, "source:libfolder:/2025/01/RAW"), "/2025 expands recursively before moving focus");
+
+    // Tab until the Keywords list takes focus (checking Cmd/Ctrl+Right both before and after `Down`
+    // in case entering the list places lead on row 0 immediately or requires a first `Down`).
+    for _ in 0..20 {
+        press_key(&mut h, "Tab", &[]);
+        press_key(&mut h, "Right", &["cmd"]);
+        if has(&h, "source:keyword:Alpha|Beta") {
+            break;
+        }
+        press_key(&mut h, "Down", &[]);
+        press_key(&mut h, "Right", &["cmd"]);
+        if has(&h, "source:keyword:Alpha|Beta") {
+            break;
+        }
+    }
+    assert!(has(&h, "source:keyword:Alpha|Beta"), "Tab loop should reach Keywords list and expand Alpha");
+    assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::LibraryFolder);
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/2025"), "Tab/Down must not change selected folder");
+
+    // Collapse `Alpha` (confirming Keywords has focus), then move focus down to top-level leaf `Zebra`.
+    press_key(&mut h, "Left", &["cmd"]);
+    assert!(!has(&h, "source:keyword:Alpha|Beta"), "Cmd/Ctrl+Left collapses focused Alpha keyword");
+    assert!(has(&h, "source:libfolder:/2025/01/RAW"), "selected folder /2025 stays expanded");
+    press_key(&mut h, "Down", &[]);
+    frames(&mut h);
+
+    let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
+    assert_eq!(r["ok"], false, "focused leaf keyword must refuse instead of collapsing selected folder: {r}");
+    assert!(has(&h, "source:libfolder:/2025/01/RAW"), "selected folder /2025 must remain expanded");
+
+    press_key(&mut h, "Left", &["cmd"]);
+    assert!(has(&h, "source:libfolder:/2025/01/RAW"), "Cmd/Ctrl+Left on focused leaf keyword must not collapse /2025");
 }
