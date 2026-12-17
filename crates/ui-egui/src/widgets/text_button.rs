@@ -1,7 +1,7 @@
 //! The legacy dense text-button face on the SDK component pipeline.
 //!
-//! This is not `buttons::Button`: its private style cannot express our exact semibold 11.5 pt
-//! label, +18/min-37 width and 24 pt height. Keep that face/measurement here; the framework
+//! This is not `buttons::Button`: its private style cannot express our exact Label-role
+//! label (`text_button_font`), +18/min-37 width and 24 pt height. Keep that face/measurement here; the framework
 //! owns sensing, primary activation, cancellation, focus, keyboard and accessibility.
 
 use std::ops::Deref;

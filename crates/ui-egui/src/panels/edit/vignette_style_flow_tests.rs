@@ -392,7 +392,14 @@ impl Drop for Fixture {
 fn vignette_style_labels_keep_to_one_line() {
     for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default] {
         let f = Fixture::new(width, crate::i18n::Locale::En);
-        let rows = OPTIONS.map(|(_, label, _)| f.texts.iter().find(|text| text.text == label).expect("the label is drawn").rows);
+        // Match inside the choice's own rect: other texts ("Color" section title) share the label.
+        let rows = std::array::from_fn::<_, 3, _>(|index| {
+            let rect = f.rect(&locator(index)).expand(1.0);
+            let label = OPTIONS[index].1;
+            let inside: Vec<_> = f.texts.iter().filter(|text| text.text == label && rect.intersects(text.rect)).collect();
+            assert_eq!(inside.len(), 1, "the label {label} is drawn once inside its choice; texts={:?}", f.texts);
+            inside[0].rows
+        });
         assert_eq!(rows, [1; 3], "width={width}");
     }
 }

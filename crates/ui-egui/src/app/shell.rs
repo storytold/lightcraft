@@ -132,7 +132,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod sizes_tests {
-    /// `parse_or_default` falls back silently, so a bad path in the embedded sizes would go unseen.
+    /// `parse_or_default` only logs an error and falls back to the defaults, so a bad path in the embedded sizes
+    /// would be easy to miss.
     #[test]
     fn embedded_sizes_parse() {
         assert!(craft::theme::AppSizes::parse(super::SIZES_JSON).is_ok());
