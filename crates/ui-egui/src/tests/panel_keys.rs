@@ -341,3 +341,57 @@ fn escape_after_tab_gives_the_arrows_back_to_the_photos() {
         }
     }
 }
+
+/// Clicking a Local folder focuses its sidebar list; clicking a photo in Photo Grid then
+/// releases that sidebar focus so arrow keys and a Space-bound Full Screen Preview work
+/// straight away without pressing Escape (#5836).
+#[test]
+fn clicking_a_photo_after_a_local_folder_gives_the_arrows_back() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("local-grid-focus", 3);
+    let folder = lib.paths()[0].parent().expect("fixture folder").to_string_lossy().into_owned();
+    let mut app = lib.app();
+    app.ui.settings.gpu = false;
+    app.services.local_places = Some(vec![("Trip".into(), folder.clone())]);
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "sidebar": ["local"]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+
+    // 1. Reassign Full Screen Preview from F to Space.
+    let r = run(&mut h, "app.setShortcut", json!({"id": "view.fullScreenPreview", "shortcut": "Space"}));
+    assert_eq!(r["result"]["shortcut"], "Space", "{r}");
+
+    // 2. Click a photo in Photo Grid.
+    let initial = h.app.session.visible_cloned()[0];
+    let r = h.request("ui.clickWidget", json!({"id": format!("thumb:{}", initial.0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+
+    // 3. Click the folder under Local (takes sidebar focus).
+    let row = format!("source:local:{folder}");
+    h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| *w == row));
+    let r = h.request("ui.clickWidget", json!({"id": row}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step_until(SETTLE, |h| h.app.widgets.iter().filter(|(w, _)| w.starts_with("thumb:")).count() >= 2);
+    assert!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_some(), "clicking a Local folder focuses its sidebar list");
+
+    // 4. Click a photo in that folder.
+    let first = h.app.session.visible_cloned()[0];
+    let thumb = format!("thumb:{}", first.0);
+    h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| *w == thumb));
+    let r = h.request("ui.clickWidget", json!({"id": thumb}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.selection.active, Some(first));
+    assert!(craft::ui::runtime::focus::focused_rec(&h.view.ctx).is_none(), "clicking a grid photo releases the sidebar list's focus");
+
+    // 5. Arrow keys and the reassigned Space shortcut work without pressing Escape.
+    key(&mut h, "ArrowRight", false);
+    assert_ne!(h.app.session.selection.active, Some(first), "Right arrow moves to the next photo without Escape");
+    key(&mut h, "ArrowLeft", false);
+    assert_eq!(h.app.session.selection.active, Some(first), "Left arrow returns to the first photo");
+    key(&mut h, "Space", false);
+    assert!(h.app.ui.fullscreen, "Space opens Full Screen Preview without Escape");
+    key(&mut h, "Space", false);
+    assert!(!h.app.ui.fullscreen, "Space closes Full Screen Preview");
+}

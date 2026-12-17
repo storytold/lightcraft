@@ -57,7 +57,7 @@ fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool) -> Option<usi
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let interactive = real && ui.is_enabled();
     egui::Frame::NONE
-        .inner_margin(egui::Margin { left: 24, right: 22, top: 8, bottom: 4 })
+        .inner_margin(crate::widgets::panel_row(ui))
         .show(ui, |ui| {
             let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(1.0)).max(1.0);
             let measure = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).sizing_pass().invisible());
@@ -71,7 +71,7 @@ fn mixer_band_picker(ui: &mut egui::Ui, selected: usize, bw: bool) -> Option<usi
                 })
                 .collect();
             let side = sizes.iter().map(|size| size.x.max(size.y)).fold(1.0_f32, f32::max);
-            let gap = 5.0;
+            let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
             let mut columns = bands.len();
             while columns > 1 && columns as f32 * side + (columns - 1) as f32 * gap > width {
                 columns /= 2;
@@ -129,10 +129,11 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
         mixer_by_color(app, ui, d);
         return;
     }
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let pick = |ui: &mut egui::Ui, id: &str, items: &[(&str, &str)], current: &str| {
         let at = items.iter().position(|(_, k)| *k == current).unwrap_or(0);
         egui::Frame::NONE
-            .inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 2 })
+            .inner_margin(crate::widgets::panel_row(ui))
             .show(ui, |ui| crate::widgets::segmented(ui, id, items, Some(at), items.len()))
             .inner
             .and_then(|i| items.get(i).map(|(_, k)| k.to_string()))
@@ -146,7 +147,7 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
         return;
     }
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 4, bottom: 0 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.row, 0.0)).show(ui, |ui| {
         ui.label(egui::RichText::new(crate::i18n::tr("Adjust")).color(t.text_dim).size(11.5));
     });
     if let Some(k) = pick(ui, "mixerAdjust", &MIXER_ADJUST, &app.ui.mixer_adjust) {
@@ -158,9 +159,10 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
         return;
     }
     // HSL: Hue | Saturation | Luminance | All
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 2 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
+            // the tabs are bare words, so they need more than a bar's gap to read apart
+            ui.spacing_mut().item_spacing.x = gap.section;
             for (label, key) in MIXER_GROUPS {
                 if group_tab(ui, &format!("mixerGroup-{key}"), crate::i18n::tr(label), app.ui.mixer_group == key).clicked() {
                     app.ui.mixer_group = key.to_string();
@@ -178,9 +180,12 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
     let all = groups.len() > 1;
     for (label, key) in groups {
         // the group's targeted adjustment (and, in All, its heading)
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 20, right: 22, top: if all { 8 } else { 2 }, bottom: 0 }).show(ui, |ui| {
+        // the target icon sits inside its button, so the button starts a little left for the icon to line up with the labels
+        let mut margin = crate::widgets::panel_margin(if all { gap.section } else { gap.row }, 0.0);
+        margin.left -= gap.inline as i8;
+        egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = gap.inline;
                 let tool = format!("tat:{key}");
                 let active = app.ui.tool == tool;
                 let button = crate::widgets::icon_button(
@@ -243,6 +248,7 @@ fn group_tab(ui: &mut egui::Ui, id: &str, label: &str, active: bool) -> crate::w
 /// The Mixer by colour (and a B&W photo's mix): a dot per colour, then that colour's sliders.
 fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let bands = lightcraft_develop::MIXER_BANDS;
     let sel = bands.iter().position(|b| *b == app.ui.mixer_mode).unwrap_or(0);
     if let Some(index) = mixer_band_picker(ui, sel, crate::is_bw(d))
@@ -251,9 +257,10 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
         app.ui.mixer_mode = (*band).to_owned();
     }
     // targeted adjustment: pick the attribute, then drag on the photo
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 2 }).show(ui, |ui| {
+    // The swatch row above already leaves gap.row, so this row only adds its own below.
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = gap.inline;
             let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
             paint(ui.painter(), r, Icon::Target, t.icon);
             let items: &[(&str, &str)] =
@@ -272,14 +279,15 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
     });
     let b = bands[sel];
     if crate::is_bw(d) {
-        ui.horizontal(|ui| {
-            ui.add_space(24.0);
-            if crate::widgets::text_button(ui, "bwAuto", crate::i18n::tr("Auto"), false)
-                .on_hover_text(crate::i18n::tr("Set the mix from the photo's colours"))
-                .clicked()
-            {
-                let _ = app.run("develop.autoBwMix", json!({}));
-            }
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if crate::widgets::text_button(ui, "bwAuto", crate::i18n::tr("Auto"), false)
+                    .on_hover_text(crate::i18n::tr("Set the mix from the photo's colours"))
+                    .clicked()
+                {
+                    let _ = app.run("develop.autoBwMix", json!({}));
+                }
+            });
         });
         control(app, ui, d, &format!("bw.{b}"), true);
     } else {
@@ -313,9 +321,10 @@ fn point_color_swatches(ui: &mut egui::Ui, colors: &[Color32], selected: usize) 
     use craft::ui::choice::RadioGroup;
     use craft::ui::contract::ShowContainer as _;
     let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = gap.inline;
             for (index, color) in colors.iter().enumerate() {
                 let id = format!("pointColor:{index}");
                 let label = format!("{} {}", crate::i18n::tr("Point Color"), index + 1);
@@ -368,6 +377,7 @@ fn point_color_visualize(ui: &mut egui::Ui, value: &mut bool) {
 /// and "Visualize range".
 pub(super) fn point_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let n = d.point_colors.len();
     // The last sample may have just been deleted. Lay out a valid sample even in
     // a measuring pass, but leave selection recovery to the next real frame.
@@ -375,9 +385,9 @@ pub(super) fn point_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Develo
     if n > 0 && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         app.ui.point_color = sel;
     }
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 8, bottom: 4 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = gap.inline;
             let active = app.ui.tool == "pointColor";
             let full = n >= lightcraft_develop::MAX_POINT_COLORS;
             if crate::widgets::icon_button(
@@ -402,7 +412,7 @@ pub(super) fn point_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Develo
         });
     });
     if n == 0 {
-        egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 8 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Pick a colour on the photo with the eyedropper.")).size(12.0).color(t.text_dim));
         });
         return;
@@ -414,7 +424,7 @@ pub(super) fn point_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Develo
     for k in ["range", "hueRange", "satRange", "lumRange"] {
         control(app, ui, d, &format!("pointColor.{sel}.{k}"), true);
     }
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 4, bottom: 8 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
             point_color_visualize(ui, &mut app.ui.point_color_visualize);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

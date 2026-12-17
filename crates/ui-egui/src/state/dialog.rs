@@ -358,6 +358,15 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
+    /// Confirm deleting a preset group and the user presets in it.
+    DeletePresetGroup {
+        name: String,
+        /// The presets it holds as asked: the deletion is refused if they changed meanwhile, a swap too.
+        ids: Vec<String>,
+        /// The library it was asked in (`Session::library_generation`): another one opened
+        /// meanwhile can have a group of that name.
+        library: u64,
+    },
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,
@@ -433,6 +442,10 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCounts {
+    #[serde(default)]
+    pub mode: lightcraft_engine::sync::SyncMode,
+    #[serde(default)]
+    pub sidecars: usize,
     /// The folder isn't there (moved, renamed, or on a disk that isn't connected).
     #[serde(default)]
     pub offline: bool,
