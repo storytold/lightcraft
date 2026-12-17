@@ -14,6 +14,64 @@ fn jpeg_with_xmp(metadata: &lightcraft_meta::Metadata) -> Vec<u8> {
     lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &encoded).unwrap()
 }
 
+/// A 2×2 JPEG with the given Exif and XMP blocks.
+fn jpeg_with(exif: Option<&[u8]>, xmp: Option<&str>) -> Vec<u8> {
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&[96; 12]));
+    let meta = lightcraft_codecs::EncodeMeta { exif, xmp, ..Default::default() };
+    lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &meta).unwrap()
+}
+
+fn id_of(s: &Session, file_name: &str) -> lightcraft_catalog::PhotoId {
+    s.catalog.photos().find(|p| p.file_name == file_name).unwrap().id
+}
+
+/// A field in every slot, for what a metadata policy has to sort.
+fn full_metadata() -> lightcraft_meta::Metadata {
+    let text = |s: &str| Some(s.to_string());
+    lightcraft_meta::Metadata {
+        make: text("Maker"),
+        model: text("Body"),
+        serial_number: text("B123"),
+        software: text("Body firmware 1.2"),
+        lens_make: text("Glass"),
+        lens_model: text("35mm F2"),
+        lens_serial_number: text("L456"),
+        lens_spec: Some([35.0, 35.0, 2.0, 2.0]),
+        capture_time: lightcraft_meta::DateTime::parse_iso("2026-09-20T05:40:00"),
+        exposure_time: Some(0.004),
+        f_number: Some(2.8),
+        iso: Some(400),
+        focal_length: Some(35.0),
+        focal_length_35mm: Some(52.0),
+        exposure_bias: Some(0.3),
+        exposure_program: Some(3),
+        metering_mode: Some(5),
+        white_balance: Some(1),
+        orientation: Some(lightcraft_meta::Orientation::Normal),
+        gps: Some(lightcraft_meta::Gps { latitude: 48.85, longitude: 2.35, altitude: None }),
+        width: Some(2),
+        height: Some(2),
+        artist: text("Sam"),
+        copyright: text("(c) Sam"),
+        copyright_marked: Some(true),
+        usage_terms: text("Ask first"),
+        copyright_url: text("https://example.com/rights"),
+        title: text("Dune"),
+        caption: text("Evening"),
+        alt_text: text("A dune"),
+        extended_description: text("A dune at dusk"),
+        sublocation: text("Beach"),
+        city: text("Paris"),
+        state: text("Île-de-France"),
+        country: text("France"),
+        keywords: vec!["sand".into()],
+        hierarchical_keywords: vec!["places|sand".into()],
+        rating: Some(4),
+        label: text("Red"),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn full_size_export_of_a_cropped_photo_is_not_upscaled() {
     let mut s = Session::with_demo();
@@ -1178,10 +1236,241 @@ fn export_writes_camera_make_and_lens_make_to_exif() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Review of #5085: Metadata None governs what a rendered file embeds, not the XMP of an Original
-/// or DNG export. With `metadata: none`, `rights` still reaches an Original's sidecar (the copied file
+/// The metadata setting holds for the file-copying formats too (#1505): the original's sidecar
+/// and the DNG's packet carry only what it includes, and an original that embeds metadata it
+/// leaves out is refused rather than copied.
+#[test]
+fn metadata_policy_holds_for_original_and_dng_exports() {
+    let dir = temp_dir("export-policy");
+    let cam = lightcraft_meta::Metadata { make: Some("Maker".into()), model: Some("Body".into()), ..Default::default() };
+    // a raw, a scan without any metadata of its own, and a JPEG whose EXIF names the camera
+    let files = [
+        ("Raw.dng", synthetic_dng_with(None, cam.clone())),
+        ("Scan.jpg", jpeg_with(None, None)),
+        ("Cam.jpg", jpeg_with(Some(&lightcraft_meta::write_exif(&cam)), None)),
+    ];
+    let mut s = Session::new().with_fs();
+    for (name, bytes) in &files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        s.execute("library.import", &json!({"paths": [dir.join(name).to_string_lossy()]})).unwrap();
+    }
+    let (raw, scan, camera) = (id_of(&s, "Raw.dng"), id_of(&s, "Scan.jpg"), id_of(&s, "Cam.jpg"));
+    s.execute(
+        "photo.setMeta",
+        &json!({"ids": [raw.0, scan.0], "title": "Dune", "caption": "Evening", "creator": "Sam", "copyright": "© Sam",
+                "keywords": ["sand"], "location": "Beach", "city": "Paris", "gps": [48.85, 2.35]}),
+    )
+    .unwrap();
+    let opts = |f: &str, policy: &str| ExportOptions::from_json(&json!({"format": f, "metadata": policy}));
+
+    // the scan's original with its sidecar, the raw as a DNG with the packet inside
+    for (format, id) in [("original", scan), ("dng", raw)] {
+        let mut packet = |policy: &str| {
+            let e = export_photo(&mut s, id, &opts(format, policy), 1).unwrap();
+            let xmp = match e.sidecars.first() {
+                Some((_, xmp)) => String::from_utf8(xmp.clone()).unwrap(),
+                None => lightcraft_meta::embedded(&e.bytes).xmp.unwrap(),
+            };
+            lightcraft_meta::parse_xmp(&xmp).unwrap()
+        };
+        for policy in ["all", "allExceptCamera"] {
+            let xmp = packet(policy);
+            let m = &xmp.metadata;
+            assert_eq!((m.title.as_deref(), m.copyright.as_deref()), (Some("Dune"), Some("© Sam")), "{format} {policy}");
+            assert!(m.city.is_some() && m.gps.is_some() && m.keywords == ["sand"], "{format} {policy}: {m:?}");
+            assert!(xmp.properties.contains_key("lc:location"), "{format} {policy}");
+        }
+        for (policy, creator) in [("copyright", Some("Sam")), ("none", None)] {
+            let xmp = packet(policy);
+            let mut m = xmp.metadata;
+            assert_eq!((m.copyright.take().is_some(), m.artist.take().as_deref()), (creator.is_some(), creator), "{format} {policy}");
+            // nothing else but the packet's writer
+            assert_eq!(m.software.take().as_deref(), Some("LightCraft"), "{format} {policy}");
+            assert_eq!(m, Default::default(), "{format} {policy}");
+            assert!(!xmp.properties.contains_key("lc:location"), "{format} {policy}: LightCraft's own location property");
+            assert!(xmp.lc_settings.is_some(), "{format} {policy}: the edits are written whatever the policy");
+        }
+    }
+
+    // a DNG has tags of its own for the camera, outside the packet
+    for policy in ["all", "allExceptCamera", "copyright", "none"] {
+        let bytes = export_photo(&mut s, raw, &opts("dng", policy), 1).unwrap().bytes;
+        let named = ["Maker", "Body"].map(|name| bytes.windows(name.len()).any(|w| w == name.as_bytes()));
+        assert_eq!(named, [policy == "all"; 2], "{policy}: the camera in the DNG");
+    }
+
+    // an original naming its camera (a JPEG's EXIF, a raw's own tags): copied under "all",
+    // refused when the camera must go
+    for id in [camera, raw] {
+        assert!(export_photo(&mut s, id, &opts("original", "all"), 1).is_ok());
+        for policy in ["allExceptCamera", "copyright", "none"] {
+            let err = export_photo(&mut s, id, &opts("original", policy), 1).err().unwrap();
+            assert!(err.contains("copied unchanged") && err.contains(policy) && err.contains("export as JPEG or TIFF"), "{err}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Original guard and the metadata of a rendered export sort the fields alike: a file holding just what a
+/// policy keeps is copied under it, and one holding a field more is not.
+#[test]
+fn an_original_may_hold_what_a_rendered_export_writes() {
+    use crate::export::MetadataPolicy::{All, AllExceptCamera, Copyright, None as Nothing};
+    let full = full_metadata();
+    let file = |policy: crate::export::MetadataPolicy| {
+        let mut m = policy.restrict(&full);
+        if policy == Nothing {
+            return jpeg_with(None, None); // a rendered export embeds no block at all
+        }
+        if policy != All {
+            m.software = Some("LightCraft".into());
+        }
+        jpeg_with(Some(&lightcraft_meta::write_exif(&m)), Some(&lightcraft_meta::write_xmp(&m, None)))
+    };
+    let dir = temp_dir("export-policy-agree");
+    let path = dir.join("Shot.jpg");
+    let policies = [Nothing, Copyright, AllExceptCamera, All];
+    std::fs::write(&path, file(All)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = id_of(&s, "Shot.jpg");
+    for (holds, held) in policies.into_iter().enumerate() {
+        std::fs::write(&path, file(held)).unwrap();
+        for (allows, policy) in policies.into_iter().enumerate() {
+            let o = ExportOptions { format: ExportFormat::Original, metadata: policy, ..Default::default() };
+            let e = export_photo(&mut s, id, &o, 1);
+            assert_eq!(e.is_ok(), holds <= allows, "a file holding {held:?} metadata under {policy:?}: {:?}", e.err());
+        }
+    }
+    // the same fields in the files a rendered export makes, whatever its format
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Dune", "creator": "Sam", "keywords": ["sand"], "city": "Paris"})).unwrap();
+    for format in ["jpeg", "png", "tiff", "webp", "avif", "jxl", "psd"] {
+        for policy in policies {
+            std::fs::write(&path, file(All)).unwrap();
+            let rendered = ExportOptions { metadata: policy, ..ExportOptions::from_json(&json!({"format": format})) };
+            let bytes = export_photo(&mut s, id, &rendered, 1).unwrap().bytes;
+            std::fs::write(&path, &bytes).unwrap();
+            let o = ExportOptions { format: ExportFormat::Original, metadata: policy, ..Default::default() };
+            assert_eq!(export_photo(&mut s, id, &o, 1).map(|e| e.bytes), Ok(bytes), "{format} {policy:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Metadata LightCraft has no field for counts too, and so does a file whose metadata can't be read (review of
+/// #1704): an IPTC creator in a PSD, an XMP property of another program, an unknown kind of file.
+#[test]
+fn an_original_is_refused_for_metadata_lightcraft_has_no_field_for() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = temp_dir("export-policy-unknown");
+    let path = dir.join("Private.psd");
+    let mut s = Session::new().with_fs();
+    let id = s.catalog.alloc_photo_id();
+    let p = Photo::new(id, Source::File { path: path.to_string_lossy().into() }, "Private.psd", "PSD", 1, 1, "2026-10-12T00:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&[40, 80, 120]));
+    let plain = lightcraft_codecs::encode_psd(&image, &Default::default()).unwrap();
+    // an image resource, put before the ones the file has
+    let with_resource = |id: u16, data: &[u8]| {
+        let block = [&b"8BIM"[..], &id.to_be_bytes(), &[0, 0], &(data.len() as u32).to_be_bytes(), data, &[0][..data.len() % 2]].concat();
+        let mut bytes = plain.clone();
+        let at = 30 + u32::from_be_bytes(bytes[26..30].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) + block.len() as u32;
+        bytes.splice(at..at + 4, [&len.to_be_bytes()[..], &block].concat());
+        bytes
+    };
+    // 1028 with one dataset
+    let with_iptc = |dataset: u8, text: &[u8]| with_resource(1028, &[&[0x1c, 2, dataset, 0, text.len() as u8][..], text].concat());
+    let xmp = |body: &str| {
+        let packet = format!(
+            "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+             <rdf:Description xmlns:my='http://example.com/mine/' xmlns:tiff='http://ns.adobe.com/tiff/1.0/' \
+             xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmlns:Iptc4xmpExt='http://iptc.org/std/Iptc4xmpExt/2008-02-29/'>\
+             {body}</rdf:Description></rdf:RDF></x:xmpmeta>"
+        );
+        jpeg_with(None, Some(&packet))
+    };
+    // a JFXX segment with a JPEG thumbnail in it
+    let with_thumbnail = |thumbnail: &[u8]| {
+        let len = (thumbnail.len() + 8) as u16;
+        let segment = [&[0xff, 0xe0][..], &len.to_be_bytes(), b"JFXX\0\x10", thumbnail].concat();
+        let mut bytes = jpeg_with(None, None);
+        bytes.splice(2..2, segment);
+        bytes
+    };
+    let camera = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { make: Some("Maker".into()), ..Default::default() });
+    let (place, secret) = ("<Iptc4xmpExt:City>Paris</Iptc4xmpExt:City>", "<my:Secret>Ann</my:Secret>");
+    let shown = |field: &str| {
+        xmp(&format!("<Iptc4xmpExt:LocationShown><rdf:Bag><rdf:li rdf:parseType='Resource'>{field}</rdf:li></rdf:Bag></Iptc4xmpExt:LocationShown>"))
+    };
+    let programs = "<xmp:CreatorTool>LightCraft</xmp:CreatorTool><xmp:CreatorTool>Firmware 1.0</xmp:CreatorTool>";
+    let every = ["none", "copyright", "allExceptCamera", "all"];
+    let (but_all, all) = every.split_at(3);
+    let mut export = |bytes: &[u8], options: serde_json::Value| {
+        std::fs::write(&path, bytes).unwrap();
+        let mut o = ExportOptions::from_json(&options);
+        o.format = ExportFormat::Original;
+        export_photo(&mut s, id, &o, 1).map(|e| assert_eq!(e.bytes, bytes, "copied unchanged"))
+    };
+    let (creator, city) = (with_iptc(80, b"Private Creator"), with_iptc(90, b"Paris"));
+    for (what, bytes, refused, allowed) in [
+        ("an IPTC creator", creator, &["none"][..], &["copyright", "allExceptCamera", "all"][..]),
+        ("an IPTC city", city.clone(), &["none", "copyright"], &["allExceptCamera", "all"]),
+        ("another program's XMP", xmp("<my:Client>Ann</my:Client>"), but_all, all),
+        ("XMP that can't be read", jpeg_with(None, Some("<x:xmpmeta><broken")), but_all, all),
+        ("an unknown kind of file", b"not a picture".to_vec(), but_all, all),
+        ("a file without metadata", plain.clone(), &[], &every),
+        ("a thumbnail naming the camera", with_thumbnail(&jpeg_with(Some(&camera), None)), but_all, all),
+        ("a thumbnail without metadata", with_thumbnail(&jpeg_with(None, None)), &[], &every),
+        ("an orientation", xmp("<tiff:Orientation>1</tiff:Orientation>"), &[], &every),
+        ("a field in an orientation", xmp(&format!("<tiff:Orientation rdf:parseType='Resource'>{secret}</tiff:Orientation>")), but_all, all),
+        ("a place shown", shown(place), &["none", "copyright"], &["allExceptCamera", "all"]),
+        ("a field in a place shown", shown(&format!("{place}{secret}")), but_all, all),
+        ("a second program", xmp(programs), but_all, all),
+        ("a channel's name", with_resource(1006, b"\x05Uncle"), but_all, all),
+        ("a channel's Unicode name", with_resource(1045, b"\0\0\0\x02\0A\0b"), but_all, all),
+        ("the version info's programs", with_resource(1057, b"\0\0\0\x01\x01\0\0\0\x01\0A\0\0\0\x01\0B\0\0\0\x01"), but_all, all),
+        ("a clipping path's name", with_resource(2999, b"\x05Uncle"), but_all, all),
+        ("the resolution", with_resource(1005, &[0, 72, 0, 0, 0, 1, 0, 1, 0, 72, 0, 0, 0, 1, 0, 1]), &[], &every),
+    ] {
+        for policy in refused {
+            let err = export(&bytes, json!({"metadata": policy})).expect_err(what);
+            assert!(err.contains("copied unchanged") && err.contains(policy) && err.contains("export as JPEG or TIFF"), "{what}: {err}");
+        }
+        for policy in allowed {
+            assert_eq!(export(&bytes, json!({"metadata": policy})), Ok(()), "{what} under {policy}");
+        }
+    }
+    let err = export(&city, json!({"removeLocation": true})).expect_err("a city only the IPTC block names");
+    assert!(err.contains("can't remove the location"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A PSD's EXIF and XMP live in its image resources: one that embeds what the metadata setting leaves out, or a
+/// location to remove, is refused, not copied (#1505 review).
+#[test]
+fn original_psd_export_refuses_embedded_metadata_excluded_by_policy() {
+    let dir = temp_dir("export-psd-policy");
+    let bytes = synthetic_psd_with_metadata(&full_metadata());
+    std::fs::write(dir.join("Private.psd"), &bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("Private.psd").to_string_lossy()]})).unwrap();
+    let id = id_of(&s, "Private.psd");
+    let opts = |policy: &str, remove: bool| ExportOptions::from_json(&json!({"format": "original", "metadata": policy, "removeLocation": remove}));
+    assert_eq!(export_photo(&mut s, id, &opts("all", false), 1).unwrap().bytes, bytes, "copied unchanged");
+    for policy in ["none", "copyright", "allExceptCamera"] {
+        let err = export_photo(&mut s, id, &opts(policy, false), 1).err().unwrap_or_else(|| panic!("{policy}: the PSD was copied"));
+        assert!(err.contains("copied unchanged") && err.contains(policy) && err.contains("export as JPEG"), "{err}");
+    }
+    let err = export_photo(&mut s, id, &opts("all", true), 1).err().unwrap();
+    assert!(err.contains("can't remove the location"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #5085: with `metadata: none`, `rights` still reaches an Original's sidecar (the copied file
 /// unchanged) and a DNG's own XMP, while a rendered export is refused as one where `rights` does
-/// nothing, and a rendered file holding both (a preset read without checks) embeds neither.
+/// nothing, and a rendered file holding both (a preset read without checks) embeds neither. Since #1505 the
+/// Original itself has to hold nothing `none` leaves out: the DNG, which names its creator, is not copied.
 #[test]
 fn rights_with_metadata_none_reach_original_and_dng_but_no_rendered_file() {
     let dir = temp_dir("export-rights-none");
@@ -1190,24 +1479,30 @@ fn rights_with_metadata_none_reach_original_and_dng_but_no_rendered_file() {
     let source = synthetic_dng_with(None, own);
     std::fs::write(&src, &source).unwrap();
     let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-    let id = s.catalog.photos().next().unwrap().id;
+    let (scan_path, scan) = (dir.join("Scan.jpg"), jpeg_with(None, None));
+    std::fs::write(&scan_path, &scan).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy(), scan_path.to_string_lossy()]})).unwrap();
+    let (id, scan_id) = (id_of(&s, "Shot.dng"), id_of(&s, "Scan.jpg"));
+    s.execute("photo.setMeta", &json!({"ids": [scan_id.0], "creator": "Catalogue Person", "copyright": "(c) Catalogue"})).unwrap();
     let rights = json!({"creator": "Studio X", "copyright": ""});
     let rights_of = |xmp: &str| {
         let m = lightcraft_meta::parse_xmp(xmp).unwrap().metadata;
         (m.artist, m.copyright)
     };
     let sidecar = |e: &crate::export::Exported| rights_of(std::str::from_utf8(&e.sidecars[0].1).unwrap());
-    let plain = sidecar(&export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": "original"})), 1).unwrap());
-    assert_eq!(plain.0.as_deref(), Some("Catalogue Person"), "the fixture's creator is the catalogue's: {plain:?}");
+    let o = ExportOptions::from_json(&json!({"format": "original"}));
+    for id in [id, scan_id] {
+        let plain = sidecar(&export_photo(&mut s, id, &o, 1).unwrap());
+        assert_eq!(plain.0.as_deref(), Some("Catalogue Person"), "the fixture's creator is the catalogue's: {plain:?}");
+    }
 
     let o = ExportOptions::from_params(&json!({"format": "original", "metadata": "none", "rights": rights}))
         .expect("an Original export takes `rights` under metadata none");
-    let e = export_photo(&mut s, id, &o, 1).unwrap();
-    assert_eq!(e.bytes, source, "the original is copied as it is");
-    let over = sidecar(&e);
-    assert_eq!(over, (Some("Studio X".into()), None), "the override is in the sidecar");
-    assert_ne!(over, plain);
+    let e = export_photo(&mut s, scan_id, &o, 1).unwrap();
+    assert_eq!(e.bytes, scan, "the original is copied as it is");
+    assert_eq!(sidecar(&e), (Some("Studio X".into()), None), "the override is in the sidecar");
+    let err = export_photo(&mut s, id, &o, 1).err().expect("the DNG embeds the creator `none` leaves out");
+    assert!(err.contains("copied unchanged") && err.contains("none"), "{err}");
 
     let o = ExportOptions::from_params(&json!({"format": "dng", "metadata": "none", "rights": rights}))
         .expect("a DNG export takes `rights` under metadata none");

@@ -269,7 +269,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "sharpenAmount": {"type": "string", "enum": ["low", "standard", "high"]},
                     "naming": {"type": "string", "description": "File-name template, e.g. {name}-{seq} or {date:%Y-%m-%d}_{title}_{seq:2} (tokens: {name} {num} {seq} {seq:N} {date} {date:%…} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext})"},
                     "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
-                    "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "none"]},
+                    "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "none"], "description": "What the files carry (default all). original copies the file unchanged: one that holds metadata the setting leaves out (a camera file under anything but all) is an error"},
                     "removeLocation": {"type": "boolean"},
                     "colorSpace": {"type": "string", "enum": ["srgb", "displayP3", "adobeRgb", "proPhoto", "rec2020"], "description": "Output colour space (default sRGB; AVIF is always sRGB; lossy JPEG XL writes adobeRgb/proPhoto as rec2020). adobeRgb = Adobe RGB (1998) compatible; the embedded ICC profile is generated from the published primaries"},
                     // the values in words, not an `enum`: the Gemini API refuses a tool list with a non-string enum (issue #4496)

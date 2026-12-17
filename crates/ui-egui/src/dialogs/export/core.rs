@@ -8,7 +8,7 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
-use lightcraft_engine::export::{ExportOptions, Resize};
+use lightcraft_engine::export::{ExportOptions, MetadataPolicy, Resize};
 use serde_json::json;
 
 use super::{LIMIT_KB, QUALITY, START_NUMBER, WM_IMAGE_WIDTH, WM_INSET_X, WM_INSET_Y, WM_OPACITY, WM_POSITIONS, WM_SIZE};
@@ -177,21 +177,35 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
-    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
+    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, other_metadata, dir, photos } = dlg else { return };
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
+    let before = (opts.format.is_rendered(), opts.metadata);
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
+    if opts.format.is_rendered() != before.0 {
+        *other_metadata = Some(before.1); // the preset's own choice stands for its kind of format
+    }
     ui.add_space(4.0);
+    let rendered = opts.format.is_rendered();
     export_format_rows(ui, t, opts);
+    if opts.format.is_rendered() != rendered {
+        // a choice made for originals isn't one for rendered files: each kind shows its own again
+        let left = opts.metadata;
+        opts.metadata = other_metadata.replace(left).unwrap_or(left);
+    }
     export_color_rows(ui, t, opts);
     export_quality_rows(ui, opts, limit_kb);
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
         export_output_rows(app, ui, opts, (!*full_size).then_some(*resize), photos.as_ref().map(|(_, ids)| ids.as_slice()));
     } else {
-        // an original, or a DNG of it, still leaves its location out when this is on (and is refused
-        // when its file holds one): the setting stays in view, so it can be seen and turned off
-        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
+        // these apply to an original's sidecar and to a DNG too, and an original whose file holds what they leave
+        // out is refused: they stay in view, so they can be seen and turned off
+        export_metadata_rows(ui, opts);
+        if opts.format == lightcraft_engine::export::ExportFormat::Original && opts.metadata != MetadataPolicy::All {
+            let note = "Originals are copied unchanged: a photo whose file holds metadata this leaves out is not exported.";
+            ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+        }
     }
     ui.add_space(4.0);
     export_naming_rows(ui, opts);
@@ -378,6 +392,21 @@ fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &m
     }
 }
 
+/// Export dialog: which metadata the files carry, whatever their format.
+fn export_metadata_rows(ui: &mut egui::Ui, opts: &mut ExportOptions) {
+    use MetadataPolicy as M;
+    choice_menu(
+        ui,
+        "Metadata",
+        "exportMetadata",
+        &[(M::All, "All", "all"), (M::AllExceptCamera, "No camera", "noCamera"), (M::Copyright, "Copyright", "copyright"), (M::None, "None", "none")],
+        &mut opts.metadata,
+    );
+    if opts.metadata.includes_location() {
+        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
+    }
+}
+
 /// Export dialog: sharpening, metadata and the watermark of a rendered photo.
 fn export_output_rows(
     app: &mut LightcraftApp,
@@ -386,7 +415,7 @@ fn export_output_rows(
     resize: Option<Resize>,
     photos: Option<&[lightcraft_catalog::PhotoId]>,
 ) {
-    use lightcraft_engine::export::{MetadataPolicy as M, SharpenAmount as A, SharpenFor as S};
+    use lightcraft_engine::export::{SharpenAmount as A, SharpenFor as S};
     choice_combo(
         ui,
         "Sharpen",
@@ -398,16 +427,7 @@ fn export_output_rows(
         let amounts = [(A::Low, "Low", "low"), (A::Standard, "Standard", "standard"), (A::High, "High", "high")];
         choice_menu(ui, "Amount", "exportSharpenAmount", &amounts, &mut opts.sharpen_amount);
     }
-    choice_menu(
-        ui,
-        "Metadata",
-        "exportMetadata",
-        &[(M::All, "All", "all"), (M::AllExceptCamera, "No camera", "noCamera"), (M::Copyright, "Copyright", "copyright"), (M::None, "None", "none")],
-        &mut opts.metadata,
-    );
-    if !matches!(opts.metadata, M::None | M::Copyright) {
-        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
-    }
+    export_metadata_rows(ui, opts);
     export_watermark(app, ui, opts, resize, photos);
 }
 
@@ -1198,6 +1218,7 @@ mod sdk_export_tests {
             resize: Resize::long_edge(1080),
             preset_name: "Untouched".into(),
             limit_kb: 0,
+            other_metadata: None,
             dir: "/fixture/unchanged".into(),
             photos: None,
         };
