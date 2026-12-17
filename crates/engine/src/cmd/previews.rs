@@ -26,7 +26,7 @@ pub(crate) struct BuildSizes {
     smaller: AtomicBool,
     pub(crate) planned: u64,
     views: Option<Arc<std::sync::Mutex<crate::prep::ViewEdges>>>,
-    /// Retiring a library waits for the view write and its accounting together.
+    /// Retiring a library waits for a view write or an accepted cache hit and its accounting.
     /// Other lanes can still publish in parallel, and rendering holds no lock.
     retired: std::sync::RwLock<bool>,
 }
@@ -186,6 +186,12 @@ fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
     // Count the view only after confirming the thumbnail too. Otherwise the photo
     // is rendered again and the write below accounts for it.
     if let (Some(sizes), Some((photo, edge, requested))) = (sizes, view) {
+        // The disk reads above may outlive the library. Accept the hit only
+        // while it can still contribute to that library's saved budget.
+        let retired = sizes.retired.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *retired {
+            return false;
+        }
         sizes.record(photo, edge, requested);
     }
     !jobs.is_empty()
@@ -1485,6 +1491,23 @@ mod tests {
             reduced: None,
         };
         assert!(run_photo(jobs), "the thumbnail rendered from the view's decoded source");
+    }
+
+    // A lane can finish checking the cache after a library switch has saved its budget.
+    #[test]
+    fn a_retired_build_cannot_accept_a_cached_view() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        assert!(run_photo(jobs_for(&mut s, id, Some(512))));
+        let jobs = jobs_for(&mut s, id, Some(640));
+        let build = || super::PreviewBuild { sizes: super::BuildSizes { minimum: Some(512), ..Default::default() }, ..Default::default() };
+        let live = build();
+        let old = build();
+        old.stop_view_writes();
+        assert!(super::built_for(&jobs, Some(&live.sizes)));
+        assert!(live.sizes.prepared_edge(640) < 640, "the current build recorded the smaller cached view");
+        assert!(!super::built_for(&jobs, Some(&old.sizes)));
+        assert_eq!(old.sizes.prepared_edge(640), 640, "the old build's accounting is frozen");
     }
 
     // Given many photos, a standard preview build renders them side by side and counts every one
