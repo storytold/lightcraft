@@ -6038,6 +6038,7 @@ fn convert_to_dng_refreshes_copy_classification_and_undo_redo() {
         assert_eq!(photo.embedded_lens.as_deref(), lens);
     }
     assert_eq!(s.catalog.photo(independent).unwrap(), &independent_before);
+    let parent_after = s.catalog.photo(parent).unwrap().clone();
     let after = s.catalog.photo(copy).unwrap().clone();
     assert_eq!(after.develop, before.develop);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -6045,6 +6046,7 @@ fn convert_to_dng_refreshes_copy_classification_and_undo_redo() {
     assert_eq!(s.catalog.photo(parent).unwrap(), &parent_before);
     assert_eq!(s.catalog.photo(independent).unwrap(), &independent_before);
     s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(parent).unwrap(), &parent_after);
     assert_eq!(s.catalog.photo(copy).unwrap(), &after);
     assert_eq!(s.catalog.photo(independent).unwrap(), &independent_before);
 }
@@ -6464,6 +6466,16 @@ fn copy_as_dng_preserves_a_replaced_duplicate_output_and_refuses_it_for_restore(
     }
 }
 
+fn changed_dng_sample(original: &[u8]) -> Vec<u8> {
+    let mut changed = lightcraft_raw::decode(original).unwrap();
+    let lightcraft_raw::RawData::U16(samples) = &mut changed.data else { panic!("integer fixture") };
+    samples[0] ^= 1;
+    let bytes = lightcraft_raw::write_dng(&changed, &Default::default()).unwrap();
+    lightcraft_raw::decode(&bytes).unwrap();
+    assert_ne!(lightcraft_preview::hash_bytes(&bytes), lightcraft_preview::hash_bytes(original));
+    bytes
+}
+
 #[test]
 fn a_reused_deleted_path_does_not_claim_a_dng_restore() {
     use crate::import::{ImportMode, ImportOptions, Organize};
@@ -6487,10 +6499,7 @@ fn a_reused_deleted_path_does_not_claim_a_dng_restore() {
     let old = file_source_path(s.catalog.photo(id).unwrap());
     let wanted = std::fs::read(&old).unwrap();
     s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
-    let mut changed = lightcraft_raw::decode(&wanted).unwrap();
-    let lightcraft_raw::RawData::U16(samples) = &mut changed.data else { panic!("integer fixture") };
-    samples[0] ^= 1;
-    let other = lightcraft_raw::write_dng(&changed, &Default::default()).unwrap();
+    let other = changed_dng_sample(&wanted);
     std::fs::write(&old, &other).unwrap();
     let report = crate::import::import_with(&mut s, &[old.clone(), input], &opts).unwrap();
     assert_eq!(report.restored, [id.0], "{report:?}");
@@ -6520,8 +6529,7 @@ fn a_changed_generated_dng_never_gets_a_new_catalog_record() {
     let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
     let batch = job.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
     let output = destination.join("source.dng");
-    let mut bytes = std::fs::read(&output).unwrap();
-    bytes[0] ^= 1;
+    let bytes = changed_dng_sample(&std::fs::read(&output).unwrap());
     #[cfg(windows)]
     {
         // Worker verification denies in-place writes until commit. A name can still change.
