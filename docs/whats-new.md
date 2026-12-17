@@ -98,6 +98,11 @@
   be written to at all (or is a link) is refused before any photo is imported, naming it, since the import index must
   be saved there; a failed import-index write now names the file instead of reporting "invalid parameters".
 
+### A taller filmstrip
+- Drag the filmstrip's top edge up to make it taller, with bigger thumbnails and easier-to-read stars, as in
+  Lightroom; double-click the edge for the usual height. From the keyboard, Tab to the edge and use Up and Down,
+  Home for the usual height and End for the tallest. LightCraft remembers the height (issue #4110).
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
