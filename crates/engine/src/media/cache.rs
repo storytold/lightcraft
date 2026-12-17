@@ -379,15 +379,12 @@ impl MediaCache {
         #[cfg(not(target_arch = "wasm32"))]
         if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir) {
             let sp = crate::smart::PreviewPath::new(dir, p);
-            // Cached validation establishes pixel compatibility; existence alone cannot.
+            // Jobs for an entire selection can queue at once. Check only the route here and
+            // decode the pixels on the worker after the rendered-cache lookup.
             if self.availability.is_offline(path) {
-                if self.smart_availability.is_background() {
-                    if self.smart_availability.exists(dir, p) {
-                        return SourceRef::Smart { path: sp, decoded: None };
-                    }
-                } else if let Ok(source) = sp.load() {
-                    // Headless callers can use the validated pixels directly.
-                    return SourceRef::Smart { path: sp, decoded: Some(Box::new(source)) };
+                let usable = if self.smart_availability.is_background() { self.smart_availability.exists(dir, p) } else { sp.has_candidate() };
+                if usable {
+                    return SourceRef::Smart { path: sp };
                 }
             }
             let mut r = self.origin_ref(&p.source, max_edge);

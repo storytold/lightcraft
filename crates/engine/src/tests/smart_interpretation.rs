@@ -177,6 +177,36 @@ fn a_newer_incompatible_proxy_at_the_write_destination_is_preserved() {
 }
 
 #[test]
+fn queued_preview_jobs_revalidate_the_proxy_before_using_its_pixels() {
+    let mut x = Lib::new("deferred-preview", true);
+    let path = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
+    write_proxy(&path, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    std::fs::remove_file(&x.file).unwrap();
+    let jobs = crate::cmd::previews::jobs_for(&mut x.s, x.id, None);
+    assert!(!jobs.is_empty());
+    write_proxy(&path, Some(&SourceInfo { raw: false, ..Default::default() }), false);
+    for job in jobs {
+        assert!(job.source.load_source().is_err(), "queued jobs must not retain old pixels");
+    }
+}
+
+#[test]
+fn loupe_writes_cached_proxy_pixels_under_a_separate_key_after_discard() {
+    let mut x = Lib::new("cached-loupe", true);
+    let path = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
+    write_proxy(&path, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    std::fs::remove_file(&x.file).unwrap();
+    let first = x.s.loupe_job(x.id, 48, 32, true).unwrap().run();
+    assert!(first.loaded.as_ref().is_some_and(|source| source.from_proxy));
+    x.s.accept(&first);
+    std::fs::remove_file(&path).unwrap();
+    let next = x.s.loupe_job(x.id, 48, 32, true).unwrap();
+    assert!(matches!(next.source, crate::media::SourceRef::Loaded(ref source) if source.from_proxy));
+    let original = next.original_keys.view.expect("the original key remains a read fallback");
+    assert_ne!(next.view_cache.unwrap().1, original);
+}
+
+#[test]
 fn an_offline_render_from_the_old_interpretation_does_not_reenter_the_cache() {
     let mut x = Lib::new("stale-render", false);
     let path = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());

@@ -92,6 +92,12 @@ impl PreviewPath {
         self.candidates().into_iter().find(|path| path.exists()).unwrap_or_else(|| self.current.clone())
     }
 
+    /// A headless job can choose the proxy route without retaining pixels for the whole queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_candidate(&self) -> bool {
+        self.candidates().iter().any(|path| compatible_header(path, self.raw))
+    }
+
     /// Existing but incompatible/damaged proxies must not make the opening refresh look complete.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn needs_refresh(&self, is_stale: impl FnOnce(&Path) -> bool) -> bool {
