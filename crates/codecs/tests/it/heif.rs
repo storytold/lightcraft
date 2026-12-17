@@ -1,9 +1,9 @@
 //! HEIC/HEIF through the codec API (feature `heif`), on lossless synthetic files from
-//! `lightcraft_heif::testdata`: an iPhone-like grid with a Display P3 profile, rotation, EXIF, a
+//! `craft_heif::testdata`: an iPhone-like grid with a Display P3 profile, rotation, EXIF, a
 //! thumbnail and an HDR gain map; `nclx`-only colour; 10-bit; and hostile input.
 
+use craft_heif::testdata::{Prop, Spec, build};
 use lightcraft_codecs::*;
-use lightcraft_heif::testdata::{Prop, Spec, build};
 
 fn grey(x: u32, y: u32) -> [u16; 3] {
     [((x * 7 + y * 13) % 220 + 20) as u16, 128, 128]
@@ -78,6 +78,37 @@ fn nclx_colour_and_ten_bit() {
     // Full-range 10-bit neutral steps of 16 code values: linear values rise monotonically.
     let row: Vec<f32> = (0..64).map(|x| d.image.row(0)[x][1]).collect();
     assert!(row.windows(2).all(|w| w[1] > w[0]), "{row:?}");
+}
+
+/// A 10-bit HLG HEIF (a camera's "HDR HEIF") opens as linear Rec. 2020 light: BT.2408's 75 %
+/// reference white is 1.0 and the signal above it stays above 1.0, not untagged sRGB.
+#[test]
+fn hlg_heif_decodes_to_linear_rec2020() {
+    // BT.2020 primaries, HLG transfer, BT.2020 matrix, full range; a neutral ramp
+    let bytes = build(&Spec { bit_depth: 10, props: vec![Prop::Nclx(9, 18, 9, true)], ..Spec::new(64, 8, &|x, _| [(x * 16) as u16, 512, 512]) });
+    let d = decode(&bytes, DecodeOptions::default()).unwrap();
+    assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{:?}", d.space);
+    assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{:?}", d.space);
+    let row = d.image.row(0);
+    // 768 / 1023 is HLG's reference white
+    assert!((row[48][1] - 1.0).abs() < 0.05, "{:?}", row[48]);
+    assert!(row[63][1] > 1.5, "highlights are kept: {:?}", row[63]);
+    // the file's sample format, not the float buffer's
+    assert_eq!((d.bit_depth, d.float), (10, false));
+}
+
+/// An HLG `nclx` beside an SDR ICC profile: the samples are HLG-encoded (no ICC curve describes
+/// HLG or PQ), so the file opens as linear light, as the shared HEIF and AVIF decoders and PNG's
+/// cICP-over-iCCP rule have it; the profile of the encoded samples is not kept.
+#[test]
+fn hlg_heif_with_an_sdr_profile_still_decodes_to_linear_rec2020() {
+    let props = vec![Prop::Icc(icc::write_named(NamedSpace::Srgb)), Prop::Nclx(9, 18, 9, true)];
+    let bytes = build(&Spec { bit_depth: 10, props, ..Spec::new(64, 8, &|x, _| [(x * 16) as u16, 512, 512]) });
+    let d = decode(&bytes, DecodeOptions::default()).unwrap();
+    assert_eq!(d.space.named, Some(NamedSpace::Rec2020), "{:?}", d.space);
+    assert_eq!(d.space.trc, Some([Trc::Linear, Trc::Linear, Trc::Linear]), "{:?}", d.space);
+    assert_eq!(d.icc, None);
+    assert!((d.image.row(0)[48][1] - 1.0).abs() < 0.05, "{:?}", d.image.row(0)[48]);
 }
 
 #[test]

@@ -6,9 +6,32 @@ impl LightcraftApp {
         self.services.system_theme.as_ref().and_then(|read| read(ctx)).or_else(|| ctx.system_theme())
     }
 
+    /// Whether motion is reduced: the user's choice, else the system's Reduce Motion (off when unknown).
+    pub fn reduce_motion(&self) -> bool {
+        self.ui.settings.reduce_motion.unwrap_or(self.system_reduce_motion.unwrap_or(false))
+    }
+
+    /// Whether there is a system Reduce Motion to follow: a reader that has answered.
+    pub(crate) fn system_reduce_motion_available(&self) -> bool {
+        self.services.system_reduce_motion.is_some() && self.system_reduce_motion.is_some()
+    }
+
+    /// Read the system's Reduce Motion (`services.system_reduce_motion`) at most once a second.
+    fn follow_system_reduce_motion(&mut self) {
+        let now = self.tick_now();
+        if self.system_reduce_motion_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
+            return;
+        }
+        let Some(read) = self.services.system_reduce_motion.as_mut() else { return };
+        self.system_reduce_motion_read = Some(now);
+        self.system_reduce_motion = read();
+    }
+
     /// Restyle `ctx` when the theme the settings select (Appearance Mode, the dark and light
     /// themes, the system's appearance in Auto) is not the one it shows. A no-op otherwise.
     pub fn sync_theme(&mut self, ctx: &egui::Context) {
+        self.follow_system_reduce_motion();
+        crate::motion::sync(ctx, self.reduce_motion());
         let wanted = self.ui.settings.theme(self.system_theme(ctx));
         if theme::current(ctx) != Some(wanted) {
             theme::apply_kind(ctx, wanted);
@@ -17,14 +40,21 @@ impl LightcraftApp {
 
     /// Back from an external editor: pick up the files it saved. Reads `i.focused`, which
     /// `run_logic` does not refresh, so it belongs to the UI phase.
-    pub(super) fn check_external_editor(&mut self, ctx: &egui::Context) {
+    pub(crate) fn check_external_editor(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.ui.was_focused && !self.ui.external_edits.is_empty() {
             let ids = self.ui.external_edits.clone();
-            if let Ok(r) = self.session.execute("photo.reload", &serde_json::json!({"ids": ids}))
-                && r["reloaded"].as_array().is_some_and(|a| !a.is_empty())
-            {
-                self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
+            if let Ok(r) = self.session.execute("photo.reload", &serde_json::json!({"ids": ids})) {
+                if r["reloaded"].as_array().is_some_and(|a| !a.is_empty()) {
+                    self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
+                }
+                // only failures not reported yet; one that reads again is forgotten
+                let failed = r["failed"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let new: Vec<_> = failed.iter().filter(|f| !f["id"].as_u64().is_some_and(|id| self.ui.external_failed.contains(&id))).collect();
+                if let Some(first) = new.first() {
+                    crate::reload::report_read_failures(self, ctx, new.len(), first["error"].as_str().unwrap_or_default());
+                }
+                self.ui.external_failed = failed.iter().filter_map(|f| f["id"].as_u64()).collect();
             }
         }
         self.ui.was_focused = focused;
@@ -44,7 +74,7 @@ impl LightcraftApp {
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
         if self.memory_applied != Some(mb) && (mb > 0 || self.memory_applied.is_some()) {
-            let mb = if mb == 0 { (lightcraft_engine::memory::default_budget() >> 20) as u32 } else { mb };
+            // 0 = automatic: the default may be under the 64 MB an explicit budget needs
             let _ = self.session.execute("app.memoryBudget", &serde_json::json!({"mb": mb}));
         }
         self.memory_applied = Some(mb);
