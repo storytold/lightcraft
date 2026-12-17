@@ -219,6 +219,27 @@ fn failed_file_type_inspection_leaves_the_library_and_destination_untouched() {
     assert!(!f.root.join("Travel").exists());
 }
 
+#[test]
+fn a_deferred_type_check_error_returns_the_destination_and_filter_for_correction() {
+    let f = Fixture::new("types-retry");
+    let mut h = f.app(false);
+    h.app.run("file.importLightroom", json!({"path": f.lrcat(), "fileTypes": ["arw"]})).unwrap();
+    h.step();
+    h.step();
+    let Some(Dialog::LightroomDestination { name, .. }) = &mut h.app.ui.dialog else { panic!("expected destination") };
+    *name = "Edited name".into();
+    let chosen = destination(&h).unwrap();
+    assert!(chosen.0);
+    click(&mut h, "button:dialogOk");
+    let report = import_ends(&mut h, &f.lrcat);
+    assert!(report["error"].is_string(), "{report}");
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+    assert_eq!(destination(&h), Some(chosen));
+    let Some(Dialog::LightroomDestination { file_types, .. }) = &h.app.ui.dialog else { panic!("expected destination") };
+    assert_eq!(json!(file_types)["selected"], json!(["arw"]));
+    assert!(!f.root.join("Edited name").exists());
+}
+
 /// A new library for a filtered import waits for the catalog's type counts, read on a worker: the
 /// command returns at once, and a catalog that cannot be counted makes no library.
 #[test]
@@ -233,6 +254,7 @@ fn a_filtered_import_into_a_new_library_checks_the_catalog_in_the_background_fir
     assert!(report["error"].is_string(), "{report}");
     assert_eq!(open_dir(&h), Some(f.lib.clone()));
     assert!(!f.root.join("Travel").exists());
+    assert!(destination(&h).is_none(), "a direct import had no dialog to restore");
 }
 
 #[test]

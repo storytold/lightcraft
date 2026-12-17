@@ -358,6 +358,9 @@ pub fn confirm(app: &mut LightcraftApp, dialog: &Dialog) -> Result<Value, String
         p["paths"] = json!(std::iter::once(catalog.clone()).chain(then.iter().cloned()).collect::<Vec<_>>());
     }
     let r = app.run("file.importLightroom", p)?;
+    if *new_library && let Some(task) = &mut app.lightroom {
+        task.keep_destination(dialog);
+    }
     if !*new_library && *dont_ask {
         app.ui.settings.lightroom_import = LightroomImport::AlwaysMerge;
     }

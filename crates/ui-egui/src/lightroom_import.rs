@@ -43,6 +43,8 @@ struct NewLibraryImport {
     location: PathBuf,
     name: String,
     generation: u64,
+    /// Only a confirmation from the destination window has a draft to return to.
+    destination: Option<crate::state::Dialog>,
 }
 
 /// A Lightroom task in flight.  The receiver is polled from the egui owner thread; the activity stack shows it.
@@ -62,6 +64,13 @@ pub struct LightroomTask {
 }
 
 impl LightroomTask {
+    /// Keep a confirmed draft while the type check runs, in case the destination needs correcting.
+    pub(crate) fn keep_destination(&mut self, dialog: &crate::state::Dialog) {
+        if let Some(next) = &mut self.new_library {
+            next.destination = Some(dialog.clone());
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn new(
         s: &lightcraft_engine::Session,
@@ -359,17 +368,24 @@ fn some_original_matches(counts: &Value, req: &crate::lightroom_destination::Req
 /// Free the catalog slot and report the result. A type count that decides whether a new library is
 /// made reports nothing when it finds a match: the library and its import follow.
 fn settle(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value, mut message: String) {
-    let proceed = new_library_next(task, &mut value, &mut message);
-    if proceed.is_none() {
-        store_result(app, task, value);
-    }
     app.lightroom = None;
-    if proceed.is_none() {
-        app.toast_for(ctx, message, 6.0);
+    if let Some(next) = new_library_next(task, &mut value, &mut message) {
+        let path = task.path.to_string_lossy();
+        let Err(e) = start_new_library(app, &path, next) else { return };
+        value = json!({"error": e, "path": task.path});
+        message = crate::i18n::tr_format!("{next} was not imported: {e}", next = path, e = e);
     }
-    if let Some(next) = proceed {
-        start_new_library(app, ctx, &task.path, next);
+    // A failed check or refused folder can be corrected just like a synchronous
+    // refusal. Never replace another dialog or return to an old library.
+    if value.get("error").is_some()
+        && app.ui.dialog.is_none()
+        && let Some(dialog) = task.new_library.as_ref().and_then(|next| next.destination.as_ref())
+        && crate::lightroom_destination::keeps_open_on_error(app, dialog)
+    {
+        app.ui.dialog = Some(dialog.clone());
     }
+    store_result(app, task, value);
+    app.toast_for(ctx, message, 6.0);
 }
 
 /// The new library a finished type count leads to: `None` when this was no such count, it failed or
@@ -386,16 +402,11 @@ fn new_library_next<'a>(task: &'a LightroomTask, value: &mut Value, message: &mu
 }
 
 /// Make the library and start the import once the type count has found a match.
-fn start_new_library(app: &mut LightcraftApp, ctx: &egui::Context, catalog: &std::path::Path, next: &NewLibraryImport) {
-    let path = catalog.to_string_lossy().into_owned();
-    let started = if next.generation == app.session.library_generation() {
-        crate::lightroom_destination::create_and_import(app, &path, &next.req, &next.location, &next.name)
+fn start_new_library(app: &mut LightcraftApp, path: &str, next: &NewLibraryImport) -> Result<Value, String> {
+    if next.generation == app.session.library_generation() {
+        crate::lightroom_destination::create_and_import(app, path, &next.req, &next.location, &next.name)
     } else {
         Err(crate::i18n::tr("Another library was opened: the catalog was not imported").to_owned())
-    };
-    if let Err(e) = started {
-        app.lightroom_last = Some(json!({"error": e, "path": catalog}));
-        app.toast_for(ctx, crate::i18n::tr_format!("{next} was not imported: {e}", next = path, e = e), 6.0);
     }
 }
 
@@ -412,7 +423,8 @@ pub(crate) fn check_types_then_new_library(
     let mut started = app.run("library.inspectLightroom", json!({"path": path, "typesOnly": true}))?;
     let generation = app.session.library_generation();
     let task = app.lightroom.as_mut().ok_or_else(|| crate::i18n::tr("The file types could not be read.").to_owned())?;
-    task.new_library = Some(Box::new(NewLibraryImport { req: req.clone(), location: location.to_path_buf(), name: name.to_owned(), generation }));
+    task.new_library =
+        Some(Box::new(NewLibraryImport { req: req.clone(), location: location.to_path_buf(), name: name.to_owned(), generation, destination: None }));
     if let Some(o) = started.as_object_mut() {
         o.insert("checking".into(), json!("fileTypes"));
     }
