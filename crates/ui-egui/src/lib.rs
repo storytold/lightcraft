@@ -389,6 +389,11 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Settings ▸ Missing photos: the originals finished Lightroom imports couldn't find, waiting to be looked for on
+    /// the other drives while a search for missing photos (on the other drives or in a folder) runs or a Lightroom
+    /// import is under way ([`lightroom_import::search_other_drives`]), and the library (its generation) they are in.
+    pub other_drives_waiting: Vec<Value>,
+    pub other_drives_waiting_in: u64,
     /// File ▸ Import Lightroom Catalog… with several catalogs chosen and the first one's destination confirmed:
     /// the ones still to import, bound to the import they follow ([`lightroom_import::Batch`]).
     pub lightroom_queue: Option<lightroom_import::Batch>,

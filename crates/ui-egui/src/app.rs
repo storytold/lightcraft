@@ -193,6 +193,8 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
+            other_drives_waiting: Vec::new(),
+            other_drives_waiting_in: 0,
             lightroom_queue: None,
             lightroom_results: Vec::new(),
             review_pending: None,

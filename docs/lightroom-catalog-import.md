@@ -200,7 +200,10 @@ only when they are on this computer or on the network share the catalog itself i
 an absolute path is not looked at: the import lists it as missing with a warning and leaves the
 photo and its virtual copies out of the library. To import originals on a share, open the catalog
 from that share. A path that is not a path on this computer (a Windows drive path read on macOS or
-Linux) is not looked at either and stays catalogued as missing.
+Linux) is not looked at either and stays catalogued as missing. After the import, Settings ▸ General ▸
+Missing photos (on by default) looks for it on this computer's drives: its path below the drive
+letter, under each mount (`file.findMissingOnOtherDrives`), relinked only on proof that the file is
+that photo.
 
 ## Online-only originals
 

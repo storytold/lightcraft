@@ -312,6 +312,9 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
         show_result(app);
     }
     let imported = matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) && value.get("error").is_none();
+    // the originals this import couldn't find (not every photo missing in the library)
+    let missing_after_import =
+        imported.then(|| value.get("report").unwrap_or(&value)["missing"].as_array().cloned()).flatten().filter(|m| !m.is_empty());
     app.lightroom_last = Some(value);
     app.lightroom = None;
     app.toast_for(ctx, message, 6.0);
@@ -327,6 +330,42 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
                 app.toast_for(ctx, crate::i18n::tr_format!("{next} was not imported: {e}", next = next, e = e), 6.0);
             }
         }
+    }
+    // Settings ▸ Missing photos: the originals the import couldn't find are looked for on the other drives (once the
+    // batch's other catalogs are in, when several were chosen)
+    if let Some(paths) = missing_after_import.filter(|_| app.ui.settings.missing_other_drives_auto) {
+        search_other_drives(app, ctx, paths);
+    }
+}
+
+/// Settings ▸ Missing photos: look for `paths` (originals an import couldn't find) on the other drives, now or, while
+/// a search for missing photos runs (it took its photos before this import) or a batch's next catalog is imported,
+/// as soon as that ends. Each frame calls it with none to start what waits. Paths of a library that is no longer
+/// open are dropped. A search that can't start says so, and points to the menu item.
+pub(crate) fn search_other_drives(app: &mut LightcraftApp, ctx: &egui::Context, paths: Vec<Value>) {
+    let library = app.session.library_generation();
+    if app.other_drives_waiting_in != library {
+        app.other_drives_waiting.clear();
+        app.other_drives_waiting_in = library;
+    }
+    app.other_drives_waiting.extend(paths);
+    if app.other_drives_waiting.is_empty()
+        || app.lightroom.is_some()
+        || app.tasks.is_running("Find Missing Photos on Other Drives")
+        || app.tasks.is_running("Find Missing Photos")
+    {
+        return;
+    }
+    let paths = std::mem::take(&mut app.other_drives_waiting);
+    if let Some(Err(e)) = crate::menus::run_ui_command(app, "file.findMissingOnOtherDrives", &json!({"paths": paths})) {
+        log::warn!("the search on other drives after a Lightroom import didn't start: {e}");
+        app.toast_error(
+            ctx,
+            crate::i18n::tr_format!(
+                "The imported photos that are missing weren't looked for on the other drives ({e}): use File ▸ Find Missing Photos on Other Drives",
+                e = e
+            ),
+        );
     }
 }
 
@@ -493,6 +532,7 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value, ctx: &egui::Context
 
 /// Poll owner-thread work, commit a prepared import, and finish its archive index.
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
+    search_other_drives(app, ctx, Vec::new());
     show_result(app);
     let Some(mut task) = app.lightroom.take() else { return };
     let message = match task.rx.try_recv() {
@@ -660,6 +700,30 @@ mod tests {
         assert!(h.step_until(std::time::Duration::from_secs(20), |h| h.app.lightroom.is_none()), "its import never ended");
         let last = h.app.lightroom_last.clone().unwrap_or_default();
         assert_eq!(last["path"], serde_json::json!(next.to_string_lossy()), "{last}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings ▸ Missing photos: the search for what an import couldn't find waits while a Lightroom import runs
+    /// (the batch's next catalog), and starts once it ends.
+    #[test]
+    fn the_search_after_an_import_waits_for_the_next_catalog() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-lrsearch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.join("Library"), false).unwrap();
+        let app = crate::LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        h.step();
+        let (task, tx, _, _) = fake_import(&h);
+        h.app.lightroom = Some(task);
+        let gone = serde_json::json!(dir.join("gone.png").to_string_lossy());
+        search_other_drives(&mut h.app, &egui::Context::default(), vec![gone.clone()]);
+        for _ in 0..3 {
+            h.step();
+        }
+        assert_eq!(h.app.other_drives_waiting, vec![gone], "waits while the catalog imports");
+        tx.send(Message::Finalized(Ok(()))).unwrap();
+        assert!(h.step_until(std::time::Duration::from_secs(20), |h| h.app.other_drives_waiting.is_empty()), "never started");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

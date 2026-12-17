@@ -379,6 +379,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
+            if id == "library.findMissingOnOtherDrives" {
+                // probes every drive and reads the files it finds: on a worker thread, answered when it is done
+                let started = crate::menus::find_missing_on_other_drives_for_control(app, &params, req.reply.clone());
+                ctx.request_repaint();
+                return started;
+            }
             if id == "library.findSimilar" {
                 // reads every photo: on a worker thread, answered when it is done
                 let started = crate::find_similar::ask(app, &params, req.reply.clone());
