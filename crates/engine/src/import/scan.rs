@@ -363,11 +363,17 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     }
     // A path in Recently Deleted still offers Restore, but Import as new
     // names its copies from the file on disk, not the deleted record.
-    let todo: Vec<String> = files
-        .iter()
-        .filter(|f| by_path.get(Path::new(f)).is_none_or(|(id, ..)| input.library.photo(*id).is_some_and(|p| p.deleted)))
-        .cloned()
-        .collect();
+    let mut todo = Vec::new();
+    for file in &files {
+        if let Some((id, ..)) = by_path.get(Path::new(file)) {
+            if !input.library.photo(*id).is_some_and(|p| p.deleted) {
+                continue;
+            }
+            // A replacement may have the same size as the last preview.
+            input.cache.remove(file);
+        }
+        todo.push(file.clone());
+    }
     progress.total.store(todo.len(), Relaxed);
     // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
     // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the

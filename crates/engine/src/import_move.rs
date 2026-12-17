@@ -265,7 +265,7 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
         let sc_dst =
             if stem_named { placed.dst.with_extension(&sc_ext) } else { PathBuf::from(format!("{}.{sc_ext}", placed.dst.to_string_lossy())) };
         let r = if sc_dst.exists() {
-            match same_bytes(&sc, &sc_dst) {
+            match separate_copy(&sc, &sc_dst) {
                 Ok(true) => Ok(false),
                 Ok(false) => Err(format!("a different sidecar is already at {} (the original is kept)", sc_dst.display())),
                 Err(e) => Err(format!("{}: {e} (the original is kept)", sc_dst.display())),
@@ -337,10 +337,7 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
     match r {
         Ok(()) => Ok(dst),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_symlink(&dst) => {
-            Err(format!("the backup copy {} is a symbolic link", dst.display()))
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match same_bytes(file, &dst) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match matching_backup(file, &dst, backup) {
             Ok(true) => Ok(dst),
             Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
             Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
@@ -349,13 +346,31 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
 }
 
+/// A link to an original or its main copy does not give the import a backup.
+pub(crate) fn check_backup_path(copy: &Path, src: &Path, dst: &Path, sidecars: &[PlacedSidecar]) -> Result<(), String> {
+    let key = compare_key(copy);
+    if key == compare_key(src) || key == compare_key(dst) || sidecars.iter().any(|sc| key == compare_key(&sc.src) || key == compare_key(&sc.dst)) {
+        return Err(format!("the backup's place {} is the file being imported or its copy: no backup copy was made", copy.display()));
+    }
+    Ok(())
+}
+
+// An existing mirror may be a link to a saved copy within the chosen folder.
+// Check its target both at placement and again after the library is saved.
+fn matching_backup(file: &Path, copy: &Path, root: &Path) -> io::Result<bool> {
+    if !fs::canonicalize(copy)?.starts_with(fs::canonicalize(root)?) {
+        return Err(io::Error::other("the copy is outside the chosen backup folder"));
+    }
+    same_bytes(file, copy)
+}
+
 /// A Move's backup ([`backup_copy`] of a placed photo, at `backup`) is still there before the
 /// original is removed: the photo with the same bytes as its placed copy, and each placed sidecar
 /// beside it with the same bytes as its own (the backup mirrors the destination, so they share a
 /// folder there too). `Err`: what is missing or changed.
-pub(crate) fn backup_intact(p: &Placed, backup: &Path) -> Result<(), String> {
-    let check = |placed: &Path, copy: &Path| match same_bytes(placed, copy) {
-        Ok(true) => Ok(()),
+pub(crate) fn backup_intact(p: &Placed, backup: &Path, root: &Path) -> Result<(), String> {
+    let check = |placed: &Path, copy: &Path| match matching_backup(placed, copy, root) {
+        Ok(true) => check_backup_path(copy, &p.src, &p.dst, &p.sidecars),
         Ok(false) => Err(format!("the backup copy {} changed", copy.display())),
         Err(e) => Err(format!("the backup copy {} can't be read: {e}", copy.display())),
     };
@@ -382,11 +397,7 @@ pub(crate) fn rollback(p: &Placed) {
 /// uses a shared one. `Err` = the source was kept (why); `Ok` lists sidecars kept (path, why).
 pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     // compare the bytes now: either file may have changed since the copy was verified
-    let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
-        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
-        _ => false,
-    };
-    if !same {
+    if !separate_copy(&p.src, &p.dst).unwrap_or(false) {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
     if injected(Fault::FailRemove) {
@@ -396,7 +407,7 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        if !separate_copy(&sc.src, &sc.dst).unwrap_or(false) {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
         }
@@ -529,6 +540,15 @@ fn open_input(path: &Path) -> io::Result<(File, u64)> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     Ok((file, meta.len()))
+}
+
+// A hard link has its own name and survives unlinking src. A path through
+// a symbolic link to src would be left dangling even though its bytes match.
+fn separate_copy(src: &Path, dst: &Path) -> io::Result<bool> {
+    if fs::canonicalize(src)? == fs::canonicalize(dst)? {
+        return Err(io::Error::other("the destination points to the original"));
+    }
+    same_bytes(src, dst)
 }
 
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.

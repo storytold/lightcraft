@@ -200,22 +200,13 @@ fn back_up(
     probe_hash: Option<&str>,
 ) -> Result<String, String> {
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
-    let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
-    let is_source = |p: &Path| {
-        same(p, Path::new(source))
-            || same(p, Path::new(stored))
-            || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
-    };
-    let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
+    let sidecars = placed.map(|p| p.sidecars.as_slice()).unwrap_or_default();
+    let check = |copy: &Path| crate::import_move::check_backup_path(copy, Path::new(source), Path::new(stored), sidecars);
     let copy = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
-    if is_source(&copy) {
-        return Err(refuse(&copy));
-    }
-    for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
+    check(&copy)?;
+    for sc in sidecars {
         let c = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
-        if is_source(&c) {
-            return Err(refuse(&c));
-        }
+        check(&c)?;
     }
     Ok(copy.to_string_lossy().to_string())
 }
@@ -467,7 +458,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
         return Err(e);
     }
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &mut report);
+        let backup_root = opts.backup.as_deref().map(|b| Path::new(b.trim()));
+        finish_moves(s, placed, backup_root, log0, &mut report);
     }
     Ok(report)
 }
@@ -503,7 +495,13 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
 /// so the log is flushed first.
-fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
+fn finish_moves(
+    s: &mut Session,
+    placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
+    backup_root: Option<&Path>,
+    log0: usize,
+    report: &mut ImportReport,
+) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
@@ -518,10 +516,11 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         let from = p.src.to_string_lossy().to_string();
         // a card is never wiped while the photo has one copy only: the backup is looked at again now,
         // as the destination is (a backup drive can be unplugged while the library is saved)
-        let no_backup = match &backup {
-            Some(Err(why)) => Some(why.clone()),
-            Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
-            None => None,
+        let no_backup = match (&backup, backup_root) {
+            (Some(Err(why)), _) => Some(why.clone()),
+            (Some(Ok(to)), Some(root)) => crate::import_move::backup_intact(&p, to, root).err(),
+            (Some(Ok(_)), None) => Some("missing backup folder".into()),
+            (None, _) => None,
         };
         if let Some(why) = no_backup {
             let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());

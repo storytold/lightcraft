@@ -1731,6 +1731,38 @@ fn import_templates_read_each_cameras_serial_and_preserve_the_original_digits() 
 }
 
 #[test]
+fn fresh_import_rechecks_a_deleted_path_replaced_after_review_at_the_same_size() {
+    let root = temp_dir("camera-tags-new-bytes");
+    let file = root.join("IMG.png");
+    let mut s = Session::new().with_fs();
+    write_png(&file, 1);
+    let old = s.execute("library.import", &json!({"paths":[file]})).unwrap();
+    s.execute("photo.delete", &json!({"ids":old["imported"]})).unwrap();
+    let replace = |serial: &str| {
+        let meta = lightcraft_meta::Metadata { serial_number: Some(serial.into()), ..Default::default() };
+        write_png_with_metadata(&file, 2, None, Some(&lightcraft_meta::write_xmp(&meta, None)));
+    };
+    replace("007");
+    let path = file.to_string_lossy().to_string();
+    crate::import::scan(&mut s, std::slice::from_ref(&path));
+    let first = &s.import_probes[&path];
+    let size = first.file_size;
+    let original = first.content_hash.clone();
+    replace("008");
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), size);
+    crate::import::scan(&mut s, std::slice::from_ref(&path));
+    let reviewed = s.import_probes[&path].content_hash.clone();
+    assert_ne!(reviewed, original);
+    replace("009");
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), size);
+    let r = s.execute("library.import", &json!({"paths":[file],"onDeleted":"fresh"})).unwrap();
+    let added = s.catalog.photo(PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
+    assert_ne!(added.content_hash, reviewed);
+    assert_eq!(added.meta.serial_number, "009");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn reviewing_a_deleted_path_uses_the_cameras_current_tags_for_a_fresh_import() {
     let root = temp_dir("camera-tags-fresh");
     let source = root.join("Card/IMG.png");

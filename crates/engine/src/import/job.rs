@@ -340,6 +340,10 @@ impl ImportJob {
         for p in library.photos() {
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
+                // The path can now hold different bytes of exactly the reviewed length.
+                if let Source::File { path } = &p.source {
+                    self.cache.remove(path);
+                }
                 continue;
             }
             if let Source::File { path } = &p.source {
