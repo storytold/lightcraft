@@ -1682,9 +1682,19 @@ impl Session {
                     if let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = step
                         && let Some((original, raw, dng)) = hashes.get(id)
                     {
-                        let expected = if path == original { raw } else { dng };
-                        let actual = reads.entry(path).or_insert_with(|| cmd::missing::file_hash(path));
-                        if actual.as_ref() != Some(expected) {
+                        // Faces may have been indexed after Undo against a replacement
+                        // raw (or DNG). Both the source and destination must still match.
+                        let current = self.catalog.photo(*id).and_then(|p| match &p.source {
+                            lightcraft_catalog::Source::File { path } => Some(path),
+                            _ => None,
+                        });
+                        let matches = current.is_some_and(|from| {
+                            let (before, after) = if path == original { (dng, raw) } else { (raw, dng) };
+                            [(from, before), (path, after)]
+                                .into_iter()
+                                .all(|(file, expected)| reads.entry(file).or_insert_with(|| cmd::missing::file_hash(file)).as_ref() == Some(expected))
+                        });
+                        if !matches {
                             hashes.remove(id);
                         }
                     }

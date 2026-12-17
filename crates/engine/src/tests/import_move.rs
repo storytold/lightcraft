@@ -845,6 +845,7 @@ fn copy_import_can_exceed_the_descriptor_limit() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(CHILD), "the import child did not run");
         return;
     }
     let mut limit = getrlimit(Resource::Nofile);
@@ -860,4 +861,5 @@ fn copy_import_can_exceed_the_descriptor_limit() {
     let r = s.execute("library.import", &p).unwrap();
     assert_eq!(len(&r, "failed"), 0, "{r}");
     assert_eq!(len(&r, "imported"), std::fs::read_dir(card).unwrap().count());
+    println!("{CHILD}");
 }

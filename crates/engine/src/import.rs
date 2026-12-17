@@ -55,6 +55,7 @@ pub use files::{
     launch_path, launch_path_until,
 };
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
+pub(crate) use job::CopyOutput;
 #[cfg(test)]
 use job::PreparedItem;
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
