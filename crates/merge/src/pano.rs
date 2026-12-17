@@ -53,6 +53,10 @@ impl Default for PanoOptions {
 /// The largest panorama, in megapixels (Lightroom's limit too); a bigger one is scaled down.
 pub const MAX_MEGAPIXELS: f64 = 512.0;
 
+/// The smallest output size limit the stitch keeps, in megapixels: a smaller one is raised to it.
+/// Photos with fewer pixels still make a smaller panorama (they are never scaled up).
+pub const MIN_MEGAPIXELS: f64 = 0.1;
+
 /// Most frames one stitch accepts: pair matching compares every pair of frames (n(n−1)/2 runs), so an
 /// unbounded frame count is quadratic CPU as well as quadratic memory while the frames load. A panorama
 /// with more than [`MAX_FRAMES`] shots is refused with an error, not attempted.
@@ -238,7 +242,21 @@ fn exif_focal(frame: &Frame) -> Option<f64> {
 }
 
 /// Stitch `frames` (oriented, linear) into a panorama.
-pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Result<PanoResult> {
+pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Result<PanoResult> {
+    stitch_with(frames, opts, progress, &|_| Ok(()))
+}
+
+/// [`stitch`], asking `canvas` before the photos are projected whether the panorama may be made:
+/// it gets the panorama's size at the photos' own resolution, within the longest-edge limit and
+/// before any size limit (megapixels), known only once the canvas is laid out (overlapping photos
+/// make it smaller than the sum of their pixels). An `Err` from it is returned as
+/// [`MergeError::Refused`], and nothing is projected.
+pub fn stitch_with(
+    mut frames: Vec<Frame>,
+    opts: &PanoOptions,
+    progress: &Progress,
+    canvas: &dyn Fn(f64) -> std::result::Result<(), String>,
+) -> Result<PanoResult> {
     let n = frames.len();
     if n < 2 {
         return Err(MergeError::TooFew(n, 2));
@@ -263,7 +281,7 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
         return Err(MergeError::NoOverlap(format!("the field of view ({:.0}°) is too wide for a perspective projection", fov.0)));
     }
     // output scale: native resolution, limited to max_megapixels and the longest edge
-    let max_px = if opts.max_megapixels.is_nan() { MAX_MEGAPIXELS } else { opts.max_megapixels.clamp(0.1, MAX_MEGAPIXELS) } * 1e6;
+    let max_px = if opts.max_megapixels.is_nan() { MAX_MEGAPIXELS } else { opts.max_megapixels.clamp(MIN_MEGAPIXELS, MAX_MEGAPIXELS) } * 1e6;
     let surface = (bx1 - bx0) * (by1 - by0);
     // Bundle adjustment fits the focal length freely, and a few wide frames can settle it below the
     // lens's: the canvas, sized from it, then holds fewer pixels than the photos do. The lens's own
@@ -271,7 +289,9 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
     // of a frame is then one pixel of the photo, and nothing is upsampled past that.
     let lens = used.iter().filter_map(|&i| exif_focal(&frames[i])).fold(0.0, f64::max);
     let native = if fmed > 0.0 { (lens / fmed).max(1.0) } else { 1.0 };
-    let s = (max_px / surface).sqrt().min(MAX_EDGE / (bx1 - bx0).max(by1 - by0)).min(native);
+    let own = (MAX_EDGE / (bx1 - bx0).max(by1 - by0)).min(native);
+    canvas(surface * own * own / 1e6).map_err(MergeError::Refused)?;
+    let s = (max_px / surface).sqrt().min(own);
     let f_out = fmed * s;
     let (ox, oy) = (bx0 * s, by0 * s);
     let (cw, ch) = (((bx1 - bx0) * s).ceil() as usize + 1, ((by1 - by0) * s).ceil() as usize + 1);
@@ -290,7 +310,7 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
         .collect();
 
     // resample every used frame onto its tile
-    let tiles: Vec<Option<Tile>> = (0..n)
+    let mut tiles: Vec<Option<Tile>> = (0..n)
         .into_par_iter()
         .map(|i| {
             let c = cams[i]?;
@@ -361,28 +381,50 @@ pub fn stitch(mut frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -
     }
     check(progress, 0.7, "Blending")?;
     let mut blender = Blender::new(pw, ph, levels);
-    for (i, t) in tiles.into_iter().enumerate() {
-        let Some(t) = t else { continue };
+    for i in 0..tiles.len() {
+        // the weights become the fill weights in place; only the other tiles' colours are read below
+        let Some(mut wgt) = tiles[i].as_mut().map(|t| std::mem::take(&mut t.wgt)) else { continue };
+        let Some(t) = &tiles[i] else { continue };
         let g = gains[i] as f32;
         let mut vals = Buf::new(t.w, t.h, 3);
         let mut mask = Buf::new(t.w, t.h, 1);
-        vals.data.par_chunks_mut(t.w * 3).zip(mask.data.par_chunks_mut(t.w)).enumerate().for_each(|(ty, (values, mask))| {
-            for tx in 0..t.w {
-                let k = ty * t.w + tx;
-                if t.wgt[k] > 0.0 {
-                    for c in 0..3 {
-                        values[tx * 3 + c] = (t.rgb[k][c] * g).max(1e-6).ln();
+        vals.data.par_chunks_mut(t.w * 3).zip(mask.data.par_chunks_mut(t.w)).zip(wgt.par_chunks_mut(t.w)).enumerate().for_each(
+            |(ty, ((values, mask), wgt))| {
+                for tx in 0..t.w {
+                    let (x, y) = (t.x0 + tx, t.y0 + ty);
+                    let l = label[y * pw + x];
+                    // outside its frame, a tile takes the seam owner's value rather than its own push-pull
+                    // fill: near a seam both pyramids then hold the same picture and their bands cancel
+                    // instead of overshooting brighter than every input
+                    let src = if wgt[tx] > 0.0 {
+                        Some((t.rgb[ty * t.w + tx], g))
+                    } else if let Some(Some(o)) = tiles.get(l as usize)
+                        && x >= o.x0
+                        && y >= o.y0
+                        && x < o.x0 + o.w
+                        && y < o.y0 + o.h
+                    {
+                        wgt[tx] = 1.0;
+                        Some((o.rgb[(y - o.y0) * o.w + x - o.x0], gains[l as usize] as f32))
+                    } else {
+                        None
+                    };
+                    if let Some((p, g)) = src {
+                        for c in 0..3 {
+                            values[tx * 3 + c] = (p[c] * g).max(1e-6).ln();
+                        }
+                    }
+                    if l == i as u16 {
+                        mask[tx] = 1.0;
                     }
                 }
-                if label[(t.y0 + ty) * pw + t.x0 + tx] == i as u16 {
-                    mask[tx] = 1.0;
-                }
-            }
-        });
-        push_pull(&mut vals, &t.wgt);
+            },
+        );
+        push_pull(&mut vals, &wgt);
         blender.add(t.x0, t.y0, vals, mask);
         check(progress, 0.7 + 0.2 * (i + 1) as f32 / n as f32, "Blending")?;
     }
+    drop(tiles);
     let out = blender.finish();
     let mut image = Rgb32f::new(cw, ch);
     let mut alpha = Plane::new(cw, ch);

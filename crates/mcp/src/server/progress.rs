@@ -2,13 +2,13 @@
 //! serving thread; only stdin and stdout move to transport threads. Other calls wait in order.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use super::{Server, response};
 use crate::backend::ProgressHook;
@@ -46,14 +46,93 @@ fn read_input(input: impl BufRead, tx: Sender<Input>) {
     }
 }
 
+// Both normal service and a failed startup own process stdin until exit.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+const STARTUP_BYTES: u64 = 1024 * 1024;
+
+/// Carry the original token through serialization. Parsing an integer beyond
+/// u64 as a JSON Value can silently round it to a different request id.
+#[derive(serde::Deserialize)]
+struct Handshake {
+    jsonrpc: String,
+    method: Option<String>,
+    id: Option<Box<RawValue>>,
+}
+
+#[derive(serde::Serialize)]
+struct Refusal {
+    jsonrpc: &'static str,
+    id: Box<RawValue>,
+    error: Value,
+}
+
+/// Only a complete initialize line gets a reply. Ignore notifications,
+/// responses and unrelated requests without consuming the handshake's id.
+fn initialization_id(input: impl BufRead) -> Option<Box<RawValue>> {
+    let mut input = input.take(STARTUP_BYTES);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        input.read_line(&mut line).ok()?;
+        // Take reports EOF at the byte limit, even in the middle of a frame.
+        if !line.ends_with('\n') {
+            return None;
+        }
+        // Serde also accepts a positional array for a struct. A JSON-RPC
+        // request must be an object, never an array of its field values.
+        if !line.trim_start().starts_with('{') {
+            continue;
+        }
+        let msg: Handshake = serde_json::from_str(&line).ok()?;
+        if msg.jsonrpc != "2.0" || msg.method.as_deref() != Some("initialize") {
+            continue;
+        }
+        let Some(id) = msg.id else { continue };
+        // MCP request ids are strings or integers. RawValue already checked
+        // the JSON token syntax. Exclude fractions, exponents and other types.
+        let token = id.get();
+        let integer = token.strip_prefix('-').unwrap_or(token).bytes().all(|byte| byte.is_ascii_digit());
+        if integer || serde_json::from_str::<String>(token).is_ok() {
+            return Some(id);
+        }
+    }
+}
+
+fn refusal(input: impl BufRead, message: &str) -> Option<String> {
+    let id = initialization_id(input)?;
+    serde_json::to_string(&Refusal { jsonrpc: "2.0", id, error: json!({"code":-32000,"message":message}) }).ok()
+}
+
 impl Server {
+    /// Best-effort initialization error when the backend could not be opened.
+    /// Like `serve_stdio`, call only just before process exit. A client may
+    /// neither finish its request nor drain the reply, so bound both together.
+    pub fn reject_stdio(message: &str) {
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() || STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let message = message.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().name("mcp-initialize".into()).spawn(move || {
+            if let Some(reply) = refusal(stdin.lock(), &message) {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{reply}").and_then(|()| out.flush());
+            }
+            let _ = tx.send(());
+        });
+        if worker.is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
     /// Serve process stdin once, writing replies to `output` (normally stdout).
     ///
     /// The caller must finish the process after this returns. On output failure, the single
     /// stdin worker can remain blocked until process exit; it owns no backend or borrowed data.
     /// Further calls are refused, including after EOF, so blocked readers cannot accumulate.
     pub fn serve_stdio(&mut self, output: impl Write + Send) -> std::io::Result<()> {
-        static STARTED: AtomicBool = AtomicBool::new(false);
         if STARTED.swap(true, Ordering::AcqRel) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "MCP stdin already claimed"));
         }
@@ -230,6 +309,54 @@ mod shutdown_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_startup_only_answers_an_initialization_request() {
+        let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let request = r#"{"jsonrpc":"2.0","method":"initialize","id":0}"#;
+        let ping = r#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+        let response = r#"{"jsonrpc":"2.0","result":{},"id":1}"#;
+        let input = format!("\n{notification}\n{ping}\n{response}\n{request}\r\n");
+        assert_eq!(initialization_id(input.as_bytes()).unwrap().get(), "0");
+        for line in [
+            notification,
+            ping,
+            response,
+            r#"{"jsonrpc":"2.0","method":"initialize"}"#,
+            r#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#,
+            r#"{"jsonrpc":"1.0","method":"initialize","id":9}"#,
+            r#"["2.0","initialize",7]"#,
+            "{",
+        ] {
+            assert!(initialization_id(format!("{line}\n").as_bytes()).is_none());
+        }
+        for id in ["null", "true", "[]", "{}", "1.25"] {
+            let invalid = format!(r#"{{"jsonrpc":"2.0","method":"initialize","id":{id}}}"#);
+            assert!(initialization_id(format!("{invalid}\n").as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn rejection_preserves_the_request_id_without_numeric_rounding() {
+        for id in [r#""a\n\"b""#, r#""""#, "-7", "18446744073709551617"] {
+            let line = format!(r#"{{"jsonrpc":"2.0","method":"initialize","id":{id}}}"#);
+            let reply = refusal(format!("{line}\n").as_bytes(), "busy").unwrap();
+            let parsed: Handshake = serde_json::from_str(&reply).unwrap();
+            assert_eq!(parsed.id.unwrap().get(), id);
+        }
+    }
+
+    #[test]
+    fn startup_limit_never_turns_a_prefix_into_a_frame() {
+        let mut line = String::from(r#"{"jsonrpc":"2.0","method":"initialize","id":7}"#);
+        assert!(initialization_id(line.as_bytes()).is_none());
+        line.push_str(&" ".repeat(STARTUP_BYTES as usize - 1 - line.len()));
+        line.push('\n');
+        assert_eq!(initialization_id(line.as_bytes()).unwrap().get(), "7");
+        line.pop();
+        line.push_str(" x\n");
+        assert!(initialization_id(line.as_bytes()).is_none());
+    }
 
     #[test]
     fn transport_lock_recovers_after_panic() {
