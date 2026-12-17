@@ -849,20 +849,22 @@ fn preview_fitted_look(photo: &lightcraft_catalog::Photo) -> bool {
 #[derive(Clone, Copy)]
 struct Ages {
     look: bool,
-    source: bool,
+    /// The raw decode version the proxy needs ([`crate::smart::source_version_for`]); 0 for a photo that is not a
+    /// raw developed from its sensor data.
+    source: u32,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Ages {
     fn of(p: &lightcraft_catalog::Photo) -> Ages {
-        Ages { look: preview_fitted_look(p), source: p.develops_raw() }
+        Ages { look: preview_fitted_look(p), source: if p.develops_raw() { crate::smart::source_version_for(&p.format) } else { 0 } }
     }
     /// Whether the complete proxy at `path` is out of date in a way that applies to this photo: for the look (an older
     /// fit, or an older encoding, [`crate::smart::is_stale_for`]) or for the raw decode. Never when any of
     /// its versions comes from a newer build: rewriting it would take that one back (a build with all of them is the
     /// one to bring it up to date).
     fn stale(self, path: &std::path::Path) -> bool {
-        !crate::smart::from_newer_build(path) && (crate::smart::is_stale_for(path, self.look) || (self.source && crate::smart::source_stale(path)))
+        !crate::smart::from_newer_build(path) && (crate::smart::is_stale_for(path, self.look) || crate::smart::source_stale_below(path, self.source))
     }
 }
 
@@ -1517,14 +1519,26 @@ mod smart_provenance_tests {
         ];
         for (i, source) in sources.into_iter().enumerate() {
             let target = dir.join(format!("missing-{i}.lcsp"));
-            let counts =
-                smart_run(&dir, false, false, vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true })], None).unwrap();
+            let counts = smart_run(
+                &dir,
+                false,
+                false,
+                vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+                None,
+            )
+            .unwrap();
             assert_eq!((counts.built, counts.repaired, counts.failed.len()), (0, 0, 1));
             assert!(!target.exists());
         }
         let source = SourceRef::Smart { path: legacy.clone() };
-        let counts =
-            smart_run(&dir, false, false, vec![(PhotoId(1), legacy.clone(), Some(source), Ages { look: true, source: true })], None).unwrap();
+        let counts = smart_run(
+            &dir,
+            false,
+            false,
+            vec![(PhotoId(1), legacy.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+            None,
+        )
+        .unwrap();
         assert_eq!((counts.built, counts.repaired, counts.failed.len()), (1, 0, 0));
         assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1699,8 +1713,14 @@ mod smart_provenance_tests {
                 }));
                 let origin = Source::File { path: dir.join("original.arw").to_string_lossy().into_owned() };
                 let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
-                let counts =
-                    smart_run(&dir, false, false, vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true })], None).unwrap();
+                let counts = smart_run(
+                    &dir,
+                    false,
+                    false,
+                    vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+                    None,
+                )
+                .unwrap();
                 assert_ne!(crate::lens_profiles::cache_key(), before);
                 if let Some(bytes) = &existing {
                     assert_eq!(std::fs::read(&target).unwrap(), *bytes, "a reload never replaces the previous destination");
@@ -1719,7 +1739,10 @@ mod smart_provenance_tests {
                 crate::lens_profiles::reload();
                 std::fs::write(&target, &old).unwrap();
                 let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
-                super::refresh_stale(&dir, vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true })]);
+                super::refresh_stale(
+                    &dir,
+                    vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+                );
                 assert_eq!(std::fs::read(&target).unwrap(), old);
                 assert!(!crate::smart::look_checked(&dir));
 
@@ -1727,7 +1750,10 @@ mod smart_provenance_tests {
                 let pixels = image.clone();
                 session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((pixels.clone(), Default::default()))));
                 let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
-                super::refresh_stale(&dir, vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: true })]);
+                super::refresh_stale(
+                    &dir,
+                    vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+                );
                 assert!(!crate::smart::is_stale_for(&target, true));
                 assert!(crate::smart::look_checked(&dir));
                 // Reset the marker before the next race attempt.
@@ -1755,7 +1781,7 @@ mod smart_provenance_tests {
         let first_source = src(&mut session);
         session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((image.clone(), Default::default()))));
         let second_source = src(&mut session);
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: crate::smart::SOURCE_VERSION };
         super::refresh_stale(
             &dir,
             vec![(PhotoId(1), first.clone(), Some(first_source), ages), (PhotoId(2), second.clone(), Some(second_source.clone()), ages)],

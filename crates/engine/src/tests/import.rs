@@ -5889,3 +5889,67 @@ fn reload_repairs_old_source_classification_without_replacing_edits() {
         assert_eq!(s.catalog.photo(id).unwrap(), &repaired);
     }
 }
+
+/// Review of #1273: the decode change behind `smart::SOURCE_VERSION` 2 touches only CRW, ERF and MEF (white balance
+/// estimated when the file records none), so a smart preview of another raw from version 1 stays as it is while a
+/// CRW's is rebuilt from its original.
+#[test]
+fn a_decode_change_for_some_raw_formats_rebuilds_only_their_smart_previews() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let src = temp_dir("smartsource-format-src");
+    let lib = temp_dir("smartsource-format-lib");
+    for (name, seed) in [("a.png", 3), ("b.png", 9)] {
+        write_png(&src.join(name), seed);
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let paths: Vec<String> = ["a.png", "b.png"].iter().map(|n| src.join(n).to_string_lossy().to_string()).collect();
+    s.execute("library.import", &json!({ "paths": paths })).unwrap();
+    let find = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (arw, crw) = (find(&s, "a.png"), find(&s, "b.png"));
+    for (id, format) in [(arw, "ARW"), (crw, "CRW")] {
+        let mut raw = (**s.catalog.photo(id).unwrap()).clone();
+        raw.format = format.into();
+        raw.kind = lightcraft_catalog::MediaKind::Raw;
+        s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [arw.0, crw.0], "active": arw.0})).unwrap();
+    let dir = s.media.smart_dir.clone().unwrap();
+    let file = |s: &Session, id| crate::smart::sharded_file_path(&dir, &s.catalog.photo(id).unwrap().clone());
+    let (arw_file, crw_file) = (file(&s, arw), file(&s, crw));
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let plain = s.media.file_loader.clone().unwrap();
+    s.media.file_loader = Some(look_loader(plain, test_tone(1.5), calls.clone()));
+    let r = s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!(r["built"].as_u64(), Some(2), "{r}");
+
+    // both proxies written before the CRW/ERF/MEF white-balance change
+    for f in [&arw_file, &crw_file] {
+        edit_smart_header(f, |h| h["source_version"] = json!(1));
+    }
+    let arw_bytes = std::fs::read(&arw_file).unwrap();
+    for id in [arw, crw] {
+        s.media.forget(id);
+    }
+    calls.store(0, Ordering::SeqCst);
+    let r = s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(2), Some(1)), "{r}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "only the CRW's original is read");
+    assert!(std::fs::read(&arw_file).unwrap() == arw_bytes, "an ARW's proxy is not rebuilt for a CRW/ERF/MEF change");
+    assert_eq!(smart_header(&crw_file)["source_version"], json!(crate::smart::SOURCE_VERSION));
+
+    // the opening scan at the new version leaves the ARW alone too
+    edit_smart_header(&crw_file, |h| h["source_version"] = json!(1));
+    crate::smart::mark_look_checked(&dir).unwrap();
+    std::fs::write(dir.join("source-version"), b"1\n").unwrap();
+    for id in [arw, crw] {
+        s.media.forget(id);
+    }
+    calls.store(0, Ordering::SeqCst);
+    crate::cmd::previews::refresh_stale_smart_previews(&mut s).unwrap().join().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the CRW");
+    assert!(std::fs::read(&arw_file).unwrap() == arw_bytes);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
