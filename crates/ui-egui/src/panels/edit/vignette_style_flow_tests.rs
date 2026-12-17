@@ -383,6 +383,16 @@ impl Drop for Fixture {
     }
 }
 
+/// The longest English choice takes the room its neighbours don't need, rather than breaking inside the word.
+#[test]
+fn vignette_style_labels_keep_to_one_line() {
+    for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default] {
+        let f = Fixture::new(width, crate::i18n::Locale::En);
+        let heights = OPTIONS.map(|(_, label, _)| f.texts.iter().find(|text| text.text == label).expect("the label is drawn").rect.height());
+        assert!(heights.iter().all(|height| (height - heights[1]).abs() < 1.0), "width={width} heights={heights:?}");
+    }
+}
+
 #[test]
 fn vignette_style_actual_parent_all_choices_and_selected_reactivation_match_the_genuine_command() {
     let mut f = Fixture::normal();

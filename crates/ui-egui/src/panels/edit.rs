@@ -149,12 +149,12 @@ fn vignette_style(
                 ui.disable();
             }
             let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(1.0)).max(1.0);
-            let cell_width = ((width - 2.0 * gap.inline) / 3.0).max(1.0);
+            let cells = choice_widths(ui, (width - 2.0 * gap.inline).max(3.0), styles.map(|(_, label, _)| crate::i18n::tr(label)));
             let mut activated = None;
             let mut body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap.inline;
-                    for (index, (_, label, key)) in styles.iter().enumerate() {
+                    for (index, ((_, label, key), cell_width)) in styles.iter().zip(cells).enumerate() {
                         ui.allocate_ui_with_layout(egui::vec2(cell_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.set_min_width(cell_width);
                             ui.set_max_width(cell_width);
@@ -201,6 +201,17 @@ fn vignette_style(
         })
         .inner;
     if interactive && app.session.active() == Some(owner) { picked.and_then(|index| styles.get(index).map(|(style, _, _)| *style)) } else { None }
+}
+
+/// How wide each of three radio choices in a row of `width` is: room for its own label, with the rest shared equally,
+/// so a longer word isn't broken while its neighbours have room to spare. Equal thirds when the labels don't all fit.
+fn choice_widths(ui: &egui::Ui, width: f32, labels: [&str; 3]) -> [f32; 3] {
+    let font = Tokens::role(ui, TypeRole::Body);
+    let texts = labels.map(|label| ui.painter().layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x.ceil());
+    let rest = (width - texts.iter().sum::<f32>()) / 3.0;
+    // the mark and its gap take less than a control's height
+    let mark = craft::ui::runtime::env::Env::of(ui).tokens.size.control.md;
+    if rest >= mark { texts.map(|text| text + rest) } else { [width / 3.0; 3] }
 }
 
 /// The camera photo `id` was taken with, maker and model ([`lightcraft_catalog::Meta::camera_name`]), on its own line
