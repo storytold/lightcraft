@@ -208,6 +208,13 @@ fn known(set: &BTreeSet<String>, id: &str) -> bool {
     }
 }
 
+/// Whether a `cmd:` reference names only engine commands. A wildcard that also matches a UI-only id
+/// (a `UI_COMMANDS` id the engine doesn't run) is refused: the CLI and MCP can't run all it reaches.
+fn engine_only(id: &str, engine: &BTreeSet<String>, ui: &BTreeSet<String>) -> bool {
+    let reaches_ui_only = |prefix: &str| ui.iter().any(|u| u.starts_with(prefix) && !engine.contains(u));
+    known(engine, id) && !id.strip_suffix('*').is_some_and(reaches_ui_only)
+}
+
 /// Reference problems (empty = OK). `file_lines` returns a repository file's line count (None = missing).
 pub fn check(doc: &Doc, commands: &BTreeSet<String>, controls: &BTreeSet<String>, file_lines: impl Fn(&str) -> Option<usize>) -> Vec<String> {
     let mut out = doc.errors.clone();
@@ -231,10 +238,12 @@ pub fn check(doc: &Doc, commands: &BTreeSet<String>, controls: &BTreeSet<String>
 /// `yes` is computed, never written: a done or partial row is `yes` when it cites at least one
 /// `` `cmd:` `` and every one is an engine command (`lightcraft-cli commands`, the registry the CLI
 /// and the MCP server load). A `UI_COMMANDS` id makes a row live in the desktop app only, so it
-/// doesn't count. Otherwise the row keeps its hand-written `` `headless:no` ``/`` `headless:partial` ``
-/// with a `` `reach:window` ``, `` `reach:os` `` or `` `reach:engine-gap` ``, or is `unknown`.
-pub fn headless(row: &Row, engine: &BTreeSet<String>) -> Result<(&'static str, Option<&'static str>), String> {
-    let computed = matches!(row.status, Status::Done | Status::Partial) && !row.cmds.is_empty() && row.cmds.iter().all(|c| known(engine, c));
+/// doesn't count, and a wildcard that also matches such an id doesn't count either. Otherwise the row
+/// keeps its hand-written `` `headless:no` ``/`` `headless:partial` `` with a `` `reach:window` ``,
+/// `` `reach:os` `` or `` `reach:engine-gap` ``, or is `unknown`.
+pub fn headless(row: &Row, engine: &BTreeSet<String>, ui: &BTreeSet<String>) -> Result<(&'static str, Option<&'static str>), String> {
+    let computed =
+        matches!(row.status, Status::Done | Status::Partial) && !row.cmds.is_empty() && row.cmds.iter().all(|c| engine_only(c, engine, ui));
     let at = format!("{DOC}:{}: {}", row.line, row.id);
     let reach = match row.reach.as_deref() {
         None => None,
@@ -257,13 +266,13 @@ pub fn headless(row: &Row, engine: &BTreeSet<String>) -> Result<(&'static str, O
 }
 
 /// Hand-mark problems ([`headless`] errors) of every row.
-pub fn check_headless(doc: &Doc, engine: &BTreeSet<String>) -> Vec<String> {
-    doc.rows.iter().filter_map(|r| headless(r, engine).err()).collect()
+pub fn check_headless(doc: &Doc, engine: &BTreeSet<String>, ui: &BTreeSet<String>) -> Vec<String> {
+    doc.rows.iter().filter_map(|r| headless(r, engine, ui).err()).collect()
 }
 
 /// The RFC-0052 summary line: rows by `headless:` value, `no` split by `reach:`.
-pub fn headless_line(doc: &Doc, engine: &BTreeSet<String>) -> String {
-    let values: Vec<(&str, Option<&str>)> = doc.rows.iter().map(|r| headless(r, engine).unwrap_or(("unknown", None))).collect();
+pub fn headless_line(doc: &Doc, engine: &BTreeSet<String>, ui: &BTreeSet<String>) -> String {
+    let values: Vec<(&str, Option<&str>)> = doc.rows.iter().map(|r| headless(r, engine, ui).unwrap_or(("unknown", None))).collect();
     let count = |v: &str| values.iter().filter(|h| h.0 == v).count();
     let no = |r: &str| values.iter().filter(|h| h.0 == "no" && h.1 == Some(r)).count();
     format!(
@@ -457,8 +466,9 @@ pub fn run(root: &Path, write: bool) -> Result<(), String> {
     let doc = parse(&md);
     let menus = menu_sources(&root.join("crates/ui-egui/src"))?;
     let engine = registry("commands")?;
+    let ui: BTreeSet<String> = ui_command_ids(&menus).into_iter().collect();
     let mut commands = engine.clone();
-    commands.extend(ui_command_ids(&menus));
+    commands.extend(ui.iter().cloned());
     let controls = registry("controls")?;
     let mut problems = check(&doc, &commands, &controls, |p| {
         let full = root.join(p);
@@ -467,9 +477,9 @@ pub fn run(root: &Path, write: bool) -> Result<(), String> {
     let gaps = std::fs::read_to_string(root.join(GAPS)).map_err(|e| format!("{GAPS}: {e}"))?;
     problems.extend(check_gaps(&gaps));
     problems.extend(check_headers(root)?);
-    problems.extend(check_headless(&doc, &engine));
+    problems.extend(check_headless(&doc, &engine, &ui));
 
-    let table = format!("{}\n{}\n", summary_table(&doc), headless_line(&doc, &engine));
+    let table = format!("{}\n{}\n", summary_table(&doc), headless_line(&doc, &engine, &ui));
     println!("Lightroom parity ({DOC}): {} rows, {} references\n", doc.rows.len(), doc.refs.len());
     print!("{table}");
     if write {
@@ -674,22 +684,42 @@ old
 ";
         let d = parse(md);
         let engine = set(&["library.import", "develop.exposure"]);
-        let v: Vec<_> = d.rows.iter().map(|r| headless(r, &engine)).collect();
+        let ui = set(&["view.detail"]);
+        let v: Vec<_> = d.rows.iter().map(|r| headless(r, &engine, &ui)).collect();
         assert_eq!(v[0], Ok(("yes", None)), "every cited id is an engine command (a prefix matches too)");
         assert_eq!(v[1], Ok(("unknown", None)), "a UI_COMMANDS id doesn't make a row yes");
         assert_eq!(v[2], Ok(("unknown", None)), "no `cmd:` to look up");
         assert_eq!(v[3], Ok(("unknown", None)), "a missing feature isn't reachable");
         assert_eq!(v[4], Ok(("no", Some("window"))));
         assert_eq!(v[5], Ok(("partial", Some("os"))));
-        assert!(check_headless(&d, &engine).is_empty());
-        let line = headless_line(&d, &engine);
+        assert!(check_headless(&d, &engine, &ui).is_empty());
+        let line = headless_line(&d, &engine, &ui);
         assert!(line.contains("**1 yes**, 1 no (window 1, os 0, engine-gap 0), 1 partial, 3 unknown of 6 rows"), "{line}");
+    }
+
+    #[test]
+    fn wildcard_that_reaches_a_ui_only_command_is_not_yes() {
+        // `view.*` reaches the UI-only `view.detail`, which the CLI and MCP can't run; `view.z*` only
+        // reaches `view.zoom`, which the engine runs too (the UI menu shows it as well).
+        let engine = set(&["view.zoom", "library.import"]);
+        let ui = set(&["view.detail", "view.zoom"]);
+        let d = parse(
+            "## S\n\n\
+             | LR-S-SPAN | s | P0 | ✅ | `cmd:view.*` | |\n\
+             | LR-S-ENGINE | e | P0 | ✅ | `cmd:library.*` | |\n\
+             | LR-S-SHARED | h | P0 | ✅ | `cmd:view.z*` | |\n",
+        );
+        let v: Vec<_> = d.rows.iter().map(|r| headless(r, &engine, &ui)).collect();
+        assert_eq!(v[0], Ok(("unknown", None)), "a wildcard that reaches a UI-only id isn't yes");
+        assert_eq!(v[1], Ok(("yes", None)), "a wildcard over engine commands only is yes");
+        assert_eq!(v[2], Ok(("yes", None)), "a UI id the engine also runs doesn't block a wildcard");
     }
 
     #[test]
     fn bad_headless_marks_are_refused() {
         let row = |evidence: &str| format!("## S\n\n| LR-S-X | x | P0 | ✅ | {evidence} | |\n");
         let engine = set(&["library.import"]);
+        let ui = set(&["view.detail"]);
         for (evidence, want) in [
             ("`cmd:view.detail` `headless:yes`", "is never written"),
             ("`cmd:view.detail` `headless:no`", "needs a `reach:`"),
@@ -698,7 +728,7 @@ old
             ("`cmd:view.detail` `headless:maybe` `reach:os`", "not no, partial or unknown"),
             ("`cmd:library.import` `headless:no` `reach:window`", "every `cmd:` it cites is an engine command"),
         ] {
-            let errs = check_headless(&parse(&row(evidence)), &engine);
+            let errs = check_headless(&parse(&row(evidence)), &engine, &ui);
             assert!(errs.iter().any(|e| e.contains(want)), "{evidence}: {errs:?}");
         }
     }
