@@ -1801,6 +1801,28 @@ fn second_window_shows_the_active_photo() {
 }
 
 #[test]
+fn second_window_tiles_keep_their_thumbnails_when_the_main_grid_evicts_its_own() {
+    let library = SyntheticLibrary::with_photos("second-idle", 3);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids": &ids[..2], "active": ids[0]}));
+    // Simulate a full main grid scrolled past the selection. Only the third
+    // photo still belongs to the main grid's working set.
+    let keep = [ids[2]].into_iter().collect();
+    for mode in ["compare", "survey"] {
+        exec(&mut h, "view.secondWindow", json!({"view":mode}));
+        assert!(h.settle(SETTLE));
+        assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()));
+        h.app.renderer.evict_thumbs(&keep, keep.len());
+        assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()), "{mode} would have to remake a visible thumbnail");
+    }
+    exec(&mut h, "view.secondWindow", json!({"show":false}));
+    h.step();
+    h.app.renderer.evict_thumbs(&keep, keep.len());
+    assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_none()));
+}
+
+#[test]
 fn second_window_grid_and_comparisons_select_without_changing_the_main_view() {
     use crate::render::Slot;
     let library = SyntheticLibrary::with_photos("second-views", 5);

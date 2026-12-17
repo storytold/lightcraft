@@ -152,6 +152,9 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
         ui.painter().with_clip_rect(image).galley(text, caption, t.text);
         image.max.y = text.y - gap;
     }
+    // Compare and Survey use a thumbnail while the fitted render loads.
+    // Keep it visible to the main grid's eviction pass just like a Grid cell.
+    app.renderer.second_grid.insert(id);
     if let Some(slot) = slot {
         compare::request_thumb(app, id);
         let (drawn, requested) = super::fit_photo(app, ui, id, image, slot);
@@ -159,7 +162,6 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
         thumbnails::selection_ring(ui.painter(), &t, drawn, state);
         Painted::Render { slot, area: image, drawn, requested }
     } else {
-        app.renderer.second_grid.insert(id);
         let flags = thumbnails::ThumbFlags { state, onscreen: true, ppp: ui.ctx().pixels_per_point(), aspect: thumbnails::photo_aspect(Some(photo)) };
         let (rect, failure) = thumbnails::paint_cell_thumbnail(app, ui.painter(), &t, id, image, flags);
         Painted::Thumbnail { rect, failure }
