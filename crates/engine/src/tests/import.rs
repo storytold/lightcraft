@@ -1887,6 +1887,65 @@ fn rejected_watched_copy(root: &Path) -> (Session, PhotoId) {
 }
 
 #[test]
+fn auto_import_seen_files_and_reservations_are_local_to_each_library() {
+    let root = temp_dir("auto-copy-library");
+    let watch = root.join("Watch");
+    let mut s = Session::new().with_fs();
+    let configure = |s: &mut Session, name: &str| {
+        s.open_library(root.join(name), false).unwrap();
+        s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"organize":"flat"})).unwrap();
+    };
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({})).unwrap();
+    write_png(&watch.join("finished.png"), 1);
+    configure(&mut s, "First");
+    scan(&mut s);
+    assert_eq!(ids(&scan(&mut s), "imported"), 1);
+    write_png(&watch.join("pending.png"), 2);
+    scan(&mut s);
+    let held = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    let old_batch = held["import"]["watchBatch"].as_u64().unwrap();
+    s.close_library().unwrap();
+    configure(&mut s, "Second");
+    assert_eq!(ids(&scan(&mut s), "imported"), 0);
+    let next = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    assert_eq!(ids(&next["import"], "paths"), 2);
+    assert_ne!(next["import"]["watchBatch"], old_batch);
+    s.finish_auto_import(Some(old_batch));
+    let report = s.execute("library.import", &next["import"]).unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_retries_keep_a_rejected_copy_when_the_watched_file_is_replaced() {
+    let root = temp_dir("auto-new-arrival");
+    let (mut s, id) = rejected_watched_copy(&root);
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+    let source = root.join("Watch/arrival.png");
+    let out = root.join("Library/Originals");
+    let copy = out.join("arrival.png");
+    let earlier = std::fs::read(&copy).unwrap();
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({})).unwrap();
+    for seed in [7, 9] {
+        write_png(&source, seed);
+        scan(&mut s);
+        let report = scan(&mut s);
+        assert_eq!(ids(&report, "failed"), 1, "{report}");
+        assert!(report["failed"].to_string().contains("arrival.png"));
+        assert!(s.catalog.photo(id).is_none());
+        assert_eq!(out.read_dir().unwrap().count(), 1);
+        assert_eq!(std::fs::read(&copy).unwrap(), earlier);
+    }
+    // The operator can recover the earlier photo separately.
+    std::fs::rename(&copy, root.join("recovered.png")).unwrap();
+    assert_eq!(ids(&scan(&mut s), "imported"), 1);
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&source).unwrap());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn auto_import_retries_the_original_placement_across_a_layout_change() {
     use lightcraft_catalog::{Op, Source};
     let root = temp_dir("auto-layout-retry");
@@ -2034,6 +2093,39 @@ fn auto_import_reports_and_retries_only_the_files_it_could_not_place() {
         s.close_library().unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_import_reuses_a_copy_in_a_linked_calendar_folder_after_catalog_rejection() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let root = temp_dir("auto-linked-calendar");
+    let (lib, watch, archive) = (root.join("Library"), root.join("Watch"), root.join("Archive"));
+    let meta = lightcraft_meta::Metadata { capture_time: lightcraft_meta::DateTime::parse_iso("2025-11-07T12:34:56"), ..Default::default() };
+    write_png_with_metadata(&watch.join("arrival.png"), 1, None, Some(&lightcraft_meta::write_xmp(&meta, None)));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::create_dir_all(&archive).unwrap();
+    std::os::unix::fs::symlink(&archive, lib.join("Originals/2025")).unwrap();
+    // A watch saved before layouts were configurable still uses the date preset.
+    s.execute("library.autoImport", &json!({"folder":watch, "copy": true})).unwrap();
+    let id = PhotoId(u64::MAX);
+    let blocker = Photo::new(id, Source::File { path: "occupied.png".into() }, "occupied.png", "PNG", 1, 1, CLOCK);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(blocker) }).unwrap();
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({}));
+    scan(&mut s).unwrap();
+    assert!(scan(&mut s).is_err());
+    let day = archive.join("2025-11-07");
+    assert_eq!(std::fs::read(day.join("arrival.png")).unwrap(), std::fs::read(watch.join("arrival.png")).unwrap());
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    s.execute("library.autoImport", &json!({"organize":"flat"})).unwrap();
+    let report = scan(&mut s).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert_eq!(day.read_dir().unwrap().count(), 1);
+    assert!(!lib.join("Originals/arrival.png").exists());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[cfg(unix)]

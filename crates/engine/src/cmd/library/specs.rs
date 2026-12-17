@@ -1487,7 +1487,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Import Settings",
             [],
             None,
-            "{folder?: path | null (off), copy?: bool (copy into the library's Originals, else add in place), organize?: date | month | yearMonth | flat | a folder template as for library.import (except {event}), missingDate?: file | unknown | zero, album?: name | null} — a watched folder whose new photos are added as they arrive (library.autoImportScan; the app scans every few seconds) → the settings",
+            "{folder?: path | null (off), copy?: bool (copy into the library's Originals, else add in place), organize?: date | month | yearMonth | flat | a folder template as for library.import (except {event}), missingDate?: file | unknown | zero, album?: name | null} — a watched folder whose new photos are added as they arrive. Date presets support linked calendar folders. Custom templates must stay within the resolved Originals folder (library.autoImportScan; the app scans every few seconds) → the settings",
             always,
             |s, p| {
                 if let crate::import::Organize::Template(t) = organization("library.autoImport", p)?

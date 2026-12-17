@@ -644,7 +644,10 @@ impl ImportJob {
                         }
                     }
                     let how = if let Some(watch) = &opts.watch {
-                        How::Watched { previous: watch.previous(&path) }
+                        // The earlier copy can also have been added manually.
+                        let previous = watch.previous(&path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
+                        let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
+                        How::Watched { previous, calendar }
                     } else if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
                         How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
                     } else {

@@ -37,7 +37,7 @@ pub(super) struct Transfer {
 
 pub(super) enum How {
     /// Auto Import may already have placed this file before a catalog error.
-    Watched { previous: Option<PathBuf> },
+    Watched { previous: Option<super::watch::Placement>, calendar: bool },
     /// A verified copy, under `name` (default: the file's own).
     Copy { name: Option<String> },
     /// Move: placed (linked or copied) without touching the source; with the shared stem sidecar
@@ -157,18 +157,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             }
             Err(e) => return PreparedItem::TransferFailed(path, e),
         },
-        How::Watched { previous: Some(ref old) } if super::watch::reusable(Path::new(&path), &root, old, info.content_hash.as_deref()) => {
-            old.to_string_lossy().into_owned()
-        }
-        How::Watched { .. } => {
-            if let Err(e) = crate::import_move::prepare_directory(&root, &dir) {
-                return PreparedItem::TransferFailed(path, format!("{}: {e}", dir.display()));
-            }
-            match copy_into(&dir, &path, None, info.content_hash.as_deref()) {
-                Ok(p) => p,
-                Err(e) => return PreparedItem::TransferFailed(path, e),
-            }
-        }
+        How::Watched { previous, calendar } => match super::watch::copy(&path, &root, &dir, previous, info.content_hash.as_deref(), calendar) {
+            Ok(p) => p,
+            Err(e) => return PreparedItem::TransferFailed(path, e),
+        },
         How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
             Ok(p) => p,
             Err(e) => return PreparedItem::TransferFailed(path, e),

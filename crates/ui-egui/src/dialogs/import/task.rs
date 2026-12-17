@@ -26,6 +26,8 @@ pub struct ImportTask {
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
     pub failed: usize,
+    /// The first failed automatic copy, with its recovery instructions.
+    auto_error: Option<(String, String)>,
     /// Move: originals moved, and sources left in place (reported by the engine with a reason).
     pub moved: usize,
     pub kept: usize,
@@ -56,22 +58,41 @@ pub struct ImportTask {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct AutoRetries(std::collections::HashMap<String, Retry>);
+pub(crate) struct AutoRetries {
+    library: u64,
+    files: std::collections::HashMap<String, Retry>,
+}
 
 #[derive(Clone, Debug, Default)]
 struct Retry {
     after: f64,
     delay: f64,
+    notice: Option<String>,
 }
 
 impl AutoRetries {
+    fn for_library(&mut self, session: &lightcraft_engine::Session) {
+        if self.library != session.library_generation() {
+            self.library = session.library_generation();
+            self.files.clear();
+        }
+    }
+
     /// Retry once on the next scan, then wait longer between attempts. Announce
     /// each new failure without repeating a toast for an unchanged arrival.
-    fn record(&mut self, paths: Vec<String>, now: f64) -> bool {
+    fn record(&mut self, paths: Vec<String>, session: &lightcraft_engine::Session, now: f64, detail: Option<&(String, String)>) -> bool {
+        self.for_library(session);
         let mut new = false;
         for path in paths {
-            let retry = self.0.entry(path).or_default();
+            let reason = detail.filter(|(file, _)| file == &path).map(|(_, reason)| reason);
+            let retry = self.files.entry(path).or_default();
             new |= retry.delay == 0.0;
+            if let Some(reason) = reason
+                && retry.notice.as_ref() != Some(reason)
+            {
+                new = true;
+                retry.notice = Some(reason.clone());
+            }
             retry.after = now + retry.delay;
             retry.delay = (retry.delay * 2.0).clamp(30.0, 300.0);
         }
@@ -81,16 +102,17 @@ impl AutoRetries {
     /// A file that disappeared, changed size or completed loses its delay.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn filter(&mut self, listing: &mut Vec<(String, u64)>, session: &lightcraft_engine::Session, now: f64) {
-        if self.0.is_empty() {
+        self.for_library(session);
+        if self.files.is_empty() {
             return;
         }
-        let mut previous = std::mem::take(&mut self.0);
+        let mut previous = std::mem::take(&mut self.files);
         listing.retain(|(path, size)| {
             if let Some(retry) = previous.remove(path)
                 && session.auto_import_seen.get(path) == Some(size)
             {
                 let ready = now >= retry.after;
-                self.0.insert(path.clone(), retry);
+                self.files.insert(path.clone(), retry);
                 return ready;
             }
             true
@@ -376,7 +398,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             }
             Err(e) => {
                 let unfinished = app.session.finish_auto_import(task.params["watchBatch"].as_u64());
-                if !unfinished.is_empty() && !app.auto_import_retries.record(unfinished, app.tick_now()) {
+                if !unfinished.is_empty() && !app.auto_import_retries.record(unfinished, &app.session, app.tick_now(), None) {
                     return;
                 }
                 log::warn!("import: {e}");
@@ -443,6 +465,13 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             task.duplicates += len("duplicates");
             task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
             task.failed += len("failed");
+            if task.auto
+                && task.auto_error.is_none()
+                && let Some(path) = v["failed"][0][0].as_str()
+                && let Some(reason) = v["failed"][0][1].as_str()
+            {
+                task.auto_error = Some((path.to_owned(), reason.to_owned()));
+            }
             task.moved += len("moved");
             task.kept += len("kept");
             task.backed_up += len("backups");
@@ -642,7 +671,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     if task.auto || task.browse {
         if task.auto && !task.cancelled && task.failed > 0 {
             let other_failures = task.failed > unfinished.len();
-            let first = app.auto_import_retries.record(unfinished, app.tick_now());
+            let first = app.auto_import_retries.record(unfinished, &app.session, app.tick_now(), task.auto_error.as_ref());
             if !first && !other_failures && task.imported == 0 && task.warnings.is_empty() {
                 return;
             }
@@ -683,6 +712,10 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
     if task.auto && task.failed > 0 {
         let mut msg = crate::i18n::tr_format!("Auto Import: {} added, {} failed", task.imported, task.failed);
+        if let Some((_, reason)) = &task.auto_error {
+            msg.push('\n');
+            msg.push_str(reason);
+        }
         if !task.warnings.is_empty() {
             msg.push_str("\n\n");
             msg.push_str(&xmp_warnings_text(&task.warnings));

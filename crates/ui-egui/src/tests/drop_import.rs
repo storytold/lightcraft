@@ -1272,6 +1272,36 @@ fn auto_import_shows_a_placement_failure_and_retries_after_repair() {
 }
 
 #[test]
+fn auto_import_delays_and_failure_notices_do_not_follow_a_library_switch() {
+    let dir = Scratch::new("auto-layout-switch");
+    let mut h = app(&dir);
+    let blocked = |h: &mut Headless, name: &str| {
+        let lib = dir.0.join(name);
+        h.app.session.open_library(&lib, false).unwrap();
+        std::fs::create_dir_all(lib.join("Originals")).unwrap();
+        std::fs::write(lib.join("Originals/Unknown Date"), "not a folder").unwrap();
+        h.app.session.import_defaults.auto_copy = true;
+        h.app.session.import_defaults.auto_missing_date = lightcraft_engine::import::MissingDate::Unknown;
+        second_auto_import_listing(h, &dir);
+        apply_auto_import_listing(h);
+        assert!(h.app.import.is_some(), "a new library gets its own attempt");
+        assert!(h.step_until(T, |h| h.app.import.is_none()));
+        let warning = h.app.ui.toast.take().expect("a new library gets its own warning").0;
+        assert!(warning.contains("Auto Import") && warning.contains("Unknown Date"), "{warning}");
+    };
+    blocked(&mut h, "First");
+    assert!(h.step_until(T, |h| h.app.tasks.is_running("Auto Import")));
+    apply_auto_import_listing(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.ui.toast.is_none());
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+    blocked(&mut h, "Second");
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+}
+
+#[test]
 fn auto_import_backs_off_one_persistent_failure_without_delaying_new_arrivals() {
     let dir = Scratch::new("auto-layout-backoff");
     let mut h = app(&dir);
