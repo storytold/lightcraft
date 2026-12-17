@@ -10,7 +10,7 @@ use lightcraft_raster::Rgba8;
 
 use crate::{
     Session,
-    media::{RenderJob, SourceRef},
+    media::{RenderJob, SourceLevel, SourceRef},
 };
 
 const PREVIEW: usize = 320;
@@ -65,13 +65,17 @@ pub(crate) fn target(s: &Session, photo: &Photo) -> Target {
 /// Automatic lateral CA is estimated from decoded pixels, even if it is
 /// the only warp. Keep that input for the candidate checks and decode once.
 struct AutoCa {
-    pixels: Arc<lightcraft_raster::Rgb32f>,
+    pixels: Option<Arc<lightcraft_raster::Rgb32f>>,
     info: lightcraft_pipeline::SourceInfo,
 }
 
 impl AutoCa {
     fn enabled(render: &RenderJob) -> bool {
         render.settings.optics.remove_ca && render.settings.section_enabled("optics")
+    }
+
+    fn needs_ai(render: &RenderJob) -> bool {
+        render.settings.denoise_amount() > 0.0 || render.settings.ai_defringe_amount() > 0.0
     }
 
     fn prepare(render: &mut RenderJob) -> Result<Option<Self>, String> {
@@ -82,13 +86,21 @@ impl AutoCa {
         if source.from_proxy || source.reduced {
             return Err("Crop suggestions with automatic chromatic aberration correction need the original photo".into());
         }
-        let mut pixels = source.image_for(render.settings.denoise_amount());
-        if let Some(correction) = &render.ai_defringe {
-            pixels = correction.apply(&pixels)?;
-        }
+        // A preview never starts export-only inference. If AI can change the
+        // edges used to measure CA, allow for the full range of the estimate.
+        let pixels = (!Self::needs_ai(render)).then(|| source.image.clone());
         let info = source.info_or(render.info.clone());
         render.source = SourceRef::Loaded(Box::new(source));
         Ok(Some(Self { pixels, info }))
+    }
+
+    fn trial_frame(&self, native: &Frame, trial: &lightcraft_develop::DevelopSettings) -> Frame {
+        if let Some(pixels) = &self.pixels {
+            return lightcraft_pipeline::frame_for(pixels, &self.info, trial, true);
+        }
+        let mut frame = Frame::with_lens(native.src_w, native.src_h, trial, true, self.info.lens.as_ref());
+        frame.constrain_for_unmeasured_ca(trial.geometry.constrain_crop);
+        frame
     }
 }
 
@@ -111,17 +123,17 @@ impl Job {
         }
         let mut render = s.render_job(id, PREVIEW, PREVIEW, false, false).ok_or("Cannot prepare the photo preview")?;
         // The thumbnail can be too short to measure lateral CA, or yield a
-        // different estimate. Keep the small, uncropped output request but
-        // decode the same source as a native export on the worker.
+        // different estimate. Choose a native input level independently of
+        // the small, uncropped output. No export or AI job is needed.
         let native = (photo.width.max(1) as usize, photo.height.max(1) as usize);
-        let loaded_native = render.settings.denoise_amount() == 0.0
-            && render.settings.ai_defringe_amount() == 0.0
-            && matches!(&render.source, SourceRef::Loaded(src) if !src.reduced && !src.from_proxy && (src.image.width,src.image.height) == native);
-        if AutoCa::enabled(&render) && !loaded_native {
-            let export = s.export_job(id, native.0, native.1, render.request.space, render.request.depth)?;
-            render.source = export.source;
-            render.level = export.level;
-            render.ai_defringe = export.ai_defringe;
+        let loaded_native =
+            matches!(&render.source, SourceRef::Loaded(src) if !src.reduced && !src.from_proxy && (src.image.width,src.image.height) == native);
+        if AutoCa::enabled(&render) && !AutoCa::needs_ai(&render) && !loaded_native {
+            render.level = SourceLevel::Full;
+            render.source = s.media.source_ref(&photo, render.level);
+            if matches!(&render.source,SourceRef::Loaded(src) if src.reduced) {
+                render.source = s.media.source_ref_uncached(&photo, render.level);
+            }
         }
         Ok(Self { render, target: target(s, &photo), photo, aspect, keep: 1.0 - max_trim })
     }
@@ -158,7 +170,7 @@ impl Job {
                 if let Some(trial) = corrected.as_mut() {
                     trial.crop.geometry.rect = rect;
                     let actual = match &ca {
-                        Some(input) => lightcraft_pipeline::frame_for(&input.pixels, &input.info, trial, true),
+                        Some(input) => input.trial_frame(&frame, trial),
                         None => Frame::with_lens(frame.src_w, frame.src_h, trial, true, photo.embedded_lens.as_deref()),
                     }
                     .crop
@@ -388,6 +400,68 @@ mod tests {
     }
 
     #[test]
+    fn a_suggestion_must_not_auto_sync_to_unchecked_photos() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let other = s.catalog.photos().find(|p| p.id != id).unwrap().id;
+        s.execute("library.select", &json!({"ids":[id.0,other.0],"active":id.0})).unwrap();
+        s.auto_sync = true;
+        let result = s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.65})).unwrap();
+        let choice = result["suggestions"].as_array().unwrap().first().expect("a choice");
+        let before = [id, other].map(|p| s.develop_of(p).unwrap());
+        let undo = s.undo.len();
+        let apply = result["applyCommand"].as_str().expect("a guarded apply command");
+        assert!(s.execute(apply, choice).is_err());
+        assert!(s.execute("crop.set", choice).is_err());
+        assert_eq!([id, other].map(|p| s.develop_of(p).unwrap()), before);
+        assert_eq!(s.undo.len(), undo);
+        s.auto_sync = false;
+        assert!(s.execute(apply, &json!({"rect": choice["rect"]})).is_err());
+        s.execute("library.select", &json!({"ids":[other.0]})).unwrap();
+        assert!(s.execute(apply, choice).is_err());
+        s.execute("library.select", &json!({"ids":[id.0]})).unwrap();
+        s.execute(apply, choice).unwrap();
+        assert_ne!(s.develop_of(id).unwrap().crop, before[0].crop);
+        assert_eq!(s.develop_of(other).unwrap(), before[1]);
+    }
+
+    #[test]
+    fn automatic_ca_suggestions_do_not_require_an_export_model() {
+        use crate::media::SourceLevel;
+        use lightcraft_catalog::{Op, Source};
+        use lightcraft_raster::Rgb32f;
+
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let mut p = Photo::new(id, Source::File { path: "detail.jpg".into() }, "detail.jpg", "JPEG", 1600, 1200, "2026-01-01T00:00:00");
+        let settings = Arc::make_mut(&mut p.develop);
+        settings.optics.remove_ca = true;
+        settings.optics.ai_defringe = 60.0;
+        let face = Rect::new(0.35, 0.30, 0.50, 0.50);
+        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None });
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.media.insert(id, SourceLevel::Thumb, Arc::new(Rgb32f::from_fn(400, 300, |_, _| [0.2; 3])));
+        let suggestions = Job::prepare(&mut s, id, Some(1.0), 0.55).unwrap().run().unwrap();
+        assert!(!suggestions.choices.is_empty(), "{:?}", suggestions.reason);
+        for choice in suggestions.choices {
+            assert_eq!(as_rect(choice.rect).intersect(&face), face);
+        }
+    }
+
+    #[test]
+    fn automatic_ca_suggestions_do_not_limit_the_input_to_export_dimensions() {
+        use lightcraft_catalog::{Op, Source};
+
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let mut p = Photo::new(id, Source::File { path: "long.tif".into() }, "long.tif", "TIFF", 66000, 4000, "2026-01-01T00:00:00");
+        Arc::make_mut(&mut p.develop).optics.remove_ca = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        // Preparing a small preview must not request a 66,000-pixel output.
+        Job::prepare(&mut s, id, Some(12.0), 0.55).unwrap();
+    }
+
+    #[test]
     fn automatic_ca_must_not_shrink_a_suggestion_past_a_face() {
         use crate::media::SourceLevel;
         use lightcraft_catalog::{Op, Source};
@@ -419,8 +493,13 @@ mod tests {
         trial.crop.geometry.rect = as_rect(plain.first().expect("a full-height crop fits without correction").rect);
         let rendered = lightcraft_pipeline::frame_for(&image, &Default::default(), &trial, true);
         assert_ne!(rendered.crop.rect.intersect(&face), face, "automatic CA would cut into the recorded face");
-        s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(corrected), label: "Correct".into(), edited: None }).unwrap();
+        s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(corrected.clone()), label: "Correct".into(), edited: None }).unwrap();
         assert!(suggest(&mut s).is_empty(), "every safe square would have to be full height");
+        // AI Defringe can change the edges used to estimate CA. Even when
+        // only a preview is available, a full-height face cannot be clipped.
+        corrected.optics.ai_defringe = 60.0;
+        s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(corrected), label: "Defringe".into(), edited: None }).unwrap();
+        assert!(suggest(&mut s).is_empty(), "unknown CA cannot be treated as no correction");
     }
 
     #[test]

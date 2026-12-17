@@ -450,9 +450,22 @@ pub(crate) fn fingerprint(img: &Rgb32f) -> u64 {
     h
 }
 
+const CA_MIN_EDGE: usize = 32;
+const CA_MIN_RADIUS: f64 = 0.2; // fraction of the half-diagonal
+const CA_MAX_SHIFT: i32 = 3; // pixels
+
+/// The fitted scale is a weighted mean of displacement / radius. The
+/// displacement search and edge selection bound it even after outlier removal.
+pub(crate) fn lateral_ca_bound(w: usize, h: usize) -> f64 {
+    if w < CA_MIN_EDGE || h < CA_MIN_EDGE {
+        return 0.0;
+    }
+    f64::from(CA_MAX_SHIFT) / (CA_MIN_RADIUS * (w as f64).hypot(h as f64) / 2.0)
+}
+
 fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
     let (w, h) = (img.width, img.height);
-    if w < 32 || h < 32 {
+    if w < CA_MIN_EDGE || h < CA_MIN_EDGE {
         return [0.0; 2];
     }
     let plane = |c: usize| -> Plane { img.map(|p| p[c]) };
@@ -477,7 +490,7 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
             }
             let (vx, vy) = (x as f64 - cx, y as f64 - cy);
             let rr = vx.hypot(vy);
-            if rr < 0.2 * hd {
+            if rr < CA_MIN_RADIUS * hd {
                 continue;
             }
             let cos = ((gx as f64 * vx + gy as f64 * vy) / (mag as f64 * rr)).abs();
@@ -499,7 +512,6 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
     // sub-pixel displacement of R and B against G along the radial direction
     const HALF: i32 = 4; // profile half length (px)
     const SUB: i32 = 20; // samples per px
-    const MAXD: i32 = 3; // max displacement (px)
     let sample = |p: &Plane, x: f64, y: f64| -> f32 {
         let fx = x.clamp(0.0, (w - 1) as f64);
         let fy = y.clamp(0.0, (h - 1) as f64);
@@ -531,11 +543,11 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
             continue;
         }
         for (k, ch) in [0usize, 2].into_iter().enumerate() {
-            let reach = HALF + MAXD;
+            let reach = HALF + CA_MAX_SHIFT;
             let fine: Vec<f32> =
                 (-reach * SUB..=reach * SUB).map(|i| sample(&planes[ch], px + ux * i as f64 / SUB as f64, py + uy * i as f64 / SUB as f64)).collect();
             let mut best = (f32::MAX, 0i32);
-            for d in -MAXD * SUB..=MAXD * SUB {
+            for d in -CA_MAX_SHIFT * SUB..=CA_MAX_SHIFT * SUB {
                 let mut prof: Vec<f32> = (-HALF..=HALF).map(|t| fine[((t + reach) * SUB + d) as usize]).collect();
                 if !znorm(&mut prof) {
                     continue;
@@ -547,7 +559,7 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
             }
             // normalized SSD = 2n(1 − corr): require a good match
             let n = (2 * HALF + 1) as f32;
-            if best.0 < 0.3 * n && best.1.abs() < MAXD * SUB {
+            if best.0 < 0.3 * n && best.1.abs() < CA_MAX_SHIFT * SUB {
                 obs[k].push((rr, best.1 as f64 / SUB as f64, wt as f64));
             }
         }

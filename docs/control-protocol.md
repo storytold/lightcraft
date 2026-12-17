@@ -336,9 +336,13 @@ defaults to 0.45 and may range from 0 to 0.8.
 
 Each entry in `suggestions` contains a normalized `rect`, the fraction `kept` and a
 `suggestionFor` object with the photo ID and an opaque edit identifier. Pass the entire
-entry as the parameters of `crop.set`. If the active photo, its edit or its face boxes
-have changed, the command refuses the suggestion without modifying the photo. Request
-new suggestions before trying again. A bare `rect` is a manual crop without this check.
+entry to `crop.applySuggestion`, the `applyCommand` in the response. An older backend
+will reject the command. Do not retry with `crop.set`, which older versions treat as
+a manual crop. The optional `initialAspect` pair locks the shape of an untouched crop.
+
+The command refuses a changed photo, edit or set of face boxes. Request new suggestions
+in that case. Finish any active edit first. With Auto Sync on, select only one photo
+before applying a suggestion. The crop has been checked only for that photo.
 
 The top-level `faces` count refers to face regions already recorded on
 the photo, including results of `faces.detect`. Suggestions use the preview and leave edits

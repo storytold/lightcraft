@@ -3752,6 +3752,24 @@ fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
 }
 
 #[test]
+fn crop_suggestions_do_not_commit_to_an_auto_sync_selection() {
+    let mut h = detail("panel.crop");
+    let id = h.app.session.active().unwrap();
+    let other = h.app.session.catalog.photos().find(|p| p.id != id).unwrap().id;
+    exec(&mut h, "library.select", json!({"ids":[id.0,other.0],"active":id.0}));
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    let before = [id, other].map(|p| h.app.session.develop_of(p).unwrap());
+    h.app.session.auto_sync = true;
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(h.app.session.interaction.is_none());
+    assert_eq!([id, other].map(|p| h.app.session.develop_of(p).unwrap()), before);
+    h.settle(SETTLE);
+}
+
+#[test]
 fn crop_suggestions_are_accessible_and_only_apply_the_chosen_rectangle() {
     let mut h = detail("panel.crop");
     h.view.ctx.enable_accesskit();

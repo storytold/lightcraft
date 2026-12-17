@@ -111,6 +111,31 @@ pub(super) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
     if o.swaps_axes() { (h, w) } else { (w, h) }
 }
 
+/// A suggestion protects one photo. Keep its validation and commit together:
+/// a deferred interaction could finish on a different Auto Sync selection.
+fn suggestion_lock(s: &Session, id: PhotoId, p: &Value, guard: &Value) -> Result<Option<(u32, u32)>> {
+    const CMD: &str = "crop.applySuggestion";
+    if !s.catalog.photo(id).is_some_and(|photo| *guard == json!(crate::crop_suggest::target(s, photo))) {
+        return Err(bad(CMD, "the photo, edit or face regions changed. Request new crop suggestions"));
+    }
+    if s.auto_sync_applies(id, "Crop") {
+        return Err(bad(CMD, "turn off Auto Sync or select one photo before applying a crop suggestion"));
+    }
+    if s.interaction.is_some() {
+        return Err(bad(CMD, "finish the current edit before applying a crop suggestion"));
+    }
+    if p.get("angle").is_some() || !p.get("rect").and_then(Value::as_array).is_some_and(|r| r.len() == 4 && r.iter().all(Value::is_number)) {
+        return Err(bad(CMD, "pass the complete crop suggestion without changing its angle"));
+    }
+    match p.get("initialAspect") {
+        None => Ok(None),
+        Some(v) => match numbers(Some(v)).as_deref() {
+            Some(&[w, h]) => aspect_tuple(CMD, w, h).map(Some),
+            _ => Err(bad(CMD, "initialAspect needs a width and height")),
+        },
+    }
+}
+
 /// After a generic control write (`develop.set`, `develop.adjust`, …) that touched `crop.angle`:
 /// refit the crop as `crop.straighten` does, from the crop it had `before`, so the box never takes in
 /// canvas outside the photo (issue #742).
@@ -1054,7 +1079,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Suggest Crops",
             [],
             None,
-            "{aspect?: [width, height] (default: current crop), maxTrim?: fraction 0..0.8 (default: 0.45)} → {suggestions: [{rect, kept, suggestionFor}], faces, reason?}. Pass a complete suggestion to crop.set to check the active photo, edit and recorded faces.",
+            "{aspect?: [width, height] (default: current crop), maxTrim?: fraction 0..0.8 (default: 0.45)} → {suggestions: [{rect, kept, suggestionFor}], applyCommand, faces, reason?}. Pass a complete suggestion to crop.applySuggestion.",
             has_active,
             |s, p| {
                 const CMD: &str = "crop.suggest";
@@ -1073,7 +1098,23 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let job = crate::crop_suggest::Job::prepare(s, id, aspect, limit).map_err(|e| bad(CMD,e))?;
                 let result = job.run().map_err(crate::EngineError::Other)?;
-                Ok(json!({"suggestions": result.choices, "faces":result.faces, "reason":result.reason}))
+                Ok(json!({"suggestions": result.choices, "applyCommand":"crop.applySuggestion", "faces":result.faces, "reason":result.reason}))
+            }
+        ),
+        // A backend predating suggestions rejects this command. Its crop.set
+        // would silently ignore an unknown target and edit the active photo.
+        cmd!(
+            "crop.applySuggestion",
+            "Apply Crop Suggestion",
+            [],
+            None,
+            "{rect, suggestionFor, kept?, initialAspect?: [width, height]} from crop.suggest. Applies to a single photo. An optional initial aspect locks a previously untouched crop.",
+            has_active,
+            |s, p| {
+                if p.get("suggestionFor").is_none() {
+                    return Err(bad("crop.applySuggestion", "a complete suggestion from crop.suggest is required"));
+                }
+                s.execute("crop.set", p)
             }
         ),
         cmd!(
@@ -1085,11 +1126,10 @@ pub fn specs() -> Vec<CommandSpec> {
             has_active,
             |s, p| {
                 let id = active(s, "crop.set")?;
-                if let Some(guard) = p.get("suggestionFor")
-                    && !s.catalog.photo(id).is_some_and(|photo| *guard == json!(crate::crop_suggest::target(s, photo)))
-                {
-                    return Err(bad("crop.set", "the photo, edit or face regions changed. Request new crop suggestions"));
-                }
+                let initial_lock = match p.get("suggestionFor") {
+                    Some(guard) => suggestion_lock(s, id, p, guard)?,
+                    None => None,
+                };
                 let (w, h) = crop_dims(s, id);
                 // the smallest crop a drag of the crop tool can make: below it an export comes out 1×1 (#1952)
                 let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
@@ -1099,6 +1139,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     })
                 };
                 edit(s, "crop.set", "Crop", |d| {
+                    if let Some(lock) = initial_lock
+                        && d.crop == lightcraft_develop::Crop::default()
+                    {
+                        set_aspect(d, w, h, Some(lock), Turn::LikeCrop);
+                    }
                     let explicit = p.get("rect").and_then(Value::as_array);
                     if let Some(a) = explicit {
                         let v: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();

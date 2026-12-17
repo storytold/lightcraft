@@ -32,17 +32,13 @@ fn preview_aspect(app: &LightcraftApp, photo: &Photo) -> Option<f64> {
     Some(preview.rect_px(w, h).aspect())
 }
 
-/// Start the same undo transaction as a crop drag, including its initial lock.
-fn apply(app: &mut LightcraftApp, rect: [f64; 4]) -> Result<(), String> {
-    app.run("develop.beginInteraction", serde_json::json!({"label":"Crop"}))?;
-    let result = app
-        .begin_crop()
-        .and_then(|()| app.run("crop.set", serde_json::json!({"rect":rect})))
-        .and_then(|_| app.run("develop.endInteraction", serde_json::json!({})));
-    if result.is_err() {
-        let _ = app.session.cancel_interaction();
+/// Check the suggestion before changing even the initial aspect lock.
+fn apply(app: &mut LightcraftApp, choice: Choice) -> Result<(), String> {
+    let mut params = serde_json::json!(choice);
+    if let Some((w, h)) = app.crop_tool_aspect() {
+        params["initialAspect"] = serde_json::json!([f64::from(w) / 100.0, f64::from(h) / 100.0]);
     }
-    result.map(|_| ())
+    app.run("crop.applySuggestion", params).map(|_| ())
 }
 
 fn start(app: &mut LightcraftApp, photo: &Arc<Photo>, aspect: Option<f64>) -> Result<(), String> {
@@ -110,8 +106,8 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
             announce_live(&child.label(tr(reason)));
         }
         Some(Ok(Display::Choices(texture, choices))) => {
-            if let Some(rect) = thumbnails(&mut child, row, id, texture, choices)
-                && let Err(error) = apply(app, rect)
+            if let Some(choice) = thumbnails(&mut child, row, id, texture, choices)
+                && let Err(error) = apply(app, choice)
             {
                 app.toast_error(ui.ctx(), error);
             }
@@ -133,7 +129,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
     }
 }
 
-fn thumbnails(ui: &mut Ui, row: Rect, id: PhotoId, texture: &TextureHandle, choices: &[Choice]) -> Option<[f64; 4]> {
+fn thumbnails(ui: &mut Ui, row: Rect, id: PhotoId, texture: &TextureHandle, choices: &[Choice]) -> Option<Choice> {
     let t = Tokens::get(ui.ctx());
     let width = row.width() / choices.len().max(1) as f32;
     let full = texture.size_vec2();
@@ -168,7 +164,7 @@ fn thumbnails(ui: &mut Ui, row: Rect, id: PhotoId, texture: &TextureHandle, choi
             painter.rect_stroke(r, 3.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
         }
         if hit.clicked() {
-            result = Some(c.rect);
+            result = Some(c.clone());
         }
     }
     result
