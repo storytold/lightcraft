@@ -50,8 +50,8 @@
 //! no header of its own, and is appended to under a snapshot of this build's format. (Except
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
-//! except the ops that carry source facts or ignored faces, which an older build cannot replay: those are refused
-//! until a snapshot of this build's format is written.)
+//! except that a snapshot must upgrade it before appending what its readers cannot replay:
+//! source facts before v18, measured lens shading before v20, and ignored faces before v21.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -75,7 +75,8 @@
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
-//! | 20 | persistent ignored faces | `RegionKind::IgnoredFace` |
+//! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
+//! | 21 | persistent ignored faces | `RegionKind::IgnoredFace` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -131,10 +132,13 @@ const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
 /// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
 const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
-const IGNORED_FACES_FORMAT_VERSION: u32 = 20;
+/// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
+/// refuses the whole library on one.
+const ATTENUATION_FORMAT_VERSION: u32 = 20;
+const IGNORED_FACES_FORMAT_VERSION: u32 = 21;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -336,6 +340,10 @@ fn record(seq: u64, body: String) -> String {
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ProtectedOp<T> {
     PinnedDenoise { change: T },
+}
+
+fn has_attenuation(lens: &lightcraft_develop::EmbeddedLens) -> bool {
+    lens.vignette.is_some_and(|v| matches!(v.k, lightcraft_develop::VignettePolynomial::Attenuation { .. }))
 }
 
 fn has_denoiser_pin(op: &Op) -> bool {
@@ -831,8 +839,8 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Appends are not refused meanwhile, except the ops that carry source facts or ignored faces
-            // ([`Journal::needs_snapshot_for`]; they wait for a snapshot): refusing every append would
+            // again). Only ops older readers cannot replay must wait for an upgrade
+            // ([`Journal::needs_snapshot_for`]): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
@@ -1028,20 +1036,24 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
-    /// Older readers cannot replay ops carrying new source facts or ignored faces, so the library needs a current snapshot.
+    /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
+    /// must upgrade it first: source facts before v18, measured lens shading before v20, and
+    /// ignored faces before v21. Always false when the library is in this build's format.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
-        let Some(version) = self.behind else { return false };
-        let needs_source_facts = version < SOURCE_FACTS_FORMAT_VERSION;
+        let Some(behind) = self.behind else { return false };
+        let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
+        let shading = behind < ATTENUATION_FORMAT_VERSION;
         let needs_ignored_faces = |regions: &[lightcraft_meta::Region]| {
-            version < IGNORED_FACES_FORMAT_VERSION && regions.iter().any(|r| r.kind == lightcraft_meta::RegionKind::IgnoredFace)
+            behind < IGNORED_FACES_FORMAT_VERSION && regions.iter().any(|r| r.kind == lightcraft_meta::RegionKind::IgnoredFace)
         };
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
-                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if needs_source_facts => return true,
-                Op::AddPhoto { photo } if (needs_source_facts && photo.source_relative_wb.is_some()) || needs_ignored_faces(&photo.meta.regions) => {
-                    return true;
-                }
+                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
+                Op::AddPhoto { photo } if facts && photo.source_relative_wb.is_some() => return true,
+                Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
+                Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
+                Op::AddPhoto { photo } if needs_ignored_faces(&photo.meta.regions) => return true,
                 Op::SetMeta { meta, .. } if needs_ignored_faces(&meta.regions) => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
@@ -1056,7 +1068,7 @@ impl Journal {
             return Ok(());
         }
         if self.needs_snapshot_for(ops) {
-            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts or ignored faces")));
+            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts, lens shading or ignored faces")));
         }
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
