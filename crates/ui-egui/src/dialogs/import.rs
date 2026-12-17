@@ -284,7 +284,7 @@ impl ImportDialog {
     fn needs_event(&self) -> bool {
         self.copy
             && (lightcraft_engine::import::uses_event(&self.rename)
-                || self.organize == "custom" && lightcraft_engine::import::uses_event(&self.folder_template))
+                || self.organize == "custom" && lightcraft_engine::import::folder_substitutes_event(&self.folder_template, ""))
     }
 
     /// The `organize` param of `library.import` (`None` = the default, by day); an unusable

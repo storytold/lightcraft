@@ -22,6 +22,16 @@ pub fn substitutes_event(template: &str, event: &str) -> bool {
     rename::unknown_tokens(template).iter().any(|tag| event_tag(tag) && tag != event)
 }
 
+// Each folder level is a separate template. An unmatched brace in a parent
+// cannot consume the opening brace of a tag in a child.
+fn levels(template: &str) -> impl Iterator<Item = &str> {
+    template.split(['/', '\\']).map(str::trim).filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
+}
+
+pub fn folder_substitutes_event(template: &str, event: &str) -> bool {
+    levels(template).any(|level| substitutes_event(level, event))
+}
+
 /// Expand once, then pass the result as a single literal value to the shared name builder.
 /// A brace in an event name or photo title must never introduce another token.
 fn literal(template: &str, input: &NameInput, seq: usize, event: &str) -> NameInput {
@@ -47,10 +57,5 @@ pub(super) fn folders(template: &str, p: &Photo, event: &str) -> Vec<String> {
     let input = rename::name_input(p);
     // Only the template supplies separators. Each expanded level goes through the shared
     // folder sanitizer, including the fallback for a level made up entirely of dots.
-    template
-        .split(['/', '\\'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
-        .flat_map(|level| craft_naming::expand_folder("{title}", &literal(level, &input, 1, event), 1))
-        .collect()
+    levels(template).flat_map(|level| craft_naming::expand_folder("{title}", &literal(level, &input, 1, event), 1)).collect()
 }

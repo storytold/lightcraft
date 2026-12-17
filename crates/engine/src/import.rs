@@ -59,7 +59,7 @@ pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 #[cfg(test)]
 use job::PreparedItem;
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
-pub use naming::{EVENT_TOKEN, event_tag, file_name, substitutes_event, uses_event};
+pub use naming::{EVENT_TOKEN, event_tag, file_name, folder_substitutes_event, substitutes_event, uses_event};
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{

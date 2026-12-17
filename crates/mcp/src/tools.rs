@@ -633,15 +633,13 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
 }
 
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    if command == "library.import"
-        && matches!(params["mode"].as_str(), Some("copy" | "move"))
-        && ["organize", "rename"].iter().any(|key| {
-            params[*key]
-                .as_str()
-                .is_some_and(|template| lightcraft_engine::import::substitutes_event(template, params["event"].as_str().unwrap_or_default()))
-        })
-    {
-        return b.import_requiring("event", params);
+    if command == "library.import" && matches!(params["mode"].as_str(), Some("copy" | "move")) {
+        let event = params["event"].as_str().unwrap_or_default();
+        if params["organize"].as_str().is_some_and(|t| lightcraft_engine::import::folder_substitutes_event(t, event))
+            || params["rename"].as_str().is_some_and(|t| lightcraft_engine::import::substitutes_event(t, event))
+        {
+            return b.import_requiring("event", params);
+        }
     }
     b.call("engine.execute", json!({"command": command, "params": params}))
 }

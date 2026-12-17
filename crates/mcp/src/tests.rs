@@ -164,6 +164,19 @@ fn event_templates_cannot_start_a_move_on_an_older_desktop() {
 }
 
 #[test]
+fn event_support_is_checked_per_folder_but_not_across_parts_of_a_file_name() {
+    let mut b = Recorder(vec![]);
+    let template = "{unfinished/{event}";
+    let mut args = json!({"paths":["card/one.png"],"mode":"move","event":"Workshop","organize":template});
+    assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"));
+    args["organize"] = json!("flat");
+    args["rename"] = json!(template);
+    assert!(!call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(b.0.iter().any(|(m, p)| m == "engine.execute" && p["params"] == args));
+}
+
+#[test]
 fn a_literal_event_can_still_be_used_with_an_older_desktop() {
     let mut b = Recorder(vec![]);
     let mut args = json!({

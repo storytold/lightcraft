@@ -1695,6 +1695,22 @@ fn copy_with_a_folder_template() {
 }
 
 #[test]
+fn import_detects_an_event_after_an_unclosed_tag_in_the_parent_folder() {
+    let root = temp_dir("event-folder-levels");
+    let src = root.join("Card/a.png");
+    let dest = root.join("Archive");
+    write_png(&src, 7);
+    for template in ["{unfinished/{event}", "{unfinished\\{EVENT}"] {
+        let mut s = Session::new().with_fs();
+        let args = json!({"paths":[src], "mode":"copy", "destination":dest, "organize":template});
+        let err = s.execute("library.import", &args).unwrap_err();
+        assert!(err.to_string().contains("event"), "{err}");
+        assert!(!dest.exists(), "must not create a literal event folder");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn an_old_import_template_can_keep_the_event_tag_as_text() {
     let root = temp_dir("literal-event");
     let file = root.join("Card/a.png");
