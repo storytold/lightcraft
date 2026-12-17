@@ -384,7 +384,7 @@ impl MediaCache {
             if self.availability.is_offline(path) {
                 let usable = if self.smart_availability.is_background() { self.smart_availability.exists(dir, p) } else { sp.has_candidate() };
                 if usable {
-                    return SourceRef::Smart { path: sp };
+                    return SourceRef::Smart { path: sp, decoded: None };
                 }
             }
             let mut r = self.origin_ref(&p.source, max_edge);

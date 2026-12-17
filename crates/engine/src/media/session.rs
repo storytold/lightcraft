@@ -48,6 +48,27 @@ impl crate::Session {
     /// (≥ `long_edge`) and the result comes from / goes to the thumbnail cache (memory + disk).
     /// `None` for a video: the image decoders can't read one, so none is asked to (issue #2682).
     pub fn thumb_job(&mut self, id: PhotoId, long_edge: usize) -> Option<RenderJob> {
+        let job = self.queued_thumb_job(id, long_edge)?;
+        Some(self.single_job(job))
+    }
+
+    /// Keep a synchronous request usable even if its proxy is unlinked before the render.
+    /// Batch jobs and the background UI must leave pixel loading to the worker.
+    fn single_job(&self, job: RenderJob) -> RenderJob {
+        #[cfg(not(target_arch = "wasm32"))]
+        let job = {
+            let mut job = job;
+            if let SourceRef::Smart { path, decoded } = &mut job.source
+                && !self.media.smart_availability.is_background()
+            {
+                *decoded = path.load().ok().map(Box::new);
+            }
+            job
+        };
+        job
+    }
+
+    pub(crate) fn queued_thumb_job(&mut self, id: PhotoId, long_edge: usize) -> Option<RenderJob> {
         if self.catalog.photo(id).is_some_and(|p| p.is_video()) {
             return None;
         }
@@ -452,6 +473,11 @@ impl crate::Session {
     /// The loupe's render job: like [`Self::render_job`], and a full-quality result is kept as the
     /// photo's view preview (memory, and disk with a library) for [`Self::quick_view_job`].
     pub fn loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
+        let job = self.queued_loupe_job(id, max_w, max_h, apply_crop)?;
+        Some(self.single_job(job))
+    }
+
+    pub(crate) fn queued_loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
         let p = self.catalog.photo(id)?;
         // The proxy can still be decoded in memory after a build invalidated its availability.

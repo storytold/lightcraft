@@ -112,8 +112,8 @@ pub(crate) fn jobs_for(s: &mut Session, id: lightcraft_catalog::PhotoId, edge: O
     let thumb = THUMB_SIZES[THUMB_SIZES.len() - 1];
     // (a build renders an online-only original too: it was asked for, or the background preparation, which leaves
     // those photos alone, decided so; the grid's own thumbnail jobs only read the cache)
-    let grid = s.thumb_job(id, thumb).map(|j| RenderJob { cache_only: None, ..j });
-    let view = s.loupe_job(id, e, e, true);
+    let grid = s.queued_thumb_job(id, thumb).map(|j| RenderJob { cache_only: None, ..j });
+    let view = s.queued_loupe_job(id, e, e, true);
     // the larger render goes first: the one after it renders from the source it loaded (see
     // `run_photo`), which must not be smaller than what it needs
     if e >= thumb { view.into_iter().chain(grid).collect() } else { grid.into_iter().chain(view).collect() }
@@ -1740,7 +1740,7 @@ mod smart_provenance_tests {
             SourceRef::Loaded(Box::new(reduced)),
             SourceRef::Loaded(Box::new(loaded.clone())),
             SourceRef::Fit { from: Box::new(loaded), max_edge: 24 },
-            SourceRef::Smart { path: cached_path.clone() },
+            SourceRef::Smart { path: cached_path.clone(), decoded: None },
         ];
         let ages = Ages { look: true, source: true };
         for (i, source) in sources.into_iter().enumerate() {
@@ -1750,7 +1750,7 @@ mod smart_provenance_tests {
             assert_eq!((counts.built, counts.repaired, counts.failed.len()), (0, 0, 1));
             assert!(!target.exists());
         }
-        let source = SourceRef::Smart { path: cached_path };
+        let source = SourceRef::Smart { path: cached_path, decoded: None };
         let counts = smart_run(&dir, false, None, vec![job(&dir, &cached, source, ages)], None).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.failed.len()), (1, 0, 0));
         assert_eq!(std::fs::read(&legacy).unwrap(), bytes);

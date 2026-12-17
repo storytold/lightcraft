@@ -337,6 +337,8 @@ pub enum SourceRef {
     /// A smart preview standing in for a missing original.
     Smart {
         path: crate::smart::PreviewPath,
+        /// A single synchronous job keeps validated pixels if the proxy is unlinked before it runs.
+        decoded: Option<Box<DecodedSource>>,
     },
 }
 
@@ -422,7 +424,7 @@ impl SourceRef {
                 };
             }
             #[cfg(not(target_arch = "wasm32"))]
-            SourceRef::Smart { path } => return path.load(),
+            SourceRef::Smart { path, decoded } => return decoded.as_deref().cloned().map_or_else(|| path.load(), Ok),
             #[cfg(target_arch = "wasm32")]
             SourceRef::Smart { .. } => return Err("smart previews are not available here".into()),
         };
