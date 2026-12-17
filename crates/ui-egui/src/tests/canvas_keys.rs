@@ -125,6 +125,70 @@ fn face_box_tabs_move_resize_and_delete_in_view_coordinates_without_deleting_the
 }
 
 #[test]
+fn face_box_tab_order_is_independent_of_the_hovered_box() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap().0;
+    put_faces(&mut h, 2);
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    h.view.ctx.enable_accesskit();
+    h.step();
+    let first = format!("face:{id}:0");
+    let second = format!("face:{id}:1");
+    let center = h.app.widgets.iter().find(|(w, _)| *w == format!("canvasHandle:{first}")).unwrap().1.center();
+    h.events.push(egui::Event::PointerMoved(center));
+    h.step();
+    let handles = [canvas_keys::id(&first), canvas_keys::id(&second)];
+    let mut visited = Vec::new();
+    for _ in 0..200 {
+        key(&mut h, "tab", false);
+        if let Some(focused) = h.view.ctx.memory(|m| m.focused()).filter(|id| handles.contains(id)) {
+            visited.push(focused);
+            if visited.len() == handles.len() {
+                break;
+            }
+        }
+    }
+    assert_eq!(visited, handles);
+}
+
+#[test]
+fn an_external_face_removal_does_not_transfer_delete_to_the_next_face() {
+    let mut h = detail("panel.edit");
+    h.app.ui.settings.confirm_delete = false;
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 2);
+    let other = h.app.session.catalog.photo(id).unwrap().meta.regions[1].clone();
+    exec(&mut h, "photo.removeRegion", json!({"id":id,"index":0}));
+    key(&mut h, "delete", false);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert_eq!(photo.meta.regions, [other]);
+    assert!(!photo.deleted && h.app.ui.dialog.is_none());
+}
+
+#[test]
+fn a_small_imported_face_can_move_without_shrinking_or_changing_its_size() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 1);
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    let before = lightcraft_geom::Rect { x0: 0.2, y0: 0.3, x1: 0.203, y1: 0.304 };
+    meta.regions[0].rect = before;
+    h.app.session.commit("small imported box", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    focus(&mut h, &format!("face:{}:0", id.0));
+    key(&mut h, "right", false);
+    let moved = h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+    assert!(moved.x0 > before.x0 && (moved.width() - before.width()).abs() < 1e-12);
+    assert_eq!((moved.y0, moved.y1), (before.y0, before.y1));
+    let smaller = lightcraft_geom::Rect { x1: moved.x0 + moved.width() / 2.0, ..moved };
+    assert!(h.app.run("photo.setRegion", json!({"id":id,"index":0,"rect":smaller})).is_err());
+    key(&mut h, "right", true);
+    let wider = h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+    assert!(wider.width() > moved.width());
+    assert_eq!((wider.y0, wider.y1), (moved.y0, moved.y1));
+}
+
+#[test]
 fn removing_the_last_face_by_keyboard_keeps_repeated_delete_off_the_photo() {
     let mut h = detail("panel.edit");
     let id = h.app.session.active().unwrap();

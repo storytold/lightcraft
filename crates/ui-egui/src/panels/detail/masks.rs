@@ -65,7 +65,7 @@ fn box_arrow(shown: lightcraft_geom::Rect, delta: (f64, f64), resize: bool) -> O
         let scale = crate::canvas_keys::STEP / crate::canvas_keys::BIG_STEP;
         let x1 = (shown.x1 + dx * scale).min(1.0);
         let y1 = (shown.y1 + dy * scale).min(1.0);
-        if x1 - shown.x0 < crate::canvas_keys::STEP || y1 - shown.y0 < crate::canvas_keys::STEP {
+        if (x1 < shown.x1 && x1 - shown.x0 < crate::canvas_keys::STEP) || (y1 < shown.y1 && y1 - shown.y0 < crate::canvas_keys::STEP) {
             return None;
         }
         lightcraft_geom::Rect { x1, y1, ..shown }
@@ -153,6 +153,15 @@ struct FaceKeys {
     edit: Option<RegionEdit>,
 }
 
+/// Region indices are positions, not identities. If another command replaced
+/// the focused entry, a held Delete must not act on the new occupant.
+#[derive(Clone)]
+struct FocusedFace {
+    index: usize,
+    count: usize,
+    region: lightcraft_meta::Region,
+}
+
 fn face_key(photo: u64, index: usize) -> String {
     format!("face:{photo}:{index}")
 }
@@ -214,7 +223,6 @@ fn face_keys(
     if !ui.memory(|m| m.has_focus(id)) {
         return FaceKeys::default();
     }
-    p.rect_stroke(rect, 0.0, Stroke::new(2.0, Tokens::get(p.ctx()).focus), StrokeKind::Inside);
     let edit = if canvas_keys::box_delete(ui, id) {
         canvas_keys::focus_box(ui.ctx(), face_overlay_id(regions.photo.id.0));
         Some(RegionEdit::Remove(index))
@@ -442,6 +450,40 @@ fn layout_labels(
     labels
 }
 
+/// Register Tab stops in region order. Hover affects painting only.
+fn register_face_keys(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    regions: &RegionContext,
+    boxes: &[(lightcraft_geom::Rect, Rect)],
+    labels: &[Option<Label>],
+) -> Option<(usize, FaceKeys)> {
+    let all = &regions.photo.meta.regions;
+    let mut focused = None;
+    for (index, r) in all.iter().enumerate() {
+        let (norm, rect) = boxes[index];
+        if r.kind != lightcraft_meta::RegionKind::Face || !rect.intersects(p.clip_rect()) {
+            continue;
+        }
+        let Some(label) = &labels[index] else { continue };
+        let keys = face_keys(ui, p, regions, index, norm, rect, &label.text);
+        if !keys.focused {
+            continue;
+        }
+        if matches!(keys.edit, Some(RegionEdit::Remove(_))) {
+            return Some((index, keys));
+        }
+        let mut region = r.clone();
+        if let Some(RegionEdit::Resize(_, rect)) = &keys.edit {
+            region.rect = *rect;
+        }
+        let overlay = face_overlay_id(regions.photo.id.0);
+        ui.data_mut(|d| d.insert_temp(overlay, Some(FocusedFace { index, count: all.len(), region })));
+        focused = Some((index, keys));
+    }
+    focused
+}
+
 pub(super) fn region_overlay(
     ui: &mut egui::Ui,
     p: &egui::Painter,
@@ -450,12 +492,19 @@ pub(super) fn region_overlay(
     editing: &mut Option<crate::state::NameEdit>,
 ) -> Option<RegionEdit> {
     let RegionContext { photo, orient, hints, people, setup, movable } = *regions;
+    let all = &photo.meta.regions;
+    let overlay = face_overlay_id(photo.id.0);
+    if let Some(last) = ui.data_mut(|d| d.remove_temp::<Option<FocusedFace>>(overlay).flatten())
+        && ui.memory(|m| m.has_focus(crate::canvas_keys::id(&face_key(photo.id.0, last.index))))
+        && (all.len() != last.count || all.get(last.index) != Some(&last.region))
+    {
+        crate::canvas_keys::focus_box(ui.ctx(), overlay);
+    }
     overlay_focus(ui, p, photo.id.0);
     let clip = p.clip_rect();
     let pointer = ui.input(|i| i.pointer.hover_pos());
     // the box being dragged: (region index, its box so far)
     let drag_key = egui::Id::unique("region-drag");
-    let all = &photo.meta.regions;
     // (a drag left over from another photo is dropped)
     let live: Option<Drag> = ui.data(|d| d.get_temp(drag_key));
     let live = live.filter(|d| d.photo == photo.id.0 && d.index < all.len()).map(|d| (d.index, d.rect));
@@ -477,6 +526,17 @@ pub(super) fn region_overlay(
     let (pad, caret) = (vec2(14.0, 7.0), 5.0);
     let labels = layout_labels(p, regions, &boxes, (live.is_some(), pointer), clip, (pad, caret));
     let mut edit = None;
+    let mut focus = None;
+    if live.is_none()
+        && editing.is_none()
+        && let Some((index, keys)) = register_face_keys(ui, p, regions, &boxes, &labels)
+    {
+        if matches!(keys.edit, Some(RegionEdit::Remove(_))) {
+            return keys.edit;
+        }
+        focus = Some((index, keys.activate));
+        edit = keys.edit;
+    }
     for index in (0..all.len()).filter(|i| Some(*i) != hot).chain(hot) {
         let r = &all[index];
         let dragging = live.filter(|(i, _)| *i == index);
@@ -551,19 +611,15 @@ pub(super) fn region_overlay(
                 edit = Some(RegionEdit::Remove(index));
             }
         }
-        let Some(Label { text, galley, color, fill_alpha, invitation, rect: label, caret: tip }) = labels[index].clone() else { continue };
+        let Some(Label { galley, color, fill_alpha, invitation, rect: label, caret: tip, .. }) = labels[index].clone() else { continue };
         let is_face = r.kind == lightcraft_meta::RegionKind::Face;
         let hint = hints.and_then(|h| h.by_index.get(&index));
         let editing_this = editing.as_ref().is_some_and(|e| e.photo == photo.id.0 && e.index == index);
-        let FaceKeys { focused, activate, edit: keyboard } = if is_face && live.is_none() && editing.is_none() && rect.intersects(clip) {
-            face_keys(ui, p, regions, index, norm, rect, &text)
-        } else {
-            FaceKeys::default()
-        };
-        if matches!(keyboard, Some(RegionEdit::Remove(_))) {
-            return keyboard;
+        let focused = focus.is_some_and(|(i, _)| i == index);
+        let activate = focus == Some((index, true));
+        if focused {
+            p.rect_stroke(rect, 0.0, Stroke::new(2.0, Tokens::get(p.ctx()).focus), StrokeKind::Inside);
         }
-        edit = keyboard.or(edit);
         if invitation && !(focused || editing_this || invitation_shown(rect, label, pointer)) {
             continue;
         }
