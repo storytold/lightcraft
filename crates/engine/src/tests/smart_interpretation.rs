@@ -504,3 +504,22 @@ fn an_unremovable_old_candidate_does_not_block_an_interpretation_edit() {
     assert_eq!(std::fs::read(&preview).unwrap(), preview_bytes);
     assert!(flat.is_dir());
 }
+
+#[test]
+fn retention_keeps_the_other_interpretation_without_loading_it() {
+    for sensor in [true, false] {
+        let mut x = Lib::new(&format!("retained-{sensor}"), sensor);
+        assert_eq!(x.build()["built"], 1);
+        let retained = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
+        x.set_preview(sensor, false);
+        assert_eq!(crate::smart::file_path(&x.smart_dir(), &x.photo()), retained);
+        assert!(!x.status());
+    }
+}
+
+#[test]
+fn status_job_names_its_invalid_command() {
+    let x = Lib::new("invalid-status-id", true);
+    let error = crate::cmd::previews::smart_status_job(&x.s, &json!({"id": "invalid"})).err().unwrap();
+    assert!(error.to_string().contains("photo.smartPreview"));
+}

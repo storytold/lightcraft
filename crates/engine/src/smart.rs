@@ -95,7 +95,18 @@ impl PreviewPath {
     /// Existing but incompatible/damaged proxies must not make the opening refresh look complete.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn needs_refresh(&self, is_stale: impl FnOnce(&Path) -> bool) -> bool {
-        self.candidates().iter().any(|path| path.exists()) && self.load_with_path().map_or(true, |(path, _)| is_stale(&path))
+        // An opening scan checks framing, interpretation and versions. Full JPEG validation
+        // belongs to the worker about to reuse or render the pixels.
+        let mut found = false;
+        for path in self.candidates() {
+            if path.exists() {
+                found = true;
+                if is_valid(&path) && self.raw.is_none_or(|raw| stored_raw(&path) == Some(raw)) {
+                    return is_stale(&path);
+                }
+            }
+        }
+        found
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -132,7 +143,18 @@ fn load_compatible(path: &Path, expected: Option<bool>) -> Result<crate::media::
 /// Locate any existing proxy for retention/repair, in either layout or identity.
 /// Use `PreviewPath` loading to check whether its pixels are compatible.
 pub fn file_path(dir: &Path, p: &Photo) -> PathBuf {
-    PreviewPath::new(dir, p).resolve()
+    let current = PreviewPath::new(dir, p).resolve();
+    if let Some(raw) = raw_interpretation(p) && !current.exists() {
+        // Undo may have changed the interpretation since the last Build. Only retention
+        // considers this other identity, never loading, rendering or discarding.
+        let mut other = p.clone();
+        other.preview_only = raw.then(String::new);
+        let retained = PreviewPath::new(dir, &other).resolve();
+        if retained.exists() {
+            return retained;
+        }
+    }
+    current
 }
 
 /// Resolve a sharded path to an older flat file when present. Call only off the UI thread:

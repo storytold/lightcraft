@@ -26,6 +26,10 @@ pub type ControlResponse = Value;
 /// response belongs to the snapshotted library, never a different library opened meanwhile.
 fn smart_preview_status(app: &mut LightcraftApp, params: &Value, reply: Sender<Value>) -> Outcome {
     const LABEL: &str = "Smart Preview Status";
+    // A disconnected client may retry while its previous filesystem probe is still blocked.
+    if app.tasks.is_running(LABEL) {
+        return err("photo.smartPreview is already checking availability");
+    }
     let job = match lightcraft_engine::cmd::previews::smart_status_job(&app.session, params) {
         Ok(job) => job,
         Err(e) => return err(e.to_string()),

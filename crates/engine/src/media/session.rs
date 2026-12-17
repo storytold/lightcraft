@@ -8,11 +8,20 @@ impl crate::Session {
     /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
     fn smart_wb_key(&self, p: &Photo) -> u64 {
+        self.source_wb_key(p, None)
+    }
+
+    fn source_wb_key(&self, p: &Photo, source: Option<&SourceRef>) -> u64 {
         let (Some(dir), Source::File { path }) = (&self.media.smart_dir, &p.source) else { return 0 };
         if !p.develops_raw() || p.relative_wb() || !self.media.availability.is_offline(path) {
             return 0;
         }
-        if !self.media.smart_availability.exists(dir, p) {
+        let proxy = match source {
+            Some(SourceRef::Loaded(decoded) | SourceRef::Fit { from: decoded, .. }) => decoded.from_proxy,
+            Some(SourceRef::Smart { .. }) => true,
+            _ => self.media.smart_availability.exists(dir, p),
+        };
+        if !proxy {
             // Keep the original's cached render available when there is no Smart Preview.
             return 0;
         }
@@ -106,7 +115,7 @@ impl crate::Session {
         let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
         let lens = super::quick::lens_key(&p);
-        let smart_wb = self.smart_wb_key(&p);
+        let smart_wb = self.source_wb_key(&p, Some(&source));
         let key = settings_hash
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -269,7 +278,7 @@ impl crate::Session {
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
             ai_defringe.as_ref(),
         );
-        let smart_wb = self.smart_wb_key(&p);
+        let smart_wb = self.source_wb_key(&p, Some(&source));
         let denoised = |ck: Hash128| {
             if denoise_salt == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish() }
         };
@@ -339,7 +348,7 @@ impl crate::Session {
             Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
             ai_defringe.as_ref(),
         );
-        let smart_wb = self.smart_wb_key(&p);
+        let smart_wb = self.source_wb_key(&p, Some(&source));
         let ck = Self::with_smart_wb(base, smart_wb);
         let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), view: None };
         // (a raw's embedded preview has no correction: a corrected tile is rendered)

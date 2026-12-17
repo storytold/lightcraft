@@ -380,8 +380,15 @@ impl MediaCache {
         if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir) {
             let sp = crate::smart::PreviewPath::new(dir, p);
             // Cached validation establishes pixel compatibility; existence alone cannot.
-            if self.availability.is_offline(path) && self.smart_availability.exists(dir, p) {
-                return SourceRef::Smart { path: sp };
+            if self.availability.is_offline(path) {
+                if self.smart_availability.is_background() {
+                    if self.smart_availability.exists(dir, p) {
+                        return SourceRef::Smart { path: sp };
+                    }
+                } else if let Ok(source) = sp.load() {
+                    // Headless callers can use the validated pixels directly.
+                    return SourceRef::Loaded(Box::new(source));
+                }
             }
             let mut r = self.origin_ref(&p.source, max_edge);
             if let SourceRef::File { fallback, camera_profile, outliers: o, lens: l, .. } = &mut r {
