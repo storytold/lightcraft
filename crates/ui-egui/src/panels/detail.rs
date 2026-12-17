@@ -1185,8 +1185,9 @@ fn loupe_request_job(
 ) -> lightcraft_engine::media::RenderJob {
     // editing: the photo is rendered from its source, which stays decoded for the first slider
     // draft (a cached view render would show at once but leave the source unread until then)
-    // an explicit Preview size keeps the view cache at rest: a warmed view that reaches the
-    // requested edge is reused, and after an undersized one the render is kept in its place
+    // an explicit Preview size keeps the view cache at rest: above the preview level, a warmed
+    // view that reaches the requested edge is reused, and after an undersized one the render is
+    // kept in its place
     if prep_mode(app) == lightcraft_engine::prep::Mode::Develop {
         job.view_cache = None;
     }
@@ -1195,14 +1196,17 @@ fn loupe_request_job(
     // the worker, so the window draws it texel for texel instead of shrinking it with 2-tap
     // sampling (the render is up to a 64 px step larger, or the preview level)
     let mut job = if interacting { job } else { job.with_display_fit(fit_px[0], fit_px[1]) };
-    // Only with an explicit Preview size. In Automatic mode (preview_limit == 0) a smaller cached
-    // view that covers the drawn size still serves the request, unchanged, through the display-fit
-    // fallback in `RenderJob::cached_view` (`fit_cached` never enlarges a view).
-    if !interacting && app.ui.settings.preview_limit != 0 {
+    // Only for an explicit Preview size that takes the request above the preview level. In
+    // Automatic mode (preview_limit == 0), and up to the preview level, a smaller cached view
+    // that covers the drawn size still serves the request, unchanged, through the display-fit
+    // fallback in `RenderJob::cached_view` (`fit_cached` never enlarges a view): that is what
+    // neighbours are prepared at and background previews built at. Above it, such a view is only
+    // the stand-in (`request_stand_in`) until the larger render arrives.
+    let edge = job.request.max_w.max(job.request.max_h);
+    if !interacting && app.ui.settings.preview_limit != 0 && edge > lightcraft_engine::SourceLevel::Preview.max_edge() {
         // A cached view must reach the request's long edge, not only cover the drawn size. The
         // engine checks each kept view on the worker (the original's, then the job's own), so
         // nothing is read here: this runs every loupe frame.
-        let edge = job.request.max_w.max(job.request.max_h);
         job = job.with_source_edge(edge);
     }
     job
@@ -2292,6 +2296,59 @@ mod tests {
         assert!(r.quick.is_none(), "rendered, not taken from the warmed view");
         let image = r.rendered.unwrap().image;
         assert_eq!(image.width.max(image.height), 1920, "the render is shrunk to the drawn size");
+    }
+
+    /// Stepping to a neighbour prepared ahead, with an explicit Preview size set: up to the preview
+    /// level the prepared view is the loupe's render; above it the larger render is still made,
+    /// and the prepared view is shown until it arrives.
+    #[test]
+    fn explicit_preview_limit_uses_a_prepared_neighbour() {
+        use super::{loupe_request_job, neighbour_job, render_size, whole_frame_edge};
+        use lightcraft_engine::media::QuickSource;
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // not the Develop panels, where the view cache is dropped anyway
+        app.ui.right = crate::state::RightPanel::None;
+        let active = app.session.active().unwrap();
+        let (_, ids) = app.session.visible_shared();
+        let id = ids.iter().copied().find(|id| *id != active).unwrap();
+        let photo = app.session.catalog.photo(id).cloned().unwrap();
+        let frame = super::Frame::with_lens(photo.width as usize, photo.height as usize, &photo.develop, true, photo.embedded_lens.as_deref());
+        let native = super::output_px(&frame);
+        let native_long = native[0].max(native[1]);
+        let aspect = frame.aspect() as f32;
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let drawn = super::fit_rect(area, aspect, app.ui.zoom, native, 1.0, app.ui.pan);
+        let fit_px = [drawn.width().round() as usize, drawn.height().round() as usize];
+        let texture_side = 16384;
+        let prepared = neighbour_job(&mut app, id, area, 1.0, texture_side, true).unwrap().run().rendered.unwrap().image;
+        let prepared_long = prepared.width.max(prepared.height);
+        for limit in [1600, 2560, 3840] {
+            app.ui.settings.preview_limit = limit;
+            let sizes = crate::region::ViewSizes {
+                drawn_long: drawn.width().max(drawn.height()),
+                canvas_long: 640.0,
+                native_long,
+                texture_side,
+                draft: None,
+                windows: true,
+            };
+            let plan = crate::region::plan(&app.ui.settings, sizes);
+            let want = whole_frame_edge(&app, false, &plan, native_long, texture_side);
+            assert!(prepared_long < want, "{limit}: the neighbour was prepared below the edge the loupe asks for");
+            let (w, h) = render_size(want, aspect);
+            let job = app.session.loupe_job(id, w, h, true).unwrap();
+            let job = loupe_request_job(&app, job, false, fit_px);
+            if limit as usize <= lightcraft_engine::SourceLevel::Preview.max_edge() {
+                assert_eq!(job.run().quick, Some(QuickSource::Cached), "{limit}: the prepared view is the render");
+            } else {
+                assert!(want > lightcraft_engine::SourceLevel::Preview.max_edge(), "the photo is large enough for the request to be raised");
+                assert!(job.cached_view().is_none(), "{limit}: the larger render is still owed");
+                let stand_in = app.session.quick_view_job(id, want, true).unwrap().run();
+                assert_eq!(stand_in.quick, Some(QuickSource::Cached), "{limit}: the prepared view shows meanwhile");
+                let image = stand_in.rendered.unwrap().image;
+                assert_eq!(image.width.max(image.height), prepared_long);
+            }
+        }
     }
 
     /// An undersized view under the job's own key is rejected, with the display fit and the
