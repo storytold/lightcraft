@@ -1,4 +1,4 @@
-use super::{Align2, Color32, LightcraftApp, PhotoId, Pos2, Rect, Sense, Slot, Stroke, StrokeKind, Tokens, host, json, pos2, register, vec2};
+use super::{Align2, Color32, LightcraftApp, PhotoId, Pos2, Rect, Sense, Stroke, StrokeKind, Tokens, host, json, pos2, register, vec2};
 
 /// Size of the Navigator mini map (points).
 const NAV_W: f32 = 180.0;
@@ -10,9 +10,10 @@ pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect
     if !app.ui.navigator || !zoomed || app.ui.fullscreen {
         return None;
     }
-    let tex = app.renderer.thumb(id).or_else(|| app.renderer.textures.get(&Slot::Main).filter(|t| t.photo == id));
     let aspect = img.width() / img.height().max(1.0);
     let (w, h) = if aspect >= 1.0 { (NAV_W, NAV_W / aspect) } else { (NAV_W * aspect, NAV_W) };
+    let ppp = ui.ctx().pixels_per_point();
+    let tex = app.renderer.thumb(id).or_else(|| app.renderer.main_for_fit(id, [w * ppp, h * ppp]));
     let frame = Rect::from_min_size(pos2(canvas.right() - w - 16.0, canvas.bottom() - h - 16.0), vec2(w, h));
     let p = ui.painter_at(canvas);
     p.rect_filled(frame.expand(5.0), 4.0, Color32::from_black_alpha(190));
@@ -51,15 +52,18 @@ pub(super) fn film_label(name: &str) -> String {
 }
 
 /// Draw the horizontal filmstrip in `r`: selectable thumbnail cells with names and format when
-/// film names are on, badges when film badges are on, and stack counts, following the active
-/// photo and scrolling sideways with the wheel. Clicks select: Command toggles and Shift extends
+/// film names are on (else only under the pointer or with the keyboard focus), badges when film
+/// badges are on, and stack counts, following the active photo and scrolling sideways with the
+/// wheel. Clicks select: Command toggles and Shift extends
 /// the range; in Compare they adjust the pair's selection, and a plain click replaces the active
 /// side.
 pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.canvas);
-    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 4.0)), 0.0, Color32::from_gray(0x20));
-    let ids = app.session.visible_cloned();
+    // The top edge is a theme divider, like the other panel edges (#5595).
+    ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
+    // the shared list, not a copy: a frame must not cost what the view holds (a library of millions)
+    let (visible_gen, ids) = app.session.visible_shared();
     let active = app.session.selection.active;
     let cell_w = 120.0;
     let ppp = ui.ctx().pixels_per_point();
@@ -88,16 +92,22 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
             }
             let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 16.0), Sense::hover());
             app.film_scroll = Some(vp.left());
-            for (i, id) in ids.iter().enumerate() {
-                let cr = Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
-                let local = Rect::from_min_size(pos2(i as f32 * cell_w, 0.0), cr.size());
-                // centred when it is (partly) off screen; a click on a visible thumbnail leaves the strip alone
-                if follow && Some(*id) == active && !(local.left() >= vp.left() && local.right() <= vp.right()) {
-                    ui.scroll_to_rect(cr, Some(egui::Align::Center));
+            app.film_hover = None;
+            // a pointer over a cell wins over the keyboard focus of another (whichever comes first)
+            let mut pointer = false;
+            let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
+            // the active photo's place from the look-ahead's cached index, not a search of the whole view
+            if follow && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
+                let left = i as f32 * cell_w;
+                if left < vp.left() || left + cell_w > vp.right() {
+                    ui.scroll_to_rect(cell(i), Some(egui::Align::Center));
                 }
-                if !local.intersects(vp.expand2(vec2(cell_w * 4.0, 0.0))) {
-                    continue;
-                }
+            }
+            let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
+            let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());
+            let end = ((padded.right() / cell_w) as usize).saturating_add(1).min(ids.len());
+            for (i, id) in ids.iter().enumerate().take(end).skip(start) {
+                let cr = cell(i);
                 let resp = ui.interact(cr, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
                 let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
                 let name = app.session.catalog.photo(*id).map_or("", |p| p.file_name.as_str());
@@ -108,6 +118,14 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                 };
                 crate::widgets::announce(&resp, spoken);
                 register(ui, format!("film:{}", id.0), cr);
+                crate::panels::second::thumbnail(app, *id, &resp);
+                // a cell focused from the keyboard highlights its pin too (AGENTS.md rule 21)
+                if resp.hovered() {
+                    app.film_hover = Some(id.0);
+                    pointer = true;
+                } else if resp.has_focus() && !pointer {
+                    app.film_hover = Some(id.0);
+                }
                 let state = app.session.selection.state_of(*id);
                 let p = ui.painter();
                 let label = app.session.catalog.photo(*id).and_then(|ph| ph.label);
@@ -120,7 +138,9 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect) {
                     t.canvas
                 };
                 p.rect_filled(cr, 0.0, crate::theme::label_background(base, label, selected));
-                let names = app.ui.settings.film_names;
+                // contains_pointer, not hovered: the stack badge and failure mark sit on the cell and take its
+                // hover, and the labels must not blink off there
+                let names = app.ui.settings.film_names || resp.contains_pointer() || resp.has_focus();
                 if let Some(ph) = app.session.catalog.photo(*id).filter(|_| names) {
                     let name = ph.file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&ph.file_name);
                     p.text(pos2(cr.left() + 8.0, cr.top() + 10.0), Align2::LEFT_CENTER, film_label(name), t.font(10.0), t.text_dim);

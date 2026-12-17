@@ -128,6 +128,32 @@ codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp
 codex mcp add lightcraft-app -- "/absolute/path/lightcraft-cli" mcp --connect 127.0.0.1:7980
 ```
 
+### Clients that start several connections
+
+Even a single desktop client can start a separate stdio server for each chat or a
+background discovery session. Each `mcp --library` process needs exclusive access.
+The first can hold the library even when you see no other chat. A second process
+returns an initialization error with the lock owner (program, process ID and
+computer when available) and exits. If the client shows only a failed handshake,
+check its server stderr log or the library's `catalog.lock.owner` for clues.
+Close the owning session normally. Do not delete the lock files.
+
+On a failed library open, the CLI writes the diagnostic to stderr and exits
+with status 1. For piped stdio it also makes a best-effort JSON-RPC error
+reply (code `-32000`) to the first complete `initialize` request with a
+string or integer ID, echoing that ID. Notifications, responses, null IDs and
+other methods do not get a startup reply. The CLI reads at most 1 MiB in
+total and waits up to two seconds for the newline-delimited request and
+the reply together. An incomplete request or a stalled pipe can leave the
+client with only the stderr diagnostic. These limits apply only to failed
+startup, not normal sessions.
+
+For concurrent connections, use the loopback example above. Open the intended
+library once in the desktop app with `--control 7980` and replace the headless
+registration with `mcp --connect 127.0.0.1:7980` for every connection. The desktop
+app owns the library and all clients share its state, including the selection.
+Check the active photo before editing.
+
 Choose one mode for a library: a headless server cannot open a library already locked by
 the desktop app. The open-window and connect modes edit the window's actual library and find
 the app again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
@@ -135,6 +161,15 @@ default to the library's `Originals/` folder; add-mode imports keep the original
 existing paths. The library path does not relocate settings, logs or optional models (see
 the README's settings/log locations). Make sure an external drive is mounted before
 starting either process.
+
+Use `folder.scanChanges` with `{"path":"…","mode":"fast"}` to check names of
+known photos. The result counts originals with listed sidecars in `sidecars`.
+Fast skips checks for replaced originals and changed sidecar contents. It still
+probes new files for duplicates and moves, and verifies uncertain paths when a
+directory listing is inconclusive. Use `mode: "full"` (default) to check sizes
+and sidecar contents. Pass `scanned: true` to `folder.synchronize` to act on
+the reviewed scan. A different explicit mode requires a new scan, and
+`readMetadata: true` requires Full.
 
 Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
 folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders
@@ -239,9 +274,9 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | Tool | Does |
 |---|---|
 | `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
-| `command_run {id, params?}` | Run any command by id |
+| `command_run {id, params?}` | Run any command by id. `develop.beginInteraction` returns `{interaction: number}`; passing `interaction` in `params` on follow-up commands (`develop.set`, `crop.*`, `develop.endInteraction`, `develop.cancelInteraction`) rejects the call with an error (`interaction <n> was replaced by interaction <m>` or `interaction <n> has ended`) instead of writing into or ending another client's interaction. Omitting `interaction` keeps the unscoped behaviour. |
 | `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the import date; always inside the destination), and named by the `rename` template (`command_run photo.renameTokens` lists the tags) |
-| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`) |
+| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`, e.g. `{"rating":3}`). Unknown filter fields return an error with the valid names. Use `{"filter":{"text":"-keyword:Occasion"}}` to find photos without the keyword Occasion or any of its descendants. The same text works in the rules of `album.createSmart`. |
 | `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
 | `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
@@ -249,8 +284,19 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from the `presets.list` command) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
 | `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024) |
-| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, watermark?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
 | `agent_folders` | Where to open and save files: `read_folder` and `write_folder` (Settings › AI Agents, else `Documents/ArtCraft/Agents/LightCraft`), and `confined: false` (LightCraft doesn't hold an agent to them yet) |
+
+For rendered exports, `"watermark": {"text": "{title} — {caption}", "photoTags": true}`
+draws each photo’s own text. A plain string or an object without `photoTags: true` prints
+the text literally, including braces. In the Export dialog, **Insert…** turns on **Use photo tags**.
+You can also turn it on when typing tags yourself. Use `{date}` for the
+capture date (or import date if missing), `{date:%Y}` for the year, `{filename}` for the
+original file name without its extension and `{file}` for the full name. `{creator}` and
+`{copyright}` follow any export rights overrides. Missing values are blank and unknown tags
+stay literal. Watermarks are visible pixels even with `"metadata": "none"`. With that policy,
+include only rights overrides for the creator or copyright tags drawn in the text.
+A graphic replaces the text.
 
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
@@ -266,6 +312,7 @@ selected photo, and `export` uses the selection for batch export, as above.
 | `ui_inspect` | View, panel, window/image rects, selection, status |
 | `set_ui {state}` | Merge UI state, e.g. `{"view": "detail"}` |
 | `list_widgets {filter?}` / `click {widget \| x,y, count?, button?}` | Widgets by automation id; real egui clicks (`button: "right"` right-clicks) |
+| `reveal_widget {widget}` | Scrolls a Keyword List row (`keywordRow:<keyword>`, `keywordRowToggle:`, `keywordCheck:`, `keywordShow:`) into view, opening the levels above it; only rows near the view are built and listed |
 | `press_key {key, cmd?, shift?, alt?}` / `type_text {text}` | Keyboard input (shortcuts) |
 | `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `ui_inspect` → `copied` is what was copied |
 | `pointer_gesture {events}` | Gestures in normalized image coordinates (brush strokes, gradients, crop handles) |
@@ -430,7 +477,13 @@ until the export ends. EOF lets a pending export finish and preserves queued req
 photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
 being processed finishes first: completed photos remain, each written with the existing atomic
 file writer, and there are no partial files to delete. Unrelated outputs and earlier exports
-are untouched. A failed export is an `isError` tool result. Transport mutexes recover poisoning.
+are untouched. In a headless batch export, a photo that fails while it is exported (a missing
+original, for one) is listed as `{photo, file, error}` in `files` and later photos continue
+exporting; when every photo fails, the request is an `isError` tool result that names the
+first failure. A photo that can't be prepared (a generated demo photo exported as Original, an
+export too large for the computer's memory) makes the whole request an `isError` tool result
+before anything is written, as in the desktop app. A failed single-photo export is an `isError`
+tool result. Transport mutexes recover poisoning.
 
 If a protocol write or flush fails, the CLI reports the output error and shuts down without
 waiting for stdin to close. Output failures are observable only when writing. An active direct

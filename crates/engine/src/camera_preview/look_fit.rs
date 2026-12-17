@@ -261,7 +261,7 @@ pub(super) fn fit_dng_tone(
         return refuse("preview");
     }
     // a lens database's correction in the share the camera JPEG shows, as for the other raws (`look_proxies`)
-    match lens.filter(|l| l.source == lightcraft_develop::LensSource::Database).and_then(|l| l.vignette) {
+    match lens.filter(|l| l.source.from_database()).and_then(|l| l.vignette) {
         Some(vignette) => database_vignetting(&mut sensor, &reference, &clipped, &vignette, ProxyFrame::new(raw.orientation)),
         None => correct_vignetting(&mut sensor, lens, raw.orientation),
     }

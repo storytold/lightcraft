@@ -185,6 +185,7 @@ pub fn format(m: Modifiers, k: Key) -> Option<String> {
         Key::CloseBracket => "]",
         Key::Quote => "'",
         Key::Comma => ",",
+        Key::Period => ".",
         Key::Backtick => "`",
         k => k.name(),
     };
@@ -250,6 +251,11 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Alt+9", "keyword.toggleFromSet", r#"{"index": 9}"#),
 ];
 
+/// The key text for keyword-set slot `n` (1–9), as the fixed `Alt+N` binding above: `⌥N` on macOS, `Alt+N` elsewhere.
+pub fn keyword_set_key(n: usize, mac: bool) -> String {
+    crate::menubar::shortcut_text(&format!("Alt+{n}"), mac)
+}
+
 pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
     let mut m = Modifiers::NONE;
     let mut key = None;
@@ -266,6 +272,8 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
                 key = Some(
                     Key::from_name(k)
                         .or(match k {
+                            "Page Up" => Some(Key::PageUp),
+                            "Page Down" => Some(Key::PageDown),
                             "Right" => Some(Key::ArrowRight),
                             "Left" => Some(Key::ArrowLeft),
                             "Up" => Some(Key::ArrowUp),
@@ -278,6 +286,7 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
                             "]" => Some(Key::CloseBracket),
                             "'" => Some(Key::Quote),
                             "," => Some(Key::Comma),
+                            "." => Some(Key::Period),
                             _ => None,
                         })
                         .filter(|k| !is_modifier(*k))?,
@@ -434,21 +443,36 @@ fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Ke
             egui::Event::Paste(_) => (&Key::V, &None, &clipboard),
             _ => return false,
         };
-        // `Ctrl` is the physical Control key (on macOS distinct from Cmd; elsewhere Cmd = Ctrl);
-        // "Delete" (⌫ = Backspace) also matches forward-delete
-        let ctrl_ok = if m.ctrl { modifiers.ctrl } else { !modifiers.ctrl || modifiers.command };
-        let cmd_ok = m.ctrl || modifiers.command == m.command;
-        // winit can report shifted digits as punctuation (Shift+1 = `!`). Recognize the
-        // physical number key for culling, without changing layout-aware letter shortcuts.
-        let shifted_digit = m.shift
-            && *physical_key == Some(k)
-            && matches!(k, Key::Num0 | Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 | Key::Num6 | Key::Num7 | Key::Num8 | Key::Num9);
-        (*key == k || shifted_digit || (k == Key::Backspace && *key == Key::Delete))
-            && ctrl_ok
-            && cmd_ok
-            && modifiers.shift == m.shift
-            && modifiers.alt == m.alt
+        key_matches(*key, *physical_key, *modifiers, m, k)
     })
+}
+
+/// Whether a key press of `key` (on the physical key `physical`) with `modifiers` is the chord `m` + `k`.
+fn key_matches(key: Key, physical: Option<Key>, modifiers: Modifiers, m: Modifiers, k: Key) -> bool {
+    // `Ctrl` is the physical Control key (on macOS distinct from Cmd; elsewhere Cmd = Ctrl);
+    // "Delete" (⌫ = Backspace) also matches forward-delete
+    let ctrl_ok = if m.ctrl { modifiers.ctrl } else { !modifiers.ctrl || modifiers.command };
+    let cmd_ok = m.ctrl || modifiers.command == m.command;
+    // winit can report shifted digits as punctuation (Shift+1 = `!`). Recognize the
+    // physical number key for culling, without changing layout-aware letter shortcuts.
+    let shifted_digit = m.shift
+        && physical == Some(k)
+        && matches!(k, Key::Num0 | Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 | Key::Num6 | Key::Num7 | Key::Num8 | Key::Num9);
+    (key == k || shifted_digit || (k == Key::Backspace && key == Key::Delete))
+        && ctrl_ok
+        && cmd_ok
+        && modifiers.shift == m.shift
+        && modifiers.alt == m.alt
+}
+
+/// Whether the chord `mods` + `key` is a command binding the shortcut pass would act on: a bindable command's
+/// shortcut or an alias, not one the native menu bar takes itself.
+pub(crate) fn bound(app: &LightcraftApp, mods: Modifiers, key: Key) -> bool {
+    let native = |sc: &str| app.native_shortcuts.contains(sc);
+    let keymap = &app.ui.settings.keymap;
+    let assigned = bindable().iter().filter_map(|b| binding(keymap, b.id, b.default));
+    let aliases = ALIASES.iter().map(|(sc, _, _)| *sc);
+    assigned.chain(aliases).any(|sc| !native(sc) && parse(sc).is_some_and(|(m, k)| key_matches(key, Some(key), mods, m, k)))
 }
 
 /// Default brackets rate in grids, and the default backslash shows / hides the Filter Bar there
@@ -458,7 +482,8 @@ fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Ke
 /// its Cmd+K locks the markers instead of adding keywords (Lightroom Classic's Map module keys). In
 /// the Map view also: H hides / shows the pins (Remove elsewhere), O shows / hides the saved
 /// locations list (the mask overlay elsewhere), `=` / `-` zoom the map (the grid's thumbnail size
-/// elsewhere), and Cmd+= / Cmd+- / Cmd+0 zoom it in, out and fit it to the photos.
+/// elsewhere), Cmd+= / Cmd+- / Cmd+0 zoom it in, out and fit it to the photos, Cmd+1… pick the Map Style
+/// list's styles (the edit sections elsewhere) and Cmd+Shift+K shows / hides the map legend.
 /// Remapped brush and Show Original keys retain their action, and a saved assignment of the key to
 /// another command takes precedence over this default.
 fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id: &'static str, shortcut: (Modifiers, Key)) -> Option<&'static str> {
@@ -472,6 +497,13 @@ fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id
         (_, "view.zoomIn", (m, Key::Equals)) if map && m == Modifiers::COMMAND && !fullscreen => "map.zoomIn",
         (_, "view.zoomOut", (m, Key::Minus)) if map && m == Modifiers::COMMAND && !fullscreen => "map.zoomOut",
         (_, "view.zoomFit", (m, Key::Num0)) if map && m == Modifiers::COMMAND && !fullscreen => "map.fit",
+        (_, "panel.editKeywords", (m, Key::K)) if map && m == Modifiers::COMMAND | Modifiers::SHIFT && !fullscreen => "map.legend",
+        (_, "section.light", (m, Key::Num1)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style1",
+        (_, "section.color", (m, Key::Num2)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style2",
+        (_, "section.effects", (m, Key::Num3)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style3",
+        (_, "section.detail", (m, Key::Num4)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style4",
+        (_, "section.optics", (m, Key::Num5)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style5",
+        (_, "section.lensBlur", (m, Key::Num6)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style6",
         (true, "brush.smaller", (m, Key::OpenBracket)) if m == Modifiers::NONE => "photo.decreaseRating",
         (true, "brush.larger", (m, Key::CloseBracket)) if m == Modifiers::NONE => "photo.increaseRating",
         (true, "view.showOriginal", (m, Key::Backslash)) if m == Modifiers::NONE && !fullscreen => "view.filterBar",
@@ -480,9 +512,42 @@ fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id
     if keymap.iter().any(|(other, sc)| other != id && find_bindable(other).is_some() && parse(sc) == Some(shortcut)) { None } else { Some(command) }
 }
 
+/// The default thumbnail keys have no grid to size in Detail. Keep custom bindings independent
+/// and leave the plus alias and the native menu in sync with the regular shortcut pass.
+fn edit_key_command(app: &LightcraftApp, id: &'static str, key: (Modifiers, Key)) -> &'static str {
+    if tool_panel(app) != crate::state::RightPanel::Edit {
+        return id;
+    }
+    let target = match (id, key) {
+        ("view.thumbSizeUp", (m, Key::Equals | Key::Plus)) if m == Modifiers::NONE => "develop.nudgeFocused",
+        ("view.thumbSizeUp", (m, Key::Plus)) if m == Modifiers::SHIFT => "develop.increaseFocusedLarge",
+        ("view.thumbSizeDown", (m, Key::Minus)) if m == Modifiers::NONE => "develop.decreaseFocused",
+        _ => return id,
+    };
+    if app.ui.settings.keymap.contains_key(target) { id } else { target }
+}
+
+/// Whether the current view takes `sc`, the key of menu command `id`, for its own command (Cmd+1 picks a
+/// map style there, not the Light section): the menus then don't show it on `id`, so the macOS menu
+/// bar doesn't claim the key before the Map view sees it.
+pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
+    let (Some(b), Some(key)) = (find_bindable(id), parse(sc)) else { return false };
+    edit_key_command(app, b.id, key) != b.id
+        || (app.ui.view == crate::state::ViewMode::Map
+            && grid_key_command(&app.ui.settings.keymap, false, true, app.ui.fullscreen, b.id, key).is_some_and(|c| c != b.id))
+}
+
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
 fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    // a row of the Map view's saved-locations list keeps the keys it acts on (F2 renames it, not the photos)
+    if crate::panels::map::locations::row_has_focus(ctx) {
+        return ctx.input(|input| {
+            [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Space, Key::F2, Key::Menu, Key::F10]
+                .iter()
+                .any(|key| input.key_pressed(*key))
+        });
+    }
     // A framework stop keeps the keys it uses (the runtime takes them); only one that types owns the rest.
     if craft::ui::runtime::focus::focused_rec(ctx).is_some() {
         // A focused control that doesn't type still owns activation and navigation (Enter, Space, Tab and the
@@ -533,16 +598,14 @@ fn alt_digit_owner() -> egui::Id {
 
 /// Holds the Alt+digit chords for the app, every pass the app's shortcuts are live. The runtime turns a digit typed with
 /// Alt alone into Alt-code entry (⌥0 then types nothing, and the shortcut never sees the key) unless a component claims
-/// the chord; a held chord reaches the app instead, and `handle` reads it back. A text field, dialog or shortcut
-/// recording keeps its own digits, so nothing is held while they own the keyboard.
+/// the chord; a held chord reaches the app instead, and `handle` reads it back. While the shortcuts dialog records a binding,
+/// the same claim lets its recorder see the chord before Alt-code entry consumes the digit.
 pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
-    let owned = app.ui.dialog.is_some()
-        || crate::panels::notices::blocks_input(app)
-        || crate::panels::library_problem::blocks_dialog_input(app)
-        || app.recording_shortcut.is_some()
-        || app.ui.name_edit.is_some()
-        || keyboard_owned(app, ctx);
-    if owned {
+    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
+        return;
+    }
+    let recording = matches!(app.ui.dialog, Some(crate::state::Dialog::Shortcuts)) && app.recording_shortcut.is_some();
+    if !recording && (app.ui.dialog.is_some() || app.ui.name_edit.is_some() || keyboard_owned(app, ctx)) {
         return;
     }
     for (_, text) in ALT_DIGITS {
@@ -556,6 +619,10 @@ pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
 /// text field, name edit or shortcut recording owns input, then fires saved command bindings,
 /// aliases and fixed photo keys, respecting native menu ownership and open popups.
 pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // Left/Right the value-hover pass took from the input: taken now, so they are consumed even when this pass
+    // returns early. A stash of an earlier pass that never ran has lost its moment.
+    let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
+    ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
     // Alt+digit presses the runtime held back for the app (see `hold_alt_digits`) come back as ordinary key events,
     // so the bindings below read them like any other key.
     for (key, text) in ALT_DIGITS {
@@ -593,6 +660,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if keyboard_owned(app, ctx) || app.recording_shortcut.is_some() || app.ui.name_edit.is_some() {
         return;
     }
+    // The arrows the pointer over a value readout took from the sliders go back to the shortcuts. With a nudge
+    // waiting they run after the panels drew, so the nudge lands on the photo that is on screen first.
+    if nudged {
+        ctx.data_mut(|data| data.insert_temp(deferred_key(), Deferred(held)));
+    } else {
+        ctx.input_mut(|i| i.events.extend(held));
+    }
     let (mut fire, aliased, h_press) = pressed_commands(app, ctx, clips);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
@@ -614,6 +688,51 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Left/Right presses the pointer over a Develop value readout took from the sliders, kept for after the panels drew
+/// (see [`finish_deferred`]).
+#[derive(Clone, Default)]
+struct Deferred(Vec<egui::Event>);
+
+fn deferred_key() -> egui::Id {
+    egui::Id::unique("lc-deferred-hover-keys")
+}
+
+/// Runs the arrows [`handle`] held back for a value nudge, now that the panels drew and the nudge landed on the photo
+/// on screen. A discarded pass gets another chance to draw the row. After the final pass,
+/// a nudge that no row took is dropped before the deferred arrows run.
+pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if ctx.will_discard() {
+        return;
+    }
+    crate::panels::edit::guard_value_nudge(app, ctx);
+    crate::widgets::drop_value_nudge(ctx);
+    let Some(Deferred(held)) = ctx.data_mut(|data| data.remove_temp::<Deferred>(deferred_key())) else { return };
+    // The dialogs and prompts of `handle` own the keys still.
+    if app.ui.dialog.is_some()
+        || crate::panels::notices::blocks_input(app)
+        || crate::panels::library_problem::blocks_dialog_input(app)
+        || app.recording_shortcut.is_some()
+        || app.ui.name_edit.is_some()
+    {
+        return;
+    }
+    // Only the held arrows are read: the pass's Escape, clipboard and window intents were handled by `handle`.
+    let mut input = ctx.input(|i| i.clone());
+    input.events = held;
+    let popup_open = popup_open(app, ctx);
+    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false);
+    let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
+    for (id, params) in aliased {
+        let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
+        fire_alias(app, ctx, id, params);
+    }
+    let rotate_fires = fire.iter().any(|f| f == "crop.rotateAspect");
+    for f in fire {
+        fire_command(app, ctx, &f, rotate_fires);
+    }
+    ctx.request_repaint();
+}
+
 /// The keys pressed this frame: the commands to fire, the aliases (command and params) to run, and
 /// whether an unmodified H that no keymap assignment has claimed was pressed (the Masking panel's
 /// pin toggle, see `handle`).
@@ -622,7 +741,6 @@ fn pressed_commands(
     ctx: &egui::Context,
     clips: Vec<egui::Event>,
 ) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
-    let mut fire: Vec<String> = Vec::new();
     // An Escape no framework component took reaches the app as the window's Cancel (the runtime keeps the raw key):
     // the app's own Escape bindings (View ▸ Back and the like) read it there, last in the pass.
     // While a framework popup (a menu, a dropdown) is open the Escape is the popup's: the runtime lends the focused
@@ -630,6 +748,20 @@ fn pressed_commands(
     let popup_owns_escape = craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
     let window_escape =
         !popup_owns_escape && craft::ui::runtime::keys::with_window_intents(ctx, false, |w| w.take(craft::ui::runtime::keys::Intent::Cancel));
+    let popup_open = popup_open(app, ctx);
+    // An Escape nothing took also lets go of a focused control that doesn't type, so the arrows go back to
+    // the photos (#5656). When the keyboard put the control in charge (Tab), that is all the Escape does and the next
+    // one runs Back; after a click on the control it still runs its command too.
+    let mut escape_spent = false;
+    if window_escape
+        && !popup_open
+        && !crate::text_field::typing(ctx)
+        && let Some(rec) = craft::ui::runtime::focus::focused_rec(ctx)
+    {
+        ctx.memory_mut(|m| m.surrender_focus(rec.stop.root));
+        ctx.request_repaint();
+        escape_spent = crate::panels::scroll_focus::focus_by_keys(ctx);
+    }
     // The same for the clipboard events the runtime routed to the window as edit commands.
     let mut window_edits: Vec<egui::Event> = clips;
     craft::ui::runtime::keys::with_window_intents(ctx, false, |w| {
@@ -643,19 +775,13 @@ fn pressed_commands(
         }
         !window_edits.is_empty()
     });
-    // shortcuts the native menu bar handles (it consumes those key presses itself)
-    let native = |sc: &str| app.native_shortcuts.contains(sc);
-    let mut aliased: Vec<(&'static str, serde_json::Value)> = Vec::new();
-    let mut h_press = false;
-    let keymap = &app.ui.settings.keymap;
-    let grid = library_grid(app);
-    // The grid navigation keys act on the photos in view, so they wait while the full-screen preview
-    // covers the grid: a key must not move the selection onto photos nobody can see.
-    let grid_navigation = grid && !app.ui.fullscreen;
-    // keys the user gave to a known command: the fixed bindings below (aliases, ratings) yield to them
-    let taken: Vec<(Modifiers, Key)> = saved_keys(keymap).map(|(_, k)| k).collect();
-    // an open popup (a menu, a date picker's calendar) closes on Esc itself: Esc's command (Back,
-    // which also closes dialogs) waits until nothing is open
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent))
+}
+
+/// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's
+/// command (Back, which also closes dialogs) waits until nothing is.
+fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    // an open popup (a menu, a date picker's calendar) closes on Esc itself
     // (the in-window menu bar's menus are the framework's, not egui popups)
     let popup_open = egui::Popup::is_any_open(ctx)
         || craft::ui::menu::bar::is_open(ctx)
@@ -664,8 +790,34 @@ fn pressed_commands(
     let popup_open = popup_open || app.text_focus;
     // a drag in progress: Esc gives it up (`LightcraftApp::end_drags`) and does nothing else, even when no
     // button is down any more (a hidden pass can take the release before `end_drags` sees it)
-    let popup_open = popup_open || app.ui.drag_active();
-    ctx.input(|i| {
+    popup_open || app.ui.drag_active()
+}
+
+/// The keys of `i` as commands: the commands to fire, the aliases to run and whether an unmodified H was pressed
+/// (see [`pressed_commands`]). `window_edits` are the clipboard events the window took as edit commands and
+/// `window_escape` an Escape it took as Cancel, and `escape_spent` an Escape that only let go of a control the keyboard
+/// had focused: no Escape binding runs for it.
+fn pressed_in(
+    app: &LightcraftApp,
+    i: &egui::InputState,
+    window_edits: &[egui::Event],
+    window_escape: bool,
+    popup_open: bool,
+    escape_spent: bool,
+) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
+    let mut fire: Vec<String> = Vec::new();
+    // shortcuts the native menu bar handles (it consumes those key presses itself)
+    let native = |sc: &str| app.native_shortcuts.contains(sc);
+    let mut aliased: Vec<(&'static str, serde_json::Value)> = Vec::new();
+    let h_press;
+    let keymap = &app.ui.settings.keymap;
+    let grid = library_grid(app);
+    // The grid navigation keys act on the photos in view, so they wait while the full-screen preview
+    // covers the grid: a key must not move the selection onto photos nobody can see.
+    let grid_navigation = grid && !app.ui.fullscreen;
+    // keys the user gave to a known command: the fixed bindings below (aliases, ratings) yield to them
+    let taken: Vec<(Modifiers, Key)> = saved_keys(keymap).map(|(_, k)| k).collect();
+    {
         // Enter opens the active grid photo; widgets, popups and custom bindings keep the key.
         if grid
             && app.session.active().is_some()
@@ -682,8 +834,8 @@ fn pressed_commands(
             if let Some(sc) = binding(keymap, b.id, b.default)
                 && let Some((m, k)) = parse(sc)
                 && !native(sc)
-                && !(k == Key::Escape && popup_open)
-                && (matches_with(i, &window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
+                && !(k == Key::Escape && (popup_open || escape_spent))
+                && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
                 && let Some(id) = grid_key_command(keymap, grid, app.ui.view == crate::state::ViewMode::Map, app.ui.fullscreen, b.id, (m, k))
             {
                 if id == "view.zoomToggle" && k == Key::Space {
@@ -693,23 +845,23 @@ fn pressed_commands(
                         aliased.push(("view.zoomToggle", json!({})));
                     }
                 } else {
-                    fire.push(id.to_string());
+                    fire.push(edit_key_command(app, id, (m, k)).to_string());
                 }
             }
         }
         for (sc, id, params) in ALIASES {
             if let Some((m, k)) = parse(sc).filter(|_| !native(sc))
-                && !(k == Key::Escape && popup_open)
+                && !(k == Key::Escape && (popup_open || escape_spent))
                 && !(k == Key::Space && space_repeat)
                 && !taken.contains(&(m, k))
-                && (matches_with(i, &window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
+                && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
             {
-                aliased.push((id, serde_json::from_str(params).unwrap_or_default()));
+                aliased.push((edit_key_command(app, id, (m, k)), serde_json::from_str(params).unwrap_or_default()));
             }
         }
         fixed_photo_keys(i, &native, &taken, grid_navigation, &mut fire);
         h_press = matches(i, Modifiers::NONE, Key::H) && !native("H") && !taken.contains(&(Modifiers::NONE, Key::H));
-    });
+    }
     (fire, aliased, h_press)
 }
 
@@ -733,10 +885,20 @@ fn fixed_photo_keys(i: &egui::InputState, native: &dyn Fn(&str) -> bool, taken: 
     if !grid_navigation {
         return;
     }
-    // Home / End: the first / last photo of the view
     for (key, id) in [(Key::Home, "grid:first"), (Key::End, "grid:last")] {
         if matches(i, Modifiers::NONE, key) && !taken.contains(&(Modifiers::NONE, key)) {
             fire.push(id.to_string());
+        }
+    }
+    for event in &i.events {
+        let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { continue };
+        if *modifiers != Modifiers::NONE || taken.contains(&(*modifiers, *key)) {
+            continue;
+        }
+        match key {
+            Key::PageUp => fire.push("grid:pageUp".into()),
+            Key::PageDown => fire.push("grid:pageDown".into()),
+            _ => {}
         }
     }
     // Shift+← / Shift+→: the previous / next photo of the view joins the selection
@@ -757,6 +919,13 @@ fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advanc
     if ok && (advance || app.ui.auto_advance) {
         compare::advance(app, was);
     }
+}
+
+/// Whether a key's command that fails says why in a toast: an export that can't start, and the panel
+/// commands a locked workspace refuses.
+fn says_refusal(id: &str) -> bool {
+    matches!(id, "app.export" | "app.exportPrevious" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels")
+        || id.starts_with("panel.")
 }
 
 /// Run a fixed alias (a second key for a command).
@@ -794,10 +963,10 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
         }
         cull(app, id, params, advance);
     } else if let Err(e) = app.run(id, params)
-        && matches!(id, "app.export" | "app.exportPrevious")
+        && says_refusal(id)
     {
-        // an export that can't start (e.g. no folder) says why instead of doing nothing
-        app.toast(ctx, e);
+        // an export that can't start (e.g. no folder), or a panel a locked workspace keeps, says why instead of doing nothing
+        app.toast_error(ctx, e);
     }
 }
 
@@ -836,11 +1005,19 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         up_down_key(app, ctx, f);
         return;
     }
+    // Keep the panel's explanation if a photo has too few lines for the requested correction.
+    if f == "geometry.upright" || f.starts_with("geometry.upright.") {
+        match app.run(f, json!({})) {
+            Ok(result) => crate::panels::right::upright_note(app, ctx, Some(&result)),
+            Err(e) => app.toast(ctx, e),
+        }
+        return;
+    }
     // an export that can't start (e.g. no folder) says why instead of doing nothing
     if let Err(e) = app.run(f, json!({}))
-        && matches!(f, "app.export" | "app.exportPrevious")
+        && says_refusal(f)
     {
-        app.toast(ctx, e);
+        app.toast_error(ctx, e);
     }
     match f {
         "photo.pick" => flag_toast(app, ctx, lightcraft_catalog::Flag::Pick),
@@ -866,11 +1043,21 @@ fn fire_rating_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> boo
     } else if matches!(f, "photo.decreaseRating" | "photo.increaseRating" | "photo.clearLabel") {
         cull(app, f, json!({}), false);
     } else if let Some(l) = f.strip_prefix("label:") {
+        let l = toggled_label(app, l);
         cull(app, "photo.label", json!({"label": l}), false);
     } else {
         return false;
     }
     true
+}
+
+/// The label a colour label key (6-9) or Photo ▸ Set Color Label item gives: `none` when the active
+/// photo has that label already, so a second press takes it off, as in Lightroom and as the Info
+/// panel's colour circles do (issue #3081); else `label`.
+pub(crate) fn toggled_label(app: &LightcraftApp, label: &str) -> String {
+    let s = &app.session;
+    let current = s.active().and_then(|id| s.catalog.photo(id)).and_then(|p| p.label);
+    if current.is_some() && current == lightcraft_catalog::ColorLabel::parse(label) { "none".to_string() } else { label.to_string() }
 }
 
 /// The keys of a grid or of Compare / Survey that move the active photo or the selection; whether `f` was one.
@@ -882,6 +1069,9 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
     } else if f == "view.softProof" && library_grid(app) {
         // S in a grid: expand / collapse the stack (Lightroom's Library binding)
         let _ = app.run("stack.toggle", json!({}));
+    } else if matches!(f, "grid:pageUp" | "grid:pageDown") {
+        let step = if f == "grid:pageUp" { -1.0_f32 } else { 1.0 };
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(egui::Id::unique("grid-page-scroll")).push(step));
     } else if f == "grid:first" || f == "grid:last" {
         // Home / End in a grid: make the first / last photo of the view the active, selected one
         let vis = app.session.visible_cloned();
@@ -952,37 +1142,61 @@ fn tool_panel(app: &LightcraftApp) -> crate::state::RightPanel {
     if app.ui.view == crate::state::ViewMode::Detail && !app.ui.fullscreen { app.ui.right } else { crate::state::RightPanel::None }
 }
 
+/// Whether the tool on screen takes the Delete key, so it never reaches the photo.
+fn tool_takes_delete(app: &LightcraftApp) -> bool {
+    use crate::state::RightPanel as R;
+    match tool_panel(app) {
+        R::Masking | R::Remove | R::RedEye => true,
+        R::Crop => app.ui.tool == "guidedUpright",
+        _ => false,
+    }
+}
+
+/// Whether pressing Delete now would delete the selected photos permanently: the menus show the key
+/// on Delete Permanently only then.
+pub(crate) fn delete_key_deletes_permanently(app: &LightcraftApp) -> bool {
+    !tool_takes_delete(app) && trashed_selection(app).is_some()
+}
+
 /// Delete acts on what's being edited: the active mask in the Masking panel; never the photo while retouching (spots
 /// are removed from their own panel). Whether the key was used up. Only a tool that is on screen ([`tool_panel`])
 /// takes it: otherwise Delete is the photo's, in the grids and the full-screen preview too.
 fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
     use crate::state::RightPanel as R;
-    match tool_panel(app) {
-        R::Masking => {
-            if app.session.active_mask.is_some() {
-                crate::panels::masking::delete_mask(app, None);
+    if tool_takes_delete(app) {
+        match tool_panel(app) {
+            R::Masking => {
+                if app.session.active_mask.is_some() {
+                    crate::panels::masking::delete_mask(app, None);
+                }
             }
-            return true;
-        }
-        R::Remove => {
-            if app.session.active_spot.is_some() {
-                let _ = app.run("spot.delete", json!({}));
+            R::Remove => {
+                if app.session.active_spot.is_some() {
+                    let _ = app.run("spot.delete", json!({}));
+                }
             }
-            return true;
+            R::Crop => delete_selected_guide(app),
+            _ => {}
         }
-        R::Crop if app.ui.tool == "guidedUpright" => {
-            delete_selected_guide(app);
-            return true;
-        }
-        R::RedEye => return true,
-        _ => {}
+        return true;
     }
     // photos in Recently Deleted are there already: Delete removes them for good, as the menus'
-    // Delete Permanently does in their place (issue #4425)
+    // Delete Permanently does in their place, and a toast says how many (issue #4425)
     if let Some(ids) = trashed_selection(app) {
-        if let Err(e) = crate::menubar::run_item(app, "photo.deletePermanently", json!({"ids": ids})) {
-            app.toast(ctx, e);
+        match crate::menubar::run_item(app, "photo.deletePermanently", json!({"ids": ids})) {
+            Ok(r) => {
+                let n = r["deleted"].as_u64().unwrap_or(0);
+                let what = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+                app.toast(ctx, crate::i18n::tr_format!("Deleted {what} permanently", what = what));
+            }
+            Err(e) => app.toast(ctx, e),
         }
+        return true;
+    }
+    // photos of Recently Deleted selected elsewhere: there is nothing to move, and the menus hide Delete
+    // Photo for them, so say where they can be restored or deleted instead of asking to move them
+    if deleted_selection(app).is_some() {
+        app.toast(ctx, crate::i18n::tr("These photos are already in Recently Deleted: use Photo → Restore or Delete Permanently"));
         return true;
     }
     // in an album, Delete takes the photos out of the album only, as in Lightroom: they
@@ -990,17 +1204,20 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
     crate::menus::delete_in_album(app, ctx) || crate::menus::confirm_delete(app)
 }
 
+/// The selected photos, when there are some and every one of them is in Recently Deleted.
+fn deleted_selection(app: &LightcraftApp) -> Option<Vec<u64>> {
+    let s = &app.session;
+    let ids = s.selected();
+    let deleted = !ids.is_empty() && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
+    deleted.then(|| ids.iter().map(|id| id.0).collect())
+}
+
 /// The selected photos, when Recently Deleted is on screen and every one of them is in it. A
 /// selection kept from another view, or one that adds a photo of the library to the deleted ones,
 /// gives `None`: Delete then moves photos to Recently Deleted as anywhere else, and never deletes
 /// a photo that is not there permanently.
 fn trashed_selection(app: &LightcraftApp) -> Option<Vec<u64>> {
-    let s = &app.session;
-    let ids = s.selected();
-    let trashed = s.source == lightcraft_engine::LibrarySource::RecentlyDeleted
-        && !ids.is_empty()
-        && ids.iter().all(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
-    trashed.then(|| ids.iter().map(|id| id.0).collect())
+    deleted_selection(app).filter(|_| app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted)
 }
 
 /// Delete removes the selected guide alone; with none selected it removes nothing (the photo itself is never deleted

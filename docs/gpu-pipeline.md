@@ -173,13 +173,19 @@ rendering; `set VK_LOADER_DRIVERS_DISABLE=*igvk64*` (Vulkan loader) hides a spec
 from every program started with it. Help ▸ System Info and `app.gpu` show the adapter and backend in
 use (e.g. `Intel(R) UHD Graphics 630 (Dx12)`).
 
-**LightCraft stops during an export or a render; the log says "device lost" (Windows, issue #1337).**
+**LightCraft restarts during an export or a render; the log says "device lost" (Windows DX12 issue #1337; Linux/Vulkan issue #5566).**
 When the graphics driver resets the GPU (the Windows watchdog, a driver hang: DXGI `0x887A0005`, "GPU
-device instance has been suspended"), renders fall back to the CPU, but the window's renderer (egui-wgpu)
-panics on the lost device and LightCraft stops. It says so ("LightCraft stopped unexpectedly", not "could
-not open its window") and records it in `gpu-lost.marker` in the settings folder: the next start turns
-*Use the GPU for rendering* off and says why once. Turn it back on in Settings ▸ Performance after a
-driver update.
+device instance has been suspended"; on Linux/Vulkan a driver reset), the window's renderer (egui-wgpu)
+panics on the lost device. LightCraft treats that panic as a GPU loss when its message says the device
+was lost (`Err` value `Lost`, "device lost"), or, whatever the message ("Failed to create staging
+buffer" on Linux), when renders share the window's device and wgpu has already reported that device
+lost. Any other renderer panic, such as a staging-buffer panic with `LIGHTCRAFT_GPU_WINDOW=0` or before
+wgpu reports the loss, ends in the "LightCraft stopped" dialog. On a loss LightCraft records it in
+`gpu-lost.marker` in the settings folder and restarts once with *Use the GPU for rendering* off, so
+photos render on the CPU, and the restarted window says why. A second loss within 2 minutes of that
+restart, or launch files still waiting for the library chooser, end in the "LightCraft stopped"
+dialog instead, and the next start renders on the CPU; a `--memory` session also stops, but records
+nothing. Turn the GPU back on in Settings ▸ Performance after a driver update.
 
 **Window never appears, "not responding" (Windows, NVIDIA; issue #374).** With *Shader Cache Size*
 set to **Disabled** in NVIDIA Control Panel (Manage 3D settings → Global Settings), NVIDIA's driver
@@ -250,7 +256,7 @@ walks the drive.
   `Histogram::of_srgb8`, so it is exact).
 - Soft proofing against an output space (`RenderRequest::proof`, with its destination and display gamut
   warnings) runs in `finish`; a proof against an output-device profile (its 3D table) renders on the CPU.
-- Per-stage hybrid: the camera's local tone mapping (ProRAW gain tables, off by default) runs the
+- Per-stage hybrid: the camera's local tone mapping (ProRAW gain tables, a per-photo option) runs the
   scene-linear stage on the CPU and uploads; heuristic mask shapes (Sky, Subject, Background, …) and brushes of more
   than 4096 dabs are evaluated on the CPU and uploaded; sources over the buffer limit are resampled
   on the CPU.
@@ -274,10 +280,18 @@ doesn't) without the error reaching wgpu. wgpu also reports a lost device only t
 device-lost callback, which was not set. So a GPU render now refuses to hand back anything it
 cannot vouch for:
 
-- **Short submissions.** A render submits after every stage and every 16 M kernel invocations
-  (`FLUSH_INVOCATIONS`); the per-pixel stage runs in bands of ~4 MP. Every submission on a slow
-  iGPU stays short enough to be preempted and never trips a watchdog (Windows TDR ~2 s, i915).
+- **Short submissions.** Each stage submits separately. The renderer flushes before another dispatch
+  would cross the 16 M invocation budget (`FLUSH_INVOCATIONS`). Orientation, resizing, crop and warp,
+  white balance and finish run in bands of about 4 MP to keep individual dispatches short on slow GPUs.
   Buffers released by earlier stages are reused by later ones, lowering peak device memory.
+- **Incomplete geometry (#3037).** Each 16×16 resampling group and each contiguous 256-pixel white
+  balance group increments a counter once. Finish compares the device count with the number requested across all
+  bands. A mismatch leaves the output unwritten, so the existing completeness check rejects it before
+  the view can cache it or an export can encode it. Checking finish alone would accept missing input
+  rows as opaque black. This detects missing workgroups. It cannot verify individual writes or
+  identify the driver operation behind the reports. The renderer also checks that the source holds
+  its declared pixel count before sampling. A dispatch exceeding a per-axis device limit falls back
+  for that render alone, even when the image fits in a storage buffer.
 - **Error scopes.** Each render runs inside out-of-memory, validation and internal error scopes
   (thread-local in wgpu): errors fail that render instead of disappearing into the uncaptured
   handler. The device-lost callback and the uncaptured handler (other threads) stop GPU use.
@@ -498,7 +512,10 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   sources and rendered previews, evicted least recently used *across* them; the photo on screen
   stays), a quarter for decodes in flight (`memory::work_gate`: grid thumbnails, neighbour
   prefetch and import probes wait for room, loupe and export loads never wait), an eighth for the
-  GPU buffer pool (reuse by best fit within 25 %; freed after 3 s idle).
+  GPU buffer pool (reuse by best fit within 25 %; freed after 3 s idle). "RAM" honours container
+  and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
+  (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
+  v1 `memory.limit_in_bytes`), as is merge's 75 %.
 - Decodes free the file's bytes and the raw samples as soon as they are consumed and colour /
   crop / orient in place. macOS keeps freed large blocks resident ("reusable") until the system
   is short of memory, so the resident size climbed with every photo decoded; the apps install

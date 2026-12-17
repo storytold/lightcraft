@@ -9,7 +9,7 @@ use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::state::RightPanel;
 use crate::theme::Tokens;
-use crate::widgets::{divider, register, slider, text_button};
+use crate::widgets::{divider, register, slider, text_button, text_button_quiet};
 
 mod crop;
 mod history;
@@ -18,8 +18,8 @@ mod keywords;
 
 #[cfg(test)]
 use crop::aspect_label;
-pub(crate) use crop::tool_overlay_options;
 use crop::{crop, red_eye, remove};
+pub(crate) use crop::{tool_overlay_options, upright_note};
 #[cfg(test)]
 use history::{HistoryRow, history_row, short_time};
 use history::{activity, versions};
@@ -37,6 +37,7 @@ fn scroll_salt(panel: RightPanel) -> (&'static str, RightPanel) {
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let panel_rect = ui.max_rect();
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider));
     frame.show(ui, |ui| {
         // the bursts are the view's, not a photo's: they are there without a selection
@@ -80,6 +81,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing.y = 0.0;
             super::edit::histogram(app, ui, id);
         }
+        // under it, also above the scrolling sliders: the values of the pixel under the pointer
+        // (Window ▸ Pixel Values) and the scope chosen in Window ▸ Vectorscope
+        if app.ui.right == RightPanel::Edit {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            super::scopes::request_frame(app, ui, id);
+            if app.ui.pixel_values {
+                super::pixel_values::show(app, ui, id);
+            }
+            super::scopes::show(app, ui, id);
+        }
         // each panel keeps its own scroll position: Edit is where it was after Masking or Crop
         let mut area = egui::ScrollArea::vertical().id_salt(scroll_salt(app.ui.right)).auto_shrink([false, false]);
         if let Some(offset) = held {
@@ -107,8 +118,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 RightPanel::Profiles => super::profiles::show(app, ui, id),
                 RightPanel::Crop => crop(app, ui, id),
                 RightPanel::Remove => remove(app, ui, id),
-                RightPanel::Masking => super::masking::show(app, ui, id),
+                RightPanel::Masking => super::masking::show_in_panel(app, ui, id, panel_rect),
                 RightPanel::RedEye => red_eye(app, ui, id),
+                RightPanel::Negative => super::negative::show(app, ui, id),
                 RightPanel::Info => info(app, ui, id),
                 RightPanel::Keywords => keywords(app, ui, id),
                 RightPanel::Versions => versions(app, ui, id),
@@ -148,8 +160,17 @@ fn held_offset(ctx: &egui::Context) -> Option<f32> {
 
 pub fn header(ui: &mut egui::Ui, title: &str) {
     let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.semibold(15.0), t.text);
+    let title = crate::i18n::tr(title);
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    ui.painter().text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, t.semibold(15.0), t.text);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+    // Keep the label's bounds, and expose the title as a heading with a single spoken name.
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Heading);
+        node.set_level(2);
+        node.clear_value();
+        node.set_label(title);
+    });
 }
 
 /// A panel title that folds its section shut and open again (`section:{id}`; kept in
