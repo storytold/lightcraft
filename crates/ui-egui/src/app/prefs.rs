@@ -111,7 +111,42 @@ impl LightcraftApp {
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
         }
+        self.sync_window_fullscreen_transition(ctx);
         self.flush_window_fullscreen(ctx);
+    }
+
+    /// Whether a native window full-screen transition is currently in flight (used by the Windows
+    /// host to suppress DWM restore/maximize animations while the window changes state).
+    pub fn window_fullscreen_transitioning(&self) -> bool {
+        self.window_fullscreen_transition.is_some()
+    }
+
+    /// Whether `draw_window` and the loupe should present the full-screen preview layout on this
+    /// frame. While a queued `ViewportCommand::Fullscreen` has not yet landed on the host window,
+    /// this holds the previous layout so the UI never flashes once at the old window size and
+    /// jumps a second time when the OS resize arrives.
+    pub(crate) fn presenting_fullscreen(&self) -> bool {
+        if let Some((target, _, _)) = self.window_fullscreen_transition
+            && self.ui.fullscreen == target
+        {
+            return !target;
+        }
+        self.ui.fullscreen
+    }
+
+    /// Clear `window_fullscreen_transition` once the host viewport reports the target state (or
+    /// the bounded fallback deadline expires, e.g. under a tiling WM that ignores fullscreen).
+    pub(super) fn sync_window_fullscreen_transition(&mut self, ctx: &egui::Context) {
+        let Some((target, expect_maximized, deadline)) = self.window_fullscreen_transition else {
+            return;
+        };
+        let (host_fs, host_max) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized));
+        let landed = host_fs == Some(target) && (!expect_maximized || host_max == Some(true));
+        if landed || self.tick_now() >= deadline {
+            self.window_fullscreen_transition = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
 
     /// Deliver a queued native window full-screen change to the host viewport immediately.
@@ -124,9 +159,11 @@ impl LightcraftApp {
             return false;
         };
         let keep_apart = ctx.os() == egui::os::OperatingSystem::Windows;
+        let (host_fs, host_max) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized));
+        let mut restored_maximized = false;
         if on {
             if !self.window_is_fullscreen {
-                let maximized = ctx.input(|i| i.viewport().maximized == Some(true));
+                let maximized = host_max == Some(true);
                 self.window_maximized_before_fullscreen = keep_apart && maximized;
                 if self.window_maximized_before_fullscreen {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
@@ -136,10 +173,17 @@ impl LightcraftApp {
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             if keep_apart && std::mem::take(&mut self.window_maximized_before_fullscreen) {
+                restored_maximized = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
         }
         self.window_is_fullscreen = on;
+        if host_fs == Some(!on) {
+            self.window_fullscreen_transition = Some((on, restored_maximized, self.tick_now() + 0.25));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            self.window_fullscreen_transition = None;
+        }
         true
     }
 

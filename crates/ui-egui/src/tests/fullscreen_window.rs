@@ -280,12 +280,21 @@ fn windows_maximized_window_unmaximizes_for_fullscreen_and_remaximizes_on_exit()
     assert!(h.app.window_is_fullscreen && h.window_fullscreen);
     assert!(!h.window_maximized, "Windows un-maximizes before entering borderless full screen (winit#4756)");
     assert_eq!(h.window_commands, vec![ViewportCommand::Maximized(false), ViewportCommand::Fullscreen(true)]);
+    assert!(h.app.window_fullscreen_transitioning(), "request frame holds layout while OS enters full screen");
+    assert!(!h.app.presenting_fullscreen(), "request frame does not flash preview at the old window size");
     key_up(&mut h, Key::F);
+    assert!(!h.app.window_fullscreen_transitioning(), "transition settles once host reports fullscreen");
+    assert!(h.app.presenting_fullscreen(), "preview presents on the first frame at full-screen size");
 
     h.window_commands.clear();
-    key(&mut h, Key::Escape);
+    key_down(&mut h, Key::Escape);
     assert!(!h.app.ui.fullscreen);
     assert!(!h.app.window_is_fullscreen && !h.window_fullscreen);
     assert!(h.window_maximized, "Windows re-maximizes after leaving full screen");
     assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false), ViewportCommand::Maximized(true)]);
+    assert!(h.app.window_fullscreen_transitioning(), "exit request frame holds preview while OS restores window");
+    assert!(h.app.presenting_fullscreen(), "exit request frame does not flash panels at full-screen size");
+    key_up(&mut h, Key::Escape);
+    assert!(!h.app.window_fullscreen_transitioning(), "exit transition settles once host reports restored+maximized");
+    assert!(!h.app.presenting_fullscreen(), "workspace presents once window is restored and maximized");
 }

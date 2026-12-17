@@ -134,6 +134,8 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 struct HostWindow {
     ctx: egui::Context,
     textures: Option<WindowTextures>,
+    #[cfg(windows)]
+    dwm_transitions_disabled: bool,
 }
 
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
@@ -302,6 +304,14 @@ impl eframe::App for App {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
         self.0.ui(ui);
+        #[cfg(windows)]
+        if let Some(window) = self.2.as_mut() {
+            let want = self.0.window_fullscreen_transitioning();
+            if want != window.dwm_transitions_disabled {
+                set_windows_dwm_transitions_disabled(frame, want);
+                window.dwm_transitions_disabled = want;
+            }
+        }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(window) = &self.2 {
@@ -349,6 +359,24 @@ fn stop_background_work_at_exit(app: &mut LightcraftApp, render_wait: std::time:
     if !app.shutdown(render_wait) {
         log::warn!("quit: background work was still running past the exit wait ({render_wait:?}; longer for a GPU device start-up)");
     }
+}
+
+/// Disable or re-enable Windows DWM window animations on this frame's `HWND` while entering or
+/// leaving borderless full screen, so a maximized window's `SW_RESTORE`/`SW_MAXIMIZE` sequence
+/// does not visibly shrink and bounce.
+#[cfg(windows)]
+fn set_windows_dwm_transitions_disabled(frame: &eframe::Frame, disabled: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(window_handle) = frame.window_handle() else { return };
+    let RawWindowHandle::Win32(handle) = window_handle.as_raw() else { return };
+    let target = handle.hwnd.get();
+    let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
+        if hwnd.ptr() as isize == target {
+            let _ = hwnd.DwmSetWindowAttribute(winsafe::DwmAttr::TransitionsForceDisabled(disabled));
+            return false;
+        }
+        true
+    });
 }
 
 /// Import files passed on the command line once the library is open. Preserve an explicit Detail
@@ -837,7 +865,12 @@ fn main() -> eframe::Result {
                 Ok(Box::new(App(
                     app,
                     writer,
-                    Some(HostWindow { ctx: cc.egui_ctx.clone(), textures: window_textures }),
+                    Some(HostWindow {
+                        ctx: cc.egui_ctx.clone(),
+                        textures: window_textures,
+                        #[cfg(windows)]
+                        dwm_transitions_disabled: false,
+                    }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
                     menu,

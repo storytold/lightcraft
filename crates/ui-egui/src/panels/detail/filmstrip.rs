@@ -7,7 +7,7 @@ const NAV_W: f32 = 180.0;
 /// visible region outlined; click or drag on it to pan. Returns the area it covers.
 pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, img: Rect, id: PhotoId) -> Option<Rect> {
     let zoomed = img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0;
-    if !app.ui.navigator || !zoomed || app.ui.fullscreen {
+    if !app.ui.navigator || !zoomed || app.presenting_fullscreen() {
         return None;
     }
     let aspect = img.width() / img.height().max(1.0);
