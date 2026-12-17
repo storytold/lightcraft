@@ -17,11 +17,32 @@ fn count_ai(d: &DevelopSettings) -> usize {
     d.masks.iter().flat_map(|m| &m.components).filter(|c| matches!(c.shape, MaskShape::Object { .. } | MaskShape::Prompt { .. })).count()
 }
 
+/// Bound the work before cloning the clipboard's segmentation grids for every target.
+fn check_paste_size(copied_ai: usize, targets: usize) -> Result<()> {
+    if copied_ai.saturating_mul(targets) > MAX_SELECTIONS {
+        return Err(crate::EngineError::Other(TOO_MANY.into()));
+    }
+    Ok(())
+}
+
 impl Session {
     pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], partial: &Value, label: &str) -> Result<Value> {
         let copied_ai =
             if partial.get("masks").is_some() { count_ai(&lightcraft_develop::apply_partial(&DevelopSettings::default(), partial, 1.0)) } else { 0 };
-        self.paste_into(ids, copied_ai, label, false, |before| lightcraft_develop::apply_partial(before, partial, 1.0))
+        check_paste_size(copied_ai, ids.len())?;
+        #[cfg(feature = "sam")]
+        if copied_ai > 0 {
+            self.check_paste_queue(ids, copied_ai)?;
+        }
+        let mut targets: Vec<_> =
+            ids.iter().filter_map(|id| self.develop_of(*id).map(|before| (*id, lightcraft_develop::apply_partial(&before, partial, 1.0)))).collect();
+        let failed = crate::cmd::negative::measure_unmeasured(self, &mut targets, partial);
+        let keep = crate::LensBlurKeep::of_partial(partial);
+        let mut out = self.paste_into(targets, copied_ai, label, false, keep)?;
+        if !failed.is_empty() {
+            out["notMeasured"] = crate::cmd::negative::not_measured_json(&failed);
+        }
+        Ok(out)
     }
 
     /// Paste Mask: `mask` added to each photo's own masks (with the next free id), its Object
@@ -29,35 +50,37 @@ impl Session {
     /// photos' own masks are left as they are.
     pub(crate) fn paste_mask(&mut self, ids: &[PhotoId], mask: &lightcraft_develop::Mask, label: &str) -> Result<Value> {
         let copied_ai = mask.components.iter().filter(|c| matches!(c.shape, MaskShape::Object { .. } | MaskShape::Prompt { .. })).count();
-        self.paste_into(ids, copied_ai, label, true, |before| {
-            let mut d = before.clone();
-            let mut m = mask.clone();
-            m.id = d.next_mask_id();
-            d.masks.push(m);
-            d
-        })
-    }
-
-    /// Gives each photo of `ids` the settings `paste` makes of its own, as one undo step. The new
-    /// settings hold `copied_ai` Object / Describe components a photo, which are recomputed on it
-    /// first: in every mask, or only in its last one when `last_only`.
-    fn paste_into(
-        &mut self,
-        ids: &[PhotoId],
-        copied_ai: usize,
-        label: &str,
-        last_only: bool,
-        paste: impl Fn(&DevelopSettings) -> DevelopSettings,
-    ) -> Result<Value> {
-        // Bound the work before cloning the clipboard's segmentation grids for every target.
-        if copied_ai.saturating_mul(ids.len()) > MAX_SELECTIONS {
-            return Err(crate::EngineError::Other(TOO_MANY.into()));
-        }
+        check_paste_size(copied_ai, ids.len())?;
         #[cfg(feature = "sam")]
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
-        let targets: Vec<_> = ids.iter().filter_map(|id| self.develop_of(*id).map(|before| (*id, paste(&before)))).collect();
+        let targets: Vec<_> = ids
+            .iter()
+            .filter_map(|id| {
+                self.develop_of(*id).map(|before| {
+                    let mut d = (*before).clone();
+                    let mut m = mask.clone();
+                    m.id = d.next_mask_id();
+                    d.masks.push(m);
+                    (*id, d)
+                })
+            })
+            .collect();
+        self.paste_into(targets, copied_ai, label, true, crate::LensBlurKeep::default())
+    }
+
+    /// Gives each photo its prepared `targets`, as one undo step. The new settings hold
+    /// `copied_ai` Object / Describe components a photo, which are recomputed on it first: in
+    /// every mask, or only in its last one when `last_only`.
+    fn paste_into(
+        &mut self,
+        targets: Vec<(PhotoId, DevelopSettings)>,
+        copied_ai: usize,
+        label: &str,
+        last_only: bool,
+        keep: crate::LensBlurKeep,
+    ) -> Result<Value> {
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || targets.is_empty() {
             // as `Pending::finish` refuses: cancelling that edit would restore the photo's old
@@ -67,15 +90,19 @@ impl Session {
                     "A destination photo has an open edit interaction. No settings were pasted; finish or cancel the edit and try again.".into(),
                 ));
             }
-            let ops: Vec<_> = targets.into_iter().filter_map(|(id, d)| self.develop_op(id, d, label)).collect();
+            let ops: Vec<_> = targets.into_iter().filter_map(|(id, d)| self.develop_op_with_lens_blur(id, d, label, keep)).collect();
             let changed = ops.len();
-            self.commit(label, Op::Batch { ops })?;
+            // nothing to change: no empty undo step, which would clear the redo history
+            if changed > 0 {
+                self.commit(label, Op::Batch { ops })?;
+            }
             return Ok(json!({"changed": changed}));
         }
         self.segmenter.require_model()?;
         #[cfg(feature = "sam")]
         {
             let mut pending = Pending::recomputing(self, targets, label, last_only).map_err(crate::EngineError::Other)?;
+            pending.keep = keep;
             let changed = pending.targets.len();
             if self.segmenter.background {
                 let task = pending.task.id();
@@ -168,6 +195,7 @@ pub(super) struct Pending {
     queue: VecDeque<Selection>,
     flight: Option<Flight>,
     label: String,
+    keep: crate::LensBlurKeep,
     task: TaskGuard,
     total: u64,
     done: u64,
@@ -232,7 +260,17 @@ impl Pending {
         }
         let total = queue.len() as u64;
         task.progress(0, total);
-        Ok(Self { targets, queue, flight: None, label: label.into(), task, total, done: 0, library: s.library_identity.clone() })
+        Ok(Self {
+            targets,
+            queue,
+            flight: None,
+            label: label.into(),
+            keep: crate::LensBlurKeep::default(),
+            task,
+            total,
+            done: 0,
+            library: s.library_identity.clone(),
+        })
     }
 
     fn submit_next(&mut self, s: &mut Session) -> std::result::Result<(), String> {
@@ -298,7 +336,10 @@ impl Pending {
             ));
         }
         self.check_current(s)?;
-        let ops = self.targets.into_iter().filter_map(|t| s.develop_op(t.id, t.settings, &self.label)).collect();
+        let ops: Vec<_> = self.targets.into_iter().filter_map(|t| s.develop_op_with_lens_blur(t.id, t.settings, &self.label, self.keep)).collect();
+        if ops.is_empty() {
+            return Ok(());
+        }
         s.commit(&self.label, Op::Batch { ops })
     }
 

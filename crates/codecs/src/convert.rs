@@ -4,7 +4,7 @@
 use crate::icc::{self, IccColorModel, IccKind};
 use crate::space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};
 use crate::{DecodeOptions, Decoded, Error, Format, Result, exif};
-use lightcraft_raster::resample::{Filter, fit};
+use lightcraft_raster::resample::{Filter, fit_size, resize};
 use lightcraft_raster::{Plane, Rgb32f, par_rows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,13 +118,27 @@ pub(crate) fn finish(format: Format, raw: Raw, meta: Meta, source_dims: (u32, u3
         a
     });
 
+    let target = opts.max_size.and_then(|(mw, mh)| {
+        if mw == 0 || mh == 0 || (raw.width <= mw as usize && raw.height <= mh as usize) {
+            return None;
+        }
+        let factor = (raw.width as f64 / mw as f64).max(raw.height as f64 / mh as f64);
+        // Keep detail near the output resolution and avoid aliasing finer detail.
+        let filter = if factor >= 2.0 { Filter::Lanczos3 } else { Filter::Mitchell };
+        // Reduced JPEGs round each side up separately. Fit the original
+        // aspect so odd dimensions give the same result at every scale.
+        let (w, h) = if format == Format::Jpeg { (source_dims.0 as usize, source_dims.1 as usize) } else { (raw.width, raw.height) };
+        let (tw, th) = fit_size(w, h, mw as usize, mh as usize);
+        Some((tw.min(raw.width), th.min(raw.height), filter))
+    });
     let parsed_icc = meta.icc.as_deref().and_then(icc::parse);
     let (image, space) = if let Some(space) = meta.already_linear.clone() {
         (to_rgb_passthrough(&raw, ch), space)
     } else if raw.model == Model::Cmyk {
         cmyk(&raw, ch, meta.icc.as_deref(), parsed_icc.as_ref(), meta.icc_invalid)
     } else {
-        rgb_or_gray(&raw, ch, &meta, parsed_icc.as_ref(), float)
+        let preview = target.filter(|&(tw, _, _)| format == Format::Jpeg && !raw.alpha && tw <= raw.width / 2);
+        rgb_or_gray(&raw, ch, &meta, parsed_icc.as_ref(), float, preview)
     };
 
     let mut image = image;
@@ -141,15 +155,9 @@ pub(crate) fn finish(format: Format, raw: Raw, meta: Meta, source_dims: (u32, u3
     let summary = meta.exif.as_deref().map(exif::summarize).unwrap_or_default();
     let orientation = meta.orientation.or(summary.orientation).filter(|o| (1..=8).contains(o)).unwrap_or(1);
 
-    let (image, alpha) = match opts.max_size {
-        Some((mw, mh)) if (image.width as u32 > mw || image.height as u32 > mh) && mw > 0 && mh > 0 => {
-            let factor = (image.width as f64 / mw as f64).max(image.height as f64 / mh as f64);
-            // (Lanczos at 2:1 and more as well: a box average there halves the contrast of
-            // detail near the output's resolution limit and aliases what is finer)
-            let f = if factor >= 2.0 { Filter::Lanczos3 } else { Filter::Mitchell };
-            let img = fit(&image, mw as usize, mh as usize, f);
-            let alpha = alpha.map(|a| fit(&a, mw as usize, mh as usize, f));
-            (img, alpha)
+    let (image, alpha) = match target {
+        Some((tw, th, filter)) if (image.width, image.height) != (tw, th) => {
+            (resize(&image, tw, th, filter), alpha.map(|a| resize(&a, tw, th, filter)))
         }
         _ => (image, alpha),
     };
@@ -193,14 +201,13 @@ fn to_rgb_passthrough(raw: &Raw, ch: usize) -> Rgb32f {
 }
 
 /// Per-channel linearization via LUTs (8/16-bit) or direct evaluation (float).
-fn linearize(raw: &Raw, ch: usize, trc: &[Trc; 3]) -> Rgb32f {
+fn linearize(raw: &Raw, ch: usize, trc: &[Trc; 3], preview: Option<(usize, usize, Filter)>) -> Rgb32f {
     let gray = raw.model == Model::Gray;
-    let mut img = Rgb32f::new(raw.width, raw.height);
     let w = raw.width;
     match &raw.buf {
         Buf::U8(v) => {
             let luts: Vec<Vec<f32>> = trc.iter().map(|t| t.lut8()).collect();
-            par_rows(&mut img.data, w, |y, row| {
+            let fill = |y: usize, row: &mut [[f32; 3]]| {
                 for (x, o) in row.iter_mut().enumerate() {
                     let i = (y * w + x) * ch;
                     *o = if gray {
@@ -210,9 +217,16 @@ fn linearize(raw: &Raw, ch: usize, trc: &[Trc; 3]) -> Rgb32f {
                         [luts[0][v[i] as usize], luts[1][v[i + 1] as usize], luts[2][v[i + 2] as usize]]
                     };
                 }
-            });
+            };
+            if let Some((tw, th, filter)) = preview {
+                return lightcraft_raster::resample::downsample_rows((w, raw.height), (tw, th), filter, fill);
+            }
+            let mut img = Rgb32f::new(w, raw.height);
+            par_rows(&mut img.data, w, fill);
+            img
         }
         Buf::U16(v) => {
+            let mut img = Rgb32f::new(w, raw.height);
             let same = trc[0] == trc[1] && trc[1] == trc[2];
             let l0 = trc[1].lut16();
             let (l1, l2) = if same || gray { (None, None) } else { (Some(trc[0].lut16()), Some(trc[2].lut16())) };
@@ -229,8 +243,10 @@ fn linearize(raw: &Raw, ch: usize, trc: &[Trc; 3]) -> Rgb32f {
                     };
                 }
             });
+            img
         }
         Buf::F32(v) => {
+            let mut img = Rgb32f::new(w, raw.height);
             let lin = trc.iter().all(|t| t.is_linear());
             par_rows(&mut img.data, w, |y, row| {
                 for (x, o) in row.iter_mut().enumerate() {
@@ -246,9 +262,9 @@ fn linearize(raw: &Raw, ch: usize, trc: &[Trc; 3]) -> Rgb32f {
                     };
                 }
             });
+            img
         }
     }
-    img
 }
 
 fn device_samples(raw: &Raw, ch: usize, n_color: usize) -> Vec<f32> {
@@ -266,25 +282,33 @@ fn from_vec(w: usize, h: usize, data: Vec<[f32; 3]>) -> Rgb32f {
     Rgb32f { width: w, height: h, data }
 }
 
-fn rgb_or_gray(raw: &Raw, ch: usize, meta: &Meta, info: Option<&icc::IccInfo>, float: bool) -> (Rgb32f, SourceSpace) {
+fn rgb_or_gray(
+    raw: &Raw,
+    ch: usize,
+    meta: &Meta,
+    info: Option<&icc::IccInfo>,
+    float: bool,
+    preview: Option<(usize, usize, Filter)>,
+) -> (Rgb32f, SourceSpace) {
     let gray = raw.model == Model::Gray;
+    let convert = |trc: &[Trc; 3]| linearize(raw, ch, trc, preview);
     if let (Some(bytes), Some(info)) = (meta.icc.as_deref(), info) {
         match (&info.kind, gray) {
             (IccKind::MatrixTrc { to_xyz_d50, trc }, false) => {
                 let space = SourceSpace { named: info.named, to_xyz_d50: *to_xyz_d50, trc: Some(trc.clone()), origin: SpaceOrigin::IccMatrixTrc };
-                return (linearize(raw, ch, trc), space);
+                return (convert(trc), space);
             }
             (IccKind::MatrixTrc { to_xyz_d50, trc }, true) => {
                 // Gray data with an RGB profile: neutral axis only needs the green curve.
                 let t = [trc[1].clone(), trc[1].clone(), trc[1].clone()];
                 let space = SourceSpace { named: info.named, to_xyz_d50: *to_xyz_d50, trc: Some(t.clone()), origin: SpaceOrigin::IccMatrixTrc };
-                return (linearize(raw, ch, &t), space);
+                return (convert(&t), space);
             }
             (IccKind::Gray { trc }, true) => {
                 let t = [trc.clone(), trc.clone(), trc.clone()];
                 let mut space = SourceSpace::named(NamedSpace::Srgb, SpaceOrigin::IccMatrixTrc);
                 space.trc = Some(t.clone());
-                return (linearize(raw, ch, &t), space);
+                return (convert(&t), space);
             }
             (IccKind::NeedsCms, _) => {
                 let wanted = if gray { IccColorModel::Gray } else { IccColorModel::Rgb };
@@ -305,11 +329,11 @@ fn rgb_or_gray(raw: &Raw, ch: usize, meta: &Meta, info: Option<&icc::IccInfo>, f
         // Present but unusable (malformed, mismatched model, CMS failure): assume sRGB.
         let s = SourceSpace::named(NamedSpace::Srgb, SpaceOrigin::IccUnsupported);
         let t = NamedSpace::Srgb.trc();
-        return (linearize(raw, ch, &[t.clone(), t.clone(), t]), s);
+        return (convert(&[t.clone(), t.clone(), t]), s);
     }
     if let Some(h) = &meta.hint {
         let t = h.trc.clone().unwrap_or([Trc::Srgb, Trc::Srgb, Trc::Srgb]);
-        return (linearize(raw, ch, &t), h.clone());
+        return (convert(&t), h.clone());
     }
     let adobe = meta.exif.as_deref().map(exif::summarize).is_some_and(|s| s.adobe_rgb_hint);
     let mut s = if adobe {
@@ -322,7 +346,7 @@ fn rgb_or_gray(raw: &Raw, ch: usize, meta: &Meta, info: Option<&icc::IccInfo>, f
         s.trc = Some([Trc::Linear, Trc::Linear, Trc::Linear]);
     }
     let t = s.trc.clone().unwrap_or([Trc::Srgb, Trc::Srgb, Trc::Srgb]);
-    (linearize(raw, ch, &t), s)
+    (convert(&t), s)
 }
 
 fn cmyk(raw: &Raw, ch: usize, icc_bytes: Option<&[u8]>, info: Option<&icc::IccInfo>, icc_invalid: bool) -> (Rgb32f, SourceSpace) {

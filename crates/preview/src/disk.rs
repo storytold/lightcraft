@@ -89,6 +89,41 @@ pub struct DiskCache {
     gate: OnceLock<WriteGate>,
 }
 
+/// Most bytes of one cache entry read into memory (a thumbnail is a few hundred KB; a 1:1 preview of a 512 MP panorama is
+/// a few hundred MB). It covers the largest JPEG `MAX_THUMB_PIXELS` allows at the cache's quality, and `put` refuses an
+/// entry past it, so what is written is always read back.
+const MAX_ENTRY_BYTES: u64 = 2 << 30;
+
+fn open_entry(path: &Path) -> std::io::Result<std::fs::File> {
+    // A FIFO can wait for a writer before we get a handle to check.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    options.open(path)
+}
+
+struct Entry {
+    file: std::fs::File,
+    bytes: Vec<u8>,
+}
+
+/// The entry at `path`: the OPENED file must be a regular file within [`MAX_ENTRY_BYTES`] (a link planted in the cache
+/// to an endless source or a FIFO is not read to EOF).
+fn read_regular(path: &Path) -> std::io::Result<Entry> {
+    use std::io::Read;
+    let f = open_entry(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut b = Vec::new();
+    (&f).take(MAX_ENTRY_BYTES + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > MAX_ENTRY_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache entry too large"));
+    }
+    Ok(Entry { file: f, bytes: b })
+}
+
 impl DiskCache {
     pub fn new(dir: &Path, budget: u64) -> DiskCache {
         DiskCache {
@@ -152,31 +187,31 @@ impl DiskCache {
 
     /// The file's bytes: under its name, or under the name it had before ([`OLD_EXT`]), which
     /// it then no longer has.
-    fn read(&self, key: Hash128) -> Option<(PathBuf, Vec<u8>)> {
+    fn read(&self, key: Hash128) -> Option<(PathBuf, Entry)> {
         let p = self.path(key);
         // a shard that is a symlink (or junction) leads outside the cache: nothing is read
         // through it, under either name
         if !p.parent().is_some_and(is_real_dir) {
             return None;
         }
-        if let Ok(bytes) = std::fs::read(&p) {
-            return Some((p, bytes));
+        if let Ok(entry) = read_regular(&p) {
+            return Some((p, entry));
         }
         let old = self.named(key, OLD_EXT);
-        let Ok(bytes) = std::fs::read(&old) else {
+        let Ok(entry) = read_regular(&old) else {
             // (taken over by the tidying between the two looks: it is under the new name now)
-            return std::fs::read(&p).ok().map(|bytes| (p, bytes));
+            return read_regular(&p).ok().map(|entry| (p, entry));
         };
         // (taken over; if that can't be done, or the gate keeps the folder closed, it is read where
         // it is, and tried again next time)
         match self.writable().then(|| std::fs::rename(&old, &p)) {
-            Some(Ok(())) => Some((p, bytes)),
-            _ => Some((old, bytes)),
+            Some(Ok(())) => Some((p, entry)),
+            _ => Some((old, entry)),
         }
     }
 
     pub fn get(&self, key: Hash128) -> Option<Rgba8> {
-        let Some((p, bytes)) = self.read(key) else {
+        let Some((p, Entry { file, bytes })) = self.read(key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -188,12 +223,17 @@ impl DiskCache {
                 // brought forward (for the sessions after).
                 self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
                 let now = std::time::SystemTime::now();
-                let unused = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
-                if unused.is_some_and(|d| d > STALE)
-                    && self.writable()
-                    && let Ok(f) = std::fs::File::options().write(true).open(&p)
-                {
-                    let _ = f.set_modified(now);
+                let unused = file.metadata().and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
+                if unused.is_some_and(|d| d > STALE) && self.writable() {
+                    // On Unix use the handle we read. A new write open can wait for
+                    // a FIFO reader or touch a different file after a name swap.
+                    #[cfg(unix)]
+                    let _ = file.set_modified(now);
+                    // Windows needs write access to set file times.
+                    #[cfg(not(unix))]
+                    if let Ok(f) = std::fs::File::options().write(true).open(&p) {
+                        let _ = f.set_modified(now);
+                    }
                 }
                 Some(img)
             }
@@ -217,14 +257,20 @@ impl DiskCache {
         if !p.parent().is_some_and(is_real_dir) {
             return None;
         }
-        let mut f = std::fs::File::open(&p).or_else(|_| std::fs::File::open(self.named(key, OLD_EXT))).ok()?;
+        let mut f = open_entry(&p).or_else(|_| open_entry(&self.named(key, OLD_EXT))).ok()?;
+        // an entry `get` would refuse (not a regular file, or past the byte cap) is not reported as kept
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_ENTRY_BYTES {
+            return None;
+        }
         // the size is normally in the first few KiB: more is read only when that is not enough
         let mut head = Vec::new();
         for limit in [FIRST_HEADER_BYTES, HEADER_BYTES] {
             let more = limit.saturating_sub(head.len() as u64);
             (&mut f).take(more).read_to_end(&mut head).ok()?;
             if let Some(dims) = jpeg_dims(&head) {
-                return Some(dims);
+                // a picture past the decode bound is not one `get` would return: not reported as kept
+                return Some(dims).filter(|&(w, h)| w.checked_mul(h).is_some_and(|n| n <= MAX_THUMB_PIXELS));
             }
             if (head.len() as u64) < limit {
                 // the whole file was read
@@ -241,6 +287,9 @@ impl DiskCache {
             return false;
         }
         let Some(bytes) = encode_jpeg(img) else { return false };
+        if bytes.len() as u64 > MAX_ENTRY_BYTES {
+            return false;
+        }
         let p = self.path(key);
         let Some(parent) = p.parent() else { return false };
         // a folder the cache makes for itself says that it is a cache; one that was there
@@ -509,19 +558,27 @@ pub fn is_cache_file(shard: &str, name: &str) -> bool {
 
 /// Encode a thumbnail as the cache stores it (JPEG, RGB, 4:2:0).
 pub fn encode_jpeg(img: &Rgba8) -> Option<Vec<u8>> {
-    if img.width == 0 || img.height == 0 || img.width > u16::MAX as usize || img.height > u16::MAX as usize {
+    if img.width == 0
+        || img.height == 0
+        || img.width > u16::MAX as usize
+        || img.height > u16::MAX as usize
+        || img.width.checked_mul(img.height)? > MAX_THUMB_PIXELS
+    {
         return None;
     }
-    let mut rgb = Vec::with_capacity(img.width * img.height * 3);
+    let mut rgb = Vec::with_capacity(img.width.checked_mul(img.height)?.checked_mul(3)?);
     for p in &img.data {
         rgb.extend_from_slice(&p[..3]);
     }
-    let mut out = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut out, QUALITY);
-    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
-    enc.encode(&rgb, img.width as u16, img.height as u16, jpeg_encoder::ColorType::Rgb).ok()?;
-    Some(out)
+    let ic_img = craft_image_codecs::Image::from_u8(img.width as u32, img.height as u32, craft_image_codecs::ChannelLayout::Rgb, rgb).ok()?;
+    let opts = craft_image_codecs::EncodeOptions { jpeg_quality: QUALITY, jpeg_chroma_subsampling: true, ..Default::default() };
+    craft_image_codecs::encode(&ic_img, craft_image_codecs::Format::Jpeg, &opts).ok()
 }
+
+/// Most pixels of a cached picture, read or written: the pipeline's output limit (1 << 30 pixels, at most 65535 px per
+/// side), so a 1:1 preview of any photo the app can make, a 512 MP panorama included, is cached. The same bound applies to
+/// what is written, to what `dims` reports and to what `get` decodes, so a stored preview is always one that reads back.
+const MAX_THUMB_PIXELS: usize = 1 << 30;
 
 /// How much of a cached file [`DiskCache::dims`] reads: the JPEG headers this cache writes come
 /// first and are a few hundred bytes.
@@ -531,27 +588,54 @@ const FIRST_HEADER_BYTES: u64 = 4 << 10;
 
 /// A JPEG's (width, height) from its headers (`None`: not a JPEG, or cut short before its frame header).
 pub fn jpeg_dims(bytes: &[u8]) -> Option<(usize, usize)> {
-    use zune_core::bytestream::ZCursor;
-    let mut d = zune_jpeg::JpegDecoder::new(ZCursor::new(bytes));
-    d.decode_headers().ok()?;
-    let info = d.info()?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    (w > 0 && h > 0).then_some((w, h))
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let mut i = 2;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = bytes[i + 1];
+        if m == 0xFF {
+            i += 1;
+            continue;
+        }
+        if m == 0xD8 || (0xD0..=0xD7).contains(&m) || m == 0x01 {
+            i += 2;
+            continue;
+        }
+        if m == 0xD9 || m == 0xDA {
+            break;
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if len < 2 || i + 2 + len > bytes.len() {
+            break;
+        }
+        if matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && len >= 7 {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as usize;
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as usize;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += 2 + len;
+    }
+    None
 }
 
 /// Decode a cached thumbnail (see [`encode_jpeg`]).
 pub fn decode_jpeg(bytes: &[u8]) -> Option<Rgba8> {
-    use zune_core::bytestream::ZCursor;
-    use zune_core::colorspace::ColorSpace;
-    use zune_core::options::DecoderOptions;
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
-    let px = d.decode().ok()?;
-    let info = d.info()?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    if px.len() < w * h * 3 {
-        return None;
-    }
-    let data = px.as_chunks::<3>().0.iter().take(w * h).map(|c| [c[0], c[1], c[2], 255]).collect();
+    // (the decoder reads the size from the header and refuses a picture past the pixel bound before allocating any pixel)
+    let limits = craft_image_codecs::Limits { max_pixels: MAX_THUMB_PIXELS as u64, ..Default::default() };
+    let opts = craft_image_codecs::DecodeOptions { limits, ..Default::default() };
+    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Jpeg, bytes, &opts).ok()?;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let px = img.as_u8()?;
+    let data = match img.layout() {
+        craft_image_codecs::ChannelLayout::Gray => px.iter().take(w * h).map(|&y| [y, y, y, 255]).collect(),
+        craft_image_codecs::ChannelLayout::Rgb => px.as_chunks::<3>().0.iter().take(w * h).map(|c| [c[0], c[1], c[2], 255]).collect(),
+        craft_image_codecs::ChannelLayout::Rgba => px.as_chunks::<4>().0.iter().take(w * h).copied().collect(),
+        _ => return None,
+    };
     Some(Rgba8 { width: w, height: h, data })
 }

@@ -8,6 +8,8 @@ impl LightcraftApp {
             Err(e) => (e.message.clone(), 6.0),
             // Queuing is not completion: background progress belongs only in Activity.
             Ok(v) if v.get("pending").and_then(Value::as_bool) == Some(true) => return,
+            // a paste that left frames unmeasured has said so already: its toast stays
+            Ok(v) if v.get("notMeasured").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) => return,
             Ok(v) if v.get("changed").and_then(Value::as_u64).is_some_and(|n| n > 0) => (i18n::tr("Settings pasted").to_string(), TOAST_SECONDS),
             Ok(_) => return,
         };
