@@ -616,7 +616,7 @@ fn import_sidecar(
             sc.warnings.clear();
         }
         let external = found_sidecar
-            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|f| crate::sidecar::read_import_sidecar(&f))
             .and_then(|x| crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok());
         match (embedded, external) {
             (Some(mut embedded), Some(external)) => {
@@ -1253,6 +1253,7 @@ impl Session {
             ai_defringe: None,
             curve_input: None,
             cache_only: None,
+            source_edge: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),

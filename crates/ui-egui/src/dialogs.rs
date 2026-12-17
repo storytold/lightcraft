@@ -9,7 +9,7 @@ use crate::theme::Tokens;
 
 mod confirm;
 mod cull;
-mod export;
+pub(crate) mod export;
 mod frame;
 mod keyword_set;
 mod rename;
