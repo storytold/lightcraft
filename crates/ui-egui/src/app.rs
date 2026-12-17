@@ -18,6 +18,7 @@ mod prefs;
 mod screenshot;
 mod shell;
 
+pub(crate) use frame::FullscreenCursor;
 #[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
@@ -130,6 +131,7 @@ impl LightcraftApp {
             missing_count_test_delay: None,
             shadow: None,
             drawing_offscreen: false,
+            fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
             pointer_cleanup: false,
@@ -344,6 +346,7 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        self.end_stale_mask_preview();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
