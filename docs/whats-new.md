@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Naming faces no longer makes the window wait
+- In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
+  others stay where they are until the new order is ready. Only the faces the name can matter to are compared again.
+- While the scan is finding faces, the list is refreshed at most every ten seconds instead of at every photo.
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no

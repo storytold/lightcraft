@@ -621,6 +621,56 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
 }
 
 #[test]
+fn naming_a_face_does_not_wait_for_the_unnamed_faces_to_be_put_in_order_again() {
+    let d = temp("unnamed-bg");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.4, None), region(0.7, None)]);
+    for (id, x, v) in [
+        (a, 0.1, vec![(0, 1.0)]),
+        (a, 0.5, vec![(1, 1.0)]),
+        (b, 0.1, vec![(0, 0.97), (2, 0.2)]),
+        (b, 0.4, vec![(1, 0.98), (2, 0.2)]),
+        (b, 0.7, vec![(0, 0.95), (3, 0.3)]),
+    ] {
+        s.faces.index.insert(id.0, &region(x, None).rect, unit64(&v));
+    }
+    let listed = |r: &Value| -> Vec<(u64, u64, Option<String>)> {
+        let faces = r["faces"].as_array().unwrap().iter();
+        faces.map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap(), f["suggestion"]["name"].as_str().map(str::to_string))).collect()
+    };
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(before["ordering"], false, "a caller that does not say otherwise gets the finished order");
+    assert!(listed(&before).contains(&(b.0, 0, Some("Ann".into()))), "{before}");
+
+    // from here on no run can finish
+    let hold = s.faces.arrange.hold.clone();
+    let held = hold.lock().unwrap();
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 1}], "name": "Bob"})).unwrap();
+    let meanwhile = s.execute("faces.unnamed", &json!({"wait": false})).unwrap();
+    assert_eq!((meanwhile["ordering"].clone(), meanwhile["ordered"].clone(), meanwhile["total"].clone()), (json!(true), json!(true), json!(3)));
+    let mut rest = listed(&before);
+    rest.retain(|f| (f.0, f.1) != (a.0, 1));
+    assert_eq!(listed(&meanwhile), rest, "the others stay as they were");
+    // a name nobody has any more is not offered, though the last finished order has it
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Anna"})).unwrap();
+    let renamed = s.execute("faces.unnamed", &json!({"wait": false})).unwrap();
+    assert!(listed(&renamed).iter().all(|f| f.2.is_none()), "{renamed}");
+
+    drop(held);
+    let after = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(after["ordering"], false);
+    assert!(listed(&after).contains(&(b.0, 0, Some("Anna".into()))) && listed(&after).contains(&(b.0, 1, Some("Bob".into()))), "{after}");
+    // asked again with nothing changed, no run is started
+    let done = s.faces.arrange.ended;
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap(), after);
+    assert!(s.faces.arrange.ended == done && !s.faces.arrange.is_running());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn every_scanned_face_is_shown_by_the_same_kind_of_box() {
     let d = temp("view");
     let (mut s, _) = setup(&d, 64);

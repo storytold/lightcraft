@@ -41,6 +41,8 @@ pub mod export;
 pub mod face_download;
 pub mod face_tiles;
 #[cfg(not(target_arch = "wasm32"))]
+mod faces_arrange;
+#[cfg(not(target_arch = "wasm32"))]
 mod faces_index;
 #[cfg(not(target_arch = "wasm32"))]
 mod faces_worker;

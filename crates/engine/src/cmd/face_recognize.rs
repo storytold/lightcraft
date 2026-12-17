@@ -193,12 +193,15 @@ struct Arranged {
     ordered: bool,
     /// Recognition is on and a model is loaded.
     ready: bool,
+    /// The order is still being worked out: this is the last finished one.
+    ordering: bool,
     /// A name for some faces, when the faces already named say so with confidence: `(photo, index)` to `(name, score)`.
     suggestions: std::collections::HashMap<(u64, usize), (String, f32)>,
 }
 
-/// `faces.unnamed {limit?: 600}`: the faces nobody has named, to be named a group at a time. With recognition running,
-/// faces that look alike are next to each other, and a face the named faces recognise carries the name they suggest.
+/// `faces.unnamed {limit?: 600, wait?: true}`: the faces nobody has named, to be named a group at a time. With recognition
+/// running, faces that look alike are next to each other, and a face the named faces recognise carries the name they
+/// suggest. With `wait: false` the answer is the last finished order, and `ordering` says when a newer one is on its way.
 fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     let limit = p.get("limit").and_then(Value::as_u64).map_or(600, |n| usize::try_from(n).unwrap_or(600)).clamp(1, MAX_UNNAMED);
     let mut all: Vec<(u64, usize, lightcraft_geom::Rect)> = Vec::new();
@@ -211,7 +214,8 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     }
     all.sort_by_key(|(photo, index, _)| (*photo, *index));
     let total = all.len();
-    let arranged = imp::arrange_unnamed(s, &mut all, limit);
+    let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(true);
+    let arranged = imp::arrange_unnamed(s, &mut all, limit, wait);
     all.truncate(limit);
     let faces: Vec<Value> = all
         .iter()
@@ -221,7 +225,7 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
             json!({"photo": photo, "index": index, "rect": rect_json(rect), "view": rect_json(&view), "suggestion": suggestion})
         })
         .collect();
-    Ok(json!({"total": total, "faces": faces, "ordered": arranged.ordered, "ready": arranged.ready}))
+    Ok(json!({"total": total, "faces": faces, "ordered": arranged.ordered, "ready": arranged.ready, "ordering": arranged.ordering}))
 }
 
 /// What looking for faces that resemble a person found.
@@ -301,6 +305,7 @@ mod imp {
     use super::super::face_detect::{LABEL, MARK};
     use super::super::face_models::{finish_downloads, installed_models, read_settings};
     use super::Similar;
+    use crate::faces_arrange::{Embedding, Input, MAX_ARRANGED, Person};
     use crate::faces_worker::{Done, EDGE, PREFETCH, Pace, Prepared, Worker, max_workers, process, target_workers};
     use crate::{Result, Session};
 
@@ -408,6 +413,7 @@ mod imp {
         }
         let before = s.catalog.revision;
         if s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).is_ok() {
+            s.faces.scan_revisions = s.faces.scan_revisions.wrapping_add(s.catalog.revision.wrapping_sub(before));
             // Only unnamed regions were appended. Preserve any intervening user edit as a stale stamp.
             if let Some((revision, _)) = s.faces.suggestions.as_mut().and_then(|job| job.stamp.as_mut())
                 && *revision == before
@@ -668,6 +674,7 @@ mod imp {
         let target = target_workers(pace);
         // a model that has finished downloading is installed and switched on here, whether or not recognition was on
         finish_downloads(s);
+        s.faces.arrange.take_in(false);
         let enabled = s.face_models_dir.clone().is_some_and(|d| enabled_cached(s, &d));
         if !enabled {
             track(s, 0);
@@ -737,6 +744,9 @@ mod imp {
             "searchedPhotos": s.faces.scanned.len(),
             "workers": target,
             "embedded": embedded,
+            "scanRevisions": s.faces.scan_revisions,
+            "ordersDone": s.faces.arrange.ended,
+            "ordering": s.faces.arrange.is_running(),
             "saveError": s.faces.save_error(),
         }))
     }
@@ -804,86 +814,89 @@ mod imp {
         Similar { items, ready: true, pending, complete: job.current_complete(), matching: job.progress() }
     }
 
-    /// Most faces put in order of likeness (the order is a pass over every pair of them).
-    const MAX_ARRANGED: usize = 1500;
-
-    /// Faces in an order that puts look-alikes together: start anywhere, then always go to the closest face not yet placed.
-    fn nearest_chain(embeddings: &[&[f32]]) -> Vec<usize> {
-        let n = embeddings.len();
-        let (mut placed, mut order) = (vec![false; n], Vec::with_capacity(n));
-        let mut current = 0;
-        if n == 0 {
-            return order;
-        }
-        placed[0] = true;
-        order.push(0);
-        for _ in 1..n {
-            let mut best: Option<(usize, f32)> = None;
-            for (j, e) in embeddings.iter().enumerate() {
-                if placed[j] {
-                    continue;
-                }
-                let c = matching::cosine(embeddings[current], e).unwrap_or(-1.0);
-                if best.is_none_or(|(_, b)| c > b) {
-                    best = Some((j, c));
+    /// Everyone named in the library with the embeddings of their faces.
+    fn named_people(s: &Session) -> Vec<Person> {
+        let mut people: Vec<Person> = Vec::new();
+        let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+            for r in ph.meta.regions.iter().filter(|r| r.kind == RegionKind::Face) {
+                let Some(name) = r.name.as_deref() else { continue };
+                let Some(e) = s.faces.index.get(ph.id.0, &r.rect) else { continue };
+                let key = name.to_lowercase();
+                match at.get(&key).and_then(|i| people.get_mut(*i)) {
+                    Some(p) => p.faces.push(e.clone()),
+                    None => {
+                        at.insert(key.clone(), people.len());
+                        people.push(Person { key, shown: name.to_string(), faces: vec![e.clone()] });
+                    }
                 }
             }
-            let Some((j, _)) = best else { break };
-            placed[j] = true;
-            order.push(j);
-            current = j;
         }
-        order
+        people
     }
 
     /// Put the unnamed faces `all` in order of likeness (the ones already embedded; the rest follow in photo order) and
     /// find a name for those the named faces recognise, for the first `limit` of them.
-    pub fn arrange_unnamed(s: &mut Session, all: &mut Vec<(u64, usize, Rect)>, limit: usize) -> super::Arranged {
-        let none = super::Arranged { ordered: false, ready: false, suggestions: Default::default() };
+    ///
+    /// That is worked out on a thread of its own ([`crate::faces_arrange`]). With `wait` this waits for it; without, the
+    /// faces are put as the last finished run had them, those it did not know after them, and `ordering` says that a run
+    /// is at work (`faces.pump` takes its result in).
+    pub fn arrange_unnamed(s: &mut Session, all: &mut Vec<(u64, usize, Rect)>, limit: usize, wait: bool) -> super::Arranged {
+        let none = super::Arranged { ordered: false, ready: false, ordering: false, suggestions: Default::default() };
         let Some(dir) = s.face_models_dir.clone() else { return none };
         if !enabled_cached(s, &dir) {
             return none;
         }
         let Ok(embedder) = current_with(s, "faces.unnamed", false) else { return none };
-        let (mut embedded, mut plain) = (Vec::new(), Vec::new());
-        for f in all.drain(..) {
-            match s.faces.index.get(f.0, &f.2) {
-                Some(e) => embedded.push((f, e.clone())),
-                None => plain.push(f),
+        let embedded: Vec<Option<Embedding>> = all.iter().map(|(photo, _, rect)| s.faces.index.get(*photo, rect).cloned()).collect();
+        let stamp = (s.catalog.revision, s.faces.index.generation);
+        let mut ordering = false;
+        if embedded.iter().any(Option::is_some) {
+            s.faces.arrange.take_in(false);
+            while !s.faces.arrange.is_settled(stamp) {
+                if !s.faces.arrange.is_running() {
+                    let input = Input {
+                        people: named_people(s),
+                        faces: embedded.iter().flatten().take(MAX_ARRANGED).cloned().collect(),
+                        threshold: embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD),
+                        margin: DEFAULT_MARGIN,
+                    };
+                    s.faces.arrange.start(stamp, input);
+                }
+                if !wait {
+                    ordering = true;
+                    break;
+                }
+                s.faces.arrange.take_in(true);
             }
         }
-        let beyond = embedded.split_off(embedded.len().min(MAX_ARRANGED));
-        let order = nearest_chain(&embedded.iter().map(|(_, e)| &e[..]).collect::<Vec<_>>());
-        let ordered: Vec<((u64, usize, Rect), Arc<[f32]>)> = order.into_iter().filter_map(|i| embedded.get(i).cloned()).collect();
-        // names the faces already named suggest, as `faces.suggest` would
-        let gallery: Vec<(String, Arc<[f32]>)> = s
-            .catalog
-            .photos()
-            .filter(|ph| ph.in_library())
-            .flat_map(|ph| {
-                ph.meta
-                    .regions
-                    .iter()
-                    .filter(|r| r.kind == RegionKind::Face)
-                    .filter_map(|r| Some((r.name.clone()?, s.faces.index.get(ph.id.0, &r.rect)?.clone())))
-                    .collect::<Vec<_>>()
+        let last = s.faces.arrange.last();
+        // where each face goes: by its place in the order, then the other embedded ones, then the rest
+        let mut placed: Vec<((u8, usize), (u64, usize, Rect))> = all
+            .drain(..)
+            .zip(&embedded)
+            .map(|(face, e)| match e {
+                Some(e) => (last.place(e).map_or((1, 0), |place| (0, place)), face),
+                None => ((2, 0), face),
             })
             .collect();
-        let refs: Vec<(&str, &[f32])> = gallery.iter().map(|(n, e)| (n.as_str(), &e[..])).collect();
-        let threshold = embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD);
-        let mut suggestions = std::collections::HashMap::new();
-        if !refs.is_empty() {
-            for ((photo, index, _), e) in ordered.iter().take(limit) {
-                if let Some(x) = matching::suggest(&matching::rank(e, &refs), threshold, DEFAULT_MARGIN) {
-                    suggestions.insert((*photo, *index), (x.name, x.score));
-                }
-            }
-        }
-        let grouped = !ordered.is_empty();
-        all.extend(ordered.into_iter().map(|(f, _)| f));
-        all.extend(beyond.into_iter().map(|(f, _)| f));
-        all.extend(plain);
-        super::Arranged { ordered: grouped, ready: true, suggestions }
+        placed.sort_by_key(|(at, _)| *at);
+        // an order from before a rename must not offer the old name
+        let named: std::collections::HashSet<&str> = if ordering {
+            s.catalog.photos().filter(|ph| ph.in_library()).flat_map(|ph| ph.meta.regions.iter().filter_map(|r| r.name.as_deref())).collect()
+        } else {
+            Default::default()
+        };
+        let suggestions = placed
+            .iter()
+            .take(limit)
+            .filter(|((group, _), _)| *group == 0)
+            .filter_map(|((_, place), (photo, index, _))| Some(((*photo, *index), last.suggestion(*place)?.clone())))
+            .filter(|(_, (name, _))| !ordering || named.contains(name.as_str()))
+            .collect();
+        let ordered = placed.first().is_some_and(|((group, _), _)| *group == 0);
+        all.extend(placed.into_iter().map(|(_, face)| face));
+        super::Arranged { ordered, ready: true, ordering, suggestions }
     }
 
     /// Whether face recognition is switched on, looked up at most once a second.
@@ -1210,8 +1223,8 @@ mod imp {
         super::Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     }
 
-    pub fn arrange_unnamed(_: &mut Session, _: &mut Vec<(u64, usize, lightcraft_geom::Rect)>, _: usize) -> super::Arranged {
-        super::Arranged { ordered: false, ready: false, suggestions: Default::default() }
+    pub fn arrange_unnamed(_: &mut Session, _: &mut Vec<(u64, usize, lightcraft_geom::Rect)>, _: usize, _: bool) -> super::Arranged {
+        super::Arranged { ordered: false, ready: false, ordering: false, suggestions: Default::default() }
     }
 }
 
@@ -1240,7 +1253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
+            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, scanRevisions, ordersDone, ordering, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); it also takes in the order of the unnamed faces (`ordersDone` counts the finished ones, so ask `faces.unnamed` again when it changes; `ordering` says one is being worked out); `scanRevisions` is how many of the catalog's revisions were the scan adding faces; inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
             super::always,
             imp::pump
         ),
@@ -1258,7 +1271,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unnamed Faces",
             [],
             None,
-            "{limit?: 600} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready} — the faces nobody has named; with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. `view` is the box to show the face by. Name them with `faces.nameFaces`",
+            "{limit?: 600, wait?: true} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready, ordering} — the faces nobody has named; with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `view` is the box to show the face by. Name them with `faces.nameFaces`",
             super::always,
             unnamed
         ),
