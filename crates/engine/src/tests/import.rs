@@ -6200,11 +6200,14 @@ fn copy_as_dng_keeps_input_metadata_and_deduplicates_across_jobs_and_reopen() {
         assert_eq!(inventory(), kept, "a repeated conversion leaves no orphan DNG");
         assert_eq!(s.catalog.photo(id).unwrap(), &photo);
     }
+    // Deleting the selected photo leaves its imported edits and records an automatic version.
+    s.auto_version(id);
+    let before_delete = s.catalog.photo(id).unwrap().clone();
     s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
     let plain = crate::import::import_with(&mut s, &paths, &ImportOptions::default()).unwrap();
     assert_eq!(plain.restored, [id.0], "{plain:?}");
     assert!(plain.failed.is_empty() && plain.imported.is_empty(), "{plain:?}");
-    assert_eq!(s.catalog.photo(id).unwrap(), &photo);
+    assert_eq!(s.catalog.photo(id).unwrap(), &before_delete);
 
     s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
     std::fs::write(output, changed_dng_sample(&bytes)).unwrap();
@@ -6509,6 +6512,65 @@ fn legacy_copy_as_dng_restores_only_the_matching_converted_sensor() {
             assert_eq!(again.duplicates[0].existing, Some(id.0));
         }
     }
+}
+
+#[test]
+fn copy_as_dng_restores_the_original_conversion_with_its_embedded_edits() {
+    use crate::import::{ImportMode, ImportOptions, Organize};
+    let dir = super::TestDir::new("restore-converted-dng");
+    let source = dir.join("source.orf");
+    std::fs::write(&source, crate::files::tests::sensor_orf()).unwrap();
+    let paths = [source.to_string_lossy().into_owned()];
+    let mut s = Session::new().with_fs();
+    let added = crate::import::import_with(&mut s, &paths, &ImportOptions::default()).unwrap();
+    let id = PhotoId(added.imported[0]);
+    s.execute("photo.rate", &json!({"ids":[id.0], "rating":4})).unwrap();
+    let converted = s.execute("photo.convertToDng", &json!({"ids":[id.0]})).unwrap();
+    assert_eq!(converted["converted"][0]["id"], id.0, "{converted}");
+    let original = s.catalog.photo(id).unwrap().clone();
+    let output = file_source_path(&original);
+    let bytes = std::fs::read(&output).unwrap();
+    s.execute("photo.delete", &json!({"ids":[id.0]})).unwrap();
+    let destination = dir.join("copies");
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(destination.to_string_lossy().into_owned()),
+        organize: Organize::Flat,
+        convert_dng: true,
+        ..Default::default()
+    };
+    let report = crate::import::import_with(&mut s, &paths, &opts).unwrap();
+    assert_eq!(report.restored, [id.0], "{report:?}");
+    assert!(report.imported.is_empty() && report.failed.is_empty(), "{report:?}");
+    assert_eq!(s.catalog.photo(id).unwrap(), &original);
+    assert_eq!(std::fs::read(output).unwrap(), bytes);
+    assert!(copy_dng_output_names(&destination).is_empty());
+}
+
+#[test]
+fn failed_dng_regeneration_keeps_the_deleted_photo_without_importing_the_raw() {
+    use crate::import::{ImportMode, ImportOptions, Organize};
+    let dir = super::TestDir::new("failed-dng-restore");
+    let source = dir.join("source.orf");
+    std::fs::write(&source, crate::files::tests::sensor_orf()).unwrap();
+    let paths = [source.to_string_lossy().into_owned()];
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(dir.join("copies").to_string_lossy().into_owned()),
+        organize: Organize::Flat,
+        convert_dng: true,
+        ..Default::default()
+    };
+    let mut s = Session::new().with_fs();
+    let first = crate::import::import_with(&mut s, &paths, &opts).unwrap();
+    let id = PhotoId(first.imported[0]);
+    std::fs::remove_file(file_source_path(s.catalog.photo(id).unwrap())).unwrap();
+    s.execute("photo.delete", &json!({"ids":[id.0]})).unwrap();
+    s.media.file_bytes = Some(std::sync::Arc::new(|_| Err("could not read conversion input".into())));
+    let report = crate::import::import_with(&mut s, &paths, &opts).unwrap();
+    assert!(report.imported.is_empty() && report.restored.is_empty() && report.failed.len() == 1, "{report:?}");
+    assert!(report.failed[0].1.contains("could not be restored"));
+    assert!(s.catalog.photo(id).unwrap().deleted);
 }
 
 #[test]
