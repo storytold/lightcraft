@@ -300,7 +300,7 @@ pub fn write_new_unique_open(candidates: &mut dyn Iterator<Item = PathBuf>, data
         // Kept (issue #134 point 4): these files replace raws (Convert / Copy as DNG) or become
         // library photos (merges). On a local disk the read usually comes from the cache, but on a
         // network volume it can go back to the server, and next to encoding a DNG it costs little.
-        if !same_content(&mut file, data)? {
+        if !same_content(&tmp, &mut file, data)? {
             return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
         }
         for path in candidates.by_ref().take(100_000) {
@@ -316,7 +316,9 @@ pub fn write_new_unique_open(candidates: &mut dyn Iterator<Item = PathBuf>, data
         Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{}: no free file name", first.display())))
     })();
     // after a hard link the temp name is a second name of the new file; after a rename it's gone
-    let _ = fs::remove_file(&tmp);
+    if names_handle(&tmp, &file) {
+        let _ = fs::remove_file(&tmp);
+    }
     let path = r?;
     if !names_handle(&path, &file) {
         return Err(io::Error::other("the published file changed during verification"));
@@ -374,8 +376,11 @@ fn publish_new_by_rename(tmp: &Path, path: &Path, before_claim: &dyn Fn()) -> io
 }
 
 /// Does the open file hold exactly `data`?
-fn same_content(f: &mut File, data: &[u8]) -> io::Result<bool> {
+fn same_content(path: &Path, f: &mut File, data: &[u8]) -> io::Result<bool> {
     use std::io::Read;
+    if !names_handle(path, f) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the verification path no longer names the written file"));
+    }
     f.rewind()?;
     if f.metadata()?.len() != data.len() as u64 {
         return Ok(false);
@@ -779,10 +784,13 @@ mod tests {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = temp("same-content-fifo");
         let fifo = dir.join("pipe");
+        fs::write(&fifo, b"data").unwrap();
+        let mut file = File::open(&fifo).unwrap();
+        fs::rename(&fifo, dir.join("displaced")).unwrap();
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
         let (tx, rx) = std::sync::mpsc::channel();
         let path = fifo.clone();
-        std::thread::spawn(move || tx.send(same_content(&path, b"data")).unwrap());
+        std::thread::spawn(move || tx.send(same_content(&path, &mut file, b"data")).unwrap());
         let result = rx.recv_timeout(std::time::Duration::from_secs(5));
         if result.is_err() {
             // Release a blocked open on regression without waiting for a reader ourselves.

@@ -383,11 +383,11 @@ impl MediaCache {
             if self.availability.is_offline(path) {
                 if self.smart_availability.is_background() {
                     if self.smart_availability.exists(dir, p) {
-                        return SourceRef::Smart { path: sp };
+                        return SourceRef::Smart { path: sp, decoded: None };
                     }
                 } else if let Ok(source) = sp.load() {
                     // Headless callers can use the validated pixels directly.
-                    return SourceRef::Loaded(Box::new(source));
+                    return SourceRef::Smart { path: sp, decoded: Some(Box::new(source)) };
                 }
             }
             let mut r = self.origin_ref(&p.source, max_edge);

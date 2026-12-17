@@ -1991,6 +1991,12 @@ fn convert_to_dng_is_verified_and_atomic() {
     assert_eq!(s.catalog.photo(id).unwrap().content_hash, dng_hash);
     #[cfg(not(target_arch = "wasm32"))]
     assert!(retained(&s), "redo retains face results");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::write(&raw, b"replacement").unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!retained(&s), "Undo must not keep the old faces for a replaced original");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

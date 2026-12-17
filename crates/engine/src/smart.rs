@@ -155,7 +155,9 @@ fn load_compatible(path: &Path, expected: Option<bool>) -> Result<crate::media::
 /// Use `PreviewPath` loading to check whether its pixels are compatible.
 pub fn file_path(dir: &Path, p: &Photo) -> PathBuf {
     let current = PreviewPath::new(dir, p).resolve();
-    if let Some(raw) = raw_interpretation(p) && !current.exists() {
+    if let Some(raw) = raw_interpretation(p)
+        && !current.exists()
+    {
         // Undo may have changed the interpretation since the last Build. Only retention
         // considers this other identity, never loading, rendering or discarding.
         let mut other = p.clone();
