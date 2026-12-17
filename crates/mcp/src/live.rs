@@ -206,7 +206,9 @@ impl Backend for Live {
         // there is one, else from a session without one.
         // It never goes through the shared lookup, which starts the app when the window closed
         // after it was found here.
-        if method == "engine.commands" && !matches!(self.shared.current(), Some(Route::Headless(_))) {
+        // A preflight for an actual edit needs the executing engine's commands. The
+        // fallback listing can advertise features an older desktop doesn't have.
+        if method == "engine.commands" && params["forExecution"] != true && !matches!(self.shared.current(), Some(Route::Headless(_))) {
             if let Some(listed) = self.list_from_the_window(&params) {
                 return Ok(listed);
             }
@@ -475,6 +477,9 @@ mod tests {
         assert!(!LAUNCHED.load(Ordering::SeqCst), "listing started the app");
         let _ = live.call("ui.inspect", json!({}));
         assert!(LAUNCHED.load(Ordering::SeqCst), "a tool call follows the closed-app choice");
+        LAUNCHED.store(false, Ordering::SeqCst);
+        assert!(live.call("engine.commands", json!({"forExecution":true})).is_err());
+        assert!(LAUNCHED.load(Ordering::SeqCst), "an import must check the executing app, even when it needs launching");
         let _ = std::fs::remove_dir_all(dir);
     }
 
