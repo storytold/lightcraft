@@ -2887,9 +2887,12 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         if let Some(failed) = shown["failed"].as_array_mut() {
             // (the profile half names a file by its stem, this half by its path)
             failed.retain(|f| {
-                let stem = f.get(0).and_then(Value::as_str).and_then(|p| std::path::Path::new(p).file_stem()).and_then(|s| s.to_str());
+                let path = f.get(0).and_then(Value::as_str).map(std::path::Path::new);
+                // only a zip is sent to both halves: another file of the same name is another file
+                let zip = path.and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+                let stem = path.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
                 let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
-                !stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}")))
+                !(zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))))
             });
         }
         news.parts.extend(presets_sentence(&shown, profile_news));
