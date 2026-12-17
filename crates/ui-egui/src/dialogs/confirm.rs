@@ -53,8 +53,13 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             r
         }
-        Dialog::NewAlbum { name, folder, parent, include_selected } => {
-            created_in(app, "album.create", json!({"name": name, "folder": folder, "addSelected": !folder && *include_selected, "parent": parent}))
+        Dialog::NewAlbum { name, folder, parent, include_selected, ids } => {
+            // (the photos a map pin's Create Album… gave, else the selection when included)
+            let mut params = json!({"name": name, "folder": folder, "addSelected": !folder && *include_selected, "parent": parent});
+            if let Some(ids) = ids.as_ref().filter(|_| !folder) {
+                params["ids"] = json!(ids);
+            }
+            created_in(app, "album.create", params)
         }
         Dialog::RenameAlbum { id, name } => app.run("album.rename", json!({"id": id, "name": name})),
         Dialog::TextPrompt { value, command, params, key, .. } => {
@@ -67,10 +72,21 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                         .file_name()
                         .is_some_and(|f| f.to_string_lossy() == value.as_str() || f.to_string_lossy() == value.trim())
                 });
-            if kept {
+            // Rename Group opens with the group's exact name the same way: one with spaces at its ends, confirmed
+            // unchanged, would otherwise reach the engine trimmed, as a rename to another name
+            let kept_group = command == "preset.renameGroup" && params["name"].as_str() == Some(value.as_str());
+            if kept || kept_group {
                 return Ok(serde_json::Value::Null);
             }
             let mut p = params.clone();
+            // Rename Group records the library it was asked in: another one opened meanwhile can have a group of that name
+            if command == "preset.renameGroup"
+                && let Some(map) = p.as_object_mut()
+                && let Some(library) = map.remove("library")
+                && library.as_u64() != Some(app.session.library_generation())
+            {
+                return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was renamed").to_string());
+            }
             p[key.as_str()] = json!(value.trim());
             app.run(command, p)
         }
@@ -228,8 +244,14 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::Print => app.run("app.print", json!({})),
         Dialog::CopySettings { groups } => app.run("develop.copy", json!({"groups": groups})),
         Dialog::PasteSettings { groups } => app.run("develop.paste", json!({"groups": groups})),
-        Dialog::Export { opts, full_size, resize, limit_kb, dir, .. } => {
+        Dialog::Export { opts, full_size, resize, limit_kb, dir, photos, .. } => {
             let mut p = export_dialog_params(opts, *full_size, resize, *limit_kb);
+            if let Some((library, photos)) = photos {
+                if *library != app.session.library_generation() {
+                    return Err(crate::i18n::tr("Another library was opened before the photos could be exported").to_string());
+                }
+                p["ids"] = json!(photos.iter().map(|id| id.0).collect::<Vec<_>>());
+            }
             p["dir"] = json!(dir);
             p["background"] = json!(true);
             app.run("app.export", p)
@@ -238,18 +260,20 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         Dialog::Import { opts } => crate::import::start(app, opts),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::EmptyRecentlyDeleted { .. } if dlg.waits_for_path_copy() => Err(crate::i18n::tr("Waiting for clipboard access…").to_owned()),
-        Dialog::EmptyRecentlyDeleted { ids, library, .. } => {
+        Dialog::EmptyRecentlyDeleted { ids, library, paths, .. } => {
             // another library opened, or photos trashed or restored meanwhile (an agent, a command):
             // the question no longer says what would be removed
             if *library != app.session.library_generation() {
                 return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was removed").to_string());
             }
-            let (now, _) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
+            // Other photos can start or stop using a path while the trash ids stay the same: compare the
+            // listed paths, not only their number.
+            let (now, unused) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
             let mut now: Vec<u64> = now.into_iter().map(|p| p.0).collect();
             let mut asked = ids.clone();
             now.sort_unstable();
             asked.sort_unstable();
-            if now != asked {
+            if now != asked || unused.as_slice() != &paths[..] {
                 return Err(crate::i18n::tr(
                     "Recently Deleted changed since you were asked: nothing was removed. Choose Empty Recently Deleted again to see what it holds now.",
                 )
@@ -283,6 +307,12 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             crate::panels::mask_effects::save_confirm(app, name, group, fields, *amount, *brush)
         }
         Dialog::DeleteEffects { names } => app.run("mask.deleteEffect", json!({"names": names})),
+        Dialog::DeletePresetGroup { name, ids, library } => {
+            if *library != app.session.library_generation() {
+                return Err(crate::i18n::tr("Another library was opened since you were asked: nothing was deleted").to_string());
+            }
+            app.run("preset.deleteGroup", json!({"name": name, "expect": ids}))
+        }
         Dialog::RemoveFolder { path, disk, .. } => app.run("library.removeFolder", json!({"path": path, "disk": disk})),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::confirm(app, d),
         Dialog::About

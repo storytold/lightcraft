@@ -154,7 +154,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if real && b.clicked() {
             submit = Some(chosen);
         }
-        let c = Button::new(crate::i18n::tr("Clear")).id_salt("unnamed:clear").show(ui);
+        let c = Button::new(crate::i18n::tr("Clear")).id_salt("unnamed:clear").variant(craft::theme::Variant::GHOST).show(ui);
         if real {
             crate::widgets::register_response("unnamed:clear", c.response.rect, &c.response);
         }
@@ -224,7 +224,10 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     } else if !list.faces.is_empty() {
         let r = Rect::from_min_size(pos2(right - 130.0, at.y + 12.0), vec2(130.0, 22.0));
         let all = app.ui.unnamed_selected.len() == list.faces.len();
-        let b = Button::new(crate::i18n::tr(if all { "Select none" } else { "Select all" })).id_salt("unnamed:selectAll").show_at(ui, r);
+        let b = Button::new(crate::i18n::tr(if all { "Select none" } else { "Select all" }))
+            .id_salt("unnamed:selectAll")
+            .variant(craft::theme::Variant::GHOST)
+            .show_at(ui, r);
         if real {
             crate::widgets::register_response("unnamed:selectAll", b.response.rect, &b.response);
         }
