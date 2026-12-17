@@ -1089,7 +1089,8 @@ fn read_plane(p: &Plane, base: [f32; 3], hint: Option<Format>) -> Outcome {
     }
     match best {
         Some(pass) => Outcome::Found(Found { angle, rect: pass.rect, format: pass.format, confidence: pass.confidence, guess: lay.guess }),
-        None if lay.guess => Outcome::NotFilm,
+        // (a blank frame is a reading of the strip's own edges, even when it was read as 120 for lack of holes)
+        None if lay.guess && why != Some(NoFrame::Blank) => Outcome::NotFilm,
         None => Outcome::Declined(why.unwrap_or(NoFrame::Uncertain)),
     }
 }
@@ -1357,6 +1358,20 @@ mod tests {
     #[test]
     fn a_panoramic_frame_is_told_from_a_full_frame() {
         finds(&Strip { angle: -1.5, k: 5.0, start: 78.0, ..Strip::mm35(65.0) }, Format::Pano, "panoramic");
+    }
+
+    #[test]
+    fn a_blank_frame_on_a_120_strip_is_declined_as_blank_and_not_left_to_the_picture_method() {
+        // no holes: the strip is read as 120 from its width alone
+        for (len, format) in [(41.5f32, Format::F645), (56.0, Format::F66), (69.0, Format::F67)] {
+            let (w, k) = (900usize, 3.8f32);
+            let exposed = Strip { w, angle: 1.0, start: w as f32 / 2.0 - len * k / 2.0, ..Strip::mm120(len) };
+            finds(&exposed, format, &format!("120 {len} all exposed"));
+            let blank = Strip { blank: true, ..exposed };
+            for method in [Method::Holder, Method::Auto] {
+                assert_eq!(find(&blank, method, None), Err(NoFrame::Blank), "{len} {method:?}");
+            }
+        }
     }
 
     #[test]
