@@ -347,7 +347,10 @@ pub(crate) fn folder_branch_command(
     } else if app.session.source == LibrarySource::Folder
         && let Some(path) = app.session.browse.as_ref().map(|b| b.path.clone())
     {
-        local_target(app, ctx, &path, None).map_err(|_| crate::i18n::tr("The selected folder is not listed in Local").to_string())?
+        local_target(app, ctx, &path, None).map_err(|e| {
+            // (a listing still on its way is not a refusal: the caller can try again)
+            if e.contains(local::LISTING_PENDING) { e } else { crate::i18n::tr("The selected folder is not listed in Local").to_string() }
+        })?
     } else {
         return Err(crate::i18n::tr("no folder selected").to_string());
     };

@@ -24,6 +24,20 @@ fn frames(h: &mut Headless) {
     }
 }
 
+/// `engine.execute` of `command`, tried again while a Local folder's listing, started on a worker
+/// by the command, has not landed (the command never reads the disk itself).
+fn execute(h: &mut Headless, command: &str, params: Value) -> Value {
+    for _ in 0..200 {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        if !r.to_string().contains("still being listed") {
+            return r;
+        }
+        frames(h);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{command} {params}: the listing never landed");
+}
+
 fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
@@ -389,14 +403,14 @@ fn local_automation_selects_and_returns_overlapping_place() {
     frames(&mut h);
 
     // Default (no `place`): targets the most specific containing place (`Pictures` at top level).
-    let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"kind": "local", "path": pics_s}}), T);
+    let r = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": pics_s}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["place"], pics_s, "defaults to most specific containing place");
     let raw_row = format!("source:local:{raw_s}");
     assert!(h.step_until(T, |h| has(h, &raw_row)), "top-level Pictures occurrence expanded");
 
     // Collapse the top-level occurrence, then expand only the overlapping occurrence inside `base`.
-    let r = h.request("engine.execute", json!({"command": "folder.collapseAll", "params": {"kind": "local", "path": pics_s}}), T);
+    let r = execute(&mut h, "folder.collapseAll", json!({"kind": "local", "path": pics_s}));
     assert_eq!(r["ok"], true, "{r}");
     frames(&mut h);
     assert!(!has(&h, &raw_row), "top-level Pictures occurrence collapsed");
@@ -404,7 +418,7 @@ fn local_automation_selects_and_returns_overlapping_place() {
     // Open `base` one level so `Pictures` inside `base` is drawn, then expand that occurrence via `place: base_s`.
     click(&mut h, &toggle("folder", &base_s), false);
     assert!(h.step_until(T, |h| h.app.widgets.iter().filter(|(w, _)| w == &format!("source:local:{pics_s}")).count() == 2));
-    let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"kind": "local", "path": pics_s, "place": base_s}}), T);
+    let r = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": pics_s, "place": base_s}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["place"], base_s, "explicit place addresses the Home/base occurrence");
     assert!(h.step_until(T, |h| has(h, &raw_row)), "overlapping Pictures occurrence inside base expanded");
@@ -459,12 +473,12 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
         json!({"path": base_s, "place": {}}),
         json!({"kind": "local"}),
     ] {
-        let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": params}), T);
+        let r = execute(&mut h, "folder.expandAll", params.clone());
         assert_eq!(r["ok"], false, "{params}: {r}");
     }
 
     let spelled = format!("{}/", base.join("shoot").join(".").to_string_lossy());
-    let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"kind": "local", "path": spelled}}), T);
+    let r = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": spelled}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["path"], base.join("shoot").to_string_lossy().to_string(), "the path the row is keyed by");
 
@@ -562,7 +576,7 @@ fn browsed_folder_under_hidden_ancestor_expands_under_transient_place() {
     let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": raw_s}}), T);
     assert_eq!(r["ok"], true, "{r}");
 
-    let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
+    let r = execute(&mut h, "folder.expandAll", json!({}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["kind"], "local", "{r}");
     assert_eq!(r["result"]["place"], photos_s, "transient place below hidden ancestor is selected: {r}");
@@ -581,7 +595,7 @@ fn browsed_folder_under_hidden_ancestor_expands_under_transient_place() {
     let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": shoot_s}}), T);
     assert_eq!(r["ok"], true, "{r}");
 
-    let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
+    let r = execute(&mut h, "folder.expandAll", json!({}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["kind"], "local", "{r}");
     assert_eq!(r["result"]["place"], shoot_s, "dot_ancestors picks transient place before local_now runs: {r}");

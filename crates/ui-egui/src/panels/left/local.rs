@@ -224,6 +224,9 @@ fn known_places(app: &LightcraftApp, ctx: &egui::Context) -> Vec<String> {
         .collect()
 }
 
+/// What [`row_for`] says of a folder whose listing has not landed yet.
+pub(super) const LISTING_PENDING: &str = "still being listed in Local";
+
 /// The (place, path) a Local row for `path` is keyed by: the place as it is listed and the folder
 /// as its listing spells it, however the caller spelled either. `place` picks one occurrence of a
 /// folder that several places hold (e.g. Pictures at top level vs. inside Home); without it, the
@@ -257,7 +260,12 @@ pub(super) fn row_for(app: &LightcraftApp, ctx: &egui::Context, path: &str, plac
         // only what the sidebar's own listing holds has a row (not a file, a hidden folder or a
         // missing one), keyed as that listing spells it
         let joined = std::path::Path::new(&row).join(name).to_string_lossy().into_owned();
-        row = list_subfolders(&row).iter().find(|(_, p)| same_folder(p, &joined)).ok_or_else(unlisted)?.1.clone();
+        // (the listings the sidebar holds, never the disk: this runs on the UI thread, where a sleeping
+        // NAS or a dropped share would freeze the window. A listing not held yet is started on a
+        // worker, and the command asks to be tried again)
+        let listed = fs_cached_ctx(ctx, "subfolders", &row, 2.0, list_subfolders)
+            .ok_or_else(|| format!("`{row}` is {LISTING_PENDING}; try again in a moment"))?;
+        row = listed.iter().find(|(_, p)| same_folder(p, &joined)).ok_or_else(unlisted)?.1.clone();
     }
     Ok((place, row))
 }
@@ -617,6 +625,12 @@ pub(super) fn fs_running_counter(ctx: &egui::Context) -> std::sync::Arc<std::syn
 /// thread at most every `every` seconds: a folder on a sleeping NAS, a dropped share or a
 /// spinning-up drive never blocks a frame. `None` until the first answer arrives.
 pub(crate) fn fs_cached<T: Clone + Send + 'static>(ui: &egui::Ui, kind: &'static str, path: &str, every: f64, f: fn(&str) -> T) -> Option<T> {
+    fs_cached_ctx(ui.ctx(), kind, path, every, f)
+}
+
+/// [`fs_cached`] without a `Ui`: the same answers, kept and refreshed the same way, for code that
+/// runs between frames (a command) and must not read the disk itself.
+fn fs_cached_ctx<T: Clone + Send + 'static>(ctx: &egui::Context, kind: &'static str, path: &str, every: f64, f: fn(&str) -> T) -> Option<T> {
     struct Entry<T> {
         value: Option<T>,
         at: Option<f64>,
@@ -624,12 +638,12 @@ pub(crate) fn fs_cached<T: Clone + Send + 'static>(ui: &egui::Ui, kind: &'static
     }
     type Cell<T> = std::sync::Arc<std::sync::Mutex<Entry<T>>>;
     let id = egui::Id::unique(("fs-cached", kind, path.to_string()));
-    let now = ui.input(|i| i.time);
-    let cell: Cell<T> = match ui.data(|d| d.get_temp::<Cell<T>>(id)) {
+    let now = ctx.input(|i| i.time);
+    let cell: Cell<T> = match ctx.data(|d| d.get_temp::<Cell<T>>(id)) {
         Some(c) => c,
         None => {
             let c: Cell<T> = std::sync::Arc::new(std::sync::Mutex::new(Entry { value: None, at: None, running: false }));
-            ui.data_mut(|d| d.insert_temp(id, c.clone()));
+            ctx.data_mut(|d| d.insert_temp(id, c.clone()));
             c
         }
     };
@@ -645,7 +659,7 @@ pub(crate) fn fs_cached<T: Clone + Send + 'static>(ui: &egui::Ui, kind: &'static
     };
     if start {
         use std::sync::atomic::Ordering;
-        let running = fs_running_counter(ui.ctx());
+        let running = fs_running_counter(ctx);
         running.fetch_add(1, Ordering::AcqRel);
         // (settled when the work ends however it ends: a listing that panics must not stay running, nor keep
         // the count up, which `Headless::busy` waits on)
@@ -662,7 +676,7 @@ pub(crate) fn fs_cached<T: Clone + Send + 'static>(ui: &egui::Ui, kind: &'static
                 self.repaint.request_repaint();
             }
         }
-        let (path, settle) = (path.to_string(), Settle { cell: cell.clone(), count: running.clone(), repaint: ui.ctx().clone() });
+        let (path, settle) = (path.to_string(), Settle { cell: cell.clone(), count: running.clone(), repaint: ctx.clone() });
         let work = move || {
             let v = f(&path);
             settle.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value = Some(v);
