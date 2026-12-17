@@ -1731,6 +1731,72 @@ fn import_templates_read_each_cameras_serial_and_preserve_the_original_digits() 
 }
 
 #[test]
+fn reviewing_a_deleted_path_uses_the_cameras_current_tags_for_a_fresh_import() {
+    let root = temp_dir("camera-tags-fresh");
+    let source = root.join("Card/IMG.png");
+    let dest = root.join("Photos");
+    write_png(&source, 7);
+    let mut s = Session::new().with_fs();
+    let old = s.execute("library.import", &json!({"paths":[source]})).unwrap();
+    s.execute("photo.delete", &json!({"ids":old["imported"]})).unwrap();
+    let meta = lightcraft_meta::Metadata { serial_number: Some("007".into()), make: Some("Studio".into()), ..Default::default() };
+    write_png_with_metadata(&source, 8, None, Some(&lightcraft_meta::write_xmp(&meta, None)));
+    s.import_probes.clear();
+    let path = source.to_string_lossy().to_string();
+    let review = crate::import::scan(&mut s, std::slice::from_ref(&path));
+    assert_eq!(review[0].duplicate.as_deref(), Some("path"), "restore is still offered");
+    let probe = s.import_probes.get(&path).expect("a fresh import needs the tags on disk");
+    let expected = dest.join(&probe.meta.make).join(format!("{}-IMG.png", probe.meta.serial_number));
+    let report = s
+        .execute(
+            "library.import",
+            &json!({
+                "paths":[source], "onDeleted":"fresh", "mode":"copy", "destination": dest,
+                "organize":"{camera_make}", "rename":"{camera_serial_number}-{name}"
+            }),
+        )
+        .unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert!(expected.is_file(), "{report}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn camera_folders_keep_copies_and_backups_under_their_respective_roots() {
+    for secondary in [false, true] {
+        let root = temp_dir(if secondary { "camera-backup" } else { "camera-destination" });
+        let source = root.join("Card/IMG.png");
+        let (dest, backup, other) = (root.join("Photos"), root.join("Backup"), root.join("Other"));
+        let meta = lightcraft_meta::Metadata { make: Some("Studio".into()), lens_make: Some("Optics".into()), ..Default::default() };
+        write_png_with_metadata(&source, 8, None, Some(&lightcraft_meta::write_xmp(&meta, None)));
+        let folder = if secondary { &backup } else { &dest };
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, folder.join("Studio")).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s
+            .execute(
+                "library.import",
+                &json!({
+                    "paths":[source], "mode":"move", "destination":dest, "backup":backup, "organize":"{camera_make}/{lens_make}"
+                }),
+            )
+            .unwrap();
+        assert!(source.is_file(), "the original must stay: {r}");
+        assert!(other.read_dir().unwrap().next().is_none(), "{r}");
+        if secondary {
+            assert_eq!(ids(&r, "backupFailed"), 1, "{r}");
+            assert!(dest.join("Studio/Optics/IMG.png").is_file(), "{r}");
+        } else {
+            assert_eq!(ids(&r, "failed"), 1, "{r}");
+            assert_eq!(ids(&r, "imported"), 0, "{r}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
 fn import_camera_tags_are_literal_and_missing_metadata_uses_the_normal_fallbacks() {
     use crate::import::{Organize, file_name};
     let mut q = crate::rename::sample_photo();

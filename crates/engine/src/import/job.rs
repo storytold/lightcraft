@@ -616,7 +616,8 @@ impl ImportJob {
                     };
                     let folders = opts.organize.folders_with_event(&q, &opts.event);
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
-                    let backup = self.backup_root.clone().map(|b| (root.to_path_buf(), b));
+                    let root = root.to_path_buf();
+                    let backup = self.backup_root.clone();
                     // the name this file gets depends on what a pending transfer of a like-named file
                     // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
@@ -643,7 +644,7 @@ impl ImportJob {
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng, backup });
+                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
                     continue;
                 }
                 (ImportMode::Move, _) => {

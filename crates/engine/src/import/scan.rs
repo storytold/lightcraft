@@ -361,7 +361,13 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             }
         }
     }
-    let todo: Vec<String> = files.iter().filter(|f| !by_path.contains_key(Path::new(f))).cloned().collect();
+    // A path in Recently Deleted still offers Restore, but Import as new
+    // names its copies from the file on disk, not the deleted record.
+    let todo: Vec<String> = files
+        .iter()
+        .filter(|f| by_path.get(Path::new(f)).is_none_or(|(id, ..)| input.library.photo(*id).is_some_and(|p| p.deleted)))
+        .cloned()
+        .collect();
     progress.total.store(todo.len(), Relaxed);
     // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
     // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
@@ -395,6 +401,11 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         if let Some((_, c, hash)) = by_path.get(Path::new(&f)) {
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
+            // A failed probe must not prevent restoring the existing record.
+            if let Some(Ok(info)) = probes.remove(&f) {
+                c.captured = info.captured.clone().or_else(|| info.file_modified.clone());
+                kept.insert(f.clone(), info);
+            }
             // a browsed file the library has the content of (or an earlier file here promotes) is a duplicate
             if c.local
                 && let Some(h) = hash

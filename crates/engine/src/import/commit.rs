@@ -26,12 +26,13 @@ pub(super) struct Transfer {
     pub(super) path: String,
     pub(super) info: ProbeInfo,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
+    pub(super) root: PathBuf,
     pub(super) dir: PathBuf,
     pub(super) how: How,
     /// Copy as DNG.
     pub(super) dng: bool,
-    /// [`ImportOptions::backup`]: (the destination root `dir` is inside, the backup folder).
-    pub(super) backup: Option<(PathBuf, PathBuf)>,
+    /// [`ImportOptions::backup`]: the backup folder.
+    pub(super) backup: Option<PathBuf>,
 }
 
 pub(super) enum How {
@@ -142,7 +143,10 @@ pub(super) fn run_transfers(
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, dir, how, dng, backup } = t;
+    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
+    if let Err(e) = crate::import_move::prepare_directory(&root, &dir) {
+        return PreparedItem::Failed(path, format!("{}: {e}", dir.display()));
+    }
     let mut placed = None;
     let mut converted = false;
     let mut stored = match how {
@@ -177,8 +181,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
     }
-    let backup =
-        backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
+    let backup = backup.map(|to| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
     PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup }))
 }
 
