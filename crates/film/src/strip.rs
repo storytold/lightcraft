@@ -1011,13 +1011,11 @@ fn analyze(r: &Raster, lay: &Layout, c: f32, hint: Option<Format>, fallback: [f3
     let (vt, vb) = if ((bot.pos - top.pos) / (2.0 * half) - 1.0).abs() < 0.06 { (top.pos, bot.pos) } else { (vt0, vb0) };
     let pr = profile(r, vt, vb, s, fallback).ok_or(Outcome::Declined(NoFrame::Uncertain))?;
     let formats: Vec<Format> = match hint {
-        Some(f) if f.is_120() && lay.is_120 => vec![f],
-        Some(f) if !f.is_120() && !lay.is_120 => Format::of(false).to_vec(),
-        Some(_) => return Err(Outcome::Declined(NoFrame::FormatMismatch)),
-        None => Format::of(lay.is_120).to_vec(),
+        Some(f) if f.is_120() != lay.is_120 => return Err(Outcome::Declined(NoFrame::FormatMismatch)),
+        _ => Format::of(lay.is_120).to_vec(),
     };
     let (lat, sep) = best_lattice(&pr, &formats, s).ok_or(Outcome::Declined(NoFrame::Uncertain))?;
-    // a stated 35 mm format competes with its rivals as with no hint, and is declined when another one fits the strip best
+    // a stated format competes with the others of its family as with no hint, and is declined when another one fits the strip best
     if hint.is_some_and(|f| f != lat.format) {
         return Err(Outcome::Declined(NoFrame::FormatMismatch));
     }
@@ -1418,15 +1416,26 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_35mm_format_that_does_not_fit_the_strip_is_declined() {
+    fn a_stated_format_that_does_not_fit_the_strip_is_declined() {
         let find_as = |s: &Strip, f| find(s, Method::Holder, Some(f));
-        // half frames and panoramas on a strip stated as full frames
-        let half = Strip { angle: 1.5, ..Strip::mm35(18.0) };
-        assert!(find_as(&half, Format::Mm35).is_err());
-        assert!(find_as(&half, Format::Half).is_ok());
-        let pano = Strip { angle: -1.5, k: 5.0, start: 78.0, ..Strip::mm35(65.0) };
-        assert!(find_as(&pano, Format::Mm35).is_err());
-        // a full frame stated as such is cropped inside the true frame
+        let mm120 = |len: f32| Strip { angle: 2.5, start: (240.0 - len * 3.8 / 2.0).max(40.0), ..Strip::mm120(len) };
+        // (strip, the format it is, formats it must be declined as)
+        let strips = [
+            (Strip { angle: 1.5, ..Strip::mm35(18.0) }, Format::Half, vec![Format::Mm35]),
+            (Strip { angle: -1.5, k: 5.0, start: 78.0, ..Strip::mm35(65.0) }, Format::Pano, vec![Format::Mm35]),
+            (mm120(84.0), Format::F69, vec![Format::F645, Format::F66, Format::F67]),
+            (mm120(41.5), Format::F645, vec![Format::F69, Format::F67]),
+            (mm120(56.0), Format::F66, vec![Format::F69]),
+        ];
+        for (strip, own, wrong) in &strips {
+            for f in wrong {
+                assert!(find_as(strip, *f).is_err(), "{own:?} stated as {f:?}");
+            }
+            // stated as itself it is cropped inside the true frame
+            let found = find_as(strip, *own).unwrap_or_else(|e| panic!("{own:?} stated as itself: {e:?}"));
+            assert!(miss(&found, strip.truth()) < 0.02, "{own:?}: {found:?}");
+        }
+        // a full frame stated as such
         let full = Strip { angle: 2.0, ..Strip::mm35(36.0) };
         let f = find_as(&full, Format::Mm35).expect("found");
         assert!(miss(&f, full.truth()) < 0.02, "{f:?}");
