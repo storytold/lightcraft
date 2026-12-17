@@ -221,6 +221,24 @@ fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, Strin
     }
 }
 
+/// Refuse `selectArea: true` where the controls would not stay open: they close at once unless the Edit panel is
+/// open, the view is not full screen and a scope (`scope` once `show` is applied, or another one) is on.
+fn scope_selectable(app: &LightcraftApp, command: &str, p: &Value, scope: crate::state::Scope, show: bool) -> Result<(), String> {
+    if p.get("selectArea") != Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    if app.ui.right != crate::state::RightPanel::Edit {
+        return Err(format!("{command}: `selectArea` needs the Edit panel open"));
+    }
+    if app.ui.fullscreen {
+        return Err(format!("{command}: `selectArea` is not available in full screen"));
+    }
+    if !show && !app.ui.scopes.on().iter().any(|s| *s != scope) {
+        return Err(format!("{command}: `selectArea` needs a scope that is on"));
+    }
+    Ok(())
+}
+
 /// Validate the whole change before replacing the current region or switching a scope on.
 fn scope_region_param(app: &LightcraftApp, command: &str, p: &Value) -> Result<Option<crate::state::ScopeRegion>, String> {
     let selecting = bool_param(command, p, "selectArea")?;
@@ -232,6 +250,10 @@ fn scope_region_param(app: &LightcraftApp, command: &str, p: &Value) -> Result<O
     region.photo = photo;
     if let Some(value) = p.get("area") {
         region.area = lightcraft_engine::scope::ScopeArea::parse(value).map_err(|why| format!("{command}: {why}"))?;
+        // an area given now is of the frame as it is now
+        if let Some(settings) = photo.and_then(|id| app.session.develop_of(id)) {
+            region.frame = crate::state::ScopeRegion::frame_key(&settings);
+        }
     }
     if let Some(select) = selecting {
         region.selecting = select;
@@ -302,6 +324,7 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     let region = scope_region_param(app, COMMAND, p)?;
     changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Vectorscope, changed)?;
+    scope_selectable(app, COMMAND, p, crate::state::Scope::Vectorscope, show)?;
     app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.vectorscope = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
@@ -340,6 +363,7 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     let region = scope_region_param(app, COMMAND, p)?;
     changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Waveform, changed)?;
+    scope_selectable(app, COMMAND, p, crate::state::Scope::Waveform, show)?;
     app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.waveform = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);

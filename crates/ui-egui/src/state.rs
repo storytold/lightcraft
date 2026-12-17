@@ -134,11 +134,32 @@ pub struct ScopeRegion {
     pub photo: Option<lightcraft_catalog::PhotoId>,
     pub area: Option<lightcraft_engine::scope::ScopeArea>,
     pub selecting: bool,
+    /// A key of the photo's frame (crop, rotation, flips, orientation) the area is measured in; 0 until seen.
+    pub frame: u64,
 }
 
 impl ScopeRegion {
     pub fn for_photo(self, photo: Option<lightcraft_catalog::PhotoId>) -> Self {
         if self.photo == photo { self } else { Self::default() }
+    }
+
+    /// A key of what shapes the frame of the photo with these settings (never 0).
+    pub fn frame_key(settings: &lightcraft_develop::DevelopSettings) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let shape = serde_json::to_string(&(&settings.geometry, &settings.crop, &settings.orientation)).unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        shape.hash(&mut hasher);
+        hasher.finish() | 1
+    }
+
+    /// The area is fractions of the cropped, rotated frame: when that frame (`key`) changes it covers other
+    /// pixels, so it is cleared (the controls stay as they are).
+    pub fn in_frame(mut self, key: u64) -> Self {
+        if self.frame != 0 && self.frame != key {
+            self.area = None;
+        }
+        self.frame = key;
+        self
     }
 }
 

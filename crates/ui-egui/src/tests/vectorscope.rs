@@ -299,3 +299,57 @@ fn the_settings_change_the_scope_and_nothing_else() {
         "the menu is open: {text:?}"
     );
 }
+
+/// An armed picker keeps the photo's drags while Select Area is open: no area is drawn under it.
+#[test]
+fn an_armed_tool_keeps_the_photo_while_select_area_is_open() {
+    let mut h = edit_panel();
+    let ask = |h: &mut Headless, method, params| {
+        let reply = h.request(method, params, T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(SETTLE);
+    };
+    ask(&mut h, "engine.execute", json!({"command":"view.vectorscope","params":{"show":true,"selectArea":true}}));
+    ask(&mut h, "engine.execute", json!({"command":"tool.wbPicker"}));
+    assert_eq!(h.app.ui.tool, "wbPicker");
+    let photo = h.app.image_rect.unwrap();
+    let from = photo.center() + photo.size() * 0.25;
+    let to = photo.center() - photo.size() * 0.25;
+    ask(&mut h, "ui.drag", json!({"x":from.x,"y":from.y,"toX":to.x,"toY":to.y}));
+    assert!(h.app.ui.scope_region.area.is_none(), "the drag was the tool's, not an area");
+}
+
+/// A rotate changes what the area's fractions cover, so the area is dropped rather than left on other pixels.
+#[test]
+fn rotating_the_photo_clears_the_selected_area() {
+    let mut h = edit_panel();
+    let ask = |h: &mut Headless, method, params| {
+        let reply = h.request(method, params, T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(SETTLE);
+    };
+    ask(&mut h, "engine.execute", json!({"command":"view.vectorscope","params":{"show":true,"area":[0.0,0.0,0.25,0.5]}}));
+    h.step();
+    assert!(h.app.ui.scope_region.area.is_some(), "an unrelated frame keeps it");
+    ask(&mut h, "engine.execute", json!({"command":"photo.rotateRight","params":{}}));
+    h.step();
+    assert!(h.app.ui.scope_region.area.is_none());
+    ask(&mut h, "engine.execute", json!({"command":"view.vectorscope","params":{"area":[0.0,0.0,0.25,0.5]}}));
+    h.step();
+    assert!(h.app.ui.scope_region.area.is_some(), "an area given after the rotate is of the new frame");
+}
+
+/// `selectArea: true` where the controls would close at once is refused, not reported as open.
+#[test]
+fn select_area_is_refused_outside_the_edit_panel() {
+    let mut h = edit_panel();
+    let r = h.request("ui.set", json!({"right": "crop"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for command in ["view.vectorscope", "view.waveform"] {
+        let r = h.request("engine.execute", json!({"command":command,"params":{"show":true,"selectArea":true}}), T);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    assert!(!h.app.ui.scope_region.selecting);
+    assert!(h.app.ui.scopes.is_empty(), "a refused command changes nothing");
+}

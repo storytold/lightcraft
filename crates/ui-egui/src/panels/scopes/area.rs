@@ -120,7 +120,8 @@ pub(super) fn controls(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, comman
 /// to the full fitted photo so zooming or panning never changes what is measured.
 pub(crate) fn select(app: &mut LightcraftApp, ui: &Ui, response: &Response, image: Rect, canvas: Rect) -> bool {
     let region = app.ui.scope_region.for_photo(app.session.active());
-    if !region.selecting || !can_draw(app) || !image.is_positive() || ui.input(|i| i.key_down(egui::Key::Backslash)) {
+    // an armed tool (a picker, targeted adjustment, lens blur) keeps the photo's clicks and drags
+    if !region.selecting || !can_draw(app) || !app.ui.tool.is_empty() || !image.is_positive() || ui.input(|i| i.key_down(egui::Key::Backslash)) {
         return false;
     }
     let Some(front) = app.ui.scopes.front() else { return false };

@@ -90,6 +90,10 @@ impl LightcraftApp {
             ctx.request_repaint();
         }
         self.ui.scope_region = self.ui.scope_region.for_photo(self.session.active());
+        // a rotate, flip, crop or straighten changes what the area's fractions cover: drop it
+        if let Some(settings) = self.session.active().and_then(|id| self.session.develop_of(id)) {
+            self.ui.scope_region = self.ui.scope_region.in_frame(crate::state::ScopeRegion::frame_key(&settings));
+        }
         if self.ui.right != crate::state::RightPanel::Edit || self.ui.fullscreen || self.ui.scopes.is_empty() {
             self.ui.scope_region.selecting = false;
         }
