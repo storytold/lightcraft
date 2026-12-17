@@ -1264,6 +1264,18 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
 /// Most bytes of a sidecar read whole (the opened file must be a regular file).
 const SIDECAR_READ_MAX: u64 = 256 << 20;
 
+/// The text of an XMP sidecar next to a photo being imported: `None` for one that is unreadable, not text, not a
+/// regular file or over [`SIDECAR_READ_MAX`], so the photo imports without it (#6000).
+pub(crate) fn read_import_sidecar(path: &std::path::Path) -> Option<String> {
+    match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(e) => {
+            log::warn!("import: sidecar {}: {e}", path.display());
+            None
+        }
+    }
+}
+
 const JPEG_XMP_HEADER_SPAN: u64 = 16 * 1024 * 1024;
 const JPEG_XMP_HEADER_STEPS: usize = 4096;
 
@@ -1499,6 +1511,8 @@ impl StemRivals {
 pub(crate) struct ImportStems {
     /// The arriving files that own the stem sidecar of their stem, by path as it arrives.
     owners: HashSet<String>,
+    /// For moves, each arriving owner and the library file whose stem sidecar it would take.
+    pub(crate) displaces: HashMap<String, String>,
 }
 
 impl ImportStems {
@@ -1537,7 +1551,7 @@ impl ImportStems {
                 }
             }
         }
-        Self::owners(best)
+        Self::owners(best, cat)
     }
 
     /// [`ImportStems::for_import`] for one batch of an import that prepares its files a few at a
@@ -1551,7 +1565,7 @@ impl ImportStems {
             let others = rivals.0.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
             e.0 = others.map(|(rank, _)| rank).min().cloned();
         }
-        Self::owners(best)
+        Self::owners(best, None)
     }
 
     /// Per stem the best arriving file with its path (the library's best left for the caller), and
@@ -1571,16 +1585,26 @@ impl ImportStems {
     }
 
     /// The arriving files that beat the library's best at their stem.
-    fn owners(best: StemBest<'_>) -> ImportStems {
+    fn owners(best: StemBest<'_>, cat: Option<&lightcraft_catalog::Catalog>) -> ImportStems {
+        let mut displaces = HashMap::new();
         let owners = best
             .into_values()
             .filter_map(|(in_library, arriving)| {
                 let (rank, path) = arriving?;
                 let wins = in_library.as_ref().is_none_or(|b| (rank.0, rank.1.as_str()) < (b.0, b.1.as_str()));
+                // A move ranks actual catalog entries. Keep the winning rival's original spelling
+                // for the recovery message, since the rank folds both case and path separators.
+                if wins
+                    && let Some((_, _, id)) = in_library
+                    && let Some(photo) = cat.and_then(|cat| cat.photo(PhotoId(id)))
+                    && let Some(owner) = file_path(photo)
+                {
+                    displaces.insert(path.to_string(), owner.to_string());
+                }
                 wins.then(|| path.to_string())
             })
             .collect();
-        ImportStems { owners }
+        ImportStems { owners, displaces }
     }
 
     /// Whether the arriving file at `original` owns the stem sidecar of its stem.
@@ -1865,6 +1889,21 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// #6000: an import reads a sidecar through the same cap as every other sidecar read: a huge one is skipped, a
+    /// small one is read.
+    #[test]
+    fn an_import_sidecar_over_the_cap_is_skipped() {
+        let dir = crate::tests_xmp::temp_dir("import-sidecar-cap");
+        let small = dir.join("small.xmp");
+        std::fs::write(&small, "<x/>").unwrap();
+        assert_eq!(super::read_import_sidecar(&small).as_deref(), Some("<x/>"));
+        // sparse: no disk is used for the length
+        let huge = dir.join("huge.xmp");
+        std::fs::File::create(&huge).unwrap().set_len(super::SIDECAR_READ_MAX + 1).unwrap();
+        assert_eq!(super::read_import_sidecar(&huge), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A JPEG whose path is now a FIFO with no writer is an error, not a wait for one (#5535). Read on a thread, so
     /// that a regression fails here instead of hanging the run.
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -70,6 +70,22 @@ fn a_profile_without_a_tone_curve_keeps_the_photos_contrast() {
     assert!((tone.apply(0.18) - 0.45).abs() < 0.01, "{}", tone.apply(0.18));
 }
 
+/// A file reached through several of the given paths (its folder, an enclosing folder, itself, another
+/// spelling of itself) is one profile: one row in `imported` (#5728).
+#[test]
+fn a_file_given_more_than_once_is_listed_once() {
+    let dir = temp_dir("twice");
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("Swap.dcp");
+    std::fs::write(&file, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let paths = [dir.clone(), sub.clone(), file.clone(), sub.join("..").join("sub").join("Swap.dcp")];
+    let mut s = Session::new().with_fs();
+    let r = s.execute("profile.import", &json!({"paths": paths.map(|p| p.to_string_lossy().to_string())})).unwrap();
+    assert_eq!(r["imported"].as_array().unwrap().len(), 1, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Process V18 (`lightcraft_pipeline::default_tone`): a profile without a tone curve marks the source for the fitted
 /// default curve, at the camera's exposure offset; a profile with a curve, or no profile, does not. Up to V17 the base
 /// tone stays the file's own.

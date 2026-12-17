@@ -44,6 +44,14 @@ is remembered with that database's content hash, and isn't read again when a lib
 changes or the way LightCraft finds lenses does (issue #3767). Those raws are also read again when the database
 changes, when **Enable Lens Corrections** is ticked on one, or when its file changed or was replaced (Reload from
 Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
+
+When a library opens, LightCraft also checks automatic profiles that have only a warp or only shading if the
+database has calibration data for both. It keeps the existing correction unless the file yields both. An offline
+original is tried again when available. If a full read cannot complete the profile, LightCraft remembers that
+result until the database or lookup rules change. This check leaves file corrections and hand-picked profiles alone.
+Strong shading that these library-wide checks find is not saved while the library's format upgrade is deferred; it is
+tried again after the upgrade.
+
 `library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
 downloaded folder) and `lens.databaseStatus` do the same for agents.
 
@@ -96,11 +104,15 @@ calibration still requires the independent geometry gates described in
 | Lateral CA (TCA) | `linear`, `poly3` | focal length |
 | Vignetting | `pa` | focal length, aperture (in stops), focus distance (nearest calibrated, by 1/d; infinity when unknown) |
 
-Fisheye and other non-rectilinear lenses get no distortion correction. The profile is converted by least squares
-into the DNG `WarpRectilinear` / `FixVignetteRadial` polynomials, so it goes through the same path as embedded
-corrections: **Enable Profile Corrections** and its Distortion / Vignetting amounts, the CPU and GPU geometry
-stage (one resample), orientation handling and DNG export. A conversion whose radial error exceeds 0.001 of the
-half diagonal, or that would fold the image, is not applied.
+Fisheye and other non-rectilinear lenses get no distortion correction. For rectilinear lenses, LightCraft fits the
+distortion and lateral CA as a DNG `WarpRectilinear` polynomial. A fit that misses the error limit gets a second
+fit weighted toward its largest displacements. The accepted warp must stay within 0.001 of the half diagonal and
+preserve radial order.
+
+Vignetting normally uses a DNG `FixVignetteRadial` gain polynomial. When that fit misses the 1% tolerance, the CPU
+and GPU can evaluate the calibrated attenuation directly, with the same 20× gain ceiling. This keeps distortion
+and shading available at 24 mm on the Canon RF 24–240mm F4–6.3 IS USM. Both forms use **Enable Profile
+Corrections**, its amount controls, the geometry stage, orientation handling and rendered DNG export.
 
 A raw whose look is fitted to its own camera JPEG (Sony, Nikon, Pentax, Olympus and others without a colour
 matrix, and a DNG whose tone is fitted to its preview, [camera-preview-colour.md](camera-preview-colour.md)) has that fit made on the sensor with only the

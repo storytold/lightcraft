@@ -649,6 +649,12 @@ impl BuildPlan {
         self.edge
     }
 
+    /// Whether any of `sorted` (ids in ascending order) is a photo the plan has gone over already (its jobs are
+    /// planned, or it was skipped as not marked), in one pass over those photos however many ids are asked about.
+    pub(crate) fn reached_any(&self, sorted: &[lightcraft_catalog::PhotoId]) -> bool {
+        self.ids.iter().take(self.next).any(|p| sorted.binary_search(p).is_ok())
+    }
+
     /// Plan up to `slice` more photos (and no more than a few ms of work). `true`: all are planned.
     pub(crate) fn advance(&mut self, s: &mut Session, slice: usize) -> bool {
         let start = web_time::Instant::now();
