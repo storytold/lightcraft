@@ -665,4 +665,11 @@ mod tests {
         let params = app.import.take().map(|t| t.params).unwrap();
         assert_eq!(params["recipe"], json!([{"id": "color.vibrance", "value": -20.0}, {"id": "light.exposure", "value": 0.5}]), "{params}");
     }
+
+    #[test]
+    fn files_that_share_a_stem_are_one_group_in_first_seen_order() {
+        let files = ["/p/IMG_1.TIF", "/p/IMG_2.JPG", "/p/img_1.NEF", "/q/IMG_1.NEF"].map(String::from).to_vec();
+        let groups: Vec<Vec<String>> = task::stem_groups(files).into();
+        assert_eq!(groups, vec![vec!["/p/IMG_1.TIF".to_string(), "/p/img_1.NEF".into()], vec!["/p/IMG_2.JPG".into()], vec!["/q/IMG_1.NEF".into()]]);
+    }
 }

@@ -3,10 +3,29 @@ use super::{ImportDialog, ImportUprightMode, ImportWarning, ImportWarningCode, L
 
 /// Most files prepared in one frame in the browser build, the size of [`lightcraft_engine::import::batch_size`] there.
 /// The build has no worker, so [`lightcraft_engine::import::ImportJob::prepare_files`] runs on the UI thread, and a
-/// file may end with a thumbnail decode for Auto white balance. A frame prepares files one at a time until
-/// [`FRAME_BUDGET`] is spent or this many are done, and the files of one frame join the catalog together.
+/// file may end with a thumbnail decode for Auto white balance. A frame prepares files one at a time (files that share
+/// a stem together, [`stem_groups`]) until [`FRAME_BUDGET`] is spent or this many are done, and the files of one frame
+/// join the catalog together.
 #[cfg(target_arch = "wasm32")]
 const BATCH: usize = 8;
+
+/// `files` in groups that share a stem (the path without its extension, case-insensitive), in the order each group first
+/// appears. A group is prepared in one call, so a TIFF listed before its raw does not take the raw's stem sidecar: a
+/// later call can't take it back ([`lightcraft_engine::import::ImportJob::prepare_files`]).
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn stem_groups(files: Vec<String>) -> std::collections::VecDeque<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for f in files {
+        let key = std::path::Path::new(&f).with_extension("").to_string_lossy().to_lowercase();
+        let g = *at.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(f);
+    }
+    groups.into()
+}
 
 /// Time a frame may spend preparing files in the browser: under a 16.7 ms frame at 60 Hz, leaving room for drawing.
 /// A frame overruns it by at most one file's decode; files that decode nothing take 8 per frame.
@@ -91,7 +110,7 @@ enum Runner {
     #[cfg(not(target_arch = "wasm32"))]
     Thread(std::sync::mpsc::Receiver<lightcraft_engine::import::Prepared>),
     #[cfg(target_arch = "wasm32")]
-    Inline { job: Box<lightcraft_engine::import::ImportJob>, queue: Vec<String>, files: Option<std::collections::VecDeque<String>> },
+    Inline { job: Box<lightcraft_engine::import::ImportJob>, queue: Vec<String>, files: Option<std::collections::VecDeque<Vec<String>>> },
 }
 
 struct ImportRun {
@@ -196,7 +215,7 @@ impl ImportRun {
                     return None;
                 }
                 if files.is_none() {
-                    *files = Some(job.expand(queue).into());
+                    *files = Some(stem_groups(job.expand(queue)));
                     return Some(Vec::new());
                 }
                 let Some(files) = files.as_mut() else { return None };
@@ -208,9 +227,10 @@ impl ImportRun {
                 let mut out = lightcraft_engine::import::Prepared::default();
                 let mut n = 0;
                 while n < BATCH && (n == 0 || start.elapsed() < FRAME_BUDGET) {
-                    let Some(f) = files.pop_front() else { break };
-                    out.absorb(job.prepare_files(vec![f], &self.cancel));
-                    n += 1;
+                    let Some(group) = files.pop_front() else { break };
+                    n += group.len();
+                    // (files that share a stem go in one call, so a raw keeps its stem sidecar from a TIFF listed before it)
+                    out.absorb(job.prepare_files(group, &self.cancel));
                 }
                 Some(vec![out])
             }
