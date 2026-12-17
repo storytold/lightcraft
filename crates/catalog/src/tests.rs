@@ -38,6 +38,20 @@ fn capture_histogram_skips_bad_dates_and_keeps_leap_days_in_the_cameras_month() 
 }
 
 #[test]
+fn capture_histogram_distinguishes_the_first_iso_year_from_an_unknown_date() {
+    let mut c = Catalog::new();
+    let leap = photo(&mut c, "leap.jpg", "0000-02-29T23:59:59-05:00");
+    let unknown = photo(&mut c, "unknown.jpg", "0000-00-00T00:00:00");
+    for by in [GroupBy::Year, GroupBy::Month, GroupBy::Day] {
+        let group = c.date_group(leap, SortKey::CaptureDate, by);
+        assert!(!group.is_empty());
+        let histogram = c.date_histogram(&[unknown, leap], by);
+        assert_eq!(histogram.counts.get(&group), Some(&1));
+        assert_eq!(histogram.undated, 1);
+    }
+}
+
+#[test]
 fn capture_histogram_counts_every_time_shape_the_catalog_stores_and_refuses_signed_years() {
     let mut c = Catalog::new();
     let stored = [

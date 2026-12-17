@@ -172,9 +172,6 @@ fn capture_day(value: &str) -> Option<&str> {
     }
     iso_seconds(value)?;
     let day = value.get(..10)?;
-    if day.starts_with("0000") {
-        return None;
-    }
     // a real calendar day: `iso_seconds` lets 2023-02-29 roll over into March
     chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
     Some(day)
