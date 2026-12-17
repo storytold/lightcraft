@@ -847,7 +847,7 @@ struct SmartJob {
 }
 
 /// Shared with catalog edits for the lifetime of a discard. A worker holds this
-/// lock only while deciding which path to remove. SMART_WRITE serializes disk changes.
+/// lock through each unlink so Undo and a library switch cannot overtake the decision.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) struct DiscardRetention {
@@ -1033,7 +1033,7 @@ fn smart_run(
                 if guard.counts.contains_key(path) {
                     continue;
                 }
-                drop(guard);
+                // Keep the retention guard through the unlink, including on cancellation.
                 match std::fs::remove_file(path) {
                     Ok(()) => n.removed += 1,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
