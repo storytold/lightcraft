@@ -108,6 +108,7 @@
 //! | 31 | sensor promotion history for Smart Preview interpretation | `Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked` |
 //! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
 //! | 33 | local effects on masks: Grain, section eyes, Point Color | `LocalAdjustments.grain`, `Mask.disabled_sections`, `Mask.point_colors` (develop settings) |
+//! | 34 | the photo's as-shot white (#4432) | `Photo.as_shot_physical` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -200,7 +201,7 @@ const COUNTRY_CODE_FORMAT_VERSION: u32 = 32;
 const MASK_EFFECTS_FORMAT_VERSION: u32 = 33;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
