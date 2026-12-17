@@ -308,7 +308,9 @@ fn into_new_library(app: &mut LightcraftApp, path: &str, req: &Request) -> Resul
     let name = req.name.clone().unwrap_or_else(|| default_name(Path::new(path), Some(&location)));
     if req.file_types.is_some() {
         // a filter that matches no original would fail the import after the library exists: count the
-        // catalog's types on a worker first, and make the library only when something matches
+        // catalog's types on a worker first, and make the library only when something matches. A name
+        // or folder `app.newLibrary` would refuse is refused now, while the window is still open.
+        crate::panels::settings::check_new_library(app, &location, &name)?;
         return crate::lightroom_import::check_types_then_new_library(app, path, req, &location, &name);
     }
     create_and_import(app, path, req, &location, &name)

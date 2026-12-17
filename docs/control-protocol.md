@@ -312,7 +312,8 @@ Case and a leading dot are optional. The job skips excluded originals before any
 reports the number of skipped image records (including copies) as `excludedImages`, and fails if
 no original matches. Omit `fileTypes` (or send `null`) to import every supported type. A request that gives `fileTypes` together
 with several catalogs (`paths`) is refused with an error asking for one catalog at a time; the filter is never
-dropped silently. A `fileTypes` filter with `into: "new"` is checked against the catalog first, on a worker (an activity
+dropped silently. A `fileTypes` filter with `into: "new"` first has its library name and folder checked (a name or
+folder `app.newLibrary` refuses is an error at once), then is checked against the catalog, on a worker (an activity
 row you can cancel): the command returns `{running, kind: "inspect", path, checking: "fileTypes"}` at once, and
 the new library is made, opened and imported into only when an original matches. A filter that matches
 no original, or a catalog that cannot be read, creates nothing and ends with an error in the task's result.

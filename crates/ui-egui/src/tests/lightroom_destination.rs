@@ -240,6 +240,30 @@ fn a_deferred_type_check_error_returns_the_destination_and_filter_for_correction
     assert!(!f.root.join("Edited name").exists());
 }
 
+/// What `app.newLibrary` refuses doesn't wait for the type check: the window stays open with the
+/// error, and a control client gets the error instead of a running count.
+#[test]
+fn a_filtered_import_refuses_a_bad_name_or_folder_before_the_type_check() {
+    let f = Fixture::new("types-bad-destination");
+    std::fs::create_dir_all(f.root.join("Taken")).unwrap();
+    std::fs::write(f.root.join("Taken").join("notes.txt"), b"mine").unwrap();
+    let mut h = f.app(false);
+    for bad in ["Taken", "../x"] {
+        h.app.run("file.importLightroom", json!({"path": f.lrcat(), "fileTypes": ["arw"]})).unwrap();
+        h.step();
+        h.step();
+        let Some(Dialog::LightroomDestination { name, .. }) = &mut h.app.ui.dialog else { panic!("expected destination") };
+        *name = bad.into();
+        let chosen = destination(&h);
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+        assert!(h.app.lightroom.is_none(), "{bad}: no count was started");
+        assert_eq!(destination(&h), chosen, "{bad}: the window stays to be corrected");
+        h.app.ui.dialog = None;
+    }
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+}
+
 /// A new library for a filtered import waits for the catalog's type counts, read on a worker: the
 /// command returns at once, and a catalog that cannot be counted makes no library.
 #[test]
