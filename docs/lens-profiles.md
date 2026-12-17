@@ -35,13 +35,15 @@ When the database arrives (or changes), every library raw without a profile whos
 background and gets its profile; a photo still as imported gets the correction switched on, as import would, and an
 edited one keeps its settings. When a download replaced the database's files, the raws whose profile came from the
 old database are read again too (they get the new profile, or lose one it no longer gives), and so are raws whose
-file named no lens at import. Ticking **Enable Lens Corrections** on a photo without a profile looks it up again
+file named no lens at import. A raw from a camera with a built-in lens that names no lens is read like one whose lens
+the database knows, and so is one that names only its lens's specification when the profile of that built-in lens fits
+it (issue #3855). Ticking **Enable Lens Corrections** on a photo without a profile looks it up again
 too. A raw whose file was read against a database and gave no profile (a lens the database knows by name may still
 have no profile for that file: a Nikon DSLR names only its lens's range, which needs a profile named exactly by it)
 is remembered with that database's content hash, and isn't read again when a library opens until the database
-changes (issue #3767). Those raws are also read again when the database changes, when **Enable Lens Corrections** is
-ticked on one, or when its file changed or was replaced (Reload from Disk, relinking, Find Missing Photos, Locate
-Folder, Convert to DNG).
+changes or the way LightCraft finds lenses does (issue #3767). Those raws are also read again when the database
+changes, when **Enable Lens Corrections** is ticked on one, or when its file changed or was replaced (Reload from
+Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
 `library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
 downloaded folder) and `lens.databaseStatus` do the same for agents.
 
@@ -76,13 +78,17 @@ nor a name with a maker in it ("Samyang 85mm f/1.4" for "85mm f/1.4") is taken; 
 files names its profile that way, e.g. a lensfun entry with an extra `<model>24-70mm f/2.8</model>` for the one
 24-70 f/2.8 the photographer owns. lensfun's own database has no such names, so it doesn't correct these files.
 
-A fixed-lens camera that records neither a lens model nor a lens specification can use its camera database
-entry's mount instead. [Lensfun reserves lowercase initial mount names for fixed-lens cameras](https://lensfun.github.io/manual/latest/el_mount.html).
-The existing camera lookup is retained; exactly one lens profile with its case-sensitive mount is accepted. Missing,
-uppercase interchangeable, mismatching or ambiguous mounts retain the no-profile fallback. Named lenses and
-specification aliases keep their existing lookup rules; an unmatched name/specification does not trigger this
-fallback. This identifies an available correction, not evidence that the camera JPEG uses it: calibration still
-requires the independent geometry gates described in [Camera preview colour](camera-preview-colour.md).
+A fixed-lens camera's file may name no lens (a Canon PowerShot G7 X CR2, a Sony RX100 II ARW). Its lens can't be
+changed, and lensfun files the lens's profile under the camera's own mount (`canonG7X`), so such a file gets its
+camera's built-in lens. [Lensfun reserves lowercase initial mount names for fixed-lens cameras](https://lensfun.github.io/manual/latest/el_mount.html);
+a body's mount starts with a capital (`Canon EF`), and any lens of the mount could have been on it, so its file gets
+none. Without a lens specification, or with one that has an unknown value (an aperture of 0, which EXIF writes when it
+doesn't know), exactly one profile with the camera's case-sensitive mount is accepted. With one,
+the specification's focal range picks among the mount's profiles (the lens alone, the lens with a converter); a profile
+named by focal length (`18-46mm f/3.5-6.4`) must name the same specification. Missing, uppercase, mismatching or
+ambiguous mounts get no profile. This identifies an available correction, not evidence that the camera JPEG uses it:
+calibration still requires the independent geometry gates described in
+[Camera preview colour](camera-preview-colour.md).
 
 | Correction | Models | Interpolated over |
 |---|---|---|
@@ -110,8 +116,9 @@ the image centre (lensfun's `<center>` offsets are not read). Missing or invalid
 only finite values from 0.05 through 20 are accepted. A calibration inherits the lens's crop factor only when its
 `cropfactor` attribute is omitted; an explicit invalid override remains unknown. Profiles with an unknown
 calibration crop factor are not applied. An explicit crop factor of 1 still means full frame.
-On exact lookup-score ties, both named and built-in fixed-lens matching prefer a known calibration crop; a higher
-match score still wins even when its crop is unknown.
+On exact lookup-score ties, matching by the file's lens name prefers a known calibration crop; a higher match score
+still wins even when its crop is unknown. Without a lens name, the built-in lens lookup takes no profile on a tie, even
+when only one of the tied profiles has a known crop.
 
 ## Choosing a profile by hand
 
