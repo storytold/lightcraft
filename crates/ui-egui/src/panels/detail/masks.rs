@@ -63,9 +63,8 @@ fn moved_box(shown: lightcraft_geom::Rect, dx: f64, dy: f64) -> lightcraft_geom:
 fn box_arrow(shown: lightcraft_geom::Rect, delta: (f64, f64), resize: bool) -> Option<lightcraft_geom::Rect> {
     let (dx, dy) = delta;
     let changed = if resize {
-        let scale = crate::canvas_keys::STEP / crate::canvas_keys::BIG_STEP;
-        let x1 = (shown.x1 + dx * scale).min(1.0);
-        let y1 = (shown.y1 + dy * scale).min(1.0);
+        let x1 = (shown.x1 + dx).min(1.0);
+        let y1 = (shown.y1 + dy).min(1.0);
         let too_small = |size: f64| size + 4.0 * f64::EPSILON < crate::canvas_keys::STEP;
         if (x1 < shown.x1 && too_small(x1 - shown.x0)) || (y1 < shown.y1 && too_small(y1 - shown.y0)) {
             return None;
@@ -75,6 +74,33 @@ fn box_arrow(shown: lightcraft_geom::Rect, delta: (f64, f64), resize: bool) -> O
         moved_box(shown, dx, dy)
     };
     (changed != shown).then_some(changed)
+}
+
+/// A face uses Shift to resize instead of moving faster. Apply the presses
+/// in order, even when Shift changes before the frame is drawn.
+fn face_arrows(ui: &egui::Ui, shown: lightcraft_geom::Rect) -> Option<lightcraft_geom::Rect> {
+    use crate::canvas_keys::STEP;
+    let mut next = shown;
+    ui.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { return true };
+            if !modifiers.is_none() && *modifiers != egui::Modifiers::SHIFT {
+                return true;
+            }
+            let delta = match key {
+                egui::Key::ArrowLeft => (-STEP, 0.0),
+                egui::Key::ArrowRight => (STEP, 0.0),
+                egui::Key::ArrowUp => (0.0, -STEP),
+                egui::Key::ArrowDown => (0.0, STEP),
+                _ => return true,
+            };
+            if let Some(changed) = box_arrow(next, delta, modifiers.shift) {
+                next = changed;
+            }
+            false
+        })
+    });
+    (next != shown).then_some(next)
 }
 
 /// Keep unedited edges bit for bit. Undoing a rotation can turn x into 1 - (1 - x),
@@ -260,22 +286,23 @@ fn face_keys(
         width = ((norm.x1 - norm.x0) * 100.0).round(),
         height = ((norm.y1 - norm.y0) * 100.0).round()
     );
-    let keys = canvas_keys::handle(ui, &key, &name, value, visible.center());
+    canvas_keys::show(ui, &key, &name, value, visible.center());
     if !ui.memory(|m| m.has_focus(id)) {
         return FaceKeys::default();
     }
+    let activate = ui.input_mut(canvas_keys::activate);
+    let changed = face_arrows(ui, norm);
     let edit = if canvas_keys::box_delete(ui, id) {
         canvas_keys::focus_box_overlay(ui.ctx(), face_overlay_id(regions.photo.id.0));
         Some(RegionEdit::Remove(index))
     } else {
-        keys.delta.and_then(|delta| {
+        changed.and_then(|new| {
             ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             let original = regions.photo.meta.regions.get(index)?.rect;
-            let new = box_arrow(norm, delta, ui.input(|i| i.modifiers.shift))?;
             Some(RegionEdit::Resize(index, stored_box(regions.orient, original, norm, new)))
         })
     };
-    FaceKeys { focused: true, activate: keys.activated, edit }
+    FaceKeys { focused: true, activate, edit }
 }
 
 /// Where a box's × goes: in its top-right corner, clear of the handles, when the box has room for it there, else

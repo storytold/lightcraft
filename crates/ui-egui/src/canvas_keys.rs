@@ -150,9 +150,13 @@ pub fn read_keys(ui: &Ui, key: &str) -> HandleKeys {
         if dx != 0.0 || dy != 0.0 {
             out.delta = Some((dx, dy));
         }
-        out.activated = i.consume_key(egui::Modifiers::NONE, Key::Enter) || i.consume_key(egui::Modifiers::NONE, Key::Space);
+        out.activated = activate(i);
     });
     out
+}
+
+pub fn activate(i: &mut egui::InputState) -> bool {
+    i.consume_key(egui::Modifiers::NONE, Key::Enter) || i.consume_key(egui::Modifiers::NONE, Key::Space)
 }
 
 #[cfg(test)]

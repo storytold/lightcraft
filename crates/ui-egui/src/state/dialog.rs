@@ -35,20 +35,25 @@ pub(crate) struct RegionTarget {
     photo: u64,
     pub index: usize,
     region: lightcraft_meta::Region,
-    ambiguous_count: Option<usize>,
+    later_copies: usize,
 }
 
 impl RegionTarget {
     pub fn capture(photo: &lightcraft_catalog::Photo, index: usize) -> Option<Self> {
         let all = &photo.meta.regions;
         let region = all.get(index)?;
-        let ambiguous_count = all[index + 1..].contains(region).then_some(all.len());
-        Some(Self { photo: photo.id.0, index, region: region.clone(), ambiguous_count })
+        let later_copies = all[index + 1..].iter().filter(|r| *r == region).count();
+        Some(Self { photo: photo.id.0, index, region: region.clone(), later_copies })
     }
 
     pub fn matches(&self, photo: &lightcraft_catalog::Photo, index: usize) -> bool {
         let all = &photo.meta.regions;
-        self.photo == photo.id.0 && self.index == index && all.get(index) == Some(&self.region) && self.ambiguous_count.is_none_or(|n| n == all.len())
+        // Removal can move an identical successor into this slot. Undo can
+        // also put a predecessor back and shift the original to the right.
+        self.photo == photo.id.0
+            && self.index == index
+            && all.get(index) == Some(&self.region)
+            && all[index + 1..].iter().filter(|r| *r == &self.region).count() == self.later_copies
     }
 }
 

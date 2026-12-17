@@ -317,6 +317,50 @@ fn a_shift_change_after_delete_does_not_send_the_press_to_the_photo() {
 }
 
 #[test]
+fn face_arrows_use_shift_at_the_press_even_after_a_release_in_the_same_frame() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 1);
+    let rect = |h: &Headless| h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+    let before = rect(&h);
+    let press = |modifiers| egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers };
+    h.events.extend([
+        egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+        press(egui::Modifiers::SHIFT),
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ]);
+    h.step();
+    let resized = rect(&h);
+    assert!(resized.width() > before.width() && resized.x0 == before.x0);
+    h.events.extend([press(egui::Modifiers::NONE), egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)]);
+    h.step();
+    let moved = rect(&h);
+    assert!(moved.x0 > resized.x0 && (moved.width() - resized.width()).abs() < 1e-12);
+}
+
+#[test]
+fn a_repeated_face_delete_does_not_swallow_undo_in_the_same_frame() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    h.app.ui.settings.confirm_delete = false;
+    focus_faces(&mut h, 1);
+    let original = h.app.session.catalog.photo(id).unwrap().meta.regions.clone();
+    let press = |key, modifiers, repeat| egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers };
+    h.events.push(press(egui::Key::Delete, egui::Modifiers::NONE, false));
+    h.step();
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.regions.is_empty());
+    h.events.extend([
+        press(egui::Key::Delete, egui::Modifiers::NONE, true),
+        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+        press(egui::Key::Z, egui::Modifiers::COMMAND, false),
+    ]);
+    h.step();
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert!(!photo.deleted && h.app.ui.dialog.is_none());
+    assert_eq!(photo.meta.regions, original);
+}
+
+#[test]
 fn a_focused_box_outside_the_zoomed_view_never_deletes_the_photo() {
     let mut h = detail("panel.edit");
     let id = h.app.session.active().unwrap();
@@ -357,6 +401,32 @@ fn a_pointer_drag_does_not_move_a_replacement_face() {
     put_faces(&mut h, 2);
     exec(&mut h, "view.faceBoxes", json!({"show":true}));
     let other = h.app.session.catalog.photo(id).unwrap().meta.regions[1].clone();
+    drag_first_face(&mut h, |app| {
+        app.run("photo.removeRegion", json!({"id":id,"index":0})).unwrap();
+    });
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, [other]);
+}
+
+#[test]
+fn a_pointer_drag_cannot_move_an_identical_face_restored_by_undo() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 2);
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions[0].rect.x1 = meta.regions[0].rect.x0 + 0.003;
+    meta.regions[1] = meta.regions[0].clone();
+    let original = meta.regions.clone();
+    h.app.session.commit("duplicate imported boxes", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    exec(&mut h, "photo.removeRegion", json!({"id":id,"index":0}));
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    drag_first_face(&mut h, |app| {
+        app.run("edit.undo", json!({})).unwrap();
+    });
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, original);
+}
+
+fn drag_first_face(h: &mut Headless, during_drag: impl FnOnce(&mut LightcraftApp)) {
+    let id = h.app.session.active().unwrap();
     let start = h.app.widgets.iter().find(|(k, _)| *k == format!("canvasHandle:face:{}:0", id.0)).unwrap().1.center();
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.events.push(egui::Event::PointerMoved(start));
@@ -368,14 +438,13 @@ fn a_pointer_drag_does_not_move_a_replacement_face() {
         h.events.push(egui::Event::PointerMoved(start + egui::vec2(dx, 0.0)));
         h.step();
     }
-    h.app.run("photo.removeRegion", json!({"id":id,"index":0})).unwrap();
+    during_drag(&mut h.app);
     let end = start + egui::vec2(50.0, 0.0);
     h.events.push(egui::Event::PointerMoved(end));
     h.step();
     h.events.push(button(end, false));
     h.step();
     h.step();
-    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, [other]);
 }
 
 #[test]
