@@ -1548,14 +1548,20 @@ impl Mask {
     }
 
     /// The first component a change to the visible selection may extend: the ones before the last
-    /// inversion between components sit under it, so growing one of them shrinks what is shown
-    /// selected. (A whole-mask [`Mask::invert`] is shown on the Invert button and stays last.)
+    /// inversion sit under it, so growing one of them shrinks what is shown selected. A pending
+    /// whole-mask [`Mask::invert`] over existing components is such an inversion too, after them all:
+    /// none can be extended, and [`Mask::append_component`] turns it into a boundary between
+    /// components when the next shape is added.
     pub fn visible_group_start(&self) -> usize {
+        if self.invert && !self.components.is_empty() {
+            return self.components.len();
+        }
         self.inverted_prefixes.range(..=self.components.len()).next_back().copied().unwrap_or(0)
     }
 
     /// The Brush component new paint goes into: the last one at or after
-    /// [`Mask::visible_group_start`]. `None` when painting must append a new brush instead.
+    /// [`Mask::visible_group_start`]. `None` when painting must append a new brush instead (also
+    /// right after a whole-mask invert, whose brushes are all under it).
     pub fn visible_brush_mut(&mut self) -> Option<&mut Vec<BrushStroke>> {
         let start = self.visible_group_start();
         self.components.iter_mut().skip(start).rev().find_map(|c| match &mut c.shape {

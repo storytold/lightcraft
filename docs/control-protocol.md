@@ -258,9 +258,12 @@ After `mask.invert` or `mask.duplicate` with `{"invert": true}`, Add, Subtract a
 visible selection. The inversion stays with the components that existed at the time. For example, an Add brush
 on an inverted gradient selects the painted area together with the inverted gradient. Inverting again
 complements that combined selection. `mask.brushStroke` paints into the last brush after the latest such
-inversion, or adds a new Add brush when there is none. A stroke takes that brush's operation and inversion: a
-painting stroke into an uninverted Add brush grows the visible selection and into an uninverted Subtract brush takes
-from it; an erase stroke, or a brush that is itself inverted, reverses that effect. The Masking panel's
+inversion, or adds a new Add brush when there is none. Right after `mask.invert` every existing brush is under the
+inversion, so the next stroke starts a new Add brush past it, and later strokes go into that brush. A stroke takes
+that brush's operation and inversion: a painting stroke into an uninverted Add brush grows the visible selection,
+and into an uninverted Subtract brush that is not the mask's first component takes from it (the first component's
+coverage is used as is, whatever its operation, so a stroke there grows the selection); an erase stroke, or a brush
+that is itself inverted, reverses that effect. The Masking panel's
 component list shows "Inverted above" where an inversion sits between components.
 
 ### When the library can't be saved
