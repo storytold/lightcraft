@@ -173,21 +173,23 @@ pub fn survey_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> {
 
 /// Restore the shortlist in selection order, without bringing back a photo that
 /// was removed from the album, deleted, or filtered out during the preview.
-pub(crate) fn finish_preview(app: &mut LightcraftApp) {
-    let mut preview = std::mem::take(&mut app.ui.preview_selection);
+pub(crate) fn finish_preview(app: &mut LightcraftApp) -> Result<(), String> {
+    // Saving an interaction can fail after a command's in-memory changes.
+    // Finish it separately, before the one-photo selection can be replaced.
+    if app.ui.previewing_selection() && app.session.interaction.is_some() {
+        app.run("develop.endInteraction", json!({}))?;
+    }
+    let preview = &app.ui.preview_selection;
+    if !preview.order.is_empty() && preview.library == app.session.library_generation() {
+        let visible: std::collections::HashSet<_> = app.session.visible().iter().copied().filter(|id| preview.members.contains(id)).collect();
+        if !visible.is_empty() {
+            let order: Vec<_> = preview.order.iter().filter(|id| visible.contains(id)).copied().collect();
+            let active = app.session.active().filter(|id| visible.contains(id));
+            app.run("library.select", json!({"ids":order, "active":active}))?;
+        }
+    }
     app.ui.end_preview();
-    if preview.order.is_empty() || preview.library != app.session.library_generation() {
-        return;
-    }
-    let visible: std::collections::HashSet<_> = app.session.visible().iter().copied().filter(|id| preview.members.contains(id)).collect();
-    preview.order.retain(|id| visible.contains(id));
-    if preview.order.is_empty() {
-        return;
-    }
-    let active = app.session.active().filter(|id| visible.contains(id));
-    if let Err(e) = app.run("library.select", json!({"ids":preview.order, "active":active})) {
-        app.toast_error(&app.tasks.repaint.clone().unwrap_or_default(), e);
-    }
+    Ok(())
 }
 
 /// A deletion or a rating that takes the photo out of the view can activate

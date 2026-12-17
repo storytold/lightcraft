@@ -1125,6 +1125,11 @@ impl UiState {
     }
 
     pub(crate) fn end_preview(&mut self) {
+        // The confirmation applies to the single frame that was shown.
+        // Restoring the selection must not extend it to the whole shortlist.
+        if !self.preview_selection.order.is_empty() && matches!(self.dialog, Some(Dialog::ConfirmDelete { .. })) {
+            self.dialog = None;
+        }
         self.fullscreen = false;
         self.preview_selection = Default::default();
     }

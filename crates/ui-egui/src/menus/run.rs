@@ -878,9 +878,10 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.fullScreenPreview" => {
             if app.ui.fullscreen {
-                // Through `slideshow::end`: it also releases the held slide textures. Clearing the
-                // two fields directly left every rendered slide in the renderer.
-                crate::panels::slideshow::end(app);
+                // This also releases the held slide textures.
+                if let Err(e) = crate::panels::slideshow::try_end(app) {
+                    return Some(Err(e));
+                }
             } else {
                 app.end_drag();
                 if let Err(e) = app.ui.begin_preview(&mut app.session) {

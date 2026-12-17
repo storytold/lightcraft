@@ -359,7 +359,7 @@ fn set_preview(app: &mut LightcraftApp, next: &mut crate::UiState) -> Result<(),
     match (app.ui.fullscreen, next.fullscreen) {
         (false, true) => next.begin_preview(&mut app.session)?,
         (true, true) => next.preview_selection = std::mem::take(&mut app.ui.preview_selection),
-        (true, false) => crate::panels::slideshow::end(app),
+        (true, false) => crate::panels::slideshow::try_end(app)?,
         (false, false) => {}
     }
     Ok(())

@@ -652,6 +652,52 @@ fn preview_preserves_the_other_trashed_photos_on_permanent_delete() {
 }
 
 #[test]
+fn closing_preview_does_not_extend_a_one_photo_delete_prompt_to_the_shortlist() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-pending-delete", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    let chosen = [ids[0], ids[2]];
+    h.app.run("library.select", json!({"ids":chosen})).unwrap();
+    h.app.ui.settings.confirm_delete = true;
+    view(&mut h, json!({"fullscreen":true}));
+    press(&mut h, "Delete", &[]);
+    assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 }));
+    view(&mut h, json!({"fullscreen":false}));
+    assert_eq!(h.app.session.selected(), chosen);
+    assert!(h.app.ui.dialog.is_none(), "the confirmation was only for the displayed frame");
+    assert!(chosen.into_iter().all(|id| !h.app.session.catalog.photo(id).unwrap().deleted));
+}
+
+#[test]
+fn closing_preview_can_retry_after_the_last_develop_edit_fails_to_save() {
+    let store = super::unsaved::Flaky::default();
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    let mut h = detail(LightcraftApp::new(session, Services { png: None, ..Default::default() }));
+    let ids = h.app.session.visible_cloned();
+    let chosen = [ids[0], ids[2]];
+    h.app.run("library.select", json!({"ids":chosen})).unwrap();
+    view(&mut h, json!({"fullscreen":true}));
+    h.app.run("develop.beginInteraction", json!({"label":"Contrast"})).unwrap();
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = h.request("ui.set", json!({"fullscreen":false}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(h.app.ui.previewing_selection());
+    assert_eq!(h.app.session.selected(), vec![chosen[0]]);
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    view(&mut h, json!({"fullscreen":false}));
+    assert_eq!(h.app.session.selection.ids, chosen);
+    assert!(!h.app.ui.fullscreen);
+}
+
+#[test]
 fn preview_rotation_targets_only_the_shown_frame_and_restores_the_shortlist() {
     let library = SyntheticLibrary::with_photos("keymap-preview-rotate", 4);
     let mut h = detail(library.app());

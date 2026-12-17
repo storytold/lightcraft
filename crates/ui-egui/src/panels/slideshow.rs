@@ -84,7 +84,7 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
     // A successful start takes over from preview. Restore its selection
     // before playback decides whether the first slide needs a new one.
     if app.ui.previewing_selection() {
-        super::compare::finish_preview(app);
+        super::compare::finish_preview(app)?;
     }
     let first = play.current_photo().or_else(|| play.upcoming(1).first().and_then(|i| i.photo()));
     if let Some(first) = first.filter(|f| app.session.active() != Some(*f)) {
@@ -102,9 +102,16 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
 
 /// End the slideshow (back to the view it started from, on the last photo shown).
 pub fn end(app: &mut LightcraftApp) {
+    if let Err(e) = try_end(app) {
+        app.toast_error(&app.tasks.repaint.clone().unwrap_or_default(), e);
+    }
+}
+
+pub(crate) fn try_end(app: &mut LightcraftApp) -> Result<(), String> {
+    super::compare::finish_preview(app)?;
     app.ui.slideshow = None;
-    super::compare::finish_preview(app);
     app.renderer.release_slides(&[]);
+    Ok(())
 }
 
 /// The slideshow's own commands (the playback controls and their keys).
