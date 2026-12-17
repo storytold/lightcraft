@@ -785,3 +785,53 @@ fn rename_person_covers_more_than_the_person_query_and_rejects_bad_input() {
     assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].name.as_deref(), Some("Bea"));
     assert_eq!(s.catalog.photo(local).unwrap().meta.regions[0].name.as_deref(), Some("Ada"));
 }
+
+/// Issue #5680: Convert to DNG records the DNG's size on the photo and its virtual copies, but the pixels are the raw's:
+/// their faces and the record that they were searched stay through the conversion, Undo and Redo, also when no content
+/// hash is on record (a raw a Lightroom catalog listed while it was offline).
+#[test]
+fn converting_to_dng_keeps_the_faces() {
+    for hashed in [true, false] {
+        let d = temp(if hashed { "todng-hashed" } else { "todng-hashless" });
+        let raw = d.join("shot.dng");
+        std::fs::write(&raw, super::xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        // catalogued as a NEF, so Convert to DNG takes it
+        let source = lightcraft_catalog::Source::File { path: raw.to_string_lossy().into() };
+        s.catalog.apply(Op::Relink { id, file_name: "shot.dng".into(), source, format: Some("NEF".into()), kind: None }).unwrap();
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        let rect = Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 };
+        for p in [id, copy] {
+            if !hashed {
+                let ph = s.catalog.photo(p).unwrap().clone();
+                let content_hash = None;
+                let (preview_only, preview_checked) = (ph.preview_only.clone(), ph.preview_checked.clone());
+                let (width, height, file_size) = (ph.width, ph.height, ph.file_size);
+                s.catalog.apply(Op::SetContent { id: p, width, height, file_size, content_hash, preview_only, preview_checked }).unwrap();
+            }
+            s.faces.index.insert(p.0, &rect, vec![1.0; 64]);
+            s.faces.scanned.insert(p.0);
+        }
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let raw_size = s.catalog.photo(id).unwrap().file_size;
+        let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+        assert_eq!(r["converted"].as_array().map(Vec::len), Some(1), "{r}");
+        assert_ne!(s.catalog.photo(id).unwrap().file_size, raw_size, "the DNG's size is recorded: a content update was made");
+        let kept = |s: &Session, after: &str| {
+            for p in [id, copy] {
+                let kept = s.faces.index.get(p.0, &rect).is_some() && s.faces.scanned.contains(p.0);
+                assert!(kept, "hashed {hashed}, after {after}: photo {} keeps its faces and isn't searched again", p.0);
+            }
+        };
+        kept(&s, "the conversion");
+        for (step, back_on_raw) in [("edit.undo", true), ("edit.redo", false)] {
+            s.execute(step, &json!({})).unwrap();
+            assert_eq!(s.catalog.photo(id).unwrap().file_size == raw_size, back_on_raw, "{step} took effect");
+            kept(&s, step);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
