@@ -619,9 +619,9 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
+    /// v20: `Photo.imported_hot_pixels_on`; v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 19;
+    const NEWEST_FIELDS: u32 = 20;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -669,6 +669,25 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+#[test]
+fn format_19_library_upgrades_and_keeps_the_import_hot_pixels_record() {
+    let (mut catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(19, &catalog, ""));
+    let (journal, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(19));
+    assert!(!reopened.photo(id).unwrap().imported_hot_pixels_on, "older photos have no record");
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    drop(journal);
+
+    catalog.photo_mut(id).unwrap().imported_hot_pixels_on = true;
+    let snapshot = catalog.to_snapshot();
+    assert!(snapshot.contains("imported_hot_pixels_on"));
+    let restored = Catalog::from_snapshot(&snapshot).unwrap();
+    assert!(restored.photo(id).unwrap().imported_hot_pixels_on);
 }
 
 #[test]
