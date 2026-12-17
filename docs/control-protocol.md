@@ -187,7 +187,8 @@ as 8-bit sRGB pixels without file metadata. Set `longEdge`, `shortEdge`, `width`
 `fit` can be `dimensions` (either orientation) or `widthHeight` (each edge bound separately).
 Omitted or null sizes default to a 2048-pixel long edge. Use `longEdge: 0` for full size.
 `dontEnlarge` defaults to true and applies to the default size too. The command also accepts
-`sharpen`, `sharpenAmount` and `watermark`. File-only rights overrides are rejected.
+`sharpen`, `sharpenAmount` and `watermark`. A `rights` object may override only the creator
+and copyright that a text watermark shows; other rights fields are rejected.
 The image must fit within 8 megapixels and 8192 pixels per side. The reply contains
 `status: "pending"`, `id`, `width` and `height`. Read `ui.inspect` → `clipboardPhoto` for
 `sent` (handed to the desktop host), `cancelled` or `failed` with `error`. The headless

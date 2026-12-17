@@ -20,12 +20,14 @@ pub(crate) fn is_copying(app: &LightcraftApp) -> bool {
     app.tasks.is_running(LABEL)
 }
 
-/// The dialog and the command accept the same pixel options. Rights are file
-/// metadata, which the clipboard never receives, so they are not accepted.
+/// The dialog and the command accept the same pixel options. `rights` is accepted
+/// only for the creator and copyright a text watermark shows; the export validator
+/// rejects any other rights field, as the clipboard never receives file metadata.
 pub(crate) fn clipboard_option(key: &str) -> bool {
     matches!(
         key,
-        "resize"
+        "rights"
+            | "resize"
             | "longEdge"
             | "shortEdge"
             | "width"
@@ -162,6 +164,14 @@ mod tests {
             assert_eq!(options(&json!({(field):null})).unwrap().resize, usual, "{field}");
         }
         assert!(options(&json!({"resize":null,"longEdge":0})).unwrap().resize.is_none());
+    }
+
+    #[test]
+    fn clipboard_photo_keeps_the_watermark_rights_override_but_refuses_file_only_rights() {
+        let wm = json!({"text": "{creator}", "photoTags": true});
+        let kept = options(&json!({"watermark": wm, "rights": {"creator": "Studio"}})).unwrap();
+        assert_eq!(kept.rights.as_ref().and_then(|r| r.creator.as_deref()), Some("Studio"));
+        assert!(options(&json!({"watermark": wm, "rights": {"usageTerms": "Editorial"}})).is_err());
     }
 
     #[test]
