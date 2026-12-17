@@ -346,7 +346,9 @@ before applying a suggestion. The crop has been checked only for that photo.
 
 The top-level `faces` count refers to face regions already recorded on
 the photo, including results of `faces.detect`. Suggestions use the preview and leave edits
-and face regions intact. An empty list includes a `reason`, for example when the requested
+and face regions intact. Automatic color-fringe correction can vary with the export
+size. Suggestions reserve room for the correction at smaller sizes as well, so some
+edge-to-edge crops may be unavailable. An empty list includes a `reason`, for example when the requested
 aspect ratio would remove too much of the picture.
 
 On desktop, **Crop Suggestions** in the Crop panel shows the outlines. Click one or focus it

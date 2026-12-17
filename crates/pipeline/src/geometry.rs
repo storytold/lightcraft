@@ -188,8 +188,10 @@ impl Frame {
     /// Constrain a trial crop when the final pixels are not available to
     /// measure lateral CA. The outermost possible red and blue samples
     /// protect both edges, since the scale is applied about the image centre.
-    pub fn constrain_for_unmeasured_ca(&mut self, with_persp: bool) {
-        self.add_lateral_ca([crate::optics::lateral_ca_bound(self.src_w, self.src_h); 2]);
+    /// `smallest_edge` is the long edge of the smallest source level that
+    /// can supply the estimate. The crop stays in native coordinates.
+    pub fn constrain_for_unmeasured_ca(&mut self, with_persp: bool, smallest_edge: usize) {
+        self.add_lateral_ca([crate::optics::lateral_ca_bound(self.src_w, self.src_h, smallest_edge); 2]);
         self.constrain_to_image(with_persp);
     }
 

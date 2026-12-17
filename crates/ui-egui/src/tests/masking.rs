@@ -3752,6 +3752,37 @@ fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
 }
 
 #[test]
+fn crop_suggestions_refresh_when_denoising_finishes_without_replacing_the_photo() {
+    let mut h = detail("panel.crop");
+    let id = h.app.session.active().unwrap();
+    let mut settings = develop(&h);
+    assert!(lightcraft_develop::controls::set(&mut settings, "enhance.denoise", 60.0));
+    h.app
+        .session
+        .commit("Denoise", lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(settings), label: "Denoise".into(), edited: None })
+        .unwrap();
+    let first = "button:cropSuggestion1";
+    let visible = |h: &Headless| h.app.widgets.iter().any(|(key, _)| key == first);
+    assert!(h.step_until(SETTLE, |h| visible(h)));
+    let owner = h.app.session.catalog.photo(id).unwrap().clone();
+    let before = develop(&h);
+    h.app
+        .session
+        .media
+        .denoise
+        .set(id, lightcraft_engine::media::DenoiseSpec { product: "finished".into(), key: "new correction".into(), make: None });
+    h.step();
+    assert!(h.step_until(SETTLE, |h| visible(h)));
+    assert!(std::sync::Arc::ptr_eq(&owner, h.app.session.catalog.photo(id).unwrap()));
+    assert_eq!(develop(&h), before);
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(develop(&h).crop.geometry.rect.area() < before.crop.geometry.rect.area(), "the refreshed choice can be applied");
+    h.settle(SETTLE);
+}
+
+#[test]
 fn crop_suggestions_do_not_commit_to_an_auto_sync_selection() {
     let mut h = detail("panel.crop");
     let id = h.app.session.active().unwrap();

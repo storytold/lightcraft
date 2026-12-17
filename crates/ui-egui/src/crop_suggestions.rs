@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak, atomic::AtomicBool};
 
 use egui::{Align2, Rect, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2};
 use lightcraft_catalog::{Photo, PhotoId};
-use lightcraft_engine::crop_suggest::{Choice, DEFAULT_MAX_TRIM, Job};
+use lightcraft_engine::crop_suggest::{self, Choice, DEFAULT_MAX_TRIM, Job};
 
 use crate::LightcraftApp;
 use crate::i18n::{tr, tr_format};
@@ -20,6 +20,7 @@ enum Display {
 
 pub(crate) struct State {
     owner: Weak<Photo>,
+    inputs: crop_suggest::Target,
     aspect: Option<f64>,
     result: Result<Display, String>,
 }
@@ -41,7 +42,7 @@ fn apply(app: &mut LightcraftApp, choice: Choice) -> Result<(), String> {
     app.run("crop.applySuggestion", params).map(|_| ())
 }
 
-fn start(app: &mut LightcraftApp, photo: &Arc<Photo>, aspect: Option<f64>) -> Result<(), String> {
+fn start(app: &mut LightcraftApp, photo: &Arc<Photo>, aspect: Option<f64>, inputs: crop_suggest::Target) -> Result<(), String> {
     let owner = Arc::downgrade(photo);
     let job = Job::prepare(&mut app.session, photo.id, aspect, DEFAULT_MAX_TRIM)?;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -61,7 +62,12 @@ fn start(app: &mut LightcraftApp, photo: &Arc<Photo>, aspect: Option<f64>) -> Re
             Ok(result)
         },
         move |app, ctx, result| {
-            if app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| owner.ptr_eq(&Arc::downgrade(p))) {
+            if app
+                .session
+                .active()
+                .and_then(|id| app.session.catalog.photo(id))
+                .is_some_and(|p| owner.ptr_eq(&Arc::downgrade(p)) && inputs == crop_suggest::target(&app.session, p))
+            {
                 let result = result.map(|r| {
                     if let Some(reason) = r.reason {
                         return Display::NoFit(reason);
@@ -69,7 +75,7 @@ fn start(app: &mut LightcraftApp, photo: &Arc<Photo>, aspect: Option<f64>) -> Re
                     let pixels = crate::render::color_image(&r.preview);
                     Display::Choices(ctx.load_texture("crop-suggestions", pixels, egui::TextureOptions::LINEAR), r.choices)
                 });
-                app.caches.crop_suggestions = Some(State { owner, aspect, result });
+                app.caches.crop_suggestions = Some(State { owner, inputs, aspect, result });
             }
         },
     )
@@ -84,7 +90,11 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let owner = Arc::downgrade(&photo);
     let aspect = preview_aspect(app, &photo);
-    let cached = app.caches.crop_suggestions.as_ref().filter(|s| s.owner.ptr_eq(&owner) && s.aspect == aspect).map(|s| &s.result);
+    // Denoise and Defringe results can change the render between frames
+    // without replacing the catalog's Arc. Use the same key as apply.
+    let inputs = crop_suggest::target(&app.session, &photo);
+    let cached =
+        app.caches.crop_suggestions.as_ref().filter(|s| s.owner.ptr_eq(&owner) && s.aspect == aspect && s.inputs == inputs).map(|s| &s.result);
     let title = match cached {
         Some(Ok(Display::Choices(_, choices))) => tr_format!("Crop Suggestions ({})", choices.len()),
         _ => tr(LABEL).to_owned(),
@@ -109,6 +119,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
             if let Some(choice) = thumbnails(&mut child, row, id, texture, choices)
                 && let Err(error) = apply(app, choice)
             {
+                if inputs != crop_suggest::target(&app.session, &photo) {
+                    app.caches.crop_suggestions = None;
+                }
                 app.toast_error(ui.ctx(), error);
             }
         }
@@ -121,9 +134,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
         None => {
             announce_live(&child.label(tr("Finding crops…")));
             if !app.tasks.is_running(LABEL)
-                && let Err(error) = start(app, &photo, aspect)
+                && let Err(error) = start(app, &photo, aspect, inputs.clone())
             {
-                app.caches.crop_suggestions = Some(State { owner, aspect, result: Err(error) });
+                app.caches.crop_suggestions = Some(State { owner, inputs, aspect, result: Err(error) });
             }
         }
     }

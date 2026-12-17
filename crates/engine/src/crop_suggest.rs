@@ -45,13 +45,15 @@ pub struct Choice {
 
 /// The render key covers the source and edits. The recorded face boxes also
 /// constrain the choice, even though changing them doesn't change the pixels.
-#[derive(Clone, Debug, serde::Serialize)]
-pub(crate) struct Target {
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Target {
     photo: u64,
     edit: String,
 }
 
-pub(crate) fn target(s: &Session, photo: &Photo) -> Target {
+/// Current inputs to a suggestion, including corrections that can arrive
+/// without replacing the photo in the catalog.
+pub fn target(s: &Session, photo: &Photo) -> Target {
     let mut key = lightcraft_preview::Hasher128::new();
     key.u64(s.library_generation()).str(&s.view_keys(photo, true).0.to_string());
     key.u64(photo.width.into()).u64(photo.height.into());
@@ -66,6 +68,7 @@ pub(crate) fn target(s: &Session, photo: &Photo) -> Target {
 /// the only warp. Keep that input for the candidate checks and decode once.
 struct AutoCa {
     pixels: Option<Arc<lightcraft_raster::Rgb32f>>,
+    smallest_edge: usize,
     info: lightcraft_pipeline::SourceInfo,
 }
 
@@ -78,7 +81,7 @@ impl AutoCa {
         render.settings.denoise_amount() > 0.0 || render.settings.ai_defringe_amount() > 0.0
     }
 
-    fn prepare(render: &mut RenderJob) -> Result<Option<Self>, String> {
+    fn prepare(render: &mut RenderJob, photo: &Photo) -> Result<Option<Self>, String> {
         if !Self::enabled(render) {
             return Ok(None);
         }
@@ -86,12 +89,17 @@ impl AutoCa {
         if source.from_proxy || source.reduced {
             return Err("Crop suggestions with automatic chromatic aberration correction need the original photo".into());
         }
-        // A preview never starts export-only inference. If AI can change the
-        // edges used to measure CA, allow for the full range of the estimate.
-        let pixels = (!Self::needs_ai(render)).then(|| source.image.clone());
+        // Even a small export can measure CA independently on the thumbnail
+        // level. Only measure once if every level uses the same native pixels
+        // and no export-only AI step could change the edges.
+        let native = (photo.width as usize, photo.height as usize);
+        let loaded = (source.image.width, source.image.height);
+        let smallest_edge = SourceLevel::Thumb.max_edge().min(loaded.0.max(loaded.1));
+        let exact = loaded == native && native.0.max(native.1) <= smallest_edge && !Self::needs_ai(render);
+        let pixels = exact.then(|| source.image.clone());
         let info = source.info_or(render.info.clone());
         render.source = SourceRef::Loaded(Box::new(source));
-        Ok(Some(Self { pixels, info }))
+        Ok(Some(Self { pixels, info, smallest_edge }))
     }
 
     fn trial_frame(&self, native: &Frame, trial: &lightcraft_develop::DevelopSettings) -> Frame {
@@ -99,7 +107,7 @@ impl AutoCa {
             return lightcraft_pipeline::frame_for(pixels, &self.info, trial, true);
         }
         let mut frame = Frame::with_lens(native.src_w, native.src_h, trial, true, self.info.lens.as_ref());
-        frame.constrain_for_unmeasured_ca(trial.geometry.constrain_crop);
+        frame.constrain_for_unmeasured_ca(trial.geometry.constrain_crop, self.smallest_edge);
         frame
     }
 }
@@ -122,25 +130,17 @@ impl Job {
             return Err("Crop suggestions need an aspect ratio between 1:20 and 20:1".into());
         }
         let mut render = s.render_job(id, PREVIEW, PREVIEW, false, false).ok_or("Cannot prepare the photo preview")?;
-        // The thumbnail can be too short to measure lateral CA, or yield a
-        // different estimate. Choose a native input level independently of
-        // the small, uncropped output. No export or AI job is needed.
-        let native = (photo.width.max(1) as usize, photo.height.max(1) as usize);
-        let loaded_native =
-            matches!(&render.source, SourceRef::Loaded(src) if !src.reduced && !src.from_proxy && (src.image.width,src.image.height) == native);
-        if AutoCa::enabled(&render) && !AutoCa::needs_ai(&render) && !loaded_native {
-            render.level = SourceLevel::Full;
-            render.source = s.media.source_ref(&photo, render.level);
-            if matches!(&render.source,SourceRef::Loaded(src) if src.reduced) {
-                render.source = s.media.source_ref_uncached(&photo, render.level);
-            }
+        // An embedded reduced DNG image isn't the photo the exporter uses.
+        // Decode the original at preview size, including when AI is enabled.
+        if AutoCa::enabled(&render) && matches!(&render.source,SourceRef::Loaded(src) | SourceRef::Fit{from:src,..} if src.reduced) {
+            render.source = s.media.source_ref_uncached(&photo, render.level);
         }
         Ok(Self { render, target: target(s, &photo), photo, aspect, keep: 1.0 - max_trim })
     }
 
     pub fn run(mut self) -> Result<Suggestions, String> {
         let photo = self.photo;
-        let ca = AutoCa::prepare(&mut self.render)?;
+        let ca = AutoCa::prepare(&mut self.render, &photo)?;
         let img = self.render.run().rendered?.image;
         let d = &photo.develop;
         let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, false, photo.embedded_lens.as_deref());
@@ -423,6 +423,59 @@ mod tests {
         s.execute(apply, choice).unwrap();
         assert_ne!(s.develop_of(id).unwrap().crop, before[0].crop);
         assert_eq!(s.develop_of(other).unwrap(), before[1]);
+    }
+
+    #[test]
+    fn automatic_ca_reloads_a_reduced_thumbnail_when_ai_is_enabled() {
+        use crate::media::DecodedSource;
+        use lightcraft_raster::Rgb32f;
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let mut settings = (*s.develop_of(id).unwrap()).clone();
+        settings.optics.remove_ca = true;
+        settings.optics.ai_defringe = 60.0;
+        s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(settings), label: "Correct".into(), edited: None }).unwrap();
+        let mut small = DecodedSource::new(Arc::new(Rgb32f::from_fn(160, 120, |_, _| [0.2; 3])), None);
+        small.reduced = true;
+        s.media.insert_source(id, SourceLevel::Thumb, small);
+        let result = Job::prepare(&mut s, id, None, DEFAULT_MAX_TRIM).unwrap().run().unwrap();
+        assert!(result.preview.width > 160);
+    }
+
+    #[test]
+    fn automatic_ca_protects_faces_when_a_small_export_measures_a_stronger_correction() {
+        use lightcraft_catalog::{Op, Source};
+        use lightcraft_raster::Rgb32f;
+        // Two synthetic source levels. The native image has coincident
+        // edges, but the thumbnail has the red plane shifted outwards.
+        let pixels = |w: usize, h: usize, scale: f64| {
+            Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+                let grid = |z: f64| {
+                    let u = (x as f64 - (w as f64 - 1.0) * 0.5) * 0.095 / z;
+                    let v = (y as f64 - (h as f64 - 1.0) * 0.5) * 0.12 / z;
+                    (0.5 + 0.4 * (8.0 * u.cos() * v.cos()).tanh()) as f32
+                };
+                [grid(scale), grid(1.0), grid(1.0)]
+            }))
+        };
+        let small = pixels(512, 340, 1.008);
+        let large = pixels(1024, 680, 1.0);
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let mut p = Photo::new(id, Source::File { path: "grid.jpg".into() }, "grid.jpg", "JPEG", 1024, 680, "2026-01-01T00:00:00");
+        let face = Rect::new(0.42, 0.0, 0.58, 1.0);
+        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None });
+        Arc::make_mut(&mut p.develop).optics.remove_ca = true;
+        let mut trial = (*p.develop).clone();
+        trial.crop.geometry = crop_fit_angle(1024.0, 680.0, 0.0, Some(1.0));
+        let crop = |pixels| lightcraft_pipeline::frame_for(pixels, &Default::default(), &trial, true).crop.rect;
+        assert_eq!(crop(&large).intersect(&face), face);
+        assert_ne!(crop(&small).intersect(&face), face);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.media.insert(id, SourceLevel::Thumb, small);
+        s.media.insert(id, SourceLevel::Full, large);
+        let result = Job::prepare(&mut s, id, Some(1.0), DEFAULT_MAX_TRIM).unwrap().run().unwrap();
+        assert!(result.choices.is_empty(), "a full-height face would be cut on export");
     }
 
     #[test]

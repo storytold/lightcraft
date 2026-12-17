@@ -456,11 +456,14 @@ const CA_MAX_SHIFT: i32 = 3; // pixels
 
 /// The fitted scale is a weighted mean of displacement / radius. The
 /// displacement search and edge selection bound it even after outlier removal.
-pub(crate) fn lateral_ca_bound(w: usize, h: usize) -> f64 {
+pub(crate) fn lateral_ca_bound(w: usize, h: usize, smallest_edge: usize) -> f64 {
     if w < CA_MIN_EDGE || h < CA_MIN_EDGE {
         return 0.0;
     }
-    f64::from(CA_MAX_SHIFT) / (CA_MIN_RADIUS * (w as f64).hypot(h as f64) / 2.0)
+    // The displacement is measured in pixels at the selected source level.
+    // Its diagonal is at least its long edge, even after aspect rounding.
+    let diagonal = if smallest_edge < w.max(h) { smallest_edge.max(CA_MIN_EDGE) as f64 } else { (w as f64).hypot(h as f64) };
+    f64::from(CA_MAX_SHIFT) / (CA_MIN_RADIUS * diagonal / 2.0)
 }
 
 fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
