@@ -41,6 +41,21 @@ pub fn focus_box(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| d.insert_temp(Id::unique("lc-box-delete"), id));
 }
 
+/// After removal, repeated Delete belongs to the overlay. It has no handle
+/// to move or activate, so leave navigation and activation to the app.
+pub fn focus_box_overlay(ctx: &egui::Context, id: Id) {
+    ctx.memory_mut(|m| m.request_focus(id));
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::unique("lc-box-overlay"), id);
+        d.insert_temp(Id::unique("lc-box-delete"), id);
+    });
+}
+
+pub fn box_overlay_focused(ctx: &egui::Context) -> bool {
+    let Some(id) = ctx.memory(|m| m.focused()) else { return false };
+    ctx.data(|d| d.get_temp::<Id>(Id::unique("lc-box-overlay"))) == Some(id)
+}
+
 /// A focused box owns Delete and Backspace. Other handles leave the photo shortcuts alone.
 pub fn box_delete(ui: &Ui, id: Id) -> bool {
     ui.data_mut(|d| d.insert_temp(Id::unique("lc-box-delete"), id));
@@ -52,7 +67,7 @@ pub fn box_delete(ui: &Ui, id: Id) -> bool {
 pub fn box_owns_delete(ctx: &egui::Context) -> bool {
     let Some(focused) = ctx.memory(|m| m.focused()) else { return false };
     ctx.data(|d| d.get_temp::<Id>(Id::unique("lc-box-delete"))) == Some(focused)
-        && ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+        && ctx.input(|i| i.modifiers.is_none() && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)))
 }
 
 /// What the keys did to a focused handle this frame.

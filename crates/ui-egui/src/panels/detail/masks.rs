@@ -65,7 +65,8 @@ fn box_arrow(shown: lightcraft_geom::Rect, delta: (f64, f64), resize: bool) -> O
         let scale = crate::canvas_keys::STEP / crate::canvas_keys::BIG_STEP;
         let x1 = (shown.x1 + dx * scale).min(1.0);
         let y1 = (shown.y1 + dy * scale).min(1.0);
-        if (x1 < shown.x1 && x1 - shown.x0 < crate::canvas_keys::STEP) || (y1 < shown.y1 && y1 - shown.y0 < crate::canvas_keys::STEP) {
+        let too_small = |size: f64| size + 4.0 * f64::EPSILON < crate::canvas_keys::STEP;
+        if (x1 < shown.x1 && too_small(x1 - shown.x0)) || (y1 < shown.y1 && too_small(y1 - shown.y0)) {
             return None;
         }
         lightcraft_geom::Rect { x1, y1, ..shown }
@@ -170,11 +171,25 @@ fn face_overlay_id(photo: u64) -> egui::Id {
     egui::Id::unique("face-overlay").with(photo)
 }
 
+// Keep the actual region, including any result of a command. A rejected
+// resize must not make the unchanged box look like a different face.
+pub(super) fn remember_face(ctx: &egui::Context, photo: &lightcraft_catalog::Photo, index: usize) {
+    let all = &photo.meta.regions;
+    if let Some(region) = all.get(index) {
+        let target = FocusedFace { index, count: all.len(), region: region.clone() };
+        ctx.data_mut(|d| d.insert_temp(face_overlay_id(photo.id.0), Some(target)));
+    }
+}
+
 /// After removing a box its index may immediately name another face. Keep
 /// focus on the overlay until the user moves it, even with no boxes left.
-fn overlay_focus(ui: &mut egui::Ui, p: &egui::Painter, photo: u64) {
+fn overlay_focus(ui: &mut egui::Ui, p: &egui::Painter, photo: u64, movable: bool) {
     let id = face_overlay_id(photo);
     if !ui.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    if !movable {
+        ui.memory_mut(|m| m.surrender_focus(id));
         return;
     }
     let rect = p.clip_rect().intersect(ui.clip_rect());
@@ -186,9 +201,13 @@ fn overlay_focus(ui: &mut egui::Ui, p: &egui::Painter, photo: u64) {
 
 /// Return from a name editor to its face. A click or Tab away already chose
 /// another destination for the focus.
-fn leave_face_name(ui: &egui::Ui, photo: u64, index: usize, movable: bool) {
-    if movable && !ui.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Tab)) {
-        crate::canvas_keys::focus_box(ui.ctx(), crate::canvas_keys::id(&face_key(photo, index)));
+fn leave_face_name(ui: &egui::Ui, editor: &crate::state::NameEdit, movable: bool, same_face: bool) {
+    if editor.return_to_box && movable && !ui.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Tab)) {
+        if same_face {
+            crate::canvas_keys::focus_box(ui.ctx(), crate::canvas_keys::id(&face_key(editor.photo, editor.index)));
+        } else {
+            crate::canvas_keys::focus_box_overlay(ui.ctx(), face_overlay_id(editor.photo));
+        }
     }
 }
 
@@ -207,6 +226,7 @@ fn face_keys(
     let id = canvas_keys::id(&key);
     let visible = rect.intersect(p.clip_rect());
     if !regions.movable {
+        ui.memory_mut(|m| m.surrender_focus(id));
         let name = crate::i18n::tr_format!("{label}, face box. Moving is unavailable with this tool.", label = label);
         ui.interact(visible, id, egui::Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, name.clone()));
         return FaceKeys::default();
@@ -224,7 +244,7 @@ fn face_keys(
         return FaceKeys::default();
     }
     let edit = if canvas_keys::box_delete(ui, id) {
-        canvas_keys::focus_box(ui.ctx(), face_overlay_id(regions.photo.id.0));
+        canvas_keys::focus_box_overlay(ui.ctx(), face_overlay_id(regions.photo.id.0));
         Some(RegionEdit::Remove(index))
     } else {
         keys.delta.and_then(|delta| {
@@ -473,15 +493,31 @@ fn register_face_keys(
         if matches!(keys.edit, Some(RegionEdit::Remove(_))) {
             return Some((index, keys));
         }
-        let mut region = r.clone();
-        if let Some(RegionEdit::Resize(_, rect)) = &keys.edit {
-            region.rect = *rect;
-        }
-        let overlay = face_overlay_id(regions.photo.id.0);
-        ui.data_mut(|d| d.insert_temp(overlay, Some(FocusedFace { index, count: all.len(), region })));
+        remember_face(ui.ctx(), regions.photo, index);
         focused = Some((index, keys));
     }
     focused
+}
+
+/// A region can disappear or be replaced while its box or editor has focus.
+/// Check the old target before drawing controls for the new set.
+fn check_face_focus(ui: &egui::Ui, regions: &RegionContext, editing: &mut Option<crate::state::NameEdit>) {
+    let RegionContext { photo, movable, .. } = *regions;
+    let all = &photo.meta.regions;
+    let overlay = face_overlay_id(photo.id.0);
+    if let Some(last) = ui.data_mut(|d| d.remove_temp::<Option<FocusedFace>>(overlay).flatten())
+        && editing.is_none()
+        && ui.memory(|m| m.has_focus(crate::canvas_keys::id(&face_key(photo.id.0, last.index))))
+        && (all.len() != last.count || all.get(last.index) != Some(&last.region))
+    {
+        crate::canvas_keys::focus_box_overlay(ui.ctx(), overlay);
+    }
+    if let Some(editor) = editing.as_ref()
+        && all.get(editor.index).is_none_or(|r| r.kind != lightcraft_meta::RegionKind::Face)
+    {
+        leave_face_name(ui, editor, movable, false);
+        *editing = None;
+    }
 }
 
 pub(super) fn region_overlay(
@@ -493,14 +529,8 @@ pub(super) fn region_overlay(
 ) -> Option<RegionEdit> {
     let RegionContext { photo, orient, hints, people, setup, movable } = *regions;
     let all = &photo.meta.regions;
-    let overlay = face_overlay_id(photo.id.0);
-    if let Some(last) = ui.data_mut(|d| d.remove_temp::<Option<FocusedFace>>(overlay).flatten())
-        && ui.memory(|m| m.has_focus(crate::canvas_keys::id(&face_key(photo.id.0, last.index))))
-        && (all.len() != last.count || all.get(last.index) != Some(&last.region))
-    {
-        crate::canvas_keys::focus_box(ui.ctx(), overlay);
-    }
-    overlay_focus(ui, p, photo.id.0);
+    check_face_focus(ui, regions, editing);
+    overlay_focus(ui, p, photo.id.0, movable);
     let clip = p.clip_rect();
     let pointer = ui.input(|i| i.pointer.hover_pos());
     // the box being dragged: (region index, its box so far)
@@ -631,16 +661,24 @@ pub(super) fn region_overlay(
             p.add(egui::Shape::convex_polygon(vec![pos2(cx - caret, base), pos2(cx + caret, base), pos2(cx, tip)], fill, Stroke::NONE));
         }
         p.galley(label.min + pad, galley, color);
-        if is_face && live.is_none() {
+        if is_face && live.is_none() && !editing_this {
             // a click on the label opens the name box, filled with the name or the guess
             let resp = Hit::new(&format!("regionLabel:{index}"), crate::i18n::tr("Click to name this face")).show_at(ui, label);
             if activate || resp.on_hover_text(crate::i18n::tr("Click to name this face")).clicked() {
                 let start = r.name.clone().or_else(|| hint.and_then(|h| h.suggestion.as_ref().map(|(n, _)| n.clone()))).unwrap_or_default();
-                *editing = Some(crate::state::NameEdit { photo: photo.id.0, index, text: start, fresh: true });
+                *editing = Some(crate::state::NameEdit {
+                    photo: photo.id.0,
+                    index,
+                    text: start,
+                    fresh: true,
+                    return_to_box: activate,
+                    original: Some((all.len(), r.clone())),
+                });
             }
         }
         if editing_this && let Some(e) = editing.as_mut() {
-            let candidates = hint.map(|h| h.candidates.as_slice()).unwrap_or(&[]);
+            let same_face = e.original.as_ref().is_some_and(|(count, original)| *count == all.len() && original == r);
+            let candidates = hint.filter(|_| same_face).map(|h| h.candidates.as_slice()).unwrap_or(&[]);
             match crate::panels::faces::name_editor(
                 ui.ctx(),
                 pos2(label.left(), label.bottom().max(rect.bottom()) + 8.0),
@@ -649,13 +687,13 @@ pub(super) fn region_overlay(
                 people,
                 setup,
             ) {
-                crate::panels::faces::Editor::Submit(name) => {
-                    leave_face_name(ui, photo.id.0, index, movable);
+                crate::panels::faces::Editor::Submit(name) if same_face => {
+                    leave_face_name(ui, e, movable, true);
                     edit = Some(RegionEdit::Name(index, name));
                 }
                 crate::panels::faces::Editor::Setup => edit = Some(RegionEdit::SetUp),
-                crate::panels::faces::Editor::Cancel => {
-                    leave_face_name(ui, photo.id.0, index, movable);
+                crate::panels::faces::Editor::Cancel | crate::panels::faces::Editor::Submit(_) => {
+                    leave_face_name(ui, e, movable, same_face);
                     *editing = None;
                 }
                 crate::panels::faces::Editor::Open => {}

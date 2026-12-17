@@ -589,10 +589,16 @@ fn face_boxes(
         Some(RegionEdit::Name(index, name)) => {
             app.ui.name_edit = None;
             let _ = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name}));
+            if let Some(current) = app.session.catalog.photo(id) {
+                masks::remember_face(ui.ctx(), current, index);
+            }
         }
         Some(RegionEdit::Resize(index, r)) => {
             if let Err(e) = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": r})) {
                 app.toast_error(ui.ctx(), e);
+            }
+            if let Some(current) = app.session.catalog.photo(id) {
+                masks::remember_face(ui.ctx(), current, index);
             }
         }
         None => {}

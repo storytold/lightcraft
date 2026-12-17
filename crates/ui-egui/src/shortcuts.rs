@@ -543,6 +543,9 @@ fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     if crate::canvas_keys::box_owns_delete(ctx) {
         return true;
     }
+    if crate::canvas_keys::box_overlay_focused(ctx) {
+        return false;
+    }
     // a row of the Map view's saved-locations list keeps the keys it acts on (F2 renames it, not the photos)
     if crate::panels::map::locations::row_has_focus(ctx) {
         return ctx.input(|input| {

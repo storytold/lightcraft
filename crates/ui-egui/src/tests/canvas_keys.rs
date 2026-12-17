@@ -231,6 +231,96 @@ fn deleting_a_face_twice_keeps_the_photo_in_its_album_and_the_other_box_intact()
 }
 
 #[test]
+fn naming_a_face_by_mouse_leaves_the_arrows_for_photo_navigation() {
+    let mut h = detail("panel.edit");
+    let vis = h.app.session.visible_cloned();
+    let id = vis[0];
+    exec(&mut h, "library.select", json!({"ids":[id.0]}));
+    put_faces(&mut h, 1);
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    h.step();
+    let center = h.app.widgets.iter().find(|(w, _)| *w == format!("canvasHandle:face:{}:0", id.0)).unwrap().1.center();
+    h.events.push(egui::Event::PointerMoved(center));
+    h.step();
+    h.step();
+    let clicked = h.request("ui.clickWidget", json!({"id":"regionLabel:0"}), T);
+    assert_eq!(clicked["ok"], true, "{clicked}");
+    h.step();
+    h.step();
+    assert!(h.app.ui.name_edit.is_some());
+    h.events.push(egui::Event::Text("River".into()));
+    h.step();
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.as_deref(), Some("River"));
+    let face = h.app.session.catalog.photo(id).unwrap().meta.regions[0].clone();
+    key(&mut h, "right", false);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0], face);
+    assert_eq!(h.app.session.active(), Some(vis[1]));
+}
+
+#[test]
+fn a_face_replaced_while_naming_does_not_inherit_the_editor_or_delete() {
+    for exit in ["escape", "enter"] {
+        let mut h = detail("panel.edit");
+        h.app.ui.settings.confirm_delete = false;
+        let id = h.app.session.active().unwrap();
+        focus_faces(&mut h, 2);
+        let other = h.app.session.catalog.photo(id).unwrap().meta.regions[1].clone();
+        key(&mut h, "enter", false);
+        h.step();
+        h.step();
+        assert!(h.app.ui.name_edit.is_some());
+        h.events.push(egui::Event::Text("River".into()));
+        h.step();
+        exec(&mut h, "photo.removeRegion", json!({"id":id,"index":0}));
+        key(&mut h, exit, false);
+        key(&mut h, "delete", false);
+        let photo = h.app.session.catalog.photo(id).unwrap();
+        assert_eq!(photo.meta.regions, [other]);
+        assert!(!photo.deleted && h.app.ui.dialog.is_none());
+    }
+}
+
+#[test]
+fn removing_a_face_leaves_the_arrows_for_the_photo_and_modified_delete_for_shortcuts() {
+    let mut h = detail("panel.edit");
+    let vis = h.app.session.visible_cloned();
+    let id = vis[0];
+    exec(&mut h, "library.select", json!({"ids":[id.0]}));
+    h.app.ui.settings.keymap.insert("photo.increaseRating".into(), "Shift+Delete".into());
+    focus_faces(&mut h, 1);
+    let before = h.app.session.catalog.photo(id).unwrap().rating;
+    key(&mut h, "delete", true);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert!(photo.rating > before);
+    assert_eq!(photo.meta.regions.len(), 1);
+    key(&mut h, "delete", false);
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.regions.is_empty());
+    key(&mut h, "right", false);
+    assert_eq!(h.app.session.active(), Some(vis[1]));
+}
+
+#[test]
+fn a_rotated_face_can_shrink_to_the_minimum_and_keep_focus() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 1);
+    exec(&mut h, "photo.setRegion", json!({"id":id,"index":0,"rect":{"x0":0.2,"x1":0.4,"y0":0.3,"y1":0.31}}));
+    exec(&mut h, "photo.rotateRight", json!({"ids":[id.0]}));
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    let handle = format!("face:{}:0", id.0);
+    focus(&mut h, &handle);
+    let rect = |h: &Headless| h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+    let original = rect(&h);
+    key(&mut h, "left", true);
+    let smaller = rect(&h);
+    assert!(smaller.height() < original.height());
+    key(&mut h, "left", true);
+    assert_eq!(rect(&h), smaller, "further shrinking stops at the limit");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(canvas_keys::id(&handle)));
+}
+
+#[test]
 fn accepting_a_face_name_returns_delete_to_that_box() {
     let mut h = detail("panel.edit");
     let id = h.app.session.active().unwrap();

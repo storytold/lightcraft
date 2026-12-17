@@ -34,6 +34,10 @@ pub struct NameEdit {
     pub photo: u64,
     pub index: usize,
     pub text: String,
+    /// Only a name opened from a keyboard-focused box returns focus to it.
+    pub(crate) return_to_box: bool,
+    /// The original slot and its contents while the text field owns focus.
+    pub(crate) original: Option<(usize, lightcraft_meta::Region)>,
     /// Just opened: the text box takes the keyboard focus once.
     pub fresh: bool,
 }
