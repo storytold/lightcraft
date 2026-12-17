@@ -126,7 +126,7 @@ impl LightcraftApp {
     /// this holds the previous layout so the UI never flashes once at the old window size and
     /// jumps a second time when the OS resize arrives.
     pub(crate) fn presenting_fullscreen(&self) -> bool {
-        if let Some((target, _, _)) = self.window_fullscreen_transition
+        if let Some((target, _, _, _)) = self.window_fullscreen_transition
             && self.ui.fullscreen == target
         {
             return !target;
@@ -134,18 +134,20 @@ impl LightcraftApp {
         self.ui.fullscreen
     }
 
-    /// Clear `window_fullscreen_transition` once the host viewport reports the target state (or
-    /// the bounded fallback deadline expires, e.g. under a tiling WM that ignores fullscreen).
+    /// Clear `window_fullscreen_transition` once the host viewport reports the target state and
+    /// (on a real desktop host) the window resize has landed, or once the bounded fallback
+    /// deadline expires (e.g. under a tiling WM that ignores fullscreen or keeps the same size).
     pub(super) fn sync_window_fullscreen_transition(&mut self, ctx: &egui::Context) {
-        let Some((target, expect_maximized, deadline)) = self.window_fullscreen_transition else {
+        let Some((target, expect_maximized, start_size, deadline)) = self.window_fullscreen_transition else {
             return;
         };
-        let (host_fs, host_max) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized));
-        let landed = host_fs == Some(target) && (!expect_maximized || host_max == Some(true));
+        let (host_fs, host_max, size) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized, i.content_rect().size()));
+        let size_ready = self.headless_host || (size - start_size).length_sq() > 1.0;
+        let landed = host_fs == Some(target) && (!expect_maximized || host_max == Some(true)) && size_ready;
         if landed || self.tick_now() >= deadline {
             self.window_fullscreen_transition = None;
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
         }
     }
 
@@ -159,7 +161,7 @@ impl LightcraftApp {
             return false;
         };
         let keep_apart = ctx.os() == egui::os::OperatingSystem::Windows;
-        let (host_fs, host_max) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized));
+        let (host_fs, host_max, start_size) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized, i.content_rect().size()));
         let mut restored_maximized = false;
         if on {
             if !self.window_is_fullscreen {
@@ -179,8 +181,8 @@ impl LightcraftApp {
         }
         self.window_is_fullscreen = on;
         if host_fs == Some(!on) {
-            self.window_fullscreen_transition = Some((on, restored_maximized, self.tick_now() + 0.25));
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            self.window_fullscreen_transition = Some((on, restored_maximized, start_size, self.tick_now() + 0.15));
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
         } else {
             self.window_fullscreen_transition = None;
         }

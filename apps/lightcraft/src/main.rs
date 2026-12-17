@@ -136,6 +136,8 @@ struct HostWindow {
     textures: Option<WindowTextures>,
     #[cfg(windows)]
     dwm_transitions_disabled: bool,
+    #[cfg(windows)]
+    dwm_transitions_hold_frames: u8,
 }
 
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
@@ -306,7 +308,13 @@ impl eframe::App for App {
         self.0.ui(ui);
         #[cfg(windows)]
         if let Some(window) = self.2.as_mut() {
-            let want = self.0.window_fullscreen_transitioning();
+            if self.0.window_fullscreen_transitioning() {
+                window.dwm_transitions_hold_frames = 3;
+            } else if window.dwm_transitions_hold_frames > 0 {
+                window.dwm_transitions_hold_frames -= 1;
+                ui.ctx().request_repaint();
+            }
+            let want = window.dwm_transitions_hold_frames > 0;
             if want != window.dwm_transitions_disabled {
                 set_windows_dwm_transitions_disabled(frame, want);
                 window.dwm_transitions_disabled = want;
@@ -870,6 +878,8 @@ fn main() -> eframe::Result {
                         textures: window_textures,
                         #[cfg(windows)]
                         dwm_transitions_disabled: false,
+                        #[cfg(windows)]
+                        dwm_transitions_hold_frames: 0,
                     }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]

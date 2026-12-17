@@ -297,4 +297,9 @@ fn windows_maximized_window_unmaximizes_for_fullscreen_and_remaximizes_on_exit()
     key_up(&mut h, Key::Escape);
     assert!(!h.app.window_fullscreen_transitioning(), "exit transition settles once host reports restored+maximized");
     assert!(!h.app.presenting_fullscreen(), "workspace presents once window is restored and maximized");
+    let first_canvas = h.app.canvas_rect;
+    let first_image = h.app.image_rect;
+    h.step();
+    assert_eq!(h.app.canvas_rect, first_canvas, "workspace canvas_rect does not jump on the frame after exiting preview");
+    assert_eq!(h.app.image_rect, first_image, "workspace image_rect does not jump on the frame after exiting preview");
 }
