@@ -28,6 +28,30 @@ impl Dialog {
     }
 }
 
+/// Regions have no stable IDs. A later removal leaves this slot intact, unless
+/// an identical region could have shifted into it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RegionTarget {
+    photo: u64,
+    pub index: usize,
+    region: lightcraft_meta::Region,
+    ambiguous_count: Option<usize>,
+}
+
+impl RegionTarget {
+    pub fn capture(photo: &lightcraft_catalog::Photo, index: usize) -> Option<Self> {
+        let all = &photo.meta.regions;
+        let region = all.get(index)?;
+        let ambiguous_count = all[index + 1..].contains(region).then_some(all.len());
+        Some(Self { photo: photo.id.0, index, region: region.clone(), ambiguous_count })
+    }
+
+    pub fn matches(&self, photo: &lightcraft_catalog::Photo, index: usize) -> bool {
+        let all = &photo.meta.regions;
+        self.photo == photo.id.0 && self.index == index && all.get(index) == Some(&self.region) && self.ambiguous_count.is_none_or(|n| n == all.len())
+    }
+}
+
 /// A face's name being typed in the loupe: which face, and what has been typed so far.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NameEdit {
@@ -37,7 +61,7 @@ pub struct NameEdit {
     /// Only a name opened from a keyboard-focused box returns focus to it.
     pub(crate) return_to_box: bool,
     /// The original slot and its contents while the text field owns focus.
-    pub(crate) original: Option<(usize, lightcraft_meta::Region)>,
+    pub(crate) original: Option<RegionTarget>,
     /// Just opened: the text box takes the keyboard focus once.
     pub fresh: bool,
 }

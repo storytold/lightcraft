@@ -301,6 +301,84 @@ fn removing_a_face_leaves_the_arrows_for_the_photo_and_modified_delete_for_short
 }
 
 #[test]
+fn a_shift_change_after_delete_does_not_send_the_press_to_the_photo() {
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        let mut h = detail("panel.edit");
+        let id = h.app.session.active().unwrap();
+        h.app.ui.settings.confirm_delete = false;
+        focus_faces(&mut h, 1);
+        let press = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.events.extend([egui::Event::ModifiersChanged(egui::Modifiers::NONE), press, egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)]);
+        h.step();
+        let photo = h.app.session.catalog.photo(id).unwrap();
+        assert!(!photo.deleted && h.app.ui.dialog.is_none(), "Delete escaped to the photo");
+        assert!(photo.meta.regions.is_empty(), "the unmodified press belongs to the box");
+    }
+}
+
+#[test]
+fn a_focused_box_outside_the_zoomed_view_never_deletes_the_photo() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    h.app.ui.settings.confirm_delete = false;
+    focus_faces(&mut h, 1);
+    h.app.run("view.navigate", json!({"zoom":{"percent":400.0}})).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    let handle = format!("canvasHandle:face:{}:0", id.0);
+    assert!(!h.app.widgets.iter().any(|(key, _)| key == &handle), "the box is off screen");
+    key(&mut h, "delete", false);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert!(!photo.deleted && h.app.ui.dialog.is_none());
+    assert_eq!(photo.meta.regions.len(), 1, "an invisible box is not a deletion target");
+}
+
+#[test]
+fn removing_a_later_box_keeps_the_unchanged_faces_name_draft() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 2);
+    key(&mut h, "enter", false);
+    h.step();
+    h.step();
+    h.events.push(egui::Event::Text("River".into()));
+    h.step();
+    exec(&mut h, "photo.removeRegion", json!({"id":id,"index":1}));
+    key(&mut h, "enter", false);
+    let face = &h.app.session.catalog.photo(id).unwrap().meta.regions[0];
+    assert_eq!(face.name.as_deref(), Some("River"));
+}
+
+#[test]
+fn a_pointer_drag_does_not_move_a_replacement_face() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 2);
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    let other = h.app.session.catalog.photo(id).unwrap().meta.regions[1].clone();
+    let start = h.app.widgets.iter().find(|(k, _)| *k == format!("canvasHandle:face:{}:0", id.0)).unwrap().1.center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(start));
+    h.step();
+    h.step();
+    h.events.push(button(start, true));
+    h.step();
+    for dx in [15.0, 30.0] {
+        h.events.push(egui::Event::PointerMoved(start + egui::vec2(dx, 0.0)));
+        h.step();
+    }
+    h.app.run("photo.removeRegion", json!({"id":id,"index":0})).unwrap();
+    let end = start + egui::vec2(50.0, 0.0);
+    h.events.push(egui::Event::PointerMoved(end));
+    h.step();
+    h.events.push(button(end, false));
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, [other]);
+}
+
+#[test]
 fn a_rotated_face_can_shrink_to_the_minimum_and_keep_focus() {
     let mut h = detail("panel.edit");
     let id = h.app.session.active().unwrap();

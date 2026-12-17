@@ -7,6 +7,7 @@ mod map;
 mod settings;
 mod view;
 
+pub(crate) use dialog::RegionTarget;
 pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
 pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{

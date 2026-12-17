@@ -56,18 +56,24 @@ pub fn box_overlay_focused(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Id>(Id::unique("lc-box-overlay"))) == Some(id)
 }
 
+// The modifiers can change again before this frame is drawn.
+fn plain_box_delete(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: Key::Delete | Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none())
+}
+
 /// A focused box owns Delete and Backspace. Other handles leave the photo shortcuts alone.
 pub fn box_delete(ui: &Ui, id: Id) -> bool {
     ui.data_mut(|d| d.insert_temp(Id::unique("lc-box-delete"), id));
     ui.input_mut(|i| {
-        i.modifiers.is_none() && (i.consume_key(egui::Modifiers::NONE, Key::Delete) || i.consume_key(egui::Modifiers::NONE, Key::Backspace))
+        let before = i.events.len();
+        i.events.retain(|e| !plain_box_delete(e));
+        i.events.len() != before
     })
 }
 
 pub fn box_owns_delete(ctx: &egui::Context) -> bool {
     let Some(focused) = ctx.memory(|m| m.focused()) else { return false };
-    ctx.data(|d| d.get_temp::<Id>(Id::unique("lc-box-delete"))) == Some(focused)
-        && ctx.input(|i| i.modifiers.is_none() && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)))
+    ctx.data(|d| d.get_temp::<Id>(Id::unique("lc-box-delete"))) == Some(focused) && ctx.input(|i| i.events.iter().any(plain_box_delete))
 }
 
 /// What the keys did to a focused handle this frame.
