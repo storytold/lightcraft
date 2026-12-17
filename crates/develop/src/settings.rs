@@ -135,12 +135,19 @@ pub enum Process {
     V18,
     /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
     V19,
+    /// V19, with Exposure on a display-referred source (a JPEG, PNG or TIFF) compressing towards white instead of
+    /// clipping: past half of white a brightening gain follows a shoulder that keeps every lighter tone lighter and
+    /// puts white on white, and what is already above white grows with the gain, so raising Exposure never darkens
+    /// a pixel (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
+    /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process here (pull requests #5557 and #5563 claim
+    /// them): a saved 20 or 21 renders as V19.
+    V22,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
-    /// render as V10).
-    pub const ALL: [Process; 16] = [
+    /// render as V10; 20 and 21 name none and render as V19).
+    pub const ALL: [Process; 17] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -157,8 +164,9 @@ impl Process {
         Process::V17,
         Process::V18,
         Process::V19,
+        Process::V22,
     ];
-    pub const LATEST: Process = Process::V19;
+    pub const LATEST: Process = Process::V22;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -178,6 +186,7 @@ impl Process {
             Process::V17 => ProcessVersion(17),
             Process::V18 => ProcessVersion(18),
             Process::V19 => ProcessVersion(19),
+            Process::V22 => ProcessVersion(22),
         }
     }
 }

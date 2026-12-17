@@ -49,6 +49,101 @@ fn click(h: &mut Headless, id: &str) {
     assert_eq!(r["ok"], true, "{id}: {r}");
 }
 
+#[test]
+fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibility() {
+    // Use a file that fits at native size, so both renders start from the same decoded pixels.
+    let library = SyntheticLibrary::with_dimensions("mask-effects-eye", 1, [384, 256]);
+    let mut h = detail_with_app(library.app(), "panel.masking");
+    h.app.renderer.keep_pixels = true;
+    h.view.ctx.enable_accesskit();
+    let cmd = "view.maskEffects";
+    assert!(h.app.run(cmd, json!({})).is_err(), "empty list has no effect to hide");
+    exec(&mut h, "develop.set", json!({"values": {"light.exposure": 1.0}}));
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    let first = h.app.session.active_mask.unwrap();
+    exec(&mut h, "mask.visible", json!({"id": first}));
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": -2}}));
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    let render = |h: &mut Headless| {
+        assert!(h.settle(SETTLE));
+        h.app.renderer.textures[&crate::render::Slot::Main].pixels.clone().unwrap()
+    };
+    let light = |image: &egui::ColorImage| image.pixels.iter().map(|p| u64::from(p.g())).sum::<u64>();
+    let edited = render(&mut h);
+    let before = develop(&h);
+    let undo = h.app.session.undo.len();
+    assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label() == Some("Show mask adjustments")));
+    click(&mut h, "icon:maskEffects");
+    assert!(light(&render(&mut h)) > light(&edited));
+    assert_eq!(develop(&h), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert!(h.app.run(cmd, json!({"show": "off"})).is_err());
+    assert!(h.app.mask_effects_hidden());
+    assert_eq!(exec(&mut h, cmd, json!({"show": true}))["show"], true);
+    let restored = render(&mut h);
+    assert_eq!(light(&restored), light(&edited));
+    assert!(restored == edited, "showing adjustments must restore every channel of every pixel");
+    assert_eq!(develop(&h), before);
+
+    exec(&mut h, "view.maskOverlayAll", json!({}));
+    exec(&mut h, cmd, json!({}));
+    assert!(matches!(crate::panels::detail::view_overlay(&h.app, &before), lightcraft_pipeline::Overlay::None));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": -1}}));
+    assert!(!h.app.mask_effects_hidden(), "a new edit must be visible");
+    assert!(h.app.ui.mask_overlay_all, "the preview keeps overlay preferences");
+}
+
+fn hidden_mask_preview() -> Headless {
+    let mut h = detail("panel.masking");
+    h.app.run("mask.add", json!({"kind":"linear"})).unwrap();
+    h.app.run("view.maskEffects", json!({"show":false})).unwrap();
+    assert!(h.app.mask_effects_hidden());
+    h
+}
+
+#[test]
+fn mask_effects_preview_ends_when_the_panel_reopens_between_frames() {
+    let mut h = hidden_mask_preview();
+    h.app.run("panel.close", json!({})).unwrap();
+    h.app.run("panel.masking", json!({})).unwrap();
+    assert_eq!(h.app.ui.right, RightPanel::Masking);
+    assert!(!h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_preview_ends_when_switching_photos_and_back_between_frames() {
+    let mut h = hidden_mask_preview();
+    let original = h.app.session.active().unwrap();
+    let other = h.app.session.visible_cloned().into_iter().find(|&id| id != original).unwrap();
+    for id in [other, original] {
+        h.app.run("library.select", json!({"ids":[id]})).unwrap();
+    }
+    assert!(!h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_preview_survives_an_unrelated_ui_change() {
+    let mut h = hidden_mask_preview();
+    let response = h.request("ui.set", json!({"histogram":false}), T);
+    assert_eq!(response["ok"], true, "{response}");
+    assert!(h.app.mask_effects_hidden());
+}
+
+#[test]
+fn mask_effects_eye_is_disabled_outside_detail() {
+    let mut h = detail("panel.masking");
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.compare", json!({})).unwrap();
+    h.app.run("mask.add", json!({"kind":"linear"})).unwrap();
+    h.settle(SETTLE);
+    assert!(!develop(&h).masks.is_empty());
+    assert!(h.app.run("view.maskEffects", json!({})).is_err());
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let (_, eye) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Show mask adjustments")).unwrap();
+    assert!(eye.is_disabled());
+}
+
 fn brush_at(h: &mut Headless, x: f64, y: f64) {
     pointer(h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "up", "x": x, "y": y}]));
 }
