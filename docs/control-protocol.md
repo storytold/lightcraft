@@ -334,8 +334,13 @@ crop's shape by default. Pass `{"aspect":[4,3],"maxTrim":0.4}` to request a widt
 ratio of 4 to 3 while keeping at least 60% of the original area. The maximum fraction removed
 defaults to 0.45 and may range from 0 to 0.8.
 
-Each entry in `suggestions` contains a normalized `rect` accepted by `crop.set` and the
-fraction `kept`. The top-level `faces` count refers to face regions already recorded on
+Each entry in `suggestions` contains a normalized `rect`, the fraction `kept` and a
+`suggestionFor` object with the photo ID and an opaque edit identifier. Pass the entire
+entry as the parameters of `crop.set`. If the active photo, its edit or its face boxes
+have changed, the command refuses the suggestion without modifying the photo. Request
+new suggestions before trying again. A bare `rect` is a manual crop without this check.
+
+The top-level `faces` count refers to face regions already recorded on
 the photo, including results of `faces.detect`. Suggestions use the preview and leave edits
 and face regions intact. An empty list includes a `reason`, for example when the requested
 aspect ratio would remove too much of the picture.

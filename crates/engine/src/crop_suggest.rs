@@ -8,7 +8,10 @@ use lightcraft_meta::RegionKind;
 use lightcraft_pipeline::geometry::Frame;
 use lightcraft_raster::Rgba8;
 
-use crate::{Session, media::RenderJob};
+use crate::{
+    Session,
+    media::{RenderJob, SourceRef},
+};
 
 const PREVIEW: usize = 320;
 /// By default a suggestion keeps at least 55% of the entire picture.
@@ -17,6 +20,7 @@ pub const DEFAULT_MAX_TRIM: f64 = 0.45;
 pub struct Job {
     render: RenderJob,
     photo: Arc<Photo>,
+    target: Target,
     aspect: f64,
     keep: f64,
 }
@@ -33,8 +37,52 @@ pub struct Suggestions {
 pub struct Choice {
     pub rect: [f64; 4],
     pub kept: f64,
+    #[serde(rename = "suggestionFor")]
+    target: Target,
     #[serde(skip)]
     pub outline: [[f32; 2]; 4],
+}
+
+/// The render key covers the source and edits. The recorded face boxes also
+/// constrain the choice, even though changing them doesn't change the pixels.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct Target {
+    photo: u64,
+    edit: String,
+}
+
+pub(crate) fn target(s: &Session, photo: &Photo) -> Target {
+    let mut key = lightcraft_preview::Hasher128::new();
+    key.u64(s.library_generation()).str(&s.view_keys(photo, true).0.to_string());
+    key.u64(photo.width.into()).u64(photo.height.into());
+    for face in photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face) {
+        let r = face.rect;
+        key.u64(r.x0.to_bits()).u64(r.y0.to_bits()).u64(r.x1.to_bits()).u64(r.y1.to_bits());
+    }
+    Target { photo: photo.id.0, edit: key.finish().to_string() }
+}
+
+/// Automatic lateral CA is estimated from decoded pixels, even if it is
+/// the only warp. Keep that input for the candidate checks and decode once.
+struct AutoCa {
+    pixels: Arc<lightcraft_raster::Rgb32f>,
+    info: lightcraft_pipeline::SourceInfo,
+}
+
+impl AutoCa {
+    fn prepare(render: &mut RenderJob) -> Result<Option<Self>, String> {
+        if !render.settings.optics.remove_ca || !render.settings.section_enabled("optics") {
+            return Ok(None);
+        }
+        let source = render.source.load_source()?;
+        let mut pixels = source.image_for(render.settings.denoise_amount());
+        if let Some(correction) = &render.ai_defringe {
+            pixels = correction.apply(&pixels)?;
+        }
+        let info = source.info_or(render.info.clone());
+        render.source = SourceRef::Loaded(Box::new(source));
+        Ok(Some(Self { pixels, info }))
+    }
 }
 
 impl Job {
@@ -55,11 +103,12 @@ impl Job {
             return Err("Crop suggestions need an aspect ratio between 1:20 and 20:1".into());
         }
         let render = s.render_job(id, PREVIEW, PREVIEW, false, false).ok_or("Cannot prepare the photo preview")?;
-        Ok(Self { render, photo, aspect, keep: 1.0 - max_trim })
+        Ok(Self { render, target: target(s, &photo), photo, aspect, keep: 1.0 - max_trim })
     }
 
-    pub fn run(self) -> Result<Suggestions, String> {
+    pub fn run(mut self) -> Result<Suggestions, String> {
         let photo = self.photo;
+        let ca = AutoCa::prepare(&mut self.render)?;
         let img = self.render.run().rendered?.image;
         let d = &photo.develop;
         let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, false, photo.embedded_lens.as_deref());
@@ -79,7 +128,7 @@ impl Job {
             Some("No detail or face regions to frame.")
         } else {
             let candidates = detail.rank(best, (w, h), self.keep, faces);
-            let mut corrected = frame.warp.is_some().then(|| (**d).clone());
+            let mut corrected = (frame.warp.is_some() || ca.is_some()).then(|| (**d).clone());
             for rect in candidates {
                 if similar(rect, current.rect) || choices.iter().any(|c: &Choice| similar(rect, as_rect(c.rect))) {
                     continue;
@@ -88,7 +137,12 @@ impl Job {
                 // during export. Only offer a rectangle the renderer can actually keep.
                 if let Some(trial) = corrected.as_mut() {
                     trial.crop.geometry.rect = rect;
-                    let actual = Frame::with_lens(frame.src_w, frame.src_h, trial, true, photo.embedded_lens.as_deref()).crop.rect;
+                    let actual = match &ca {
+                        Some(input) => lightcraft_pipeline::frame_for(&input.pixels, &input.info, trial, true),
+                        None => Frame::with_lens(frame.src_w, frame.src_h, trial, true, photo.embedded_lens.as_deref()),
+                    }
+                    .crop
+                    .rect;
                     if (actual.area() - rect.area()).abs() > 1e-8 {
                         continue;
                     }
@@ -97,7 +151,7 @@ impl Job {
                     let p = preview.apply(p);
                     [p.x as f32, p.y as f32]
                 });
-                choices.push(Choice { rect: [rect.x0, rect.y0, rect.x1, rect.y1], kept: rect.area(), outline });
+                choices.push(Choice { rect: [rect.x0, rect.y0, rect.x1, rect.y1], kept: rect.area(), target: self.target.clone(), outline });
                 if choices.len() == 3 {
                     break;
                 }
@@ -283,6 +337,70 @@ mod tests {
             assert!((px.aspect() - 1.0).abs() < 1e-8);
             assert!(rect.area() >= 0.55 - 1e-8 && rect.intersect(&Rect::UNIT) == rect);
         }
+    }
+
+    #[test]
+    fn a_suggestion_must_still_belong_to_the_active_photo_and_its_edit() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let other = s.catalog.photos().find(|p| p.id != id).unwrap().id;
+        let suggest = |s: &mut Session| {
+            let result = s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.65})).unwrap();
+            result["suggestions"].as_array().unwrap().first().expect("a choice").clone()
+        };
+        let choice = suggest(&mut s);
+        s.execute("library.select", &json!({"ids":[other.0]})).unwrap();
+        let other_edit = s.develop_of(other).unwrap();
+        let before = s.undo.len();
+        assert!(s.execute("crop.set", &choice).is_err());
+        assert_eq!(s.develop_of(other).unwrap(), other_edit);
+        assert_eq!(s.undo.len(), before);
+        s.execute("library.select", &json!({"ids":[id.0]})).unwrap();
+        s.execute("photo.rotateRight", &json!({})).unwrap();
+        let rotated = s.develop_of(id).unwrap();
+        let before = s.undo.len();
+        assert!(s.execute("crop.set", &choice).is_err());
+        assert_eq!(s.develop_of(id).unwrap(), rotated);
+        assert_eq!(s.undo.len(), before);
+        let current = suggest(&mut s);
+        s.execute("crop.set", &current).unwrap();
+        assert_ne!(s.develop_of(id).unwrap().crop.geometry.rect, rotated.crop.geometry.rect);
+    }
+
+    #[test]
+    fn automatic_ca_must_not_shrink_a_suggestion_past_a_face() {
+        use crate::media::SourceLevel;
+        use lightcraft_catalog::{Op, Source};
+        use lightcraft_raster::Rgb32f;
+
+        // Original synthetic pattern. A slightly enlarged red plane puts its
+        // edges farther from the centre than the matching green and blue ones.
+        let image = Arc::new(Rgb32f::from_fn(600, 400, |x, y| {
+            let grid = |scale: f64| {
+                let u = (x as f64 - 299.5) * 0.095 / scale;
+                let v = (y as f64 - 199.5) * 0.12 / scale;
+                (0.5 + 0.4 * (8.0 * u.cos() * v.cos()).tanh()) as f32
+            };
+            [grid(1.004), grid(1.0), grid(1.0)]
+        }));
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let mut p = Photo::new(id, Source::File { path: "grid.jpg".into() }, "grid.jpg", "JPEG", 600, 400, "2026-01-01T00:00:00");
+        let face = Rect::new(0.42, 0.0, 0.58, 1.0);
+        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None });
+        Arc::make_mut(&mut p.develop).optics.remove_ca = false;
+        let mut corrected = (*p.develop).clone();
+        corrected.optics.remove_ca = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.media.insert(id, SourceLevel::Thumb, image.clone());
+        let suggest = |s: &mut Session| Job::prepare(s, id, Some(1.0), 0.45).unwrap().run().unwrap().choices;
+        let plain = suggest(&mut s);
+        let mut trial = corrected.clone();
+        trial.crop.geometry.rect = as_rect(plain.first().expect("a full-height crop fits without correction").rect);
+        let rendered = lightcraft_pipeline::frame_for(&image, &Default::default(), &trial, true);
+        assert_ne!(rendered.crop.rect.intersect(&face), face, "automatic CA would cut into the recorded face");
+        s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(corrected), label: "Correct".into(), edited: None }).unwrap();
+        assert!(suggest(&mut s).is_empty(), "every safe square would have to be full height");
     }
 
     #[test]

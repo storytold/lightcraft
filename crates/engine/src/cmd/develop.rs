@@ -1054,7 +1054,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Suggest Crops",
             [],
             None,
-            "{aspect?: [width, height] (default: current crop), maxTrim?: fraction 0..0.8 (default: 0.45)} → {suggestions: [{rect, kept}], faces, reason?}. The active photo's recorded faces are kept. Pass a rect to crop.set.",
+            "{aspect?: [width, height] (default: current crop), maxTrim?: fraction 0..0.8 (default: 0.45)} → {suggestions: [{rect, kept, suggestionFor}], faces, reason?}. Pass a complete suggestion to crop.set to check the active photo, edit and recorded faces.",
             has_active,
             |s, p| {
                 const CMD: &str = "crop.suggest";
@@ -1081,10 +1081,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Crop",
             [],
             None,
-            "{rect?: [x0,y0,x1,y1] normalized in the straightened frame, angle?: degrees, interaction?: number}",
+            "{rect?: [x0,y0,x1,y1] normalized in the straightened frame, suggestionFor?: {photo, edit} from crop.suggest, angle?: degrees, interaction?: number}",
             has_active,
             |s, p| {
                 let id = active(s, "crop.set")?;
+                if let Some(guard) = p.get("suggestionFor")
+                    && !s.catalog.photo(id).is_some_and(|photo| *guard == json!(crate::crop_suggest::target(s, photo)))
+                {
+                    return Err(bad("crop.set", "the photo, edit or face regions changed. Request new crop suggestions"));
+                }
                 let (w, h) = crop_dims(s, id);
                 // the smallest crop a drag of the crop tool can make: below it an export comes out 1×1 (#1952)
                 let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
