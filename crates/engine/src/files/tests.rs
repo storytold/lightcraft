@@ -60,6 +60,39 @@ pub(crate) fn sensor_orf() -> Vec<u8> {
 }
 
 #[test]
+fn orf_probes_keep_the_detected_container_when_the_file_is_renamed() {
+    let rgb = vec![128; 48 * 32 * 3];
+    let jpeg = encode_jpeg(&EncodeImage::new(48, 32, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+    let mut preview = tiff_with_preview_strip(&jpeg, 0, Fixture::default());
+    preview[..4].copy_from_slice(b"IIRO");
+    for (bytes, preview_only) in [(sensor_orf(), false), (preview, true)] {
+        assert_eq!(lightcraft_raw::probe(&bytes), Some(lightcraft_raw::RawFormat::Orf));
+        for name in ["camera.orf", "renamed.dng", "renamed.jpg", "renamed.nef", "renamed"] {
+            let info = probe_bytes(name, &bytes).unwrap();
+            assert_eq!((info.kind, info.format.as_str()), (MediaKind::Raw, "ORF"), "{name}");
+            assert_eq!(info.preview_only.is_some(), preview_only, "{name}");
+            assert_eq!(info.content_hash, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
+        }
+    }
+}
+
+#[test]
+fn followup_dng_named_orf_keeps_its_detected_format() {
+    let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let info = probe_bytes("sensor.orf", &bytes).unwrap();
+    assert_eq!((info.kind, info.format.as_str()), (MediaKind::Raw, "DNG"));
+    assert_eq!(probe_bytes("sensor.nef", &bytes).unwrap().format, "NEF", "unrelated extension policy is unchanged");
+}
+
+#[test]
+fn followup_rendered_image_named_orf_keeps_its_detected_format() {
+    let image = lightcraft_raster::Rgba8 { width: 2, height: 2, data: vec![[20, 40, 60, 255]; 4] };
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&image), &EncodeMeta::default()).unwrap();
+    let info = probe_bytes("rendered.orf", &bytes).unwrap();
+    assert_eq!((info.kind, info.format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+#[test]
 fn crw_probes_name_their_camera_from_the_ciff_records() {
     // no Exif in a CRW: the camera and capture time come from the decoder's records, and the catalog's camera
     // string decides the white-balance scale (the D60 has chart-measured matrices, the 10D none)
@@ -81,6 +114,69 @@ fn crw_probes_name_their_camera_from_the_ciff_records() {
         let (t, _) = info.as_shot_wb.unwrap();
         assert_eq!(t != 6500.0, kelvin, "{name}: {t}");
     }
+}
+
+/// Issue #4078: a Sony downsized (M / S) ARW stores linear YCbCr already balanced to as shot, so it hands over unit
+/// multipliers. Its As Shot is the white it was balanced to, as for the full-size file with those multipliers, not
+/// the unit multipliers read through the camera's matrices (an ILCE-7M4 file showed 1691 K / -190).
+#[test]
+fn a_pre_balanced_raw_reads_as_shot_from_the_white_it_was_balanced_to() {
+    use lightcraft_raw::{ColorData, RawFormat};
+    let meta = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCE-7M4".into()), ..Default::default() };
+    let d65 = lightcraft_color::D65;
+    let mul = [2.2f32, 1.0, 1.6];
+    let full = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some(mul), &meta).as_shot(d65);
+    let balanced = ColorData { balanced_with: Some(mul), ..Default::default() };
+    let small = WbScaleOf::new(RawFormat::Arw, &balanced, Some([1.0; 3]), &meta);
+    assert_eq!(small.as_shot(d65), full);
+    // without the white it was balanced to, the unit multipliers read as a warmer, greener white
+    let unit = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some([1.0; 3]), &meta).as_shot(d65);
+    assert!(unit.0 < full.0 && unit.1 < full.1, "{unit:?} {full:?}");
+    // a body without measured matrices whose presets give the scale reads the balanced white through them too
+    let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
+    let presets = lightcraft_raw::kelvin_presets::KelvinPresets::new([
+        (2500.0, g(1336.0, 3672.0)),
+        (3200.0, g(1720.0, 2620.0)),
+        (4500.0, g(2256.0, 1880.0)),
+        (6000.0, g(2680.0, 1544.0)),
+        (8500.0, g(3136.0, 1300.0)),
+    ]);
+    let a99m2 = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCA-99M2".into()), ..Default::default() };
+    let with = ColorData { kelvin_presets: presets, ..Default::default() };
+    let daylight = g(2500.0, 1668.0);
+    let full_99 = WbScaleOf::new(RawFormat::Arw, &with, Some(daylight), &a99m2).as_shot(d65);
+    let balanced_99 = ColorData { balanced_with: Some(daylight), ..with.clone() };
+    assert_eq!(WbScaleOf::new(RawFormat::Arw, &balanced_99, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    assert_ne!(WbScaleOf::new(RawFormat::Arw, &with, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    // a recorded balance that is not usable (a zero, negative or non-finite gain) leaves the file's multipliers
+    for bad in [[0.0, 1.0, 1.0], [-2.2, 1.0, 1.6], [f32::NAN, 1.0, 1.6], [f32::INFINITY, 1.0, 1.6]] {
+        let broken = ColorData { balanced_with: Some(bad), ..Default::default() };
+        assert_eq!(WbScaleOf::new(RawFormat::Arw, &broken, Some(mul), &meta).as_shot(d65), full, "{bad:?}");
+    }
+}
+
+/// With an imported camera profile the scale has no white of its own and reads As Shot from the profile's matrices:
+/// a pre-balanced raw's is the white its samples were balanced to there too, not the unit multipliers'.
+#[test]
+fn a_pre_balanced_raw_under_a_camera_profile_reads_the_white_it_was_balanced_to() {
+    use lightcraft_raw::ColorData;
+    let camera = lightcraft_raw::spectral::find(Some("SONY"), "ILCE-7M4").unwrap();
+    // a colour model with matrices, standing in for an imported profile's
+    let mut color = ColorData::default();
+    assert!(camera.fill(&mut color));
+    let mul = [2.2f32, 1.0, 1.6];
+    let unit = lightcraft_raw::color::as_shot_white_of(&color, Some([1.0; 3]));
+    let balanced = ColorData { balanced_with: Some(mul), ..color.clone() };
+    let white = super::load::balanced_white(&balanced, unit);
+    assert_eq!(white, lightcraft_raw::color::as_shot_white_of(&color, Some(mul)));
+    assert_ne!(white, unit);
+    // nothing recorded, or nothing usable: the white given
+    assert_eq!(super::load::balanced_white(&color, unit), unit);
+    let broken = ColorData { balanced_with: Some([0.0, 1.0, 1.0]), ..color.clone() };
+    assert_eq!(super::load::balanced_white(&broken, unit), unit);
+    // the file's own as-shot tag comes first
+    let tagged = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), ..balanced };
+    assert_eq!(super::load::balanced_white(&tagged, unit), lightcraft_raw::color::as_shot_white_of(&tagged, None));
 }
 
 /// Which white-balance scale a raw gets (issue #730): a file with matrices of its own is absolute from them; a
@@ -1888,7 +1984,7 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     assert_eq!(p.kind, MediaKind::Raw, "still a raw file (filters, Convert to DNG…)");
     assert!(!p.develops_raw());
     // rendered like the JPEG it is: relative white balance, display tone curve, no raw defaults
-    assert_eq!(SourceInfo { native_long: None, ..crate::media::source_info(&p) }, SourceInfo::default());
+    assert_eq!(SourceInfo { native_long: None, native_size: None, ..crate::media::source_info(&p) }, SourceInfo::default());
     assert_eq!(*p.develop, lightcraft_develop::DevelopSettings::default());
     assert!(s.render_job(id, 48, 48, false, true).unwrap().run().rendered.is_ok());
     // agents see it
@@ -2320,4 +2416,20 @@ fn raw_loaders_read_the_clock_through_web_time() {
     for (file, src) in [("load.rs", include_str!("load.rs")), ("preview.rs", include_str!("preview.rs"))] {
         assert!(!src.contains("std::time::Instant"), "{file}: use web_time::Instant, std's panics on wasm32");
     }
+}
+
+/// A header read longer than memory can hold fails for that photo instead of aborting the app (#5535): the
+/// preview falls back to the whole-file read, which fails on its own.
+#[test]
+fn a_header_read_longer_than_memory_fails_without_aborting() {
+    let dir = crate::tests_xmp::temp_dir("prefix-memory");
+    let path = dir.join("short.raw");
+    std::fs::write(&path, b"abcd").unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    let path = path.to_string_lossy().to_string();
+    let err = super::fs::read_prefix_at(&mut file, &path, u64::MAX).unwrap_err();
+    assert!(err.contains("memory"), "{err}");
+    assert!(super::fs::read_prefix_at(&mut file, &path, 8).is_err(), "a file shorter than the prefix asked for is an error");
+    assert_eq!(super::fs::read_prefix_at(&mut file, &path, 2).unwrap(), b"ab");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

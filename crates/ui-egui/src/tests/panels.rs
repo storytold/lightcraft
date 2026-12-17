@@ -102,6 +102,27 @@ fn assert_inside_right_panel(h: &Headless, what: &str) {
 }
 
 #[test]
+fn mask_tools_stay_centred_across_panel_widths_with_one_accessible_heading() {
+    let mut h = demo([1400.0, 900.0], json!({"view":"detail","right":"masking"}));
+    h.view.ctx.enable_accesskit();
+    for width in [RIGHT_WIDTH.max, RIGHT_WIDTH.min, RIGHT_WIDTH.default] {
+        let reply = h.request("ui.set", json!({"rightWidth":width}), T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(SETTLE);
+        let panel = widget(&h, "panel:right_panel");
+        let grid = h.app.widgets.iter().filter(|(id, _)| id.starts_with("maskNew:")).map(|(_, r)| *r).reduce(egui::Rect::union).unwrap();
+        let left = grid.left() - panel.left();
+        let right = panel.right() - grid.right();
+        assert!(left > 0.0 && right > 0.0 && (left - right).abs() <= 2.0, "panel {panel:?}, grid {grid:?}");
+        let tree = h.view.accesskit.as_ref().unwrap();
+        let mut titles = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.label() == Some("Create New Mask"));
+        let header = titles.next().expect("the panel title is announced");
+        assert_eq!(header.role(), egui::accesskit::Role::Heading);
+        assert!(header.bounds().is_some() && titles.next().is_none());
+    }
+}
+
+#[test]
 fn masking_contents_fit_the_right_panel_at_any_width() {
     let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "masking"}));
     for (kind, op) in [("subject", None), ("linear", None), ("luminanceRange", Some("subtract")), ("radial", Some("intersect"))] {
@@ -1028,6 +1049,7 @@ fn a_header_button_stays_with_a_folded_header() {
         assert!(h.app.ui.sidebar_section_collapsed(section));
         let (count, plus) = (widget(&h, &format!("sidebarSectionCount:{section}")), widget(&h, button));
         assert!(count.right() <= plus.left(), "{section}: the count {count:?} is left of the button {plus:?}");
+        assert!((count.center().y - plus.center().y).abs() <= 0.5, "{section}: the header's row {count:?} and its button {plus:?} share a line");
     }
     // By Date has no button: its count goes where the others have theirs
     click(&mut h, "sidebarSection:byDate");

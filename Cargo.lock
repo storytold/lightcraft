@@ -5879,10 +5879,14 @@ dependencies = [
  "lightcraft-scenes",
  "lightcraft-segment",
  "lightcraft-slideshow",
+ "lightcraft-sysmem",
  "lightcraft-testkit",
  "log",
  "miniz_oxide 0.9.1",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "rayon",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5913,6 +5917,7 @@ version = "0.23.0"
 dependencies = [
  "craft-http-url",
  "log",
+ "rustix 1.1.6",
  "rustls",
  "rustls-rustcrypto",
  "sha2 0.11.3",
@@ -6183,6 +6188,7 @@ dependencies = [
  "pollster 1.0.1",
  "serde",
  "serde_json",
+ "tempfile",
  "toml",
  "web-time",
 ]
@@ -10905,6 +10911,7 @@ version = "0.23.0"
 dependencies = [
  "brotli",
  "flate2",
+ "lightcraft-sysmem",
  "serde_json",
  "sha2 0.11.3",
 ]

@@ -525,7 +525,8 @@ fn file_orientation(path: &str) -> Option<lightcraft_meta::Orientation> {
 /// [`file_orientation`] with `xmp` false leaves out an orientation only the file's XMP states: the photo is shown by
 /// its Exif (a raw's decoder) alone, so that is the frame its stored pixels are in.
 fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orientation> {
-    let mut file = std::fs::File::open(path).ok()?;
+    // not `File::open`: an original that is now a FIFO would wait for a writer (#5634)
+    let mut file = crate::read_file::open_regular(path).ok()?;
     let mut head = Vec::new();
     (&mut file).take(ORIENTATION_SPAN).read_to_end(&mut head).ok()?;
     // Import takes a raw's orientation from the decoder, not from Exif IFD0 / XMP alone. Re-read and sync must do the
@@ -595,7 +596,8 @@ fn late_orientation(file: &mut (impl Read + Seek), head: &[u8], xmp_counts: bool
                 }
                 None
             });
-            exif.or(xmp.flatten())
+            // orientation is best effort: a walk cut short by a read error keeps what it found before it
+            exif.ok().flatten().or(xmp.flatten())
         }
         b"II*\0" | b"MM\0*" => tiff_orientation(file, 0, len, xmp_counts),
         b"8BPS" => psd_orientation(file, xmp_counts),
@@ -1040,27 +1042,45 @@ fn file_path(p: &Photo) -> Option<&str> {
     }
 }
 
-/// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP.
-pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> Option<(String, PathBuf)> {
+/// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP. `Ok(None)` when
+/// the files hold none; a file that can't be opened or read, or a sidecar that isn't UTF-8 text, is an error naming
+/// it, not "no XMP".
+pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> std::result::Result<Option<(String, PathBuf)>, String> {
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(sc) = lookup.find(original) {
         // A discovered sidecar keeps precedence even when reading it fails.
-        return crate::read_file::read_regular(&sc, SIDECAR_READ_MAX).ok().and_then(|b| String::from_utf8(b).ok()).map(|s| (s, sc));
+        let bytes = crate::read_file::read_regular(&sc, SIDECAR_READ_MAX).map_err(|e| failed(&sc, e))?;
+        return match String::from_utf8(bytes) {
+            Ok(packet) => Ok(Some((packet, sc))),
+            Err(_) => Err(format!("{}: the sidecar isn't UTF-8 text", sc.display())),
+        };
     }
     if kind == MediaKind::Raw {
-        let bytes = crate::read_file::read_regular(original, crate::read_file::MAX_MEDIA_BYTES).ok()?;
-        let x = lightcraft_meta::embedded(&bytes).xmp?;
-        return Some((x, PathBuf::from(original)));
+        let bytes = crate::read_file::read_regular(original, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| failed(Path::new(original), e))?;
+        return Ok(lightcraft_meta::embedded(&bytes).xmp.map(|x| (x, PathBuf::from(original))));
     }
     if kind == MediaKind::Image {
-        let mut file = std::fs::File::open(original).ok()?;
-        let x = read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS)?;
-        return Some((x, PathBuf::from(original)));
+        let mut file = crate::read_file::open_regular(original).map_err(|e| failed(Path::new(original), e))?;
+        let xmp = read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).map_err(|e| failed(Path::new(original), e))?;
+        return Ok(xmp.map(|x| (x, PathBuf::from(original))));
     }
-    None
+    Ok(None)
 }
 
 /// Most bytes of a sidecar read whole (the opened file must be a regular file).
 const SIDECAR_READ_MAX: u64 = 256 << 20;
+
+/// The text of an XMP sidecar next to a photo being imported: `None` for one that is unreadable, not text, not a
+/// regular file or over [`SIDECAR_READ_MAX`], so the photo imports without it (#6000).
+pub(crate) fn read_import_sidecar(path: &std::path::Path) -> Option<String> {
+    match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(e) => {
+            log::warn!("import: sidecar {}: {e}", path.display());
+            None
+        }
+    }
+}
 
 const JPEG_XMP_HEADER_SPAN: u64 = 16 * 1024 * 1024;
 const JPEG_XMP_HEADER_STEPS: usize = 4096;
@@ -1069,57 +1089,78 @@ const JPEG_XMP_HEADER_STEPS: usize = 4096;
 /// The span includes SOI, segment headers and skipped payloads; each marker/fill step after SOI
 /// consumes one iteration. Only a complete APP1 payload (at most 65533 bytes) reaches the shared
 /// parser, in a single SOI+APP1 wrapper (at most 65539 bytes). This does not validate the whole JPEG.
-fn read_jpeg_xmp(reader: &mut (impl Read + Seek), header_span: u64, marker_steps: usize) -> Option<String> {
+/// `Ok(None)` when there is none, including a header that ends early; a read or seek that fails is an error.
+fn read_jpeg_xmp(reader: &mut (impl Read + Seek), header_span: u64, marker_steps: usize) -> std::io::Result<Option<String>> {
     read_jpeg_app1(reader, header_span, marker_steps, |segment| lightcraft_meta::jpeg_segments(segment).xmp)
 }
 
 /// Like [`read_jpeg_xmp`], stopping at the first APP1 segment (in its SOI+APP1 wrapper) that `pick` finds something in.
-fn read_jpeg_app1<T>(reader: &mut (impl Read + Seek), header_span: u64, marker_steps: usize, mut pick: impl FnMut(&[u8]) -> Option<T>) -> Option<T> {
+fn read_jpeg_app1<T>(
+    reader: &mut (impl Read + Seek),
+    header_span: u64,
+    marker_steps: usize,
+    mut pick: impl FnMut(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
     let mut header = reader.take(header_span);
     let mut soi = [0; 2];
-    header.read_exact(&mut soi).ok()?;
-    if soi != [0xff, 0xd8] {
-        return None;
+    if !read_all(&mut header, &mut soi)? || soi != [0xff, 0xd8] {
+        return Ok(None);
     }
     let mut filled = false;
     for _ in 0..marker_steps {
         if !filled {
             let mut prefix = [0];
-            header.read_exact(&mut prefix).ok()?;
-            if prefix != [0xff] {
-                return None;
+            if !read_all(&mut header, &mut prefix)? || prefix != [0xff] {
+                return Ok(None);
             }
         }
         let mut code = [0];
-        header.read_exact(&mut code).ok()?;
+        if !read_all(&mut header, &mut code)? {
+            return Ok(None);
+        }
         let [marker] = code;
         filled = marker == 0xff;
         match marker {
             0xff | 0xd8 | 0xd0..=0xd7 | 0x01 => continue,
-            0xd9 | 0xda => return None,
+            0xd9 | 0xda => return Ok(None),
             _ => {}
         }
         let mut length = [0; 2];
-        header.read_exact(&mut length).ok()?;
-        let payload_len = u16::from_be_bytes(length).checked_sub(2)?;
-        let remaining = header.limit().checked_sub(u64::from(payload_len))?;
+        if !read_all(&mut header, &mut length)? {
+            return Ok(None);
+        }
+        let Some(payload_len) = u16::from_be_bytes(length).checked_sub(2) else { return Ok(None) };
+        let Some(remaining) = header.limit().checked_sub(u64::from(payload_len)) else { return Ok(None) };
         if marker != 0xe1 {
             // Seeking must spend the same span budget as reading, before the seek is attempted.
             header.set_limit(remaining);
-            header.get_mut().seek(SeekFrom::Current(i64::from(payload_len))).ok()?;
+            header.get_mut().seek(SeekFrom::Current(i64::from(payload_len)))?;
             continue;
         }
-        let segment_len = 6usize.checked_add(usize::from(payload_len))?;
+        let Some(segment_len) = 6usize.checked_add(usize::from(payload_len)) else { return Ok(None) };
         let [hi, lo] = length;
         let mut segment = Vec::with_capacity(segment_len);
         segment.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe1, hi, lo]);
         segment.resize(segment_len, 0);
-        header.read_exact(segment.get_mut(6..)?).ok()?;
+        let Some(payload) = segment.get_mut(6..) else { return Ok(None) };
+        if !read_all(&mut header, payload)? {
+            return Ok(None);
+        }
         if let Some(found) = pick(&segment) {
-            return Some(found);
+            return Ok(Some(found));
         }
     }
-    None
+    Ok(None)
+}
+
+/// Fills `buf`: `false` when the reader ends first (a short file, or the header span spent), an error when a read
+/// fails.
+fn read_all(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
+    match reader.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Photo ids touched by an op (for auto-write).
@@ -1276,6 +1317,8 @@ impl StemRivals {
 pub(crate) struct ImportStems {
     /// The arriving files that own the stem sidecar of their stem, by path as it arrives.
     owners: HashSet<String>,
+    /// For moves, each arriving owner and the library file whose stem sidecar it would take.
+    pub(crate) displaces: HashMap<String, String>,
 }
 
 impl ImportStems {
@@ -1314,7 +1357,7 @@ impl ImportStems {
                 }
             }
         }
-        Self::owners(best)
+        Self::owners(best, cat)
     }
 
     /// [`ImportStems::for_import`] for one batch of an import that prepares its files a few at a
@@ -1328,7 +1371,7 @@ impl ImportStems {
             let others = rivals.0.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
             e.0 = others.map(|(rank, _)| rank).min().cloned();
         }
-        Self::owners(best)
+        Self::owners(best, None)
     }
 
     /// Per stem the best arriving file with its path (the library's best left for the caller), and
@@ -1348,16 +1391,26 @@ impl ImportStems {
     }
 
     /// The arriving files that beat the library's best at their stem.
-    fn owners(best: StemBest<'_>) -> ImportStems {
+    fn owners(best: StemBest<'_>, cat: Option<&lightcraft_catalog::Catalog>) -> ImportStems {
+        let mut displaces = HashMap::new();
         let owners = best
             .into_values()
             .filter_map(|(in_library, arriving)| {
                 let (rank, path) = arriving?;
                 let wins = in_library.as_ref().is_none_or(|b| (rank.0, rank.1.as_str()) < (b.0, b.1.as_str()));
+                // A move ranks actual catalog entries. Keep the winning rival's original spelling
+                // for the recovery message, since the rank folds both case and path separators.
+                if wins
+                    && let Some((_, _, id)) = in_library
+                    && let Some(photo) = cat.and_then(|cat| cat.photo(PhotoId(id)))
+                    && let Some(owner) = file_path(photo)
+                {
+                    displaces.insert(path.to_string(), owner.to_string());
+                }
                 wins.then(|| path.to_string())
             })
             .collect();
-        ImportStems { owners }
+        ImportStems { owners, displaces }
     }
 
     /// Whether the arriving file at `original` owns the stem sidecar of its stem.
@@ -1478,7 +1531,7 @@ impl Session {
     pub fn read_sidecar_op_with_warnings(&self, id: PhotoId) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)) else { return Ok(None) };
+        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)).map_err(EngineError::Other)? else { return Ok(None) };
         let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let sc = sc.with_file_orientation(orig);
@@ -1528,7 +1581,22 @@ impl Session {
         self.auto_write_sidecar_ids(ids);
     }
 
-    fn auto_write_sidecar_ids(&mut self, ids: Vec<PhotoId>) {
+    /// Cancellation and an unchanged drag make no new log entry. The earlier
+    /// commit still needs its sidecar, now from the restored settings.
+    pub(super) fn write_deferred_sidecar(&mut self, id: PhotoId, deferred: bool) {
+        if deferred && self.xmp.auto_write {
+            self.auto_write_sidecar_ids(vec![id]);
+        }
+    }
+
+    fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
+        // Only the dragged photo holds a live preview. Other photos need their sidecars
+        // now, before the catalog save clears the command's ops.
+        if let Some(drag) = &mut self.interaction {
+            let before = ids.len();
+            ids.retain(|id| *id != drag.photo);
+            drag.deferred_sidecar |= ids.len() != before;
+        }
         if ids.is_empty() {
             return;
         }
@@ -1565,6 +1633,11 @@ impl Session {
         }
         let mut ready = Vec::new();
         for id in self.unsaved_sidecars.clone() {
+            // A retry reads the current settings too. Leave a live preview
+            // queued until it has been committed or cancelled.
+            if self.interaction.as_ref().is_some_and(|drag| drag.photo == id) {
+                continue;
+            }
             match self.catalog.photo(id).filter(|p| p.copy_of.is_none()).and_then(|p| file_path(p).map(str::to_owned)) {
                 None => {
                     self.unsaved_sidecars.remove(&id);
@@ -1593,6 +1666,71 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// #6000: an import reads a sidecar through the same cap as every other sidecar read: a huge one is skipped, a
+    /// small one is read.
+    #[test]
+    fn an_import_sidecar_over_the_cap_is_skipped() {
+        let dir = crate::tests_xmp::temp_dir("import-sidecar-cap");
+        let small = dir.join("small.xmp");
+        std::fs::write(&small, "<x/>").unwrap();
+        assert_eq!(super::read_import_sidecar(&small).as_deref(), Some("<x/>"));
+        // sparse: no disk is used for the length
+        let huge = dir.join("huge.xmp");
+        std::fs::File::create(&huge).unwrap().set_len(super::SIDECAR_READ_MAX + 1).unwrap();
+        assert_eq!(super::read_import_sidecar(&huge), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A JPEG whose path is now a FIFO with no writer is an error, not a wait for one (#5535). Read on a thread, so
+    /// that a regression fails here instead of hanging the run.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_jpeg_that_became_a_fifo_is_refused_without_blocking() {
+        let dir = crate::tests_xmp::temp_dir("jpeg-fifo");
+        let fifo = dir.join("photo.jpg");
+        // (no unsafe code in this crate: the coreutils tool makes the FIFO)
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            lightcraft_testkit::skip!(System, "no mkfifo");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let original = fifo.to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            let lookup = super::SidecarLookup { naming: Default::default(), owns_stem: true, region_frame: Default::default() };
+            let _ = tx.send(super::read_packet(&original, lightcraft_catalog::MediaKind::Image, lookup));
+        });
+        let read = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the read waits for a writer");
+        let error = read.unwrap_err();
+        assert!(error.contains("photo.jpg"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An original that is now a FIFO states no orientation, and the read doesn't wait for a writer (#5634): Read
+    /// Metadata from File takes the orientation from the original even when a sidecar holds the packet.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_original_that_became_a_fifo_gives_no_orientation_without_blocking() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = crate::tests_xmp::temp_dir("orientation-fifo");
+        let fifo = dir.join("photo.jpg");
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            lightcraft_testkit::skip!(System, "no mkfifo");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let original = fifo.to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::file_orientation(&original));
+        });
+        let read = rx.recv_timeout(std::time::Duration::from_secs(20));
+        if read.is_err() {
+            // release a blocked open on regression without waiting for a reader ourselves
+            let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read.expect("the read waits for a writer"), None);
+    }
+
     /// Under the stored frame, replacing the regions replaces what describes them too: a packet with no size or
     /// orientation of its own (`mwg-rs:Rotation`, or no `AppliedToDimensions`) is not turned by the packet it replaces.
     #[test]
@@ -2281,7 +2419,7 @@ mod jpeg_header_tests {
         bytes.extend_from_slice(&[3; 128]);
         let mut reader = CountedReader::new(bytes);
         reader.read_error_at = Some(end as u64);
-        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), Some(first));
+        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap(), Some(first));
         assert_eq!(reader.cursor.position(), end as u64, "later packets and image bytes are not read");
         assert_eq!(reader.bytes_read, end - 17, "APP0 payload is skipped, not buffered");
         assert_eq!(reader.seeks, 1);
@@ -2295,7 +2433,7 @@ mod jpeg_header_tests {
             bytes.extend(xmp_segment(&packet(3)));
             let mut reader = CountedReader::new(bytes);
             reader.read_error_at = Some(4);
-            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap(), None);
             assert_eq!((reader.bytes_read, reader.cursor.position(), reader.seeks), (4, 4, 0));
         }
     }
@@ -2311,7 +2449,7 @@ mod jpeg_header_tests {
         assert_eq!(super::parse_sidecar(&partial, crate::crs::Target::Rendered).unwrap().rating, Some(4));
         let len = bytes.len();
         let mut reader = CountedReader::new(bytes);
-        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap(), None);
         assert_eq!(reader.bytes_read, len);
     }
 
@@ -2323,11 +2461,11 @@ mod jpeg_header_tests {
         bytes.extend(xmp_segment(&expected));
         let end = bytes.len();
         let mut exact = CountedReader::new(bytes.clone());
-        assert_eq!(read_jpeg_xmp(&mut exact, end as u64, JPEG_XMP_HEADER_STEPS), Some(expected));
+        assert_eq!(read_jpeg_xmp(&mut exact, end as u64, JPEG_XMP_HEADER_STEPS).unwrap(), Some(expected));
         assert_eq!(exact.cursor.position(), end as u64, "a complete early APP1 does not require EOI");
         assert_eq!(exact.bytes_read, end - 23);
         let mut short = CountedReader::new(bytes);
-        assert_eq!(read_jpeg_xmp(&mut short, (end - 1) as u64, JPEG_XMP_HEADER_STEPS), None);
+        assert_eq!(read_jpeg_xmp(&mut short, (end - 1) as u64, JPEG_XMP_HEADER_STEPS).unwrap(), None);
         assert_eq!((short.bytes_read, short.cursor.position(), short.seeks), (10, 33, 1), "reject before APP1 payload read");
         assert_eq!(short.largest_read, 2);
     }
@@ -2338,7 +2476,7 @@ mod jpeg_header_tests {
         bytes.extend(segment(0xe0, &[8; 18]));
         bytes.extend(xmp_segment(&packet(1)));
         let mut reader = CountedReader::new(bytes);
-        assert_eq!(read_jpeg_xmp(&mut reader, 6, JPEG_XMP_HEADER_STEPS), None);
+        assert_eq!(read_jpeg_xmp(&mut reader, 6, JPEG_XMP_HEADER_STEPS).unwrap(), None);
         assert_eq!((reader.bytes_read, reader.cursor.position(), reader.seeks), (6, 6, 0));
     }
 
@@ -2350,11 +2488,11 @@ mod jpeg_header_tests {
         bytes.extend(xmp_segment(&expected));
         for (steps, end) in [(0, 2), (5, 10)] {
             let mut reader = CountedReader::new(bytes.clone());
-            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, steps), None);
+            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, steps).unwrap(), None);
             assert_eq!((reader.bytes_read, reader.cursor.position()), (end, end as u64));
         }
         let mut reader = CountedReader::new(bytes);
-        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, 6), Some(expected));
+        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, 6).unwrap(), Some(expected));
     }
 
     #[test]
@@ -2371,7 +2509,7 @@ mod jpeg_header_tests {
         ] {
             let len = bytes.len();
             let mut reader = CountedReader::new(bytes);
-            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap(), None);
             assert!(reader.bytes_read <= len);
         }
     }
@@ -2381,7 +2519,8 @@ mod jpeg_header_tests {
         for at in [0, 6] {
             let mut reader = CountedReader::new(jpeg(&packet(4)));
             reader.read_error_at = Some(at);
-            assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+            let err = read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other, "a failed read is an error, not \"no XMP\": {err}");
             assert_eq!(reader.bytes_read as u64, at);
         }
         let mut bytes = vec![0xff, 0xd8];
@@ -2389,7 +2528,8 @@ mod jpeg_header_tests {
         bytes.extend(xmp_segment(&packet(4)));
         let mut reader = CountedReader::new(bytes);
         reader.seek_error = true;
-        assert_eq!(read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS), None);
+        let err = read_jpeg_xmp(&mut reader, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other, "a failed seek is an error, not \"no XMP\": {err}");
         assert_eq!((reader.bytes_read, reader.seeks), (6, 1));
     }
 
@@ -2400,12 +2540,12 @@ mod jpeg_header_tests {
         let end = bytes.len();
         let mut exact = CountedReader::new(bytes.clone());
         exact.chunk = 1;
-        assert_eq!(read_jpeg_xmp(&mut exact, end as u64, JPEG_XMP_HEADER_STEPS), Some(expected));
+        assert_eq!(read_jpeg_xmp(&mut exact, end as u64, JPEG_XMP_HEADER_STEPS).unwrap(), Some(expected));
         assert_eq!(exact.bytes_read, end);
         for (span, read) in [(0, 0), (1, 1), (end - 1, 6)] {
             let mut reader = CountedReader::new(bytes.clone());
             reader.chunk = 1;
-            assert_eq!(read_jpeg_xmp(&mut reader, span as u64, JPEG_XMP_HEADER_STEPS), None);
+            assert_eq!(read_jpeg_xmp(&mut reader, span as u64, JPEG_XMP_HEADER_STEPS).unwrap(), None);
             assert_eq!(reader.bytes_read, read);
             assert!(reader.cursor.position() <= span as u64);
         }
