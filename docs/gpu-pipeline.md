@@ -61,7 +61,9 @@ Overrides (read once at launch):
   stay on the CPU unless `LIGHTCRAFT_GPU=1`. The desktop app lets its preference decide instead
   (`gpu::allow_older_amd`): the first start on such a Mac saves *Use the GPU for rendering* unchecked
   (`olderAmdChecked` in `ui.json`) with a notice, and after that the checkbox rules, live. The AI mask
-  model (SAM 3 on Metal) follows the same switch.
+  model (SAM 3 on Metal) follows the same switch, except that with `LIGHTCRAFT_GPU=1` set it can use Metal
+  even while the box is unchecked; choose CPU under Settings ▸ Performance ▸ AI masks ▸ Run on to keep it
+  off the GPU.
 - Both `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` also keep AI Denoise, the face models
   and the AI mask model (SAM 3 on Metal) on the CPU.
 - `LIGHTCRAFT_GPU_ADAPTER=<part of a card's name>` (any case, e.g. `4070`, `radeon`, `"rtx 4070 super"`):
@@ -144,7 +146,8 @@ removes it when that render ends; renders that finish sooner touch no file). A k
 uncheck *Use the GPU for rendering*) forces the CPU path from the start. If the marker is still there at the next launch, the process died inside
 the driver: LightCraft starts with GPU rendering off (the preference is saved unchecked), removes the
 marker and says so in a notice. Checking *Use the GPU for rendering* again tries the GPU once more
-(and re-arms the sentinel). Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
+(and re-arms the sentinel). The marker is per settings folder, so starting a second LightCraft while the
+first is in a marked render can read that marker, report a crash and turn the GPU off. Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
 which writes nothing: it neither arms the sentinel nor removes a marker it finds (it still starts with GPU
 rendering off when one is there, and the next ordinary launch reports and clears it). Killing the app during
 the ~0.3 s of device creation, or two instances starting at the same moment, can trip it falsely —
@@ -205,8 +208,9 @@ On Radeon cards driven by `AMDRadeonX4000` (a MacBook Pro with a Radeon Pro 4xx/
 an iMac or Mac Pro with an older Radeon or FirePro) the driver can hang in GPU rendering and take
 WindowServer, and then the Mac, with it. LightCraft starts with GPU rendering off on such a Mac and says
 so. Turn it on in Settings ▸ Performance ▸ *Use the GPU for rendering* at your own risk. If a freeze or
-reset happens while it is on, the render marker above is found at the next launch and the GPU goes off
-again. Start with `LIGHTCRAFT_GPU=0` to keep GPU rendering off for certain. If the window itself
+reset happens while the render marker above is written, it is found at the next launch and the GPU goes off
+again. After the first render of a run has succeeded, a whole-machine freeze within the first 5 s of a later
+render can leave no marker: then uncheck the box yourself. Start with `LIGHTCRAFT_GPU=0` to keep GPU rendering off for certain. If the window itself
 freezes, `LIGHTCRAFT_GPU_BACKEND=glow` draws it with OpenGL instead of Metal. `LIGHTCRAFT_GPU=1`
 overrides the older-AMD rule for that start. A render that came back with pixels the GPU never wrote ("incomplete image") is
 recorded in `gpu-lost.marker` too, so the next launch renders on the CPU.

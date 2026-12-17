@@ -306,6 +306,11 @@ pub fn env_off_reason() -> Option<&'static str> {
 #[cfg(not(target_arch = "wasm32"))]
 const OLDER_AMD_OFF: &str = "off for older AMD graphics on macOS, where GPU rendering can freeze the Mac (LIGHTCRAFT_GPU=1 turns it on)";
 
+/// The same in the desktop app, whose preference is off: ticking it is enough.
+#[cfg(not(target_arch = "wasm32"))]
+const OLDER_AMD_UNCHECKED: &str =
+    "off for older AMD graphics on macOS while \"Use the GPU for rendering\" is unchecked (GPU rendering can freeze the Mac)";
+
 /// The desktop app's preference governs older AMD cards ([`allow_older_amd`]).
 static OLDER_AMD_ALLOWED: AtomicBool = AtomicBool::new(false);
 
@@ -341,7 +346,8 @@ fn older_amd_block() -> Option<&'static str> {
         if env_on || (allowed && enabled) {
             return None;
         }
-        older_amd_blocked(backend::older_amd_card(), env_on, allowed, enabled).then_some(OLDER_AMD_OFF)
+        let why = if allowed { OLDER_AMD_UNCHECKED } else { OLDER_AMD_OFF };
+        older_amd_blocked(backend::older_amd_card(), env_on, allowed, enabled).then_some(why)
     }
     #[cfg(target_arch = "wasm32")]
     {

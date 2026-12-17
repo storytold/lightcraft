@@ -124,17 +124,27 @@ pub(crate) fn record_incomplete_image(reason: Option<&str>, marker: Option<&std:
     !in_memory && record_gpu_lost(marker, reason)
 }
 
-/// [`record_incomplete_image`] for the running process, at most once; cheap enough for every frame.
-pub(crate) fn remember_incomplete_image(in_memory: bool) {
+/// How long after a failed write [`remember_incomplete_image`] tries again.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`record_incomplete_image`] for the running process, until it is written once; cheap enough for
+/// every frame. A failed write is tried again after [`RETRY_AFTER`], or at once with `now` (quitting).
+pub(crate) fn remember_incomplete_image(in_memory: bool, now: bool) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static FAILED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     use std::sync::atomic::Ordering::Relaxed;
     if DONE.load(Relaxed) {
         return;
     }
-    let reason = lightcraft_engine::gpu::incomplete_image_reason();
-    if reason.is_some() {
+    let Some(reason) = lightcraft_engine::gpu::incomplete_image_reason() else { return };
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if !now && failed.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+        return;
+    }
+    if in_memory || record_incomplete_image(Some(&reason), gpu_lost_marker_path().as_deref(), in_memory) {
         DONE.store(true, Relaxed);
-        record_incomplete_image(reason.as_deref(), gpu_lost_marker_path().as_deref(), in_memory);
+    } else {
+        *failed = Some(std::time::Instant::now());
     }
 }
 

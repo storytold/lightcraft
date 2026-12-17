@@ -248,7 +248,7 @@ impl eframe::App for App {
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         note_for_restart(&self.0);
-        remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed));
+        remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed), false);
         self.0.drain_ui_completions(ctx);
         #[cfg(target_os = "macos")]
         if let Some(m) = self.4.as_mut()
@@ -304,6 +304,8 @@ impl eframe::App for App {
         }
         // last, with everything saved: no render may be inside the GPU driver when the process ends
         stop_background_work_at_exit(&mut self.0, EXIT_WAIT);
+        // a render that finished during that wait may have come back incomplete: no frame follows
+        remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed), true);
         // macOS only: the process ends below without running destructors, and only the lock's
         // `Drop` removes `catalog.lock.owner` (the OS frees the lock, not the note), so let go of
         // the library's lock here, saved or not (we leave either way). Elsewhere eframe drops the
