@@ -22,6 +22,11 @@
 - In Recently Added the command now returns import-date headings, as the grid shows, and in Recently Deleted it
   returns none (issue #5926).
 
+### Lens profile corrections for strongly distorting zooms
+- Raws from the Sony E PZ 18-105mm F4 G OSS between about 19 and 24 mm showed "No lens profile found" because the
+  barrel distortion could not be fitted closely enough. A strong distortion now accepts a slightly looser fit, and
+  raws remembered as having no profile are read again when a library opens (#4208).
+
 ### Canon RF 24–240mm lens profile corrections at 24 mm
 - A raw taken at 24 mm with the Canon RF24-240mm F4-6.3 IS USM could show "No lens profile found" even with the
   matching lens database installed, because the distortion and the shading did not fit the correction's error limits
