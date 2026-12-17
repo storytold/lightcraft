@@ -312,6 +312,9 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
         show_result(app);
     }
     let imported = matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) && value.get("error").is_none();
+    for waiting in std::mem::take(&mut app.lightroom_waiting) {
+        let _ = waiting.send(crate::control::success(value.clone()));
+    }
     app.lightroom_last = Some(value);
     app.lightroom = None;
     app.toast_for(ctx, message, 6.0);
@@ -488,6 +491,24 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value, ctx: &egui::Context
             return wait_for(app, ctx, std::time::Duration::from_secs(600));
         }
         Ok(result)
+    }
+}
+
+/// A control request with `wait`: the command runs without waiting, and when its task is still running the answer goes to
+/// `reply` when it ends, so the window keeps drawing meanwhile (#6003). `wait_for` is for callers that have no window.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: std::sync::mpsc::Sender<Value>) -> crate::control::Outcome {
+    use crate::control::{Outcome, failure, success};
+    let mut now = p.clone();
+    now["wait"] = json!(false);
+    match app.run(id, now) {
+        Ok(_) if app.lightroom.is_some() => {
+            app.lightroom_waiting.push(reply);
+            Outcome::Later
+        }
+        // (nothing running: the same answer `wait_for` gives, the last result, or what the command said)
+        Ok(v) => Outcome::Done(success(app.lightroom_last.clone().unwrap_or(v))),
+        Err(e) => Outcome::Done(failure(e)),
     }
 }
 
@@ -716,6 +737,24 @@ mod tests {
         h.step();
         assert!(h.app.lightroom.is_none());
         assert!(h.app.session.activity.list().is_empty(), "the row goes with the task");
+    }
+
+    /// #6003: a control request that waits for the task returns at once and is answered when the task ends, so the window
+    /// is not held for the length of the import.
+    #[test]
+    fn a_control_request_that_waits_is_answered_when_the_task_ends() {
+        let mut h = demo();
+        let (task, tx, _, _) = fake_import(&h);
+        h.app.lightroom = Some(task);
+        let (reply, answer) = mpsc::channel();
+        let out = ask(&mut h.app, "library.importLightroom", &json!({"status": true, "wait": true}), reply);
+        assert!(matches!(out, crate::control::Outcome::Later), "it waited on the window's thread");
+        assert!(answer.try_recv().is_err(), "nothing is answered while the task runs");
+        tx.send(Message::Finalized(Ok(()))).unwrap();
+        h.step();
+        let answered = answer.try_recv().expect("answered when the task ended");
+        assert_eq!(answered["ok"], json!(true), "{answered}");
+        assert!(h.app.lightroom_waiting.is_empty());
     }
 
     #[test]
