@@ -328,7 +328,8 @@ impl LightcraftApp {
         self.selection_changes();
         let mask = self.session.active_mask;
         let r = self.run_command(id, params);
-        if r.is_ok() && self.ui.previewing_selection() {
+        // A rating that could not be saved still changed the view in memory.
+        if self.ui.previewing_selection() && (r.is_ok() || r.as_ref().is_err_and(|e| e.kind == crate::ErrorKind::NotSaved)) {
             crate::panels::compare::after_preview_command(self, id);
         }
         // A fixed perspective shortcut can leave Guided while its drawing tool is still open.

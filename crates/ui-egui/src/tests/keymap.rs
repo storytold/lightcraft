@@ -648,6 +648,62 @@ fn preview_rotation_targets_only_the_shown_frame_and_restores_the_shortlist() {
 }
 
 #[test]
+fn preview_follows_the_shortlist_when_toggling_the_open_target_album() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-target", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    let album = h.app.run("album.create", json!({"name":"Target","ids":ids})).unwrap();
+    h.app.run("album.setTarget", json!({"id":album["id"]})).unwrap();
+    h.app.run("library.source", json!({"kind":"album","id":album["id"]})).unwrap();
+    let shown = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[shown[0],shown[2]]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.app.run("album.toggleTarget", json!({})).unwrap();
+    assert_eq!(h.app.session.active(), Some(shown[2]));
+    assert_eq!(h.app.session.selected(), vec![shown[2]]);
+    h.app.run("album.toggleTarget", json!({})).unwrap();
+    assert!(!h.app.ui.fullscreen, "the last shortlisted photo has left the album");
+}
+
+#[test]
+fn preview_ends_when_an_explicit_selection_targets_another_photo() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-split", 3);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[ids[0],ids[2]]})).unwrap();
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    let r = h.request("engine.execute", json!({"command":"library.select","params":{"ids":[ids[1]],"active":ids[0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!h.app.ui.fullscreen, "the displayed photo is no longer the edit target");
+    assert_eq!(h.app.session.selected(), vec![ids[1]], "keep the explicit selection");
+}
+
+#[test]
+fn preview_keeps_the_next_edit_on_the_shortlist_when_a_rating_cannot_be_saved() {
+    let store = super::unsaved::Flaky::default();
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let ids = app.session.visible_cloned();
+    app.run("photo.rate", json!({"ids":ids,"rating":4})).unwrap();
+    app.run("library.filter", json!({"rating":3})).unwrap();
+    let shown = app.session.visible_cloned();
+    app.run("library.select", json!({"ids":[shown[0],shown[2]]})).unwrap();
+    app.run("view.fullScreenPreview", json!({})).unwrap();
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(app.run("photo.rate", json!({"rating":1})).is_err());
+    assert!(!app.session.visible().contains(&shown[0]), "the rating took effect in memory");
+    assert_eq!(app.session.active(), Some(shown[2]));
+    assert_eq!(app.session.selected(), vec![shown[2]]);
+}
+
+#[test]
 fn rating_a_preview_out_of_the_filter_keeps_the_next_action_on_the_shortlist() {
     let library = SyntheticLibrary::with_photos("keymap-preview-rated-out", 4);
     let mut h = detail(library.app());

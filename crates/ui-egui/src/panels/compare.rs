@@ -195,18 +195,20 @@ pub(crate) fn finish_preview(app: &mut LightcraftApp) {
 pub(crate) fn after_preview_command(app: &mut LightcraftApp, command: &str) {
     let preview = &app.ui.preview_selection;
     let active = app.session.active();
-    let in_preview = active.is_some_and(|id| preview.members.contains(&id));
+    // The active photo and the implicit edit target can be set independently.
+    let in_preview = active.is_some_and(|id| preview.members.contains(&id) && app.session.selection.ids.as_slice() == [id]);
     if preview.library != app.session.library_generation() || app.session.selection.ids.len() > 1 || (command.starts_with("library.") && !in_preview)
     {
         // A different library or a new explicit selection supersedes the old shortlist.
         app.ui.end_preview();
         return;
     }
-    let left_view =
-        matches!(command, "photo.restore" | "album.removePhotos") && (!in_preview || active.is_none_or(|id| !app.session.visible().contains(&id)));
-    if (left_view || (command.starts_with("photo.") && !in_preview))
+    let left_view = matches!(command, "photo.restore" | "album.removePhotos" | "album.toggleTarget")
+        && active.is_some_and(|id| !app.session.visible().contains(&id));
+    if (!in_preview || left_view)
         && let Err(e) = preview_step(app, true, 1)
     {
+        app.ui.end_preview();
         app.toast_error(&app.tasks.repaint.clone().unwrap_or_default(), e);
     }
 }
@@ -239,7 +241,7 @@ pub(crate) fn preview_step(app: &mut LightcraftApp, forward: bool, steps: usize)
             .or_else(|| order.iter().copied().find(in_preview))
     };
     if let Some(id) = target {
-        if Some(id) != active {
+        if Some(id) != active || app.session.selection.ids.as_slice() != [id] {
             app.run("library.select", json!({"ids":[id.0]}))?;
         }
     } else {
