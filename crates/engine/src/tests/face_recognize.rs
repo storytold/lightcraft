@@ -338,6 +338,12 @@ fn a_cache_that_cannot_be_loaded_reports_its_save_error_until_the_model_changes(
     // a directory where the cache file belongs: it cannot be loaded, so it is not written over
     let blocked = lib.join(format!("face-embeddings-{id}.bin"));
     std::fs::create_dir_all(&blocked).unwrap();
+    // the failed load is reported before anything is embedded or a save is attempted
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["embedded"], json!(0), "{r}");
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.pump", &json!({"pace": "pause"})).unwrap();
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
     let r = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
     let error = r["saveError"].as_str().unwrap_or_default().to_string();
     assert!(error.contains("refusing to overwrite"), "{r}");

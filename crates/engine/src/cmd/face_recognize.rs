@@ -513,18 +513,14 @@ mod imp {
             let (e, f) = embed_photo(s, *id, &embedder)?;
             (embedded, failed, done) = (embedded + e, failed + f, done + 1);
         }
-        let save_error = match s.faces.index.save() {
-            Ok(()) => {
-                s.faces.last_save_error = None;
-                None
-            }
+        match s.faces.index.save() {
+            Ok(()) => s.faces.last_save_error = None,
             Err(e) => {
                 let msg = e.to_string();
                 log::warn!("could not save the face embeddings: {msg}");
-                s.faces.last_save_error = Some(msg.clone());
-                Some(msg)
+                s.faces.last_save_error = Some(msg);
             }
-        };
+        }
         Ok(json!({
             "model": s.faces.index.tag,
             "embedded": embedded,
@@ -533,7 +529,7 @@ mod imp {
             "pendingPhotos": todo.len().saturating_sub(done),
             "indexedFaces": s.faces.index.len(),
             "ms": started.elapsed().as_secs_f64() * 1000.0,
-            "saveError": save_error,
+            "saveError": s.faces.save_error(),
         }))
     }
 
@@ -675,17 +671,17 @@ mod imp {
         let enabled = s.face_models_dir.clone().is_some_and(|d| enabled_cached(s, &d));
         if !enabled {
             track(s, 0);
-            return Ok(json!({"active": false, "saveError": s.faces.last_save_error}));
+            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         }
         if s.faces.retry_at.is_some_and(|t| Instant::now() < t) {
             track(s, 0);
-            return Ok(json!({"active": false, "saveError": s.faces.last_save_error}));
+            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         }
         let Ok(embedder) = current_with(s, C, false) else {
             // the chosen model is gone or broken: look again in a few seconds, not every frame
             s.faces.retry_at = Some(Instant::now() + Duration::from_secs(3));
             track(s, 0);
-            return Ok(json!({"active": false, "saveError": s.faces.last_save_error}));
+            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         };
         s.faces.retry_at = None;
         let (embedded, _) = collect(s);
@@ -741,7 +737,7 @@ mod imp {
             "searchedPhotos": s.faces.scanned.len(),
             "workers": target,
             "embedded": embedded,
-            "saveError": s.faces.last_save_error,
+            "saveError": s.faces.save_error(),
         }))
     }
 
@@ -1226,7 +1222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces",
             [],
             None,
-            "{budgetMs?: 200, ids?: [photo ids to do first]} → {embedded, photosDone, pendingPhotos, indexedFaces, ms, saveError} — embed the faces in the library with the chosen recognition model, as many photos as fit in the time (at least one); call again until `pendingPhotos` is 0. `saveError` is why the embeddings could not be written to the cache file (else null). `budgetMs: 0` only reports",
+            "{budgetMs?: 200, ids?: [photo ids to do first]} → {embedded, photosDone, pendingPhotos, indexedFaces, ms, saveError} — embed the faces in the library with the chosen recognition model, as many photos as fit in the time (at least one); call again until `pendingPhotos` is 0. `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null). `budgetMs: 0` only reports",
             super::always,
             imp::index
         ),
@@ -1244,7 +1240,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file (else null)",
+            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
             super::always,
             imp::pump
         ),

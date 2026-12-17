@@ -5,8 +5,9 @@
 //! one per model, so switching back to an earlier model does not start over) belongs to one model: its header names the
 //! model and its file hash, and a file made by another model, an older format, or one with a damaged header is simply
 //! ignored and rebuilt. A file that cannot be opened or read, is over the size cap ([`MAX_FILE`]) or would not fit in the
-//! memory that is free is a failed load instead: it is left as it is, nothing is written over it (the session's new faces
-//! stay in memory and the load is tried again from time to time), and saving also refuses to grow it past the cap.
+//! memory that is free (in [`UNKNOWN_MEMORY_LIMIT`] where the system does not say) is a failed load instead: it is left
+//! as it is, nothing is written over it (the session's new faces stay in memory and the load is tried again from time to
+//! time), and saving also refuses to grow it past the cap.
 //! Embeddings are kept out of the catalog on purpose: they are large, rebuildable, and not comparable between models.
 //!
 //! Each face also keeps the box to cut its picture from (its "view"): the detector's box when the detector found the same
@@ -33,8 +34,20 @@ const MAX_FILE: u64 = 16 << 30;
 /// Memory one face costs beyond its numbers: the table's slot (key and entry, with spare slots), the `Arc` counts and the
 /// allocator's rounding.
 const ENTRY_OVERHEAD: u64 = 144;
+/// The memory a cache may take when the system does not say how much is free: half of the 8 GB that the merge assumes
+/// for a computer whose memory it cannot read ([`crate::merge`]), so a cache that big is still refused rather than
+/// loaded without any bound.
+const UNKNOWN_MEMORY_LIMIT: u64 = 4 << 30;
+/// Why saving is refused after a failed load (the UI shows a toast when this text changes, so every report of it uses
+/// this one string).
+const LOAD_FAILED_MESSAGE: &str = "face embeddings cache could not be loaded; refusing to overwrite";
 /// How long after a failed load the next save tries to load the cache again.
 const LOAD_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a cache that needs `needed` bytes of memory may be loaded, given the memory `free` (when known).
+fn fits_in_memory(needed: u64, free: Option<u64>) -> bool {
+    needed <= free.unwrap_or(UNKNOWN_MEMORY_LIMIT)
+}
 
 pub(crate) type Key = (u64, [i32; 4]);
 
@@ -243,8 +256,15 @@ impl Index {
         let faces = remaining / record as u64;
         // every face is held in memory: a cache that does not fit in what is free is left alone, not loaded into swap
         let needed = faces.saturating_mul(dim as u64 * 4 + ENTRY_OVERHEAD);
-        if let Some(free) = self.free_memory().filter(|free| needed > *free) {
-            log::warn!("face embeddings cache {} needs about {needed} bytes of memory and only {free} are free", path.display());
+        let free = self.free_memory();
+        if !fits_in_memory(needed, free) {
+            match free {
+                Some(free) => log::warn!("face embeddings cache {} needs about {needed} bytes of memory and only {free} are free", path.display()),
+                None => log::warn!(
+                    "face embeddings cache {} needs about {needed} bytes of memory, more than the {UNKNOWN_MEMORY_LIMIT} allowed when free memory is unknown",
+                    path.display()
+                ),
+            }
             self.fail_load();
             return;
         }
@@ -313,6 +333,9 @@ impl Index {
         self.rewrite |= was_rewrite || self.entries.len() != before;
         self.forgotten.clear();
         self.entries.extend(session);
+        // the indexed faces changed: person suggestions are cached on these counters
+        self.generation = self.generation.wrapping_add(1);
+        self.edit_generation = self.edit_generation.wrapping_add(1);
     }
 
     fn header(&self) -> Vec<u8> {
@@ -347,7 +370,7 @@ impl Index {
         // a cache that could not be loaded is not written over; it is loaded again from time to time
         self.retry_load(&path);
         if self.load_failed {
-            return Err(std::io::Error::other("face embeddings cache could not be loaded; refusing to overwrite"));
+            return Err(std::io::Error::other(LOAD_FAILED_MESSAGE));
         }
         let rec_bytes = 40 + self.dim * 4;
         if self.file_matches && !self.rewrite {
@@ -748,7 +771,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lc-faces-load-failed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // A directory at the cache path fails `open_regular` (non-NotFound error).
+        // A directory at the cache path fails `open_regular_max` (non-NotFound error).
         let blocked = dir.join("face-embeddings.bin");
         std::fs::create_dir_all(&blocked).unwrap();
 
@@ -817,7 +840,7 @@ mod tests {
         roomy.reset("m@abc", 2, Some(path.clone()));
         assert!(!roomy.load_failed);
         assert_eq!(roomy.len(), 4);
-        // where the system does not say, there is no bound
+        // where the system does not say, the cache is held to UNKNOWN_MEMORY_LIMIT (this one is far below it)
         let mut unknown = Index::default();
         unknown.free_memory = Some(None);
         unknown.reset("m@abc", 2, Some(path));
@@ -885,8 +908,11 @@ mod tests {
         std::fs::rename(&aside, &path).unwrap();
         assert!(a.save().is_err(), "the retry waits for its time");
         a.retry_load_at = Some(web_time::Instant::now());
+        let (generation, edit_generation) = (a.generation, a.edit_generation);
         a.save().unwrap();
         assert!(!a.load_failed);
+        assert_ne!(a.generation, generation, "the indexed faces changed");
+        assert_ne!(a.edit_generation, edit_generation, "the indexed faces changed");
         let mut b = Index::default();
         b.reset("m@abc", 2, Some(path));
         assert_eq!(b.len(), 3, "photos 0 and 1 and 50; 2 was forgotten");
@@ -922,12 +948,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Where the system does not say how much memory is free, a cache is held to a fixed bound: a large one still loads.
     #[test]
-    fn free_memory_is_read_from_meminfo_in_bytes() {
-        let text = "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:    8000000 kB\n";
-        assert_eq!(crate::memory::mem_available(text), Some(8_000_000 * 1024));
-        assert_eq!(crate::memory::mem_available("MemTotal: 5 kB\n"), None);
-        assert_eq!(crate::memory::mem_available("MemAvailable: lots\n"), None);
+    fn unknown_free_memory_is_bounded() {
+        let per_face = 512 * 4 + ENTRY_OVERHEAD;
+        assert!(fits_in_memory(600_000 * per_face, None));
+        assert!(!fits_in_memory(10 << 30, None));
+        assert!(fits_in_memory(10 << 30, Some(16 << 30)));
+        assert!(!fits_in_memory(2, Some(1)));
     }
 
     #[test]
@@ -974,6 +1002,12 @@ pub(crate) struct FacesState {
 }
 
 impl FacesState {
+    /// Why the index could not be saved: the last failed save, else that its cache could not be loaded (reported before
+    /// any save is attempted); `None` when there is no problem.
+    pub fn save_error(&self) -> Option<String> {
+        self.last_save_error.clone().or_else(|| self.index.load_failed.then(|| LOAD_FAILED_MESSAGE.to_string()))
+    }
+
     /// Another library is being opened: what was learned about the old one is saved when it can be (faces whose save
     /// fails are dropped, with a warning in the log), and nothing of it is kept (photo ids are only unique within a
     /// library). The loaded model stays; the index is reloaded for the new library.
