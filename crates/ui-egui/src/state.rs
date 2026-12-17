@@ -165,7 +165,10 @@ impl ScopeRegion {
         // Disabled geometry renders as the identity regardless of its stored sliders.
         let neutral = Default::default();
         let geometry = if settings.section_enabled("geometry") { &settings.geometry } else { &neutral };
-        let shape = serde_json::to_string(&(geometry, &settings.crop, &settings.orientation)).unwrap_or_default();
+        // The aspect lock constrains the next crop edit. Only the resulting
+        // rectangle, rotation and flips change the pixels under the selection.
+        let crop = &settings.crop;
+        let shape = serde_json::to_string(&(geometry, &crop.geometry, crop.flip_h, crop.flip_v, &settings.orientation)).unwrap_or_default();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         shape.hash(&mut hasher);
         hasher.finish() | 1
@@ -1449,6 +1452,31 @@ mod tests {
 #[cfg(test)]
 mod scope_stack_tests {
     use super::{Scope, ScopeStack};
+
+    #[test]
+    fn unlocking_the_crop_keeps_the_scope_area_until_the_frame_changes() {
+        use super::ScopeRegion;
+        use serde_json::json;
+
+        let mut session = lightcraft_engine::Session::with_demo();
+        let photo = session.active().unwrap();
+        session.execute("crop.aspect", &json!({"aspect": [1, 1]})).unwrap();
+        let settings = session.develop_of(photo).unwrap();
+        let region = ScopeRegion {
+            library: session.library_generation(),
+            photo: Some(photo),
+            area: lightcraft_engine::scope::ScopeArea::new([0.1, 0.2, 0.5, 0.9]),
+            frame: ScopeRegion::frame_key(&settings),
+            selecting: false,
+        };
+        session.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+        let unlocked = session.develop_of(photo).unwrap();
+        assert!(unlocked.crop.aspect.is_none());
+        assert_eq!(unlocked.crop.geometry, settings.crop.geometry);
+        assert!(region.for_session(&session).area.is_some());
+        session.execute("crop.aspect", &json!({"aspect": [3, 2]})).unwrap();
+        assert!(region.for_session(&session).area.is_none());
+    }
 
     /// Hiding the front scope brings the next one in order forward, else the previous; hiding another leaves it.
     #[test]
