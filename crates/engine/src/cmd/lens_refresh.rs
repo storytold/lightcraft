@@ -10,7 +10,7 @@
 //! file-system calls), [`probe`] reads the files without the session, [`apply`] applies the results as LightCraft's
 //! own bookkeeping (journaled, not an undo step). Agents and tests use `library.refreshLensProfiles`.
 
-use lightcraft_catalog::{Catalog, Op, Photo, PhotoId};
+use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
 use lightcraft_develop::LensSource;
 use serde_json::{Value, json};
 
@@ -79,6 +79,14 @@ pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[Phot
     })
 }
 
+/// The file of a photo whose lens is looked up, in the library or only browsed under Local (not one in Recently Deleted).
+fn file_of(p: &Photo) -> Option<&str> {
+    match &p.source {
+        Source::File { path } if !p.deleted => Some(path),
+        _ => None,
+    }
+}
+
 /// [`missing`], with `checked` the database's stamp ([`crate::lens_profiles::stamp`]) and `known(camera, lens)` saying
 /// whether the database knows a lens by name, or for an empty `lens` the camera's built-in lens. `known` is asked once
 /// per distinct (camera, lens) pair in a call, hit or miss, and its answer reused for every photo with that pair,
@@ -113,12 +121,10 @@ pub(crate) fn missing_with(
             }
         })
         .filter_map(|p| {
-            p.library_file().map(|path| Missing {
-                id: p.id,
-                path: path.to_string(),
-                checked: checked.to_string(),
-                lookup: lookup_key(cat, p, &copies),
-            })
+            // a photo only browsed under Local is looked up when asked for by id; the library-wide sweep leaves it out so it
+            // doesn't read every folder ever browsed (#6010)
+            let file = if ids.is_some() { file_of(p) } else { p.library_file() };
+            file.map(|path| Missing { id: p.id, path: path.to_string(), checked: checked.to_string(), lookup: lookup_key(cat, p, &copies) })
         })
         .collect()
 }
@@ -144,7 +150,7 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
     for (item, info) in results {
         let Ok(info) = info else { continue };
         // the photo moved or left the library while its file was read: the result is stale, for its copies too
-        if s.catalog.photo(item.id).and_then(|p| p.library_file()) != Some(item.path.as_str()) {
+        if s.catalog.photo(item.id).and_then(|p| file_of(p)) != Some(item.path.as_str()) {
             continue;
         }
         // the file's lookup inputs changed while it was read (a reload cleared the stamp): the result read the old
@@ -175,7 +181,7 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
             // A preview-only read ran no lookup (the raw couldn't be decoded, so nothing was looked up in the
             // database): it stamps nothing, so the file is read again once it can be decoded.
             // A copy relinked to another file wasn't read: its stamp is left as it is.
-            if p.library_file() != Some(item.path.as_str()) {
+            if file_of(p) != Some(item.path.as_str()) {
                 continue;
             }
             let checked = if info.embedded_lens.is_none() && info.preview_only.is_none() && !stale { item.checked.as_str() } else { "" };
