@@ -567,6 +567,14 @@ fn moved_shape(shape: &MaskShape, handle: u8, dn: Point, at: Point, map: &Canvas
                 let (center, rx, ry) = drawn_radial(Point::new(at.x - dn.x, at.y - dn.y), at, map, alt, shift);
                 MaskShape::Radial { center, rx, ry, angle, feather, invert }
             }
+            // dragged round from just outside the outline: turned as far as the pointer went round
+            8 => {
+                let l = frame_long_norm(map);
+                let turn = |q: Point| ((q.y - center.y) / l.1).atan2((q.x - center.x) / l.0);
+                let from = Point::new(at.x - dn.x, at.y - dn.y);
+                let new_angle = (angle + (turn(at) - turn(from)).to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
+                MaskShape::Radial { center, rx, ry, angle: new_angle, feather, invert }
+            }
             _ => MaskShape::Radial { center: mv(center), rx, ry, angle, feather, invert },
         },
         MaskShape::Linear { start, end } => match handle {
@@ -608,6 +616,30 @@ fn radial_body_contains(shape: &MaskShape, at: Point, map: &CanvasMap) -> bool {
 /// Colour Range eyedropper: a click samples the colour under it for the selected mask's
 /// colour range, at normalized frame coordinates (crop, rotation and zoom aware);
 /// ⇧-click adds a sample (up to 5).
+/// How far outside a radial gradient's outline (screen points) a drag rotates it, as in Lightroom.
+const ROTATE_RING: f32 = 18.0;
+
+/// Whether screen point `q` is just outside the radial gradient's outline (within
+/// [`ROTATE_RING`] screen points of its nearest point), where a drag rotates it.
+fn radial_rotate_ring(shape: &MaskShape, q: Pos2, map: &CanvasMap) -> bool {
+    let MaskShape::Radial { center, rx, ry, angle, .. } = shape else { return false };
+    if !rx.is_finite() || !ry.is_finite() || *rx <= 0.0 || *ry <= 0.0 || radial_body_contains(shape, map.norm(q), map) {
+        return false;
+    }
+    // the outline as drawn (through any warp): the nearest of 720 samples is within a few points
+    // of the nearest outline point even for an ellipse as large as a 5K screen
+    let l = frame_long_norm(map);
+    let (s, co) = angle.to_radians().sin_cos();
+    (0..RING_SAMPLES).any(|i| {
+        let a = f64::from(i) / f64::from(RING_SAMPLES) * std::f64::consts::TAU;
+        let (x, y) = (rx * a.cos(), ry * a.sin());
+        map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1)).distance(q) <= ROTATE_RING
+    })
+}
+
+/// Outline points [`radial_rotate_ring`] measures against.
+const RING_SAMPLES: u16 = 720;
+
 pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) {
     if resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
@@ -1250,6 +1282,26 @@ fn grip_gestures(
     {
         let _ = app.run("mask.select", json!({"id": mid}));
     }
+    // just outside the selected radial's outline a drag rotates it: no system cursor shows that,
+    // so draw the crop tool's curved double arrow, turned to face away from the centre
+    let rotating = match &app.gesture {
+        Some(Gesture::MaskHandle { mask, comp, handle: 8, .. }) => Some((*mask, *comp)),
+        _ => None,
+    };
+    if let Some(q) = resp.hover_pos().or(resp.interact_pointer_pos())
+        && let Some(m) = d.masks.iter().find(|m| Some(m.id) == rotating.map(|r| r.0).or(active))
+        && let map = map.for_mask(m.on_photo)
+        && let Some(c) = match rotating {
+            Some((_, ci)) => m.components.get(ci),
+            None if hit(q).is_none() && !resp.dragged() => m.components.iter().find(|c| radial_rotate_ring(&c.shape, q, &map)),
+            None => None,
+        }
+        && let MaskShape::Radial { center, .. } = c.shape
+    {
+        let from = q - map.screen(center);
+        let cursor = super::crop::rotate_cursor(ui, q, from.y.atan2(from.x) + std::f32::consts::FRAC_PI_2, app.headless_host);
+        ui.ctx().set_cursor_icon(cursor);
+    }
     if resp.drag_started()
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
         && press_in_clip(clip, Some(q))
@@ -1262,6 +1314,9 @@ fn grip_gestures(
             let at = map.norm(q);
             if let Some(ci) = m.components.iter().position(|c| radial_body_contains(&c.shape, at, map)) {
                 return Some((m.id, ci, 0));
+            }
+            if let Some(ci) = m.components.iter().position(|c| radial_rotate_ring(&c.shape, q, map)) {
+                return Some((m.id, ci, 8));
             }
             // anywhere on the photo drags the selected linear gradient
             matches!(m.components.first()?.shape, MaskShape::Linear { .. }).then_some((m.id, 0, 0))

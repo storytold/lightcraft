@@ -641,7 +641,7 @@ fn top_painter(ui: &egui::Ui, name: &'static str) -> egui::Painter {
 /// Where the window can take a cursor bitmap it moves the pointer between photo redraws
 /// (#1643). Headless captures, the web and Wayland at fractional scales get the arrow drawn
 /// into the frame instead.
-fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32, headless: bool) -> egui::CursorIcon {
+pub(super) fn rotate_cursor(ui: &egui::Ui, at: Pos2, turn: f32, headless: bool) -> egui::CursorIcon {
     let r = Rect::from_center_size(at, vec2(22.0, 22.0));
     register(ui, "cropRotateCursor", r);
     if !headless && let Some(icon) = cursor::request(ui.ctx(), turn) {
