@@ -66,6 +66,21 @@ pub(crate) fn total_ram() -> Option<usize> {
     }
 }
 
+/// Memory the system can give now without swapping (bytes), when the platform tells us without native calls: free and
+/// reclaimable memory on Linux, held to the room left under the process's cgroup limit when that is smaller; the
+/// installed memory elsewhere ([`total_ram`]; macOS compresses and purges memory, so "free" says little there). `None`
+/// when it is not known: the caller then applies its own fallback bound.
+pub(crate) fn available_ram() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        lightcraft_sysmem::available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        total_ram().map(|b| b as u64)
+    }
+}
+
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
 
 /// The current budget (bytes).

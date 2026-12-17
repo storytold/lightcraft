@@ -253,6 +253,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             done_button(app, ui);
         });
+        // (several frames selected: the roll's frames measured together, one measurement for all of them)
+        if app.session.selected().len() > 1 && text_button(ui, "negative-roll", "Measure Selection as a Roll", false).clicked() {
+            // (a slider drag still open on one of the frames would make the command refuse)
+            app.end_drag();
+            if let Err(e) = app.run("develop.negativeRoll", json!({})) {
+                app.toast_error(ui.ctx(), e);
+            }
+        }
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(crate::i18n::tr_format!(
