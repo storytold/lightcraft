@@ -33,15 +33,15 @@ pub(super) fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tokens: &T
 pub(super) fn watermark_preview(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
-    wm: &lightcraft_engine::export::Watermark,
+    opts: &lightcraft_engine::export::ExportOptions,
     resize: Option<lightcraft_engine::export::Resize>,
+    id: lightcraft_catalog::PhotoId,
 ) {
     use std::hash::{Hash, Hasher};
     // (pictures received so far: 1 the thumbnail, 2 the sharp render; the latest, or why none came)
     type Base = std::sync::Arc<std::sync::Mutex<(u8, Option<Result<lightcraft_raster::Rgba8, String>>)>>;
     type Shown = (u64, u8, lightcraft_engine::export::Watermark, usize, egui::TextureHandle);
     let t = Tokens::get(ui.ctx());
-    let Some(&id) = app.session.selected().first() else { return };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let (base_id, shown_id) = (egui::Id::unique("export-wm-preview-base"), egui::Id::unique("export-wm-preview-shown"));
     // The measuring pass starts no render and draws nothing, but takes the room the real pass will: the picture
@@ -56,6 +56,15 @@ pub(super) fn watermark_preview(
         ui.allocate_space(egui::vec2(width, height));
         return;
     }
+    let Some(mut wm) = opts.watermark.clone() else { return };
+    wm.expand_text(&photo, opts.rights.as_deref());
+    let label = if !wm.image.trim().is_empty() {
+        crate::i18n::tr("Watermark preview with graphic").to_owned()
+    } else if wm.text.trim().is_empty() {
+        crate::i18n::tr("Watermark preview without text for this photo").to_owned()
+    } else {
+        crate::i18n::tr_format!("Watermark preview with “{}”", wm.text.trim())
+    };
     let (out_w, out_h) = lightcraft_engine::export::output_size(&photo, &lightcraft_engine::export::ExportOptions { resize, ..Default::default() });
     let export_short = out_w.min(out_h);
     // pixels across the dialog, in steps so a scroll bar or a point of layout doesn't re-render
@@ -104,7 +113,7 @@ pub(super) fn watermark_preview(
     let shown = ctx.data(|d| d.get_temp::<Shown>(shown_id));
     let stage = base.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0;
     let tex = match shown {
-        Some((k, g, w, s, tex)) if k == key && g == stage && &w == wm && s == export_short => tex,
+        Some((k, g, w, s, tex)) if k == key && g == stage && w == wm && s == export_short => tex,
         _ => {
             let photo_px = match &base.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 {
                 Some(Ok(img)) => Ok(img.clone()),
@@ -129,7 +138,7 @@ pub(super) fn watermark_preview(
                     return;
                 }
             };
-            lightcraft_engine::export::draw_watermark_preview(&mut img, wm, export_short);
+            lightcraft_engine::export::draw_watermark_preview(&mut img, &wm, export_short);
             // shown through the monitor profile like every other preview
             if let Some(d) = app.renderer.display()
                 && let Err(e) = d.profile.from_srgb(&mut img)
@@ -144,13 +153,14 @@ pub(super) fn watermark_preview(
                 }
                 None => ctx.load_texture("export-wm-preview", color, egui::TextureOptions::LINEAR),
             };
-            ctx.data_mut(|d| d.insert_temp(shown_id, (key, stage, wm.clone(), export_short, tex.clone())));
+            ctx.data_mut(|d| d.insert_temp(shown_id, (key, stage, wm, export_short, tex.clone())));
             tex
         }
     };
     let size = tex.size_vec2();
     let scale = ui.available_width() / size.x.max(1.0);
     let r = ui.vertical_centered(|ui| ui.add(egui::Image::new((tex.id(), size * scale)))).inner;
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
     crate::widgets::register(ui, "image:exportWatermarkPreview", r.rect);
 }
 
@@ -184,13 +194,16 @@ pub(super) fn export_dialog_params(
     resize: &lightcraft_engine::export::Resize,
     limit_kb: u32,
 ) -> serde_json::Value {
-    // Metadata None on a rendered format embeds nothing: a preset's rights (not shown in the dialog)
-    // have nothing to apply to there, and `app.export` would refuse them. Original and DNG keep them.
-    let rights_apply = !(opts.format.is_rendered() && opts.metadata == lightcraft_engine::export::MetadataPolicy::None);
+    // With no embedded metadata, a preset can still supply the visible attribution.
+    let rights = if opts.format.is_rendered() && opts.metadata == lightcraft_engine::export::MetadataPolicy::None {
+        opts.watermark_rights()
+    } else {
+        opts.rights.clone()
+    };
     let o = lightcraft_engine::export::ExportOptions {
         resize: (!full_size).then_some(*resize),
         limit_kb: (limit_kb > 0).then_some(limit_kb),
-        rights: opts.rights.clone().filter(|_| rights_apply),
+        rights,
         ..opts.clone()
     };
     o.to_json()

@@ -176,6 +176,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         ui.add_space(PAD - 4.0);
         let back = Button::new(crate::i18n::tr("People"))
             .id_salt("person:back")
+            .variant(craft::theme::Variant::GHOST)
             .icon(IconSpec::glyph(&super::detail::host::IconGlyph(crate::icons::Icon::ChevronLeft)))
             .show(ui);
         // Measurement must not publish automation targets or dispatch page actions.
@@ -186,7 +187,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             }
         }
         ui.label(RichText::new(&shown_name).font(t.semibold(15.0)).color(t.text));
-        let rename = Button::new(crate::i18n::tr("Rename Person…")).id_salt("person:rename").show(ui);
+        let rename = Button::new(crate::i18n::tr("Rename Person…")).id_salt("person:rename").variant(craft::theme::Variant::GHOST).show(ui);
         // Measurement must not publish automation targets or dispatch page actions.
         let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
         if real_pass {
@@ -199,8 +200,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         ui.label(RichText::new(count).color(t.text_dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(PAD - 4.0);
-            let photos =
-                Button::new(crate::i18n::tr("Show photos")).id_salt("person:photos").tooltip(crate::i18n::tr("Their photos in the grid")).show(ui);
+            let photos = Button::new(crate::i18n::tr("Show photos"))
+                .id_salt("person:photos")
+                .variant(craft::theme::Variant::GHOST)
+                .tooltip(crate::i18n::tr("Their photos in the grid"))
+                .show(ui);
             let clicked = photos.clicked();
             let response = photos.response;
             let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -284,7 +288,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             // beside the heading, above the line of text (which can be long)
             let r = Rect::from_min_size(pos2(title.right() + 14.0, heading.y - 12.0), vec2(120.0, 24.0));
             let label = if step == super::faces::Setup::TurnOn { "Turn on" } else { "Open Settings" };
-            let b = Button::new(label).id_salt("faces:setup").show_at(ui, r);
+            let b = Button::new(label).id_salt("faces:setup").variant(craft::theme::Variant::GHOST).show_at(ui, r);
             if super::detail::host::live(ui) {
                 register_response("faces:setup", r, &b.response);
                 if b.clicked() {

@@ -11,7 +11,7 @@ pub mod presets;
 pub mod segmask;
 pub mod settings;
 
-pub use controls::{CONTROLS, ControlSpec, Section, Track};
+pub use controls::{CONTROLS, ControlSpec, KelvinScale, Section, Track};
 pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, preset_settings};
 pub use segmask::{SegMask, with_grid_interner};
 pub use settings::*;
@@ -84,6 +84,7 @@ impl DevelopSettings {
                     n.entry(k).or_insert(Value::Null);
                 }
                 n.entry("measure_neutral").or_insert(Value::Bool(self.negative.measure_neutral));
+                n.entry("measure_border").or_insert(serde_json::json!(self.negative.measure_border));
             }
             o.insert("negative".into(), n);
         }
@@ -105,6 +106,8 @@ impl DevelopSettings {
     /// `channel_mixer` names single coefficients, not zero-filled rows. Out-of-range values are brought back
     /// into range ([`DevelopSettings::keep_in_range`]).
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
+        // a measurement that comes without its border was made at the default one: the photo's own border stays with its own measurement
+        let partial = &*presets::with_measurement_border(partial);
         let mut v = self.to_json_for_merge();
         presets::deep_merge(&mut v, partial);
         // An exact model identity is a single choice; a partial must never retain the
