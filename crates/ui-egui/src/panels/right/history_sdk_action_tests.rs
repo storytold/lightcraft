@@ -168,8 +168,9 @@ impl Frames {
                 return;
             }
             let menu_focus = self.hits.iter().find(|(key, hit)| key.contains("Menu:") && Some(hit.id) == focused);
-            // an ArrowDown that left the focus where it was has reached the end of the menu
-            if last == Some((focused, true)) {
+            // an ArrowDown that left the focus where it was has reached the end of the menu; the first key of a
+            // pointer-opened menu only starts the keyboard and never moves the focus, so it says nothing about the end
+            if last == Some((focused, true)) && trace.len() > 1 {
                 up = true;
             }
             trace.push((focused, menu_focus.map(|(key, _)| key.clone())));
