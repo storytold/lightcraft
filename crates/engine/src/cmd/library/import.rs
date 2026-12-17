@@ -103,7 +103,18 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     for k in &keywords {
         s.catalog.check_keyword_name(k).map_err(|e| bad("library.import", e.to_string()))?;
     }
+    let watch = match p.get("watchBatch") {
+        None => None,
+        Some(token) => Some(
+            token
+                .as_u64()
+                .filter(|_| mode == crate::import::ImportMode::Copy && on_deleted == crate::import::OnDeleted::Skip)
+                .and_then(|id| s.watched_copies.batch(id, &paths))
+                .ok_or_else(|| bad("library.import", "this Auto Import batch is no longer available"))?,
+        ),
+    };
     let opts = crate::import::ImportOptions {
+        watch,
         on_deleted,
         mode,
         preset,

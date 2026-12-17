@@ -1218,6 +1218,36 @@ fn import_example_keeps_the_missing_capture_date_after_another_scan() {
 }
 
 #[test]
+fn import_example_for_a_trashed_undated_file_matches_the_fresh_copy() {
+    let dir = Scratch::new("example-trash");
+    let mut h = app(&dir);
+    let file = dir.path("trip/a.png");
+    let added = h.app.run("library.import", json!({"paths":[file]})).unwrap();
+    h.app.run("photo.delete", json!({"ids":added["imported"]})).unwrap();
+    let candidates = lightcraft_engine::import::scan(&mut h.app.session, std::slice::from_ref(&file));
+    let mut opts = crate::import::ImportDialog::new(candidates);
+    opts.set_trashed(vec![true]);
+    opts.set_on_deleted("fresh");
+    opts.copy = true;
+    opts.destination = dir.path("Output");
+    opts.organize = "yearMonth".into();
+    opts.missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    let example = crate::import::example_destination(&h.app, &opts).unwrap();
+    h.app.run("library.importPreview", json!({"paths":[dir.path("trip/b.png")]})).unwrap();
+    let report = h
+        .app
+        .run(
+            "library.import",
+            json!({
+                "paths":[file], "destination":opts.destination, "mode":"copy", "organize":opts.organize,
+                "missingDate":"unknown", "onDeleted":opts.on_deleted
+            }),
+        )
+        .unwrap();
+    assert!(std::path::Path::new(&example).is_file(), "{example} was promised but not created: {report}");
+}
+
+#[test]
 fn auto_import_shows_a_placement_failure_and_retries_after_repair() {
     let dir = Scratch::new("auto-layout-task");
     let mut h = app(&dir);
@@ -1237,6 +1267,41 @@ fn auto_import_shows_a_placement_failure_and_retries_after_repair() {
     std::fs::remove_file(&blocked).unwrap();
     assert!(h.step_until(SETTLE, |h| photos(h) == 1));
     assert!(blocked.join("w.png").is_file());
+    h.app.session.import_defaults.auto_folder = None;
+    h.app.session.close_library().unwrap();
+}
+
+#[test]
+fn auto_import_backs_off_one_persistent_failure_without_delaying_new_arrivals() {
+    let dir = Scratch::new("auto-layout-backoff");
+    let mut h = app(&dir);
+    let lib = dir.0.join("Library");
+    h.app.session.open_library(&lib, false).unwrap();
+    let blocked = lib.join("Originals/Unknown Date");
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::write(&blocked, "not a folder").unwrap();
+    h.app.session.import_defaults.auto_copy = true;
+    h.app.session.import_defaults.auto_missing_date = lightcraft_engine::import::MissingDate::Unknown;
+    second_auto_import_listing(&mut h, &dir);
+    apply_auto_import_listing(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.ui.toast.take().is_some());
+    let next = |h: &mut Headless| {
+        assert!(h.step_until(T, |h| h.app.tasks.is_running("Auto Import")));
+        apply_auto_import_listing(h);
+    };
+    next(&mut h);
+    assert!(h.app.import.is_some(), "first retry");
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(h.app.ui.toast.is_none(), "no repeated alert for the same failure");
+    std::fs::remove_file(&blocked).unwrap();
+    write_png(&dir.path("watch/new.png"), 6);
+    next(&mut h);
+    assert!(h.app.import.is_none(), "the repeatedly failing arrival waits");
+    next(&mut h);
+    assert!(h.step_until(T, |h| h.app.import.is_none()));
+    assert!(blocked.join("new.png").is_file());
+    assert!(!blocked.join("w.png").exists());
     h.app.session.import_defaults.auto_folder = None;
     h.app.session.close_library().unwrap();
 }

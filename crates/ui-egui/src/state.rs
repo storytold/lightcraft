@@ -526,6 +526,9 @@ pub struct UiState {
     /// scanning).
     #[serde(skip)]
     pub auto_import_at: f64,
+    /// Per-arrival delays after repeated failures to place a watched copy.
+    #[serde(skip)]
+    pub(crate) auto_import_retries: crate::import::AutoRetries,
     /// The watched folder that couldn't be listed and why, as the last listing found it: logged once when it
     /// starts and once when the folder can be read again, and shown in Settings ▸ Import.
     #[serde(skip)]
@@ -1002,6 +1005,7 @@ impl Default for UiState {
             external_failed: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
+            auto_import_retries: Default::default(),
             auto_import_error: None,
             sidecar_retry_at: 0.0,
             sidecars_waiting_in: None,

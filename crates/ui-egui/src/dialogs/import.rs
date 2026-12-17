@@ -51,6 +51,7 @@ pub use scan::{ScanTask, browse, open, poll_scan, running};
 #[cfg(test)]
 pub(crate) use tags::tag_toggle;
 pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_warning};
+pub(crate) use task::AutoRetries;
 pub use task::{ImportTask, start, start_paths, tick};
 
 /// The review and the watched folder offer the same layouts and fallback choices.

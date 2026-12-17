@@ -55,6 +55,49 @@ pub struct ImportTask {
     guard: Option<lightcraft_engine::activity::TaskGuard>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AutoRetries(std::collections::HashMap<String, Retry>);
+
+#[derive(Clone, Debug, Default)]
+struct Retry {
+    after: f64,
+    delay: f64,
+}
+
+impl AutoRetries {
+    /// Retry once on the next scan, then wait longer between attempts. Announce
+    /// each new failure without repeating a toast for an unchanged arrival.
+    fn record(&mut self, paths: Vec<String>, now: f64) -> bool {
+        let mut new = false;
+        for path in paths {
+            let retry = self.0.entry(path).or_default();
+            new |= retry.delay == 0.0;
+            retry.after = now + retry.delay;
+            retry.delay = (retry.delay * 2.0).clamp(30.0, 300.0);
+        }
+        new
+    }
+
+    /// A file that disappeared, changed size or completed loses its delay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn filter(&mut self, listing: &mut Vec<(String, u64)>, session: &lightcraft_engine::Session, now: f64) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut previous = std::mem::take(&mut self.0);
+        listing.retain(|(path, size)| {
+            if let Some(retry) = previous.remove(path)
+                && session.auto_import_seen.get(path) == Some(size)
+            {
+                let ready = now >= retry.after;
+                self.0.insert(path.clone(), retry);
+                return ready;
+            }
+            true
+        });
+    }
+}
+
 impl ImportTask {
     /// Whether it has its row in the activity list yet (it gets one on its first tick).
     pub fn listed(&self) -> bool {
@@ -332,6 +375,10 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                 task.run = Some(run);
             }
             Err(e) => {
+                let unfinished = app.session.finish_auto_import(task.params["watchBatch"].as_u64());
+                if !unfinished.is_empty() && !app.ui.auto_import_retries.record(unfinished, app.tick_now()) {
+                    return;
+                }
                 log::warn!("import: {e}");
                 app.toast(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
                 return;
@@ -589,9 +636,17 @@ fn undo_label(task: &ImportTask) -> String {
 /// The import is done (or cancelled): one undo step, show and select the first photo (unless the
 /// user chose another meanwhile), say what happened.
 fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
+    let unfinished = app.session.finish_auto_import(task.params["watchBatch"].as_u64());
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     app.session.merge_undo(steps, &undo_label(&task));
     if task.auto || task.browse {
+        if task.auto && !task.cancelled && task.failed > 0 {
+            let other_failures = task.failed > unfinished.len();
+            let first = app.ui.auto_import_retries.record(unfinished, app.tick_now());
+            if !first && !other_failures && task.imported == 0 && task.warnings.is_empty() {
+                return;
+            }
+        }
         quiet_finish(app, ctx, &task);
         return;
     }

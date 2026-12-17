@@ -1804,6 +1804,119 @@ fn a_failed_auto_import_save_keeps_the_previous_layout_for_the_next_arrival() {
 }
 
 #[test]
+fn auto_import_reserves_a_copy_until_the_worker_finishes() {
+    let root = temp_dir("auto-reserve");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    write_png(&watch.join("arrival.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"organize":"flat"})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let work = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    assert!(work["import"].is_object());
+    let overlap = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&overlap, "imported"), 0, "{overlap}");
+    assert!(!lib.join("Originals/arrival.png").exists());
+    // Cancelling before the first prepared batch releases the reservation.
+    s.finish_auto_import(work["import"]["watchBatch"].as_u64());
+    let retry = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    assert!(s.execute("library.import", &work["import"]).is_err(), "a late handoff must not consume the new batch");
+    let result = s.execute("library.import", &retry["import"]).unwrap();
+    assert_eq!(ids(&result, "imported"), 1, "{result}");
+    assert!(lib.join("Originals/arrival.png").is_file());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_failed_manual_copy_does_not_finish_a_watched_arrival() {
+    let root = temp_dir("auto-manual-skip");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    let file = watch.join("arrival.png");
+    write_png(&file, 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"organize":"flat"})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, vec![0; bytes.len()]).unwrap();
+    let failed = s.execute("library.import", &json!({"paths":[file],"mode":"copy","onDeleted":"skip"})).unwrap();
+    assert_eq!(ids(&failed, "failed"), 1, "{failed}");
+    std::fs::write(&file, bytes).unwrap();
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_reuses_the_copy_after_a_rejected_catalog_batch() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let root = temp_dir("auto-rejected");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    write_png(&watch.join("arrival.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"organize":"flat"})).unwrap();
+    // Occupy the last allocatable ID so AddPhoto rejects the prepared batch.
+    let id = PhotoId(u64::MAX);
+    let blocker = Photo::new(id, Source::File { path: "occupied.png".into() }, "occupied.png", "PNG", 1, 1, CLOCK);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(blocker) }).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({}));
+    assert!(scan(&mut s).is_err());
+    let out = lib.join("Originals");
+    let copy = out.join("arrival.png");
+    assert!(copy.is_file());
+    assert!(scan(&mut s).is_err());
+    assert_eq!(out.read_dir().unwrap().count(), 1, "a retry left an extra copy");
+    // Someone has replaced that placement since the error. Leave it intact
+    // and remember the new, numbered copy across the next failed commit.
+    write_png(&copy, 9);
+    let replacement = std::fs::read(&copy).unwrap();
+    assert!(scan(&mut s).is_err());
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    let report = scan(&mut s).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert_eq!(out.read_dir().unwrap().count(), 2, "one replacement and one copy");
+    assert_eq!(std::fs::read(&copy).unwrap(), replacement);
+    let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("expected a copy") };
+    assert_ne!(Path::new(path), copy);
+    assert_eq!(std::fs::read(path).unwrap(), std::fs::read(watch.join("arrival.png")).unwrap());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn manual_imports_keep_linked_destination_and_backup_folders() {
+    let root = temp_dir("manual-linked-folders");
+    let (dest, backup) = (root.join("Photos"), root.join("Backup"));
+    let (album, mirror) = (root.join("Volume"), root.join("Mirror"));
+    for (folder, target) in [(&dest, &album), (&backup, &mirror)] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::create_dir_all(target).unwrap();
+        std::os::unix::fs::symlink(target, folder.join("Trips")).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    for (seed, mode) in [(1, "copy"), (2, "move")] {
+        let name = format!("{mode}.png");
+        let file = root.join("Card").join(&name);
+        write_png(&file, seed);
+        let r = s
+            .execute("library.import", &json!({"paths":[file],"mode":mode,"destination":dest,"backup":backup,"organize":"Trips/{date:%Y}"}))
+            .unwrap();
+        assert_eq!(ids(&r, "imported"), 1, "{r}");
+        assert_eq!(ids(&r, "backups"), 1, "{r}");
+        assert_eq!(file.exists(), mode == "copy");
+        for folder in [&album, &mirror] {
+            assert!(folder.read_dir().unwrap().flatten().any(|d| d.path().join(&name).is_file()), "{r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn auto_import_reports_and_retries_only_the_files_it_could_not_place() {
     for worker in [false, true] {
         let root = temp_dir(if worker { "auto-placement-task" } else { "auto-placement" });

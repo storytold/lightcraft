@@ -43,6 +43,10 @@ mod naming;
 mod reads;
 mod scan;
 mod types;
+mod watch;
+
+pub use watch::WatchBatch;
+pub(crate) use watch::WatchedCopies;
 
 pub(crate) use commit::start_from_file;
 #[cfg(not(target_arch = "wasm32"))]

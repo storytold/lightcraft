@@ -1527,7 +1527,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Import Now",
             [],
             None,
-            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return the `library.import` params as `import` instead of importing)} — add the watched folder's new photos (partial files wait, failed copies retry on the next scan) → {imported, folder, failed?: [[path, error]], warnings?: [{path, code, profile?, mode?, fields?}], import?}",
+            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return `import` to pass unchanged to `library.import` in this session, including the watchBatch reservation for copies)} — add the watched folder's new photos (partial files wait, failed copies can be retried) → {imported, folder, failed?: [[path, error]], warnings?: [{path, code, profile?, mode?, fields?}], import?}",
             always,
             |s, p| {
                 let Some(folder) = s.import_defaults.auto_folder.clone() else { return Ok(json!({"imported": [], "folder": null})) };
@@ -1547,7 +1547,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let mut fresh = Vec::new();
                 for (ps, size) in listing {
-                    if known.contains(&ps) {
+                    if known.contains(&ps) || s.watched_copies.pending(&ps) {
                         continue;
                     }
                     // A completed or deliberately skipped file is not tried again.
@@ -1567,6 +1567,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // is still in the watched folder (a copy's source is not a known path)
                 let mut params = json!({"paths": fresh, "mode": mode, "onDeleted": "skip"});
                 if s.import_defaults.auto_copy {
+                    params["watchBatch"] = json!(s.watched_copies.reserve(&fresh));
                     if let Some(organize) = &s.import_defaults.auto_organize {
                         params["organize"] = json!(organize);
                     }
@@ -1591,6 +1592,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let sel = s.selection.clone();
                 let r = s.execute("library.import", &params);
+                // Validation can fail before the import starts.
+                if r.is_err() {
+                    s.finish_auto_import(params["watchBatch"].as_u64());
+                }
                 // arriving photos don't take over the selection
                 s.selection = sel;
                 let r = r?;
@@ -1702,8 +1707,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("library.import", "no paths"));
                 }
                 let undo0 = s.undo.len();
-                let report = crate::import::import_with(s, &req.paths, &req.opts)?;
-                let report = import_batch_done(s, report, req.album, req.album_name.as_deref())?;
+                let report = crate::import::import_with(s, &req.paths, &req.opts);
+                s.finish_auto_import(p["watchBatch"].as_u64());
+                let report = import_batch_done(s, report?, req.album, req.album_name.as_deref())?;
                 // one undo step for the whole import
                 let ids_of = |k: &str| -> Vec<u64> { report[k].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default() };
                 let (imported, restored) = (ids_of("imported"), ids_of("restored"));

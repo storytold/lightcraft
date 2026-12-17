@@ -45,6 +45,8 @@ impl OnDeleted {
 /// What an import does besides adding the photos.
 #[derive(Clone, Debug, Default)]
 pub struct ImportOptions {
+    /// Present only on a Copy handed out by a watched-folder scan.
+    pub watch: Option<super::WatchBatch>,
     /// A file that is in Recently Deleted: restore (default), skip, or import afresh.
     pub on_deleted: OnDeleted,
     pub mode: ImportMode,
