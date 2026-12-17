@@ -52,6 +52,16 @@ Overrides (read once at launch):
 - else `WGPU_BACKEND` (wgpu's own variable, same names) — before #136 only the window honoured it,
   the compute device always used Vulkan + DX12 (+ Metal).
 - `LIGHTCRAFT_GPU=0`: GPU rendering off for the process (the window is unaffected).
+- `LIGHTCRAFT_GPU=1` (also `on`, `true`, `yes`): GPU rendering on whatever the card. It overrides the
+  older-AMD rule below (the preference still applies in the app).
+- On macOS, an older AMD card (GCN up to Polaris, driven by `AMDRadeonX4000`: Radeon R7/R9 M-series,
+  HD 7000/8000, FirePro D300/D500/D700, Radeon Pro 450–580X, RX 460–590; `backend::is_older_amd`) keeps the
+  GPU off for the process, because GPU rendering has frozen the whole Mac there (issues #5813, #5951). The
+  card `pick_adapter` would choose is looked up once, adapter only, never a device. The CLI and MCP
+  stay on the CPU unless `LIGHTCRAFT_GPU=1`. The desktop app lets its preference decide instead
+  (`gpu::allow_older_amd`): the first start on such a Mac saves *Use the GPU for rendering* unchecked
+  (`olderAmdChecked` in `ui.json`) with a notice, and after that the checkbox rules, live. The AI mask
+  model (SAM 3 on Metal) follows the same switch.
 - Both `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` also keep AI Denoise, the face models
   and the AI mask model (SAM 3 on Metal) on the CPU.
 - `LIGHTCRAFT_GPU_ADAPTER=<part of a card's name>` (any case, e.g. `4070`, `radeon`, `"rtx 4070 super"`):
@@ -126,7 +136,10 @@ hung inside the Vulkan loader as it opened the driver.
 `~/.config/lightcraft`) just before the compute device is created and its kernels are compiled (and, on the first
 AI denoise, before that network's kernels are) and removes it as soon as that returns, successfully or
 not (issue #250: Apple's Metal compiler, `MTLCompilerService`, aborting on a kernel on an older Intel
-Mac). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
+Mac). The file is flushed to disk when it is written, as a machine reset can follow. It also covers
+GPU renders (#5951): from the start of each render until the first one in the process has finished on the GPU, and
+afterwards only for a render that has run longer than 5 s (a watcher thread writes it then, and
+removes it when that render ends; renders that finish sooner touch no file). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
 (`gpu: rendering on the CPU: …`) and renders stay on the CPU. `LIGHTCRAFT_GPU=0` (or Settings ▸
 uncheck *Use the GPU for rendering*) forces the CPU path from the start. If the marker is still there at the next launch, the process died inside
 the driver: LightCraft starts with GPU rendering off (the preference is saved unchecked), removes the
@@ -186,6 +199,17 @@ photos render on the CPU, and the restarted window says why. A second loss withi
 restart, or launch files still waiting for the library chooser, end in the "LightCraft stopped"
 dialog instead, and the next start renders on the CPU; a `--memory` session also stops, but records
 nothing. Turn the GPU back on in Settings ▸ Performance after a driver update.
+
+**The whole Mac freezes or restarts while photos render (macOS, older AMD cards; issues #5813, #5951).**
+On Radeon cards driven by `AMDRadeonX4000` (a MacBook Pro with a Radeon Pro 4xx/5xx or R9 M-series,
+an iMac or Mac Pro with an older Radeon or FirePro) the driver can hang in GPU rendering and take
+WindowServer, and then the Mac, with it. LightCraft starts with GPU rendering off on such a Mac and says
+so. Turn it on in Settings ▸ Performance ▸ *Use the GPU for rendering* at your own risk. If a freeze or
+reset happens while it is on, the render marker above is found at the next launch and the GPU goes off
+again. Start with `LIGHTCRAFT_GPU=0` to keep GPU rendering off for certain. If the window itself
+freezes, `LIGHTCRAFT_GPU_BACKEND=glow` draws it with OpenGL instead of Metal. `LIGHTCRAFT_GPU=1`
+overrides the older-AMD rule for that start. A render that came back with pixels the GPU never wrote ("incomplete image") is
+recorded in `gpu-lost.marker` too, so the next launch renders on the CPU.
 
 **Window never appears, "not responding" (Windows, NVIDIA; issue #374).** With *Shader Cache Size*
 set to **Disabled** in NVIDIA Control Panel (Manage 3D settings → Global Settings), NVIDIA's driver
