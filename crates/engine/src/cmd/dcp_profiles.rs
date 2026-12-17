@@ -78,7 +78,7 @@ pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
     (here != saved && here.is_file()).then_some(here)
 }
 
-/// `.dcp` files under `paths` (folders searched).
+/// `.dcp` files under `paths` (folders searched), each once, as first given.
 pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
     let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
     let mut out = Vec::new();
@@ -90,6 +90,9 @@ pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
             out.push(path.to_path_buf());
         }
     }
+    // a folder and a file in it, overlapping folders or two spellings of one file: list it once
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|f| seen.insert(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())));
     out
 }
 
