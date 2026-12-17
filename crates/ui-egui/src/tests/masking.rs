@@ -3844,3 +3844,27 @@ fn the_component_list_marks_an_inversion_between_components() {
     assert!(above.center().y < marks[0].1.center().y && marks[0].1.center().y < below.center().y, "{above:?} {:?} {below:?}", marks[0].1);
     assert!(h.painted_text().iter().any(|t| t.contains("Inverted above")), "{:?}", h.painted_text());
 }
+
+/// The "Inverted above" marker is a label a screen reader reads with the component rows: an AccessKit Label node with
+/// that text where the marker is drawn. Before, it was only painted (and registered for tests), so nothing announced it.
+#[test]
+fn the_inversion_marker_is_announced_to_a_screen_reader() {
+    let mut h = detail("panel.masking");
+    h.view.ctx.enable_accesskit();
+    exec(&mut h, "mask.brushStroke", json!({"points": [[0.2, 0.2]]}));
+    exec(&mut h, "mask.invert", json!({}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "linear", "start": [0.0, 0.0], "end": [0.0, 0.1]}));
+    h.settle(SETTLE);
+    h.step();
+    let mark = h.app.widgets.iter().find(|(w, _)| w == "componentInversion:1").map(|(_, r)| *r).expect("the marker is drawn");
+    let tree = h.view.accesskit.as_ref().expect("an accessibility tree");
+    let node = tree
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == egui::accesskit::Role::Label && n.label().or(n.value()).is_some_and(|l| l.contains("Inverted above")))
+        .expect("a Label node for the marker");
+    let b = node.bounds().expect("the node has bounds");
+    let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+    assert!(mark.expand(1.0).contains(at), "the node {b:?} is where the marker {mark:?} is drawn");
+}
