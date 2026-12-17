@@ -195,6 +195,67 @@ fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     assert_eq!(open(&store.crash_copy(), false).develop_of(id).unwrap(), editing.develop);
 }
 
+/// An automatic lens sweep must not make the save write a library upgrade it can't: while the upgrade is
+/// deferred, measured shading waits, and every other change keeps saving. Once the library is upgraded the same
+/// result applies and is saved.
+#[test]
+fn automatic_lens_shading_waits_for_a_deferred_upgrade() {
+    use crate::cmd::lens_refresh::{Missing, apply};
+    use crate::media::ProbeInfo;
+    use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
+    use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, EmbeddedWarp, LensSource, VignettePolynomial};
+
+    let warp = EmbeddedWarp { planes: [[1.0, -0.01, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() };
+    let partial = EmbeddedLens { warp: Some(warp), source: LensSource::Database, ..Default::default() };
+    let shading = EmbeddedVignette { k: VignettePolynomial::Attenuation { attenuation: [-0.8, -0.3, 0.05] }, radius: 0.6, ..Default::default() };
+    let complete = EmbeddedLens { vignette: Some(shading), ..partial };
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::File { path: "/photos/1.cr3".into() }, "1.cr3", "CR3", 600, 400, "");
+    photo.kind = MediaKind::Raw;
+    photo.embedded_lens = Some(Box::new(partial));
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":19,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+
+    let result = |s: &Session| {
+        let path = s.catalog.photo(id).unwrap().library_file().unwrap().to_string();
+        let item = Missing { id, path, checked: "stamp".into(), lookup: String::new(), complete_only: true, automatic: true };
+        vec![(item, Ok(ProbeInfo { embedded_lens: Some(complete), ..Default::default() }))]
+    };
+    let results = result(&s);
+    let found = apply(&mut s, results).unwrap();
+    let held = s.catalog.photo(id).unwrap();
+    assert!(found.is_empty(), "nothing was applied");
+    assert_eq!(held.embedded_lens.as_deref(), Some(&partial), "the profile is kept");
+    assert!(held.lens_checked.is_empty(), "and the photo is tried again later");
+    s.persist().unwrap();
+    assert_eq!(s.unsaved(), None);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    assert_eq!(s.unsaved(), None, "later changes still save");
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 3);
+
+    // the library is upgraded on the next open; the same result then applies and is saved
+    drop(s);
+    store.set_failing(false);
+    let mut s = open(&store, false);
+    let results = result(&s);
+    assert_eq!(apply(&mut s, results).unwrap(), [id]);
+    s.persist().unwrap();
+    assert_eq!(s.unsaved(), None);
+    for _ in 0..2 {
+        let reopened = open(&store.crash_copy(), false);
+        let saved = reopened.catalog.photo(id).unwrap();
+        assert_eq!(saved.embedded_lens.as_deref(), Some(&complete));
+        assert_eq!(saved.rating, 3);
+    }
+}
+
 #[test]
 fn reload_whose_save_fails_still_supersedes_an_older_read() {
     use crate::{cmd::reload, media::ProbeInfo};
@@ -776,6 +837,25 @@ fn opening_another_library_over_unsaved_settings_fails_and_keeps_this_one() {
     s.open_library_in(other, false).unwrap();
     let prefs = files.files.files.lock().unwrap().get("prefs.json").cloned().unwrap_or_default();
     assert!(String::from_utf8_lossy(&prefs).contains(&id.0.to_string()), "written before the switch");
+}
+
+/// The same for presets.json: a preset group made while it can't be written isn't dropped by
+/// opening another library, which fails until it is written.
+#[test]
+fn opening_another_library_over_unsaved_presets_fails_and_keeps_this_one() {
+    let files = Flaky::default();
+    let mut s = open_files(&files);
+    files.set_failing(true);
+    s.execute("preset.createGroup", &json!({"name": "Clients"})).unwrap();
+    let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    let e = s.open_library_in(other, false).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert!(s.presets.created_groups().contains("Clients"), "this library's group is still held");
+    files.set_failing(false);
+    let other = LibraryStores { dir: "other".into(), catalog: Box::new(MemStore::new()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(other, false).unwrap();
+    let presets = files.files.files.lock().unwrap().get("presets.json").cloned().unwrap_or_default();
+    assert!(String::from_utf8_lossy(&presets).contains("Clients"), "written before the switch");
 }
 
 /// Opening another library while this one's changes are still queued (the catalog log couldn't

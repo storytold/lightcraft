@@ -246,7 +246,7 @@ pub enum Op {
         id: PhotoId,
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     },
-    /// The lens database a lens-profile lookup read a photo's file against and found no profile in (see
+    /// Database and lookup rules used in a failed attempt to find or complete a lens profile (see
     /// [`Photo::lens_checked`]; empty = none). Bookkeeping: nothing a tally or a render depends on.
     SetLensChecked {
         id: PhotoId,
