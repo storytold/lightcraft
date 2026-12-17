@@ -735,7 +735,11 @@ fn a_waiting_export_checks_the_originals_catalogued_while_it_waited() {
     s.execute("library.import", &json!({"paths": [later.to_string_lossy()]})).unwrap();
     crate::export::refresh_guards(std::slice::from_mut(&mut waiting), s.original_guard());
     let mut write = |path: &str, bytes: &[u8]| crate::export::write_file(path, bytes);
-    let files = run_batch(vec![waiting], &o, &to, &mut write, &|p| std::path::Path::new(p).exists(), false, &mut |_, _| true).unwrap();
+    let files =
+        run_batch(vec![waiting], &o, &to, &mut write, crate::export::Disk::with_exists(&|p| std::path::Path::new(p).exists()), false, &mut |_, _| {
+            true
+        })
+        .unwrap();
     assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{files:?}");
     assert_eq!(std::fs::read(&later).unwrap(), theirs, "the photo catalogued while the export waited is untouched");
     let _ = std::fs::remove_dir_all(&dir);
@@ -755,7 +759,11 @@ fn a_waiting_export_keeps_its_library_s_originals_across_a_library_switch() {
     let (other, _, other_dir, _, _) = library_with_jpeg("export-waited-switch-other");
     crate::export::refresh_guards(std::slice::from_mut(&mut waiting), other.original_guard());
     let mut write = |path: &str, bytes: &[u8]| crate::export::write_file(path, bytes);
-    let files = run_batch(vec![waiting], &o, &to, &mut write, &|p| std::path::Path::new(p).exists(), false, &mut |_, _| true).unwrap();
+    let files =
+        run_batch(vec![waiting], &o, &to, &mut write, crate::export::Disk::with_exists(&|p| std::path::Path::new(p).exists()), false, &mut |_, _| {
+            true
+        })
+        .unwrap();
     assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{files:?}");
     assert_eq!(std::fs::read(&src).unwrap(), original, "the original of the library it was asked in is untouched");
     let _ = std::fs::remove_dir_all(&dir);
