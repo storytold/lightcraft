@@ -110,7 +110,8 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 /// colour data, as-shot white balance, opcode lists (embedded lens corrections), metadata — read
 /// from the headers without decompressing the pixel data, for imports. Equal to
 /// [`RawImage::info`] of the decoded image. Black and white levels are not included (some formats
-/// measure them from the samples).
+/// measure them from the samples), nor is the baseline exposure that makes up for a white level raised from the
+/// samples ([`ColorData::white_extension_ev`]).
 ///
 /// A few formats derive part of this from the samples themselves (Nikon NEF: optically masked trailing columns;
 /// Olympus ORF: the bit depth of 16-bit files, and the CFA phase of files without an Exif `CFAPattern`; Pentax PEF
@@ -192,10 +193,16 @@ pub struct ColorData {
     pub analog_balance: Option<[f64; 3]>,
     pub as_shot_neutral: Option<[f64; 3]>,
     pub as_shot_white_xy: Option<Xy>,
-    /// EV to add for a "normal" rendering (`BaselineExposure` + `BaselineExposureOffset`).
-    /// A full CR3 decode also includes compensation for sample-derived white headroom;
-    /// a header-only probe cannot determine that adjustment.
+    /// EV to add for a "normal" rendering (`BaselineExposure` + `BaselineExposureOffset`), including
+    /// [`Self::white_extension_ev`].
     pub baseline_exposure: f64,
+    /// How far the decoder raised the white level above the one the file states, in stops, and added to
+    /// [`Self::baseline_exposure`] so the samples under the old level render as before: a CR3 whose samples run past
+    /// Canon's stated white level (`docs/cr3.md` → White level). The samples at or above the stated level are what
+    /// the camera clipped, and the camera-look fit still leaves them out (`camera_preview::look_fit::sensor_clip`).
+    /// 0 for every other file, and after a merge or a DNG export. Not a DNG tag.
+    #[serde(default)]
+    pub white_extension_ev: f64,
     /// `BaselineSharpness`: sharpening relative to a reference camera (`None`: the DNG default,
     /// 1). Read and written back by DNG export; rendering doesn't use it yet.
     #[serde(default)]
@@ -210,6 +217,16 @@ pub struct ColorData {
     /// matrices a Kelvin scale ([`kelvin_presets`]). Not a DNG tag: nothing else reads it.
     #[serde(default)]
     pub kelvin_presets: Option<kelvin_presets::KelvinPresets>,
+}
+
+impl ColorData {
+    /// The colour data as the file states it, without the decoder's white-level extension
+    /// ([`Self::white_extension_ev`]), which a header probe can't see.
+    fn into_stated(mut self) -> ColorData {
+        self.baseline_exposure -= self.white_extension_ev;
+        self.white_extension_ev = 0.0;
+        self
+    }
 }
 
 /// A decoded raw image.
@@ -266,7 +283,7 @@ impl RawImage {
             active_area: self.active_area,
             crop: self.crop,
             orientation: self.orientation,
-            color: self.color.clone(),
+            color: self.color.clone().into_stated(),
             wb_multipliers: self.wb_multipliers,
             opcodes: self.opcodes.clone(),
             metadata: self.metadata.clone(),
@@ -287,7 +304,7 @@ impl RawImage {
             active_area: self.active_area,
             crop: self.crop,
             orientation: self.orientation,
-            color: self.color,
+            color: self.color.into_stated(),
             wb_multipliers: self.wb_multipliers,
             opcodes: self.opcodes,
             metadata: self.metadata,

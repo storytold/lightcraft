@@ -34,13 +34,36 @@ const D750_COLORCHECKER: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Three Canon EOS RP CR3s released under CC0 by jensgoemaere (github.com/jensgoemaere/lightcraft-cr3-samples), pinned
+/// to one commit, identifying metadata removed: the moon at ISO 3200, a barn with 16 % of its samples clipped and the
+/// eclipse sun among 13 000 hot pixels. Canon states 14558 for their white level while the sensor piles up at 16383;
+/// they pin the decoder's raise and the camera-look fit around it (issue #2053). Downloaded into `corpus/raw/` beside
+/// the raw.pixls.us samples. Fields: file name, URL, SHA-256.
+const RP_WHITE_LEVEL: &[(&str, &str, &str)] = &[
+    (
+        "cr3-canon-rp-moon-iso3200.cr3",
+        "https://raw.githubusercontent.com/jensgoemaere/lightcraft-cr3-samples/ccb18a63b1b2ce3b10ea1a7c1954d43ecf320dc7/raw/cr3-canon-rp-moon-iso3200.cr3",
+        "f2481e90259f7ebc52b1286c90d4a5a7ee26d9ba621bf42fe2ae576220d6c071",
+    ),
+    (
+        "cr3-canon-rp-barn-clipped.cr3",
+        "https://raw.githubusercontent.com/jensgoemaere/lightcraft-cr3-samples/ccb18a63b1b2ce3b10ea1a7c1954d43ecf320dc7/raw/cr3-canon-rp-barn-clipped.cr3",
+        "d6e2ce58540e6f3bda1a95bb208948d9bcf875aa21a39e50a5ba079f93103be7",
+    ),
+    (
+        "cr3-canon-rp-eclipse-hotpixels.cr3",
+        "https://raw.githubusercontent.com/jensgoemaere/lightcraft-cr3-samples/ccb18a63b1b2ce3b10ea1a7c1954d43ecf320dc7/raw/cr3-canon-rp-eclipse-hotpixels.cr3",
+        "1430a693a86f5f80ab31a115762a06392f86567ffe96d6689229703a3fb41181",
+    ),
+];
+
 pub(crate) fn cmd_corpus(download: bool) -> Result<(), String> {
     let corpus = root().join("corpus");
     println!(
         "Test corpora live under {} (git-ignored, never committed).
 Tests that use a corpus skip cleanly when it is absent.
 
-  corpus/raw/        raw.pixls.us samples (CC0) — lightcraft-raw decodes every file.
+  corpus/raw/        raw.pixls.us samples (CC0) — lightcraft-raw decodes every file — and three EOS RP CR3s (CC0, jensgoemaere)
   corpus/images/     CC0 / public-domain JPEG/PNG/TIFF/HEIC samples (optional)
   corpus/d750-colorchecker/  Nikon D750 ColorChecker set (CC0, dieli): a .dcp, chart NEFs, Lightroom renders
 ",
@@ -51,6 +74,7 @@ Tests that use a corpus skip cleanly when it is absent.
     }
     let mut bad = Vec::new();
     fetch_pinned(&corpus.join("raw"), RAW_SAMPLES, &mut bad)?;
+    fetch_pinned(&corpus.join("raw"), RP_WHITE_LEVEL, &mut bad)?;
     fetch_pinned(&corpus.join("d750-colorchecker"), D750_COLORCHECKER, &mut bad)?;
     if bad.is_empty() {
         return Ok(());
@@ -91,11 +115,11 @@ fn fetch_pinned(dest: &Path, files: &[(&str, &str, &str)], bad: &mut Vec<String>
 
 #[cfg(test)]
 mod corpus_tests {
-    use super::{D750_COLORCHECKER, RAW_SAMPLES};
+    use super::{D750_COLORCHECKER, RAW_SAMPLES, RP_WHITE_LEVEL};
 
     #[test]
     fn every_sample_has_a_unique_name_and_a_sha256() {
-        for set in [RAW_SAMPLES, D750_COLORCHECKER] {
+        for set in [RAW_SAMPLES, D750_COLORCHECKER, RP_WHITE_LEVEL] {
             let mut names: Vec<_> = set.iter().map(|s| s.0).collect();
             names.sort_unstable();
             names.dedup();
@@ -103,6 +127,14 @@ mod corpus_tests {
             for (name, _, sha256) in set {
                 assert!(sha256.len() == 64 && sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{name}: not a lowercase sha256");
             }
+        }
+    }
+
+    #[test]
+    fn the_rp_white_level_set_is_pinned_to_one_commit_and_shares_no_name() {
+        for (name, url, _) in RP_WHITE_LEVEL {
+            assert!(url.contains("/ccb18a63b1b2ce3b10ea1a7c1954d43ecf320dc7/raw/") && url.ends_with(name), "{name}: {url}");
+            assert!(RAW_SAMPLES.iter().all(|s| s.0 != *name), "{name} is also a raw.pixls.us sample in corpus/raw/");
         }
     }
 

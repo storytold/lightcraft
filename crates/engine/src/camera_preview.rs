@@ -39,8 +39,9 @@ use hue_sat::{MIN_LUMINANCE_KEPT, NO_LUMINANCE_KEPT, fit_hue_sat, hue_saturation
 pub(crate) use look_fit::fit_preview;
 #[cfg(test)]
 use look_fit::{
-    FIT_PREVIEW_MAX_PIXELS, ProxyFrame, SENSOR_CLIP, at_most, camera_vignetting_amount, clips_more, correct_vignetting, fit_dng_tone, fit_look,
-    fit_look_with, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour, without_clipped,
+    FIT_PREVIEW_MAX_PIXELS, ProxyFrame, SENSOR_CLIP, at_most, camera_vignetting_amount, clip_mask, clips_more, correct_vignetting, fit_dng_tone,
+    fit_look, fit_look_with, sensor_clip, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour,
+    without_clipped,
 };
 #[cfg(test)]
 use mono::{fit_dark_tone, fit_tone_only, monochrome, monochrome_look, to_prophoto};
@@ -107,7 +108,9 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an X-T50), so the fit keeps the brightest unclipped pixels.
 /// 33: a fitted matrix that tints grey by more than MAX_NEUTRAL_TINT is refitted with the smallest neutral anchor that brings grey back (#5230).
 /// 34: allow a well-measured minority colour to determine the per-photo matrix (#4972).
-pub const LOOK_VERSION: u32 = 34;
+/// 35: a CR3 whose white level the decoder raised to where the sensor saturates leaves the samples at or above Canon's
+/// stated level out of the fit again, as the camera clipped them (`look_fit::sensor_clip`, #2053).
+pub const LOOK_VERSION: u32 = 35;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

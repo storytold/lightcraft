@@ -40,6 +40,7 @@ impl DcpProfile {
             as_shot_neutral: color.as_shot_neutral,
             as_shot_white_xy: color.as_shot_white_xy,
             baseline_exposure: color.baseline_exposure + self.color.baseline_exposure,
+            white_extension_ev: color.white_extension_ev,
             baseline_sharpness: color.baseline_sharpness,
             profile: crate::profile::ProfileLook { gain_table_map: color.profile.gain_table_map.clone(), ..self.color.profile.clone() },
             kelvin_presets: color.kelvin_presets.clone(),

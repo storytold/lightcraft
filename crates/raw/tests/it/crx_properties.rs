@@ -30,13 +30,6 @@
 use lightcraft_raw::{RawData, RawError, RawFormat, RawImage, decode, probe, probe_info};
 use proptest::prelude::*;
 
-/// The header probe can't see what only the samples tell: a full CR3 decode adds the white headroom
-/// it found to `baseline_exposure`. Everything else must match.
-fn without_baseline(mut info: lightcraft_raw::RawInfo) -> lightcraft_raw::RawInfo {
-    info.color.baseline_exposure = 0.0;
-    info
-}
-
 // --- reference entropy coders (mirrors of the decoder's documented bitstream grammar) ---
 
 /// MELCODE run-index table (crx.rs `RUN_EXPONENT`).
@@ -639,6 +632,26 @@ fn lossless_file((width, height): (usize, usize), values: &[i32]) -> Fixture {
     Fixture { file: wrap(&coding, width as u32, height as u32, &sample, None), expected }
 }
 
+/// A lossless CR3 (one tile, 14-bit RGGB, `width` x `height`, both even) whose samples are `sample(x, y)`, with a
+/// Canon `uuid` box holding `cmt3`: a maker-note TIFF, where `ColorData` states the levels and the white balance.
+pub(crate) fn lossless_cr3_with_maker_note((width, height): (usize, usize), sample: impl Fn(usize, usize) -> u16, cmt3: &[u8]) -> Vec<u8> {
+    let (plane_w, plane_h) = (width / 2, height / 2);
+    let planes: [Vec<i32>; 4] = std::array::from_fn(|p| {
+        (0..plane_w * plane_h).map(|i| i32::from(sample(2 * (i % plane_w) + p % 2, 2 * (i / plane_w) + p / 2)) - 8192).collect()
+    });
+    let (header_size, data) = v100_sample(&[encode_tile_planes(planes, plane_w, plane_h, false, false, 0, 0)], 4);
+    let coding = cmp1(0x100, width as u32, height as u32, width as u32, height as u32, 0, header_size as u32);
+    let entry = craw_entry(&coding, width as u16, height as u16, None);
+    let canon_uuid = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+    let uuid = box_bytes(b"uuid", &[canon_uuid.to_vec(), box_bytes(b"CMT3", cmt3)].concat());
+    let ftyp = box_bytes(b"ftyp", b"crx \0\0\0\x01crx isom");
+    let offset = ftyp.len() + 8 + uuid.len() + track_box(&entry, 0, data.len() as u32).len() + 8; // moov and mdat headers
+    let mut file = ftyp;
+    file.extend(box_bytes(b"moov", &[uuid, track_box(&entry, offset as u64, data.len() as u32)].concat()));
+    file.extend(box_bytes(b"mdat", &data));
+    file
+}
+
 /// Constant-coefficient planes for one tile: LL3 flat at `ll3`, band `mid_band.0` flat at `mid_band.1`,
 /// everything else zero. Encoded at the given level count with the given quant/gain/base parameters.
 struct ConstantBandPlaneConfig<'a> {
@@ -780,7 +793,7 @@ proptest! {
         assert_eq!((image.width, image.height, image.bits), (tile_w * tile_count, tile_h, 14));
         let RawData::U16(samples) = &image.data else { panic!("u16 sensor data expected") };
         assert_eq!(samples, &fixture.expected, "synthesis after analysis must be exact");
-        assert_eq!(without_baseline(probe_info(&fixture.file).unwrap()), without_baseline(image.info()));
+        assert_eq!(probe_info(&fixture.file).unwrap(), image.info());
     }
 
     /// Property 2 (lossless side): in-range planes decode exactly; a sample outside the CMP1 bit depth
@@ -862,14 +875,7 @@ proptest! {
         let image = decode(&file).unwrap();
         let RawData::U16(samples) = &image.data else { panic!("u16 sensor data expected") };
         assert!(samples.iter().all(|&value| value <= 16383), "adaptive dequantization must stay in the bit depth");
-        let mut header = probe_info(&file).unwrap();
-        let decoded = image.info();
-        // CR3 headroom is measured from decoded samples; a header-only probe cannot infer
-        // its exposure compensation. Every other metadata field must still agree.
-        assert!(decoded.color.baseline_exposure.is_finite());
-        assert!(decoded.color.baseline_exposure >= header.color.baseline_exposure);
-        header.color.baseline_exposure = decoded.color.baseline_exposure;
-        assert_eq!(header, decoded);
+        assert_eq!(probe_info(&file).unwrap(), image.info());
     }
 
     /// Property 4: randomly generated IAD1 fields either decode — with `active_area ⊆ sensor dims` and
@@ -903,7 +909,7 @@ proptest! {
                 "crop outside active area: {:?} in {a:?}",
                 image.crop
             );
-            assert_eq!(without_baseline(probe_info(&file).unwrap()), without_baseline(image.info()));
+            assert_eq!(probe_info(&file).unwrap(), image.info());
         }
     }
 }
@@ -1012,7 +1018,7 @@ fn every_qp_value_in_the_supported_band_dequantizes_within_the_bit_depth() {
         let image = decode(&fixture.file).unwrap();
         let RawData::U16(samples) = &image.data else { panic!("u16 sensor data expected") };
         assert!(samples.iter().all(|&sample| sample <= 16383), "QP {value}");
-        assert_eq!(without_baseline(probe_info(&fixture.file).unwrap()), without_baseline(image.info()));
+        assert_eq!(probe_info(&fixture.file).unwrap(), image.info());
         if value == 131 {
             first_hash = sensor_hash(&image);
         }
@@ -1057,7 +1063,7 @@ fn odd_qp_map_height_0x200_decodes_within_range() {
     let image = decode(&fixture.file).unwrap();
     let RawData::U16(samples) = &image.data else { panic!("u16 sensor data expected") };
     assert_eq!(samples, &vec![8592u16; 16 * 12], "step 1 (base 1) keeps the LL3 coefficient exact");
-    assert_eq!(without_baseline(probe_info(&fixture.file).unwrap()), without_baseline(image.info()));
+    assert_eq!(probe_info(&fixture.file).unwrap(), image.info());
 }
 
 /// Adaptive steps on an odd-height map: the coarser bands pair QP rows, averaging the QP values before the
@@ -1081,7 +1087,7 @@ fn odd_height_qp_map_uses_its_last_row_alone() {
     assert_eq!(adaptive, uniform(step(151)), "QP rows 0+1 average to 151 and the unpaired row 2 is 151 alone");
     assert_ne!(adaptive, uniform(step(151) - 1));
     assert_ne!(adaptive, uniform(step(151) + 1));
-    assert_eq!(without_baseline(probe_info(&fixture.file).unwrap()), without_baseline(adaptive.info()));
+    assert_eq!(probe_info(&fixture.file).unwrap(), adaptive.info());
 }
 
 /// A map whose neighbouring cells differ by up to 37 forces symbols past the plain Rice range, so the
@@ -1095,7 +1101,7 @@ fn qp_map_with_large_jumps_uses_the_escape_code() {
     let image = decode(&fixture.file).unwrap();
     let RawData::U16(samples) = &image.data else { panic!("u16 sensor data expected") };
     assert!(samples.iter().all(|&sample| sample <= 16383));
-    assert_eq!(without_baseline(probe_info(&fixture.file).unwrap()), without_baseline(image.info()));
+    assert_eq!(probe_info(&fixture.file).unwrap(), image.info());
 }
 
 /// A QP Rice prefix longer than the 23-zero escape is corrupt data, not an endless read.

@@ -4684,3 +4684,100 @@ fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
         }
     }
 }
+
+/// A CR3 whose white level the decoder raised to where the sensor saturates (issue #2053) fits its look without the
+/// samples the file calls clipped, as before the raise.
+#[test]
+fn samples_at_the_stated_white_level_stay_clipped_after_the_white_level_is_raised() {
+    let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let mut raw = lightcraft_raw::decode(&bytes).unwrap();
+    let (black, stated) = (raw.black.mean(), raw.white_at(0));
+    raw.data = lightcraft_raw::RawData::U16(vec![stated as u16; raw.width * raw.height]);
+    let clipped_share = |raw: &RawImage| {
+        let mask = clip_mask(&sensor_proxy(raw, 2, 32).unwrap(), sensor_clip(raw));
+        mask.data.iter().filter(|p| p[0] == 1.0).count() as f64 / mask.data.len() as f64
+    };
+    assert_eq!(clipped_share(&raw), 1.0);
+    // the decoder's raise: a white level 0.3 EV higher, added to the baseline exposure and recorded as the extension
+    raw.white = vec![black + (stated - black) * 0.3f32.exp2()];
+    raw.color.baseline_exposure += 0.3;
+    raw.color.white_extension_ev = 0.3;
+    assert_eq!(clipped_share(&raw), 1.0);
+    raw.color.white_extension_ev = 0.0;
+    assert_eq!(clipped_share(&raw), 0.0, "without the record the old white level reads as unclipped light");
+}
+
+/// The look is fitted at unit gain, without a baseline exposure on top, but a CR3 whose white level the decoder raised
+/// keeps the part of its baseline that undoes the raise: without it the fit saw the sensor up to 0.43 EV darker than
+/// before the raise and drew its pairs, framing and tone from it (R100 renders moved by 4 to 6 mean dE76, #2053).
+#[test]
+fn the_unit_gain_fit_keeps_the_white_level_raise_and_drops_the_rest() {
+    let fitted_gain = |format: RawFormat, baseline: f64, raise: f64| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, white_extension_ev: raise, ..Default::default() };
+        let mut raw = raw_of(format, "Canon", "EOS RP", color);
+        let mut seen = f64::NAN;
+        starting_colour_with(
+            &mut raw,
+            |_, t| {
+                seen = t.baseline_exposure;
+                (None, false)
+            },
+            |_, _| None,
+            |_, _| None,
+        );
+        seen
+    };
+    assert_eq!(fitted_gain(RawFormat::Cr3, 0.3, 0.3), 0.3, "the raise stays");
+    assert_eq!(fitted_gain(RawFormat::Cr3, 0.0, 0.0), 0.0);
+    assert_eq!(fitted_gain(RawFormat::Raf, 0.72, 0.0), 0.0, "an exposure on top goes");
+}
+
+/// The CC0 EOS RP frames of `cargo xtask corpus` whose white level the decoder raises from Canon's 14558 to the
+/// sensor's pile-up (issue #2053): the moon at ISO 3200, a barn with 16 % of its samples clipped, the eclipse sun
+/// among 13 000 hot samples. Each look is the one fitted with the raise undone, because the fit leaves out what the
+/// camera clipped (`sensor_clip`) and keeps the raise's compensation at unit gain. Without the second, `main` rendered
+/// the moon 2.9 mean dE76 away.
+#[test]
+fn corpus_cr3_looks_do_not_move_when_the_white_level_is_raised() {
+    let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
+    for name in ["cr3-canon-rp-moon-iso3200.cr3", "cr3-canon-rp-barn-clipped.cr3", "cr3-canon-rp-eclipse-hotpixels.cr3"] {
+        let path = corpus.join("raw").join(name);
+        let Ok(bytes) = std::fs::read(&path) else {
+            lightcraft_testkit::skip!(Corpus, "{} absent", path.display());
+            continue;
+        };
+        let mut raised = lightcraft_raw::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let ev = raised.color.white_extension_ev;
+        assert!(ev > 0.1, "{name}: the white level is raised ({ev})");
+        // the same file as decoded before the raise
+        let mut stated = raised.clone();
+        let black = stated.black.mean();
+        stated.white = vec![black + (raised.white_at(0) - black) / (ev as f32).exp2()];
+        stated.color.baseline_exposure -= ev;
+        stated.color.white_extension_ev = 0.0;
+        let fit = |raw: &mut RawImage| {
+            let (_, t, look) = starting_colour(raw, &bytes, None, None);
+            let look = look.unwrap_or_else(|| panic!("{name}: a fitted look"));
+            let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+            (t, look, tone)
+        };
+        let ((ts, ls, tone_s), (tr, lr, tone_r)) = (fit(&mut stated), fit(&mut raised));
+        // scene colours in the stated level's units, through each look as its render takes them
+        let mut worst = 0.0f64;
+        for i in 0..512usize {
+            let level = 0.005 + 0.8 * (i % 64) as f64 / 64.0;
+            let hue = [1.0 + 0.4 * ((i / 64) % 3) as f64, 1.0, 1.0 + 0.4 * ((i / 64) / 3) as f64 / 3.0];
+            let c = hue.map(|h| h * level);
+            let through = |t: &CameraTransform, look: &CameraLook, tone: &ToneMap, scale: f64| {
+                let gain = 2f64.powf(t.baseline_exposure) * scale;
+                displayed(look.matrix.apply(std::array::from_fn(|k| c[k] * f64::from(t.wb[k]) * gain)), tone)
+            };
+            let (a, b) = (through(&ts, &ls, &tone_s, 1.0), through(&tr, &lr, &tone_r, (-ev).exp2()));
+            worst = (0..3).map(|k| (a[k] - b[k]).abs()).fold(worst, f64::max);
+        }
+        eprintln!("{name}: raise {ev:.3} EV, largest display difference {worst:.5}");
+        assert!(worst < 0.01, "{name}: the look moved by up to {worst} of the display range");
+    }
+}
