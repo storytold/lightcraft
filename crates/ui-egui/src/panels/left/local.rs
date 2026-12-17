@@ -39,6 +39,12 @@ pub(super) fn local_now(app: &mut LightcraftApp, ui: &egui::Ui) -> Option<LocalN
     let name_of = |path: &str| builtin.iter().find(|(_, p)| same_folder(p, path)).map_or_else(|| folder_label(path), |(n, _)| n.clone());
     let hidden = app.ui.hidden_locations.iter().map(|h| (name_of(h), h.clone())).collect();
     let unlisted = current.as_deref().and_then(|path| fs_cached(ui, "unlisted-ancestors", path, 2.0, unlisted_ancestors));
+    ui.data_mut(|d| {
+        d.insert_temp(
+            local_places_cache_id(),
+            CachedLocalPlaces { builtin: builtin.clone(), unlisted_for: current.clone(), unlisted: unlisted.clone().unwrap_or_default() },
+        );
+    });
     let mut places = local_places_with_unlisted(
         builtin,
         &app.ui.local_roots,
@@ -112,6 +118,13 @@ const MAX_LOCAL_EXPAND_DIRS: usize = 256;
 /// How many levels below its place a Local folder still gets a row.
 const MAX_ROW_DEPTH: usize = if MAX_DEPTH < 8 { MAX_DEPTH } else { 8 };
 
+#[derive(Clone)]
+struct CachedLocalPlaces {
+    builtin: Vec<(String, String)>,
+    unlisted_for: Option<String>,
+    unlisted: Vec<String>,
+}
+
 fn local_places_cache_id() -> egui::Id {
     egui::Id::unique("local-places-cache")
 }
@@ -120,19 +133,20 @@ pub(super) fn open_key(place: &str, path: &str) -> egui::Id {
     egui::Id::unique(("folder-open", place.to_string(), path.to_string()))
 }
 
-/// Local's top-level places: those of the last sidebar pass and what was kept, hidden or browsed
-/// since, or the app's configured/saved ones when Local was never drawn.
+/// Local's top-level places: built-in places and unlisted ancestors from the last `local_now` pass
+/// combined with what was kept, hidden or browsed since, or the app's configured/saved ones when
+/// the sidebar has not run yet.
 fn known_places(app: &LightcraftApp, ctx: &egui::Context) -> Vec<String> {
-    let builtin = match ctx.data(|d| d.get_temp::<Vec<String>>(local_places_cache_id())) {
-        Some(places) => places.into_iter().map(|p| (folder_label(&p), p)).collect(),
-        None => app
-            .services
-            .local_places
-            .clone()
-            .unwrap_or_else(|| default_places(&home_folder()).into_iter().map(|(name, p)| (crate::i18n::tr(name).to_string(), p)).collect()),
-    };
+    let cached = ctx.data(|d| d.get_temp::<CachedLocalPlaces>(local_places_cache_id()));
     let browsing = app.session.browse.as_ref().filter(|_| app.session.source == LibrarySource::Folder).map(|b| b.path.as_str());
-    local_places_with_unlisted(builtin, &app.ui.local_roots, browsing, app.ui.local_browse_root.as_deref(), &app.ui.hidden_locations, &[])
+    let builtin = app
+        .services
+        .local_places
+        .clone()
+        .or_else(|| cached.as_ref().map(|c| c.builtin.clone()))
+        .unwrap_or_else(|| default_places(&home_folder()).into_iter().map(|(name, p)| (crate::i18n::tr(name).to_string(), p)).collect());
+    let unlisted: &[String] = cached.as_ref().filter(|c| c.unlisted_for.as_deref() == browsing).map_or(&[], |c| c.unlisted.as_slice());
+    local_places_with_unlisted(builtin, &app.ui.local_roots, browsing, app.ui.local_browse_root.as_deref(), &app.ui.hidden_locations, unlisted)
         .places
         .into_iter()
         .map(|(_, p)| p)
@@ -240,8 +254,6 @@ fn flatten(
 /// Local's rows: each place as a folder tree, Browse Folder…, and the way back for hidden places.
 pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &LocalNow) {
     let (local, current) = (&now.places, now.current.as_deref());
-    let place_paths: Vec<String> = local.places.iter().map(|(_, p)| p.clone()).collect();
-    ui.data_mut(|d| d.insert_temp(local_places_cache_id(), place_paths));
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
     let mut expand_budget = MAX_LOCAL_EXPAND_DIRS;
