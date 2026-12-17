@@ -1503,13 +1503,16 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     }
 }
 
-/// Whether a slider is adjusting the photo right now. Then the mask overlay, its lines, handles
-/// and pins hide so the effect itself can be judged, even an overlay switched on with O; they come
-/// back as they were when the slider is let go. Sliders that shape the mask itself (Refine,
-/// Smoothness, Feather, a range's edges) keep them.
+/// Whether a slider (or a point of a mask's Curve, [`MASK_CURVE_DRAG`]) is adjusting the photo right
+/// now. Then the mask overlay, its lines, handles and pins hide so the effect itself can be judged,
+/// even an overlay switched on with O; they come back as they were when the slider is let go. Sliders
+/// that shape the mask itself (Refine, Smoothness, Feather, a range's edges) keep them.
 pub(crate) fn adjusting(app: &LightcraftApp) -> bool {
     app.ui.dragging_control.as_deref().is_some_and(|c| !shapes_graphics(c))
 }
+
+/// [`crate::state::UiState::dragging_control`] while a point of a mask's Curve is dragged.
+pub(crate) const MASK_CURVE_DRAG: &str = "maskCurve";
 
 /// Slider ids that change what the mask graphics show rather than the photo's look.
 fn shapes_graphics(id: &str) -> bool {
@@ -1551,10 +1554,10 @@ pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -
     app.ui.mask_overlay || !mask_has_settings(m)
 }
 
-/// Whether mask `m` changes the photo by itself: any adjustment off its default. (Its shape, Refine
-/// Edges included, is not a setting: it is what the overlay is for.)
+/// Whether mask `m` changes the photo by itself: any adjustment off its default, or a local Curve
+/// that isn't linear. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
 pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
-    m.adjust != lightcraft_develop::LocalAdjustments::default()
+    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.curve.is_identity()
 }
 
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush

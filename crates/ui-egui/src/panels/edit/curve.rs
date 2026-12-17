@@ -1,7 +1,7 @@
 use super::sliders::control;
 use super::{
     Align2, Color32, DevelopSettings, Icon, LightcraftApp, Mesh, PARAM_AMOUNTS, ParametricGraph, PhotoId, Point, Pos2, Rect, RichText, Sense, Stroke,
-    Tokens, Vertex, controls, hex, json, paint, pos2, text_button_quiet, vec2,
+    Tokens, Value, Vertex, controls, hex, json, paint, pos2, text_button_quiet, vec2,
 };
 use super::{Histogram, Slot};
 use crate::panels::detail::host;
@@ -221,8 +221,66 @@ fn show_curve_input_histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Ph
     input_histogram
 }
 
-pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings) {
+/// Whose point curves a curve editor edits: the photo's Tone Curve, or one mask's local Curve (the
+/// same editor without the parametric curve, Refine Saturation, the targeted adjustment and the
+/// sampled input histogram; the curve commands take the mask's id as `mask`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CurveTarget {
+    Photo,
+    Mask(u32),
+}
+
+impl CurveTarget {
+    /// The name of one of the editor's widgets: `curve…` for the Tone Curve, `maskCurve…` for a mask's.
+    fn widget(self, suffix: &str) -> String {
+        match self {
+            CurveTarget::Photo => format!("curve{suffix}"),
+            CurveTarget::Mask(_) => format!("maskCurve{suffix}"),
+        }
+    }
+    /// Command parameters `p` for this target (`mask` added for a mask's curve).
+    fn params(self, mut p: Value) -> Value {
+        if let (CurveTarget::Mask(m), Some(o)) = (self, p.as_object_mut()) {
+            o.insert("mask".into(), json!(m));
+        }
+        p
+    }
+    /// The point curves this target edits in `d` (a mask that is gone has none).
+    fn points(self, d: &DevelopSettings) -> lightcraft_develop::PointCurves {
+        match self {
+            CurveTarget::Photo => d.curve.points(),
+            CurveTarget::Mask(m) => d.masks.iter().find(|x| x.id == m).map(|x| x.curve.clone()).unwrap_or_default(),
+        }
+    }
+    /// The channel shown: the Tone Curve's and the masks' are remembered apart.
+    fn channel(self, app: &LightcraftApp) -> String {
+        match self {
+            CurveTarget::Photo => app.ui.curve_channel.clone(),
+            CurveTarget::Mask(_) => app.ui.mask_curve_channel.clone(),
+        }
+    }
+    fn set_channel(self, app: &mut LightcraftApp, ch: &str) {
+        match self {
+            CurveTarget::Photo => app.ui.curve_channel = ch.into(),
+            CurveTarget::Mask(_) => app.ui.mask_curve_channel = ch.into(),
+        }
+    }
+    /// The graph's name and the undo label of a drag.
+    fn label(self) -> &'static str {
+        match self {
+            CurveTarget::Photo => "Tone Curve",
+            CurveTarget::Mask(_) => "Mask Curve",
+        }
+    }
+}
+
+/// The Tone Curve editor (`CurveTarget::Photo`) or a mask's local Curve editor.
+pub(crate) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings, target: CurveTarget) {
     let t = Tokens::get(ui.ctx());
+    let photo = target == CurveTarget::Photo;
+    if !photo && !lightcraft_develop::PointCurves::CHANNELS.contains(&target.channel(app).as_str()) {
+        target.set_channel(app, "master");
+    }
     // channel selector
     egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -233,8 +291,11 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
                 ("green", hex("#33bb55")),
                 ("blue", hex("#3377ee")),
             ] {
+                if ch == "parametric" && !photo {
+                    continue;
+                }
                 let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                let sel = app.ui.curve_channel == ch;
+                let sel = target.channel(app) == ch;
                 let name = match ch {
                     "parametric" => "Parametric curve",
                     "master" => "Point curve",
@@ -247,7 +308,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
                 let out = host::live(ui).then(|| {
                     host::target(
                         ui,
-                        ("curve-channel", ch),
+                        (target.widget("-channel"), ch),
                         r,
                         host::Target::new(format!("{} {ch}", crate::i18n::tr("Curve channel")))
                             .tooltip(crate::i18n::tr_format!("{name} — double-click to reset it", name = name))
@@ -255,7 +316,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
                     )
                 });
                 if let Some(out) = &out {
-                    crate::widgets::register_response(format!("curveChannel:{ch}"), r, &out.response);
+                    crate::widgets::register_response(target.widget(&format!("Channel:{ch}")), r, &out.response);
                 }
                 if ch == "parametric" {
                     paint(ui.painter(), r.shrink(4.0), Icon::Curve, if sel { t.text } else { t.icon });
@@ -270,35 +331,38 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
                 }
                 if let Some(out) = out {
                     if out.double_clicked() {
-                        app.ui.curve_channel = ch.into();
-                        let _ = app.run("curve.reset", json!({"channel": ch}));
+                        target.set_channel(app, ch);
+                        let _ = app.run("curve.reset", target.params(json!({"channel": ch})));
                     } else if out.clicked() {
-                        app.ui.curve_channel = ch.into();
+                        target.set_channel(app, ch);
                     }
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                tat_button(app, ui, "tat:curve", "Targeted adjustment: drag up/down on the photo to adjust the curve there");
-            });
+            if photo {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    tat_button(app, ui, "tat:curve", "Targeted adjustment: drag up/down on the photo to adjust the curve there");
+                });
+            }
         });
     });
-    let ch = app.ui.curve_channel.clone();
+    let ch = target.channel(app);
     let live = host::live(ui);
-    let input_histogram = show_curve_input_histogram(app, ui, id, &ch, live, &t);
+    // (the sampled input is the photo's Tone Curve's: a mask's curve comes after it)
+    let input_histogram = if photo { show_curve_input_histogram(app, ui, id, &ch, live, &t) } else { None };
     let w = ui.available_width();
     let side = (w - 48.0).max(80.0);
     let (outer, _) = ui.allocate_exact_size(vec2(w, side + 12.0), Sense::hover());
     let r = Rect::from_min_size(pos2(outer.left() + 24.0, outer.top() + 6.0), vec2(side, side));
     // The graph is painted by the panel; the framework senses it (press, drag, double-click, its node) and owns its
     // context menu. A measuring run senses nothing.
-    let out = live.then(|| host::target(ui, ("curve", &ch), r, host::Target::new(crate::i18n::tr("Tone Curve")).drag()));
+    let out = live.then(|| host::target(ui, (target.widget(""), &ch), r, host::Target::new(crate::i18n::tr(target.label())).drag()));
     let resp = out.as_ref().map_or_else(|| ui.response(), |out| out.response.clone());
     let double_clicked = out.as_ref().is_some_and(host::HostOutput::double_clicked);
     // the release of a drag (the framework's response reports no drag_stopped on that pass)
     let drag_ended = resp.drag_stopped() || out.as_ref().is_some_and(host::HostOutput::drag_ended);
     if let Some(out) = &out {
-        crate::widgets::register_response("curve", r, &out.response);
-        host::context_menu(ui, &out.response, crate::i18n::tr("Tone Curve"), |ui| curve_reset_menu(app, ui, &ch));
+        crate::widgets::register_response(target.widget(""), r, &out.response);
+        host::context_menu(ui, &out.response, crate::i18n::tr(target.label()), |ui| curve_reset_menu(app, ui, &ch, target));
     }
     let p = ui.painter();
     p.rect_filled(r, 2.0, t.canvas);
@@ -319,7 +383,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, Color32::from_gray(70)));
     let to_screen = |x: f64, y: f64| pos2(r.left() + x as f32 * r.width(), r.bottom() - y as f32 * r.height());
     let from_screen = |q: Pos2| (((q.x - r.left()) / r.width()).clamp(0.0, 1.0) as f64, ((r.bottom() - q.y) / r.height()).clamp(0.0, 1.0) as f64);
-    if ch == "parametric" {
+    if ch == "parametric" && photo {
         // The Effective curve: the one the renderer builds from the four region sliders for this
         // process (the fitted regions under V18 at the default splits), sampled here and rebuilt every
         // frame. The graph holds no state of its own, so a slider moved by hand, a Reset or an Undo
@@ -329,27 +393,23 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
             (0..=CURVE_SAMPLES).map(|i| to_screen(i as f64 / CURVE_SAMPLES as f64, model.at(i as f64 / CURVE_SAMPLES as f64))).collect();
         p.add(egui::Shape::line(pts, Stroke::new(2.0, Color32::from_gray(220))));
         param_drag(app, ui, r, &resp, d, &model);
-        curve_footer(app, ui, d);
+        curve_footer(app, ui, d, target);
         for &c in PARAM_AMOUNTS.iter().rev() {
             control(app, ui, d, c, true);
         }
         control(app, ui, d, "curve.refineSaturation", true);
         return;
     }
-    let pts_of = |d: &DevelopSettings| -> Vec<Point> {
-        let v = match ch.as_str() {
-            "red" => &d.curve.red,
-            "green" => &d.curve.green,
-            "blue" => &d.curve.blue,
-            _ => &d.curve.master,
-        };
+    let curves = target.points(d);
+    let pts_of = |c: &lightcraft_develop::PointCurves| -> Vec<Point> {
+        let v = c.channel(&ch).map_or(&c.master, |v| v);
         // in the order the curve is drawn (points from a sidecar, a preset or an agent can come
         // unsorted or not finite): the drag below keeps each point between its neighbours
         let mut v: Vec<Point> = v.iter().copied().filter(|q| q.x.is_finite() && q.y.is_finite()).collect();
         v.sort_by(|a, b| a.x.total_cmp(&b.x));
         if v.len() < 2 { vec![Point::new(0.0, 0.0), Point::new(1.0, 1.0)] } else { v }
     };
-    let pts = pts_of(d);
+    let pts = pts_of(&curves);
     let curve = lightcraft_color::spline::MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
     let color = match ch.as_str() {
         "red" => hex("#dd3333"),
@@ -361,7 +421,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     p.add(egui::Shape::line(line, Stroke::new(2.0, color)));
     // interaction: drag a point (both axes, between its neighbours; ⌥ = fine), drag empty space to add and
     // drag a new point, click empty space to add, double-click a point to delete it
-    let drag_id = egui::Id::unique(("curve-drag", &ch));
+    let drag_id = egui::Id::unique(("curve-drag", target.widget(""), &ch));
     // the point being dragged (stored as `Option<usize>` so a stale value can be cleared)
     let mut dragging: Option<usize> = ui.data(|dd| dd.get_temp::<Option<usize>>(drag_id)).flatten();
     let nearest = |q: Pos2| pts.iter().enumerate().map(|(i, p)| (i, to_screen(p.x, p.y).distance(q))).min_by(|a, b| a.1.total_cmp(&b.1));
@@ -413,7 +473,10 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         };
         // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
         if let Some((i, added)) = grabbed {
-            let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
+            if app.run("develop.beginInteraction", json!({"label": target.label()})).is_ok() && !photo {
+                // a mask's curve at work hides the mask overlay, as its sliders do (`detail::adjusting`)
+                app.ui.dragging_control = Some(crate::panels::detail::MASK_CURVE_DRAG.into());
+            }
             dragging = Some(i);
             new_pts = added;
         }
@@ -441,37 +504,44 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     }
     if let Some(v) = new_pts {
         let arr: Vec<[f64; 2]> = v.iter().map(|p| [p.x, p.y]).collect();
-        let _ = app.run("develop.curve", json!({"channel": ch, "points": arr}));
+        let _ = app.run("develop.curve", target.params(json!({"channel": ch, "points": arr})));
     }
     // the drag is over when egui says so, or when the pointer comes up without it saying so (a
     // release outside the window would otherwise leave the interaction open, and every later edit a
     // silent preview that Undo cannot take back)
     if commit_interaction(app, ui, dragging.is_some(), drag_ended) {
         dragging = None;
+        if app.ui.dragging_control.as_deref() == Some(crate::panels::detail::MASK_CURVE_DRAG) {
+            app.ui.dragging_control = None;
+        }
     }
     ui.data_mut(|dd| dd.insert_temp(drag_id, dragging));
-    curve_footer(app, ui, d);
-    control(app, ui, d, "curve.refineSaturation", true);
+    curve_footer(app, ui, d, target);
+    if photo {
+        control(app, ui, d, "curve.refineSaturation", true);
+    }
     let _ = id;
 }
 
 /// The row under the curve graph: point-curve presets and reset every curve.
-fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
-    use lightcraft_engine::cmd::curves::{all_presets, matching_preset};
+fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, target: CurveTarget) {
+    use lightcraft_engine::cmd::curves::{all_presets, matching_points_preset};
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::i18n::tr("Point Curve")).font(t.font(12.0)).color(t.text_label));
-            let current = matching_preset(&app.session, &d.curve);
+            let current = matching_points_preset(&app.session, &target.points(d));
             let builtin = current.as_ref().is_none_or(|name| all_presets(&app.session).iter().any(|p| p.builtin && &p.name == name));
             let label = crate::i18n::builtin_label(current.as_deref().unwrap_or("Custom"), builtin);
             use craft::ui::contract::Show as _;
-            let face =
-                craft::ui::buttons::Button::new(crate::i18n::tr("Point Curve preset")).painted(label.to_owned()).id_salt("curvePreset").show(ui);
+            let face = craft::ui::buttons::Button::new(crate::i18n::tr("Point Curve preset"))
+                .painted(label.to_owned())
+                .id_salt(target.widget("Preset"))
+                .show(ui);
             let activated = face.clicked();
             let r = face.response;
             if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-                crate::widgets::register_response("dropdown:curvePreset", r.rect, &r);
+                crate::widgets::register_response(format!("dropdown:{}", target.widget("Preset")), r.rect, &r);
             }
             let active = ui.is_enabled() && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
             // Keep traversal, contextual actions and dismissal in the same SDK menu system.
@@ -492,7 +562,7 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                     open = !open;
                 }
                 Menu::new(crate::i18n::tr("Point Curve"))
-                    .id_salt("curve-preset-menu")
+                    .id_salt(target.widget("-preset-menu"))
                     .tab_exits()
                     .opened_by(&r, Trigger::Manual)
                     .open(craft::ui::contract::Bind::bound(&mut open))
@@ -505,7 +575,7 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                                 user_seen = true;
                                 ui.separator();
                             }
-                            let id = format!("curvePreset:{}", p.name);
+                            let id = target.widget(&format!("Preset:{}", p.name));
                             let (r, ran) = preset_item(
                                 ui,
                                 &id,
@@ -515,12 +585,19 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                                 true,
                             );
                             if ran {
-                                let _ = app.run("curve.applyPreset", json!({"name": p.name}));
+                                let _ = app.run("curve.applyPreset", target.params(json!({"name": p.name})));
                             }
                             if active && !p.builtin && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
                                 Menu::context(crate::i18n::tr("Delete Preset"), &r).id_salt(("curve-preset-context", &p.name)).show(ui, |ui, _| {
-                                    if preset_item(ui, &format!("curvePresetDelete:{}", p.name), crate::i18n::tr("Delete Preset"), None, active, true)
-                                        .1
+                                    if preset_item(
+                                        ui,
+                                        &target.widget(&format!("PresetDelete:{}", p.name)),
+                                        crate::i18n::tr("Delete Preset"),
+                                        None,
+                                        active,
+                                        true,
+                                    )
+                                    .1
                                     {
                                         let _ = app.run("curve.deletePreset", json!({"name":p.name}));
                                     }
@@ -529,12 +606,20 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                         }
                         ui.separator();
                         let shaped = current.as_deref() != Some("Linear");
-                        if preset_item(ui, "curvePresetMenu:save", crate::i18n::tr("Save Point Curve…"), None, active, shaped).1 {
-                            crate::panels::dialogs::prompt(app, "Save Point Curve Preset", "Preset name", "", "curve.savePreset", json!({}), "name");
+                        if preset_item(ui, &target.widget("PresetMenu:save"), crate::i18n::tr("Save Point Curve…"), None, active, shaped).1 {
+                            crate::panels::dialogs::prompt(
+                                app,
+                                "Save Point Curve Preset",
+                                "Preset name",
+                                "",
+                                "curve.savePreset",
+                                target.params(json!({})),
+                                "name",
+                            );
                         }
                         if preset_item(
                             ui,
-                            "curvePresetMenu:import",
+                            &target.widget("PresetMenu:import"),
                             crate::i18n::tr("Import Presets…"),
                             None,
                             active,
@@ -545,7 +630,7 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                             let _ = app.run("file.importCurvePresets", json!({}));
                         }
                         let can_export = app.services.save_curve_preset_file.is_some() && !app.session.curve_presets.is_empty();
-                        if preset_item(ui, "curvePresetMenu:export", crate::i18n::tr("Export Presets…"), None, active, can_export).1 {
+                        if preset_item(ui, &target.widget("PresetMenu:export"), crate::i18n::tr("Export Presets…"), None, active, can_export).1 {
                             let _ = app.run("file.exportCurvePresets", json!({}));
                         }
                         if presets.iter().any(|p| !p.builtin) {
@@ -561,11 +646,15 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = text_button_quiet(ui, "curveReset", crate::i18n::tr("Reset"), false).on_hover_text(crate::i18n::tr(
-                    "Reset all curves: point curves (all channels) and parametric (double-click a channel to reset only that one)",
-                ));
+                let tip = match target {
+                    CurveTarget::Photo => {
+                        "Reset all curves: point curves (all channels) and parametric (double-click a channel to reset only that one)"
+                    }
+                    CurveTarget::Mask(_) => "Reset the mask's curve, all channels (double-click a channel to reset only that one)",
+                };
+                let r = text_button_quiet(ui, &target.widget("Reset"), crate::i18n::tr("Reset"), false).on_hover_text(crate::i18n::tr(tip));
                 if r.clicked() {
-                    let _ = app.run("curve.reset", json!({"channel": "all"}));
+                    let _ = app.run("curve.reset", target.params(json!({"channel": "all"})));
                 }
             });
         });
@@ -613,7 +702,7 @@ fn preset_item(ui: &mut egui::Ui, id: &str, label: &str, checked: Option<bool>, 
 }
 
 /// Right-click menu of the curve graph.
-fn curve_reset_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, ch: &str) {
+fn curve_reset_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, ch: &str, target: CurveTarget) {
     let label = if ch == "parametric" {
         crate::i18n::tr("Reset Parametric Curve").to_string()
     } else {
@@ -632,11 +721,11 @@ fn curve_reset_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, ch: &str) {
         }
         real && shown.ran
     };
-    if item(ui, "curveMenu:resetChannel", label) {
-        let _ = app.run("curve.reset", json!({"channel": ch}));
+    if item(ui, &target.widget("Menu:resetChannel"), label) {
+        let _ = app.run("curve.reset", target.params(json!({"channel": ch})));
     }
-    if item(ui, "curveMenu:resetAll", crate::i18n::tr("Reset All Curves").to_string()) {
-        let _ = app.run("curve.reset", json!({"channel": "all"}));
+    if item(ui, &target.widget("Menu:resetAll"), crate::i18n::tr("Reset All Curves").to_string()) {
+        let _ = app.run("curve.reset", target.params(json!({"channel": "all"})));
     }
 }
 

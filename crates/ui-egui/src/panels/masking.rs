@@ -10,7 +10,7 @@ use super::right::header;
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
-use crate::widgets::{divider, icon_button, one_line, register, text_button, text_button_quiet};
+use crate::widgets::{divider, flyout_row, icon_button, one_line, register, text_button, text_button_quiet};
 
 #[path = "mask_controls.rs"]
 pub(in crate::panels) mod controls;
@@ -461,6 +461,16 @@ pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
     for s in LOCAL.iter().filter(|s| s.id != "lens_blur") {
         let v = local_get(&m.adjust, s.id);
         mask_local_scalar(app, ui, (id, m.id), s, v);
+        if s.id == "blacks" {
+            // the mask's own point curves, after the tone sliders (the Tone Curve's editor)
+            let open = app.ui.flyout_open("maskCurve");
+            if flyout_row(ui, "maskCurve", "Curve", Icon::Curve, open).clicked() {
+                app.ui.toggle_flyout("maskCurve");
+            }
+            if open {
+                super::edit::curve_editor(app, ui, id, &d, super::edit::CurveTarget::Mask(m.id));
+            }
+        }
     }
     let amt = ControlSpec {
         id: "amount",

@@ -74,6 +74,15 @@
   be written to at all (or is a link) is refused before any photo is imported, naming it, since the import index must
   be saved there; a failed import-index write now names the file instead of reporting "invalid parameters".
 
+### A Curve in every mask
+- Masks have a Curve of their own (issue #1932): open Curve under Blacks in a mask's adjustments. It is the Tone
+  Curve's editor with the RGB, Red, Green and Blue point curves (click to add a point, drag it, double-click to
+  remove it, double-click a channel to reset it) and the same Point Curve presets, so a curve saved from the Tone
+  Curve can be used in a mask and the other way round. It works inside the mask only, faded by its feather and
+  Amount, on the rendered tones after the photo's own curves. Local adjustment presets don't keep it yet.
+- The catalog format is now version 20 (`Mask.curve`). Once this version has opened a library, older LightCraft
+  versions refuse it ("written by a newer version") instead of dropping the masks' curves.
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library

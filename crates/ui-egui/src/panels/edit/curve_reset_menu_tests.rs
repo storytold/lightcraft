@@ -57,7 +57,7 @@ impl CurveResetFrames {
         let raw = crate::headless::HeadlessView::raw_input(Vec2::new(900.0, 1400.0), 1.0, self.time, events);
         let settings = self.settings();
         let photo = self.app.session.active().unwrap();
-        let mut output = self.ctx.run_ui(raw, |ui| curve_editor(&mut self.app, ui, photo, &settings));
+        let mut output = self.ctx.run_ui(raw, |ui| curve_editor(&mut self.app, ui, photo, &settings, CurveTarget::Photo));
         output.textures_delta.clear();
         if let Some(update) = output.platform_output.accesskit_update {
             for (_, node) in update.nodes {
@@ -259,7 +259,7 @@ fn sdk_curve_reset_each_sizing_mode_suppresses_automation_and_commands() {
                 let mut child = ui.new_child(builder);
                 assert_eq!(child.is_sizing_pass(), egui_sizing);
                 assert_eq!(craft::ui::runtime::measure::active(child.ctx()), sdk_measure);
-                curve_reset_menu(&mut f.app, &mut child, "parametric");
+                curve_reset_menu(&mut f.app, &mut child, "parametric", CurveTarget::Photo);
             };
             if sdk_measure {
                 craft::ui::runtime::measure::run(&ctx, draw);

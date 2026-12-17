@@ -229,7 +229,8 @@ walks the drive.
 - Shared parameters, so the two implementations cannot drift apart: `pipeline::plan` (effective
   settings, frame, output size, stage-cache keys), `Frame::sample_plan`, `local::{wb_matrix_for,
   nr_params, plane_sigmas, guided_fast_step, airlight_of}`, `finish::{FinishParams, mask_terms}`,
-  `masks::brush_dabs`; exact tables (tone LUT, sRGB LUT, curve LUTs, resample taps) and the OkLab
+  `masks::brush_dabs`; exact tables (tone LUT, sRGB LUT, curve LUTs, the masks' local Curves from
+  `finish::local_curve_luts`, resample taps) and the OkLab
   matrices are uploaded / generated into the WGSL prelude from the CPU values. On Apple ProRAW
   from process V17 the tone map's Lightroom stages (`proraw::ToneStages`: base operator, Whites,
   Blacks, profile curve, Contrast) are more tone tables in `aux`, and Highlights / Shadows

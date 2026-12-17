@@ -60,7 +60,7 @@ impl PresetFrames {
         let photo = self.app.session.active().unwrap();
         let mut output = self.ctx.run_ui(raw, |ui| {
             let mut draw = |ui: &mut egui::Ui| {
-                curve_editor(&mut self.app, ui, photo, &settings);
+                curve_editor(&mut self.app, ui, photo, &settings, CurveTarget::Photo);
                 after(ui, &self.app);
             };
             match mode {
