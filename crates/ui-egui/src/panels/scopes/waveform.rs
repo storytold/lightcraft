@@ -548,7 +548,8 @@ fn bin_color(scope: &Waveform, look: Look, cells: &mut dyn Iterator<Item = usize
     }
 }
 
-/// The scope's cells binned into `size` (`[w, h]`, each at least 1 and at most the scope's columns and levels):
+/// The scope's cells binned into `size` (`[w, h]`, each at least 1 and at most the scope's columns and levels;
+/// the parade is at least 3 wide, a column per channel):
 /// a bin is as opaque as its busiest cell and (in luma) has the mean colour of the pixels in it; an empty bin is clear.
 /// The parade bins each third of the width as its own channel, every third holding all of the scope's columns.
 fn density_image(scope: &Waveform, size: [usize; 2], look: Look) -> egui::ColorImage {
@@ -556,15 +557,21 @@ fn density_image(scope: &Waveform, size: [usize; 2], look: Look) -> egui::ColorI
     if c == 0 || l == 0 {
         return egui::ColorImage { size: [0, 0], source_size: vec2(0.0, 0.0), pixels: Vec::new() };
     }
-    let (w, h) = (size[0].clamp(1, c), size[1].clamp(1, l));
+    let parade = look.channels == WaveformChannels::Parade;
+    // the parade needs a column per channel at least, each third holding all of the scope's columns
+    let w = if parade { size[0].clamp(3, c.max(3)) } else { size[0].clamp(1, c) };
+    let h = size[1].clamp(1, l);
     // each output column's channel and its place among the columns of its part: `(look, first, width)`
-    let parts: Vec<(Look, usize, usize)> = if look.channels == WaveformChannels::Parade {
+    let parts: Vec<(Look, usize, usize)> = if parade {
+        // part `k` is the output columns `bound(k)..bound(k + 1)`: with `w >= 3` none is empty, and together
+        // they cover every column once
+        let bound = |k: usize| k * w / 3;
         (0..w)
             .map(|ox| {
-                let k = (ox * 3 / w).min(2);
-                let (start, end) = (k * w / 3, (k + 1) * w / 3);
+                let k = (1..3).filter(|&k| bound(k) <= ox).count();
+                let (start, end) = (bound(k), bound(k + 1));
                 let channels = PARADE.get(k).copied().unwrap_or(WaveformChannels::Red);
-                (Look { channels, ..look }, start, end.saturating_sub(start).max(1))
+                (Look { channels, ..look }, start, end - start)
             })
             .collect()
     } else {
@@ -721,6 +728,56 @@ mod tests {
         for k in 0..3 {
             let (first, last) = (k * w / 3 + 1, (k + 1) * w / 3 - 2);
             assert!(top_lit(last) < top_lit(first), "third {k} rises from left to right");
+        }
+    }
+
+    /// The channel each column of a parade `image` is drawn in (0 red, 1 green, 2 blue), from its most opaque pixel,
+    /// or `None` for a column with nothing in it.
+    fn parade_channels(image: &egui::ColorImage) -> Vec<Option<usize>> {
+        let [w, h] = image.size;
+        (0..w)
+            .map(|x| {
+                let p = (0..h).map(|y| image.pixels[y * w + x]).max_by_key(|p| p.a())?;
+                (p.a() > 0).then(|| [p.r(), p.g(), p.b()].iter().enumerate().max_by_key(|&(_, v)| *v).map_or(0, |(k, _)| k))
+            })
+            .collect()
+    }
+
+    /// At any width every column of the parade maps a part of the photo: a white trace only at the photo's left
+    /// and right edges (black in between) reaches the top at both ends of each third, and every column shows its
+    /// third's channel, at widths that do and do not divide by 3.
+    #[test]
+    fn every_parade_column_maps_its_own_part_of_the_photo() {
+        let scope = Waveform::of_srgb8(&Rgba8::from_fn(64, 4, |x, _| if x == 0 || x == 63 { [255; 4] } else { [0, 0, 0, 255] }));
+        for w in [8, 9] {
+            let image = density_image(&scope, [w, scope.luma.levels], Look { channels: WaveformChannels::Parade, ..look(1.0) });
+            assert_eq!(image.size[0], w);
+            let bound = |k: usize| k * w / 3;
+            let channels = parade_channels(&image);
+            for k in 0..3 {
+                for x in bound(k)..bound(k + 1) {
+                    assert_eq!(channels[x], Some(k), "width {w}, column {x} is in third {k}: {channels:?}");
+                }
+                for x in [bound(k), bound(k + 1) - 1] {
+                    assert!(image.pixels[x].a() > 0, "width {w}: the edge trace reaches the top at column {x}");
+                }
+                for x in bound(k) + 1..bound(k + 1) - 1 {
+                    assert_eq!(image.pixels[x].a(), 0, "width {w}: the middle column {x} has no white");
+                }
+            }
+        }
+    }
+
+    /// A photo one or two pixels wide still has all three channels in the parade, a column each at least.
+    #[test]
+    fn a_narrow_photo_keeps_every_parade_channel() {
+        for width in [1, 2] {
+            let scope = Waveform::of_srgb8(&Rgba8::from_fn(width, 4, |_, _| [200, 200, 200, 255]));
+            for out in [1, scope.luma.columns, 3] {
+                let image = density_image(&scope, [out, scope.luma.levels], Look { channels: WaveformChannels::Parade, ..look(1.0) });
+                assert_eq!(image.size[0], 3, "photo {width} wide, asked {out}");
+                assert_eq!(parade_channels(&image), vec![Some(0), Some(1), Some(2)], "photo {width} wide, asked {out}");
+            }
         }
     }
 
