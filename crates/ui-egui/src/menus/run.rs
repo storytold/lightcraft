@@ -883,10 +883,12 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     return Some(Err(e));
                 }
             } else {
+                app.ui.preview_selection = match crate::panels::compare::begin_preview(app, app.ui.view) {
+                    Ok(selection) => selection,
+                    Err(e) => return Some(Err(e)),
+                };
                 app.end_drag();
-                if let Err(e) = app.ui.begin_preview(&mut app.session) {
-                    return Some(Err(e));
-                }
+                app.ui.fullscreen = true;
                 app.ui.zoom = Zoom::Fit;
                 app.ui.tool.clear();
             }

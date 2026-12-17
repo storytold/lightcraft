@@ -357,7 +357,7 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
 /// across unrelated requests and restore it when the preview closes.
 fn set_preview(app: &mut LightcraftApp, next: &mut crate::UiState) -> Result<(), String> {
     match (app.ui.fullscreen, next.fullscreen) {
-        (false, true) => next.begin_preview(&mut app.session)?,
+        (false, true) => next.preview_selection = crate::panels::compare::begin_preview(app, next.view)?,
         (true, true) => next.preview_selection = std::mem::take(&mut app.ui.preview_selection),
         (true, false) => crate::panels::slideshow::try_end(app)?,
         (false, false) => {}

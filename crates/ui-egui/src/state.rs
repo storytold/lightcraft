@@ -1103,23 +1103,6 @@ pub struct HiddenPanels {
 }
 
 impl UiState {
-    pub(crate) fn begin_preview(&mut self, session: &mut lightcraft_engine::Session) -> Result<(), String> {
-        let selected = &session.selection.ids;
-        if matches!(self.view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::Detail)
-            && let [first, _, ..] = selected.as_slice()
-        {
-            let members: std::collections::HashSet<_> = selected.iter().copied().collect();
-            let active = session.active().filter(|id| members.contains(id)).unwrap_or(*first);
-            let preview = PreviewSelection { library: session.library_generation(), order: selected.clone(), members };
-            session.execute("library.select", &serde_json::json!({"ids":[active]})).map_err(|e| e.to_string())?;
-            self.preview_selection = preview;
-        } else {
-            self.preview_selection = Default::default();
-        }
-        self.fullscreen = true;
-        Ok(())
-    }
-
     pub(crate) fn previewing_selection(&self) -> bool {
         self.fullscreen && self.slideshow.is_none() && !self.preview_selection.order.is_empty()
     }

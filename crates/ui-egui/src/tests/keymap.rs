@@ -668,9 +668,7 @@ fn closing_preview_does_not_extend_a_one_photo_delete_prompt_to_the_shortlist() 
     assert!(chosen.into_iter().all(|id| !h.app.session.catalog.photo(id).unwrap().deleted));
 }
 
-#[test]
-fn closing_preview_can_retry_after_the_last_develop_edit_fails_to_save() {
-    let store = super::unsaved::Flaky::default();
+fn preview_with_store(store: &super::unsaved::Flaky) -> Headless {
     let mut session = lightcraft_engine::Session::new();
     let stores = lightcraft_engine::library::LibraryStores {
         dir: "flaky".into(),
@@ -679,7 +677,72 @@ fn closing_preview_can_retry_after_the_last_develop_edit_fails_to_save() {
         on_disk: false,
     };
     session.open_library_in(stores, true).unwrap();
-    let mut h = detail(LightcraftApp::new(session, Services { png: None, ..Default::default() }));
+    detail(LightcraftApp::new(session, Services { png: None, ..Default::default() }))
+}
+
+#[test]
+fn opening_preview_invalidates_a_shortlist_delete_confirmation() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-shortlist-delete", 4);
+    let mut h = detail(library.app());
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids":[ids[0],ids[2]]})).unwrap();
+    h.app.ui.settings.confirm_delete = true;
+    press(&mut h, "Delete", &[]);
+    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 2 }));
+    view(&mut h, json!({"fullscreen":true}));
+    assert_eq!(h.app.session.selected(), vec![ids[0]]);
+    assert!(h.app.ui.dialog.is_none(), "the confirmation was for the whole shortlist");
+}
+
+#[test]
+fn opening_preview_keeps_the_shortlist_if_an_edit_cannot_be_saved() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
+    let ids = h.app.session.visible_cloned();
+    let chosen = [ids[0], ids[2]];
+    h.app.run("library.select", json!({"ids":chosen, "active":ids[2]})).unwrap();
+    h.app.run("develop.beginInteraction", json!({"label":"Contrast"})).unwrap();
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = h.request("ui.set", json!({"fullscreen":true}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(!h.app.ui.fullscreen);
+    assert_eq!(h.app.session.selected(), chosen);
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    view(&mut h, json!({"fullscreen":true}));
+    assert!(h.app.ui.previewing_selection());
+    view(&mut h, json!({"fullscreen":false}));
+    assert_eq!(h.app.session.selected(), chosen);
+}
+
+#[test]
+fn closing_preview_can_retry_if_leaving_the_active_photo_cannot_save_a_version() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
+    let ids = h.app.session.visible_cloned();
+    let remaining = [ids[1], ids[2]];
+    h.app.run("photo.rate", json!({"ids":remaining,"rating":4})).unwrap();
+    h.app.run("photo.rate", json!({"ids":[ids[0]],"rating":1})).unwrap();
+    h.app.run("library.select", json!({"ids":&ids[..3]})).unwrap();
+    view(&mut h, json!({"fullscreen":true}));
+    h.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+    // The filter changed while the edited frame was still on screen.
+    h.app.session.filter.rating = 3;
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(crate::panels::compare::finish_preview(&mut h.app).is_err());
+    assert!(h.app.ui.previewing_selection());
+    assert_eq!(h.app.session.selected(), vec![ids[0]]);
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::panels::compare::finish_preview(&mut h.app).unwrap();
+    assert_eq!(h.app.session.selected(), remaining);
+    assert!(!h.app.ui.fullscreen);
+}
+
+#[test]
+fn closing_preview_can_retry_after_the_last_develop_edit_fails_to_save() {
+    let store = super::unsaved::Flaky::default();
+    let mut h = preview_with_store(&store);
     let ids = h.app.session.visible_cloned();
     let chosen = [ids[0], ids[2]];
     h.app.run("library.select", json!({"ids":chosen})).unwrap();

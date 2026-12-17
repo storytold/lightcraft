@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::render::Slot;
-use crate::state::{ViewMode, Zoom};
+use crate::state::{Dialog, PreviewSelection, ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -171,6 +171,43 @@ pub fn survey_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> {
     Ok(json!({"active": v[j].0}))
 }
 
+/// Entering and leaving preview change the implicit edit target. Don't let
+/// the normal selection hook mistake that switch for an external selection.
+/// Leaving an edited photo can fail to save a version after the selection
+/// changed in memory. Keep the original target and the shortlist for retry.
+fn select_for_preview(app: &mut LightcraftApp, params: Value) -> Result<(), String> {
+    let s = &app.session;
+    let before = (s.selection.clone(), s.previous_active, s.active_mask, s.active_spot);
+    let preview = std::mem::take(&mut app.ui.preview_selection);
+    let result = app.run("library.select", params);
+    app.ui.preview_selection = preview;
+    if let Err(e) = result {
+        let s = &mut app.session;
+        (s.selection, s.previous_active, s.active_mask, s.active_spot) = before;
+        return Err(e);
+    }
+    // A confirmation only applies to the photos selected when it was opened.
+    if matches!(app.ui.dialog, Some(Dialog::ConfirmDelete { .. })) {
+        app.ui.dialog = None;
+    }
+    Ok(())
+}
+
+pub(crate) fn begin_preview(app: &mut LightcraftApp, view: ViewMode) -> Result<PreviewSelection, String> {
+    if !matches!(view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::Detail) || app.session.selection.ids.len() < 2 {
+        return Ok(PreviewSelection::default());
+    }
+    if app.session.interaction.is_some() {
+        app.run("develop.endInteraction", json!({}))?;
+    }
+    let order = app.session.selection.ids.clone();
+    let Some(&first) = order.first() else { return Ok(PreviewSelection::default()) };
+    let members: std::collections::HashSet<_> = order.iter().copied().collect();
+    let active = app.session.active().filter(|id| members.contains(id)).unwrap_or(first);
+    select_for_preview(app, json!({"ids":[active]}))?;
+    Ok(PreviewSelection { library: app.session.library_generation(), order, members })
+}
+
 /// Restore the shortlist in selection order, without bringing back a photo that
 /// was removed from the album, deleted, or filtered out during the preview.
 pub(crate) fn finish_preview(app: &mut LightcraftApp) -> Result<(), String> {
@@ -185,7 +222,7 @@ pub(crate) fn finish_preview(app: &mut LightcraftApp) -> Result<(), String> {
         if !visible.is_empty() {
             let order: Vec<_> = preview.order.iter().filter(|id| visible.contains(id)).copied().collect();
             let active = app.session.active().filter(|id| visible.contains(id));
-            app.run("library.select", json!({"ids":order, "active":active}))?;
+            select_for_preview(app, json!({"ids":order, "active":active}))?;
         }
     }
     app.ui.end_preview();
