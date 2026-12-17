@@ -509,8 +509,8 @@ fn an_unremovable_old_candidate_does_not_block_an_interpretation_edit() {
 fn retention_keeps_the_other_interpretation_without_loading_it() {
     for sensor in [true, false] {
         let mut x = Lib::new(&format!("retained-{sensor}"), sensor);
-        assert_eq!(x.build()["built"], 1);
         let retained = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
+        write_proxy(&retained, Some(&SourceInfo { raw: sensor, ..Default::default() }), false);
         x.set_preview(sensor, false);
         assert_eq!(crate::smart::file_path(&x.smart_dir(), &x.photo()), retained);
         assert!(!x.status());

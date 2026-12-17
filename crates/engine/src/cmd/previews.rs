@@ -1632,7 +1632,14 @@ mod smart_provenance_tests {
     }
 
     fn job(dir: &Path, photo: &Photo, source: SourceRef, ages: Ages) -> SmartJob {
-        SmartJob { refresh_only: false, id: photo.id, path: PreviewPath::new(dir, photo), source: Some(source), ages, availability: Default::default() }
+        SmartJob {
+            refresh_only: false,
+            id: photo.id,
+            path: PreviewPath::new(dir, photo),
+            source: Some(source),
+            ages,
+            availability: Default::default(),
+        }
     }
 
     #[test]
@@ -1727,7 +1734,7 @@ mod smart_provenance_tests {
             SourceRef::Loaded(Box::new(reduced)),
             SourceRef::Loaded(Box::new(loaded.clone())),
             SourceRef::Fit { from: Box::new(loaded), max_edge: 24 },
-            SourceRef::Smart { path: cached_path.clone() },
+            SourceRef::Smart { path: cached_path.clone(), decoded: None },
         ];
         let ages = Ages { look: true, source: true };
         for (i, source) in sources.into_iter().enumerate() {
@@ -1737,7 +1744,7 @@ mod smart_provenance_tests {
             assert_eq!((counts.built, counts.repaired, counts.failed.len()), (0, 0, 1));
             assert!(!target.exists());
         }
-        let source = SourceRef::Smart { path: cached_path };
+        let source = SourceRef::Smart { path: cached_path, decoded: None };
         let counts = smart_run(&dir, false, None, vec![job(&dir, &cached, source, ages)], None).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.failed.len()), (1, 0, 0));
         assert_eq!(std::fs::read(&legacy).unwrap(), bytes);

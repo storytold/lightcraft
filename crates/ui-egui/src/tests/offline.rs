@@ -259,6 +259,11 @@ fn smart_preview_status_checks_files_off_the_ui_thread() {
     let reply = h.send("engine.execute", json!({"command": "photo.smartPreview", "params": {"id": 1}})).unwrap();
     frames_while_asleep(&mut h, &nas, 5, "Smart Preview Status");
     assert!(reply.try_recv().is_err(), "status waits for the original probe on its worker");
+    let retry = h.send("engine.execute", json!({"command": "photo.smartPreview", "params": {"id": 1}})).unwrap();
+    frames_while_asleep(&mut h, &nas, 2, "Smart Preview Status");
+    let busy = retry.try_recv().expect("a retry cannot start another blocked probe");
+    assert_eq!(busy["ok"], false, "{busy}");
+    assert_eq!(h.app.session.activity.list().iter().filter(|row| row.label == "Smart Preview Status").count(), 1);
     assert!(h.app.session.activity.list().iter().any(|row| row.label == "Smart Preview Status"));
     assert_eq!(calls.on(ui), 0);
     nas.wake();
