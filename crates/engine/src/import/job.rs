@@ -543,7 +543,7 @@ impl ImportJob {
             let external_sidecar = if skip_sidecar {
                 None
             } else {
-                found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|x| {
+                found_sidecar.and_then(|f| crate::sidecar::read_import_sidecar(f.as_ref())).and_then(|x| {
                     match crate::sidecar::parse_sidecar_with(&x, target, frame) {
                         Ok(sc) => Some(sc),
                         Err(e) => {
