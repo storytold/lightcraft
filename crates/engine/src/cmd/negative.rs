@@ -8,7 +8,7 @@ use lightcraft_pipeline::negative::film::{Look, Preset, Tone, WbPreset};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, f64_req, has_active, has_selection, str_param};
-use crate::media::{NegativeFrame, SourceLevel};
+use crate::media::{FailedScan, FlatScan, NegativeFrame, SourceLevel};
 use crate::{PhotoId, Result, Session};
 
 /// The photo's conversion as the panel and the control channel see it.
@@ -326,7 +326,7 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
 /// no pixels, which fail a single photo.
 pub(crate) struct Unmeasured {
     pub why: String,
-    pub flat: Option<lightcraft_preview::Hash128>,
+    pub flat: Option<FailedScan>,
 }
 
 /// What measuring a frame found: its measurement, or why it has none.
@@ -361,7 +361,7 @@ pub(crate) fn measure_each(s: &mut Session, asked: &[(crate::PhotoId, std::sync:
             .map(|((_, read), (_, d))| {
                 let (src, _) = read.map_err(|why| Unmeasured { why, flat: None })?;
                 match try_measure_scan(&src, d, d.negative.measure_border, d.negative.measure_neutral, c) {
-                    Ok(found) => found.map_err(|why| Unmeasured { why, flat: Some(crate::media::scan_fingerprint(&src)) }),
+                    Ok(found) => found.map_err(|why| Unmeasured { why, flat: Some(FailedScan::of(&src)) }),
                     Err(e) => Err(Unmeasured { why: reason(e), flat: None }),
                 }
             })
@@ -399,7 +399,7 @@ fn photos_param(s: &Session, p: &Value, c: &str) -> Result<Vec<crate::PhotoId>> 
 #[derive(Default)]
 pub(crate) struct NotMeasured {
     pub listed: Vec<(crate::PhotoId, String)>,
-    flat: Vec<(crate::PhotoId, NegativeFrame, lightcraft_preview::Hash128)>,
+    flat: Vec<(crate::PhotoId, NegativeFrame, FailedScan)>,
 }
 
 impl NotMeasured {
@@ -407,7 +407,7 @@ impl NotMeasured {
     /// switching the conversion on forgets an earlier failure.
     pub(crate) fn remember(&self, s: &mut Session) {
         for (id, frame, scan) in &self.flat {
-            s.media.remember_unmeasurable_frame(*id, *frame, *scan);
+            s.media.remember_unmeasurable_frame(*id, *frame, scan);
         }
     }
 }
@@ -597,7 +597,7 @@ fn read_batches<T: Send>(
     reads: &[crate::media::FrameRead],
     cancel: &std::sync::atomic::AtomicBool,
     progress: &(dyn Fn(u64, u64) + Sync),
-    each: impl Fn(usize, &lightcraft_raster::Rgb32f) -> T + Sync,
+    each: impl Fn(usize, &std::sync::Arc<lightcraft_raster::Rgb32f>) -> T + Sync,
     mut sink: impl FnMut(usize, std::result::Result<T, String>),
 ) -> Option<Vec<(crate::PhotoId, lightcraft_pipeline::SourceInfo)>> {
     use rayon::prelude::*;
@@ -657,6 +657,8 @@ pub struct ConvertPlan {
     plans: Vec<Plan>,
     /// The photos to measure, with the border and balance each will have.
     asked: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>,
+    /// Detached scans still need a successful read. Measure only if their pixels changed.
+    checks: std::collections::HashMap<crate::PhotoId, lightcraft_preview::Hash128>,
     reads: Vec<crate::media::FrameRead>,
     unchanged: Unchanged,
 }
@@ -664,7 +666,8 @@ pub struct ConvertPlan {
 /// What [`ConvertPlan::run`] found.
 pub struct ConvertRun {
     plan: ConvertPlan,
-    found: Vec<(crate::PhotoId, Found)>,
+    /// One result per read. An unchanged flat scan has no new result.
+    found: Vec<Option<Found>>,
     learned: Vec<(crate::PhotoId, lightcraft_pipeline::SourceInfo)>,
 }
 
@@ -682,12 +685,23 @@ impl ConvertPlan {
             .collect::<Result<_>>()?;
         // a frame whose automatic measurement failed for this preview and framing, with the conversion still on, is not
         // measured again (and does not raise the notice again)
+        let mut checks = std::collections::HashMap::new();
         let plans: Vec<Plan> = before
             .iter()
             .map(|(id, d)| {
                 let mut plan = edit.plan(&d.negative);
-                if !plan.explicit && lightcraft_pipeline::negative::enabled(d) && s.media.unmeasurable(*id, NegativeFrame::from(&**d)) {
-                    plan.measuring = false;
+                if plan.measuring
+                    && !plan.explicit
+                    && lightcraft_pipeline::negative::enabled(d)
+                    && let Some(photo) = s.catalog.photo(*id)
+                    && let Some(flat) = s.media.flat_scan(photo, NegativeFrame::from(&**d))
+                {
+                    match flat {
+                        FlatScan::Available => plan.measuring = false,
+                        FlatScan::Check(hash) => {
+                            checks.insert(*id, hash);
+                        }
+                    }
                 }
                 plan
             })
@@ -707,7 +721,7 @@ impl ConvertPlan {
         let wanted: Vec<_> = asked.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
         let reads = s.frame_reads(&wanted, SCAN);
         let unchanged = Unchanged::of(s, before.clone());
-        Ok(ConvertPlan { ids, edit, before, plans, asked, reads, unchanged })
+        Ok(ConvertPlan { ids, edit, before, plans, asked, checks, reads, unchanged })
     }
 
     /// How many photos the command converts.
@@ -715,8 +729,13 @@ impl ConvertPlan {
         self.ids.len()
     }
 
-    /// How many frames [`ConvertPlan::run`] reads.
+    /// Frames that need measurement even if the source is unchanged.
     pub fn frames(&self) -> usize {
+        self.reads.len() - self.checks.len()
+    }
+
+    /// Total reads reported to the task, including checks of previously flat scans.
+    pub fn reads(&self) -> usize {
         self.reads.len()
     }
 
@@ -726,19 +745,22 @@ impl ConvertPlan {
         let c = "develop.negative";
         let reads = std::mem::take(&mut self.reads);
         let asked = &self.asked;
-        let mut found: Vec<(crate::PhotoId, Found)> = Vec::with_capacity(reads.len());
+        let mut found = Vec::with_capacity(reads.len());
         let learned = read_batches(
             &reads,
             cancel,
             progress,
             |i, src| {
-                let d = &asked[i].1;
-                match try_measure_scan(src, d, d.negative.measure_border, d.negative.measure_neutral, c) {
-                    Ok(found) => found.map_err(|why| Unmeasured { why, flat: Some(crate::media::scan_fingerprint(src)) }),
-                    Err(e) => Err(Unmeasured { why: reason(e), flat: None }),
+                let (id, d) = &asked[i];
+                if self.checks.get(id).is_some_and(|hash| *hash == crate::media::scan_fingerprint(src)) {
+                    return None;
                 }
+                Some(match try_measure_scan(src, d, d.negative.measure_border, d.negative.measure_neutral, c) {
+                    Ok(found) => found.map_err(|why| Unmeasured { why, flat: Some(FailedScan::of(src)) }),
+                    Err(e) => Err(Unmeasured { why: reason(e), flat: None }),
+                })
             },
-            |i, got| found.push((asked[i].0, got.unwrap_or_else(|why| Err(Unmeasured { why, flat: None })))),
+            |_, got| found.push(got.unwrap_or_else(|why| Some(Err(Unmeasured { why, flat: None })))),
         )?;
         Some(ConvertRun { plan: self, found, learned })
     }
@@ -760,16 +782,16 @@ impl ConvertRun {
         let mut flat = Vec::new();
         for ((id, d), plan) in before.iter().zip(&plans) {
             let measured = if plan.measuring {
-                match found.next() {
-                    Some((_, Ok(m))) => Some(m),
+                match found.next().flatten() {
+                    Some(Ok(m)) => Some(m),
                     // a measurement the edit asked for fails the edit, as for one photo
-                    Some((_, Err(u))) if plan.explicit || u.flat.is_none() => {
+                    Some(Err(u)) if plan.explicit || u.flat.is_none() => {
                         if let [_] = ids.as_slice() {
                             return Err(bad(c, u.why));
                         }
                         return Err(bad(c, format!("photo {} could not be measured: {}", id.0, u.why)));
                     }
-                    Some((_, Err(u))) => {
+                    Some(Err(u)) => {
                         not_measured.push((*id, u.why));
                         flat.extend(u.flat.map(|scan| (*id, NegativeFrame::from(&**d), scan)));
                         None
@@ -780,10 +802,11 @@ impl ConvertRun {
                 None
             };
             let mut next = (**d).clone();
+            let measured_now = measured.is_some();
             edit.apply(&mut next, plan, measured);
             let mut out = state(&next.negative, c)?;
             out["id"] = json!(id.0);
-            if plan.measuring && !not_measured.iter().any(|(m, _)| m == id) {
+            if measured_now {
                 out["border"] = json!(plan.percent);
             }
             photos.push(out);
@@ -796,7 +819,7 @@ impl ConvertRun {
         }
         // (after the commit: switching the conversion on forgets an earlier failure)
         for (id, frame, scan) in flat {
-            s.media.remember_unmeasurable_frame(id, frame, scan);
+            s.media.remember_unmeasurable_frame(id, frame, &scan);
         }
         if let [_] = ids.as_slice() {
             let mut out = photos.remove(0);

@@ -79,6 +79,30 @@ impl Default for MediaCache {
     }
 }
 
+/// A batch can finish after the preview has changed. Remember which pixels
+/// failed without retaining the images of every frame in the batch.
+pub(crate) struct FailedScan {
+    image: std::sync::Weak<Rgb32f>,
+    hash: lightcraft_preview::Hash128,
+}
+
+impl FailedScan {
+    pub(crate) fn of(image: &Arc<Rgb32f>) -> Self {
+        Self { image: Arc::downgrade(image), hash: scan_fingerprint(image) }
+    }
+
+    fn matches(&self, image: &Arc<Rgb32f>) -> bool {
+        self.image.ptr_eq(&Arc::downgrade(image)) || self.hash == scan_fingerprint(image)
+    }
+}
+
+/// A cached preview (or a built-in scene) is still available. A detached
+/// file scan may only be reused after reading it and comparing the pixels.
+pub(crate) enum FlatScan {
+    Available,
+    Check(lightcraft_preview::Hash128),
+}
+
 /// What identifies a scan's pixels without holding them ([`MediaCache::remember_unmeasurable_frame`]).
 pub(crate) fn scan_fingerprint(image: &Rgb32f) -> lightcraft_preview::Hash128 {
     let mut h = Hasher128::new();
@@ -257,12 +281,28 @@ impl MediaCache {
     }
 
     pub(crate) fn unmeasurable(&self, id: PhotoId, frame: super::NegativeFrame) -> bool {
-        self.previews.iter().any(|entry| entry.0 == id && entry.3 == Some(frame))
-            || self.unmeasurable_scans.get(&id).is_some_and(|(failed, _)| *failed == frame)
+        self.unmeasurable_preview(id, frame).is_some() || self.unmeasurable_scans.get(&id).is_some_and(|(failed, _)| *failed == frame)
     }
 
-    /// Drop the failed measurement of photo `id`'s preview: the conversion went on or off, so the next
-    /// automatic measurement is a new attempt.
+    pub(crate) fn unmeasurable_preview(&self, id: PhotoId, frame: super::NegativeFrame) -> Option<&Arc<Rgb32f>> {
+        self.previews.iter().find(|entry| entry.0 == id && entry.3 == Some(frame)).map(|entry| &entry.1.image)
+    }
+
+    pub(crate) fn flat_scan(&mut self, photo: &Photo, frame: super::NegativeFrame) -> Option<FlatScan> {
+        if !self.unmeasurable(photo.id, frame) {
+            return None;
+        }
+        if self.has_source(photo.id, SourceLevel::Preview) {
+            // A changed camera profile or raw decode setting can disqualify this preview.
+            return matches!(self.source_ref(photo, SourceLevel::Preview), SourceRef::Loaded(_)).then_some(FlatScan::Available);
+        }
+        match photo.source {
+            Source::Demo { .. } => Some(FlatScan::Available),
+            Source::File { .. } => self.unmeasurable_scans.get(&photo.id).map(|(_, hash)| FlatScan::Check(*hash)),
+        }
+    }
+
+    /// Retry after a change of raw decode inputs or conversion state.
     pub(crate) fn forget_unmeasurable(&mut self, id: PhotoId) {
         for entry in self.previews.iter_mut().filter(|e| e.0 == id) {
             entry.3 = None;
@@ -272,8 +312,13 @@ impl MediaCache {
 
     /// [`Self::remember_unmeasurable`] for a failure found on a read that may not be in the cache: it holds whether
     /// or not the photo has a cached preview, until one with other pixels than `scan` ([`scan_fingerprint`]) arrives.
-    pub(crate) fn remember_unmeasurable_frame(&mut self, id: PhotoId, frame: super::NegativeFrame, scan: lightcraft_preview::Hash128) {
-        self.unmeasurable_scans.insert(id, (frame, scan));
+    pub(crate) fn remember_unmeasurable_frame(&mut self, id: PhotoId, frame: super::NegativeFrame, scan: &FailedScan) {
+        if let Some(entry) = self.previews.iter().find(|e| e.0 == id)
+            && !scan.matches(&entry.1.image)
+        {
+            return;
+        }
+        self.unmeasurable_scans.insert(id, (frame, scan.hash));
     }
 
     pub(crate) fn remember_unmeasurable(&mut self, id: PhotoId, image: &Arc<Rgb32f>, frame: super::NegativeFrame) {

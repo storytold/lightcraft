@@ -2211,6 +2211,25 @@ fn a_planned_roll_and_a_planned_conversion_apply_only_to_the_selection_they_read
 }
 
 #[test]
+fn committing_a_negative_interaction_keeps_the_failed_measurement_for_its_preview() {
+    let mut s = flat_frame();
+    s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+    let first = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    let next = s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    assert!(next.get("notMeasured").is_none(), "{next}");
+    assert_eq!(negative(&s).preset, "Gold 200");
+    // Undo of the preset and the conversion really turns it off. A new
+    // conversion must try again even on the same preview.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!negative(&s).enabled);
+    let retry = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(retry["notMeasured"].is_string(), "{retry}");
+}
+
+#[test]
 fn a_flat_frame_reports_the_missing_measurement_once_across_edits_and_picks() {
     let mut s = flat_frame();
     let first = s.execute("develop.negative", &json!({})).unwrap();
@@ -2294,6 +2313,87 @@ fn switching_the_conversion_on_again_by_the_eye_or_undo_retries_a_failed_measure
 }
 
 /// A batch reads its frames without caching them, so the failure it remembers must not need a cached preview.
+#[test]
+fn a_batch_retries_a_failed_measurement_when_the_raw_decode_would_change() {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![flat]);
+    let p = json!({"photos": ids});
+    let first = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    assert_eq!(crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().frames(), 0, "reuse the current raw preview");
+    s.execute("develop.merge", &json!({"settings":{"detail":{"nr_outliers":true}}})).unwrap();
+    assert!(s.develop_of(crate::PhotoId(ids[0])).unwrap().removes_hot_pixels());
+    assert_eq!(crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().frames(), 1, "the old preview no longer represents the scan");
+}
+
+#[test]
+fn an_uncached_batch_retries_a_changed_raw_decode() {
+    use crate::media::{RawDecode, SourceLevel};
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let mut photo = Photo::new(id, Source::File { path: "scan.dng".into() }, "scan.dng", "DNG", 96, 64, "2026-01-01T00:00:00");
+    photo.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.media.file_loader = Some(std::sync::Arc::new(|_: &str, _: usize, decode: RawDecode<'_>| {
+        let pixels = if decode.outliers { roll_frame(0.0) } else { lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]) };
+        Ok((pixels, lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() }))
+    }));
+    s.execute("library.select", &json!({"ids":[id]})).unwrap();
+    let p = json!({"photos":[id]});
+    let first = s.execute("develop.negative", &p).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    assert!(!s.media.has_source(id, SourceLevel::Preview));
+    assert_eq!(crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().frames(), 0, "reuse the current scan");
+    s.execute("develop.merge", &json!({"settings":{"detail":{"nr_outliers":true}}})).unwrap();
+    s.execute("develop.negative", &p).unwrap();
+    assert!(negative_of(&s, id.0).measured.is_some(), "the new decode has a tonal range");
+}
+
+#[test]
+fn a_detached_flat_scan_still_has_to_be_readable_for_a_listed_edit() {
+    use crate::media::{RawDecode, SourceLevel};
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let photo = Photo::new(id, Source::File { path: "scan.png".into() }, "scan.png", "PNG", 96, 64, "2026-01-01T00:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.media.file_loader = Some(std::sync::Arc::new(|_: &str, _: usize, _: RawDecode<'_>| {
+        Ok((lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]), Default::default()))
+    }));
+    let params = json!({"photos":[id]});
+    let first = s.execute("develop.negative", &params).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    assert!(!s.media.has_source(id, SourceLevel::Preview));
+    let same = s.execute("develop.negative", &params).unwrap();
+    assert!(same.get("notMeasured").is_none() && same.get("border").is_none(), "{same}");
+
+    s.media.file_loader = Some(std::sync::Arc::new(|_: &str, _: usize, _: RawDecode<'_>| Err("scan unavailable".into())));
+    let edit = json!({"photos":[id],"preset":"Gold 200"});
+    let before = s.develop_of(id).unwrap();
+    let err = s.execute("develop.negative", &edit).unwrap_err();
+    assert!(err.to_string().contains("scan unavailable"), "{err}");
+    assert_eq!(s.develop_of(id).unwrap(), before);
+
+    s.media.file_loader = Some(std::sync::Arc::new(|_: &str, _: usize, _: RawDecode<'_>| Ok((roll_frame(0.0), Default::default()))));
+    s.execute("develop.negative", &edit).unwrap();
+    assert!(negative_of(&s, id.0).measured.is_some(), "measure the replacement scan");
+}
+
+#[test]
+fn a_late_batch_result_does_not_label_a_replacement_preview_as_flat() {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![flat]);
+    let id = crate::PhotoId(ids[0]);
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let p = json!({"photos": ids});
+    let run = crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().run(&never, &|_, _| {}).unwrap();
+    s.media.insert(id, crate::media::SourceLevel::Preview, std::sync::Arc::new(roll_frame(0.0)));
+    run.apply(&mut s).unwrap();
+    s.execute("develop.negative", &p).unwrap();
+    assert!(negative_of(&s, ids[0]).measured.is_some(), "measure the replacement, which has a tonal range");
+}
+
 #[test]
 fn converting_listed_flat_scans_without_a_cached_preview_reports_them_once() {
     use crate::media::SourceLevel;
