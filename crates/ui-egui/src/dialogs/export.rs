@@ -3,6 +3,33 @@ use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 
 mod core;
 
+/// Watermark previews whose render is still on its worker thread. The headless harness waits for them
+/// ([`crate::headless::Headless::busy`]): a render that lands after a test has scrolled to a field moves
+/// every row under the preview, and the field is no longer where the test clicks.
+static PREVIEWS_RENDERING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Is a watermark preview still rendering on its worker thread?
+pub(crate) fn previews_rendering() -> bool {
+    PREVIEWS_RENDERING.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// One preview render on its worker, counted from the start of the render until the worker
+/// ends. A thread that fails to start drops the closure unrun, which ends the count too.
+struct PreviewRender;
+
+impl PreviewRender {
+    fn start() -> Self {
+        PREVIEWS_RENDERING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PreviewRender {
+    fn drop(&mut self) {
+        PREVIEWS_RENDERING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// SDK export settings over the existing dialog draft. Measuring never mutates the live draft.
 pub(super) fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tokens: &Tokens, dialog: &mut super::Dialog) {
     // The host already supplies the SDK theme mode in app::shell::prepare. This legacy
@@ -87,7 +114,10 @@ pub(super) fn watermark_preview(
                 *base.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (1, Some(Err("no such photo".into())));
             } else {
                 let (out, repaint) = (base.clone(), ctx.clone());
+                let rendering = PreviewRender::start();
                 let work = move || {
+                    // (counted until the last picture is stored, or the thread never starts)
+                    let _rendering = rendering;
                     for job in jobs {
                         // (a panic in the render is its failure: `RenderJob::run`)
                         let r = job.run().rendered.map(|r| r.image);
