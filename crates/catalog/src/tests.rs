@@ -200,6 +200,32 @@ fn filter_flags_any_of_and_the_old_single_flag() {
 }
 
 #[test]
+fn excluded_keywords_match_a_whole_branch_including_the_parent() {
+    let mut c = Catalog::new();
+    let mut add = |name, tags: &[&str]| {
+        let id = photo(&mut c, name, "2026-01-01T10:00:00");
+        let mut m = c.photo(id).unwrap().meta.clone();
+        m.keywords = tags.iter().map(|k| k.to_string()).collect();
+        c.apply(Op::SetMeta { id, meta: Box::new(m) }).unwrap();
+        id
+    };
+    let parent = add("a.jpg", &["Fête 2026"]);
+    let child = add("b.jpg", &["Film", "Fête 2026|May|Dinner"]);
+    let sibling = add("c.jpg", &["Film", "Fête 2026 extra"]);
+    let bare = add("d.jpg", &[]);
+    let q = |text: &str| {
+        let mut ids = c.query(&Filter { text: text.into(), ..Default::default() }, &Sort::default());
+        ids.sort();
+        ids
+    };
+    assert_eq!(q("keyword:\"Fête 2026\""), [parent, child]);
+    assert_eq!(q("-keyword:\"FÊTE 2026\""), [sibling, bare]);
+    assert_eq!(q("kw:film -kw:\"fête 2026|May\""), [sibling]);
+    assert_eq!(q("-kw:film -keyword:\"Fête 2026\""), [bare]);
+    assert!(q("-keyword:").is_empty() && q("-kw:\" \"").is_empty(), "an incomplete exclusion must not select the whole library");
+}
+
+#[test]
 fn free_text_with_a_colon_searches_the_text_fields() {
     let mut c = Catalog::new();
     let a = photo(&mut c, "meeting.jpg", "2026-05-01T10:00:00");

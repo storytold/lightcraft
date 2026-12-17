@@ -244,7 +244,7 @@ impl RenderJob {
     /// Render with some colour grading wheels (shadows, midtones, highlights) switched off for
     /// viewing (the wheel eyes in the Edit panel). The photo's settings are untouched; the result
     /// gets its own key and is never cached as the photo's preview or thumbnail.
-    pub fn with_hidden_grading(mut self, hidden: [bool; 3]) -> Self {
+    pub fn with_hidden_grading(self, hidden: [bool; 3]) -> Self {
         if !hidden.iter().any(|h| *h) {
             return self;
         }
@@ -256,6 +256,28 @@ impl RenderJob {
             }
         }
         let bits = hidden.iter().enumerate().fold(0u64, |b, (i, h)| b | ((*h as u64) << i));
+        self.view_settings(s, bits)
+    }
+
+    /// Preview the global edits alone. The masks and their individual visibility stay on the
+    /// photo, and exporting or building a thumbnail still uses those original settings.
+    pub fn without_masks(self) -> Self {
+        if self.settings.masks.is_empty() {
+            return self;
+        }
+        let mut s = (*self.settings).clone();
+        // Global Lens Blur uses the shape of its focus mask even when that mask's own
+        // adjustments are hidden. Removing the shape would refocus the photo.
+        s.masks.retain_mut(|mask| {
+            mask.visible = false;
+            Some(mask.id) == s.lens_blur.focus_mask
+        });
+        // The three lower bits identify the hidden grading wheels.
+        self.view_settings(s, 1 << 3)
+    }
+
+    /// A temporary view needs a distinct result key and must never populate the photo's caches.
+    fn view_settings(mut self, s: DevelopSettings, bits: u64) -> Self {
         self.key ^= s.hash64() ^ self.settings.hash64() ^ bits.wrapping_mul(0xd6e8_feb8_6659_fd93);
         self.settings = Arc::new(s);
         self.cache = None;
