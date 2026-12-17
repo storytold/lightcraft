@@ -2748,7 +2748,10 @@ pub(crate) fn find_missing_on_other_drives_for_control(
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
         let result = if app.session.library_generation() == library {
             find_missing_done(app, ctx, plan, library);
-            app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos on Other Drives: no result".into()))
+            app.ui
+                .last_find_missing_result
+                .take()
+                .unwrap_or_else(|| Err(crate::i18n::tr("Find Missing Photos on Other Drives: no result").to_string()))
         } else {
             Err(crate::i18n::tr("Another library was opened while Find Missing Photos searched: nothing was relinked").to_string())
         };
