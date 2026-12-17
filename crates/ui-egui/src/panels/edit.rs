@@ -220,7 +220,8 @@ fn choice_widths(ui: &egui::Ui, width: f32, labels: [&str; 3]) -> [f32; 3] {
 /// in place from one photo to the next.
 fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) {
     let font = Tokens::role(ui, TypeRole::Body);
-    let height = ui.ctx().fonts_mut(|f| f.row_height(&font));
+    // a drawn line is rounded to whole pixels, which the font's own row height is not
+    let height = ui.painter().layout_no_wrap(" ".to_owned(), font.clone(), t.text_label).size().y;
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::Frame::NONE.inner_margin(panel_margin(gap.section, 0.0)).show(ui, |ui| {
         ui.set_min_size(vec2(ui.available_width(), height));
