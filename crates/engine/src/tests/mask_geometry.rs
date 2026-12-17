@@ -767,3 +767,88 @@ fn painting_after_a_whole_mask_invert_grows_the_selection() {
     assert!(after[later] > 0.99 && after[painted] > 0.99);
     assert!(!active_dev(&s).masks[0].invert, "Invert shows off");
 }
+
+/// An erase stroke takes from the visible selection. Right after a whole-mask Invert (or Duplicate and Invert)
+/// every brush is under the inversion, so there is no brush to erase from: the stroke starts a new Subtract brush
+/// past it, painted with the stroke, and the spot becomes unselected while nothing else changes. Later strokes go
+/// into that brush and take its operation. Before, the erase went into a new, empty Add brush: it took nothing, yet
+/// turned the inversion into a boundary and added a component (#5582).
+#[test]
+fn erasing_after_a_whole_mask_invert_takes_from_the_selection() {
+    use lightcraft_pipeline::{geometry::Frame, masks::evaluate_one};
+    use lightcraft_raster::{Plane, Rgb32f};
+    let frame = Frame::new(20, 20, &Default::default(), true);
+    let alpha = |s: &Session, k: usize| {
+        let mask = active_dev(s).masks.remove(k);
+        evaluate_one(&mask, &frame, 20, 20, &Rgb32f::new(20, 20), &Plane::new(20, 20), 0.0, None).data
+    };
+    let near = |x: usize, y: usize, at: (usize, usize)| x.abs_diff(at.0) <= 3 && y.abs_diff(at.1) <= 3;
+    let (painted, erased) = ((4usize, 4usize), (16usize, 16usize));
+    let at = |(x, y): (usize, usize)| y * 20 + x;
+    for duplicate in [false, true] {
+        let mut s = Session::with_demo();
+        s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2]], "size": 0.15, "feather": 0})).unwrap();
+        // Invert, or Duplicate and Invert: the copy (mask 1) is the inverted one, selected
+        let k = if duplicate {
+            s.execute("mask.duplicate", &json!({"invert": true})).unwrap();
+            1
+        } else {
+            s.execute("mask.invert", &json!({})).unwrap();
+            0
+        };
+        let before = alpha(&s, k);
+        assert!(before[at(painted)] < 0.01 && before[at(erased)] > 0.99);
+
+        s.execute("mask.brushStroke", &json!({"points": [[0.8, 0.8]], "size": 0.15, "feather": 0, "erase": true})).unwrap();
+        let after = alpha(&s, k);
+        assert!(after[at(erased)] < 0.01, "duplicate {duplicate}: the erased spot is unselected: {}", after[at(erased)]);
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            let (x, y) = (i % 20, i / 20);
+            if !near(x, y, erased) {
+                assert!((a - b).abs() < 1e-6, "duplicate {duplicate}: pixel ({x}, {y}) changed: {b} → {a}");
+            }
+            assert!(*a <= *b + 1e-6, "duplicate {duplicate}: an erase never grows the selection: ({x}, {y}) {b} → {a}");
+        }
+        let mask = active_dev(&s).masks.remove(k);
+        assert!(!mask.invert && mask.inverted_prefixes.contains(&1), "duplicate {duplicate}: the inversion is now a boundary: {mask:?}");
+        assert_eq!(mask.components.len(), 2, "duplicate {duplicate}");
+        assert_eq!(mask.components[1].op, MaskOp::Subtract, "duplicate {duplicate}: the erase starts a Subtract brush");
+        match &mask.components[1].shape {
+            MaskShape::Brush { strokes } => assert!(strokes.len() == 1 && !strokes[0].erase, "duplicate {duplicate}: painted with the stroke"),
+            other => panic!("{other:?}"),
+        }
+
+        // a later paint stroke goes into that brush and takes its operation, as a Subtract brush made by hand does;
+        // an erase stroke there gives back what it took
+        s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.8]], "size": 0.15, "feather": 0})).unwrap();
+        let painted_later = alpha(&s, k);
+        assert_eq!(active_dev(&s).masks[k].components.len(), 2, "duplicate {duplicate}: no new component");
+        assert!(painted_later[at((10, 16))] < 0.01, "duplicate {duplicate}: the Subtract brush takes where it is painted");
+        s.execute("mask.brushStroke", &json!({"points": [[0.8, 0.8]], "size": 0.15, "feather": 0, "erase": true})).unwrap();
+        let restored = alpha(&s, k);
+        assert!(restored[at(erased)] > 0.99, "duplicate {duplicate}: erasing in it gives the spot back: {}", restored[at(erased)]);
+    }
+}
+
+/// An erase stroke on a mask with no shapes: an inverted one (all selected) loses the erased spot, an uninverted one
+/// (nothing selected) stays empty (#5582).
+#[test]
+fn erasing_a_mask_with_no_shapes_takes_from_what_it_selects() {
+    use lightcraft_pipeline::{geometry::Frame, masks::evaluate_one};
+    use lightcraft_raster::{Plane, Rgb32f};
+    let frame = Frame::new(20, 20, &Default::default(), true);
+    for invert in [false, true] {
+        let mut s = Session::with_demo();
+        s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2]], "size": 0.15, "feather": 0})).unwrap();
+        let mut d = active_dev(&s);
+        d.masks[0].components.clear();
+        d.masks[0].invert = invert;
+        let id = s.active().unwrap();
+        s.set_develop(id, d, "Empty").unwrap();
+        s.execute("mask.brushStroke", &json!({"points": [[0.8, 0.8]], "size": 0.15, "feather": 0, "erase": true})).unwrap();
+        let mask = active_dev(&s).masks.remove(0);
+        let a = evaluate_one(&mask, &frame, 20, 20, &Rgb32f::new(20, 20), &Plane::new(20, 20), 0.0, None).data;
+        assert!(a[16 * 20 + 16] < 0.01, "invert {invert}: the erased spot is unselected");
+        assert_eq!(a[4 * 20 + 4] > 0.99, invert, "invert {invert}: elsewhere is as it was");
+    }
+}

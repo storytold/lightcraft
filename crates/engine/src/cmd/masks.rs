@@ -392,7 +392,15 @@ pub fn specs() -> Vec<CommandSpec> {
                             Some(last) if again => *last = stroke,
                             _ => strokes.push(stroke),
                         },
+                        // no brush to paint into or erase from past the latest inversion (or none at all): a new
+                        // brush past it. Paint grows the visible selection, so it goes into an Add brush; an erase
+                        // takes from the visible selection, so it is painted into a Subtract brush (an erase stroke in
+                        // a new, empty brush would take nothing). The first component is used as is, whatever its
+                        // operation: an erase there on an uninverted, empty mask has nothing to take, and stays an
+                        // erase stroke in an Add brush
                         (None, anchor) => {
+                            let takes = stroke.erase && (m.invert || !m.components.is_empty());
+                            let stroke = BrushStroke { erase: stroke.erase && !takes, ..stroke };
                             let strokes = match anchor {
                                 Some((from, last)) => {
                                     connected = true;
@@ -400,7 +408,8 @@ pub fn specs() -> Vec<CommandSpec> {
                                 }
                                 None => vec![stroke],
                             };
-                            m.append_component(MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } });
+                            let op = if takes { MaskOp::Subtract } else { MaskOp::Add };
+                            m.append_component(MaskComponent { name: None, op, invert: false, shape: MaskShape::Brush { strokes } });
                         }
                     }
                     Ok(())
