@@ -9,6 +9,23 @@ use crate::Session;
 use crate::import::ImportCandidate;
 use crate::media::QuickSource;
 
+#[test]
+fn camera_creator_cancellation_drops_only_the_unfinished_promotion() {
+    use super::{ImportJob, PhotoId, Prepared, PreparedItem, ProbeInfo};
+    let mut s = Session::new();
+    let mut job = ImportJob::new(&mut s, Default::default()).unwrap();
+    let (ready, pending) = (PhotoId(1), PhotoId(2));
+    let mut batch = Prepared { scanned: 2, ..Default::default() };
+    batch.items.push(job.promote_browsed("credited.jpg".into(), ready, None));
+    batch.items.push(job.promote_browsed("pending.jpg".into(), pending, None));
+    let checked = [(pending, ("pending.jpg".to_owned(), ProbeInfo::default()))].into_iter().collect();
+    let stems = crate::sidecar::ImportStems::against(&Default::default(), std::iter::empty());
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    job.check_local_sidecars(&mut batch, &stems, checked, &cancel);
+    assert!(batch.cut_short);
+    assert!(matches!(batch.items.as_slice(),[PreparedItem::Promote(id, _)] if *id==ready));
+}
+
 /// Synthetic raw, bounded decoder and camera JPEG, with reads counted independently of pixels.
 fn fixture(preview_edge: Option<usize>, renderable: bool, preview_only: bool) -> (Session, ImportCandidate, Arc<AtomicUsize>) {
     let mut session = Session::new();

@@ -82,6 +82,8 @@ pub struct Prepared {
     pub cut_short: bool,
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
+    /// Camera rules can only be used if the worker prepared their inputs.
+    pub(super) creator_rules_prepared: bool,
     pub(super) items: Vec<PreparedItem>,
 }
 
@@ -375,6 +377,7 @@ impl ImportJob {
         &mut self,
         files: &[String],
         verdicts: &mut [Option<BrowsedFile>],
+        out: &mut Prepared,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> HashMap<PhotoId, (String, ProbeInfo)> {
         use std::sync::atomic::Ordering::Relaxed;
@@ -402,9 +405,20 @@ impl ImportJob {
             .filter_map(|((path, result), (id, verdict))| {
                 if cancel.load(Relaxed) {
                     *verdict = Some(BrowsedFile::Unchecked);
+                    out.cut_short = true;
                     return None;
                 }
-                Some((id, (path, result.ok()?)))
+                match result {
+                    Ok(info) => Some((id, (path, info))),
+                    Err(error) => {
+                        // A size match isn't permission to bypass a failed
+                        // camera read. Leave this Local file available for retry.
+                        *verdict = Some(BrowsedFile::Unchecked);
+                        out.items.push(PreparedItem::Failed(path, error));
+                        self.done.fetch_add(1, Relaxed);
+                        None
+                    }
+                }
             })
             .collect()
     }
@@ -412,7 +426,7 @@ impl ImportJob {
     /// Resolve the shared sidecar with all incoming files present, only
     /// reading credits for photos that actually join the library.
     fn check_local_sidecars(
-        &self,
+        &mut self,
         out: &mut Prepared,
         stems: &crate::sidecar::ImportStems,
         mut checked: HashMap<PhotoId, (String, ProbeInfo)>,
@@ -421,26 +435,37 @@ impl ImportJob {
         if checked.is_empty() {
             return;
         }
-        let promotions: Vec<_> = out
+        let paths: Vec<_> = out
             .items
-            .iter_mut()
+            .iter()
             .filter_map(|item| {
-                let PreparedItem::Promote(id, fresh) = item else { return None };
-                let (path, info) = checked.remove(id)?;
-                Some((fresh, path, info))
+                let PreparedItem::Promote(id, _) = item else { return None };
+                checked.get(id).map(|(path, _)| path.as_str())
             })
             .collect();
-        let paths: Vec<_> = promotions.iter().map(|(_, path, _)| path.as_str()).collect();
-        let packets = sidecars_of(&paths, cancel, |path| self.listed.find_for_import(stems, self.naming, path));
-        for ((fresh, _, mut info), packet) in promotions.into_iter().zip(packets) {
+        let mut packets = sidecars_of(&paths, cancel, |path| self.listed.find_for_import(stems, self.naming, path)).into_iter();
+        // A cancelled worker still hands off the completed part of the batch.
+        // Only release reservations for promotions that didn't get their check.
+        out.items.retain_mut(|item| {
+            let PreparedItem::Promote(id, fresh) = item else { return true };
+            let Some((path, mut info)) = checked.remove(id) else { return true };
+            let packet = packets.next().flatten();
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+                out.cut_short = true;
+                if let Some((_, local, hash)) = self.by_path.get_mut(&path) {
+                    *local = true;
+                    if let Some(h) = hash {
+                        self.by_hash.remove(h);
+                    }
+                }
+                return false;
             }
             if let Some(credit) = packet.as_deref().and_then(crate::sidecar::promotion_creator) {
                 info.meta.creator = credit;
             }
             *fresh = Some(Box::new(info));
-        }
+            true
+        });
     }
 
     /// The batch's files the library already knows of, by path: a duplicate, a browsed file promoted (or a replaced
@@ -505,7 +530,7 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut out = Prepared { scanned: files.len(), creator_rules_prepared: self.creator_checks.is_some(), ..Default::default() };
         let mut todo = Vec::new();
         // browsed files replaced since: probed again with `todo`, their records brought up to date as they join the library
         let mut changed: HashMap<String, PhotoId> = HashMap::new();
@@ -516,7 +541,7 @@ impl ImportJob {
             files.iter().filter(|f| is_browsed(f)).map(|f| (f.as_str(), self.local_sizes.get(f.as_str()).copied().unwrap_or(0))).collect();
         let mut looked_at = browsed_files_changed(&browsed, cancel).into_iter();
         let mut verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
-        let checked = self.check_local_cameras(&files, &mut verdicts, cancel);
+        let checked = self.check_local_cameras(&files, &mut verdicts, &mut out, cancel);
         self.sort_by_library(files, verdicts, &checked, &mut out, &mut changed, &mut todo);
 
         // files a preceding scan already probed are not read again (a network share is slow to read),

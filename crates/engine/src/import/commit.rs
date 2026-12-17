@@ -302,7 +302,9 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
-    let use_creator_rules = opts.use_creator_rules.unwrap_or(s.import_defaults.use_creator_rules);
+    // Enabling rules while this job is in flight must not apply them only
+    // to new files. A later opt-out still takes effect before the commit.
+    let use_creator_rules = prepared.creator_rules_prepared && opts.use_creator_rules.unwrap_or(s.import_defaults.use_creator_rules);
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)

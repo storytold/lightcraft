@@ -1742,6 +1742,67 @@ fn camera_creator_rules_apply_when_a_browsed_photo_joins_the_library() {
 }
 
 #[test]
+fn camera_creator_promotion_keeps_a_failed_read_local_for_retry() {
+    let dir = temp_dir("creator-promotion-retry");
+    let path = dir.join("a.png");
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    s.execute(
+        "library.preferences",
+        &json!({"import":{
+            "useCreatorRules":true,"creatorRules":[{"make":"Studio","model":"X2","creator":"Team"}]
+        }}),
+    )
+    .unwrap();
+    let camera = lightcraft_meta::Metadata { make: Some("Studio".into()), model: Some("X2".into()), ..Default::default() };
+    write_png_with_metadata(&path, 1, None, Some(&lightcraft_meta::write_xmp(&camera, None)));
+    s.execute("library.import", &json!({"paths":[path],"local":true})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    let probe = s.media.file_probe.replace(std::sync::Arc::new(|_| Err("cannot read camera".into())));
+    let report = s.execute("library.import", &json!({"paths":[path]})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().local, "a failed read must not consume the promotion");
+    assert!(report["imported"].as_array().unwrap().is_empty());
+    assert!(report["failed"].to_string().contains("cannot read camera"));
+    s.media.file_probe = probe;
+    s.execute("library.import", &json!({"paths":[path]})).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(!photo.local && photo.meta.creator == "Team");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn camera_creator_rules_enabled_after_preparation_wait_until_the_next_import() {
+    use crate::import::{ImportJob, commit_prepared};
+    let dir = temp_dir("creator-promotion-settings");
+    let local = dir.join("local.png");
+    let fresh = dir.join("new.png");
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    let camera = lightcraft_meta::Metadata { make: Some("Studio".into()), model: Some("X2".into()), ..Default::default() };
+    for (path, seed) in [(&local, 1), (&fresh, 2)] {
+        write_png_with_metadata(path, seed, None, Some(&lightcraft_meta::write_xmp(&camera, None)));
+    }
+    s.execute("library.import", &json!({"paths":[local],"local":true})).unwrap();
+    let req = crate::cmd::library::import_params(&s, &json!({"paths":[local,fresh]})).unwrap();
+    let mut job = ImportJob::new(&mut s, req.opts).unwrap();
+    let prepared = job.prepare(&req.paths, &std::sync::atomic::AtomicBool::new(false));
+    s.execute(
+        "library.preferences",
+        &json!({"import":{
+            "useCreatorRules":true,"creatorRules":[{"make":"Studio","model":"X2","creator":"Team"}]
+        }}),
+    )
+    .unwrap();
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    assert_eq!(report.imported.len(), 2);
+    for id in report.imported {
+        let photo = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap();
+        assert!(photo.meta.creator.is_empty(), "{} got a rule that was off at preparation", photo.file_name);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn camera_creator_promotion_reads_the_current_camera_and_sidecar_even_at_the_same_size() {
     let dir = temp_dir("creator-promotion-current");
     let mut s = Session::new().with_fs();
