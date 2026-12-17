@@ -571,6 +571,95 @@ fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
     }
 }
 
+/// Both automatic and hand-picked profiles used five gain coefficients before v20. A library whose upgrade
+/// is deferred must not journal measured attenuation, which an older reader would refuse the whole library for;
+/// it is journaled once a snapshot has upgraded the library.
+#[test]
+fn vignette_gain_loads_and_attenuation_waits_for_the_upgrade() {
+    use lightcraft_develop::LensSource;
+    use serde_json::json;
+    for (version, source) in [(16_u32, LensSource::Database), (17, LensSource::Chosen), (18, LensSource::Chosen), (19, LensSource::Chosen)] {
+        let (base, _, _) = legacy_parts();
+        let id = base.photos().next().unwrap().id;
+        let key = id.0.to_string();
+        let mut snap = json!({"format":"lightcraft-catalog", "version":version, "seq":2, "catalog":base});
+        let gain = json!([0.5, 0.0, 0.0, 0.0, 0.0]);
+        let mut lens = json!({"vignette":{"k":gain, "center":{"x":0.5, "y":0.5}, "radius":0.6}, "source":source});
+        snap["catalog"]["photos"][&key]["embedded_lens"] = lens.clone();
+        let files = MemStore::new();
+        files.set(SNAPSHOT, serde_json::to_vec(&snap).unwrap());
+
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, catalog, report) = Journal::open(Box::new(store)).unwrap();
+        assert_eq!(report.upgraded_from, None);
+        assert_eq!(snapshot_version(&files), u64::from(version));
+        let loaded = catalog.photo(id).unwrap().embedded_lens.as_deref().unwrap();
+        assert!(loaded.vignette.unwrap().gain_at_radius_squared(1.0) > 1.0);
+        assert_eq!(serde_json::to_value(loaded).unwrap()["vignette"]["k"], gain);
+
+        lens["vignette"]["k"] = json!({"attenuation":[-0.8, -0.3, 0.05]});
+        let boxed: Box<lightcraft_develop::EmbeddedLens> = serde_json::from_value(lens).unwrap();
+        let change = Op::SetEmbeddedLens { id, lens: Some(boxed.clone()) };
+        let batch = Op::Batch { ops: vec![change.clone()] };
+        let mut added = (**catalog.photo(id).unwrap()).clone();
+        added.embedded_lens = Some(boxed);
+        let add = Op::AddPhoto { photo: Box::new(added) };
+        for op in [&change, &batch, &add] {
+            assert!(journal.needs_snapshot_for(std::slice::from_ref(op)), "v{version}: attenuation needs the upgrade first");
+            assert!(journal.append(std::slice::from_ref(op)).is_err());
+            assert!(files.get(LOG).is_none_or(|log| log.is_empty()), "v{version}: nothing reached the log");
+        }
+        let rating = Op::SetRating { id, rating: 4 };
+        assert!(!journal.needs_snapshot_for(std::slice::from_ref(&rating)));
+        journal.append(std::slice::from_ref(&rating)).unwrap();
+        drop(journal);
+
+        // the plain store upgrades the library; then the attenuation is journaled and replays
+        let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
+        assert_eq!(snapshot_version(&files), u64::from(VERSION));
+        assert!(!journal.needs_snapshot_for(std::slice::from_ref(&change)));
+        journal.append(std::slice::from_ref(&change)).unwrap();
+        drop(journal);
+        let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+        let last = log.lines().last().unwrap();
+        assert_eq!(journal::decode_record(last), Some((4, change)));
+        let record: serde_json::Value = serde_json::from_str(last).unwrap();
+        let k = &record["op"]["lens"]["vignette"]["k"];
+        assert_eq!(k, &json!({"attenuation":[-0.8, -0.3, 0.05]}));
+        assert!(serde_json::from_value::<[f64; 5]>(k.clone()).is_err(), "older readers must reject the new coefficient shape");
+
+        let (_, replayed, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!((report.upgraded_from, report.replayed), (None, 1));
+        let restored = replayed.photo(id).unwrap().embedded_lens.as_deref().unwrap();
+        assert_eq!(restored.source, source);
+        assert_eq!(restored.vignette.unwrap().gain_at_radius_squared(1.0), lightcraft_develop::EmbeddedVignette::MIN_ATTENUATION.recip());
+        let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(reopened.photo(id).unwrap().embedded_lens.as_deref(), Some(restored));
+    }
+}
+
+/// Both v18 and v19 readers already understand source facts. A deferred upgrade for lens shading
+/// must not prevent Reload from saving the white balance it read from the file.
+#[test]
+fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
+    for version in [18, 19] {
+        let (base, _, _) = legacy_parts();
+        let id = base.photos().next().unwrap().id;
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+        journal.append(&[Op::SetSourceWb { id, wb: Some((5200.0, 3.0)), relative: Some(true) }]).unwrap();
+        drop(journal);
+        let (_, catalog, report) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
+        let photo = catalog.photo(id).unwrap();
+        assert_eq!(photo.as_shot_wb, Some((5200.0, 3.0)));
+        assert_eq!(photo.source_relative_wb, Some(true));
+    }
+}
+
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
 /// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
 /// variant here under the new version. A version that only adds serialized fields raises
@@ -619,10 +708,10 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v20: `Meta.film_stock`, `film_camera` and `film_lens`; v19: `Negative.measure_border`;
-    /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
+    /// v21: `Meta.film_stock`, `film_camera` and `film_lens`; v20: `EmbeddedVignette.k` attenuation.
+    /// v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 20;
+    const NEWEST_FIELDS: u32 = 21;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -675,18 +764,18 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
 /// A film note is a field an older build would drop without saying so, so a library from before it is upgraded (and
 /// its files kept) at open, and the note a later change set is not lost.
 #[test]
-fn format_20_film_notes_survive_the_upgrade() {
+fn format_21_film_notes_survive_the_upgrade() {
     let (catalog, _, _) = legacy_parts();
     let id = catalog.photos().next().unwrap().id;
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(19, &catalog, ""));
+    files.set(SNAPSHOT, snap_at(20, &catalog, ""));
     let mut meta = catalog.photo(id).unwrap().meta.clone();
     (meta.film_stock, meta.film_camera, meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
     files.set(LOG, format!("{}\n", encode_record(3, &Op::SetMeta { id, meta: Box::new(meta) })).into_bytes());
 
     let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
 
-    assert_eq!(report.upgraded_from, Some(19));
+    assert_eq!(report.upgraded_from, Some(20));
     let m = &reopened.photo(id).unwrap().meta;
     assert_eq!((m.film_stock.as_str(), m.film_camera.as_str(), m.film_lens.as_str()), ("Portra 400", "Pentax K1000", "SMC 50mm f/2"));
     assert_eq!(snapshot_version(&files), u64::from(VERSION));
@@ -780,15 +869,15 @@ fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
     assert_eq!(reopened.photo(id).unwrap(), base.photo(id).unwrap());
 }
 
-/// Given a library left at format 19 (its snapshot can't be written yet), when a film note or a smart album rule on a
-/// film field is journaled, then the append is refused until the snapshot is durable (a format-19 build would drop the
+/// Given a library left at format 20 (its snapshot can't be written yet), when a film note or a smart album rule on a
+/// film field is journaled, then the append is refused until the snapshot is durable (a format-20 build would drop the
 /// note, and ignore the rule so the album widened), and an ordinary metadata change still saves.
 #[test]
-fn film_fields_wait_for_the_format_20_snapshot() {
+fn film_fields_wait_for_the_format_21_snapshot() {
     use crate::{Album, AlbumId, Filter, Rule, RuleSet};
     let (base, log, _) = legacy_parts();
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(19, &base, ""));
+    files.set(SNAPSHOT, snap_at(20, &base, ""));
     files.set(LOG, log.into_bytes());
     let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
     let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
@@ -1446,15 +1535,15 @@ fn source_facts_are_refused_only_below_format_18() {
     }
 }
 
-/// Given a library left at format 19, when a smart album's text holds a film search token (`film:portra`, a constraint here
-/// and plain text to a format-19 build), then the append is refused; a quoted phrase and an ordinary search are literal text
+/// Given a library left at format 20, when a smart album's text holds a film search token (`film:portra`, a constraint here
+/// and plain text to a format-20 build), then the append is refused; a quoted phrase and an ordinary search are literal text
 /// in both and save, whether the op sets an album's rules or adds a smart album inside a batch.
 #[test]
-fn film_search_tokens_wait_for_the_format_20_snapshot() {
+fn film_search_tokens_wait_for_the_format_21_snapshot() {
     use crate::{Album, AlbumId, Filter};
     let (base, log, _) = legacy_parts();
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(19, &base, ""));
+    files.set(SNAPSHOT, snap_at(20, &base, ""));
     files.set(LOG, log.into_bytes());
     let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
     let (mut journal, _, _) = Journal::open(Box::new(blocked)).unwrap();

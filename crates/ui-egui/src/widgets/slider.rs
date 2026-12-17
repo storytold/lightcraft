@@ -296,7 +296,7 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
         },
         |ui| {
             egui::Frame::NONE
-                .inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 0 })
+                .inner_margin(super::panel_margin(0.0, 0.0))
                 .show(ui, |ui| {
                     let face = (enabled && ui.is_enabled()).then(|| track_face(&spec.track)).flatten();
                     let mut field = SliderField::new(name.clone(), Bind::given(value).reset(spec.default), spec.min..=spec.max)
