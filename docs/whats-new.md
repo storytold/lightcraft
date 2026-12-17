@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Lens profile for photos browsed under Local
+- A lens profile can now be chosen by hand for raws you are only browsing under Local, not just those in the library.
+- When a lens profile can't be applied, a message now says why.
+
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
 - A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.

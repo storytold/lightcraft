@@ -4,7 +4,7 @@
 //! to the file's own correction. The photo's Lens field takes the profile's name, so the Optics panel, the Lens column
 //! and the Lens filter say which lens it is. One undo step.
 
-use lightcraft_catalog::{Op, PhotoId};
+use lightcraft_catalog::{Op, PhotoId, Source};
 use lightcraft_develop::LensSource;
 use serde_json::{Value, json};
 
@@ -119,7 +119,11 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
     let mut chosen = Vec::new();
     let mut skipped = Vec::new();
     for (id, named) in originals {
-        let path = match s.catalog.photo(id).map(|p| p.library_file()) {
+        // a Local photo (browsed, not in the library) is edited in place too, so its file counts; a deleted one doesn't
+        let path = match s.catalog.photo(id).map(|p| match &p.source {
+            Source::File { path } if !p.deleted => Some(path),
+            _ => None,
+        }) {
             Some(Some(path)) => path.to_string(),
             Some(None) => {
                 skipped.push(json!({"id": named.0, "why": "its file isn't available"}));
