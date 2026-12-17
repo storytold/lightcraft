@@ -460,6 +460,8 @@ impl Headless {
             || self.app.import.is_some()
             || self.app.export.is_some()
             || self.app.session.denoise_busy()
+            // a watermark preview's render, on its own thread: not a render the renderer counts
+            || crate::dialogs::export::previews_rendering(&self.view.ctx)
             || self.app.survey_motion.moving(self.time)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()

@@ -1163,7 +1163,7 @@ impl Session {
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
                     // A change to file facts alone leaves the faces from the same bytes usable.
-                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                    if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);
                     }
                 }
