@@ -170,6 +170,11 @@ debug = false
 opt-level = 0
 debug = "line-tables-only"
 
+# Tests keep opt-level = 1: with `lightcraft-ui-egui` at 0 its headless tests do not finish within
+# the gate's time limits, even with the crates below at 1. `cargo build` and `cargo run` stay at 0.
+[profile.test]
+opt-level = 1
+
 # Keep CPU denoise and engine crates at opt-level = 1 so denoise cache tests stay within their 30s timeout.
 [profile.dev.package.lightcraft-denoise]
 opt-level = 1
