@@ -6345,6 +6345,17 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
             std::fs::remove_file(&old).unwrap();
         }
         let second = job.prepare(&source[1..], &cancel);
+        #[cfg(windows)]
+        if *case == 5 {
+            // The verification handle prevents the changes that Unix has to detect
+            // when the batch commits, including changing just the modification time.
+            let incoming = dir.join("incoming.dng");
+            std::fs::write(&incoming, changed_dng_sample(&output)).unwrap();
+            assert!(std::fs::remove_file(&old).is_err());
+            assert!(std::fs::File::create(&old).is_err());
+            assert!(std::fs::File::options().write(true).open(&old).is_err());
+            assert!(std::fs::rename(incoming, &old).is_err());
+        }
         let replacement = matches!(*case, 2 | 4).then(|| {
             let mut image = lightcraft_raw::decode(&raw).unwrap();
             crate::camera_preview::with_starting_colour(&mut image, &raw);
@@ -6384,6 +6395,11 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         assert_eq!(Path::new(path).extension().unwrap(), "dng");
         assert_eq!(std::fs::read(path).unwrap(), output);
         assert_eq!(photo.content_hash, Some(lightcraft_preview::hash_bytes(&output).to_string()));
+        #[cfg(windows)]
+        if *case == 5 {
+            assert_eq!(path, &old);
+            std::fs::File::options().write(true).open(path).unwrap();
+        }
         if *case == 3 {
             assert_eq!(path, &old, "a new modification time alone does not move the restored photo");
             assert_eq!(copy_dng_output_names(&destination).len(), 1);
