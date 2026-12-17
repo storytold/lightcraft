@@ -6156,19 +6156,25 @@ fn copy_as_dng_keeps_input_metadata_and_deduplicates_across_jobs_and_reopen() {
             s.open_library(&library, false).unwrap();
             s.media.file_probe = Some(probe.clone());
         }
-        let plain = crate::import::import_with(&mut s, &paths, &ImportOptions { convert_dng: false, ..opts.clone() }).unwrap();
-        assert!(plain.imported.is_empty() && plain.failed.is_empty(), "{plain:?}");
-        assert_eq!(plain.duplicates.len(), 2);
-        assert!(plain.duplicates.iter().all(|d| d.existing == Some(id.0)));
-        let again = crate::import::import_with(&mut s, &paths, &opts).unwrap();
-        assert!(again.imported.is_empty() && again.failed.is_empty(), "{again:?}");
-        assert_eq!(again.duplicates.len(), 2, "{again:?}");
-        assert!(again.duplicates.iter().all(|duplicate| duplicate.existing == Some(id.0)), "{again:?}");
+        assert_raw_duplicates(&mut s, &paths, &opts, id);
         assert_eq!(inventory(), kept, "a repeated conversion leaves no orphan DNG");
         assert_eq!(s.catalog.photo(id).unwrap(), &photo);
     }
     assert_copy_as_dng_restores(&mut s, id, &paths, &opts, &bytes);
     assert!(paths.iter().all(|path| std::fs::read(path).unwrap() == input));
+}
+
+fn assert_raw_duplicates(s: &mut Session, paths: &[String], opts: &crate::import::ImportOptions, id: PhotoId) {
+    let candidates = crate::import::scan(s, paths);
+    assert!(candidates.iter().all(|candidate| candidate.existing == Some(id.0)));
+    let plain = crate::import::import_with(s, paths, &crate::import::ImportOptions { convert_dng: false, ..opts.clone() }).unwrap();
+    assert!(plain.imported.is_empty() && plain.failed.is_empty(), "{plain:?}");
+    assert_eq!(plain.duplicates.len(), 2);
+    assert!(plain.duplicates.iter().all(|d| d.existing == Some(id.0)));
+    let again = crate::import::import_with(s, paths, opts).unwrap();
+    assert!(again.imported.is_empty() && again.failed.is_empty(), "{again:?}");
+    assert_eq!(again.duplicates.len(), 2, "{again:?}");
+    assert!(again.duplicates.iter().all(|duplicate| duplicate.existing == Some(id.0)), "{again:?}");
 }
 
 fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], opts: &crate::import::ImportOptions, bytes: &[u8]) {
@@ -6251,7 +6257,7 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
 fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
     use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
     use lightcraft_catalog::{Op, Source};
-    for case in if cfg!(unix) { &[0, 1, 2, 3, 4][..] } else { &[0][..] } {
+    for case in if cfg!(unix) { &[0, 1, 2, 3, 4, 5][..] } else { &[0, 5][..] } {
         let dir = super::TestDir::new(&format!("copy-dng-restore-batch-{case}"));
         let destination = dir.join("copies");
         let source = ["first.nef", "second.nef"].map(|name| dir.join(name).to_string_lossy().into_owned());
@@ -6460,6 +6466,11 @@ fn copy_as_dng_preserves_a_replaced_duplicate_output_and_refuses_it_for_restore(
             convert_dng: true,
             ..Default::default()
         };
+        // A distinct input that produces the same DNG reaches the output ownership check
+        // even when a previous job has recorded the first raw as an alias.
+        let mut padded = raw.clone();
+        padded.extend_from_slice(&[0; 16]);
+        std::fs::write(&second, padded).unwrap();
         let report = crate::import::import_with(&mut session, &[first], &opts).unwrap();
         let id = PhotoId(report.imported[0]);
         let original = file_source_path(session.catalog.photo(id).unwrap());
@@ -6543,6 +6554,12 @@ fn a_changed_generated_dng_never_gets_a_new_catalog_record() {
     let output = destination.join("source.dng");
     let mut bytes = std::fs::read(&output).unwrap();
     bytes[0] ^= 1;
+    #[cfg(windows)]
+    {
+        // Worker verification denies in-place writes until commit. A name can still change.
+        assert!(std::fs::write(&output, &bytes).is_err());
+        std::fs::rename(&output, dir.join("displaced.dng")).unwrap();
+    }
     std::fs::write(&output, &bytes).unwrap();
     let report = commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
     assert!(report.imported.is_empty() && report.failed.len() == 1, "{report:?}");
