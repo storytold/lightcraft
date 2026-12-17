@@ -143,3 +143,12 @@ fn two_masks_apply_their_curves_one_after_the_other() {
         assert!((b[1] - p[1]).abs() <= 2, "row {y}: {b:?} vs {p:?}");
     }
 }
+
+/// The GPU kernel reads tables of exactly [`crate::finish::CURVE_LUT_N`] entries (any other size fails the GPU render
+/// and hands it to the CPU): a colour channel's curve composed after the RGB curve keeps that size.
+#[test]
+fn composed_local_curve_tables_keep_the_kernels_size() {
+    let c = PointCurves { master: lift(), red: pts(&[(0.0, 0.1), (1.0, 1.0)]), blue: unlift(), ..Default::default() };
+    let luts = crate::finish::local_curve_luts(&c).expect("a curve");
+    assert!(luts.iter().all(|l| l.v.len() == crate::finish::CURVE_LUT_N), "{:?}", luts.map(|l| l.v.len()));
+}

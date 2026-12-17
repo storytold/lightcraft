@@ -27,12 +27,13 @@ pub fn delete_in_album(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 }
 
 /// With Settings → General → "Confirm before deleting" on, open the confirmation dialog instead
-/// of deleting; true when it did (the dialog's OK runs `photo.delete`).
+/// of deleting; true when it did (the dialog's OK runs `photo.delete`). The dialog counts the
+/// selected photos that are not in Recently Deleted already, the ones that move.
 pub fn confirm_delete(app: &mut LightcraftApp) -> bool {
     if !app.ui.settings.confirm_delete {
         return false;
     }
-    let count = app.session.selected().len();
+    let count = app.session.selected().iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| !p.deleted)).count();
     if count == 0 {
         return false;
     }
@@ -55,21 +56,104 @@ pub fn reveal_label() -> &'static str {
 /// attached to a report without hunting for the settings folder (#260).
 pub(super) fn open_log_folder(app: &mut LightcraftApp) -> Result<Value, String> {
     let path = app.services.log_file.clone().ok_or("this session keeps no log file")?;
-    let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
-    reveal(&path)?;
+    if reveal_path(app, &path)? {
+        return Ok(json!({"path": path, "background": true}));
+    }
     Ok(json!({"path": path}))
 }
 
-/// Reveal the active photo's original in the system file manager.
-pub(super) fn show_in_finder(app: &mut LightcraftApp) -> Result<Value, String> {
-    let id = app.session.active().ok_or("no photo selected")?;
-    let path = match app.session.catalog.photo(id).map(|p| p.source.clone()) {
-        Some(lightcraft_engine::catalog::Source::File { path }) => path,
-        _ => return Err("this photo has no file (demo scene)".into()),
-    };
+/// Reveal one path, a file or a folder (Open Log Folder, a sidebar folder row's Show in File
+/// Manager): on a worker thread where the host has `reveal_many` (Linux, whose D-Bus call and
+/// fallback opener can take seconds), else with `reveal` in place. `Ok(true)` when it runs in
+/// the background, so it has only started; its error is then a toast.
+pub fn reveal_path(app: &mut LightcraftApp, path: &str) -> Result<bool, String> {
+    if let Some(reveal) = app.services.reveal_many.clone() {
+        reveal_in_background(app, reveal, vec![path.to_string()])?;
+        return Ok(true);
+    }
     let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
-    reveal(&path)?;
-    Ok(json!({"path": path}))
+    reveal(path)?;
+    Ok(false)
+}
+
+/// Run a reveal on a worker thread (the file manager's D-Bus call and fallback opener can take
+/// seconds; review on #4653). When it ends, its error is toasted, and so is a fallback that
+/// opened one folder while other paths are elsewhere. The command's own result only means the
+/// reveal was started.
+fn reveal_in_background(app: &mut LightcraftApp, reveal: crate::services::RevealManyFn, paths: Vec<String>) -> Result<(), String> {
+    crate::tasks::spawn(
+        app,
+        "Show in File Manager",
+        Some("revealFiles"),
+        move || reveal(&paths),
+        |app, ctx, result| match result {
+            Ok(crate::services::Revealed::All) => {}
+            Ok(crate::services::Revealed::OneFolder { folder, missed }) => app.toast(ctx, partial_reveal_text(&folder, missed)),
+            Err(e) => app.toast_error(ctx, e),
+        },
+    )
+}
+
+/// The toast for a reveal that opened only `folder`, with `missed` paths in other folders.
+fn partial_reveal_text(folder: &str, missed: usize) -> String {
+    if missed == 1 {
+        crate::i18n::tr_format!(
+            "The file manager couldn't select the photos, so only {folder} opened; 1 photo in another folder isn't shown",
+            folder = folder
+        )
+    } else {
+        crate::i18n::tr_format!(
+            "The file manager couldn't select the photos, so only {folder} opened; {n} photos in other folders aren't shown",
+            folder = folder,
+            n = missed
+        )
+    }
+}
+
+/// Reveal photos' originals in the system file manager (issue #4652): `{ids}` / `{id}` or, when
+/// omitted, the selection. On hosts with `reveal_many` (Linux `FileManager1.ShowItems`) every
+/// file is selected in one window, the active photo's first; when the file manager can't select
+/// them, only the active photo's folder (or the first listed photo's) opens, and a toast says
+/// how many photos in other folders aren't shown. Elsewhere one photo is revealed (macOS
+/// `open -R`, Windows `explorer /select`): the active photo when it is among the targets, else
+/// the first listed.
+pub(super) fn show_in_finder(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    let ids = app.session.targets(p).map_err(|e| e.to_string())?;
+    if ids.is_empty() {
+        return Err("no photo selected".into());
+    }
+    let mut paths = Vec::new();
+    for id in &ids {
+        if let Some(lightcraft_engine::catalog::Source::File { path }) = app.session.catalog.photo(*id).map(|photo| photo.source.clone()) {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
+        return Err("none of the selected photos has a file (demo scene)".into());
+    }
+    if let Some(reveal_many) = app.services.reveal_many.clone() {
+        // the host opens the first file's folder when it can't select, so that is the active photo's
+        if let Some(active) = active_file_path(app).and_then(|active| paths.iter().position(|p| *p == active)) {
+            paths[..=active].rotate_right(1);
+        }
+        reveal_in_background(app, reveal_many, paths.clone())?;
+        let first = paths.first().cloned().unwrap_or_default();
+        return Ok(json!({"path": first, "paths": paths, "background": true}));
+    }
+    let active_path =
+        active_file_path(app).filter(|active| paths.contains(active)).or_else(|| paths.into_iter().next()).ok_or("no photo selected")?;
+    let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
+    reveal(&active_path)?;
+    Ok(json!({"path": active_path}))
+}
+
+/// The active photo's file path, if it has one.
+fn active_file_path(app: &LightcraftApp) -> Option<String> {
+    let photo = app.session.active().and_then(|id| app.session.catalog.photo(id))?;
+    match &photo.source {
+        lightcraft_engine::catalog::Source::File { path } => Some(path.clone()),
+        _ => None,
+    }
 }
 
 /// The folder the active photo was imported from, as the sidebar's Folders section counts it (a

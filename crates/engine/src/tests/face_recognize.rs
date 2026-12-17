@@ -156,6 +156,52 @@ fn indexing_embeds_each_face_once_and_reports_progress() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A photo with a face region, and the same photo mirrored left to right with the region mirrored too: one face
+/// seen both ways round.
+#[test]
+fn a_face_seen_in_a_mirrored_photo_is_stored_as_the_same_face() {
+    let d = temp("mirror");
+    let lib = d.join("lib");
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(d.join("models"));
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, false).unwrap();
+    // a network that, like real ones, gives a face and its mirror image different vectors
+    let model = d.join("positional.onnx");
+    std::fs::write(&model, lightcraft_faces::synthetic::positional_embedder_model(8)).unwrap();
+    let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("faces.models.select", &json!({"id": r["installed"]["id"]})).unwrap();
+    let (w, h) = (1024usize, 768usize);
+    // brighter towards the left, with a stripe pattern that differs across the picture
+    let px = |x: usize, y: usize| [(255 - x * 255 / w) as u8, ((x * 7 + y * 3) % 256) as u8, ((x / 16 + y / 32) % 2 * 200) as u8, 255];
+    let mut paths = Vec::new();
+    for (name, flip) in [("face.png", false), ("mirrored.png", true)] {
+        let data: Vec<[u8; 4]> = (0..w * h).map(|i| px(if flip { w - 1 - i % w } else { i % w }, i / w)).collect();
+        let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let path = d.join("photos").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    let (a, b) = (ids[0], ids[1]);
+    let (left, right) = (region(0.15, None), region(0.6, None)); // 0.15–0.40 and its mirror, 0.60–0.85
+    set_regions(&mut s, a, vec![left.clone()]);
+    set_regions(&mut s, b, vec![right.clone()]);
+    for _ in 0..2 {
+        if s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap()["pendingPhotos"] == 0 {
+            break;
+        }
+    }
+    let (ea, eb) = (s.faces.index.get(a.0, &left.rect).unwrap().clone(), s.faces.index.get(b.0, &right.rect).unwrap().clone());
+    let cos: f32 = ea.iter().zip(eb.iter()).map(|(x, y)| x * y).sum();
+    assert!(cos > 0.9999, "one face, whichever way round the photo shows it: {cos}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn suggestions_come_from_the_named_faces_and_are_never_applied() {
     let d = temp("suggest");
@@ -267,6 +313,49 @@ fn embeddings_are_cached_beside_the_library_and_reset_for_another_model() {
     assert_eq!((r["indexedFaces"].clone(), r["pendingPhotos"].clone()), (json!(0), json!(1)), "{r}");
     let r = s2.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
     assert_eq!(r["embedded"], 2);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_cache_that_cannot_be_loaded_reports_its_save_error_until_the_model_changes() {
+    let d = temp("saveerr");
+    let (lib, models) = (d.join("lib"), d.join("models"));
+    let install = |s: &mut Session, dim: u64| -> String {
+        let model = d.join(format!("tiny{dim}.onnx"));
+        std::fs::write(&model, lightcraft_faces::synthetic::tiny_embedder_model(dim)).unwrap();
+        let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+        let id = r["installed"]["id"].as_str().unwrap().to_string();
+        s.execute("faces.models.select", &json!({"id": id})).unwrap();
+        id
+    };
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(models);
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, true).unwrap();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    let id = install(&mut s, 64);
+    // a directory where the cache file belongs: it cannot be loaded, so it is not written over
+    let blocked = lib.join(format!("face-embeddings-{id}.bin"));
+    std::fs::create_dir_all(&blocked).unwrap();
+    // the failed load is reported before anything is embedded or a save is attempted
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["embedded"], json!(0), "{r}");
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.pump", &json!({"pace": "pause"})).unwrap();
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    let error = r["saveError"].as_str().unwrap_or_default().to_string();
+    assert!(error.contains("refusing to overwrite"), "{r}");
+    assert!(blocked.is_dir());
+    let pump = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!(pump["saveError"], error.as_str(), "{pump}");
+    // another model has its own cache file, and the old model's error does not follow it
+    install(&mut s, 32);
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["saveError"], json!(null), "{r}");
+    assert!(s.faces.last_save_error.is_none());
+    assert!(blocked.is_dir());
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -401,6 +490,11 @@ fn faces_person_lists_a_persons_faces_and_looks_for_more_only_while_recognition_
     let more = r["more"].as_array().unwrap();
     assert_eq!((more.len(), more[0]["photo"].clone(), more[0]["index"].clone()), (1, json!(b.0), json!(0)), "{r}");
     assert!(more[0]["score"].as_f64().unwrap() > 0.9);
+    let partial = s.execute("faces.person", &json!({"name": "Ann", "budgetMs": 4, "moreOnly": true})).unwrap();
+    assert_eq!(partial["more"], r["more"]);
+    assert_eq!(partial["complete"], true);
+    assert_eq!(partial["matching"]["done"], partial["matching"]["total"]);
+    assert!(partial.get("confirmed").is_none());
     // confirming it moves it from one list to the other (and is one undo step)
     s.execute("faces.setName", &json!({"id": b.0, "index": 0, "name": "Ann"})).unwrap();
     let r = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();

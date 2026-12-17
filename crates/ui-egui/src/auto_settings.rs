@@ -60,7 +60,11 @@ impl Prepared {
                 }
             };
             let info = source.info_or(input.info);
-            let auto = lightcraft_pipeline::auto::auto_tone(&source.image, &info, &input.settings);
+            let auto = lightcraft_pipeline::auto::auto_tone(
+                &lightcraft_pipeline::negative::positive(&source.image, &input.settings),
+                &info,
+                &input.settings,
+            );
             let mut develop = (*input.settings).clone();
             develop.light.exposure = auto.exposure;
             develop.light.contrast = auto.contrast;
@@ -142,7 +146,7 @@ mod tests {
         assert_eq!(reply["photos"], 3);
         assert_eq!(app.session.commits(), before, "decoding cannot mutate the UI session");
         assert!(app.tasks.is_running(LABEL));
-        assert!(crate::tasks::wait_for(&mut app, &egui::Context::default(), LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &egui::Context::default(), LABEL, crate::headless::test_wait(std::time::Duration::from_secs(60))));
         assert_eq!(app.session.commits(), before + 1);
         for id in ids {
             assert_eq!(app.session.develop_of(id).unwrap().color.vibrance, 30.0);

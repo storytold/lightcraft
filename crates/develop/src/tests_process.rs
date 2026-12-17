@@ -111,6 +111,11 @@ fn unknown_process_numbers_load_and_render_with_the_newest_known() {
         let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
         assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V10, false, true), "{claimed}");
     }
+    // 20 and 21 name no process here (claimed by open pull requests): they render as V19, and Update applies
+    for claimed in [20, 21] {
+        let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
+        assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V19, false, true), "{claimed}");
+    }
 }
 
 #[test]
