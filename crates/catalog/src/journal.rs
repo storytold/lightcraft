@@ -450,7 +450,10 @@ fn resync(line: &[u8], last: u64, budget: &mut usize) -> Option<(usize, (u64, Op
             Some(total) if total <= MAX_SCAN => total,
             _ => break, // the line's budget is spent: stop trying further candidates
         };
-        let Some(left) = budget.checked_sub(suffix.len()) else { break }; // so is the open's
+        let Some(left) = budget.checked_sub(suffix.len()) else {
+            *budget = 0; // so is the open's: `Journal::open` keeps the log when it sees this, rather than cut a tail it didn't finish reading
+            break;
+        };
         *budget = left;
         let Ok(text) = std::str::from_utf8(suffix) else { continue };
         #[cfg(test)]
@@ -783,7 +786,8 @@ impl Journal {
                             Ok(Line::Bad) | Err(_) => {}
                         }
                     }
-                    if rest_has_good {
+                    // (a spent resync budget means the line was not fully looked at: kept as damage, not cut as a torn tail)
+                    if rest_has_good || resync_budget == 0 {
                         damaged_at = Some(pos);
                     }
                     break;
@@ -1372,6 +1376,7 @@ mod tests_resync {
         assert!(resync(&line, 4, &mut budget).is_some(), "the first line fits the budget");
         assert!(budget < record.len(), "and spends it: {budget}");
         assert!(resync(&line, 4, &mut budget).is_none(), "the next line finds it gone");
+        assert_eq!(budget, 0, "and says so, so that `open` keeps the log instead of cutting it");
     }
 
     /// A retry record whose op body holds more than eight nested `{"seq":` markers (a
