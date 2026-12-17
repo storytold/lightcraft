@@ -65,13 +65,26 @@ pub fn enter_compare(app: &mut LightcraftApp) -> Result<Value, String> {
     let (a, b) = compare_pair(app).ok_or("Compare needs at least two photos")?;
     app.ui.view = ViewMode::Compare;
     // the candidate is active: rating/flag keys judge it against the select
-    select_pair(app, a, b, b);
+    select_pair(app, a, b, b, false)?;
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
 
-fn select_pair(app: &mut LightcraftApp, a: PhotoId, b: PhotoId, active: PhotoId) {
-    app.ui.compare = Some((a.0, b.0));
-    let _ = app.session.execute("library.select", &json!({"ids": [a.0, b.0], "active": active.0}));
+fn select_pair(app: &mut LightcraftApp, a: PhotoId, b: PhotoId, active: PhotoId, keep_selection: bool) -> Result<(), String> {
+    let selection = if keep_selection {
+        // Survey and the second comparison are drawn from this selection. Add both
+        // sides, ending on the rating target, without replacing the other tiles.
+        let other = if active == a { b } else { a };
+        json!({"ids": [other, active], "mode": "add"})
+    } else {
+        json!({"ids": [a, b], "active": active})
+    };
+    let selected = app.session.execute("library.select", &selection);
+    // NotSaved leaves the new selection in memory. Keep the rating target
+    // visible even if saving an automatic version of the previous photo failed.
+    if matches!(selected, Ok(_) | Err(lightcraft_engine::EngineError::NotSaved(_))) {
+        app.ui.compare = Some((a.0, b.0));
+    }
+    selected.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Move the candidate `d` photos through the view (skipping the select); it becomes active.
@@ -80,14 +93,14 @@ pub fn compare_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> 
     let vis: Vec<PhotoId> = app.session.visible_cloned().into_iter().filter(|x| *x != sel).collect();
     let Some(i) = vis.iter().position(|x| *x == cand).or(if vis.is_empty() { None } else { Some(0) }) else { return Ok(Value::Null) };
     let j = (i as isize + d).clamp(0, vis.len() as isize - 1) as usize;
-    select_pair(app, sel, vis[j], vis[j]);
+    select_pair(app, sel, vis[j], vis[j], false)?;
     Ok(json!({"candidate": vis[j].0}))
 }
 
 pub fn swap(app: &mut LightcraftApp) -> Result<Value, String> {
     let (a, b) = compare_pair(app).ok_or("nothing to compare")?;
     let active = app.session.active().unwrap_or(b);
-    select_pair(app, b, a, active);
+    select_pair(app, b, a, active, false)?;
     Ok(Value::Null)
 }
 
@@ -111,15 +124,7 @@ pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_
         (true, false, false) => (id, cand),
         (false, false, false) => (sel, id),
     };
-    if keep_selection {
-        // Survey and the second comparison are drawn from this selection. Add both
-        // sides, ending on the rating target, without replacing the other tiles.
-        let other = if id == a { b } else { a };
-        app.session.execute("library.select", &json!({"ids":[other, id], "mode":"add"})).map_err(|e| e.to_string())?;
-        app.ui.compare = Some((a.0, b.0));
-    } else {
-        select_pair(app, a, b, id);
-    }
+    select_pair(app, a, b, id, keep_selection)?;
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
 
@@ -154,7 +159,7 @@ pub fn make_select(app: &mut LightcraftApp) -> Result<Value, String> {
     let vis = app.session.visible_cloned();
     let i = vis.iter().position(|x| *x == b).unwrap_or(0);
     let next = vis.iter().skip(i + 1).chain(vis.iter().take(i).rev()).copied().find(|x| *x != b).ok_or("no next photo")?;
-    select_pair(app, b, next, next);
+    select_pair(app, b, next, next, false)?;
     Ok(json!({"select": b.0, "candidate": next.0}))
 }
 
@@ -632,8 +637,10 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if i == 1 {
             app.image_rect = Some(img);
         }
-        if resp.clicked() {
-            select_pair(app, sel, cand, id);
+        if resp.clicked()
+            && let Err(error) = select_pair(app, sel, cand, id, false)
+        {
+            app.toast(ui.ctx(), error);
         }
         if resp.double_clicked() {
             app.ui.zoom = if app.ui.zoom == Zoom::Fit { Zoom::Percent(100.0) } else { Zoom::Fit };
