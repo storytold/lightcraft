@@ -1,8 +1,10 @@
 //! The one place every animation asks whether motion is reduced (Settings ▸ Interface ▸ Reduce motion).
 //!
 //! The rule: with reduce motion on, things that move or turn stop moving (the click-zoom tween,
-//! egui's own widget easing, scrolling to a photo (it jumps instead of gliding), every spinner including a busy button's, every indeterminate progress bar's sweep); opacity fades that tell a state
-//! change stay (toasts, the slideshow crossfade and its control bar).
+//! egui's own widget easing, scrolling to a photo (it jumps instead of gliding), the bounce of a
+//! trackpad or touch scroll past a panel's edge (it stops at the edge, #5737), every spinner
+//! including a busy button's, every indeterminate progress bar's sweep); opacity fades that tell a
+//! state change stay (toasts, the slideshow crossfade and its control bar).
 //!
 //! [`LightcraftApp::sync_theme`](crate::LightcraftApp::sync_theme) stores the setting in the egui
 //! context every frame ([`sync`]), so drawing code needs only the `Context`, not the app.
@@ -31,6 +33,8 @@ pub fn sync(ctx: &Context, reduced: bool) {
     ctx.all_styles_mut(|s| {
         s.animation_time = time;
         s.scroll_animation = scroll;
+        // A trackpad or touch scroll past a panel's edge springs back when motion is on; reduced, it stops at the edge.
+        s.spacing.scroll.kinetic.rubber_band = !reduced;
     });
 }
 
