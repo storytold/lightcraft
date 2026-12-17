@@ -345,6 +345,17 @@ impl Tokens {
     pub fn semibold(&self, size: f32) -> FontId {
         FontId::new(size, FontFamily::Name(FONT_SEMIBOLD.into()))
     }
+    /// The font of a type role. Text with a job takes its role here; `font` and `semibold` stay
+    /// for panels not yet moved and for drawn surfaces that compute a size.
+    pub fn role(ui: &egui::Ui, role: craft::theme::TypeRole) -> FontId {
+        let style = craft::ui::runtime::env::Env::of(ui).tokens.typography.get(role);
+        let family = match style.font {
+            craft::theme::FontSlot::Ui => FontFamily::Proportional,
+            craft::theme::FontSlot::Mono => FontFamily::Monospace,
+            craft::theme::FontSlot::UiSemibold | craft::theme::FontSlot::UiCondensed => FontFamily::Name(FONT_SEMIBOLD.into()),
+        };
+        FontId::new(style.size, family)
+    }
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
