@@ -298,8 +298,10 @@ impl CopyOutput {
         if !self.is_current(path, expected) {
             return Err(io::Error::other("the copy changed before cleanup"));
         }
+        // Reading a matching file after a metadata change is fine. Removing it needs
+        // stronger evidence: the reopened handle itself must carry the original stamp.
         #[cfg(unix)]
-        if !lightcraft_catalog::safe_file::names_handle(source, &guard) {
+        if RestoreStamp::from_metadata(guard.metadata()?) != self.stamp || !lightcraft_catalog::safe_file::names_handle(source, &guard) {
             return Err(io::Error::other("the copy changed before cleanup"));
         }
         let parent = source.parent().ok_or_else(|| io::Error::other("missing parent directory"))?;
