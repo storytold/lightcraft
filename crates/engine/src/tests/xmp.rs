@@ -2357,6 +2357,61 @@ fn external_edit_again_never_reuses_a_copy_changed_behind_a_stale_hash() {
     }
 }
 
+/// Review of #5593: the first copy was changed outside the app into bytes this version can't read (an editor saved a
+/// variant it can't decode, or the file is still being written), and the library still holds its old content hash, so
+/// import calls the new render a duplicate of it. Edit In has proved the copy's file differs from the render, so the
+/// render is added as a photo of its own; the reload of the changed copy fails, so that photo's record is left as it
+/// was (Synchronize Folder still finds it changed) and the failure is a warning in the result, all as one undo step.
+/// Before, Edit In failed ("invalid parameters … could not be read again") and added nothing.
+#[test]
+fn external_edit_again_adds_the_render_when_the_changed_copy_cannot_be_read() {
+    for unstack in [false, true] {
+        let dir = temp_dir("extedit-stale-unreadable");
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+        let first_path = first["path"].as_str().unwrap().to_string();
+        let first_id = PhotoId(first["id"].as_u64().unwrap());
+        let vc = s.execute("photo.virtualCopy", &json!({"ids": [first_id.0]})).unwrap();
+        let vc = PhotoId(vc["ids"][0].as_u64().unwrap());
+        if unstack {
+            s.execute("stack.ungroup", &json!({"ids": [orig.0]})).unwrap();
+        }
+        let painted = b"edited in another app".to_vec();
+        std::fs::write(&first_path, &painted).unwrap();
+        let records = |s: &Session| [first_id, vc].map(|id| serde_json::to_value(&**s.catalog.photo(id).unwrap()).unwrap());
+        let before = records(&s);
+        let undo_before = s.undo.len();
+        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap_or_else(|e| panic!("unstack {unstack}: {e}"));
+        assert_eq!(s.undo.len(), undo_before + 1, "unstack {unstack}: Edit In is one undo step");
+        // the render is added as its own photo, stacked on the original
+        assert_ne!(again["path"], first["path"], "unstack {unstack}: {again}");
+        let path = again["path"].as_str().unwrap();
+        let copy = s.catalog.photo(PhotoId(again["id"].as_u64().unwrap())).expect("the render is in the library");
+        assert_ne!(copy.id, first_id, "unstack {unstack}");
+        assert_eq!(copy.source, lightcraft_catalog::Source::File { path: path.to_string() }, "unstack {unstack}");
+        assert!(s.catalog.stack_of(copy.id).is_some_and(|st| st.top() == copy.id && st.photos.contains(&orig)), "unstack {unstack}: on top");
+        // the changed copy and its virtual copy are untouched, and still found changed
+        assert_eq!(records(&s), before, "unstack {unstack}: the unreadable copy's records are left as they were");
+        assert_eq!(std::fs::read(&first_path).unwrap(), painted, "unstack {unstack}: its file is left alone");
+        let scan = s.execute("folder.scanChanges", &json!({"path": dir.to_string_lossy()})).unwrap();
+        let changed: Vec<&str> = scan["changed"].as_array().unwrap().iter().filter_map(|c| c["path"].as_str()).collect();
+        assert!(changed.contains(&first_path.as_str()), "unstack {unstack}: still flagged: {scan}");
+        // the failure is a warning, not an error, and names the file, not the parameters
+        let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("unstack {unstack}: a warning: {again}"));
+        assert_eq!(warnings.len(), 1, "unstack {unstack}: {again}");
+        assert_eq!(warnings[0]["id"], json!(first_id.0));
+        assert_eq!(warnings[0]["path"], json!(first_path));
+        let text = warnings[0]["warning"].as_str().unwrap();
+        assert!(text.contains(&first_path) && !text.contains("invalid parameters"), "unstack {unstack}: {text}");
+        assert_eq!(again["copies"][0]["warnings"], again["warnings"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Issue #3617, review of #3628: the unchanged copy was moved to Recently Deleted and its file is gone. Import then
 /// restores that photo by pointing it at the file just rendered, so that file must be kept.
 #[test]

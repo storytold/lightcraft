@@ -402,7 +402,12 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     let new: Vec<lightcraft_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lightcraft_catalog::PhotoId).collect();
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
-    Ok(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}))
+    let warnings: Vec<Value> = copies.iter().filter_map(|c| c["warnings"].as_array()).flatten().cloned().collect();
+    let mut r = json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies});
+    if !warnings.is_empty() {
+        r["warnings"] = json!(warnings);
+    }
+    Ok(r)
 }
 
 /// Most photos one Edit In renders (each becomes a full-size file on disk and a library photo).
@@ -436,24 +441,43 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
     let mut r = s.execute("library.import", &json!({"paths": [out]}))?;
     // A library photo import took the render for by content, while its file holds other bytes now: an editor saved over
-    // that file, and the content hash the library stored for it went stale. That photo is reloaded from disk, by Reload
-    // from Disk itself (`photo.reload`: everything its file says now, its size, dimensions, content hash and what it
-    // reads of the file, for it and the virtual copies that share the file), and the render is added again: it is no
-    // copy of anything the library has. (Import compares hashes only: reading every matched file again would double the
-    // reading of a card imported twice. Several photos may hold the stale hash: each is reloaded in turn.)
+    // that file, and the content hash the library stored for it went stale. Edit In has just proved that photo is no
+    // copy of the render, so the next import is told so (`staleContent`: its stored hash is no proof of a duplicate)
+    // and adds the render. That photo is first reloaded from disk, by Reload from Disk itself (`photo.reload`:
+    // everything its file says now, its size, dimensions, content hash and what it reads of the file, for it and the
+    // virtual copies that share the file). When its file can't be read (a variant the editor saved that this version
+    // can't decode, or a file still being written) the reload changes nothing: the photo keeps its record, so Synchronize
+    // Folder still flags it as changed, and the failure is a warning beside the render added, not a reason to add
+    // nothing. (Import compares hashes only: reading every matched file again would double the reading of a card
+    // imported twice. Several photos may hold the stale hash: each is proved and reloaded in turn.)
+    let mut stale_content = Vec::new();
+    let mut warnings = Vec::new();
     for _ in 0..MAX_STALE_MATCHES {
         let Some(stale) = r["imported"].get(0).is_none().then(|| stale_content_match(s, &r, &out)).flatten() else { break };
-        let reloaded = s.execute("photo.reload", &json!({"ids": [stale.0]}))?;
-        if let Some(failed) = reloaded["failed"].get(0) {
-            let _ = std::fs::remove_file(&out);
-            let (path, why) = (failed["path"].as_str().unwrap_or_default(), failed["error"].as_str().unwrap_or("it could not be read"));
-            return Err(bad(C, format!("{path} changed on disk since the library read it, and could not be read again: {why}")));
-        }
-        // (a reload that changed nothing would leave import where it was)
-        if !reloaded["reloaded"].as_array().is_some_and(|ids| ids.iter().any(|i| i.as_u64() == Some(stale.0))) {
+        if stale_content.contains(&stale.0) {
             break;
         }
-        r = s.execute("library.import", &json!({"paths": [out]}))?;
+        // the photos that share its file (its virtual copies) hold the same stale hash: all are proved by that file
+        let file = photo_path(s, stale);
+        stale_content
+            .extend(s.catalog.photos().filter(|p| p.id == stale || matches!(&p.source, Source::File { path } if *path == file)).map(|p| p.id.0));
+        let failure = match s.execute("photo.reload", &json!({"ids": [stale.0]})) {
+            Ok(reloaded) => reloaded["failed"].get(0).map(|f| {
+                let path = f["path"].as_str().map_or_else(|| photo_path(s, stale), str::to_string);
+                (path, f["error"].as_str().unwrap_or("it could not be read").to_string())
+            }),
+            Err(e) => Some((photo_path(s, stale), e.to_string())),
+        };
+        if let Some((path, why)) = failure {
+            // (named by the photo whose file it is, not by whichever of its virtual copies import matched)
+            let master = s.catalog.photo(stale).and_then(|p| p.copy_of).unwrap_or(stale);
+            warnings.push(json!({
+                "id": master.0,
+                "path": path,
+                "warning": format!("{path} changed on disk since the library read it, and could not be read again ({why}): its photo was left as it was"),
+            }));
+        }
+        r = s.execute("library.import", &json!({"paths": [out], "staleContent": stale_content}))?;
     }
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
@@ -503,7 +527,19 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         };
     };
     stack_on_top(s, new, id.0);
-    Ok(json!({"path": out, "id": new, "original": id.0}))
+    let mut copy = json!({"path": out, "id": new, "original": id.0});
+    if !warnings.is_empty() {
+        copy["warnings"] = json!(warnings);
+    }
+    Ok(copy)
+}
+
+/// The file path of library photo `id`, for a message (empty when it has none).
+fn photo_path(s: &Session, id: lightcraft_catalog::PhotoId) -> String {
+    match s.catalog.photo(id).map(|p| &p.source) {
+        Some(Source::File { path }) => path.clone(),
+        _ => String::new(),
+    }
 }
 
 /// The library photo `r` (the import of the render `out`) matched by content, when its file holds other bytes than the
@@ -940,7 +976,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original}]} (the app then opens them in the external editor)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original, warnings?}], warnings?: [{id, path, warning}]} (the app then opens them in the external editor; a warning names a photo whose file an editor changed and that could not be read again: it was left as it was, and the render was added all the same)",
             has_active,
             edit_external
         ),

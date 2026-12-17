@@ -278,7 +278,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let (mut trash_hash, mut trash_path): (HashMap<String, PhotoId>, HashMap<String, PhotoId>) = Default::default();
     if opts.on_deleted == OnDeleted::Fresh {
         for p in s.catalog.photos().filter(|p| p.deleted) {
-            if let Some(h) = &p.content_hash {
+            if let Some(h) = p.content_hash.as_ref().filter(|_| !opts.stale_content.contains(&p.id)) {
                 trash_hash.insert(h.clone(), p.id);
             }
             if let Source::File { path } = &p.source {
@@ -319,7 +319,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     new_hash.get(&h).copied().or_else(|| {
                         let index = existing_by_hash.get_or_insert_with(|| {
                             let mut index = HashMap::new();
-                            for photo in s.catalog.photos().filter(|p| !p.local) {
+                            for photo in s.catalog.photos().filter(|p| !p.local && !opts.stale_content.contains(&p.id)) {
                                 if let Some(hash) = &photo.content_hash {
                                     index.entry(hash.clone()).or_insert(photo.id);
                                 }
