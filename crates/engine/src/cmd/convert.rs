@@ -396,6 +396,9 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
 /// Most photos one Edit In renders (each becomes a full-size file on disk and a library photo).
 const MAX_EDIT_COPIES: usize = 50;
 
+/// Most library photos with a stale content hash one Edit In brings up to date before it gives up on adding its render.
+const MAX_STALE_MATCHES: usize = 8;
+
 /// One photo's edit copy for [`edit_external`]: rendered with `opts` next to its original (a demo
 /// photo into `dir`), added to the library and stacked on top of the original, expanded.
 fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: &crate::export::ExportOptions) -> Result<Value> {
@@ -419,7 +422,17 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
-    let r = s.execute("library.import", &json!({"paths": [out]}))?;
+    let mut r = s.execute("library.import", &json!({"paths": [out]}))?;
+    // A library photo import took the render for by content, while its file holds other bytes now: an editor saved over
+    // that file, and the content hash the library stored for it went stale. That record is brought up to date with its
+    // file (its hash and size, as Reload from Disk records them), and the render is added again: it is no copy of
+    // anything the library has. (Import compares hashes only: reading every matched file again would double the
+    // reading of a card imported twice. Several photos may hold the stale hash: each is brought up to date in turn.)
+    for _ in 0..MAX_STALE_MATCHES {
+        let Some(stale) = r["imported"].get(0).is_none().then(|| stale_content_match(s, &r, &out)).flatten() else { break };
+        s.commit("Reload from Disk", stale)?;
+        r = s.execute("library.import", &json!({"paths": [out]}))?;
+    }
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
         // is the one to open, and the file just written is an orphan nobody would ever see (#3617), unless import
@@ -464,11 +477,50 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
                 }
                 Ok(json!({"path": path, "id": copy, "original": id.0}))
             }
-            None => Err(bad(C, "the edit copy could not be added")),
+            None => Err(bad(C, not_added_reason(s, &r))),
         };
     };
     stack_on_top(s, new, id.0);
     Ok(json!({"path": out, "id": new, "original": id.0}))
+}
+
+/// The op that brings the library photo `r` (the import of the render `out`) matched by content up to date with its
+/// file, when that file holds other bytes than the render now (its stored content hash went stale): its content hash
+/// and size become its file's, the rest kept. `None` when import matched no photo by content, or the photo's file
+/// can't be read or still holds the render.
+fn stale_content_match(s: &Session, r: &Value, out: &str) -> Option<Op> {
+    let dup = r["duplicates"].get(0)?;
+    let ph = s.catalog.photo(lightcraft_catalog::PhotoId(dup["existing"].as_u64()?))?;
+    let Source::File { path } = &ph.source else { return None };
+    if path == out || crate::import_move::same_bytes(Path::new(out), Path::new(path)).unwrap_or(true) {
+        return None;
+    }
+    let content_hash = Some(crate::cmd::missing::file_hash(path)?);
+    let file_size = std::fs::metadata(path).ok().filter(|m| m.is_file())?.len();
+    (content_hash != ph.content_hash).then(|| Op::SetContent {
+        id: ph.id,
+        width: ph.width,
+        height: ph.height,
+        file_size,
+        content_hash,
+        preview_only: ph.preview_only.clone(),
+        preview_checked: ph.preview_checked.clone(),
+    })
+}
+
+/// Why Edit In's render was not added to the library (`r`, its import's report), for the error it returns.
+fn not_added_reason(s: &Session, r: &Value) -> String {
+    if let Some(f) = r["failed"].get(0) {
+        // (`[path, error]`)
+        return format!("the edit copy could not be added to the library: {}", f[1].as_str().unwrap_or("its file could not be read"));
+    }
+    let existing = r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()).and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)));
+    match existing.map(|p| &p.source) {
+        Some(Source::File { path }) => format!(
+            "the edit copy was not added: the library already has a photo with the same content ({path}), which is not an edit copy of this photo or has no file there"
+        ),
+        _ => "the edit copy was not added: the library already has a photo with the same content".into(),
+    }
 }
 
 /// A duplicate is eligible only in the destination folder and under a name this export can produce.
