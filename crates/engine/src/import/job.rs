@@ -85,8 +85,70 @@ pub struct Prepared {
     pub(super) items: Vec<PreparedItem>,
     pub(super) restore_checks: HashMap<PhotoId, RestoreCheck>,
     pub(super) replacements: HashMap<String, RestoreCheck>,
+    pub(super) held_paths: Option<Box<RestorePaths>>,
     /// Missing legacy DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
+}
+
+/// A relink must not claim another photo's file, even under a different name. Resolve
+/// identities once on the preparation thread, then check each replacement at commit.
+#[derive(Debug, Default)]
+pub(super) struct RestorePaths {
+    paths: std::collections::HashSet<String>,
+    identities: std::collections::HashSet<RestoreIdentity>,
+}
+
+#[derive(Debug, Hash, Eq, PartialEq)]
+enum RestoreIdentity {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    #[cfg(windows)]
+    FileId(u64, [u8; 16]),
+    #[cfg(not(unix))]
+    Resolved(String),
+}
+
+impl RestoreIdentity {
+    fn of(path: &str) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).ok()?;
+            Some(Self::Inode(meta.dev(), meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            if let Ok(file) = crate::read_file::open_for_read(path)
+                && let Some((volume, id)) = lightcraft_catalog::safe_file::open_file_id(&file)
+            {
+                return Some(Self::FileId(volume, id));
+            }
+            Some(Self::Resolved(std::fs::canonicalize(path).ok()?.to_string_lossy().to_lowercase()))
+        }
+    }
+}
+
+impl RestorePaths {
+    fn add(&mut self, path: String) {
+        self.identities.extend(RestoreIdentity::of(&path));
+        self.paths.insert(path);
+    }
+
+    /// The catalog owner may have added paths after the worker took its snapshot.
+    pub(super) fn include_changes(&mut self, s: &Session) {
+        for photo in s.catalog.photos() {
+            if let Source::File { path } = &photo.source
+                && !self.paths.contains(path)
+            {
+                self.add(path.clone());
+            }
+        }
+    }
+
+    pub(super) fn contains(&self, path: &str) -> bool {
+        self.paths.contains(path) || RestoreIdentity::of(path).is_some_and(|id| self.identities.contains(&id))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1201,6 +1263,25 @@ impl ImportJob {
                 out.cut_short = true;
                 return false;
             };
+            if out.held_paths.is_none() && (replacement.is_some() || matches!(item, PreparedItem::Ready(_))) {
+                let paths: Vec<_> = self.by_path.keys().cloned().collect();
+                let running = std::sync::Arc::new(());
+                let active = std::sync::Arc::downgrade(&running);
+                out.held_paths = cancellable_restore(cancel, move || {
+                    let mut index = Box::<RestorePaths>::default();
+                    for path in paths {
+                        if active.strong_count() == 0 {
+                            break;
+                        }
+                        index.add(path);
+                    }
+                    index
+                });
+                if out.held_paths.is_none() {
+                    out.cut_short = true;
+                    return false;
+                }
+            }
             out.restore_checks.insert(id, check);
             if let Some(replacement) = replacement {
                 out.replacements.insert(replacement.path.clone(), replacement);

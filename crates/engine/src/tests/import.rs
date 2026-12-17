@@ -2957,6 +2957,25 @@ fn importing_a_deleted_photo_from_its_new_place_restores_and_relinks_it() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// The new name is a hard link to a different photo. Keep the browsed photo's
+/// file to itself even though its pathname differs from the import candidate.
+#[cfg(any(unix, windows))]
+#[test]
+fn restore_does_not_claim_a_hard_link_to_a_browsed_photo() {
+    let (mut s, src, id) = trashed_photo("trash-reimport-alias");
+    let moved = src.join("moved.png");
+    let alias = src.join("alias.png");
+    std::fs::rename(src.join("a.png"), &moved).unwrap();
+    std::fs::hard_link(&moved, &alias).unwrap();
+    let local = crate::import::ImportOptions { local: true, ..Default::default() };
+    let browsed = crate::import::import_with(&mut s, &[moved.to_string_lossy().into()], &local).unwrap();
+    assert_eq!(browsed.imported.len(), 1);
+    let r = s.execute("library.import", &json!({"paths": [alias.to_string_lossy()]})).unwrap();
+    assert_eq!(r["restored"], json!([id]), "{r}");
+    assert_eq!(s.catalog.photo(PhotoId(id)).unwrap().file_name, "a.png");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// Only an import brings a deleted photo back. Looking at its folder in Local, and Auto Import
 /// seeing its file again in the watched folder (a copy: the source is not a path the library
 /// knows), leave it in Recently Deleted.

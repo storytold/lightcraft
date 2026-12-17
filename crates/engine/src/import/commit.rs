@@ -1,6 +1,6 @@
 use super::defaults::apply_import_defaults;
 use super::files::copy_into;
-use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestoreTarget, normalize_import_path, restore_stamp};
+use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -459,7 +459,7 @@ fn restore_duplicate(
     source: DuplicateSource<'_>,
     target: &RestoreTarget,
     check: Option<&RestoreCheck>,
-    held_paths: &mut Option<std::collections::HashSet<String>>,
+    held_paths: &mut Option<Box<RestorePaths>>,
     ops: &mut Vec<Op>,
 ) -> Result<(), &'static str> {
     let DuplicateSource { path, reason, hash, replacement } = source;
@@ -505,15 +505,13 @@ fn restore_duplicate(
                 return Err("the replacement file changed before Restore");
             }
             let paths = held_paths.get_or_insert_with(|| {
-                s.catalog
-                    .photos()
-                    .filter_map(|p| match &p.source {
-                        Source::File { path } => Some(path.clone()),
-                        _ => None,
-                    })
-                    .collect()
+                // A matching original may disappear *after* preparation. Even then,
+                // look its replacements up against one index shared by the batch.
+                let mut paths = Box::<RestorePaths>::default();
+                paths.include_changes(s);
+                paths
             });
-            if paths.contains(path) || paths.iter().any(|other| lightcraft_catalog::safe_file::same_file(Path::new(other), Path::new(path))) {
+            if paths.contains(path) {
                 // A matching browsed twin can restore a catalog record whose original is offline,
                 // but the twin must keep its own path. Keep changed originals and unavailable
                 // generated replacements in the trash instead of pointing at different bytes.
@@ -658,7 +656,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut restored = std::collections::HashSet::new();
     let mut existing_by_hash = None;
-    let mut held_paths = None;
+    let mut held_paths = prepared.held_paths;
+    if let Some(paths) = &mut held_paths {
+        paths.include_changes(s);
+    }
     for mut it in prepared.items {
         // a raw copy that stays beside its DNG is reported whatever becomes of the photo
         if let PreparedItem::Ready(r) = &mut it {
