@@ -14,6 +14,11 @@ const SCRATCH: [(f32, f32); 2] = [(250.0, 150.0), (400.0, 330.0)];
 
 /// A scan of a negative: an orange-masked gradient with grain, dark neutral specks and a scratch.
 fn scan(defects: bool) -> Vec<u8> {
+    if defects { scan_of(&SPECKS, true) } else { scan_of(&[], false) }
+}
+
+/// [`scan`] with the given specks, and the scratch when `scratch`.
+fn scan_of(specks: &[(f32, f32)], scratch: bool) -> Vec<u8> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut next = move || {
         state ^= state << 13;
@@ -30,10 +35,10 @@ fn scan(defects: bool) -> Vec<u8> {
     for i in 0..W * H {
         let (x, y) = ((i % W) as f32 + 0.5, (i / W) as f32 + 0.5);
         let mut dark = 0.0f32;
-        for (cx, cy) in SPECKS.iter().filter(|_| defects).copied() {
+        for (cx, cy) in specks.iter().copied() {
             dark = dark.max((5.0 - (x - cx).hypot(y - cy)).clamp(0.0, 1.0));
         }
-        if defects {
+        if scratch {
             dark = dark.max((2.5 - dist(x, y)).clamp(0.0, 1.0));
         }
         let base = 0.30 + 0.2 * (y / H as f32);
@@ -57,10 +62,14 @@ fn session(tag: &str) -> (Session, PhotoId, std::path::PathBuf) {
 }
 
 fn session_of(tag: &str, defects: bool) -> (Session, PhotoId, std::path::PathBuf) {
+    session_with(tag, scan(defects))
+}
+
+fn session_with(tag: &str, png: Vec<u8>) -> (Session, PhotoId, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("lc-film-defects-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("scan.png"), scan(defects)).unwrap();
+    std::fs::write(dir.join("scan.png"), png).unwrap();
     let mut s = Session::new().with_fs();
     s.execute("library.import", &json!({"paths": [dir.join("scan.png").to_string_lossy()]})).unwrap();
     let id = s.active().unwrap();
@@ -173,7 +182,7 @@ fn junk_parameters_do_not_panic() {
 /// scales its sizes by; a file that says nothing sensible gives none.
 #[test]
 fn a_tiffs_resolution_tag_sets_the_scale() {
-    let tiff = |little: bool, unit: u16, num: u32| {
+    let tiff = |little: bool, unit: u16, num: u32, den: u32| {
         let w16 = |v: u16| if little { v.to_le_bytes() } else { v.to_be_bytes() };
         let w32 = |v: u32| if little { v.to_le_bytes() } else { v.to_be_bytes() };
         let mut b = if little { vec![0x49, 0x49, 42, 0] } else { vec![0x4d, 0x4d, 0, 42] };
@@ -188,7 +197,7 @@ fn a_tiffs_resolution_tag_sets_the_scale() {
         }
         b.extend(w32(0));
         b.extend(w32(num));
-        b.extend(w32(1));
+        b.extend(w32(den));
         b
     };
     let dir = std::env::temp_dir().join(format!("lc-film-defects-tiff-{}", std::process::id()));
@@ -198,12 +207,77 @@ fn a_tiffs_resolution_tag_sets_the_scale() {
         std::fs::write(&p, bytes).unwrap();
         super::super::cmd::film_defects::tiff_px_per_mm(&p.to_string_lossy())
     };
-    let inch = read(tiff(true, 2, 6400)).unwrap();
+    let inch = read(tiff(true, 2, 6400, 1)).unwrap();
     assert!((inch - 252.0).abs() < 0.5, "{inch}");
-    assert_eq!(read(tiff(false, 2, 6400)), Some(inch), "big endian");
-    let cm = read(tiff(true, 3, 2520)).unwrap();
+    assert_eq!(read(tiff(false, 2, 6400, 1)), Some(inch), "big endian");
+    let cm = read(tiff(true, 3, 2520, 1)).unwrap();
     assert!((cm - 252.0).abs() < 0.5, "{cm}");
-    assert_eq!(read(tiff(true, 2, 72)), None, "a screen resolution is not a scan's");
+    assert_eq!(read(tiff(true, 2, 72, 1)), None, "a screen resolution is not a scan's");
+    assert_eq!(read(tiff(true, 2, 6400, 0)), None, "a zero denominator states nothing, as a missing tag");
     assert_eq!(read(b"not a tiff at all".to_vec()), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With a geometry offset the area is the one the spots are reported in: a speck inside it is found
+/// where the warp puts it, and the same area moved just past the speck finds none.
+#[test]
+fn an_area_follows_the_geometry_warp() {
+    let (mut s, id, dir) = session("area-warp");
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.geometry.offset_x = 40.0;
+    s.set_develop(id, d, "offset").unwrap();
+    let all = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false})).unwrap();
+    let speck =
+        all["spots"].as_array().unwrap().iter().find(|v| v["kind"] == "dot" && v["y"].as_f64().unwrap() > 0.5).expect("the speck in the lower left");
+    let (x, y) = (speck["x"].as_f64().unwrap(), speck["y"].as_f64().unwrap());
+    let around = |dx: f64| json!({"x0": x - 0.03 + dx, "y0": y - 0.03, "x1": x + 0.03 + dx, "y1": y + 0.03});
+    let inside = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false, "area": around(0.0)})).unwrap();
+    let found = inside["spots"].as_array().unwrap();
+    assert!(found.iter().any(|v| (v["x"].as_f64().unwrap() - x).abs() < 0.01 && (v["y"].as_f64().unwrap() - y).abs() < 0.01), "{inside}");
+    assert!(
+        found.iter().all(|v| (v["x"].as_f64().unwrap() - x).abs() <= 0.03 + 1e-9 && (v["y"].as_f64().unwrap() - y).abs() <= 0.03 + 1e-9),
+        "{inside}"
+    );
+    let beside = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false, "area": around(0.07)})).unwrap();
+    assert!(beside["spots"].as_array().unwrap().iter().all(|v| (v["x"].as_f64().unwrap() - x).abs() > 0.02), "{beside}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Findings inside an existing spot do not count against the spot limit: with five specks, one of
+/// them under an existing spot, a limit of four adds four spots and drops none.
+#[test]
+fn the_spot_limit_counts_what_is_added_not_what_is_found() {
+    let specks = [(100.0, 100.0), (250.0, 120.0), (400.0, 200.0), (150.0, 350.0), (500.0, 400.0)];
+    let (mut s, id, dir) = session_with("cap", scan_of(&specks, false));
+    let plan = |s: &mut Session| super::super::cmd::film_defects::plan(s, &json!({"pxPerMm": 250}), "spot.findFilmDefects").unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let all = super::super::cmd::film_defects::run_capped(&plan(&mut s), &cancel, &|_, _| {}, 400).unwrap();
+    assert_eq!(all.spots.len(), 5);
+    let covered = &all.spots[0];
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.spots.push(lightcraft_develop::Spot {
+        mode: lightcraft_develop::SpotMode::Heal,
+        points: covered.points.clone(),
+        size: 0.02,
+        feather: 30.0,
+        opacity: 100.0,
+        source_offset: None,
+    });
+    s.set_develop(id, d, "spot").unwrap();
+    let found = super::super::cmd::film_defects::run_capped(&plan(&mut s), &cancel, &|_, _| {}, 4).unwrap();
+    assert_eq!((found.spots.len(), found.capped, found.duplicates), (4, 0, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A smart preview standing in for an offline original is refused rather than searched.
+#[test]
+fn a_smart_preview_is_not_searched() {
+    use crate::media::{DecodedSource, SourceRef};
+    let (mut s, _id, dir) = session("proxy");
+    let mut plan = super::super::cmd::film_defects::plan(&mut s, &json!({}), "spot.findFilmDefects").unwrap();
+    let proxy = DecodedSource { from_proxy: true, ..DecodedSource::new(std::sync::Arc::new(lightcraft_raster::Rgb32f::new(64, 48)), None) };
+    plan.source = SourceRef::Loaded(Box::new(proxy));
+    let e = super::super::cmd::film_defects::run(&plan, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}).err().expect("refused");
+    assert!(e.contains("reconnect"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
