@@ -82,8 +82,13 @@ fn each_result_reaches_its_photos_virtual_copies_and_no_others() {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
     }
     let probed = [1, 2].map(|id| {
-        let m =
-            crate::cmd::lens_refresh::Missing { id: PhotoId(id), path: format!("/photos/{id}.cr3"), checked: String::new(), lookup: String::new() };
+        let m = crate::cmd::lens_refresh::Missing {
+            id: PhotoId(id),
+            path: format!("/photos/{id}.cr3"),
+            checked: String::new(),
+            lookup: String::new(),
+            complete_only: false,
+        };
         (m, Ok(crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() }))
     });
     let mut found = crate::cmd::lens_refresh::apply(&mut s, probed.into()).unwrap();
@@ -166,7 +171,13 @@ fn photos_get_their_profile_when_the_database_arrives() {
     let mut copy = raw(5, "300mm F4", false);
     copy.copy_of = Some(PhotoId(3));
     s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
-    let stale = crate::cmd::lens_refresh::Missing { id: PhotoId(3), path: "/elsewhere/3.cr3".into(), checked: "stale".into(), lookup: String::new() };
+    let stale = crate::cmd::lens_refresh::Missing {
+        id: PhotoId(3),
+        path: "/elsewhere/3.cr3".into(),
+        checked: "stale".into(),
+        lookup: String::new(),
+        complete_only: false,
+    };
     let ok = crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() };
     assert!(crate::cmd::lens_refresh::apply(&mut s, vec![(stale, Ok(ok))]).unwrap().is_empty());
     assert!(s.catalog.photo(PhotoId(3)).unwrap().embedded_lens.is_none(), "a stale probe changes nothing");
@@ -255,6 +266,7 @@ fn a_preview_only_result_is_not_remembered_as_a_lookup() {
         path: format!("/photos/{id}.cr3"),
         checked: "1:new".into(),
         lookup: String::new(),
+        complete_only: false,
     };
     let preview = crate::media::ProbeInfo { preview_only: Some("a raw variant we can't decode yet".into()), ..Default::default() };
     crate::cmd::lens_refresh::apply(&mut s, vec![(miss(1), Ok(preview.clone())), (miss(2), Ok(preview))]).unwrap();
@@ -679,7 +691,7 @@ fn a_sweep_searches_each_camera_and_lens_pair_once() {
     let mut searches: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
     let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, &crate::lens_profiles::stamp(&db), |camera, lens| {
         *searches.entry((camera.to_string(), lens.to_string())).or_default() += 1;
-        crate::lens_profiles::profile_name(&db, camera, lens).is_some()
+        crate::cmd::lens_refresh::coverage(&db, camera, lens)
     });
     assert_eq!(searches.len(), 3, "three distinct pairs: {searches:?}");
     assert!(searches.values().all(|&n| n == 1), "each searched once, the unknown lens too: {searches:?}");
@@ -693,7 +705,7 @@ fn a_sweep_searches_each_camera_and_lens_pair_once() {
     let mut again = 0;
     crate::cmd::lens_refresh::missing_with(&s.catalog, None, false, "stamp", |_, _| {
         again += 1;
-        false
+        crate::cmd::lens_refresh::Coverage::Unknown
     });
     assert_eq!(again, 3, "answers are kept for one sweep only");
 }
@@ -712,7 +724,7 @@ fn virtual_copies_share_their_originals_search() {
     let mut searched = Vec::new();
     let listed = crate::cmd::lens_refresh::missing_with(&s.catalog, Some(&[PhotoId(2), PhotoId(3), PhotoId(4)]), false, "stamp", |camera, lens| {
         searched.push((camera.to_string(), lens.to_string()));
-        true
+        crate::cmd::lens_refresh::Coverage::Known
     });
     assert_eq!(searched, [("Testcam TC-1".to_string(), "50mm F1.8".to_string())]);
     assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1], "the original, listed once");
@@ -821,6 +833,90 @@ fn with_lens(mut p: Photo, l: Option<EmbeddedLens>, on: bool) -> Photo {
     d.optics.lens_profile = on;
     p.develop = Arc::new(d);
     p
+}
+
+fn db_with_shading() -> lightcraft_lensdb::LensDb {
+    lightcraft_lensdb::LensDb::parse(
+        &DB.replace("</calibration>", r#"<vignetting model="pa" focal="50" aperture="1.8" k1="-0.5" k2="0" k3="0"/></calibration>"#),
+    )
+    .unwrap()
+}
+
+#[test]
+fn partial_database_profiles_are_completed_once_without_replacing_other_profiles() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+    use lightcraft_develop::EmbeddedVignette;
+    let db = db_with_shading();
+    let warp = lens(-0.01);
+    let both = EmbeddedLens { vignette: Some(EmbeddedVignette { radius: 0.6, k: [0.4, 0.0, 0.0, 0.0, 0.0].into(), ..Default::default() }), ..warp };
+    let shading = EmbeddedLens { warp: None, ..both };
+    let mut s = Session::new();
+    for (id, profile) in [
+        (1, warp),
+        (2, shading),
+        (3, both),
+        (4, EmbeddedLens { source: LensSource::Chosen, ..warp }),
+        (5, EmbeddedLens { source: LensSource::File, ..warp }),
+        (6, warp),
+    ] {
+        let p = with_lens(raw(id, "50mm F1.8", true), Some(profile), false);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let list = |s: &Session| missing(&s.catalog, &db, None, false);
+    let listed = list(&s);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1, 2, 6]);
+    let result = |profile| Ok(ProbeInfo { embedded_lens: profile, ..Default::default() });
+    let results = listed
+        .into_iter()
+        .map(|m| {
+            let info = match m.id.0 {
+                1 => result(Some(both)),
+                2 => Err("offline".to_string()),
+                _ => result(None),
+            };
+            (m, info)
+        })
+        .collect();
+    assert_eq!(apply(&mut s, results).unwrap(), [PhotoId(1)]);
+    assert_eq!(lens_of(&s, PhotoId(1)), Some(both));
+    assert!(!s.develop_of(PhotoId(1)).unwrap().optics.lens_profile);
+    assert_eq!(lens_of(&s, PhotoId(2)), Some(shading));
+    assert_eq!(lens_of(&s, PhotoId(6)), Some(warp));
+    let retry = list(&s);
+    assert_eq!(retry.iter().map(|m| m.id.0).collect::<Vec<_>>(), [2], "only the offline file needs another read");
+    apply(&mut s, retry.into_iter().map(|m| (m, result(Some(both)))).collect()).unwrap();
+    assert_eq!(lens_of(&s, PhotoId(2)), Some(both));
+    assert!(list(&s).is_empty());
+}
+
+#[test]
+fn a_partial_retry_rejects_stale_results_and_leaves_relinked_copies_alone() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+    let db = db_with_shading();
+    let warp = lens(-0.01);
+    let both = EmbeddedLens { vignette: Some(Default::default()), ..warp };
+    let mut s = Session::new();
+    for id in 1..=3 {
+        let mut p = with_lens(raw(id, "50mm F1.8", false), Some(warp), true);
+        if id == 3 {
+            p.copy_of = Some(PhotoId(2)); // deliberately relinked to a different path
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = missing(&s.catalog, &db, None, false);
+    let newer = lens(-0.02);
+    s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(newer)) }).unwrap();
+    let results = listed.into_iter().map(|m| (m, Ok(ProbeInfo { embedded_lens: Some(both), ..Default::default() }))).collect();
+    assert_eq!(apply(&mut s, results).unwrap(), [PhotoId(2)]);
+    assert_eq!(lens_of(&s, PhotoId(1)), Some(newer));
+    assert_eq!(lens_of(&s, PhotoId(3)), Some(warp));
+    let pending = missing(&s.catalog, &db, None, false);
+    let preview = ProbeInfo { preview_only: Some("unsupported raw".into()), ..Default::default() };
+    apply(&mut s, pending.iter().cloned().map(|m| (m, Ok(preview.clone()))).collect()).unwrap();
+    assert_eq!(missing(&s.catalog, &db, None, false), pending);
+    assert_eq!(lens_of(&s, PhotoId(1)), Some(newer));
 }
 
 /// When the database's files were replaced, the photos whose profile came from the old database are read again

@@ -1157,11 +1157,22 @@ pub struct EmbeddedWarp {
 /// A DNG gain polynomial or a measured lens database attenuation. The five-element
 /// array is the original catalog representation. An older reader must reject the
 /// attenuation object even if a deferred upgrade has only written a journal entry.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum VignettePolynomial {
     Gain([f64; 5]),
     Attenuation { attenuation: [f64; 3] },
+}
+
+// The engine hashes the lens's debug representation into per-photo preview keys. Preserve the
+// original array representation for unchanged gain profiles so their previews remain usable.
+impl std::fmt::Debug for VignettePolynomial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gain(k) => std::fmt::Debug::fmt(k, f),
+            Self::Attenuation { attenuation } => f.debug_struct("Attenuation").field("attenuation", attenuation).finish(),
+        }
+    }
 }
 
 impl From<[f64; 5]> for VignettePolynomial {

@@ -672,7 +672,7 @@ impl Profile {
         Some(a.lerp(b, t))
     }
 
-    /// The correction for `shot`, as the DNG opcode polynomials the pipeline applies, centred on the image.
+    /// The correction for `shot`, centred on the image, with warp and shading fitted independently.
     /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
     /// ([`MAX_WARP_ERROR`]) or that would fold the image is left out. The warp polynomial comes from a least-squares
     /// fit, reweighted for all planes when any plane's plain fit misses that limit. Shading is a gain polynomial, or,

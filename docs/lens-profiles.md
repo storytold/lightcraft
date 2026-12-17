@@ -44,6 +44,12 @@ is remembered with that database's content hash, and isn't read again when a lib
 changes or the way LightCraft finds lenses does (issue #3767). Those raws are also read again when the database
 changes, when **Enable Lens Corrections** is ticked on one, or when its file changed or was replaced (Reload from
 Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
+
+When a library opens, LightCraft also checks automatic profiles that have only a warp or only shading if the
+database has calibration data for both. It keeps the existing correction unless the file yields both. An offline
+original is tried again when available. If a full read cannot complete the profile, LightCraft remembers that
+result until the database or lookup rules change. This check leaves file corrections and hand-picked profiles alone.
+
 `library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
 downloaded folder) and `lens.databaseStatus` do the same for agents.
 

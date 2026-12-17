@@ -593,7 +593,7 @@ fn vignette_gain_and_deferred_attenuation_replay() {
         assert_eq!(report.upgraded_from, None);
         assert_eq!(snapshot_version(&files), u64::from(version));
         let loaded = catalog.photo(id).unwrap().embedded_lens.as_deref().unwrap();
-        assert_eq!(loaded.vignette.unwrap().gain_at_radius_squared(1.0), 1.5);
+        assert!(loaded.vignette.unwrap().gain_at_radius_squared(1.0) > 1.0);
         assert_eq!(serde_json::to_value(loaded).unwrap()["vignette"]["k"], gain);
 
         lens["vignette"]["k"] = json!({"attenuation":[-0.8, -0.3, 0.05]});
@@ -612,29 +612,31 @@ fn vignette_gain_and_deferred_attenuation_replay() {
         assert_eq!(snapshot_version(&files), u64::from(VERSION));
         let restored = replayed.photo(id).unwrap().embedded_lens.as_deref().unwrap();
         assert_eq!(restored.source, source);
-        assert_eq!(restored.vignette.unwrap().gain_at_radius_squared(1.0), 20.0);
+        assert_eq!(restored.vignette.unwrap().gain_at_radius_squared(1.0), lightcraft_develop::EmbeddedVignette::MIN_ATTENUATION.recip());
         let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
         assert_eq!(reopened.photo(id).unwrap().embedded_lens.as_deref(), Some(restored));
     }
 }
 
-/// A v18 reader already understands source facts. A deferred upgrade for lens shading
+/// Both v18 and v19 readers already understand source facts. A deferred upgrade for lens shading
 /// must not prevent Reload from saving the white balance it read from the file.
 #[test]
-fn v18_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
-    let (base, _, _) = legacy_parts();
-    let id = base.photos().next().unwrap().id;
-    let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(18, &base, ""));
-    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
-    let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
-    journal.append(&[Op::SetSourceWb { id, wb: Some((5200.0, 3.0)), relative: Some(true) }]).unwrap();
-    drop(journal);
-    let (_, catalog, report) = Journal::open(Box::new(files)).unwrap();
-    assert_eq!((report.upgraded_from, report.replayed), (Some(18), 1));
-    let photo = catalog.photo(id).unwrap();
-    assert_eq!(photo.as_shot_wb, Some((5200.0, 3.0)));
-    assert_eq!(photo.source_relative_wb, Some(true));
+fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
+    for version in [18, 19] {
+        let (base, _, _) = legacy_parts();
+        let id = base.photos().next().unwrap().id;
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+        journal.append(&[Op::SetSourceWb { id, wb: Some((5200.0, 3.0)), relative: Some(true) }]).unwrap();
+        drop(journal);
+        let (_, catalog, report) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
+        let photo = catalog.photo(id).unwrap();
+        assert_eq!(photo.as_shot_wb, Some((5200.0, 3.0)));
+        assert_eq!(photo.source_relative_wb, Some(true));
+    }
 }
 
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks

@@ -27,9 +27,11 @@
   matching lens database installed, because the distortion and the shading did not fit the correction's error limits
   at f/4 and f/8. The distortion fit now tries a second fit weighted toward the largest errors (the same fit for all
   three colour planes), and strong shading that a gain curve cannot follow is kept as the measured attenuation
-  instead. Photos whose lookup found nothing are read again once their original is available (part of #329).
-- The catalog format is now version 20 (strong lens shading stored as attenuation). Once this version has opened a
-  library, older versions refuse it, as with every format change.
+  instead. LightCraft retries missed profiles when the original is available. If an automatic profile has only
+  distortion or only shading and the database offers both, it also checks for the missing correction (part of #329).
+- Catalog format 20 stores strong lens shading as attenuation. Older versions can no longer open a library after
+  it has been upgraded to format 20. If LightCraft cannot make the backup, it defers the upgrade and older
+  versions can still open the unchanged library.
 
 ### Highlights adapts to each photo's tonal range (process 18)
 - Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
