@@ -838,3 +838,41 @@ fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
     assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "the profiles differ: so do the Autos");
     assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, -10.0), "the settings' own Auto");
 }
+
+/// The preview of a preset on Auto that names a camera profile the photo doesn't have is measured on a decode that stays
+/// out of the source cache. Edits of the photo that leave the pixels, the profile and the conversion alone don't read the
+/// file again; forgetting the photo's sources does.
+#[test]
+fn a_preset_preview_with_another_camera_profile_is_not_decoded_again_after_an_edit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let dir = temp_dir("auto-preview-reads");
+    let (mut s, raw, dcp_id) = library_with_profile_and_raw(&dir);
+    let id = import_raw_with(&mut s, &raw, None).id;
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let (counted, inner) = (loads.clone(), s.media.file_loader.clone().unwrap());
+    s.media.file_loader = Some(Arc::new(move |path: &str, max_edge: usize, how: crate::media::RawDecode<'_>| {
+        if how.dcp.is_some() {
+            counted.fetch_add(1, SeqCst);
+        }
+        inner(path, max_edge, how)
+    }));
+    let preset = auto_preset("user.0.auto-dcp", 3000.0, 40.0, &dcp_id);
+    s.presets.push(preset.clone());
+    let shown = s.preset_applied(id, &preset, 1.0).unwrap().wb;
+    let first = loads.load(SeqCst);
+    assert!(first > 0, "the preview reads the file with the preset's profile");
+    for step in 1..=10 {
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": f64::from(step) / 10.0})).unwrap();
+        assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, shown);
+    }
+    assert_eq!(loads.load(SeqCst), first, "an exposure edit decoded the file again");
+    s.media.forget(id);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 2.0})).unwrap();
+    assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().wb, shown);
+    assert!(loads.load(SeqCst) > first, "a forgotten source is measured again");
+    s.execute("preset.apply", &json!({"id": "user.0.auto-dcp"})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().wb, shown, "a click commits what the preview shows");
+    let _ = std::fs::remove_dir_all(&dir);
+}

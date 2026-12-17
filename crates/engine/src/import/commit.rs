@@ -436,6 +436,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 // (read after the default preset) and the recipe's are the photo's own.
                 let mut preset_auto = PresetAutos::after_defaults(s, &p, sidecar_wb, sidecar_auto);
                 if let Some(preset) = &opts.preset {
+                    preset_auto.before_preset(s, &mut p, preset, auto_read.as_ref());
                     let d = std::sync::Arc::new(crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p)));
                     preset_auto.after_preset(preset, &d);
                     let label = format!("Preset: {}", preset.name);
@@ -525,6 +526,19 @@ impl PresetAutos {
             autos.develop = true;
         }
         autos
+    }
+
+    /// Before the import's own preset goes on photo `p`: one that names white balance and not Auto takes what it leaves
+    /// out (the other number, or what a number on another scale is read from) from the settings it goes on, so settings
+    /// that hold a preset's Auto get the photo's own first. Without a read of their source they stay as they are.
+    fn before_preset(&self, s: &Session, p: &mut Photo, preset: &lightcraft_develop::Preset, read: Option<&super::auto_read::AutoRead>) {
+        if !self.develop || !crate::presets::preset_names_wb(preset) || crate::presets::preset_brings_auto_wb(preset) {
+            return;
+        }
+        let mut d = (*p.develop).clone();
+        if read.is_some_and(|r| r.apply(s, p, &mut d)) {
+            std::sync::Arc::make_mut(&mut p.develop).wb = d.wb;
+        }
     }
 
     /// After the import's own preset gave the photo settings `d`: its Auto replaces the settings' white balance; one

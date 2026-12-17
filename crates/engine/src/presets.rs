@@ -296,7 +296,7 @@ impl Session {
             log::warn!("Measuring photo {} for a preview: {e}", id.0);
             d = (*current).clone();
             Some(web_time::Instant::now())
-        } else if !numbers && let Err(e) = self.refresh_auto_wb(id, &current, &mut d) {
+        } else if !numbers && let Err(e) = self.refresh_auto_wb_for_preview(id, &current, &mut d) {
             log::warn!("Auto white balance on photo {}: {e}", id.0);
             Some(web_time::Instant::now())
         } else {

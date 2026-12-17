@@ -6718,3 +6718,31 @@ fn an_auto_default_that_does_not_apply_to_a_file_is_not_read() {
     assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 0, "the file's own default names Auto");
     let _ = std::fs::remove_dir_all(src);
 }
+
+/// An import preset that names one white balance number (a temperature with Custom, or a tint alone) on top of a default
+/// preset on Auto takes the other number from the photo's own Auto: the same raw imports alike whichever photo the
+/// default preset was saved from.
+#[test]
+fn an_import_preset_naming_one_number_does_not_keep_the_other_from_the_default_presets_photo() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-one-number-over-default");
+    std::fs::write(src.join("one.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    for named in [json!({"mode": "custom", "temp": 5000.0, "scale": "kelvin"}), json!({"tint": 10.0})] {
+        let imported = |temp: f64, tint: f64| {
+            let default = lightcraft_develop::Preset {
+                settings: json!({"wb": {"mode": "auto", "temp": temp, "tint": tint, "scale": "kelvin"}}),
+                ..auto_foreign_preset()
+            };
+            let preset =
+                lightcraft_develop::Preset { id: "user.1.one".into(), name: "One".into(), settings: json!({"wb": named}), ..auto_foreign_preset() };
+            let mut s = Session::new().with_fs();
+            s.import_defaults.raw_preset = Some(default.id.clone());
+            s.presets.push(default);
+            let p = import_with_opts(&mut s, &src, "one.dng", ImportOptions { preset: Some(preset), ..Default::default() });
+            assert!(p.develops_raw() && p.import_look.is_some(), "a raw with the default preset's look");
+            p.develop.wb
+        };
+        assert_eq!(imported(3000.0, 40.0), imported(9000.0, -60.0), "{named}");
+    }
+    let _ = std::fs::remove_dir_all(src);
+}

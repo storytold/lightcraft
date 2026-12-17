@@ -516,6 +516,10 @@ pub struct Session {
     /// [`denoise::State::generation`] when [`Session::auto_wb_memo`] was worked out: a denoised picture that replaced a
     /// source (no catalog change) drops it too.
     pub(crate) auto_wb_memo_denoise: u64,
+    /// Auto white balances [`Session::preset_applied`] measured on decodes that stay out of the source cache (a preset
+    /// that names another camera profile than the photo has), newest last. They outlive [`Session::auto_wb_memo`]: an edit
+    /// that changes neither the pixels, the camera profile nor the negative conversion doesn't decode the file again.
+    pub(crate) auto_wb_measured: Vec<media::MeasuredAuto>,
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
     pub(crate) reload_tickets: cmd::reload::Tickets,
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
@@ -784,6 +788,7 @@ impl Session {
             auto_wb_memo_at: 0,
             auto_wb_memo_profiles: 0,
             auto_wb_memo_denoise: 0,
+            auto_wb_measured: Vec::new(),
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
             denoise: Default::default(),
