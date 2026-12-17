@@ -545,7 +545,9 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     assert_eq!(ok["path"], keep_s, "{ok}");
 
     h.app.run("local.addRoot", json!({"path": stale2_s})).unwrap();
-    frames(&mut h);
+    // Wait for `a-keep`'s background subfolder listing from `folder.expandAll` above to settle so
+    // `c-stale` below it does not shift mid-click on slower filesystems (e.g. Windows CI).
+    assert!(h.settle(T), "Local listings settle before clicking c-stale");
     click(&mut h, &format!("source:local:{stale2_s}"), false);
     h.app.run("local.hide", json!({"path": stale2_s})).unwrap();
     assert!(h.app.run("folder.expandAll", json!({})).is_err(), "hiding the focused+selected Local root fails expandAll");
