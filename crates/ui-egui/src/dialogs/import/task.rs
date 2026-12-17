@@ -1,10 +1,12 @@
 use super::scan::{busy_synchronizing, running};
 use super::{ImportDialog, ImportUprightMode, ImportWarning, ImportWarningCode, LightcraftApp, Ordering, Value, json, recipe_items};
 
-/// Files per batch in the browser build (each batch joins the catalog as it is ready, so the
-/// progress window updates); the desktop's worker uses [`lightcraft_engine::import::batch_size`].
+/// Files per batch in the browser build. It has no worker, so [`lightcraft_engine::import::ImportJob::prepare_files`]
+/// runs on the UI thread, and a file may end with a thumbnail decode for Auto white balance: one file per frame keeps
+/// a frame to one decode, and each batch joins the catalog as it is ready, so the progress window updates. The
+/// desktop's worker uses [`lightcraft_engine::import::batch_size`].
 #[cfg(target_arch = "wasm32")]
-const BATCH: usize = 8;
+const BATCH: usize = 1;
 
 /// A running import (see the module docs). The file-system work — expanding folders, probing,
 /// reading sidecars, copying or placing files — runs on a worker thread

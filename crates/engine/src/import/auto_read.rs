@@ -2,7 +2,8 @@
 //!
 //! A preset on Auto stores the numbers of the photo it was saved from, so each new photo is given its own Auto, worked
 //! out on its thumbnail source. Decoding that source is the slow part, and it runs here, in [`ImportJob::prepare`] (on
-//! the import's worker); [`commit_prepared`](super::commit_prepared) only measures what was read.
+//! the import's worker, or, in the browser build, which has none, on the UI thread, one file per frame);
+//! [`commit_prepared`](super::commit_prepared) only measures what was read.
 
 use std::collections::HashMap;
 use std::sync::Arc;
