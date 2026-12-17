@@ -1,5 +1,5 @@
 //! Any edit that takes the active photo out of the view goes on from its place: the photo after it, or the one before it
-//! at the end. The rule is the engine's for every command; Compare and Survey opt out with `keepActive`.
+//! at the end. The rule is the engine's for every command; Compare and Survey opt out with `Session::keeps_active`.
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use lightcraft_geom::Rect;
 use lightcraft_meta::{Region, RegionKind};
@@ -92,11 +92,14 @@ fn a_held_view_keeps_the_photo_and_the_active_photo() {
 }
 
 #[test]
-fn keep_active_is_how_compare_and_survey_keep_the_photo_they_edit() {
+fn a_frontend_that_keeps_the_active_photo_keeps_it_through_edits_and_drags() {
     let mut s = tagged();
     s.execute("library.filter", &json!({"keyword": "cat"})).unwrap();
     s.execute("library.select", &json!({"ids": [4, 5], "active": 4})).unwrap();
-    s.execute("photo.setMeta", &json!({"ids": [4], "keepActive": true, "removeKeywords": ["cat"]})).unwrap();
+    s.keeps_active = true;
+    s.begin_interaction("Exposure").unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [4], "removeKeywords": ["cat"]})).unwrap();
+    s.end_interaction().unwrap();
     assert!(!s.visible_cloned().contains(&PhotoId(4)));
     assert_eq!(s.selection, Selection { ids: vec![PhotoId(4), PhotoId(5)], active: Some(PhotoId(4)) });
 }
@@ -145,6 +148,19 @@ fn a_slider_drag_that_takes_the_photo_out_of_the_view_moves_on_when_it_ends() {
     s.end_interaction().unwrap();
     assert_eq!(s.selection, Selection::single(PhotoId(5)));
     assert_eq!(s.previous_active, Some(PhotoId(4)));
+}
+
+#[test]
+fn a_drag_started_over_one_that_took_the_photo_out_of_the_view_moves_on_when_it_ends() {
+    let mut s = tagged();
+    s.execute("library.filter", &json!({"edited": false})).unwrap();
+    open(&mut s, 4);
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.4})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Contrast"})).unwrap();
+    assert_eq!(s.selection, Selection::single(PhotoId(4)), "a drag in progress keeps its photo");
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    assert_eq!(s.selection, Selection::single(PhotoId(5)));
 }
 
 #[test]

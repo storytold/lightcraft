@@ -6431,8 +6431,7 @@ fn desktop_host_asks_the_os_fallback_for_bengali() {
     assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
 }
 
-/// Compare and Survey keep showing the photo they rate when a filter no longer has it (`keepActive`, set by
-/// `target_active`); the loupe moves on.
+/// Compare and Survey keep showing the photo an edit took out of the view, whatever edit it was; the loupe moves on.
 #[test]
 fn culling_views_keep_the_photo_they_reject_out_of_a_picks_view() {
     let mut h = demo([1000.0, 700.0]);
@@ -6457,6 +6456,15 @@ fn culling_views_keep_the_photo_they_reject_out_of_a_picks_view() {
     assert!(!in_view(&mut h, vis[3]));
     assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(vis[3]));
     assert_eq!(h.app.session.selection.ids.len(), 3);
+    // ... and for an edit that says nothing of it: removing the keyword the view is filtered by
+    h.request("engine.execute", json!({"command": "library.filter", "params": {"flag": null}}), t);
+    h.request("engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [vis[2], vis[4]], "addKeywords": ["zzq"]}}), t);
+    h.request("engine.execute", json!({"command": "library.filter", "params": {"keyword": "zzq"}}), t);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[2], vis[4]], "active": vis[2]}}), t);
+    h.request("engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [vis[2]], "removeKeywords": ["zzq"]}}), t);
+    assert!(!in_view(&mut h, vis[2]));
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(vis[2]));
+    h.request("engine.execute", json!({"command": "library.filter", "params": {"keyword": null, "flag": "pick"}}), t);
     // Detail: the same key moves on to the photo after it
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[2]]}}), t);
     h.request("ui.set", json!({"view": "detail"}), t);

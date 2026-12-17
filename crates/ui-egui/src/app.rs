@@ -417,6 +417,7 @@ impl LightcraftApp {
     }
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        self.session.keeps_active = crate::panels::compare::culling(self);
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale
@@ -912,6 +913,8 @@ impl LightcraftApp {
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // (also here, for an edit that doesn't come through `run`)
+        self.session.keeps_active = crate::panels::compare::culling(self);
         self.drain_ui_completions(ctx);
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);

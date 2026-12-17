@@ -524,6 +524,9 @@ pub struct Session {
     pub meta_clipboard: Option<Value>,
     /// The photo that was active before the current one (Paste Settings from Previous).
     pub previous_active: Option<PhotoId>,
+    /// The frontend shows the active photo whatever the view holds (Compare and Survey): an edit that takes the photo out
+    /// of the view doesn't move the selection on while this is set. The frontend keeps it up to date.
+    pub keeps_active: bool,
     /// Groups last used for Copy (Lightroom remembers them).
     pub copy_groups: Vec<lightcraft_develop::SettingsGroup>,
     /// Built-in then user presets; its generation tells savers and caches when it changed.
@@ -772,6 +775,7 @@ impl Session {
             browse: None,
             library_folder: None,
             previous_active: None,
+            keeps_active: false,
             copy_groups: lightcraft_develop::SettingsGroup::default_copy(),
             presets: presets::PresetList::new(presets::builtin()),
             profile_favorites: Vec::new(),
@@ -888,8 +892,8 @@ impl Session {
         } else {
             params
         };
-        // the one rule of an open photo the view no longer has (see `move_on_if_left`), for every command
-        let before = (self.depth == 0).then(|| cmd::library::watch_active(self, params)).flatten();
+        // the one rule of an open photo the view no longer has (see `move_on_if_left`), for every command that can edit
+        let before = (self.depth == 0 && !spec.read_only).then(|| cmd::library::watch_active(self)).flatten();
         self.run_command(id, (journal && spec.journal).then_some(params), before, |s| (spec.run)(s, params)).map_err(|e| match e {
             // a shared parameter check ([`Session::targets`]) names the command it ran for
             EngineError::BadParams { cmd, msg } if cmd.is_empty() => EngineError::BadParams { cmd: id.to_string(), msg },
@@ -958,7 +962,7 @@ impl Session {
     /// panic guard, auto versions, XMP sidecar auto-write and the durable save (a failed save is
     /// `NotSaved`). Not journaled. The app's import task commits its batches this way.
     pub fn execute_fn(&mut self, id: &str, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
-        let before = (self.depth == 0).then(|| cmd::library::watch_active(self, &Value::Null)).flatten();
+        let before = (self.depth == 0).then(|| cmd::library::watch_active(self)).flatten();
         self.run_command(id, None, before, f)
     }
 
@@ -2223,6 +2227,7 @@ impl Session {
     }
 
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
+        let replaced = self.interaction.as_ref().map(|i| i.view.clone());
         if self.interaction.is_some() {
             self.end_interaction()?;
         }
@@ -2236,8 +2241,13 @@ impl Session {
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
-        let (_, view) = self.visible_shared();
-        let view = (id, view, self.catalog.revision);
+        // a drag that replaces one which took the photo out of the view goes on from the view that one started with, so
+        // the selection still moves on when this one ends
+        let (_, now) = self.visible_shared();
+        let view = match replaced {
+            Some(view) if view.0 == id && !now.contains(&id) => view,
+            _ => (id, now, self.catalog.revision),
+        };
         self.interaction_serial = self.interaction_serial.wrapping_add(1);
         let serial = self.interaction_serial;
         self.interaction = Some(Interaction {
