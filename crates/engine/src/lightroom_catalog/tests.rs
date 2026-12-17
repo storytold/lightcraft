@@ -1506,6 +1506,24 @@ fn legacy_brush_keeps_feather_flow_radius_density() {
     assert!(near(&stroke["feather"], 20.0), "BrushFeather is a feather, stored as hardness 1 - 0.2: {partial}");
 }
 
+/// A usable legacy brush value must not be thrown away just because the modern
+/// key is present but empty: `alias_legacy_brush` should fall back to the legacy
+/// value when the modern one is unusable. Today the legacy value is dropped
+/// whenever the modern key exists at all.
+#[test]
+fn legacy_brush_uses_legacy_when_modern_is_empty() {
+    let mut v = lightcraft_meta::XmpValue::Struct(BTreeMap::from([
+        ("crs:BrushFlow".into(), lightcraft_meta::XmpValue::Text("0.4".into())),
+        ("crs:Flow".into(), lightcraft_meta::XmpValue::Text("".into())),
+    ]));
+    alias_legacy_brush(&mut v);
+    assert_eq!(
+        v.field("crs:Flow").and_then(lightcraft_meta::XmpValue::text),
+        Some("0.4"),
+        "the empty modern crs:Flow must not discard the usable legacy crs:BrushFlow"
+    );
+}
+
 #[test]
 fn brush_center_weight_is_hardness_not_feather_on_import() {
     // #4892: CenterWeight 0 is a fully soft brush (feather 100), 1 a fully hard one (feather 0); a

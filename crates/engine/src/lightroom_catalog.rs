@@ -1026,9 +1026,18 @@ fn alias_legacy_brush(v: &mut lightcraft_meta::XmpValue) {
                 ("crs:BrushDabs", "crs:Dabs"),
             ];
             for (legacy, modern) in ALIASES {
-                if let Some(value) = map.remove(legacy)
-                    && !map.contains_key(modern)
-                {
+                // A modern field that exists but is empty is not usable, so the
+                // legacy value replaces it instead of being discarded.
+                let modern_usable = map.get(modern).is_some_and(|v| match v {
+                    XmpValue::Text(s) => !s.is_empty(),
+                    _ => true,
+                });
+                if let Some(value) = map.remove(legacy) {
+                    if modern_usable {
+                        // modern value is usable and wins; the legacy field is dropped
+                        continue;
+                    }
+                    map.remove(modern);
                     if legacy == "crs:BrushFeather" {
                         if let Some(f) = value.text().and_then(crate::crs::parse_num) {
                             map.insert(modern.into(), XmpValue::Text((1.0 - f).to_string()));
