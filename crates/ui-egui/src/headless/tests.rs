@@ -1889,6 +1889,46 @@ fn grid_groups_by_capture_date() {
     h.settle(SETTLE);
 }
 
+/// With Automatic grouping, neighbouring sparse days of a month share one header (the demo
+/// library has one or two photos on each of its days): clicking it selects exactly its photos,
+/// which sit together in the grid; asking for days gives a single day's header back.
+#[test]
+fn grid_folds_sparse_days_under_one_header() {
+    use crate::state::ViewMode;
+    let t = Duration::from_secs(10);
+    for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
+        let mut h = demo([1300.0, 800.0]);
+        h.app.ui.view = view;
+        h.settle(SETTLE);
+        let vis = h.app.session.visible_cloned();
+        let first = h.app.session.execute("library.groups", &json!({})).unwrap()[0].clone();
+        let (start, count) = (first["start"].as_u64().unwrap() as usize, first["count"].as_u64().unwrap() as usize);
+        let key = first["key"].as_str().unwrap().to_string();
+        assert!(count > 2, "{view:?}: a header over several sparse days: {first}");
+        assert!(key.len() < 10, "{view:?}: more than one day: {first}");
+        let r = h.request("ui.clickWidget", json!({"id": format!("group:{key}")}), t);
+        assert_eq!(r["ok"], true, "{view:?}: {r}");
+        let mut selected: Vec<u64> = h.app.session.selection.ids.iter().map(|id| id.0).collect();
+        let mut under: Vec<u64> = vis[start..start + count].iter().map(|id| id.0).collect();
+        selected.sort_unstable();
+        under.sort_unstable();
+        assert_eq!(selected, under, "{view:?}");
+        // its photos run on in one row, not one row per day
+        let top = |h: &Headless, id: u64| h.app.widgets.iter().find(|(w, _)| *w == format!("thumb:{id}")).map(|(_, r)| r.top());
+        let (a, b) = (top(&h, vis[start].0), top(&h, vis[start + 1].0));
+        assert!(a.is_some() && a == b, "{view:?}: the first two photos share a row: {a:?} {b:?}");
+        // days: the first header is one day
+        h.request("engine.execute", json!({"command": "library.sort", "params": {"group": "day"}}), t);
+        h.settle(SETTLE);
+        let day = h.app.session.execute("library.groups", &json!({})).unwrap()[0].clone();
+        let day_key = day["key"].as_str().unwrap().to_string();
+        assert_eq!(day_key.len(), 10, "{view:?}: {day}");
+        let r = h.request("ui.clickWidget", json!({"id": format!("group:{day_key}")}), t);
+        assert_eq!(r["ok"], true, "{view:?}: {r}");
+        assert_eq!(h.app.session.selection.ids.len() as u64, day["count"].as_u64().unwrap(), "{view:?}");
+    }
+}
+
 /// Keywords: the left-panel tree filters (children included), opens levels, the rename dialog
 /// renames library-wide, and the Keywords panel adds a suggestion.
 #[test]
@@ -2915,6 +2955,40 @@ fn click_field_in_view(h: &mut Headless, key: &str, timeout: Duration) {
     assert_eq!(r["ok"], true, "{r}");
 }
 
+#[test]
+fn info_groups_labels_with_their_own_fields_and_keeps_rating_and_named_colours_together() {
+    let mut h = demo([1300.0, 1100.0]);
+    h.view.ctx.enable_accesskit();
+    h.request("ui.set", json!({"view":"detail", "right":"info", "rightWidth": crate::state::RIGHT_WIDTH.min}), SETTLE);
+    h.settle(SETTLE);
+    let rect = |name: &str| h.app.widgets.iter().find(|(id, _)| id == name).unwrap_or_else(|| panic!("missing {name}")).1;
+    let title = rect("field:title");
+    let caption = rect("field:caption");
+    let label = h
+        .view
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Caption" && t.pos.y > title.bottom() && t.pos.y < caption.top() => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("visible Caption label");
+    assert!(label.top() - title.bottom() > caption.top() - label.bottom(), "the label belongs with the caption field");
+    assert!(caption.height() > title.height() && rect("field:extendedDescription").height() > caption.height());
+    let stars = rect("star:info:5");
+    assert!(stars.top() > rect("info:camera").bottom());
+    let tree = h.view.accesskit.as_ref().unwrap();
+    for colour in lightcraft_catalog::ColorLabel::ALL {
+        let name = format!("{colour:?}");
+        let swatch = rect(&format!("label:{}", name.to_lowercase()));
+        assert!(stars.y_range().contains(swatch.center().y) && swatch.left() >= stars.right(), "{name} {swatch:?} vs {stars:?}");
+        assert!(rect("panel:right_panel").contains_rect(swatch));
+        assert!(tree.nodes.iter().any(|(_, node)| node.label().is_some_and(|s| s.starts_with(name.as_str()))), "{name}");
+    }
+}
+
 /// Info panel: typing into a field survives frames and is saved when it loses focus; the new
 /// accessibility and place fields reach the photo.
 #[test]
@@ -3642,6 +3716,77 @@ fn shift_up_over_a_slider_value_is_five_nudges_in_one_undo_step() {
     assert_eq!(light(&h).contrast, crate::widgets::nudged(contrast_spec, before.contrast, 5.0));
     assert_eq!(light(&h).exposure, before.exposure);
     assert_eq!(h.app.session.undo.len(), undo0 + 1);
+}
+
+#[test]
+fn focusing_the_previous_slider_from_the_photo_reveals_the_last_open_control() {
+    let mut h = demo([1280.0, 620.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids":[photo]})).unwrap();
+    assert_eq!(h.request("ui.set", json!({"view":"detail","right":"edit"}), t)["ok"], true);
+    h.settle(SETTLE);
+    let response = h.app.run("develop.focusPreviousControl", json!({})).unwrap();
+    let name = format!("slider:{}", response["control"].as_str().unwrap());
+    let hit = |h: &Headless| h.app.widget_hits.iter().find(|(id, _)| id == &name).unwrap().1;
+    let before = hit(&h);
+    assert!(!before.interact_rect.is_positive(), "{name} starts below the visible panel");
+    h.settle(SETTLE);
+    let now = hit(&h);
+    assert!(now.interact_rect.is_positive(), "{name} should scroll into view");
+    let focused = craft::ui::runtime::focus::focused_rec(&h.view.ctx).expect("a real focus stop");
+    assert_eq!(focused.stop.id, now.id);
+    assert_eq!(h.app.session.active(), Some(photo));
+}
+
+#[test]
+fn focused_slider_keys_follow_real_focus_instead_of_the_hovered_value() {
+    use egui::{Key, Modifiers};
+    let press = |h: &mut Headless, key, modifiers| {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+        h.step();
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers });
+        h.step();
+    };
+    let focused = |h: &Headless, name: &str| {
+        let rec = craft::ui::runtime::focus::focused_rec(&h.view.ctx).expect("focused control");
+        assert!(!rec.stop.text);
+        assert!(h.app.widget_hits.iter().any(|(id, hit)| id == name && hit.id == rec.stop.id), "{name}");
+    };
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
+    let light = |h: &Headless| h.app.session.develop_of(photo).unwrap().light;
+    let before = light(&h);
+    let undo = h.app.session.undo.len();
+    press(&mut h, Key::Period, Modifiers::NONE);
+    focused(&h, "slider:light.contrast");
+    press(&mut h, Key::Plus, Modifiers::NONE);
+    let small = light(&h).contrast - before.contrast;
+    assert!(small > 0.0);
+    press(&mut h, Key::Minus, Modifiers::SHIFT);
+    assert!(light(&h).contrast < before.contrast);
+    assert_eq!(light(&h).exposure, before.exposure);
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(light(&h).contrast, before.contrast + small);
+    press(&mut h, Key::Comma, Modifiers::NONE);
+    focused(&h, "slider:light.exposure");
+    assert!(h.app.run("develop.nudgeFocused", json!({"delta": 0.5})).is_err());
+    let r = h.request("engine.execute", json!({"command": "develop.nudgeFocused", "params": {"delta": -2}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(light(&h).exposure < before.exposure);
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "develop.focusNextControl", Some("Shift+K")).unwrap();
+    press(&mut h, Key::Period, Modifiers::NONE);
+    focused(&h, "slider:light.exposure");
+    press(&mut h, Key::K, Modifiers::SHIFT);
+    focused(&h, "slider:light.contrast");
 }
 
 /// With no value hovered, a selected slider keeps Left/Right: it changes and the photo does not.
@@ -5324,6 +5469,66 @@ fn settings_dialog_by_keyboard_and_clicks() {
     assert_eq!(back.settings, h.app.ui.settings);
     assert_eq!(back.view, crate::state::ViewMode::Detail, "startup view applied on load");
     h.settle(SETTLE);
+}
+
+#[test]
+fn composition_grid_tracks_the_photo_without_editing_it_or_replacing_crop_guides() {
+    // Inspect the lines themselves. A guide at one third of the *visible* area would slip
+    // across the photo when panning. A second stroke may outline a guide for contrast.
+    fn thirds(h: &Headless) -> bool {
+        let r = h.app.image_rect.unwrap();
+        let close = |a: f32, b: f32| (a - b).abs() < 2.0;
+        [1.0 / 3.0, 2.0 / 3.0].into_iter().all(|f| {
+            let q = r.min + r.size() * f;
+            let mut vertical = false;
+            let mut horizontal = false;
+            for shape in &h.view.shapes {
+                if let egui::Shape::LineSegment { points: [a, b], .. } = &shape.shape {
+                    vertical |= close(a.x, q.x) && close(b.x, q.x) && close(a.y, r.top()) && close(b.y, r.bottom());
+                    horizontal |= close(a.y, q.y) && close(b.y, q.y) && close(a.x, r.left()) && close(b.x, r.right());
+                }
+            }
+            vertical && horizontal
+        })
+    }
+
+    let mut h = demo([1100.0, 740.0]);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    h.app.run("view.detail", json!({})).unwrap();
+    h.settle(SETTLE);
+    let id = h.app.session.active().unwrap();
+    let before = h.app.session.catalog.photo(id).unwrap().clone();
+    let undo = h.app.session.undo.len();
+    let cmd = "view.compositionGrid";
+    assert!(!thirds(&h));
+    let reply = h.request("engine.execute", json!({"command": cmd}), SETTLE);
+    assert_eq!(reply["result"]["on"], true, "{reply}");
+    h.step();
+    assert!(thirds(&h));
+    assert_eq!(crate::menus::menubar::checked(&h.app, cmd), Some(true));
+    assert!(h.app.run(cmd, json!({"on": "yes"})).is_err());
+    let fit = h.app.image_rect.unwrap();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 125}, "pan": [0.42, 0.6]})).unwrap();
+    h.settle(SETTLE);
+    assert_ne!(h.app.image_rect, Some(fit));
+    assert!(thirds(&h), "the guides follow the zoomed and panned photo");
+
+    h.app.ui.crop_overlay = crate::state::CropOverlay::None;
+    h.app.run("panel.crop", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(!thirds(&h), "Crop has its own guides");
+    h.app.run("panel.crop", json!({})).unwrap();
+    h.app.run("view.survey", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(thirds(&h), "Survey draws guides on the photo inside its tile");
+    h.app.run(cmd, json!({"on": false})).unwrap();
+    h.step();
+    assert!(!thirds(&h));
+    let after = h.app.session.catalog.photo(id).unwrap();
+    assert_eq!(after.develop, before.develop);
+    assert_eq!(after.history.len(), before.history.len());
+    assert_eq!(h.app.session.undo.len(), undo);
 }
 
 /// F: full-screen preview (arrows step, I cycles the info overlay, Esc exits); ⌘I cycles the

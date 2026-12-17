@@ -13,6 +13,15 @@ other tools), and let LightCraft pick up edits made elsewhere.
 | Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
 | Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
 
+During a slider drag, automatic writes and retries for that photo wait until the preview ends.
+If you cancel or return the slider to its starting value, a rating or other edit committed during
+the drag still reaches XMP with the restored settings. Edits and retries for other photos
+continue during the drag, even when one command changes several photos.
+
+When switching libraries, LightCraft retries waiting writes against the previous library.
+If any still fail, it reports them and stops retrying. Reopen that library and use
+**Save Metadata to File** when the folder is writable.
+
 What we write (standard namespaces, so other tools can read the metadata):
 
 | Field | XMP property |
@@ -113,6 +122,13 @@ With stem naming, `IMG_0001.CR3` and `IMG_0001.JPG` map to the same `IMG_0001.xm
 library share a stem, the stem sidecar belongs to one of them — a raw first, otherwise the first by file name — and
 the others write and read `<file>.xmp` (`IMG_0001.JPG.xmp`), falling back to the stem sidecar for reading when they
 have none. So saving one photo never overwrites the other's metadata (`Session::sidecar_naming`).
+
+With stem naming, Rename Photos and Move to Folder refuse a destination where the arriving photo would take
+another catalogued photo's existing stem sidecar. For example, if `b.jpg` already owns `b.xmp`, choose a different
+name for an incoming RAW instead of renaming it to `b.dng`. Undo and redo check again because a sidecar may
+have appeared since the original move. If the JPEG acquired `b.xmp` while the RAW was away, rename `b.xmp`
+to `b.jpg.xmp` in the same folder and retry Undo or Redo. If `b.jpg.xmp` already exists, preserve it and move
+`b.xmp` to a safe location outside the folder before retrying.
 
 An import ranks the files it is adding the same way, before they are catalogued: a TIFF or JPEG arriving beside a
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
