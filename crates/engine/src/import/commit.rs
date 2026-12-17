@@ -254,7 +254,7 @@ fn has_verified_content(path: &str, hash: Option<&str>, check: Option<&RestoreCh
 /// Restore follows the matching content when the old name is missing or has been reused.
 fn trashed_file_differs(photo: &Photo, hash: Option<&str>, check: Option<&RestoreCheck>) -> bool {
     let Source::File { path } = &photo.source else { return false };
-    if cfg!(target_arch = "wasm32") || hash.is_none() || photo.content_hash.as_deref() != hash {
+    if cfg!(target_arch = "wasm32") || hash.is_none() || crate::cmd::missing::stored_hash(photo) != hash {
         return false;
     }
     // A changed stamp can still name the same bytes, and the catalog may have changed since preparation.
@@ -425,13 +425,18 @@ fn restore_legacy_dng(s: &Session, photo: &Photo, check: Option<&RestoreCheck>, 
         return None;
     }
     for sibling in s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, photo)) {
-        repair_dng_facts(sibling, info, ops);
+        repair_dng_facts(sibling, info, &check.hash, ops);
     }
     Some(())
 }
 
-fn repair_dng_facts(photo: &Photo, info: &ProbeInfo, ops: &mut Vec<Op>) {
+fn repair_dng_facts(photo: &Photo, info: &ProbeInfo, raw_hash: &str, ops: &mut Vec<Op>) {
     ops.extend(crate::cmd::convert::content_facts_op(photo.id, photo, &info.format, info));
+    if photo.copy_of.is_none()
+        && let Some(output) = &info.content_hash
+    {
+        ops.push(Op::SetDngOrigin { id: photo.id, origin: Some(Box::new((raw_hash.to_owned(), output.clone()))) });
+    }
     let camera = if info.meta.camera.is_empty() { &photo.meta.camera } else { &info.meta.camera };
     ops.extend(crate::cmd::convert::reload_wb_op(photo, info, camera, true));
     let lens = crate::cmd::convert::converted_lens(photo, info);
@@ -464,6 +469,11 @@ fn restore_duplicate(
             && !has_verified_content(path, Some(expected), check)
         {
             return Err("the file at this deleted photo's path has changed");
+        }
+    } else if hash.is_some() && hash == photo.imported_raw_hash() {
+        let Source::File { path: stored } = &photo.source else { return Err("the converted photo has no DNG file") };
+        if !has_verified_content(stored, photo.content_hash.as_deref(), check) {
+            return Err("the original DNG is missing or changed; the photo stays deleted");
         }
     } else if reason == "content" {
         let differs = || trashed_file_differs(photo, hash, check);
@@ -596,8 +606,10 @@ fn restore_regenerated(
     if !same_import_file(old, &ready.stored) && !std::fs::metadata(old).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return None;
     }
-    ops.push(crate::cmd::missing::relink_op(id, &ready.stored));
-    repair_dng_facts(photo, &ready.info, ops);
+    for sibling in s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, photo)) {
+        ops.push(crate::cmd::missing::relink_op(sibling.id, &ready.stored));
+        repair_dng_facts(sibling, &ready.info, input, ops);
+    }
     ops.push(Op::SetDeleted { id, deleted: false });
     Some(id)
 }
@@ -663,6 +675,11 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     report.restored.push(id.0);
                     new_hash.extend(r.info.content_hash.into_iter().chain(r.input_hash).map(|h| (h, id)));
                     note_backup(&mut report, &path, &stored, backup);
+                    continue;
+                }
+                if r.input_hash.as_ref().or(r.info.content_hash.as_ref()).is_some_and(|hash| prepared.regenerate.contains_key(hash)) {
+                    note_backup(&mut report, &path, &stored, backup);
+                    report.failed.push((path, format!("the missing DNG could not be restored; the copy at {stored} was kept")));
                     continue;
                 }
                 let item = ready_duplicate(s, opts, &mut new_hash, &restored, &prepared.restore_checks, &mut cleanup, *r);
