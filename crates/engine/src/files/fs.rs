@@ -13,12 +13,9 @@ pub(super) fn read_prefix(file: &mut std::fs::File, path: &str, total: u64) -> R
 
 /// The file's first `len` bytes, read from the start.
 pub(super) fn read_prefix_at(file: &mut std::fs::File, path: &str, len: u64) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let len = usize::try_from(len).map_err(|_| format!("{path}: file too large"))?;
-    let mut prefix = vec![0u8; len];
+    use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0)).map_err(|e| format!("{path}: {e}"))?;
-    file.read_exact(&mut prefix).map_err(|e| format!("{path}: {e}"))?;
-    Ok(prefix)
+    crate::read_file::read_exactly(file, len).map_err(|e| format!("{path}: {e}"))
 }
 
 /// The end of a Fuji RAF's preview block, from the two big-endian u32s every RAF header carries at
@@ -117,11 +114,12 @@ fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<
 }
 
 /// The modification time in `meta` as ISO 8601 (see [`ProbeInfo::file_modified`]); `None` when the
-/// filesystem doesn't say or the time is before 1970.
+/// filesystem doesn't say or the time is before 1970. In the host's time zone, like every date the
+/// catalog stores: this is the capture date of a file that carries none of its own.
 fn modified_iso(meta: &std::fs::Metadata) -> Option<String> {
     let t = meta.modified().ok()?;
     let secs = i64::try_from(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()?;
-    Some(crate::import::civil(secs))
+    Some(crate::import::local_civil(secs))
 }
 
 impl crate::Session {
