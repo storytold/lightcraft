@@ -100,6 +100,8 @@ pub struct ScopeMeasurement {
     /// The frame and the measured area together key the density texture.
     pub key: u64,
     pub area: Option<lightcraft_engine::scope::ScopeArea>,
+    /// The measured frame's pixel boundaries, for positioning the hover marker.
+    pub(crate) sampled_area: Option<lightcraft_engine::scope::ScopeArea>,
     /// The scope it was measured for.
     pub scope: crate::state::Scope,
     /// The colour space of the frame it was measured in: it is only ever drawn against that space's graticule.
@@ -119,8 +121,9 @@ impl ScopeMeasurement {
     ) -> Self {
         use lightcraft_raster::scope::{Vectorscope, Waveform};
         // Crop once on the measurement worker. Pixel Values still reads the whole frame.
-        let cropped = area.map(|a| a.crop(image));
-        let image = cropped.as_ref().unwrap_or(image);
+        let cropped = area.map(|a| a.crop_with_bounds(image));
+        let sampled_area = cropped.as_ref().map(|(_, bounds)| *bounds);
+        let image = cropped.as_ref().map_or(image, |(part, _)| part);
         let measured_in = space.scope_space();
         let (mut vectorscopes, mut waveform) = (Vec::new(), None);
         match scope {
@@ -141,7 +144,7 @@ impl ScopeMeasurement {
             }
             crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
         }
-        Self { photo, key, area, scope, space, vectorscopes, waveform }
+        Self { photo, key, area, sampled_area, scope, space, vectorscopes, waveform }
     }
 
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.

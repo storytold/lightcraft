@@ -246,7 +246,8 @@ fn scope_region_param(app: &LightcraftApp, command: &str, p: &Value) -> Result<O
         return Ok(None);
     }
     let photo = app.session.active();
-    let mut region = app.ui.scope_region.for_photo(photo);
+    let mut region = app.ui.scope_region.for_session(&app.session);
+    region.library = app.session.library_generation();
     region.photo = photo;
     if let Some(value) = p.get("area") {
         region.area = lightcraft_engine::scope::ScopeArea::parse(value).map_err(|why| format!("{command}: {why}"))?;
@@ -396,7 +397,7 @@ fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde
         o.insert("show".into(), json!(app.ui.scopes.is_on(scope)));
         o.insert("front".into(), json!(app.ui.scopes.front() == Some(scope)));
         o.insert("space".into(), json!(app.ui.scope_space.id()));
-        let region = app.ui.scope_region.for_photo(app.session.active());
+        let region = app.ui.scope_region.for_session(&app.session);
         o.insert("area".into(), json!(region.area));
         o.insert("selectArea".into(), json!(region.selecting));
     }

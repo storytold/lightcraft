@@ -351,7 +351,10 @@ rectangle returns `null`.
 
 The same `area` on `view.vectorscope` or `view.waveform` sets the shared rectangle on the active
 photo. Omit it to keep the current measurement or use `area: null` for the whole photo.
-Changing photos clears the selection. In the Edit panel choose **Select Area…** (`selectArea: true`)
+Changing photos or libraries clears the selection, even between commands queued in the same frame.
+Changes that reshape the image, such as a crop or disabling a perspective correction, also clear it.
+While a new measurement is pending, the marker follows the area and pixel columns of the displayed plot.
+In the Edit panel choose **Select Area…** (`selectArea: true`)
 to drag on a single photo or enter the four edges as percentages. **Done** closes the controls
 and keeps the measurement live during edits. **Whole Photo** clears it. Pixel Values continues
 to read anywhere on the photo.

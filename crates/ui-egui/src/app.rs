@@ -346,6 +346,8 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        // A script can move to another photo and back before a single frame is drawn.
+        self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left

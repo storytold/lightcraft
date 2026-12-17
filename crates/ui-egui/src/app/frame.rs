@@ -89,11 +89,7 @@ impl LightcraftApp {
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }
-        self.ui.scope_region = self.ui.scope_region.for_photo(self.session.active());
-        // a rotate, flip, crop or straighten changes what the area's fractions cover: drop it
-        if let Some(settings) = self.session.active().and_then(|id| self.session.develop_of(id)) {
-            self.ui.scope_region = self.ui.scope_region.in_frame(crate::state::ScopeRegion::frame_key(&settings));
-        }
+        self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         if self.ui.right != crate::state::RightPanel::Edit || self.ui.fullscreen || self.ui.scopes.is_empty() {
             self.ui.scope_region.selecting = false;
         }
@@ -360,8 +356,9 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
-            self.ui.scope_region = Default::default();
-            self.renderer.scope_region = Default::default();
+            // The control queue may have already set an area on the new library.
+            self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+            self.renderer.scope_region = self.ui.scope_region;
             self.ui.second_follow = crate::state::SecondFollow::Normal;
         }
         self.shown_library = Some(generation);

@@ -32,6 +32,52 @@ fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
 }
 
 #[test]
+fn a_scope_area_does_not_follow_the_same_id_back_between_frames() {
+    let files = crate::tests_fixtures::SyntheticLibrary::with_photos("scope-between-frames", 2);
+    let mut h = Headless::new(files.app(), [1200.0, 960.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    let show = json!({"show":true,"area":[0.0,0.0,0.25,0.5]});
+    h.app.run("view.waveform", show).unwrap();
+    for id in [ids[1], ids[0]] {
+        h.app.run("library.select", json!({"ids":[id]})).unwrap();
+    }
+    assert!(h.app.ui.scope_region.area.is_none());
+}
+
+#[test]
+fn opening_a_library_keeps_only_the_area_set_for_its_own_photo() {
+    let files = crate::tests_fixtures::SyntheticLibrary::new("scope-library");
+    let mut h = Headless::new(files.app(), [1200.0, 960.0], 1.0);
+    let id = h.app.session.active().unwrap();
+    let photo = h.app.session.catalog.photo(id).unwrap().as_ref().clone();
+    h.step();
+    let show = json!({"show":true,"area":[0.0,0.0,0.25,0.5]});
+    h.app.run("view.waveform", show.clone()).unwrap();
+    let dir = files.paths()[0].parent().unwrap();
+    h.app.run("app.openLibrary", json!({"path":dir.join("second")})).unwrap();
+    h.app.session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    h.app.run("library.select", json!({"ids":[id]})).unwrap();
+    assert!(h.app.ui.scope_region.area.is_none());
+    h.app.run("view.waveform", show).unwrap();
+    let given = h.app.ui.scope_region.area.unwrap();
+    h.step();
+    assert_eq!(h.app.ui.scope_region.area, Some(given), "an area set in the new library survives its first frame");
+}
+
+#[test]
+fn the_geometry_switch_changes_the_frame_of_the_scope_area() {
+    let files = crate::tests_fixtures::SyntheticLibrary::new("scope-geometry");
+    let mut h = Headless::new(files.app(), [1200.0, 960.0], 1.0);
+    h.app.run("develop.set", json!({"control":"geometry.vertical","value":35})).unwrap();
+    h.app.run("view.vectorscope", json!({"show":true,"area":[0.0,0.0,0.25,0.5]})).unwrap();
+    h.step();
+    assert!(h.app.ui.scope_region.area.is_some());
+    h.app.run("develop.sectionEnabled", json!({"section":"geometry","enabled":false})).unwrap();
+    h.step();
+    assert!(h.app.ui.scope_region.area.is_none());
+}
+
+#[test]
 fn selected_area_drag_remeasures_the_same_frame_for_both_scopes_and_resets() {
     let mut h = edit_panel();
     let ask = |h: &mut Headless, method, params| {

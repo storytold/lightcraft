@@ -131,6 +131,8 @@ pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
 /// The scopes share a rectangle on one photo. Never carry it to another photo or save it in preferences.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScopeRegion {
+    /// Two libraries can assign the same photo id.
+    pub library: u64,
     pub photo: Option<lightcraft_catalog::PhotoId>,
     pub area: Option<lightcraft_engine::scope::ScopeArea>,
     pub selecting: bool,
@@ -139,6 +141,20 @@ pub struct ScopeRegion {
 }
 
 impl ScopeRegion {
+    /// Validate the selection between commands as well as between frames. Ordinary
+    /// adjustments keep the same bounds, but a change of crop or perspective does not.
+    pub(crate) fn for_session(self, session: &lightcraft_engine::Session) -> Self {
+        if self.library != session.library_generation() || self.photo != session.active() {
+            return Self::default();
+        }
+        if self.area.is_some()
+            && let Some(settings) = self.photo.and_then(|id| session.develop_of(id))
+        {
+            return self.in_frame(Self::frame_key(&settings));
+        }
+        self
+    }
+
     pub fn for_photo(self, photo: Option<lightcraft_catalog::PhotoId>) -> Self {
         if self.photo == photo { self } else { Self::default() }
     }
@@ -146,7 +162,10 @@ impl ScopeRegion {
     /// A key of what shapes the frame of the photo with these settings (never 0).
     pub fn frame_key(settings: &lightcraft_develop::DevelopSettings) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
-        let shape = serde_json::to_string(&(&settings.geometry, &settings.crop, &settings.orientation)).unwrap_or_default();
+        // Disabled geometry renders as the identity regardless of its stored sliders.
+        let neutral = Default::default();
+        let geometry = if settings.section_enabled("geometry") { &settings.geometry } else { &neutral };
+        let shape = serde_json::to_string(&(geometry, &settings.crop, &settings.orientation)).unwrap_or_default();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         shape.hash(&mut hasher);
         hasher.finish() | 1

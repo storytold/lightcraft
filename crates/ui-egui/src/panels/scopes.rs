@@ -259,9 +259,15 @@ pub(crate) fn measured_now(app: &LightcraftApp, id: PhotoId) -> bool {
 }
 
 /// A point on the plot, unlike the independent Pixel Values readout, is relative to the selection.
-fn marker(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId) -> Option<([u8; 3], [f32; 2])> {
+fn marker(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId, state: &State<'_>) -> Option<([u8; 3], [f32; 2])> {
+    // While an area changes the plot can still be showing the previous measurement.
+    let State::Measured(measured) = state else { return None };
     let point = hovered_point(app, ctx)?;
-    let local = match app.ui.scope_region.for_photo(Some(id)).area {
+    if let Some(area) = measured.area {
+        // A partially covered edge pixel counts, but the marker stays inside the selection.
+        area.relative(point)?;
+    }
+    let local = match measured.sampled_area {
         Some(area) => area.relative(point)?,
         None => point,
     };
@@ -413,6 +419,41 @@ fn frame_point(pos: Pos2, img: Rect, canvas: Rect, pane: Rect, mode: BeforeAfter
 mod tests {
     use super::*;
     use egui::pos2;
+
+    #[test]
+    fn a_waveform_marker_stays_on_the_drawn_plot_until_the_new_area_is_measured() {
+        use crate::headless::Headless;
+        use std::time::Duration;
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("marker-bounds", 1, [512, 384]);
+        let mut h = Headless::new(library.app(), [1400.0, 1000.0], 1.0);
+        let id = h.app.session.visible_cloned()[0];
+        let wait = Duration::from_secs(60);
+        let opened = h.request("ui.set", serde_json::json!({"view":"detail","right":"edit"}), wait);
+        assert_eq!(opened["ok"], true, "{opened}");
+        h.app.run("view.waveform", serde_json::json!({"show":true})).unwrap();
+        assert!(h.step_until(wait, |h| measured_now(&h.app, id)));
+        assert!(h.settle(wait));
+        let width = h.app.renderer.scope_frame.as_ref().unwrap().image.width as f32;
+        let column = (width / 2.0).floor();
+        let point = (column + 2.0) / width;
+        let rect = h.app.image_rect.unwrap();
+        h.events.push(egui::Event::PointerMoved(pos2(rect.left() + rect.width() * point, rect.center().y)));
+        h.step();
+        let x = |h: &Headless| marker(&h.app, &h.view.ctx, id, &state(&h.app, id)).unwrap().1[0];
+        let full = x(&h);
+        assert!((full - point).abs() < 0.001);
+        // The narrow request covers six columns, starting at the left edge of column.
+        let area = [(column + 0.2) / width, 0.0, (column + 5.2) / width, 1.0];
+        h.app.run("view.waveform", serde_json::json!({"show":true,"area":area})).unwrap();
+        assert_eq!(x(&h), full, "a new request cannot move the marker on an old plot");
+        assert!(h.settle(wait));
+        assert!((x(&h) - 2.0 / 6.0).abs() < 0.001, "the marker is relative to the sampled columns");
+        let outside = (column + 0.1) / width;
+        h.events.push(egui::Event::PointerMoved(pos2(rect.left() + rect.width() * outside, rect.center().y)));
+        h.step();
+        assert!(hovered_point(&h.app, &h.view.ctx).is_some());
+        assert!(marker(&h.app, &h.view.ctx, id, &state(&h.app, id)).is_none(), "the edge pixel extends beyond the selected area");
+    }
 
     /// The point under the pointer is its place on the photo, also zoomed in past the canvas; off
     /// the photo, or over the Before side of a Before/After view, there is none.
