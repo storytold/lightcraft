@@ -18,6 +18,31 @@ use controls::{Fill, Hit, measuring};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
 
+impl LightcraftApp {
+    pub(crate) fn mask_preview_photo(&self) -> Option<&lightcraft_catalog::Photo> {
+        if self.ui.view != crate::state::ViewMode::Detail || self.ui.right != crate::state::RightPanel::Masking || self.ui.fullscreen {
+            return None;
+        }
+        self.session.catalog.photo(self.session.active()?).filter(|photo| !photo.develop.masks.is_empty()).map(AsRef::as_ref)
+    }
+
+    /// A new edit replaces the settings Arc. Stop previewing at once so the user sees the edit,
+    /// even if the mask list and the photo id stayed the same.
+    pub(crate) fn mask_effects_hidden(&self) -> bool {
+        self.ui
+            .masks_hidden
+            .as_ref()
+            .is_some_and(|(id, settings)| self.mask_preview_photo().is_some_and(|p| p.id == *id && std::sync::Arc::ptr_eq(&p.develop, settings)))
+    }
+
+    /// Two commands can leave the panel or photo and come back before the next frame.
+    pub(crate) fn end_stale_mask_preview(&mut self) {
+        if self.ui.masks_hidden.is_some() && !self.mask_effects_hidden() {
+            self.ui.masks_hidden = None;
+        }
+    }
+}
+
 const fn spec(id: &'static str, label: &'static str, min: f64, max: f64, step: f64, decimals: u8, track: Track) -> ControlSpec {
     ControlSpec { id, label, section: Section::Light, min, max, default: 0.0, step, decimals, track }
 }
@@ -225,6 +250,14 @@ pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
     egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 8 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Masks")).font(t.semibold(13.0)).color(t.text_label)).selectable(false));
+            let shown = !app.mask_effects_hidden();
+            let icon = if shown { Icon::Eye } else { Icon::EyeOff };
+            let enabled = app.mask_preview_photo().is_some();
+            if icon_button(ui, "maskEffects", icon, vec2(24.0, 24.0), shown, enabled, "Show mask adjustments").clicked()
+                && let Err(e) = app.run("view.maskEffects", json!({}))
+            {
+                app.toast(ui.ctx(), e);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // lit while the overlay is on to stay; a click does what O does
                 let on = app.ui.mask_overlay;
