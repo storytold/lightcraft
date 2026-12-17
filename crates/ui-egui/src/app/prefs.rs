@@ -111,10 +111,36 @@ impl LightcraftApp {
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
         }
-        if let Some(on) = self.ui.window_fullscreen.take() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
-            self.window_is_fullscreen = on;
+        self.flush_window_fullscreen(ctx);
+    }
+
+    /// Deliver a queued native window full-screen change to the host viewport immediately.
+    ///
+    /// On Windows (`winit#4756`), `winit` keeps `WS_MAXIMIZE` when entering borderless full screen
+    /// from a maximized window, causing a black taskbar strip and mis-restored placement on exit;
+    /// restore from maximized first and re-maximize after leaving full screen.
+    pub(super) fn flush_window_fullscreen(&mut self, ctx: &egui::Context) -> bool {
+        let Some(on) = self.ui.window_fullscreen.take() else {
+            return false;
+        };
+        let keep_apart = ctx.os() == egui::os::OperatingSystem::Windows;
+        if on {
+            if !self.window_is_fullscreen {
+                let maximized = ctx.input(|i| i.viewport().maximized == Some(true));
+                self.window_maximized_before_fullscreen = keep_apart && maximized;
+                if self.window_maximized_before_fullscreen {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                }
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            if keep_apart && std::mem::take(&mut self.window_maximized_before_fullscreen) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
         }
+        self.window_is_fullscreen = on;
+        true
     }
 
     /// While no display profile is chosen, show previews through the profile of the screen the

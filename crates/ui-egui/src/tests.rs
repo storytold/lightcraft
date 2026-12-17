@@ -52,6 +52,7 @@ mod find_similar;
 mod focus_point;
 mod folder_drop;
 mod fullscreen_cursor;
+mod fullscreen_window;
 mod gpu_warm_up;
 mod grading;
 mod grid;

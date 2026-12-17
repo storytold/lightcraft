@@ -448,6 +448,12 @@ pub struct LightcraftApp {
     pub hover_preview: Option<HoverPreview>,
     /// The window is in full screen (as last reported by the host, or as last requested).
     pub window_is_fullscreen: bool,
+    /// Full Screen Preview (`F`) took a windowed window into native full screen, so leaving
+    /// preview restores the windowed state unless `view.enterFullScreen` took over meanwhile.
+    pub(crate) fullscreen_preview_entered_window: bool,
+    /// Windows only (`winit#4756`): the window was maximized when entering native full screen,
+    /// so leaving full screen restores the maximized state.
+    pub(crate) window_maximized_before_fullscreen: bool,
     /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
     gpu_applied: Option<bool>,
     /// Say once, when the GPU device has been tried, that no graphics processor was found
