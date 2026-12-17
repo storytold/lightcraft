@@ -153,6 +153,8 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             json!({
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Files and/or folders"},
                 "album": {"type": "integer", "description": "Also add to this album id"},
+                "keywords": {"type": "array", "items": {"type": "string"}, "description": "Keywords to add to each new photo"},
+                "keywordsFromFolders": {"type": "boolean", "description": "Also add each new photo's source folder name as a keyword, even when copying or moving (default false)"},
                 "mode": {"type": "string", "enum": ["add", "copy", "move"], "description": "add (default) = reference the files in place; copy = copy them into `destination` (default: the library's Originals/); move = as copy, then each original and its XMP sidecars are removed from the source once the copy is verified and catalogued (duplicates and failures keep their sources; `kept` lists sources left in place and why; undo leaves the moved files at the destination)"},
                 "destination": {"type": "string", "description": "Copy or move: destination folder"},
                 "backup": {"type": "string", "description": "Copy or move: also copy each file into this folder, under the same folders and name as in the destination, verified like the main copy (off when absent). `backups` lists the copies made; `backupFailed` lists photos imported without one and why (a move keeps their originals). Must be outside the destination"},
@@ -632,6 +634,9 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
 }
 
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+    if command == "library.import" && params["keywordsFromFolders"] == true {
+        return b.import_requiring("keywordsFromFolders", params);
+    }
     b.call("engine.execute", json!({"command": command, "params": params}))
 }
 
@@ -923,7 +928,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                 return ToolResult::error(format!("no photos found in {paths:?}"));
             }
             let mut p = json!({"paths": files});
-            for k in ["album", "mode", "destination", "backup", "organize", "rename", "onDeleted"] {
+            for k in ["album", "mode", "destination", "backup", "organize", "rename", "onDeleted", "keywords", "keywordsFromFolders"] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     p[k] = v.clone();
                 }

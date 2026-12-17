@@ -557,6 +557,35 @@ fn recursive_import_with_duplicates() {
 }
 
 #[test]
+fn folder_keywords_follow_the_source_of_each_copy_and_keep_typed_spelling() {
+    let root = temp_dir("folder-keywords");
+    let src = root.join("Card");
+    let dest = root.join("Archive");
+    write_png(&src.join("Trip/Øresund/a.png"), 1);
+    write_png(&src.join("Trip/Coast/b.png"), 2);
+    let mut s = Session::new().with_fs();
+    let report = s
+        .execute(
+            "library.import",
+            &json!({"paths": [src], "mode": "copy", "destination": dest, "organize": "flat",
+                    "keywords": ["travel", "øresund", "ØRESUND"], "keywordsFromFolders": true}),
+        )
+        .unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    let tags = |file: &str| s.catalog.photos().find(|p| p.file_name == file).unwrap().meta.keywords.clone();
+    assert_eq!(tags("a.png"), ["travel", "øresund"], "a case variant of a typed keyword adds nothing");
+    assert_eq!(tags("b.png"), ["travel", "øresund", "Coast"], "only the immediate source folder belongs here");
+
+    // A later import into the same library has to opt in again.
+    let next = src.join("Trip/Coast/c.png");
+    write_png(&next, 3);
+    let report = s.execute("library.import", &json!({"paths": [next]})).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert!(s.catalog.photos().find(|p| p.file_name == "c.png").unwrap().meta.keywords.is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn copy_into_library_and_persist() {
     let src = temp_dir("copysrc");
     let lib = temp_dir("copylib");

@@ -568,7 +568,13 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
         });
     }
     field(ui, "Keywords", |ui| {
-        controls::text(ui, "field:importKeywords", "Keywords", &mut d.keywords, "comma, separated", f32::INFINITY);
+        ui.horizontal_wrapped(|ui| {
+            let label = "Add source folder name as a keyword";
+            let check = crate::widgets::text_button_size(ui, label) + ui.spacing().icon_width + ui.spacing().item_spacing.x;
+            let width = (ui.available_width() - check).max(ui.spacing().text_edit_width);
+            controls::text(ui, "field:importKeywords", "Keywords", &mut d.keywords, "comma, separated", width);
+            controls::check(ui, "check:importKeywordsFromFolders", label, &mut d.keywords_from_folders);
+        });
     });
     recipe_section(app, ui, d);
 }

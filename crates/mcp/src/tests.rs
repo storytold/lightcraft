@@ -363,6 +363,17 @@ fn a_one_shot_process_never_ends_during_a_photos_import() {
     }
 }
 
+#[test]
+fn folder_keywords_require_receiver_support_before_an_import_can_move_files() {
+    let mut b = Recorder(vec![]);
+    let mut args = json!({"paths":["card/one.png"],"mode":"move","keywordsFromFolders":true});
+    assert!(call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(!b.0.iter().any(|(m, _)| m == "engine.execute"), "a move that cannot tag the source must not start");
+    args["keywordsFromFolders"] = json!(false);
+    assert!(!call_tool(&mut b, "cmd_library_import", &args).is_error);
+    assert!(b.0.iter().any(|(m, _)| m == "engine.execute"));
+}
+
 /// The `import` helper moves: renamed into the folder template, the source removed.
 #[test]
 fn import_tool_moves_with_a_folder_template() {
@@ -377,11 +388,12 @@ fn import_tool_moves_with_a_folder_template() {
     let mut b = Headless::demo();
     b.session.clock = Box::new(|| "2026-01-14T05:58:48".to_string());
     let args = json!({"paths": [src.to_string_lossy()], "mode": "move", "destination": dest.to_string_lossy(),
-        "organize": "{date:%Y}/{date:%Y%m%d}", "rename": "{date:%Y%m%d}_{seq:3}"});
+        "organize": "{date:%Y}/{date:%Y%m%d}", "rename": "{date:%Y%m%d}_{seq:3}", "keywordsFromFolders": true});
     let r = call_tool(&mut b, "import", &args);
     assert!(!r.is_error, "{r:?}");
     assert!(dest.join("2026").join("20260114").join("20260114_001.png").is_file());
     assert!(!src.join("sample.png").exists(), "moved");
+    assert!(b.session.catalog.photos().any(|p| p.file_name == "20260114_001.png" && p.meta.keywords.iter().any(|k| k == "card")));
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -604,6 +616,9 @@ struct Recorder(Vec<(String, Value)>);
 impl Backend for Recorder {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.0.push((method.to_string(), params));
+        if method == "engine.commands" {
+            return Ok(json!([{"id":"library.import","params":"{paths, mode?, keywords?, organize?, rename?}"}]));
+        }
         Ok(Value::Null)
     }
     fn has_ui(&self) -> bool {
