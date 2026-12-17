@@ -85,6 +85,9 @@ pub struct ImportDialog {
     pub organize: String,
     /// Copy, `custom`: the folder template, e.g. `{date:%Y}/{date:%Y%m%d}`.
     pub folder_template: String,
+    /// The event for this review only, never part of a saved template.
+    #[serde(skip)]
+    pub event: String,
     /// Copy: file-name template for the copies ("" = keep the names).
     pub rename: String,
     /// Metadata preset name ("" = none).
@@ -278,6 +281,12 @@ impl ImportDialog {
             .map(|(_, (c, _))| c.path.clone())
             .collect()
     }
+    fn needs_event(&self) -> bool {
+        self.copy
+            && (lightcraft_engine::import::uses_event(&self.rename)
+                || self.organize == "custom" && lightcraft_engine::import::folder_substitutes_event(&self.folder_template, ""))
+    }
+
     /// The `organize` param of `library.import` (`None` = the default, by day); an unusable
     /// custom folder template is an error.
     pub fn organize_param(&self) -> Result<Option<String>, String> {

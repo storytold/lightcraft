@@ -59,6 +59,8 @@ pub struct ImportOptions {
     pub destination: Option<String>,
     /// Copy: the folders inside the destination.
     pub organize: Organize,
+    /// Text supplied for this import's `{event}` tag in the folder and file-name templates.
+    pub event: String,
     /// Copy: a file-name template for the copies ([`crate::rename::expand`] tokens: `{name}`,
     /// `{seq:N}`, `{date:%Y%m%d}`, `{camera}`…), numbered from `rename_start`.
     pub rename: Option<String>,
@@ -119,6 +121,11 @@ impl Organize {
 
     /// The folders (inside the destination) a copy of `p` goes to.
     pub fn folders(&self, p: &Photo) -> Vec<String> {
+        self.folders_with_event(p, "")
+    }
+
+    /// The folders for this import, with its event name available to a custom template.
+    pub fn folders_with_event(&self, p: &Photo, event: &str) -> Vec<String> {
         let date = p.date();
         let day = date.get(..10).filter(|d| d.len() == 10).unwrap_or("undated");
         let year = day.get(..4).unwrap_or("undated");
@@ -126,7 +133,7 @@ impl Organize {
             Organize::ByDay => vec![year.into(), day.into()],
             Organize::ByMonth => vec![year.into(), day.get(..7).unwrap_or("undated").into()],
             Organize::Flat => Vec::new(),
-            Organize::Template(t) => crate::rename::expand_folder(t, p, 1),
+            Organize::Template(t) => super::naming::folders(t, p, event),
         }
     }
 }
