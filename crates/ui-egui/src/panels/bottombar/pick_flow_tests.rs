@@ -436,7 +436,7 @@ impl Review {
         next["undo"].as_array_mut().unwrap().push(json!({"label":"Set Flag","op":inverse,"folder":"None"}));
         next["redo"] = json!([]);
         next["commits"] = json!(self.app.session.commits() + 1);
-        let payload = if self.compare { json!({"flag":"pick","ids":[102]}) } else { json!({"flag":"pick"}) };
+        let payload = if self.compare { json!({"flag":"pick","ids":[102],"keepActive":true}) } else { json!({"flag":"pick"}) };
         next["journal"].as_array_mut().unwrap().push(json!(["photo.flag", payload]));
         self.pending = Some(next);
         self.inverse = Some(inverse);
