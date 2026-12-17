@@ -86,7 +86,7 @@ pub struct Prepared {
     pub(super) restore_checks: HashMap<PhotoId, RestoreCheck>,
     pub(super) replacements: HashMap<String, RestoreCheck>,
     pub(super) held_paths: Option<Box<RestorePaths>>,
-    /// Missing legacy DNGs whose input raw is being converted again in this batch.
+    /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
 }
 
@@ -156,6 +156,21 @@ struct RestoreSource {
     path: String,
     hash: String,
     format: String,
+}
+
+impl RestoreSource {
+    fn regenerate_dng(&self, input: &str, hash: &str, cancel: &std::sync::atomic::AtomicBool) -> Option<bool> {
+        // A modern record knows both hashes. Match its verified conversion by output.
+        if self.hash != hash {
+            return Some(true);
+        }
+        // A legacy record stores just the raw hash. If the original is present, compare
+        // its sensor data with a fresh conversion before repairing it in place.
+        let (original, input) = (self.path.clone(), input.to_owned());
+        cancellable_restore(cancel, move || {
+            std::fs::metadata(original).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && !is_dng_file(&input)
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1058,8 +1073,8 @@ impl ImportJob {
                 Some(id) => Some((h.clone(), Some(id))),
                 None => self.by_hash.get(h).map(|existing| (h.clone(), *existing)),
             });
-            // A legacy conversion identified by its raw needs a new, verified DNG when
-            // the old one is missing. Never relink DNG facts directly to the raw.
+            // Only a transfer can regenerate a missing DNG. A Local promotion or in-place Add
+            // keeps the duplicate match so Restore must verify the old DNG or report a failure.
             if let Some((hash, Some(id))) = &duplicate_of
                 && let Some(old) = self.restore_sources.get(id)
                 && opts.convert_dng
@@ -1067,32 +1082,16 @@ impl ImportJob {
                 && info.kind == MediaKind::Raw
                 && !info.format.eq_ignore_ascii_case("DNG")
                 && old.format.eq_ignore_ascii_case("DNG")
+                && !changed.contains_key(&path)
+                && self.can_transfer(&path)
             {
-                // A modern record knows both hashes. Prefer the verified DNG when this import
-                // can convert it, or let Restore verify the old output in place.
-                if hash != &old.hash {
-                    if !changed.contains_key(&path) && self.can_transfer(&path) {
-                        duplicate_of = None;
-                    }
-                } else {
-                    let (old_path, input) = (old.path.clone(), path.clone());
-                    let Some(regenerate) = cancellable_restore(cancel, move || {
-                        std::fs::metadata(old_path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && !is_dng_file(&input)
-                    }) else {
-                        out.cut_short = true;
-                        break;
-                    };
-                    if regenerate {
-                        // A Local promotion or an in-place Add would bypass conversion and create an unrelated raw.
-                        if changed.contains_key(&path) || !self.can_transfer(&path) {
-                            self.done.fetch_add(1, Relaxed);
-                            plan.slots
-                                .push(Slot::Item(PreparedItem::Failed(path, "cannot regenerate the missing DNG from an in-place import".into())));
-                            continue;
-                        }
-                        out.regenerate.insert(hash.clone(), *id);
-                        duplicate_of = None;
-                    }
+                let Some(regenerate) = old.regenerate_dng(&path, hash, cancel) else {
+                    out.cut_short = true;
+                    break;
+                };
+                if regenerate {
+                    out.regenerate.insert(hash.clone(), *id);
+                    duplicate_of = None;
                 }
             }
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
@@ -1250,7 +1249,10 @@ impl ImportJob {
                     existing.or_else(|| self.by_hash.get(hash.as_ref()?).copied().flatten()),
                     format.as_ref().map(|format| (path.clone(), format.clone())),
                 ),
-                PreparedItem::Ready(r) => (r.info.content_hash.as_ref().and_then(|hash| self.by_hash.get(hash).copied().flatten()), None),
+                PreparedItem::Ready(r) => {
+                    let origin = r.input_hash.as_ref().and_then(|hash| out.regenerate.get(hash).copied());
+                    (origin.or_else(|| r.info.content_hash.as_ref().and_then(|hash| self.by_hash.get(hash).copied().flatten())), None)
+                }
                 _ => (None, None),
             };
             let Some(id) = id else { return true };

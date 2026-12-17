@@ -315,7 +315,7 @@ impl RedundantCopy {
             if photo.library_file().is_some_and(|path| same_import_file(path, &self.path)) {
                 return;
             }
-            if trashed_file_differs(photo, self.hash.as_deref(), checks.get(&id)) {
+            if trashed_file_differs(photo, crate::cmd::missing::stored_hash(photo), checks.get(&id)) {
                 report.failed.push((self.path, "the restored source changed; the redundant output was kept".into()));
                 return;
             }
@@ -612,6 +612,18 @@ fn restore_regenerated(
     Some(id)
 }
 
+/// Convert to DNG can embed edits that Copy as DNG omits. If the outputs differ,
+/// the verified raw alias may still restore the original DNG, never replace it.
+fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut Vec<RedundantCopy>) -> PreparedItem {
+    let Some(raw) =
+        ready.input_hash.filter(|hash| s.catalog.photo(id).is_some_and(|photo| photo.deleted && photo.imported_raw_hash() == Some(hash.as_str())))
+    else {
+        return PreparedItem::Failed(ready.path, format!("the DNG could not be restored; the copy at {} was kept", ready.stored));
+    };
+    cleanup.push(RedundantCopy { path: ready.stored, output: ready.copy, hash: ready.info.content_hash, restoring: Some(id) });
+    PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
+}
+
 fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
     for photo in s.catalog.photos().filter(|p| !p.local) {
@@ -678,12 +690,14 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     note_backup(&mut report, &path, &stored, backup);
                     continue;
                 }
-                if r.input_hash.as_ref().or(r.info.content_hash.as_ref()).is_some_and(|hash| prepared.regenerate.contains_key(hash)) {
-                    note_backup(&mut report, &path, &stored, backup);
-                    report.failed.push((path, format!("the missing DNG could not be restored; the copy at {stored} was kept")));
-                    continue;
-                }
-                let item = ready_duplicate(s, opts, &mut new_hash, &restored, &prepared.restore_checks, &mut cleanup, *r);
+                let origin = r.input_hash.as_ref().or(r.info.content_hash.as_ref()).and_then(|h| prepared.regenerate.get(h));
+                let item = if let Some(id) = origin
+                    && (!r.generated_dng || r.info.content_hash.as_ref().and_then(|h| new_hash.get(h)) != Some(id))
+                {
+                    restore_by_origin(s, *r, *id, &mut cleanup)
+                } else {
+                    ready_duplicate(s, opts, &mut new_hash, &restored, &prepared.restore_checks, &mut cleanup, *r)
+                };
                 // a file that is no new photo keeps the backup copy made of it: the report says so
                 if !matches!(item, PreparedItem::Ready(_)) {
                     note_backup(&mut report, &path, &stored, backup);
