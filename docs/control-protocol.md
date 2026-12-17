@@ -260,7 +260,7 @@ on an inverted gradient selects the painted area together with the inverted grad
 complements that combined selection. `mask.brushStroke` paints into the last brush after the latest such
 inversion, or adds a new Add brush when there is none. A stroke takes that brush's operation and inversion: a
 painting stroke into an uninverted Add brush grows the visible selection and into an uninverted Subtract brush takes
-from it; an erase stroke, an inverted brush or a later `mask.invert` reverses that effect. The Masking panel's
+from it; an erase stroke, or a brush that is itself inverted, reverses that effect. The Masking panel's
 component list shows "Inverted above" where an inversion sits between components.
 
 ### When the library can't be saved
