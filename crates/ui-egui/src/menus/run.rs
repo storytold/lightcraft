@@ -999,7 +999,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.enterFullScreen" => {
             // applied by the host's frame logic (it knows the window's current state)
             let on = p.get("on").and_then(Value::as_bool);
-            let current = app.ui.window_fullscreen.unwrap_or(app.window_is_fullscreen);
+            let current = app.effective_window_fullscreen();
             app.ui.window_fullscreen = Some(on.unwrap_or(!current));
             app.fullscreen_preview_entered_window = false;
             Ok(json!({"windowFullscreen": app.ui.window_fullscreen}))

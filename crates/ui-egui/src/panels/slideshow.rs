@@ -48,7 +48,7 @@ pub const CONTROLS_SECS: f64 = 2.5;
 /// Enter photo-only Full Screen Preview (`F`), requesting native window full screen when the
 /// window is not already full screen so the OS title bar is hidden (#3564).
 pub(crate) fn begin_full_screen_preview(app: &mut LightcraftApp) {
-    let was_fullscreen = app.ui.window_fullscreen.unwrap_or(app.window_is_fullscreen);
+    let was_fullscreen = app.effective_window_fullscreen();
     app.fullscreen_preview_entered_window = !was_fullscreen;
     if !was_fullscreen {
         app.ui.window_fullscreen = Some(true);
