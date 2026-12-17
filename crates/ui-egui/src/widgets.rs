@@ -617,6 +617,11 @@ pub fn text_button_quiet(ui: &mut Ui, id: &str, label: &str, active: bool) -> Te
     text_button::show(ui, id, label, active, text_button::Face::Quiet)
 }
 
+/// A [`text_button`] `width` wide instead of as wide as its label, for buttons that share a row.
+pub(crate) fn text_button_wide(ui: &mut Ui, id: &str, label: &str, active: bool, width: f32) -> TextButtonOutput {
+    text_button::show_wide(ui, id, label, active, text_button::Face::Filled, Some(width))
+}
+
 /// The width of a [`text_button`] whose label is `text_width` wide.
 fn text_button_width(text_width: f32) -> f32 {
     (text_width + 18.0).max(37.0)
@@ -686,6 +691,20 @@ pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: 
     icon_button::show(ui, id, icon, size, active, enabled, tooltip)
 }
 
+/// [`icon_button`] with the ordinary filled button face (the face of [`text_button`]) over the whole of `size`, for a row
+/// of icon buttons that sit with text buttons. `active` is the pressed face.
+pub(crate) fn icon_button_filled(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_filled(ui, id, icon, size, active, enabled, tooltip)
+}
+
 /// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
 /// is a person's own text (a folder called "Trips (2019)" is not "Trips" with a hint "2019").
 pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, name: &str) -> IconButtonOutput {
@@ -738,6 +757,19 @@ pub(crate) fn menu_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &
     value_dropdown(ui, id, label, hint, items, current, None)
 }
 
+/// [`boxed_menu_dropdown`] for a menu that has always been `dropdown:{id}` to automation: the boxed face registers as
+/// `dropdown:{id}` (not `combo:{id}`), each live row still as `{id}:{key}`.
+pub(crate) fn boxed_value_menu<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    items: &[(T, &str, &str)],
+    current: T,
+    width: f32,
+) -> Option<T> {
+    value_dropdown(ui, id, label, "", items, current, Some((width, "dropdown")))
+}
+
 /// The same value menu with a boxed face. Registers `combo:{id}` and each live row as `{id}:{key}`.
 pub(crate) fn boxed_menu_dropdown<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -747,7 +779,7 @@ pub(crate) fn boxed_menu_dropdown<T: Copy + PartialEq>(
     current: T,
     width: f32,
 ) -> Option<T> {
-    value_dropdown(ui, id, label, "", items, current, Some(width))
+    value_dropdown(ui, id, label, "", items, current, Some((width, "combo")))
 }
 
 fn value_dropdown<T: Copy + PartialEq>(
@@ -757,7 +789,7 @@ fn value_dropdown<T: Copy + PartialEq>(
     hint: &str,
     items: &[(T, &str, &str)],
     current: T,
-    box_width: Option<f32>,
+    box_width: Option<(f32, &str)>,
 ) -> Option<T> {
     use craft::ui::contract::overlay::{Trigger, opened_from};
     use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
@@ -766,13 +798,13 @@ fn value_dropdown<T: Copy + PartialEq>(
     let name = crate::i18n::tr(label);
     let active = items.iter().position(|(v, _, _)| *v == current).unwrap_or(0);
     let shown = items.get(active).map_or("", |(_, l, _)| crate::i18n::tr(l));
-    let r = if let Some(width) = box_width {
+    let r = if let Some((width, locator)) = box_width {
         let (_, rect) = ui.allocate_space(vec2(width.min(ui.available_width().max(1.0)), 24.0));
         if measuring(ui) {
             return None;
         }
         let r = menu_field(ui, rect, id, name, shown);
-        register_response(format!("combo:{id}"), r.rect, &r);
+        register_response(format!("{locator}:{id}"), r.rect, &r);
         r
     } else {
         let t = Tokens::get(ui.ctx());
@@ -1106,7 +1138,7 @@ pub mod album_picker;
 pub mod button;
 pub mod date_picker;
 mod menu_field;
-pub(crate) use menu_field::{menu_field, menu_field_with_id};
+pub(crate) use menu_field::{menu_field, menu_field_enabled, menu_field_with_id};
 mod hit_area;
 mod icon_button;
 #[cfg(test)]

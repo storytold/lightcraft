@@ -698,6 +698,9 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
+    /// The Crop panel's Manual Adjustments (the seven Geometry sliders) are open. Saved with the other panel state
+    /// (`cropManualOpen`); closed when a preferences file from before it has no such field.
+    pub crop_manual_open: bool,
     /// The Keyword List's open levels (lower-case paths).
     pub keyword_list_open: Vec<String>,
     /// The keyword picked in the Keyword List (− deletes it, Edit edits it).
@@ -1060,6 +1063,7 @@ impl Default for UiState {
             keywording_view: KeywordingView::default(),
             keyword_chips_all: None,
             folded_sections: Vec::new(),
+            crop_manual_open: false,
             keyword_list_open: Vec::new(),
             keyword_list_selected: None,
             keyword_list_reveal: None,
