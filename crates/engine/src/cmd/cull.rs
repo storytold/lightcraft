@@ -132,38 +132,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let reset = flag_param("resetBursts")?;
     // measure (thumbnail-level sources: fast, and enough for focus at 512 px; a small subject is
     // measured on the preview)
-    let mut rows: Vec<Row> = Vec::new();
-    let mut failed = Vec::new();
-    for id in ids {
-        match s.source_now(id, crate::media::SourceLevel::Thumb) {
-            Ok(src) => {
-                use lightcraft_pipeline::cull;
-                let (t, boxes, kind) = match s.catalog.photo(id) {
-                    Some(ph) => {
-                        let (boxes, kind) = subject_boxes(ph);
-                        (ph.captured.as_deref().and_then(secs), boxes, kind)
-                    }
-                    None => (None, Vec::new(), FocusOn::Frame),
-                };
-                let frame = cull::sharpness(&src);
-                let measured = if boxes.is_empty() { None } else { subject_focus(s, id, &src, &boxes) };
-                let (subject, on_preview) = (measured.map(|m| m.0), measured.is_some_and(|m| m.1));
-                let focus_on = if subject.is_some() { kind } else { FocusOn::Frame };
-                rows.push(Row {
-                    id,
-                    time: t,
-                    sharp: subject.unwrap_or(frame),
-                    frame,
-                    subject,
-                    on_preview,
-                    focus_on,
-                    clip: cull::clipped(&src),
-                    sig: cull::signature(&src),
-                });
-            }
-            Err(e) => failed.push(json!([id.0, e])),
-        }
-    }
+    let (mut rows, failed) = measure(s, ids);
     // bursts: consecutive (by capture time) look-alike shots
     rows.sort_by_key(|r| (r.time.unwrap_or(i64::MAX), r.id));
     // A photo whose burst was arranged by hand keeps it (burst, place, pick): only its scores
@@ -187,29 +156,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             group_of[j] = Some(g);
         }
     }
-    // a group's best is its sharpest on the subject when every shot has one measured on the same
-    // source (the same thing at the same scale is compared); when only some do (a face the
-    // detector missed, a turned head) or a subject straddles the thumbnail / preview limit within
-    // the burst, the whole frames are compared instead, so unlike scores are never set against
-    // each other
-    let mut on_subject: std::collections::HashMap<u32, (bool, Option<bool>)> = Default::default();
-    for (i, g) in group_of.iter().enumerate() {
-        if let (Some(g), Some(r)) = (g, rows.get(i)) {
-            let (all, level) = on_subject.entry(*g).or_insert((true, None));
-            *all &= r.subject.is_some() && level.is_none_or(|l| l == r.on_preview);
-            *level = Some(r.on_preview);
-        }
-    }
-    let mut best: std::collections::HashMap<u32, (usize, f32)> = Default::default();
-    for (i, g) in group_of.iter().enumerate() {
-        if let Some(g) = g {
-            let score = if on_subject.get(g).is_some_and(|o| o.0) { rows[i].sharp } else { rows[i].frame };
-            let e = best.entry(*g).or_insert((i, -1.0));
-            if score > e.1 {
-                *e = (i, score);
-            }
-        }
-    }
+    let (best, score) = best_of_bursts(&rows, &group_of);
     let mut ops = Vec::new();
     let (mut rejected, mut picked) = (0, 0);
     let mut out = Vec::new();
@@ -268,8 +215,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {
                     if let Some(g) = group_of[i] {
                         // the same score the burst's best was chosen by
-                        let score = if on_subject.get(&g).is_some_and(|o| o.0) { r.sharp } else { r.frame };
-                        members.entry(g).or_default().push((r.id, score));
+                        members.entry(g).or_default().push((r.id, score[i]));
                     }
                 }
             }
@@ -304,6 +250,73 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let kept = kept.iter().filter(|k| k.is_some()).count();
     Ok(json!({"photos": out, "groups": best.len(), "kept": kept, "stacks": stacks, "rejected": rejected, "picked": picked, "failed": failed}))
+}
+
+/// Measure focus (on the subject where one is known) and clipping of each photo; the photos that
+/// could not be read come back as `[id, error]`.
+fn measure(s: &mut Session, ids: Vec<PhotoId>) -> (Vec<Row>, Vec<Value>) {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut failed = Vec::new();
+    for id in ids {
+        match s.source_now(id, crate::media::SourceLevel::Thumb) {
+            Ok(src) => {
+                use lightcraft_pipeline::cull;
+                let (t, boxes, kind) = match s.catalog.photo(id) {
+                    Some(ph) => {
+                        let (boxes, kind) = subject_boxes(ph);
+                        (ph.captured.as_deref().and_then(secs), boxes, kind)
+                    }
+                    None => (None, Vec::new(), FocusOn::Frame),
+                };
+                let frame = cull::sharpness(&src);
+                let measured = if boxes.is_empty() { None } else { subject_focus(s, id, &src, &boxes) };
+                let (subject, on_preview) = (measured.map(|m| m.0), measured.is_some_and(|m| m.1));
+                let focus_on = if subject.is_some() { kind } else { FocusOn::Frame };
+                rows.push(Row {
+                    id,
+                    time: t,
+                    sharp: subject.unwrap_or(frame),
+                    frame,
+                    subject,
+                    on_preview,
+                    focus_on,
+                    clip: cull::clipped(&src),
+                    sig: cull::signature(&src),
+                });
+            }
+            Err(e) => failed.push(json!([id.0, e])),
+        }
+    }
+    (rows, failed)
+}
+
+/// Each burst's best photo (its row and score), and the score each photo was ranked by in its burst.
+fn best_of_bursts(rows: &[Row], group_of: &[Option<u32>]) -> (std::collections::HashMap<u32, (usize, f32)>, Vec<f32>) {
+    // a group's best is its sharpest on the subject when every shot has one measured on the same
+    // source (the same thing at the same scale is compared); when only some do (a face the
+    // detector missed, a turned head) or a subject straddles the thumbnail / preview limit within
+    // the burst, the whole frames are compared instead, so unlike scores are never set against
+    // each other
+    let mut on_subject: std::collections::HashMap<u32, (bool, Option<bool>)> = Default::default();
+    for (i, g) in group_of.iter().enumerate() {
+        if let (Some(g), Some(r)) = (g, rows.get(i)) {
+            let (all, level) = on_subject.entry(*g).or_insert((true, None));
+            *all &= r.subject.is_some() && level.is_none_or(|l| l == r.on_preview);
+            *level = Some(r.on_preview);
+        }
+    }
+    let mut best: std::collections::HashMap<u32, (usize, f32)> = Default::default();
+    let mut score: Vec<f32> = rows.iter().map(|r| r.sharp).collect();
+    for (i, g) in group_of.iter().enumerate() {
+        if let Some(g) = g {
+            score[i] = if on_subject.get(g).is_some_and(|o| o.0) { rows[i].sharp } else { rows[i].frame };
+            let e = best.entry(*g).or_insert((i, -1.0));
+            if score[i] > e.1 {
+                *e = (i, score[i]);
+            }
+        }
+    }
+    (best, score)
 }
 
 /// A photo now hidden inside a collapsed stack must not stay the active one: its stack's top
