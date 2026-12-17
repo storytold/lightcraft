@@ -167,6 +167,47 @@ fn facts_and_mattes_travel_with_the_proxy() {
 }
 
 #[test]
+fn attenuation_round_trips_without_breaking_older_smart_preview_readers() {
+    use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, EmbeddedWarp, LensSource, VignettePolynomial};
+    let vignette = EmbeddedVignette { k: VignettePolynomial::Attenuation { attenuation: [-0.8, -0.3, 0.05] }, radius: 0.6, ..Default::default() };
+    let lens = EmbeddedLens { source: LensSource::Database, warp: Some(EmbeddedWarp::default()), vignette: Some(vignette), ..Default::default() };
+    let info = SourceInfo { raw: true, as_shot_temp: 4200.0, lens: Some(lens), ..Default::default() };
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let bytes = encode(&img, Some(&info)).unwrap();
+    let back = decode(&bytes).unwrap().2.unwrap();
+    assert_eq!(back.lens, info.lens);
+    // Older readers parse the entire tail in one go, including the five-element gain if present.
+    #[derive(serde::Deserialize)]
+    struct LegacyGain {
+        k: [f64; 5],
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyLens {
+        warp: Option<EmbeddedWarp>,
+        vignette: Option<LegacyGain>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyFacts {
+        raw: bool,
+        as_shot_temp: f64,
+        lens: LegacyLens,
+    }
+    let head: serde_json::Value = serde_json::from_slice(bytes[MAGIC.len()..].split(|&b| b == b'\n').next().unwrap()).unwrap();
+    let tail = &bytes[bytes.len() - head["tail"].as_u64().unwrap() as usize..];
+    let size = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
+    let old: LegacyFacts = serde_json::from_slice(&tail[4..4 + size]).unwrap();
+    assert!(old.raw);
+    assert_eq!(old.as_shot_temp, info.as_shot_temp);
+    assert_eq!(old.lens.warp, lens.warp);
+    assert!(old.lens.vignette.map(|v| v.k).is_none());
+    let mut facts: serde_json::Value = serde_json::from_slice(&tail[4..4 + size]).unwrap();
+    facts["lens_attenuation"] = serde_json::json!({"unknown": true});
+    let intact: SmartFacts = serde_json::from_value(facts).unwrap();
+    assert!(intact.raw && intact.lens_attenuation.is_none());
+    assert_eq!(intact.lens.unwrap().warp, lens.warp);
+}
+
+#[test]
 fn proxy_keeps_source_facts_at_its_matte_limit_and_refuses_more() {
     let img = lightcraft_scenes::demo_library()[0].render(32, 20);
     let info = |count| {
