@@ -100,8 +100,11 @@ pub fn empty_area(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
     // Framework floating windows are invisible to egui's layer hit test.
     let over_dock = pointer.is_some_and(|p| crate::docking::floating_window_at(ui.ctx(), p));
     let covered = over_dock || pointer.and_then(|p| ui.ctx().layer_id_at(p)).is_some_and(|top| covers(top, ui.layer_id(), resp.hovered()));
-    let pass = ui.ctx().cumulative_pass_nr();
-    ui.data_mut(|d| d.insert_temp(movable_id(), (pass, !covered)));
+    // A dialog can split the strip into two handles. Only the one under the pointer owns the decision.
+    if pointer.is_some() {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(movable_id(), (pass, !covered)));
+    }
     // egui forgets which widget a press landed on once it can no longer be a click, so the press
     // is remembered (by its start time) while it still can.
     let armed = resp.id.with("drag_press");
@@ -197,6 +200,19 @@ mod tests {
         for junk in ["", "Fill", "minimize", "1", "The domain/default pair of (kCFPreferencesAnyApplication, X) does not exist"] {
             assert_eq!(parse(junk), DoubleClick::Zoom, "{junk:?}");
         }
+    }
+
+    #[test]
+    fn a_second_handle_outside_the_pointer_preserves_the_first_handles_veto() {
+        let ctx = Context::default();
+        let input = RawInput { events: vec![Event::PointerMoved(BUTTON)], ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|d| d.insert_temp(movable_id(), (pass, false)));
+            empty_area(ui, Rect::from_min_size(pos2(200.0, 0.0), vec2(200.0, 28.0)));
+        });
+        out.textures_delta.clear();
+        assert!(!window_movable(&ctx));
     }
 
     #[test]

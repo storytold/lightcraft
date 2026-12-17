@@ -514,11 +514,15 @@ fn float_bounds_key() -> egui::Id {
 /// Preserve the integrated title bar's protection for windows placed across the top of the body.
 pub(crate) fn floating_window_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
     let (rendered, bounds) =
-        ctx.data(|data| (data.get_temp::<Option<Arc<Workspace>>>(rendered_key()), data.get_temp::<egui::Rect>(float_bounds_key())));
+        ctx.data(|data| (data.get_temp::<Option<Arc<Workspace>>>(rendered_key()), data.get_temp::<(egui::Rect, f32)>(float_bounds_key())));
     let Some(Some(rendered)) = rendered else { return false };
     rendered.layout().floating.iter().any(|window| {
-        let Some(bounds) = bounds else { return window.rect.contains(pos) };
-        let mut rect = craft::ui::contract::keep_inside(window.rect, bounds).intersect(bounds);
+        let Some((bounds, chrome)) = bounds else { return window.rect.contains(pos) };
+        // DockArea uses the first panel's limits for the entire floating frame, before fitting it to the body.
+        let Some(&anchor) = window.panels().next() else { return false };
+        let limits = panel_limits(anchor).around(egui::vec2(0.0, chrome));
+        let frame = egui::Rect::from_min_size(window.rect.min, limits.clamp(window.rect.size()));
+        let mut rect = craft::ui::contract::keep_inside(frame, bounds).intersect(bounds);
         rect.min.y = rect.min.y.min(window.rect.top());
         rect.contains(pos)
     })
@@ -889,7 +893,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     #[cfg(test)]
     ui.ctx().data_mut(|data| data.insert_temp(columns_key(), output.columns.clone()));
     if let Some(space) = &output.float_space {
-        ui.data_mut(|data| data.insert_temp(float_bounds_key(), space.area));
+        ui.data_mut(|data| data.insert_temp(float_bounds_key(), (space.area, space.chrome)));
     }
     register_column_widths(ui.ctx(), &output.columns);
     if let Some(mut canvas) = canvas {
