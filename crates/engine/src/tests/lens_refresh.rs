@@ -919,6 +919,26 @@ fn a_partial_retry_rejects_stale_results_and_leaves_relinked_copies_alone() {
     assert_eq!(lens_of(&s, PhotoId(1)), Some(newer));
 }
 
+/// A partial profile whose file changed on disk can't take the read, but the read is remembered: later sweeps don't open the raw again.
+#[test]
+fn a_partial_profile_whose_file_changed_is_not_read_at_every_sweep() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+    let db = db_with_shading();
+    let warp = lens(-0.01);
+    let both = EmbeddedLens { vignette: Some(Default::default()), ..warp };
+    let mut s = Session::new();
+    let mut p = with_lens(raw(1, "50mm F1.8", false), Some(warp), true);
+    p.content_hash = Some("aaaa".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let listed = missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.len(), 1);
+    let changed = ProbeInfo { embedded_lens: Some(both), content_hash: Some("bbbb".into()), ..Default::default() };
+    assert!(apply(&mut s, listed.into_iter().map(|m| (m, Ok(changed.clone()))).collect()).unwrap().is_empty());
+    assert_eq!(lens_of(&s, PhotoId(1)), Some(warp), "its lens data is untouched");
+    assert!(missing(&s.catalog, &db, None, false).is_empty(), "the next sweep doesn't read the file again");
+}
+
 /// When the database's files were replaced, the photos whose profile came from the old database are read again
 /// (they get the new profile, or lose one the database no longer gives), and so are the raws that named no lens when
 /// they were imported. A profile from the file itself is left alone, and none of these are read at an ordinary start.

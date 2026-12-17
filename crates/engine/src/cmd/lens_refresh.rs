@@ -196,6 +196,11 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
             if item.complete_only && !can_complete(p, &item, &info) {
+                // A partial photo whose file changed on disk (another hash or size) can't take this read's data. Stamp it
+                // like a full read that could not complete the profile, or every library open reads the raw again.
+                if partial(p) && p.library_file() == Some(item.path.as_str()) && p.lens_checked != item.checked {
+                    ops.push(Op::SetLensChecked { id, checked: item.checked.clone() });
+                }
                 continue;
             }
             // nothing found for a photo without a database profile: a file's own correction is Reload's business
