@@ -55,6 +55,7 @@ mod opened_folder;
 mod organize;
 mod persist;
 mod prefs;
+mod preset_groups;
 mod preset_ids;
 mod presets_scale;
 mod preview_prep;

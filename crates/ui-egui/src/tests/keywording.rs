@@ -881,10 +881,10 @@ fn wrong_values_for_the_new_settings_keep_the_rest() {
     let ui: crate::UiState = serde_json::from_str(r#"{"foldedSections": "oops", "rightWidth": 300.0}"#).unwrap();
     assert!(!ui.section_folded("keywording") && ui.right_width == 300.0);
     let ui: crate::UiState =
-        serde_json::from_str(r#"{"foldedSections": [1, "keywordList", null], "settings": {"keywordChips": "bogus", "filmNames": false}}"#).unwrap();
+        serde_json::from_str(r#"{"foldedSections": [1, "keywordList", null], "settings": {"keywordChips": "bogus", "filmNames": true}}"#).unwrap();
     assert!(ui.section_folded("keywordList") && !ui.section_folded("keywording"));
     assert_eq!(ui.settings.keyword_chips, crate::state::KeywordChips::Paths);
-    assert!(!ui.settings.film_names, "the other settings are read");
+    assert!(ui.settings.film_names, "the other settings are read");
     let ui: crate::UiState = serde_json::from_str(r#"{"settings": {"keywordChips": "grouped"}}"#).unwrap();
     assert_eq!(ui.settings.keyword_chips, crate::state::KeywordChips::Grouped);
 }

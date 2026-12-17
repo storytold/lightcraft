@@ -123,6 +123,18 @@ fn toast_id() -> egui::Id {
     egui::Id::unique("toast")
 }
 
+/// What the HUD toast shows at `now` (seconds of app time) and when it ends: the toast, then the warning that a
+/// command's photo could not be read, on separate lines, each only while it has not expired. The two are set apart
+/// so a toast set while the warning shows neither replaces it nor cuts it short.
+pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(String, f64)> {
+    let lines =
+        [ui.toast.as_ref().map(|(text, until, _)| (text.as_str(), *until)), ui.kept_wb_toast.as_ref().map(|(text, until)| (text.as_str(), *until))];
+    let lines: Vec<(&str, f64)> = lines.into_iter().flatten().filter(|(_, until)| now <= *until).collect();
+    // (the fade belongs to what stays longest)
+    let until = lines.iter().map(|(_, until)| *until).reduce(f64::max)?;
+    Some((lines.iter().map(|(text, _)| *text).collect::<Vec<_>>().join("\n"), until))
+}
+
 /// The HUD toast at the bottom centre of the canvas.
 ///
 /// With nothing open it is painted on the foreground and is the top of what it covers: a press on it dismisses
@@ -134,11 +146,15 @@ fn toast_id() -> egui::Id {
 /// toast over a dialog is veiled by it, as the backdrop veils it.)
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
-    let Some((text, until, label)) = app.ui.toast.clone() else { return };
-    if now > until {
+    if app.ui.toast.as_ref().is_some_and(|(_, until, _)| now > *until) {
         app.ui.toast = None;
-        return;
     }
+    if app.ui.kept_wb_toast.as_ref().is_some_and(|(_, until)| now > *until) {
+        app.ui.kept_wb_toast = None;
+    }
+    let Some((text, until)) = shown_toast(&app.ui, now) else { return };
+    let ends = [app.ui.toast.as_ref().map(|t| t.1), app.ui.kept_wb_toast.as_ref().map(|t| t.1)].map(|e| e.map_or(0, f64::to_bits));
+    let label = app.ui.toast.as_ref().and_then(|(_, _, label)| *label);
     let Some(canvas) = app.canvas_rect else { return };
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
     let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
@@ -157,9 +173,10 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     } else {
         toast_paint(&ctx.layer_painter(toast_layer()), &galley, rect, background, foreground);
     }
-    toast_live_region(ctx, until, text, rect);
+    toast_live_region(ctx, ends, text, rect);
     if !under && toast_dismissed(ctx, rect) {
         app.ui.toast = None;
+        app.ui.kept_wb_toast = None;
         return;
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(TOAST_REPAINT_MS));
@@ -195,9 +212,10 @@ pub(crate) fn toast_close_id() -> egui::Id {
     egui::Id::unique("toast-close")
 }
 
-/// A new toast has a new expiry, but its live node stays the same during the fade.
-fn toast_live_region(ctx: &egui::Context, until: f64, text: String, rect: Rect) {
-    ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", until.to_bits())), |node| {
+/// A new toast or warning has a new expiry, but its live node stays the same during the fade.
+/// Unlike a focusable widget, the paint's accessible label does not intercept any input.
+fn toast_live_region(ctx: &egui::Context, ends: [u64; 2], text: String, rect: Rect) {
+    ctx.accesskit_node_builder(egui::Id::unique(("lc-toast", ends)), |node| {
         node.set_role(egui::accesskit::Role::Label);
         node.set_value(text);
         node.set_live(egui::accesskit::Live::Polite);
@@ -240,7 +258,7 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
 }
 
 /// The toast's text wrapped and faded for this frame, and the rectangle it fills on `canvas`,
-/// centred at `y`: the galley to paint, the rectangle, and the colours behind and in it.
+/// centred at `y` when it fits: the galley to paint, the rectangle, and the colours behind and in it.
 fn toast_layout(
     ctx: &egui::Context,
     text: String,
@@ -252,12 +270,33 @@ fn toast_layout(
     let t = Tokens::get(ctx);
     // long messages (a save warning, the web build's notices) wrap within the canvas
     let wrap = (canvas.width() - TOAST_WRAP_MARGIN - TOAST_CLOSE - TOAST_CLOSE_GAP).clamp(TOAST_WRAP_MIN, TOAST_WRAP_MAX);
-    let (background, foreground) =
-        label.map(crate::theme::label_toast_colors).unwrap_or((egui::Color32::from_black_alpha(TOAST_BACKGROUND_ALPHA), t.text));
+    // A neutral toast always sits on a dark photo overlay, even when the surrounding chrome uses dark ink.
+    let (background, foreground) = label
+        .map(crate::theme::label_toast_colors)
+        .unwrap_or_else(|| (egui::Color32::from_black_alpha(TOAST_BACKGROUND_ALPHA), Tokens::default().text));
     let foreground = foreground.gamma_multiply(fade);
     let background = background.gamma_multiply(fade);
-    let galley = ctx.fonts_mut(|f| f.layout(text, t.font(TOAST_FONT), foreground, wrap));
+    let galley = ctx.fonts_mut(|f| {
+        let font = t.font(TOAST_FONT);
+        let full = f.layout(text, font.clone(), foreground, wrap);
+        if full.size().y + TOAST_PAD_Y <= canvas.height() {
+            return full;
+        }
+        // Even at the top of a short canvas, some warnings cannot fit. Keep
+        // the final count or reason and give the live region the full text.
+        let fit = full.rows.iter().take_while(|r| r.rect().bottom() + TOAST_PAD_Y <= canvas.height()).count();
+        let mut lines: Vec<_> = full.rows.iter().take(fit.saturating_sub(2)).map(|r| r.text()).collect();
+        if fit > 1 {
+            lines.push("…".to_owned());
+        }
+        if let Some(last) = full.rows.last() {
+            lines.push(last.text());
+        }
+        f.layout(lines.join("\n"), font, foreground, f32::INFINITY)
+    });
     let size = vec2(galley.size().x + TOAST_PAD_X + TOAST_CLOSE + TOAST_CLOSE_GAP, (galley.size().y + TOAST_PAD_Y).max(TOAST_MIN_HEIGHT));
+    // Measure before moving either a bottom toast or a slideshow's top toast.
+    let y = y.min(canvas.bottom() - size.y / 2.0).max(canvas.top() + size.y / 2.0);
     (galley, Rect::from_center_size(pos2(canvas.center().x, y), size), background, foreground)
 }
 

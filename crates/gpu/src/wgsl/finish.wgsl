@@ -837,6 +837,26 @@ fn gamut_apply(r: vec3<f32>, luma: vec3<f32>, tg: f32, top: f32) -> vec3<f32> {
     return r;
 }
 
+// Process V22's compression towards white past `knee`, on display-referred sources: the factor that takes a pixel
+// `c` already multiplied by Exposure's plain `gain` onto the shoulder (`lightcraft_pipeline::finish::exposure_scale`).
+// The scene stage reads it off the pixel right after the plain gain, before Dehaze, and applies it after Dehaze,
+// whose airlight is scaled by the plain gain.
+fn exposure_scale(c: vec3<f32>, gain: f32, knee: f32) -> f32 {
+    let y = max(c.x, max(c.y, c.z));
+    if (knee <= 0.0 || gain <= 1.0 || y <= knee) {
+        return 1.0;
+    }
+    let m = y / gain;
+    // past the source's white the excess grows with the gain, so raising Exposure never darkens a pixel
+    if (m >= 1.0) {
+        return (1.0 + (m - 1.0) * gain) / y;
+    }
+    let zw = (gain - knee) / (1.0 - knee);
+    let z = (y - knee) / (1.0 - knee);
+    let f = knee + (1.0 - knee) * z * (1.0 + z / (zw * zw)) / (1.0 + z);
+    return f / y;
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = pu(F_W);
@@ -862,6 +882,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gain != 1.0) {
         c = c * gain;
     }
+    // (the shoulder's factor is read here, off the plain gain's pixel, and applied after Dehaze)
+    let shoulder = exposure_scale(c, gain, pf(F_EXPO_KNEE));
     let l_pre = log_l[i];
     let l0 = l_pre + ev;
 
@@ -930,10 +952,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             c = c + (air * 0.9 - c) * k;
         }
     }
+    c = c * shoulder;
 
     // --- local exposure / temp / tint
     if (l_exp != 0.0) {
-        c = c * exp2(l_exp);
+        // a brush or mask's brightening takes the same shoulder as the global Exposure
+        let lg = exp2(l_exp);
+        c = c * lg;
+        c = c * exposure_scale(c, lg, pf(F_EXPO_KNEE));
     }
     if (l_temp != 0.0 || l_tint != 0.0) {
         let y0 = lum2020(c);
@@ -944,7 +970,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // --- local tone in log luminance
     var l1 = l0;
-    if (dz != 0.0 || l_exp != 0.0) {
+    // (Exposure's compression towards white changes the pixel's luminance from `l0`'s plain gain)
+    if (dz != 0.0 || l_exp != 0.0 || (pf(F_EXPO_KNEE) > 0.0 && gain > 1.0)) {
         l1 = log_lum(c);
     }
     let shift = l1 - l0;

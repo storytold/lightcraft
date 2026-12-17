@@ -1,4 +1,5 @@
-//! The colour profile Windows assigns to the monitor showing a window.
+//! The colour profile Windows assigns to the monitor showing a window, and the identity of an open
+//! file.
 //!
 //! On an SDR desktop Windows doesn't colour-manage ordinary windows: the values an app draws go to
 //! the monitor as they are, so on a wide-gamut monitor sRGB previews look oversaturated, and on a
@@ -18,7 +19,8 @@
 //! The Win32 calls (`MonitorFromWindow`, `GetMonitorInfoW`, `EnumDisplayDevicesW`, the `Wcs…`
 //! profile functions, `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`) are in the `win32` module,
 //! along with the Win32 call for identifying an open file. This is the only place besides
-//! `crates/sysmem` where LightCraft allows `unsafe`. The APIs are safe.
+//! `crates/sysmem` where LightCraft allows `unsafe`. The APIs are safe: any failure of
+//! [`monitor_color`] gives [`MonitorColor::Unknown`], and `open_file_id` gives `None`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::path::PathBuf;

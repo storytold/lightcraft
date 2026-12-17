@@ -16,7 +16,7 @@ use super::right::header;
 use crate::LightcraftApp;
 use crate::icons::Icon;
 use crate::theme::Tokens;
-use crate::widgets::{divider, register, text_button};
+use crate::widgets::{divider, register, text_button, text_button_quiet};
 
 /// The Simple panel's sliders.
 const SIMPLE: [&str; 6] = ["negative.exposure", "negative.brightness", "negative.contrast", "negative.temp", "negative.tint", "negative.saturation"];
@@ -130,7 +130,7 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
                 }
                 let clear = if tool == "negBase" { "clearBase" } else { "clearGray" };
                 if picked.is_some() {
-                    let b = text_button(ui, &format!("negative-{clear}"), "Clear", false);
+                    let b = text_button_quiet(ui, &format!("negative-{clear}"), "Clear", false);
                     // (the visible text stays "Clear"; the name says which row it clears)
                     let name = if tool == "negBase" { "Clear Film Base" } else { "Clear Gray Point" };
                     crate::widgets::screen_reader_name(ui.ctx(), b.response.id, crate::i18n::tr(name));
@@ -253,10 +253,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             done_button(app, ui);
         });
+        // (several frames selected: the roll's frames measured together, one measurement for all of them)
+        if app.session.selected().len() > 1 && text_button(ui, "negative-roll", "Measure Selection as a Roll", false).clicked() {
+            // (a slider drag still open on one of the frames would make the command refuse)
+            app.end_drag();
+            if let Err(e) = app.run("develop.negativeRoll", json!({})) {
+                app.toast_error(ui.ctx(), e);
+            }
+        }
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new(crate::i18n::tr(
-                "The film base and levels are measured inside the crop, 8 % in from each edge. Crop to the frame and measure again if the holder or the border shows.",
+            egui::RichText::new(crate::i18n::tr_format!(
+                "The film base and levels are measured inside the crop, {} % in from each edge. Crop to the frame and measure again if the holder or the border shows.",
+                format!("{}", (n.measure_border * 1e8).round() / 1e6)
             ))
             .font(t.font(12.0))
             .color(t.text_dim),

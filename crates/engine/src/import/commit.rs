@@ -147,6 +147,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut placed = None;
     let mut copy = None;
     let mut generated_dng = false;
+    let mut raw_left = None;
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
             Ok(pl) => {
@@ -170,12 +171,14 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         let _permit = crate::memory::work_gate().acquire(weight);
         match crate::cmd::convert::write_dng_with(file_bytes, &stored, String::new()) {
             Ok((dng, output, file)) => {
-                if !copy.as_ref().is_some_and(|c| c.is_current(&stored, info.content_hash.as_deref())) {
-                    return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before cleanup; the DNG at {dng} was kept"));
-                }
-                if let Err(e) = std::fs::remove_file(&stored) {
-                    return PreparedItem::Failed(path, format!("could not remove the copied raw at {stored}: {e}; the DNG at {dng} was kept"));
-                }
+                // The DNG is published and verified: the photo is imported with it. The raw copy goes
+                // only while it is still the file we wrote; one that stays is reported, not failed.
+                let left = if copy.as_ref().is_some_and(|c| c.is_current(&stored, info.content_hash.as_deref())) {
+                    std::fs::remove_file(&stored).err().map(|e| format!("could not remove the copied raw: {e}; the photo uses the DNG at {dng}"))
+                } else {
+                    Some(format!("the copied raw changed before cleanup, so it was left in place; the photo uses the DNG at {dng}"))
+                };
+                raw_left = left.map(|reason| Kept { path: stored.clone(), reason });
                 stored = dng;
                 copy = Some(CopyOutput::new(file, output.content_hash.as_deref()));
                 generated_dng = true;
@@ -197,7 +200,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         }
     }
     let backup = backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, info.content_hash.as_deref()));
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, input_hash, copy, generated_dng, sidecar, placed, backup }))
+    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, input_hash, copy, generated_dng, raw_left, sidecar, placed, backup }))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -440,7 +443,7 @@ fn restore_duplicate(
     let DuplicateSource { path, reason, hash } = source;
     if reason == "path" {
         if !cfg!(target_arch = "wasm32")
-            && let Some(expected) = photo.content_hash.as_deref()
+            && let Some(expected) = crate::cmd::missing::stored_hash(photo)
             && !has_verified_content(path, Some(expected), check)
         {
             return Err("the file at this deleted photo's path has changed");
@@ -577,12 +580,24 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut restored = std::collections::HashSet::new();
     let mut existing_by_hash = None;
     let mut held_paths = None;
-    for it in prepared.items {
+    for mut it in prepared.items {
+        // a raw copy that stays beside its DNG is reported whatever becomes of the photo
+        if let PreparedItem::Ready(r) = &mut it {
+            report.kept.extend(r.raw_left.take());
+        }
         let it = match it {
             PreparedItem::Ready(r) if invalid_generated_output(&r) => {
                 PreparedItem::Failed(r.path, format!("the converted output at {} changed before import", r.stored))
             }
-            PreparedItem::Ready(r) if !opts.local => ready_duplicate(s, opts, &mut new_hash, &restored, &prepared.restore_checks, &mut cleanup, *r),
+            PreparedItem::Ready(r) if !opts.local => {
+                let (path, stored, backup) = (r.path.clone(), r.stored.clone(), r.backup.clone());
+                let item = ready_duplicate(s, opts, &mut new_hash, &restored, &prepared.restore_checks, &mut cleanup, *r);
+                // a file that is no new photo keeps the backup copy made of it: the report says so
+                if !matches!(item, PreparedItem::Ready(_)) {
+                    note_backup(&mut report, &path, &stored, backup);
+                }
+                item
+            }
             it => it,
         };
         match it {
@@ -817,7 +832,7 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             }
         }
     }
-    if s.pending_log.len() < before && s.interaction.is_none() && !auto.is_empty() {
+    if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);
     }
 }
@@ -1095,6 +1110,7 @@ mod tests {
                     info: info.clone(),
                     input_hash,
                     generated_dng,
+                    raw_left: None,
                     copy: (!same_import_file(&path.to_string_lossy(), &stored.to_string_lossy()))
                         .then(|| CopyOutput::new(std::fs::File::open(&stored).unwrap(), info.content_hash.as_deref())),
                     sidecar: None,

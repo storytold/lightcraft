@@ -372,11 +372,6 @@ fn publish_new_by_rename(tmp: &Path, path: &Path, before_claim: &dyn Fn()) -> io
 /// Does the open file hold exactly `data`?
 fn same_content(f: &mut File, data: &[u8]) -> io::Result<bool> {
     use std::io::Read;
-    // the handle was opened by `create_temp`/`open_regular`; reading it back never reopens the path,
-    // so a FIFO or another file swapped in for it is refused rather than waited on (#5634)
-    if !f.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
-    }
     f.rewind()?;
     if f.metadata()?.len() != data.len() as u64 {
         return Ok(false);
@@ -743,7 +738,7 @@ mod tests {
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
         let (tx, rx) = std::sync::mpsc::channel();
         let path = fifo.clone();
-        std::thread::spawn(move || tx.send(open_regular(&path).map(|_| ())).unwrap());
+        std::thread::spawn(move || tx.send(same_content(&path, b"data")).unwrap());
         let result = rx.recv_timeout(std::time::Duration::from_secs(5));
         if result.is_err() {
             // Release a blocked open on regression without waiting for a reader ourselves.
