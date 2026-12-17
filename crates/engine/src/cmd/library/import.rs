@@ -56,7 +56,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     }
     let rename = str_param(p, "rename");
     let event = str_param(p, "event").unwrap_or_default().trim();
-    if mode != crate::import::ImportMode::Add
+    if mode.for_library(s) != crate::import::ImportMode::Add
         && event.is_empty()
         && (matches!(&organize, crate::import::Organize::Template(t) if crate::import::uses_event(t))
             || rename.is_some_and(crate::import::uses_event))
