@@ -497,7 +497,8 @@ fn the_toning_controls_are_develop_controls_that_only_advanced_reads() {
     s.execute("develop.negative", &json!({"advanced": false})).unwrap();
     for (id, v, stored) in [
         ("negative.separation", 99.0, 50.0),
-        ("negative.highlightHue", 400.0, 360.0),
+        ("negative.highlightHue", 400.0, 40.0),
+        ("negative.shadowHue", -30.0, 330.0),
         ("negative.highlightAmount", 40.0, 40.0),
         ("negative.highlightReach", 80.0, 80.0),
         ("negative.shadowHue", 210.0, 210.0),

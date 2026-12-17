@@ -477,6 +477,18 @@ impl Default for NegativeMeasurement {
     }
 }
 
+/// A tint hue in degrees brought into 0..360 by going round the circle (400° is 40°, −30° is 330°). A hue
+/// already in 0..=360 is kept as it is, so the slider's end stays at 360. Not finite: `default`.
+pub(crate) fn wrap_hue(v: f64, default: f64) -> f64 {
+    if !v.is_finite() {
+        default
+    } else if (0.0..=360.0).contains(&v) {
+        v
+    } else {
+        v.rem_euclid(360.0)
+    }
+}
+
 impl Negative {
     pub fn is_default(&self) -> bool {
         *self == Negative::default()
@@ -508,13 +520,13 @@ impl Negative {
         n.range = fit(n.range, 1.0, 10.0, 3.0);
         n.measure_border = fit(n.measure_border, 0.0, 0.45, DEFAULT_MEASURE_BORDER);
         n.separation = fit(n.separation, -50.0, 50.0, 0.0);
-        n.highlight_hue = fit(n.highlight_hue, 0.0, 360.0, 0.0);
+        n.highlight_hue = wrap_hue(n.highlight_hue, 0.0);
         n.highlight_amount = fit(n.highlight_amount, 0.0, 100.0, 0.0);
         n.highlight_reach = fit(n.highlight_reach, 0.0, 100.0, DEFAULT_TONING_REACH);
-        n.shadow_hue = fit(n.shadow_hue, 0.0, 360.0, 0.0);
+        n.shadow_hue = wrap_hue(n.shadow_hue, 0.0);
         n.shadow_amount = fit(n.shadow_amount, 0.0, 100.0, 0.0);
         n.shadow_reach = fit(n.shadow_reach, 0.0, 100.0, DEFAULT_TONING_REACH);
-        n.mid_hue = fit(n.mid_hue, 0.0, 360.0, 0.0);
+        n.mid_hue = wrap_hue(n.mid_hue, 0.0);
         n.mid_amount = fit(n.mid_amount, 0.0, 100.0, 0.0);
         n.highlight_rolloff = fit(n.highlight_rolloff, 0.0, 100.0, 0.0);
         n.shadow_rolloff = fit(n.shadow_rolloff, 0.0, 100.0, 0.0);

@@ -332,7 +332,11 @@ fn untrusted_toning_values_are_fitted_to_their_ranges() {
         DevelopSettings::from_untrusted_json(&json!({"negative": {"enabled": true, k: v}})).map(|s| s.negative.sanitized())
     };
     assert_eq!(read("separation", json!(900.0)).unwrap().separation, 50.0);
-    assert_eq!(read("highlight_hue", json!(9000.0)).unwrap().highlight_hue, 360.0);
+    // a hue goes round the circle rather than stopping at its end
+    assert_eq!(read("highlight_hue", json!(9100.0)).unwrap().highlight_hue, 100.0);
+    assert_eq!(read("shadow_hue", json!(400.0)).unwrap().shadow_hue, 40.0);
+    assert_eq!(read("mid_hue", json!(-30.0)).unwrap().mid_hue, 330.0);
+    assert_eq!(read("mid_hue", json!(360.0)).unwrap().mid_hue, 360.0);
     assert_eq!(read("shadow_amount", json!(-5.0)).unwrap().shadow_amount, 0.0);
     assert_eq!(read("shadow_reach", json!(101.0)).unwrap().shadow_reach, 100.0);
     assert_eq!(read("highlight_rolloff", json!(1e9)).unwrap().highlight_rolloff, 100.0);

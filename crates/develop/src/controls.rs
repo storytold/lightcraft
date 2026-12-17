@@ -216,6 +216,12 @@ macro_rules! controls {
         /// Write a control value by id (clamped to the spec range). Returns false for unknown ids.
         pub fn set(s: &mut DevelopSettings, id: &str, v: f64) -> bool {
             let Some(spec) = find(id) else { return false };
+            // a tint hue is circular: 400° is 40°, not the end of the slider
+            let v = if matches!(id, "negative.highlightHue" | "negative.shadowHue" | "negative.midHue") {
+                crate::settings::wrap_hue(v, spec.default)
+            } else {
+                v
+            };
             let v = spec.clamp(v);
             match id {
                 $( $id => { s.$($field).+ = v as _; true } )*
@@ -633,7 +639,10 @@ mod tests {
         for c in CONTROLS {
             assert!(seen.insert(c.id), "duplicate {}", c.id);
             assert!(set(&mut s, c.id, c.max + 1000.0));
-            assert_eq!(get(&s, c.id), Some(c.max), "{}", c.id);
+            // a tint hue is circular, so past its end it goes round instead of stopping there
+            let circular = matches!(c.id, "negative.highlightHue" | "negative.shadowHue" | "negative.midHue");
+            let top = if circular { (c.max + 1000.0).rem_euclid(360.0) } else { c.max };
+            assert_eq!(get(&s, c.id), Some(top), "{}", c.id);
             assert!(set(&mut s, c.id, f64::NAN));
             assert_eq!(get(&s, c.id), Some(c.default));
         }
