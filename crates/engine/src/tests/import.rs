@@ -6296,8 +6296,9 @@ fn only_files_a_negative_default_applies_to_keep_their_read_whole() {
     let _ = std::fs::remove_dir_all(src);
 }
 
-/// A synchronous import is one prepare and one commit: one Undo step however many files it lists, and a TIFF listed
-/// before the raw of its name does not take the raw's stem sidecar, however far apart they are in the list.
+/// A synchronous import prepares and commits `batch_size()` files at a time, so only one batch's Auto thumbnails are
+/// alive. It is still one Undo step however many files it lists, and a TIFF listed before the raw of its name does
+/// not take the raw's stem sidecar, however far apart they are in the list.
 #[test]
 fn a_long_import_is_one_undo_step_and_the_raw_keeps_its_stem_sidecar() {
     use crate::import::ImportOptions;
@@ -6322,9 +6323,12 @@ fn a_long_import_is_one_undo_step_and_the_raw_keeps_its_stem_sidecar() {
         .collect();
     let mut s = Session::new().with_fs();
     let undo0 = s.undo.len();
+    crate::import::MOST_AUTO_READS_HELD.with(|m| m.set(0));
     let report = crate::import::import_with(&mut s, &paths, &ImportOptions { preset: Some(auto_foreign_preset()), ..Default::default() }).unwrap();
     assert_eq!((report.scanned, report.imported.len(), report.failed.len()), (132, 132, 0), "{:?}", report.failed);
     assert_eq!(s.undo.len(), undo0 + 1, "one Undo step");
+    let held = crate::import::MOST_AUTO_READS_HELD.with(std::cell::Cell::get);
+    assert!((1..=crate::import::batch_size()).contains(&held), "{held} Auto reads alive at a commit");
     let rating = |name: &str| s.catalog.photos().find(|p| p.file_name == name).map(|p| p.rating).unwrap_or_default();
     assert_eq!((rating("IMG_1.NEF"), rating("IMG_1.TIF")), (5, 0), "the raw owns the stem sidecar");
     assert!(s.catalog.photos().filter(|p| p.file_name.starts_with('p')).all(|p| p.develop.wb.temp != 3000.0));

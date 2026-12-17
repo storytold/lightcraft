@@ -12,13 +12,41 @@ pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Res
 ///
 /// The file-system half ([`ImportJob::prepare`]: expanding folders, probing, reading sidecars,
 /// copying / placing files) and the catalog half ([`commit_prepared`]) are separate so the app can
-/// run the first on a worker thread; here both run in turn.
+/// run the first on a worker thread; here both run in turn, [`batch_size`] files at a time, so that at most one
+/// batch's Auto white balance thumbnails (about 2 MB each) are alive. The batches' undo steps are merged into one.
+/// A batch whose commit fails ends the import, and the batches before it stay (as in the app).
 pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> crate::Result<ImportReport> {
     let mut job = ImportJob::new(s, opts.clone())?;
-    let prepared = job.prepare(paths, &std::sync::atomic::AtomicBool::new(false));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let found = job.expand_report(paths);
+    let skipped = super::types::Skipped { unreadable: found.unreadable, unsupported: found.unsupported };
+    let undo0 = s.undo.len();
+    let mut total = ImportReport { skipped, ..Default::default() };
+    let mut result = Ok(());
+    // (an import of no files still commits once, for its report)
+    let mut chunks = crate::sidecar::stem_batches(&found.files, super::commit::batch_size());
+    if chunks.is_empty() {
+        chunks.push(Vec::new());
+    }
+    for chunk in chunks {
+        let prepared = job.prepare_files(chunk, &cancel);
+        match commit_prepared(s, &job.opts, &job.now, prepared) {
+            Ok(report) => total.absorb(report),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
     // probes a scan left for files not imported now stay for a later import
     s.import_probes.extend(std::mem::take(&mut job.cache));
-    commit_prepared(s, &job.opts, &job.now, prepared)
+    let (verb, n) = if total.imported.is_empty() && !total.restored.is_empty() {
+        ("Restore", total.restored.len())
+    } else {
+        ("Add", total.imported.len().max(1))
+    };
+    s.merge_undo(s.undo.len().saturating_sub(undo0), &format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }));
+    result.map(|()| total)
 }
 
 /// Everything the file-system half of an import needs, detached from the session so it can run
@@ -142,6 +170,12 @@ impl Prepared {
                 r.auto_read = None;
             }
         }
+    }
+
+    /// How many ready files hold an Auto read (a thumbnail source).
+    #[cfg(test)]
+    pub(crate) fn auto_reads_held(&self) -> usize {
+        self.items.iter().filter(|it| matches!(it, PreparedItem::Ready(r) if r.auto_read.is_some())).count()
     }
 
     /// Per ready file with an Auto read: whether its pixels were kept (a negative conversion may need them).

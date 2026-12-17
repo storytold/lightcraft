@@ -246,6 +246,25 @@ pub struct ImportReport {
     pub warnings: Vec<ImportWarning>,
 }
 
+impl ImportReport {
+    /// Add the report of a later batch of the same import to this one.
+    pub(super) fn absorb(&mut self, r: ImportReport) {
+        self.imported.extend(r.imported);
+        self.duplicates.extend(r.duplicates);
+        self.restored.extend(r.restored);
+        self.moved.extend(r.moved);
+        self.kept.extend(r.kept);
+        self.failed.extend(r.failed);
+        self.backups.extend(r.backups);
+        self.backup_failed.extend(r.backup_failed);
+        self.scanned += r.scanned;
+        self.sidecars += r.sidecars;
+        self.skipped.unreadable += r.skipped.unreadable;
+        self.skipped.unsupported += r.skipped.unsupported;
+        self.warnings.extend(r.warnings);
+    }
+}
+
 /// A structured diagnostic from foreign XMP develop settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

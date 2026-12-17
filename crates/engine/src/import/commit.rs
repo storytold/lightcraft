@@ -274,10 +274,18 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most Auto reads (thumbnail sources) a batch held when this thread committed it.
+    pub(crate) static MOST_AUTO_READS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
+    #[cfg(test)]
+    MOST_AUTO_READS_HELD.with(|m| m.set(m.get().max(prepared.auto_reads_held())));
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
