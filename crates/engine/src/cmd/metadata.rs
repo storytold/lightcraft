@@ -171,11 +171,19 @@ pub fn apply_to(m: &mut Meta, fields: &Value) {
                 m.copyright_status = st;
             }
         } else if k == "copyrightUrl" {
-            // Stored presets from before #5198 may hold an unsafe URL; drop without failing import.
+            // Stored presets from before #5198 may hold an unsafe URL; drop it without failing import.
+            // The preset meant to replace the URL, so a rejected one clears it rather than keeping the
+            // URL read from the file or a sidecar, which a later export would pass on.
             match v.as_str().map(validate_url) {
                 Some(Ok(clean)) => m.copyright_url = clean.to_string(),
-                Some(Err(why)) => log::warn!("metadata preset: ignoring invalid copyrightUrl ({why})"),
-                None => log::warn!("metadata preset: ignoring non-string copyrightUrl"),
+                Some(Err(why)) => {
+                    log::warn!("metadata preset: dropping invalid copyrightUrl ({why})");
+                    m.copyright_url.clear();
+                }
+                None => {
+                    log::warn!("metadata preset: dropping non-string copyrightUrl");
+                    m.copyright_url.clear();
+                }
             }
         } else if k == "keywords" {
             for kw in v.as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -425,5 +433,15 @@ mod tests {
 
         apply_to(&mut m, &json!({"copyrightUrl": ""}));
         assert!(m.copyright_url.is_empty());
+
+        // A rejected replacement clears the URL already there (read from the file or a sidecar).
+        for rejected in [json!("ftp://example.com/rights"), json!(5)] {
+            m.copyright_url = "https://example.com/source".into();
+            apply_to(&mut m, &json!({ "copyrightUrl": rejected }));
+            assert!(m.copyright_url.is_empty(), "a rejected preset URL {rejected} must not leave the source URL in place");
+        }
+        m.copyright_url = "https://example.com/source".into();
+        apply_to(&mut m, &json!({"copyright": "© Studio"}));
+        assert_eq!(m.copyright_url, "https://example.com/source", "a preset without copyrightUrl keeps it");
     }
 }
