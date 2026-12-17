@@ -301,6 +301,7 @@ impl eframe::App for App {
         {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
+        self.0.ui(ui);
         #[cfg(windows)]
         if self.0.title_bar_icon_hideable {
             let want = self.0.ui.settings.show_app_logo;
@@ -311,7 +312,6 @@ impl eframe::App for App {
                 self.0.caption_icon_visible = want;
             }
         }
-        self.0.ui(ui);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(window) = &self.2 {

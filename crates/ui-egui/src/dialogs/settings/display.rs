@@ -121,7 +121,7 @@ pub(super) fn interface_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Toke
         if r.changed() {
             let _ = crate::menus::run_ui_command(app, "view.appLogo", &serde_json::json!({"on": show_logo}));
         }
-        r.on_hover_text(crate::i18n::tr("Shows or hides the application icon in the window's title bar. The taskbar and Alt-Tab icons stay."));
+        hint(ui, t, "Shows or hides the application icon in the window's title bar. The taskbar and Alt-Tab icons stay.");
     }
     heading(ui, t, "Filmstrip");
     check(ui, "settings.filmNames", &mut app.ui.settings.film_names, "Show file names");
