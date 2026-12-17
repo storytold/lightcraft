@@ -1833,6 +1833,52 @@ fn moving_two_cameras_preserves_an_xmp_linked_to_the_other_source() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_camera_backup_keeps_its_sidecar_when_another_photo_moves_later() {
+    use crate::import::{ImportJob, commit_prepared};
+    for batch in [1, 2] {
+        let root = temp_dir(&format!("camera-mirror-{batch}"));
+        let (backup, dest) = (root.join("Backup"), root.join("Output"));
+        let (a, b) = (root.join("Card/a.png"), backup.join("Input/b.png"));
+        let meta = lightcraft_meta::Metadata { make: Some("Studio".into()), ..Default::default() };
+        let data = lightcraft_meta::write_xmp(&meta, None);
+        for (path, seed) in [(&a, 1), (&b, 2)] {
+            write_png_with_metadata(path, seed, None, Some(&data));
+            std::fs::write(path.with_extension("xmp"), &data).unwrap();
+        }
+        let linked = backup.join("Studio/a.xmp");
+        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(b.with_extension("xmp"), &linked).unwrap();
+        let mut s = Session::new().with_fs();
+        s.xmp.auto_write = false;
+        let request = crate::cmd::library::import_params(
+            &s,
+            &json!({
+                "paths":[a,b],"mode":"move","destination":dest,"backup":backup,"organize":"{camera_make}"
+            }),
+        )
+        .unwrap();
+        let mut job = ImportJob::new(&mut s, request.opts).unwrap();
+        let files = job.expand(&request.paths);
+        let mut reports = Vec::new();
+        for chunk in files.chunks(batch) {
+            let prepared = job.prepare_files(chunk.to_vec(), &std::sync::atomic::AtomicBool::new(false));
+            reports.push(commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap());
+        }
+        assert!(dest.join("Studio/a.png").is_file() && dest.join("Studio/b.png").is_file());
+        assert!(reports.iter().all(|r| r.backup_failed.is_empty()));
+        for name in ["a.png", "b.png"] {
+            let mirror = backup.join("Studio").join(name);
+            assert!(reports.iter().flat_map(|r| &r.backups).any(|copy| Path::new(&copy.to) == mirror));
+            assert_eq!(std::fs::read(mirror.with_extension("xmp")).unwrap(), data.as_bytes());
+        }
+        assert!(!a.exists() && b.is_file(), "only the source needed by the first backup stays");
+        assert!(reports.iter().flat_map(|r| &r.kept).any(|k| Path::new(&k.path) == b));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[test]
 fn reviewing_a_deleted_path_uses_the_cameras_current_tags_for_a_fresh_import() {
     let root = temp_dir("camera-tags-fresh");

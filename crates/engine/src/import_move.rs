@@ -346,6 +346,29 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
     }
 }
 
+/// A backup verified in one batch must still be there after the last batch
+/// of the same Move. A camera template can land on an existing mirror whose
+/// XMP links to another source under the backup root.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BackupTargets(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>);
+
+impl BackupTargets {
+    pub(crate) fn remember(&self, photo: &Placed, backup: &Path) {
+        let mut targets = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets.insert(compare_key(backup));
+        for sc in &photo.sidecars {
+            if let Some(name) = sc.dst.file_name() {
+                targets.insert(compare_key(&backup.with_file_name(name)));
+            }
+        }
+    }
+
+    pub(crate) fn uses_source(&self, photo: &Placed) -> bool {
+        let targets = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets.contains(&compare_key(&photo.src)) || photo.sidecars.iter().any(|sc| targets.contains(&compare_key(&sc.src)))
+    }
+}
+
 /// A link to an original or its main copy does not give the import a backup.
 pub(crate) fn check_backup_path(copy: &Path, src: &Path, dst: &Path, sidecars: &[PlacedSidecar]) -> Result<(), String> {
     let key = compare_key(copy);

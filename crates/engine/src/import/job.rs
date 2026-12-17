@@ -33,6 +33,8 @@ pub struct ImportJob {
     copy_root: Option<PathBuf>,
     /// [`ImportOptions::backup`], when the import copies or moves.
     backup_root: Option<PathBuf>,
+    /// Backup files that a later batch of this Move must keep.
+    backup_targets: Option<crate::import_move::BackupTargets>,
     /// The library as it was when the import was set up, until it is looked up
     /// ([`ImportJob::look_up_library`], with the first files): setting an import up is the
     /// session's thread, and a table of a library of millions of photos takes seconds. With it,
@@ -81,6 +83,7 @@ pub struct Prepared {
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
+    pub(super) backup_targets: Option<crate::import_move::BackupTargets>,
 }
 
 #[derive(Debug)]
@@ -257,6 +260,7 @@ impl ImportJob {
             mode,
             lib_dir,
             copy_root,
+            backup_targets: (mode == ImportMode::Move && backup_root.is_some()).then(Default::default),
             backup_root,
             library: Some((s.catalog.clone(), fresh)),
             stem_rivals: None,
@@ -430,7 +434,7 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut out = Prepared { scanned: files.len(), backup_targets: self.backup_targets.clone(), ..Default::default() };
         let mut todo = Vec::new();
         // browsed files replaced since: probed again with `todo`, their records brought up to date as they join the library
         let mut changed: HashMap<String, PhotoId> = HashMap::new();

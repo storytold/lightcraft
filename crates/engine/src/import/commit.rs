@@ -459,7 +459,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     }
     if !placed.is_empty() {
         let backup_root = opts.backup.as_deref().map(|b| Path::new(b.trim()));
-        finish_moves(s, placed, backup_root, log0, &mut report);
+        finish_moves(s, placed, backup_root, prepared.backup_targets, log0, &mut report);
     }
     Ok(report)
 }
@@ -499,13 +499,25 @@ fn finish_moves(
     s: &mut Session,
     placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
     backup_root: Option<&Path>,
+    targets: Option<crate::import_move::BackupTargets>,
     log0: usize,
     report: &mut ImportReport,
 ) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
-    if let Err(e) = s.persist().and_then(|()| s.flush_log()) {
+    let saved = s.persist().and_then(|()| s.flush_log());
+    // A mirror can point at a different arrival. Record all its targets
+    // before removing any original. Even on save failure the reported
+    // backups must survive the remaining batches.
+    if let Some(targets) = &targets {
+        for (p, backup) in &placed {
+            if let Some(Ok(to)) = backup {
+                targets.remember(p, to);
+            }
+        }
+    }
+    if let Err(e) = saved {
         for (p, _) in placed {
             let reason = format!("the library could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
@@ -532,6 +544,10 @@ fn finish_moves(
             }
             let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
+            continue;
+        }
+        if targets.as_ref().is_some_and(|targets| targets.uses_source(&p)) {
+            report.kept.push(Kept { path: from, reason: "the original or its sidecar is used by another backup in this import".into() });
             continue;
         }
         match crate::import_move::finish(&p) {
