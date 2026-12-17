@@ -62,6 +62,11 @@ pub(super) fn library_hashes<'a>(
         return by_hash;
     }
     for p in photos {
+        if let Some(raw) = p.imported_raw_hash()
+            && wanted.contains(raw)
+        {
+            by_hash.entry(raw.to_owned()).or_insert(p.id);
+        }
         if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())
         {

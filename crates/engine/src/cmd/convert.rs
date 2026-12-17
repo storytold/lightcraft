@@ -58,7 +58,7 @@ pub(crate) fn write_dng_with(
     path: &str,
     packet: String,
 ) -> std::result::Result<(String, crate::media::ProbeInfo, std::fs::File), String> {
-    let (dng, _) = encode_verified_dng(file_bytes, path, packet)?;
+    let (dng, _, _) = encode_verified_dng(file_bytes, path, packet)?;
     write_verified_dng(path, &dng)
 }
 
@@ -69,14 +69,14 @@ fn write_or_find_dng_for(
     path: &str,
     packet: String,
     taken: &dyn Fn(&str) -> bool,
-) -> std::result::Result<(String, crate::media::ProbeInfo, bool), String> {
+) -> std::result::Result<(String, crate::media::ProbeInfo, bool, String), String> {
     let file_bytes = s.media.file_bytes.as_ref();
-    let (dng, decoded) = encode_verified_dng(file_bytes, path, packet)?;
+    let (dng, decoded, input_hash) = encode_verified_dng(file_bytes, path, packet)?;
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
-        return Ok((existing, info, true));
+        return Ok((existing, info, true, input_hash));
     }
     drop(decoded);
-    write_verified_dng(path, &dng).map(|(out, info, _)| (out, info, false))
+    write_verified_dng(path, &dng).map(|(out, info, _)| (out, info, false, input_hash))
 }
 
 fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<(String, crate::media::ProbeInfo, std::fs::File), String> {
@@ -109,7 +109,7 @@ pub(crate) fn same_raw_samples(a: &lightcraft_raw::RawImage, b: &lightcraft_raw:
 
 /// Would two decoded DNGs develop the same: the same raw data, levels and sensor/colour tags? The metadata (and the
 /// develop settings in it) is not compared.
-fn same_dng_image(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
+pub(crate) fn same_dng_image(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
     let tags = |r: &lightcraft_raw::RawImage| lightcraft_raw::RawInfo { metadata: Default::default(), ..r.info() };
     same_raw_samples(a, b) && a.black == b.black && a.white == b.white && a.linearized == b.linearized && tags(a) == tags(b)
 }
@@ -194,11 +194,12 @@ fn encode_verified_dng(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
     packet: String,
-) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
+) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage, String), String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
         None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
     };
+    let input_hash = lightcraft_preview::hash_bytes(&bytes).to_string();
     let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     crate::camera_preview::with_starting_colour(&mut raw, &bytes);
     drop(bytes);
@@ -208,7 +209,7 @@ fn encode_verified_dng(
     if !same_raw_samples(&back, &raw) {
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
-    Ok((dng, back))
+    Ok((dng, back, input_hash))
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
@@ -217,6 +218,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     let mut ops = Vec::new();
     let mut converted = Vec::new();
+    let mut verified = std::collections::HashMap::new();
     // the DNGs converted to so far in this batch
     let mut batch: Vec<DngRef> = Vec::new();
     // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
@@ -258,7 +260,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
-            Ok((out, info, reused)) => {
+            Ok((out, info, reused, input_hash)) => {
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let out_ref = DngRef::new(&out);
                 // another photo uses it already
@@ -290,7 +292,17 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
+                let start = ops.len();
                 relink_converted_source(&s.catalog, &ph, &out, &file_name, &info, &mut ops);
+                for op in &ops[start..] {
+                    if let Op::Relink { id, .. } = op
+                        && let Some(previous) = s.catalog.photo(*id)
+                        && super::missing::stored_hash(previous).is_none_or(|h| h == input_hash)
+                        && let Some(output) = &info.content_hash
+                    {
+                        verified.insert(*id, (path.clone(), input_hash.clone(), output.clone()));
+                    }
+                }
                 converted.push(json!({"id": id.0, "path": out, "original": path, "reused": reused}));
                 batch.push(out_ref);
             }
@@ -299,7 +311,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !ops.is_empty() {
         let n = converted.len();
-        s.commit_lossless_conversion(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops })
+        s.commit_lossless_conversion(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops }, verified)
             .map_err(|e| bad(C, e.to_string()))?;
     }
     Ok(json!({"converted": converted, "skipped": skipped}))

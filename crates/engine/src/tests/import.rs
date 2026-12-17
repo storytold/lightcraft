@@ -5929,17 +5929,23 @@ fn followup_copy_as_dng_deduplicates_against_a_pending_local_promotion() {
 #[test]
 fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
     use crate::import::{ImportMode, ImportOptions, Organize};
-    for updated_matches in [false, true] {
-        let dir = super::TestDir::new(&format!("copy-dng-fresh-browse-{updated_matches}"));
+    for (updated_matches, same_size) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = super::TestDir::new(&format!("copy-dng-fresh-browse-{updated_matches}-{same_size}"));
         let raw = dir.join("source.orf");
-        std::fs::write(&raw, crate::files::tests::sensor_orf()).unwrap();
+        let sensor = crate::files::tests::sensor_orf();
+        std::fs::write(&raw, &sensor).unwrap();
         let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), String::new()).unwrap();
         let dng = std::fs::read(encoded).unwrap();
-        let mut changed = lightcraft_raw::decode(&dng).unwrap();
-        let lightcraft_raw::RawData::U16(samples) = &mut changed.data else { panic!("integer fixture") };
-        samples[0] ^= 1;
+        let mut changed = lightcraft_raw::decode(&sensor).unwrap();
+        crate::camera_preview::with_starting_colour(&mut changed, &sensor);
+        changed.orientation = lightcraft_geom::Orientation::Rotate90;
         let mut different = lightcraft_raw::write_dng(&changed, &Default::default()).unwrap();
-        different.resize(different.len().max(dng.len()) + 16, 0);
+        if same_size {
+            assert_eq!(different.len(), dng.len());
+        } else {
+            different.resize(different.len().max(dng.len()) + 16, 0);
+        }
+        assert_ne!(different, dng);
         let (before, after) = if updated_matches { (&different, &dng) } else { (&dng, &different) };
         let local_path = dir.join("browsed.dng").to_string_lossy().into_owned();
         std::fs::write(&local_path, before).unwrap();
@@ -6150,6 +6156,10 @@ fn copy_as_dng_keeps_input_metadata_and_deduplicates_across_jobs_and_reopen() {
             s.open_library(&library, false).unwrap();
             s.media.file_probe = Some(probe.clone());
         }
+        let plain = crate::import::import_with(&mut s, &paths, &ImportOptions { convert_dng: false, ..opts.clone() }).unwrap();
+        assert!(plain.imported.is_empty() && plain.failed.is_empty(), "{plain:?}");
+        assert_eq!(plain.duplicates.len(), 2);
+        assert!(plain.duplicates.iter().all(|d| d.existing == Some(id.0)));
         let again = crate::import::import_with(&mut s, &paths, &opts).unwrap();
         assert!(again.imported.is_empty() && again.failed.is_empty(), "{again:?}");
         assert_eq!(again.duplicates.len(), 2, "{again:?}");
@@ -6328,7 +6338,7 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
 fn legacy_copy_as_dng_restores_only_the_matching_converted_sensor() {
     use crate::import::{ImportMode, ImportOptions, Organize};
     use lightcraft_catalog::Op;
-    for (replaced, raw_first) in [(false, false), (false, true), (true, false)] {
+    for (replaced, raw_first) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = super::TestDir::new(&format!("legacy-copy-as-dng-restore-{replaced}-{raw_first}"));
         let raw_path = dir.join("source.orf").to_string_lossy().into_owned();
         let raw_bytes = crate::files::tests::sensor_orf();
@@ -6365,14 +6375,18 @@ fn legacy_copy_as_dng_restores_only_the_matching_converted_sensor() {
         if replaced {
             let mut other = lightcraft_raw::decode(&std::fs::read(&original).unwrap()).unwrap();
             let lightcraft_raw::RawData::U16(samples) = &mut other.data else { panic!("integer fixture") };
-            samples[0] ^= 1;
+            if raw_first {
+                other.orientation = lightcraft_geom::Orientation::Rotate90;
+            } else {
+                samples[0] ^= 1;
+            }
             std::fs::write(&original, lightcraft_raw::write_dng(&other, &Default::default()).unwrap()).unwrap();
         }
         let solo = crate::import::import_with(&mut s, std::slice::from_ref(&original), &ImportOptions::default()).unwrap();
         assert!(solo.imported.is_empty() && solo.restored.is_empty() && solo.failed.len() == 1, "{solo:?}");
         assert!(solo.failed[0].1.contains("could not be verified as the deleted photo's original"), "{solo:?}");
         assert_eq!(s.catalog.photo(id).unwrap(), &before);
-        let paths = if raw_first { [raw_path, original.clone()] } else { [original.clone(), raw_path] };
+        let paths = if raw_first { [raw_path.clone(), original.clone()] } else { [original.clone(), raw_path.clone()] };
         let report = crate::import::import_with(&mut s, &paths, &ImportOptions::default()).unwrap();
         assert!(report.imported.is_empty());
         assert_eq!(s.catalog.photos().count(), 1);
@@ -6388,11 +6402,41 @@ fn legacy_copy_as_dng_restores_only_the_matching_converted_sensor() {
             assert_eq!(report.restored, [id.0], "{report:?}");
             assert!(report.failed.is_empty(), "{report:?}");
             assert_eq!(photo.content_hash, expected);
-            assert_eq!(photo.file_size, std::fs::metadata(original).unwrap().len());
+            assert_eq!(photo.file_size, std::fs::metadata(&original).unwrap().len());
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(s.catalog.photo(id).unwrap(), &before);
+            std::fs::remove_file(&original).unwrap();
+            let recovered = crate::import::import_with(&mut s, &[raw_path], &opts).unwrap();
+            assert_eq!(recovered.restored, [id.0], "{recovered:?}");
+            assert_eq!(s.catalog.photo(id).unwrap().content_hash, expected);
         }
     }
+}
+
+#[test]
+fn missing_first_conversion_does_not_make_an_ownerless_duplicate() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    let dir = super::TestDir::new("missing-conversion-duplicate");
+    let destination = dir.join("copies");
+    let paths = ["first.orf", "second.orf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    let bytes = crate::files::tests::sensor_orf();
+    for path in &paths {
+        std::fs::write(path, &bytes).unwrap();
+    }
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(destination.to_string_lossy().into()),
+        organize: Organize::Flat,
+        convert_dng: true,
+        ..Default::default()
+    };
+    let mut session = Session::new().with_fs();
+    let mut job = ImportJob::new(&mut session, opts.clone()).unwrap();
+    let batch = job.prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+    std::fs::remove_file(destination.join("first.dng")).unwrap();
+    let result = commit_prepared(&mut session, &opts, job.now(), batch).unwrap();
+    assert!(result.duplicates.is_empty() && result.imported.is_empty(), "{result:?}");
+    assert_eq!(result.failed.len(), 2);
 }
 
 #[test]

@@ -317,7 +317,11 @@ pub fn write_new_unique_open(candidates: &mut dyn Iterator<Item = PathBuf>, data
     })();
     // after a hard link the temp name is a second name of the new file; after a rename it's gone
     let _ = fs::remove_file(&tmp);
-    r.map(|path| (path, file))
+    let path = r?;
+    if !names_handle(&path, &file) {
+        return Err(io::Error::other("the published file changed during verification"));
+    }
+    Ok((path, file))
 }
 
 /// Give the complete temp file `tmp` (in the same folder) the name `path`, unless that is taken
@@ -393,7 +397,35 @@ fn same_content(f: &mut File, data: &[u8]) -> io::Result<bool> {
 }
 
 #[cfg(windows)]
-pub use lightcraft_wincolor::open_file_id;
+pub fn open_file_id(file: &File) -> Option<(u64, [u8; 16])> {
+    // FAT and some shares provide only the older volume and file index pair.
+    lightcraft_wincolor::open_file_id(file).or_else(|| {
+        let (volume, index) = windows_file_id(file).ok()?;
+        (index != 0).then_some((volume, u128::from(index).to_le_bytes()))
+    })
+}
+
+/// Check publication against the handle that passed readback. Never follow a substituted symlink.
+pub fn names_handle(path: &Path, file: &File) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|m| m.ino() != 0 && (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let Some(id) = open_file_id(file) else { return false };
+        File::open(path).is_ok_and(|current| open_file_id(&current) == Some(id))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        file.metadata().is_ok_and(|m| m.len() == meta.len() && m.modified().ok() == meta.modified().ok())
+    }
+}
 
 /// Do `a` and `b` name the same existing file (through hard links, symlinks, `..`,
 /// case-insensitive names)?
@@ -497,6 +529,18 @@ fn same_file_id(a: (u64, u64), b: (u64, u64), strict: bool) -> io::Result<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn published_name_must_still_refer_to_verified_file() {
+        let dir = temp("published-identity");
+        let path = dir.join("out");
+        let (_, file) = write_new_unique_open(&mut std::iter::once(path.clone()), b"original").unwrap();
+        assert!(names_handle(&path, &file));
+        fs::rename(&path, dir.join("old")).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        assert!(!names_handle(&path, &file));
+    }
 
     #[cfg(windows)]
     #[test]
