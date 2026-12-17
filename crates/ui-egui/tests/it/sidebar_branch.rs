@@ -155,7 +155,7 @@ fn option_click_opens_and_folds_folders_keywords_and_dates() {
 fn option_click_in_local_folds_everything_and_opens_one_row() {
     let root = std::env::temp_dir().join(format!("lc-branch-local-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::create_dir_all(root.join("a").join("b")).unwrap();
     let path = root.to_string_lossy().to_string();
     let mut h = start(Session::new());
     h.app.run("local.addRoot", json!({"path": path})).unwrap();
@@ -244,10 +244,10 @@ fn cmd_arrows_expand_and_collapse_all_subfolders_in_folders_and_local() {
     // Local folder tree: Ctrl/Cmd+Right expands nested subfolders on disk and Ctrl/Cmd+Left collapses them.
     let root = std::env::temp_dir().join(format!("lc-keys-local-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("shoot/RAW")).unwrap();
+    std::fs::create_dir_all(root.join("shoot").join("RAW")).unwrap();
     let root_s = root.to_string_lossy().to_string();
     let shoot_s = root.join("shoot").to_string_lossy().to_string();
-    let raw_s = root.join("shoot/RAW").to_string_lossy().to_string();
+    let raw_s = root.join("shoot").join("RAW").to_string_lossy().to_string();
     h.app.run("local.addRoot", json!({"path": root_s})).unwrap();
     frames(&mut h);
 
@@ -359,12 +359,12 @@ fn cmd_arrows_operate_on_focused_item_not_selected_item() {
     let _ = std::fs::remove_dir_all(&base);
     let root_a = base.join("a-selected");
     let root_b = base.join("b-focused");
-    std::fs::create_dir_all(root_a.join("nested/deep")).unwrap();
-    std::fs::create_dir_all(root_b.join("shoot/RAW")).unwrap();
+    std::fs::create_dir_all(root_a.join("nested").join("deep")).unwrap();
+    std::fs::create_dir_all(root_b.join("shoot").join("RAW")).unwrap();
     let a_s = root_a.to_string_lossy().to_string();
     let b_s = root_b.to_string_lossy().to_string();
     let a_child = format!("source:local:{}", root_a.join("nested").to_string_lossy());
-    let b_raw = format!("source:local:{}", root_b.join("shoot/RAW").to_string_lossy());
+    let b_raw = format!("source:local:{}", root_b.join("shoot").join("RAW").to_string_lossy());
     h.app.run("local.addRoot", json!({"path": a_s})).unwrap();
     h.app.run("local.addRoot", json!({"path": b_s})).unwrap();
     frames(&mut h);
@@ -391,7 +391,7 @@ fn local_automation_selects_and_returns_overlapping_place() {
     let base = std::env::temp_dir().join(format!("lc-overlap-local-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let pics = base.join("Pictures");
-    let raw = pics.join("2026/RAW");
+    let raw = pics.join("2026").join("RAW");
     std::fs::create_dir_all(&raw).unwrap();
     let base_s = base.to_string_lossy().to_string();
     let pics_s = pics.to_string_lossy().to_string();
@@ -435,8 +435,8 @@ fn local_automation_selects_and_returns_overlapping_place() {
 fn folder_branch_automation_refuses_what_it_cannot_do() {
     let base = std::env::temp_dir().join(format!("lc-refuse-local-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(base.join("shoot/RAW")).unwrap();
-    std::fs::create_dir_all(base.join("fresh/deep")).unwrap();
+    std::fs::create_dir_all(base.join("shoot").join("RAW")).unwrap();
+    std::fs::create_dir_all(base.join("fresh").join("deep")).unwrap();
     std::fs::create_dir_all(base.join(".private")).unwrap();
     std::fs::write(base.join("notes.txt"), "").unwrap();
     let base_s = base.to_string_lossy().to_string();
@@ -484,7 +484,7 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     assert_eq!(r["result"]["path"], base.join("shoot").to_string_lossy().to_string(), "the path the row is keyed by");
 
     // Explicit Local path without `kind`: an uncached folder reports pending rather than unknown, then resolves to `local`.
-    let uncached = base.join("fresh/deep");
+    let uncached = base.join("fresh").join("deep");
     let uncached_s = uncached.to_string_lossy().to_string();
     let first = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"path": uncached_s}}), T);
     if first["ok"] == false {
@@ -564,10 +564,10 @@ fn browsed_folder_under_hidden_ancestor_expands_under_transient_place() {
     let base = std::env::temp_dir().join(format!("lc-hidden-ancestor-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let home = base.join("home");
-    let photos = home.join(".dot/Photos");
-    let raw = photos.join("Trip/RAW");
+    let photos = home.join(".dot").join("Photos");
+    let raw = photos.join("Trip").join("RAW");
     let child = raw.join("Selects");
-    let shoot = home.join(".dot2/Shoot");
+    let shoot = home.join(".dot2").join("Shoot");
     let shoot_child = shoot.join("Selects");
     std::fs::create_dir_all(&child).unwrap();
     std::fs::create_dir_all(&shoot_child).unwrap();
