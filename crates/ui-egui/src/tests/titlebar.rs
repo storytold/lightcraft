@@ -196,6 +196,33 @@ fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
     assert!(h.window_commands.is_empty(), "double-clicking the panel must leave the window alone");
 }
 
+#[test]
+fn shrinking_the_window_moves_the_floating_panel_hit_area_with_it() {
+    let mut h = integrated();
+    let p = empty_spot(&h);
+    let params = json!({"operation": "float", "panel": "tools", "rect": [380.0, 4.0, 780.0, 500.0]});
+    let r = h.request("engine.execute", json!({"command": "ui.dock", "params": params}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    play(&mut h);
+    assert!(!crate::docking::floating_window_at(&h.view.ctx, p));
+    let resize = |h: &mut Headless, width| {
+        let r = h.request("ui.resize", json!({"width": width, "height": 800}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        play(h);
+    };
+    resize(&mut h, 780);
+    assert!(crate::docking::floating_window_at(&h.view.ctx, p));
+    let r = h.request("ui.click", json!({"x": p.x, "y": p.y, "count": 2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    play(&mut h);
+    let r = h.request("ui.drag", json!({"x": p.x, "y": p.y, "toX": p.x + 120.0, "toY": p.y + 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    play(&mut h);
+    assert!(h.window_commands.is_empty(), "{:?}", h.window_commands);
+    resize(&mut h, 1200);
+    assert!(!crate::docking::floating_window_at(&h.view.ctx, p));
+}
+
 // A dialog on the integrated title bar behaves like a macOS sheet: the backdrop leaves the bar
 // undimmed (the window buttons AppKit draws over it stay lit beside a bar that looks live), while
 // the bar's own controls stay inactive.
