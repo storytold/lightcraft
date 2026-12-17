@@ -105,6 +105,12 @@ impl Fixture {
             self.click(OPTIONS);
         }
     }
+    /// Lets a popover that closed finish fading out: until then it is painted, but takes no click.
+    fn fade_out(&mut self) {
+        for _ in 0..40 {
+            self.frame(vec![]);
+        }
+    }
     fn frame(&mut self, mut events: Vec<Event>) {
         assert_eq!(self.app.session.catalog.photos().count(), 2);
         assert!(self.app.session.library.is_none() && self.app.session.library_folder.is_none());
@@ -501,6 +507,7 @@ fn tool_overlay_disabled_sizing_and_measurement_cannot_open_pick_or_replay_a_clo
                 f.unchanged(&document, &neighbors, false);
                 assert_eq!(f.app.ui.tool_overlay, ToolOverlay::Auto);
                 assert_eq!(f.app.ui.toast, toast);
+                f.fade_out();
                 f.show_options();
                 f.choose(ToolOverlay::Always);
                 f.unchanged(&document, &neighbors, false);

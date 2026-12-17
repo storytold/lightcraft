@@ -94,6 +94,12 @@ impl Fixture {
             }
         }
     }
+    /// Lets a popover that closed finish fading out: until then it is painted, but takes no click.
+    fn fade_out(&mut self) {
+        for _ in 0..40 {
+            self.frame(vec![]);
+        }
+    }
     fn frame(&mut self, mut events: Vec<Event>) {
         assert!(self.app.session.library.is_none() && self.app.session.library_folder.is_none());
         assert!(self.app.session.media.rendered.disk().is_none());
@@ -454,6 +460,7 @@ fn overlay_parent_disabled_measurement_and_sizing_cannot_edit_or_replay() {
         f.frame(vec![]);
         assert_eq!(f.snapshot(), before, "speculative input must not replay after normal rendering resumes");
         // (a popover that was not drawn for real comes back closed)
+        f.fade_out();
         f.show_options();
         // A deliberate fresh action, not a state setter, still works after the inert passes.
         f.click(PINS);
