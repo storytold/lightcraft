@@ -989,13 +989,13 @@ mod tests {
         let has = |w: &[(String, egui::Rect)], p: &std::path::Path| w.iter().any(|(id, _)| id == &format!("source:local:{}", p.to_string_lossy()));
 
         let widgets = settle(&mut time);
-        assert!(has(&widgets, &root.join("c/leaf")), "c should expand and expose c/leaf");
+        assert!(has(&widgets, &root.join("c").join("leaf")), "c should expand and expose c/leaf");
 
-        std::fs::create_dir_all(root.join("a/grand")).unwrap();
+        std::fs::create_dir_all(root.join("a").join("grand")).unwrap();
         time += 3.0;
         let widgets = settle(&mut time);
-        assert!(has(&widgets, &root.join("a/grand")), "a's refreshed listing should show grand");
-        assert!(has(&widgets, &root.join("c/leaf")), "completing a's listing must not revoke sibling c's expansion");
+        assert!(has(&widgets, &root.join("a").join("grand")), "a's refreshed listing should show grand");
+        assert!(has(&widgets, &root.join("c").join("leaf")), "completing a's listing must not revoke sibling c's expansion");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
