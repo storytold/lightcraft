@@ -233,3 +233,19 @@ fn performance_tab_shows_where_ai_masks_run() {
         assert_eq!(rect(&h, "settings:aiMasksDevice").min, device.min, "the device line stays put");
     }
 }
+
+// Scenario: About opens again after OK closed it, with its OK on screen (#6039: the second About showed nothing, and its
+// backdrop took every click, so the app could only be quit)
+#[test]
+fn about_opens_again_after_ok_closed_it() {
+    let mut h = demo([1400.0, 900.0]);
+    for _ in 0..2 {
+        open(&mut h, "app.about");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
+        assert!(screen.contains_rect(rect(&h, "button:dialogOk")), "About's OK is on screen");
+        let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        assert!(h.app.ui.dialog.is_none(), "OK closed About");
+    }
+}
