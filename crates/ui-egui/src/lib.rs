@@ -95,6 +95,7 @@ mod app;
 mod auto_settings;
 mod caches;
 mod clock;
+mod negative_task;
 mod services;
 
 #[cfg(test)]
@@ -251,6 +252,8 @@ pub struct LightcraftApp {
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
     /// its own, so it must not end a drag the window's pointer is still holding.
     drawing_offscreen: bool,
+    /// Pointer inactivity state for auto-hiding the cursor in full-screen preview (#5532).
+    fullscreen_cursor: app::FullscreenCursor,
     /// Escape seen before the framework routes the input away from egui.
     drop_cancel_requested: bool,
     /// Synthetic input events (from the control channel) injected one step per frame.

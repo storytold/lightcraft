@@ -29,3 +29,7 @@ The scopes' colour space choice (#5362) labels its spaces **sRGB**, **Display P3
 ## Convert Negative toning controls
 
 The Convert Negative panel's Advanced controls for the film model are labelled **Border**, **Color Separation**, **Highlight Hue**, **Highlight Amount**, **Highlight Reach**, **Shadow Hue**, **Shadow Amount**, **Shadow Reach**, **Mid-tone Hue**, **Mid-tone Amount**, **Highlight Roll-off** and **Shadow Roll-off** (under the small headings Highlight Tint, Shadow Tint and Mid-tone Tint). They are plain descriptive words for what each control does to the film model (the measurement border, the colour separation before the tone curve, the colour of the toning, how far it reaches, the roll-off into white and black). Checked 2026-12-16 against the naming standard's rules; no trademark search was run, since no product name is used.
+
+## Measure Selection as a Roll and Negative Measurement
+
+The button that measures several selected scans of film negatives together (#5780) is labelled **Measure Selection as a Roll**, and the settings group that holds a scan's measurement in the copy, paste, sync and preset checklists is **Negative Measurement** (its partner is **Convert Negative**). Both are plain descriptive words for what they do: a roll is a roll of film, and the measurement is the scan's measurement. They use no other product's feature name. Checked 2026-12-16 against the naming standard's rules; no trademark search was run, since no product name is used.
