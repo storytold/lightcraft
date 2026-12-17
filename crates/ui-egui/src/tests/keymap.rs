@@ -568,6 +568,29 @@ fn full_screen_preview_steps_through_the_selected_photos_in_view_order() {
 }
 
 #[test]
+fn slideshow_keeps_the_preview_selection_until_it_changes_slides() {
+    let library = SyntheticLibrary::with_photos("keymap-preview-slideshow", 6);
+    let mut h = detail(library.app());
+    let vis = h.app.session.visible_cloned();
+    let chosen = [vis[4], vis[0], vis[2]];
+    h.app.run("library.select", json!({"ids":chosen, "active":vis[0]})).unwrap();
+    let playback = json!({"manual":true,"randomOrder":false,"fadeDuration":0});
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    assert!(h.app.run("view.slideshow", json!({"seed":"invalid"})).is_err());
+    assert_eq!(h.app.session.selection.ids, [vis[0]], "a failed start leaves preview in control");
+    h.app.run("view.slideshow", playback.clone()).unwrap();
+    h.app.run("slideshow.end", json!({})).unwrap();
+    assert_eq!(h.app.session.selection.ids, chosen);
+    assert_eq!(h.app.session.active(), Some(vis[0]));
+
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.app.run("view.slideshow", playback).unwrap();
+    h.app.run("slideshow.next", json!({})).unwrap();
+    h.app.run("slideshow.end", json!({})).unwrap();
+    assert_eq!(h.app.session.selection.ids, [vis[1]], "playback follows the full view");
+}
+
+#[test]
 fn preview_confirms_and_deletes_only_the_displayed_photo() {
     let library = SyntheticLibrary::with_photos("keymap-preview-delete", 5);
     let mut h = detail(library.app());

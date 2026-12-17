@@ -81,6 +81,11 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
         return Err("no photos to show".into());
     };
     let play = play.with_titles(intro, ending);
+    // A successful start takes over from preview. Restore its selection
+    // before playback decides whether the first slide needs a new one.
+    if app.ui.previewing_selection() {
+        super::compare::finish_preview(app);
+    }
     let first = play.current_photo().or_else(|| play.upcoming(1).first().and_then(|i| i.photo()));
     if let Some(first) = first.filter(|f| app.session.active() != Some(*f)) {
         let _ = app.run("library.select", json!({"ids": [first.0]}));
@@ -88,7 +93,6 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
     let (_, slides) = play.position();
     let out = json!({"slides": slides, "seed": seed, "settings": play.settings().to_json()});
     app.ui.slideshow = Some(Box::new(Run { play, controls_until: 0.0, pointer: None, unrenderable: Vec::new() }));
-    app.ui.preview_selection = Default::default();
     app.ui.fullscreen = true;
     app.ui.zoom = crate::state::Zoom::Fit;
     app.ui.tool.clear();
