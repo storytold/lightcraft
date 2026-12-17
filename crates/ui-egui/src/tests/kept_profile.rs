@@ -75,3 +75,15 @@ fn a_mixed_metadata_read_shows_the_kept_profile_and_the_failure_apart() {
     assert_eq!(app.ui.metadata_failed_toast.as_ref().map(|t| t.0.as_str()), Some(failed.as_str()));
     assert_eq!(crate::app::metadata_read_failures(&json!({"keptOwnProfile": 1})), None, "no failure: the profile notice alone");
 }
+
+/// A Read Metadata from File that reads every photo, after one that couldn't read a photo, clears the earlier failure
+/// line: the new result shows alone. Before, the earlier failure stayed under it until its own expiry.
+#[test]
+fn a_clean_metadata_read_clears_an_earlier_failure_line() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+    app.after_command("photo.readMetadataFromFile", &json!({}), &Ok(json!({"failed": [{"id": 7, "error": "no readable sidecar"}]})));
+    assert!(app.ui.metadata_failed_toast.is_some());
+    app.after_command("photo.readMetadataFromFile", &json!({}), &Ok(json!({"read": [{"id": 7, "from": "/a.xmp"}], "failed": []})));
+    assert_eq!(app.ui.metadata_failed_toast, None, "the earlier failure is gone");
+    assert!(crate::panels::shown_toast(&app.ui, app.tick_now()).is_none_or(|(shown, _)| !shown.contains("no readable sidecar")));
+}

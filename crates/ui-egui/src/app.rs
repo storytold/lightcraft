@@ -502,10 +502,10 @@ impl LightcraftApp {
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
+            // (a read with no failures clears an earlier read's: it would otherwise stay beside the new result)
             Ok(v) if id == "photo.readMetadataFromFile" => {
-                if let Some(message) = metadata_read_failures(v) {
-                    self.ui.metadata_failed_toast = Some((message, self.tick_now() + ERROR_TOAST_SECONDS));
-                }
+                let until = self.tick_now() + ERROR_TOAST_SECONDS;
+                self.ui.metadata_failed_toast = metadata_read_failures(v).map(|message| (message, until));
             }
             Ok(v) if id == "faces.renamePerson" => {
                 let to = v["to"].as_str().unwrap_or("").to_string();
