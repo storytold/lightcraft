@@ -56,10 +56,11 @@ editor set in Settings ▸ External Editing again, or PhotoCraft (by name or by 
 then starts the PhotoCraft Settings names); an empty `app` is the same as none, and an `app` that is not a string is refused. Neither `ui.set` nor typing or pasting there
 (`ui.text`, `ui.key`, `ui.clipboard`) changes which editors those are. While the user types in one of those two fields,
 input that may edit text waits for a frame without the user's typing; `ui.move`, `ui.hoverWidget`, `ui.scroll` and
-`ui.zoom` edit nothing and go ahead, unless the client holds a modifier. A paste of the system clipboard a client
+`ui.zoom` edit nothing and go ahead, unless the client still holds a modifier from an earlier `ui.key` or click; the
+`modifiers` given with a `ui.scroll` do not make it wait. A paste of the system clipboard a client
 asks for, by `ui.clipboard` or from a field's menu, is taken back if it lands in one of those fields, one host paste for
-each request; when the host never answers (an empty clipboard, or a prompt that drops its answer), the user's own
-next paste there is taken back instead. Implementation:
+each request; when the host never answers (an empty clipboard), the user's own next paste there is taken back instead. A
+prompt that drops the host's answer still counts it as answered. Implementation:
 `crates/ui-egui/src/control.rs` (methods) and `apps/lightcraft/src/control_server.rs` (transport).
 
 ## Agents in the open window

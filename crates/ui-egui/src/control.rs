@@ -449,7 +449,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     let (now, asked) = (&app.ui.settings, &u.settings);
                     if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
                         return err(
-                            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings ▸ External Editing, not by a client",
+                            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings → External Editing, not by a client",
                         );
                     }
                     if let Err(error) = u.fold_legacy_scope_key(p) {
@@ -971,7 +971,7 @@ pub(crate) fn gesture_events_at(
                     // programs Edit In starts (#2551)
                     None if clipboard.program => {
                         return Err(
-                            "ui.clipboard: no paste from the system clipboard into the programs Edit In starts: the user chooses those in Settings ▸ External Editing".into(),
+                            "ui.clipboard: no paste from the system clipboard into the programs Edit In starts: the user chooses those in Settings → External Editing".into(),
                         );
                     }
                     None => {
