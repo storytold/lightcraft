@@ -196,6 +196,9 @@ pub(crate) struct CommittedStep {
     pending: Option<usize>,
 }
 
+/// Verified input path, input hash and output hash for each conversion and its virtual copies.
+type ConversionHashes = HashMap<PhotoId, (String, String, String)>;
+
 /// One undo step: the inverse op and a label.
 #[derive(Clone, Debug)]
 pub struct UndoEntry {
@@ -216,7 +219,7 @@ pub struct UndoEntry {
     /// Session-only selection displaced by removing photos from the displayed album.
     album_selection: Option<Box<(lightcraft_catalog::AlbumId, Selection)>>,
     /// The file bytes changed in a verified lossless DNG conversion, but its sensor data was kept.
-    pub(crate) preserve_faces: bool,
+    pub(crate) preserve_faces: Option<Arc<ConversionHashes>>,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -1042,12 +1045,12 @@ impl Session {
     /// [`Session::commit`] for an op that brings its own white balance (a History step or version
     /// restore, a read of a sidecar): an Auto one is kept as it comes, not worked out again.
     pub(crate) fn commit_keeping_wb(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Keep, false)
+        self.commit_op(label, op, true, AutoWb::Keep, None)
     }
 
     /// A completed source read must leave newer pending reads usable.
     pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
-        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, false)
+        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, None)
     }
 
     /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
@@ -1067,11 +1070,18 @@ impl Session {
     }
 
     /// Convert verified equivalent sensor samples without discarding face results or the scan record.
-    pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Refresh, true)
+    pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op, verified: ConversionHashes) -> Result<()> {
+        self.commit_op(label, op, true, AutoWb::Refresh, Some(Arc::new(verified)))
     }
 
-    fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb, preserve_faces: bool) -> Result<()> {
+    fn commit_op(
+        &mut self,
+        label: &str,
+        mut op: Op,
+        invalidate_reads: bool,
+        auto_wb: AutoWb,
+        preserve_faces: Option<Arc<ConversionHashes>>,
+    ) -> Result<()> {
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
         // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
         self.auto_wb_memo.clear();
@@ -1083,7 +1093,7 @@ impl Session {
             self.end_interaction()?;
         }
         let fwd = op.clone();
-        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces) {
+        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref()) {
             Ok(inv) => (inv, None),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
                 let remaining = *remaining;
@@ -1126,7 +1136,7 @@ impl Session {
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
     fn apply_catalog(&mut self, op: Op) -> Result<Op> {
-        self.apply_through(op, Catalog::apply, true, false)
+        self.apply_through(op, Catalog::apply, true, None)
     }
 
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
@@ -1136,7 +1146,7 @@ impl Session {
         op: Op,
         apply: fn(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>,
         invalidate_reads: bool,
-        preserve_faces: bool,
+        preserve_faces: Option<&ConversionHashes>,
     ) -> Result<Op> {
         // Retain only the affected IDs while the catalog consumes the operation. Cloning an
         // import batch here would clone every photo, although commit already keeps the journal copy.
@@ -1236,8 +1246,8 @@ impl Session {
             self.media.forget(id);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if !preserve_faces {
-            for id in replaced {
+        for id in replaced {
+            if !preserve_faces.is_some_and(|verified| verified.contains_key(&id)) {
                 self.faces.content_replaced(id);
             }
         }
@@ -1287,7 +1297,7 @@ impl Session {
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         let fwd = op.clone();
-        let applied = self.apply_through(op, Catalog::apply, false, false);
+        let applied = self.apply_through(op, Catalog::apply, false, None);
         let changed = match &applied {
             Ok(_) => &fwd,
             Err(EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. })) => remaining,
@@ -1339,7 +1349,7 @@ impl Session {
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
         // Folder moves, partially applied file steps and lossless conversions stay on their own.
-        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces) {
+        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some()) {
             return;
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
@@ -1353,7 +1363,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares,
             album_selection: None,
-            preserve_faces: false,
+            preserve_faces: None,
         });
     }
 
@@ -1531,7 +1541,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
-            preserve_faces: e.preserve_faces,
+            preserve_faces: e.preserve_faces.clone(),
         });
         Ok(e.label)
     }
@@ -1559,7 +1569,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: e.stem_shares.clone(),
             album_selection: None,
-            preserve_faces: e.preserve_faces,
+            preserve_faces: e.preserve_faces.clone(),
         })
     }
 
@@ -1602,7 +1612,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
-            preserve_faces: e.preserve_faces,
+            preserve_faces: e.preserve_faces.clone(),
         });
         Ok(e.label)
     }
@@ -1677,7 +1687,27 @@ impl Session {
             entry.retry_inverse = inverses;
             return Err(EngineError::Other(format!("can't move the files back: {message}")));
         }
-        match self.apply_through(op.clone(), Catalog::apply, true, entry.preserve_faces) {
+        // The kept raw or generated DNG can be replaced while its history entry is pending.
+        let mut verified = entry.preserve_faces.as_deref().cloned();
+        if let Some(hashes) = &mut verified {
+            let mut reads = HashMap::new();
+            if let Op::Batch { ops } = &op {
+                for step in ops {
+                    if let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = step
+                        && let Some((original, raw, dng)) = hashes.get(id)
+                    {
+                        let expected = if path == original { raw } else { dng };
+                        let actual = reads.entry(path).or_insert_with(|| cmd::missing::file_hash(path));
+                        if actual.as_ref() != Some(expected) {
+                            hashes.remove(id);
+                        }
+                    }
+                }
+            } else {
+                hashes.clear();
+            }
+        }
+        match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op);
                 if !moves.is_empty() {

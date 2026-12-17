@@ -450,6 +450,9 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
             None => Ok(()),
         }
     })();
+    if !lightcraft_catalog::safe_file::names_handle(dst, &out) {
+        return Err(io::Error::other("the destination changed during copy verification"));
+    }
     match r {
         Ok(()) => Ok(out),
         Err(e) => {

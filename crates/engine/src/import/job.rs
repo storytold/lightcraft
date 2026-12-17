@@ -84,9 +84,10 @@ pub struct Prepared {
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
     pub(super) restore_checks: HashMap<PhotoId, RestoreCheck>,
+    pub(super) replacements: HashMap<String, RestoreCheck>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RestoreSource {
     path: String,
     hash: String,
@@ -100,6 +101,7 @@ pub(super) struct RestoreCheck {
     pub(super) stamp: Option<RestoreStamp>,
     content_matches: Option<bool>,
     pub(super) legacy_dng: Option<Box<ProbeInfo>>,
+    pub(super) is_dng: bool,
     // Windows does not expose the file change time through stable Rust. Hold the original
     // open without write or delete sharing from verification through catalog reconciliation.
     #[cfg(windows)]
@@ -155,35 +157,107 @@ pub(super) fn restore_stamp(path: &str) -> Option<RestoreStamp> {
 /// considered a redundant copy just because the path or bytes match.
 #[derive(Debug)]
 pub(super) struct CopyOutput {
-    stamp: Option<RestoreStamp>,
     #[cfg(unix)]
+    file: std::fs::File,
+    stamp: Option<RestoreStamp>,
+    #[cfg(any(unix, windows))]
     verified_hash: Option<String>,
+    #[cfg(windows)]
+    guard: Option<std::fs::File>,
     #[cfg(windows)]
     identity: Option<(u64, [u8; 16])>,
 }
 
 impl CopyOutput {
-    pub(super) fn new(file: std::fs::File, expected: Option<&str>) -> Self {
+    pub(super) fn new(file: std::fs::File, expected: Option<&str>, path: &str) -> Self {
+        #[cfg(not(windows))]
+        let _ = path;
+        #[cfg(windows)]
+        let identity = lightcraft_catalog::safe_file::open_file_id(&file);
+        #[cfg(windows)]
+        let guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Last-write time settles when the writer closes. Deny writes, check identity
+            // during the worker's readback and through the catalog decision.
+            drop(file);
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 4)
+                .open(path)
+                .ok()
+                .filter(|f| identity.is_some() && lightcraft_catalog::safe_file::open_file_id(f) == identity)
+        };
+        #[cfg(windows)]
+        let stamp = guard.as_ref().and_then(|f| f.metadata().ok()).and_then(RestoreStamp::from_metadata);
+        #[cfg(windows)]
+        let verified_hash =
+            expected.filter(|h| guard.as_ref().zip(stamp).is_some_and(|(file, stamp)| verified_bytes(file, stamp, h))).map(str::to_owned);
+        #[cfg(not(windows))]
         let stamp = file.metadata().ok().and_then(RestoreStamp::from_metadata);
         // Publishing an output can change its ctime. Bind the stamp available after publication
         // to the verified bytes on the worker, before the catalog thread sees the DNG.
         #[cfg(unix)]
         let verified_hash = {
             use std::io::Seek;
-            let mut file = file;
-            expected.filter(|hash| stamp.is_some_and(|stamp| file.rewind().is_ok() && verified_bytes(&file, stamp, hash))).map(str::to_owned)
+            let mut file = &file;
+            expected.filter(|hash| stamp.is_some_and(|stamp| file.rewind().is_ok() && verified_bytes(file, stamp, hash))).map(str::to_owned)
         };
         #[cfg(unix)]
         let stamp = stamp.filter(|_| expected.is_none() || verified_hash.is_some());
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = expected;
         Self {
             stamp,
             #[cfg(unix)]
+            file,
+            #[cfg(any(unix, windows))]
             verified_hash,
             #[cfg(windows)]
-            identity: lightcraft_catalog::safe_file::open_file_id(&file),
+            guard,
+            #[cfg(windows)]
+            identity,
         }
+    }
+
+    /// Claim the directory entry before unlinking it. A replacement that raced the original
+    /// check is restored without overwriting a later arrival, or reported at its recovery path.
+    pub(super) fn remove(self, path: &str, expected: Option<&str>) -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::{fs, io};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if !self.is_current(path, expected) {
+            return Err(io::Error::other("the copy changed before cleanup"));
+        }
+        let source = Path::new(path);
+        let parent = source.parent().ok_or_else(|| io::Error::other("missing parent directory"))?;
+        let dir = parent.join(format!(".lc-clean-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        let claimed = dir.join("copy");
+        let result = fs::rename(source, &claimed).and_then(|_| {
+            #[cfg(unix)]
+            let ours = lightcraft_catalog::safe_file::names_handle(&claimed, &self.file);
+            #[cfg(windows)]
+            let ours = self.guard.as_ref().is_some_and(|file| lightcraft_catalog::safe_file::names_handle(&claimed, file));
+            #[cfg(not(any(unix, windows)))]
+            let ours = false;
+            if ours && fs::remove_file(&claimed).is_ok() {
+                return Ok(());
+            }
+            if fs::hard_link(&claimed, source).is_ok() && fs::remove_file(&claimed).is_ok() {
+                Err(io::Error::other("cleanup skipped, the file was kept"))
+            } else {
+                Err(io::Error::other(format!("cleanup skipped, file kept at {}", claimed.display())))
+            }
+        });
+        drop(self);
+        let _ = fs::remove_dir(dir);
+        result
     }
 
     pub(super) fn is_current(&self, path: &str, expected: Option<&str>) -> bool {
@@ -207,18 +281,10 @@ impl CopyOutput {
         }
         #[cfg(windows)]
         {
-            let Ok(file) = crate::read_file::open_for_read(path) else { return false };
-            let identity = lightcraft_catalog::safe_file::open_file_id(&file);
-            // On Windows the last write time can update when the writer closes, and a later
-            // writer can restore it. When a content hash is available, check the actual bytes.
-            identity.is_some()
-                && identity == self.identity
-                && self.stamp.is_some_and(|old| old.len == stamp.len)
-                && expected.map_or(self.stamp == Some(stamp), |hash| {
-                    verified_bytes(&file, stamp, hash)
-                        && copy_path_stamp(path) == Some(stamp)
-                        && crate::read_file::open_for_read(path).ok().and_then(|f| lightcraft_catalog::safe_file::open_file_id(&f)) == identity
-                })
+            self.guard.is_some()
+                && self.stamp == Some(stamp)
+                && expected.is_none_or(|hash| self.verified_hash.as_deref() == Some(hash))
+                && crate::read_file::open_for_read(path).is_ok_and(|f| lightcraft_catalog::safe_file::open_file_id(&f) == self.identity)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -277,7 +343,7 @@ pub(super) struct ReadyFile {
     pub(super) path: String,
     pub(super) stored: String,
     pub(super) info: ProbeInfo,
-    /// Copy as DNG's original input identity: an alias for this job's duplicate lookup, and in
+    /// Copy as DNG keeps the input identity for later duplicate lookups. In
     /// Fresh mode it also picks the trashed photos of the input raw that the import replaces.
     pub(super) input_hash: Option<String>,
     pub(super) copy: Option<CopyOutput>,
@@ -410,6 +476,92 @@ pub(super) fn normalize_import_path(path: &str) -> String {
     if cfg!(windows) { path.replace('\\', "/").to_lowercase() } else { path.to_owned() }
 }
 
+fn check_file(path: String, hash: String) -> RestoreCheck {
+    #[cfg(windows)]
+    let read_guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).ok()
+    };
+    let stamp = restore_stamp(&path);
+    #[cfg(windows)]
+    let stamp = stamp.filter(|_| read_guard.is_some());
+    let content_matches = stamp.and_then(|_| crate::cmd::missing::file_hash(&path)).map(|actual| actual == hash);
+    let stamp = stamp.filter(|stamp| content_matches.is_some() && restore_stamp(&path) == Some(*stamp));
+    RestoreCheck {
+        path,
+        hash,
+        stamp,
+        content_matches,
+        legacy_dng: None,
+        is_dng: false,
+        #[cfg(windows)]
+        _read_guard: read_guard,
+    }
+}
+
+type RestoreResult = (RestoreCheck, Option<RestoreCheck>);
+
+/// A blocked share must not hold the import open after Cancel. The verification thread
+/// owns only read-only inputs. Dropping its receiver discards any late result.
+fn verify_restore(
+    source: RestoreSource,
+    incoming: Option<(String, String)>,
+    previous: Option<RestoreCheck>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<RestoreResult> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if cancel.load(Relaxed) {
+        return None;
+    }
+    let work = move || {
+        let RestoreSource { path, hash, format } = source;
+        let mut original =
+            previous.filter(|c| c.stamp.is_some() && c.stamp == restore_stamp(&path)).unwrap_or_else(|| check_file(path.clone(), hash.clone()));
+        let mut replacement = None;
+        if original.content_matches != Some(true)
+            && let Some((input, input_format)) = incoming
+        {
+            let mut candidate = check_file(input.clone(), hash.clone());
+            if format.eq_ignore_ascii_case("DNG")
+                && !input_format.is_empty()
+                && !input_format.eq_ignore_ascii_case("DNG")
+                && candidate.content_matches == Some(true)
+                && !cfg!(target_arch = "wasm32")
+            {
+                candidate.is_dng = crate::read_file::read_regular(&input, crate::read_file::MAX_MEDIA_BYTES)
+                    .is_ok_and(|bytes| lightcraft_raw::probe_info(&bytes).is_ok_and(|r| r.format == lightcraft_raw::RawFormat::Dng));
+                if !candidate.is_dng && original.legacy_dng.is_none() && original.stamp.is_some() {
+                    original.legacy_dng = probe_legacy_dng(&path, &input, &hash).filter(|_| original.stamp == restore_stamp(&path)).map(Box::new);
+                }
+            }
+            replacement = Some(candidate);
+        }
+        (original, replacement)
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        Some(work())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        let (tx, rx) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("lc-restore-check".into())
+            .spawn(move || {
+                let _ = tx.send(work());
+            })
+            .ok()?;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(40)) {
+                Ok(result) => return Some(result),
+                Err(RecvTimeoutError::Timeout) if !cancel.load(Relaxed) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
 /// Older Copy as DNG records kept the input hash. Repair the record only when the input still
 /// has that hash and the DNG still contains the input's sensor samples.
 fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
@@ -422,11 +574,16 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     if lightcraft_preview::hash_bytes(&bytes).to_string() != hash {
         return None;
     }
-    let source = lightcraft_raw::decode(&bytes).ok()?;
+    let mut source = lightcraft_raw::decode(&bytes).ok()?;
+    crate::camera_preview::with_starting_colour(&mut source, &bytes);
     drop(bytes);
+    let reference = lightcraft_raw::write_dng(&source, &Default::default()).ok()?;
+    drop(source);
+    let source = lightcraft_raw::decode(&reference).ok()?;
+    drop(reference);
     let bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
     let dng = lightcraft_raw::decode(&bytes).ok()?;
-    if dng.format != lightcraft_raw::RawFormat::Dng || source.cfa != dng.cfa || !crate::cmd::convert::same_raw_samples(&source, &dng) {
+    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&source, &dng) {
         return None;
     }
     drop((source, dng));
@@ -608,6 +765,11 @@ impl ImportJob {
             if !p.local
                 && let Some(h) = &p.content_hash
             {
+                if !self.opts.convert_dng
+                    && let Some(raw) = p.imported_raw_hash()
+                {
+                    self.by_hash.entry(raw.to_owned()).or_insert(Some(p.id));
+                }
                 self.by_hash.insert(h.clone(), Some(p.id));
                 if p.deleted
                     && self.opts.on_deleted == OnDeleted::Restore
@@ -649,6 +811,12 @@ impl ImportJob {
                 Some((id, true, hash)) if !local => match verdict {
                     // ✕ before its size was looked at: nothing is decided about it, so it isn't promoted
                     Some(BrowsedFile::Unchecked) => {}
+                    Some(BrowsedFile::Unchanged) if self.opts.convert_dng => {
+                        // Size alone cannot justify discarding a generated output.
+                        self.cache.remove(&f);
+                        changed.insert(f.clone(), id);
+                        todo.push(f);
+                    }
                     Some(BrowsedFile::Changed) => {
                         changed.insert(f.clone(), id);
                         todo.push(f);
@@ -805,6 +973,18 @@ impl ImportJob {
                 Some(id) => Some((h.clone(), Some(id))),
                 None => self.by_hash.get(h).map(|existing| (h.clone(), *existing)),
             });
+            // A legacy conversion identified by its raw needs a new, verified DNG when
+            // the old one is missing. Never relink DNG facts directly to the raw.
+            let duplicate_of = duplicate_of.filter(|(_, id)| {
+                !(opts.convert_dng
+                    && mode == ImportMode::Copy
+                    && info.kind == MediaKind::Raw
+                    && !info.format.eq_ignore_ascii_case("DNG")
+                    && id.and_then(|id| self.restore_sources.get(&id)).is_some_and(|old| {
+                        old.format.eq_ignore_ascii_case("DNG")
+                            && std::fs::metadata(&old.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    }))
+            });
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
             // file is now (size, dimensions, content) as it joins the library
             if duplicate_of.is_none()
@@ -957,56 +1137,33 @@ impl ImportJob {
 
     /// Verify only the old originals this batch matched, on the preparation worker.
     fn prepare_restore_checks(&self, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
-        for item in &out.items {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
+        out.items.retain(|item| {
             let (id, incoming) = match item {
                 PreparedItem::Duplicate { path, existing, reason: "content" | "path", hash, restore: RestoreTarget::Decide { format }, .. } => (
                     existing.or_else(|| self.by_hash.get(hash.as_ref()?).copied().flatten()),
-                    format.as_deref().map(|format| (path.as_str(), format)),
+                    format.as_ref().map(|format| (path.clone(), format.clone())),
                 ),
                 PreparedItem::Ready(r) => (r.info.content_hash.as_ref().and_then(|hash| self.by_hash.get(hash).copied().flatten()), None),
                 _ => (None, None),
             };
-            let Some(id) = id else { continue };
-            let Some(RestoreSource { path, hash, format }) = self.restore_sources.get(&id) else { continue };
-            out.restore_checks.entry(id).or_insert_with(|| {
-                #[cfg(windows)]
-                let read_guard = {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    const FILE_SHARE_READ: u32 = 1;
-                    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).ok()
-                };
-                let stamp = restore_stamp(path);
-                #[cfg(windows)]
-                let stamp = stamp.filter(|_| read_guard.is_some());
-                let mut content_matches = None;
-                let mut legacy_dng = None;
-                let stamp = stamp.filter(|stamp| {
-                    content_matches = crate::cmd::missing::file_hash(path).map(|actual| actual == *hash);
-                    if content_matches != Some(true)
-                        && format.eq_ignore_ascii_case("DNG")
-                        && let Some((input, input_format)) = incoming
-                        && !input_format.is_empty()
-                        && !input_format.eq_ignore_ascii_case("DNG")
-                        && !cfg!(target_arch = "wasm32")
-                    {
-                        legacy_dng = probe_legacy_dng(path, input, hash).map(Box::new);
-                    }
-                    (content_matches.is_some() || legacy_dng.is_some()) && restore_stamp(path) == Some(*stamp)
-                });
-                RestoreCheck {
-                    path: path.clone(),
-                    hash: hash.clone(),
-                    stamp,
-                    content_matches,
-                    legacy_dng: legacy_dng.filter(|_| stamp.is_some()),
-                    #[cfg(windows)]
-                    _read_guard: read_guard,
-                }
-            });
-        }
+            let Some(id) = id else { return true };
+            let Some(source) = self.restore_sources.get(&id) else { return true };
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                out.cut_short = true;
+                return false;
+            }
+            let previous = out.restore_checks.remove(&id);
+            let result = verify_restore(source.clone(), incoming, previous, cancel);
+            let Some((check, replacement)) = result else {
+                out.cut_short = true;
+                return false;
+            };
+            out.restore_checks.insert(id, check);
+            if let Some(replacement) = replacement {
+                out.replacements.insert(replacement.path.clone(), replacement);
+            }
+            true
+        });
     }
 
     /// Run the transfers `plan` collected (on several threads) and append its items to `out` in
