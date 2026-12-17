@@ -39,6 +39,17 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Open the regular file at `path` when it is no larger than `max` bytes, returning it and its length.
+/// A link to a device or a FIFO is refused without blocking.
+pub fn open_regular_max(path: impl AsRef<Path>, max: u64) -> io::Result<(File, u64)> {
+    let (file, meta) = open_to_read(path.as_ref())?;
+    let len = meta.len();
+    if len > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{len} bytes is more than the {max} allowed")));
+    }
+    Ok((file, len))
+}
+
 /// The whole of the regular file at `path`, at most `max` bytes: a link to a device, a FIFO or a
 /// file that grows while it is read is refused, never read to EOF.
 pub fn read_regular(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
@@ -271,7 +282,13 @@ pub fn write_atomic_private(path: &Path, data: &[u8]) -> io::Result<()> {
 /// outputs that can always be recreated (exports, renders, screenshots); see the module docs.
 /// Anything that can't be made again goes through [`write_atomic`].
 pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
-    replace_with(path, false, false, &mut |w| w.write_all(data)).map(|_| ())
+    write_atomic_nosync_with(path, &mut |w| w.write_all(data)).map(|_| ())
+}
+
+/// [`write_atomic_nosync`] with streamed content: `fill` writes it (an error aborts and leaves the
+/// old file). Returns the length written.
+pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
+    replace_with(path, false, false, fill)
 }
 
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
