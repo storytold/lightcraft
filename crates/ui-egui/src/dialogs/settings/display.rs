@@ -116,12 +116,16 @@ pub(super) fn interface_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Toke
     });
     if app.title_bar_icon_hideable {
         let mut show_logo = app.ui.settings.show_app_logo;
-        let r = ui.checkbox(&mut show_logo, crate::i18n::tr("Show application logo in title bar"));
+        let r = ui.checkbox(&mut show_logo, crate::i18n::tr("Show application logo in title bar (requires application restart)"));
         register(ui, "check:settings.showAppLogo".to_string(), r.rect);
         if r.changed() {
             let _ = crate::menus::run_ui_command(app, "view.appLogo", &serde_json::json!({"on": show_logo}));
         }
-        hint(ui, t, "Shows or hides the application icon in the window's title bar. The taskbar and Alt-Tab icons stay.");
+        hint(
+            ui,
+            t,
+            "Shows or hides the application icon in the window's title bar. Takes effect after restarting LightCraft; the taskbar and Alt-Tab icons stay.",
+        );
     }
     heading(ui, t, "Filmstrip");
     check(ui, "settings.filmNames", &mut app.ui.settings.film_names, "Show file names");

@@ -281,7 +281,8 @@ Both reply `{mode, darkTheme, lightTheme}`; the same values are `settings.appear
 XDG desktop portal, watched for changes rather than polled) and is dark when the system says nothing.
 `view.appLogo {on?}` (Windows only; no params toggles) shows or hides the application icon in the
 native title bar while keeping the taskbar and Alt-Tab icons and the system menu (`settings.showAppLogo`,
-default `true`), replying `{on}` or refusing on platforms that cannot hide the title-bar icon.
+default `true`; takes effect after restarting LightCraft), replying `{on}` or refusing on platforms that
+cannot hide the title-bar icon.
 Mask brushing uses the UI command `tool.brush` through `engine.execute`. With `{}` it activates
 painting on the current mask. `{"new": true}` creates a separate brush mask; `{"op": "add"}` or
 `{"op": "subtract"}` appends a brush component to the selected mask. Creating either starts in
