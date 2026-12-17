@@ -829,3 +829,35 @@ fn a_move_keeps_the_original_when_its_backup_is_gone_before_the_end() {
     assert!(card.join("a.png").is_file(), "the original stays: {r}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A synchronous Copy prepares the entire card before committing. Its verified outputs
+/// must not consume one descriptor each. Limit only the child running this test.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn copy_import_can_exceed_the_descriptor_limit() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    const CHILD: &str = "LIGHTCRAFT_TEST_COPY_DESCRIPTOR_LIMIT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::import_move::copy_import_can_exceed_the_descriptor_limit", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = Some(limit.current.unwrap_or(64).min(64));
+    setrlimit(Resource::Nofile, limit).unwrap();
+    let dir = super::TestDir::new("copy-descriptors");
+    let card = dir.join("card");
+    for i in 0..80 {
+        write_png(&card.join(format!("{i}.png")), i);
+    }
+    let mut s = session();
+    let p = json!({"paths":[card],"mode":"copy","destination":dir.join("dest"), "organize":"flat"});
+    let r = s.execute("library.import", &p).unwrap();
+    assert_eq!(len(&r, "failed"), 0, "{r}");
+    assert_eq!(len(&r, "imported"), std::fs::read_dir(card).unwrap().count());
+}

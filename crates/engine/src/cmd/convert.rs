@@ -51,15 +51,25 @@ fn existing_dng_names(path: &str) -> Vec<PathBuf> {
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Convert a copied raw on an import worker and keep the verified file handle, which later
-/// identifies the output when the raw copy is cleaned up and when the catalog reconciles it.
+#[derive(Debug)]
+pub(crate) enum CopyDngError {
+    Changed,
+    Conversion(String),
+}
+
+/// The path of a verified raw copy may have been reused. Only give the resulting DNG the
+/// original raw's alias if the bytes supplied to the encoder really have that hash.
 pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
-    packet: String,
-) -> std::result::Result<(String, crate::media::ProbeInfo, std::fs::File), String> {
-    let (dng, _, _) = encode_verified_dng(file_bytes, path, packet)?;
-    write_verified_dng(path, &dng)
+    expected: Option<&str>,
+) -> std::result::Result<(String, crate::media::ProbeInfo, std::fs::File), CopyDngError> {
+    let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
+    if expected.is_some_and(|h| h != hash) {
+        return Err(CopyDngError::Changed);
+    }
+    let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
+    write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
 }
 
 /// A matching DNG whose path is free is preferred. When every match is taken, return the first
@@ -71,7 +81,8 @@ fn write_or_find_dng_for(
     taken: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<(String, crate::media::ProbeInfo, bool, String), String> {
     let file_bytes = s.media.file_bytes.as_ref();
-    let (dng, decoded, input_hash) = encode_verified_dng(file_bytes, path, packet)?;
+    let (bytes, input_hash) = raw_input(file_bytes, path)?;
+    let (dng, decoded) = encode_verified_dng(bytes, path, packet)?;
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         return Ok((existing, info, true, input_hash));
     }
@@ -190,16 +201,16 @@ fn find_same_dng(
     first_taken
 }
 
-fn encode_verified_dng(
-    file_bytes: Option<&crate::merge::ByteReader>,
-    path: &str,
-    packet: String,
-) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage, String), String> {
+fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::result::Result<(Vec<u8>, String), String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
-        None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
+        None => crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?,
     };
     let input_hash = lightcraft_preview::hash_bytes(&bytes).to_string();
+    Ok((bytes, input_hash))
+}
+
+fn encode_verified_dng(bytes: Vec<u8>, path: &str, packet: String) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
     let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     crate::camera_preview::with_starting_colour(&mut raw, &bytes);
     drop(bytes);
@@ -209,7 +220,7 @@ fn encode_verified_dng(
     if !same_raw_samples(&back, &raw) {
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
-    Ok((dng, back, input_hash))
+    Ok((dng, back))
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {

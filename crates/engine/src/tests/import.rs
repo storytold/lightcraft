@@ -5953,7 +5953,7 @@ fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
         let raw = dir.join("source.orf");
         let sensor = crate::files::tests::sensor_orf();
         std::fs::write(&raw, &sensor).unwrap();
-        let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), String::new()).unwrap();
+        let (encoded, _, _) = crate::cmd::convert::write_dng_with(None, &raw.to_string_lossy(), None).unwrap();
         let dng = std::fs::read(encoded).unwrap();
         let mut changed = lightcraft_raw::decode(&sensor).unwrap();
         crate::camera_preview::with_starting_colour(&mut changed, &sensor);
@@ -5997,7 +5997,7 @@ fn copy_as_dng_with_local_match(promote: bool) {
     let dir = super::TestDir::new(&format!("copy-dng-local-output-{promote}"));
     let input = dir.join("sensor.nef");
     std::fs::write(&input, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
-    let (generated, _, _) = crate::cmd::convert::write_dng_with(None, &input.to_string_lossy(), String::new()).unwrap();
+    let (generated, _, _) = crate::cmd::convert::write_dng_with(None, &input.to_string_lossy(), None).unwrap();
     let browsed = dir.join("browsed.dng");
     std::fs::rename(generated, &browsed).unwrap();
     let expected = std::fs::read(&browsed).unwrap();

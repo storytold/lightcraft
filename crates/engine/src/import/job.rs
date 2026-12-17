@@ -123,6 +123,8 @@ pub(super) struct RestoreStamp {
     modified: std::time::SystemTime,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(unix)]
+    born: Option<std::time::SystemTime>,
     #[cfg(windows)]
     created: u64,
 }
@@ -145,6 +147,8 @@ impl RestoreStamp {
             modified: meta.modified().ok()?,
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(unix)]
+            born: meta.created().ok(),
             #[cfg(windows)]
             created: meta.creation_time(),
         })
@@ -159,8 +163,6 @@ pub(super) fn restore_stamp(path: &str) -> Option<RestoreStamp> {
 /// considered a redundant copy just because the path or bytes match.
 #[derive(Debug)]
 pub(super) struct CopyOutput {
-    #[cfg(unix)]
-    file: std::fs::File,
     stamp: Option<RestoreStamp>,
     #[cfg(any(unix, windows))]
     verified_hash: Option<String>,
@@ -210,8 +212,6 @@ impl CopyOutput {
         let _ = expected;
         Self {
             stamp,
-            #[cfg(unix)]
-            file,
             #[cfg(any(unix, windows))]
             verified_hash,
             #[cfg(windows)]
@@ -227,10 +227,19 @@ impl CopyOutput {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::{fs, io};
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let source = Path::new(path);
+        // Keep only the stamp between preparation and commit, even for a whole card in
+        // one batch. Pin the inode again for this one removal, including the rename.
+        #[cfg(unix)]
+        let guard = lightcraft_catalog::safe_file::open_regular(source, fs::OpenOptions::new().read(true))?
+            .ok_or_else(|| io::Error::other("the copy disappeared before cleanup"))?;
         if !self.is_current(path, expected) {
             return Err(io::Error::other("the copy changed before cleanup"));
         }
-        let source = Path::new(path);
+        #[cfg(unix)]
+        if !lightcraft_catalog::safe_file::names_handle(source, &guard) {
+            return Err(io::Error::other("the copy changed before cleanup"));
+        }
         let parent = source.parent().ok_or_else(|| io::Error::other("missing parent directory"))?;
         let dir = parent.join(format!(".lc-clean-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let builder = &mut fs::DirBuilder::new();
@@ -240,7 +249,7 @@ impl CopyOutput {
         let claimed = dir.join("copy");
         let result = fs::rename(source, &claimed).and_then(|_| {
             #[cfg(unix)]
-            let ours = lightcraft_catalog::safe_file::names_handle(&claimed, &self.file);
+            let ours = lightcraft_catalog::safe_file::names_handle(&claimed, &guard);
             #[cfg(windows)]
             let ours = self.guard.as_ref().is_some_and(|file| lightcraft_catalog::safe_file::names_handle(&claimed, file));
             #[cfg(not(any(unix, windows)))]
@@ -267,7 +276,8 @@ impl CopyOutput {
             let unchanged = Some(stamp) == self.stamp;
             // A change time moved by a chmod, an extended attribute or a sync tool makes no other file:
             // the same inode is still ours when its bytes are the verified ones.
-            let same_file = self.stamp.is_some_and(|old| (old.identity.0, old.identity.1) == (stamp.identity.0, stamp.identity.1));
+            let same_file =
+                self.stamp.is_some_and(|old| (old.identity.0, old.identity.1, old.born) == (stamp.identity.0, stamp.identity.1, stamp.born));
             match expected {
                 None => unchanged,
                 Some(hash) => {

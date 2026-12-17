@@ -169,7 +169,8 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         // decoding the raw twice and encoding it takes several times the file's size in memory
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, String::new()) {
+        use crate::cmd::convert::CopyDngError;
+        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref()) {
             Ok((dng, output, file)) => {
                 // The DNG is published and verified: the photo is imported with it. The raw copy goes
                 // only while it is still the file we wrote; one that stays is reported, not failed.
@@ -197,7 +198,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                     ..info
                 };
             }
-            Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
+            Err(CopyDngError::Conversion(e)) if copy.as_ref().is_some_and(|c| c.is_current(&stored, info.content_hash.as_deref())) => {
+                log::warn!("import {path}: copy as DNG: {e}");
+            }
+            Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
     }
     let backup = backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, info.content_hash.as_deref()));
