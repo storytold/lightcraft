@@ -241,9 +241,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
-                let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
-                lightcraft_develop::presets::deep_merge(&mut v, p);
-                let mut f = crate::cmd::filters::command_filter("library.filter", v)?;
+                let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
                 // a blank folder is no folder: no hidden "filters active" state
                 f.library_folder = f.library_folder.filter(|d| !d.trim().is_empty());
                 if f.library_folder.is_some() && s.source == LibrarySource::LibraryFolder {
@@ -252,9 +250,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 // checked like a smart album's rules when this call sets them: an unknown field or a value
                 // that can't match is an error, not an empty grid. Rules that stopped checking since
                 // (their album was deleted) don't block other filter changes.
-                if let Some(rules) = f.rule_set.as_mut() {
-                    rules.upgrade();
-                }
                 let sets_rules = p.get("ruleSet").is_some_and(|r| !r.is_null());
                 if let Some(problems) = f.rule_set.as_ref().filter(|_| sets_rules).map(|rs| rs.check(&s.catalog)).filter(|p| !p.is_empty()) {
                     return Err(bad("library.filter", problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));

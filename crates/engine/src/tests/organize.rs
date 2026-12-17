@@ -156,6 +156,49 @@ fn editing_a_missing_metadata_album_keeps_its_condition() {
 }
 
 #[test]
+fn saving_a_view_keeps_edits_beside_an_unrecognised_stored_missing_field() {
+    use lightcraft_catalog::{Album, AlbumId, Filter, Op};
+    let mut s = Session::with_demo();
+    // A smart album saved by a version that knows another metadata field.
+    let future = Filter { missing: Some("altText".into()), ..Filter::default() };
+    let id = s.catalog.alloc_album_id();
+    let mut album = Album::new(id, "Future field");
+    album.smart = Some(Box::new(future));
+    s.commit("Load album", Op::AddAlbum { album }).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": id.0})).unwrap();
+    s.execute("library.filter", &json!({"rating": 4})).unwrap();
+    let copy = s.execute("album.createSmart", &json!({"name": "Rated"})).unwrap();
+    s.execute("album.setRules", &json!({"id": id.0, "fromView": true})).unwrap();
+    for saved in [id, AlbumId(copy["id"].as_u64().unwrap())] {
+        let rules = s.catalog.album(saved).unwrap().smart.as_ref().unwrap();
+        assert_eq!(rules.missing.as_deref(), Some("altText"));
+        assert_eq!(rules.rating, 4);
+    }
+    // Editing another field is fine, but an explicit unknown key stays an error.
+    s.execute("album.setRules", &json!({"id": id.0, "rules": {"rating": 2}})).unwrap();
+    assert!(s.execute("album.setRules", &json!({"id": id.0, "rules": {"missing": "altText"}})).is_err());
+    let rules = s.catalog.album(id).unwrap().smart.as_ref().unwrap();
+    assert_eq!(rules.rating, 2);
+    assert_eq!(rules.missing.as_deref(), Some("altText"));
+}
+
+#[test]
+fn applying_a_stored_preset_allows_edits_but_not_explicit_unknown_fields() {
+    let mut s = Session::with_demo();
+    s.filter.missing = Some("altText".into());
+    s.execute("filter.savePreset", &json!({"name": "Future field"})).unwrap();
+    s.execute("library.filter", &json!({"missing": null})).unwrap();
+    s.execute("filter.applyPreset", &json!({"name": "Future field"})).unwrap();
+    s.execute("library.filter", &json!({"rating": 3})).unwrap();
+    assert!(s.execute("library.filter", &json!({"missing": "altText", "rating": 1})).is_err());
+    assert_eq!(s.filter.rating, 3);
+    assert_eq!(s.filter.missing.as_deref(), Some("altText"));
+    s.execute("library.filter", &json!({"missing": null})).unwrap();
+    assert_eq!(s.filter.missing, None);
+    assert_eq!(s.filter.rating, 3);
+}
+
+#[test]
 fn saving_a_filtered_missing_metadata_album_view_keeps_both_conditions() {
     let mut s = Session::with_demo();
     let ids = blank_titles_and_captions(&mut s);

@@ -229,12 +229,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view", always, |s, p| {
             let mut tests_missing = false;
             let ids = if p.get("filter").is_some() || p.get("sort").is_some() {
-                let mut f: lightcraft_catalog::Filter = p.get("filter").map(|f| super::filters::command_filter("catalog.query", f.clone())).transpose()?.unwrap_or_default();
+                let f = p.get("filter").map(|f| super::filters::command_filter("catalog.query", f, None)).transpose()?.unwrap_or_default();
                 let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
-                // older rules are brought up to date first, as library.filter does
-                if let Some(rules) = f.rule_set.as_mut() {
-                    rules.upgrade();
-                }
                 tests_missing = lightcraft_catalog::Filter::tests_missing_metadata(&f);
                 if tests_missing && let Some(rules) = &f.rule_set && let Some(problem) = rules.check(&s.catalog).first() {
                     return Err(bad("catalog.query", problem.to_string()));
