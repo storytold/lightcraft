@@ -16,11 +16,15 @@ impl crate::Session {
         if !p.develops_raw() || p.relative_wb() {
             return 0;
         }
+        let offline_proxy = || self.media.availability.is_offline(path) && self.media.smart_availability.exists(dir, p);
         let proxy = match source {
-            Some(SourceRef::Loaded(decoded) | SourceRef::Fit { from: decoded, .. }) => decoded.from_proxy,
+            // A cached image without decoder facts also takes its white balance from the catalog.
+            Some(SourceRef::Loaded(decoded) | SourceRef::Fit { from: decoded, .. }) => {
+                decoded.from_proxy || (decoded.info.is_none() && offline_proxy())
+            }
             Some(SourceRef::Smart { .. }) => true,
             Some(_) => false,
-            None => self.media.availability.is_offline(path) && self.media.smart_availability.exists(dir, p),
+            None => offline_proxy(),
         };
         if !proxy {
             // Keep the original's cached render available when there is no Smart Preview.
