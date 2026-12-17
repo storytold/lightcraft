@@ -95,6 +95,7 @@ mod app;
 mod auto_settings;
 mod caches;
 mod clock;
+mod negative_task;
 mod services;
 
 #[cfg(test)]
@@ -113,6 +114,8 @@ pub use services::{
 use state::{GestureFrame, InjectedPress};
 
 const TOAST_SECONDS: f64 = 1.4;
+/// A toast for an error the user has to read and act on.
+const ERROR_TOAST_SECONDS: f64 = 6.0;
 /// The `path` of a display profile read from the screen rather than chosen as a file.
 pub const SCREEN_PROFILE: &str = "screen";
 
@@ -177,8 +180,9 @@ pub struct LightcraftApp {
     pub text_focus: bool,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
-    /// Warnings to show one at a time (damaged settings files…, issue #103).
-    pub notices: Vec<String>,
+    /// Warnings to show one at a time, each under its own heading (damaged settings files, an
+    /// upgraded library…, issues #103 and #5658).
+    pub notices: Vec<panels::notices::Notice>,
     pub(crate) updates_rt: updates_ui::Runtime,
     /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
@@ -248,6 +252,8 @@ pub struct LightcraftApp {
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
     /// its own, so it must not end a drag the window's pointer is still holding.
     drawing_offscreen: bool,
+    /// Pointer inactivity state for auto-hiding the cursor in full-screen preview (#5532).
+    fullscreen_cursor: app::FullscreenCursor,
     /// Escape seen before the framework routes the input away from egui.
     drop_cancel_requested: bool,
     /// Synthetic input events (from the control channel) injected one step per frame.
@@ -300,6 +306,9 @@ pub struct LightcraftApp {
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
     pub film_scroll: Option<f32>,
+    /// The photo whose filmstrip thumbnail is under the pointer (set by the filmstrip each frame it
+    /// is drawn, taken by the Map view, which highlights its pin).
+    pub film_hover: Option<u64>,
     /// What the Map view drew last frame (pins, the drop under the pointer), for `map.state`.
     pub map_drawn: panels::map::MapDrawn,
     /// The Map view's pins: the current list's positions, projected once per change of the list.
@@ -712,6 +721,7 @@ pub struct Caches {
     pub faces_active: bool,
     pub faces_indexed: u64,
     pub faces_pending: u64,
+    pub faces_save_error: Option<String>,
     pub faces_next_pump: f64,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,

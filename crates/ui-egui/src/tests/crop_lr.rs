@@ -567,7 +567,13 @@ fn the_offscreen_frame_does_not_end_a_held_crop_gesture() {
     let id = h.app.session.active().expect("a photo");
     let r = h.request("engine.execute", json!({"command": "develop.beginInteraction", "params": {"label": "Crop"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.app.gesture = Some(Gesture::CropRotate { start_angle: 0.0, a0: 0.0 });
+    h.app.gesture = Some(Gesture::CropRotate {
+        start_angle: 0.0,
+        last: 0.0,
+        turn: 0.0,
+        pivot: egui::Pos2::ZERO,
+        start_rect: lightcraft_geom::Rect::new(0.0, 0.0, 1.0, 1.0),
+    });
     h.app.crop_owner = Some(((h.app.session.library_generation(), id.0), h.app.session.interaction_serial().expect("running")));
     h.app.drawing_offscreen = true;
     h.step();
