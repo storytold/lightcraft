@@ -26,6 +26,22 @@ fn leave_redo_entry(s: &mut Session, id: lightcraft_catalog::PhotoId) {
 }
 
 #[test]
+fn smart_album_from_an_exclusion_search_shrinks_as_children_are_tagged() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": []})).unwrap();
+    s.execute("library.filter", &json!({"text": "-keyword:Occasion"})).unwrap();
+    let album = s.execute("album.createSmart", &json!({"name": "Needs an occasion"})).unwrap();
+    s.execute("library.clearFilter", &json!({})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album["id"]})).unwrap();
+    assert!(s.visible_cloned().contains(&id));
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "addKeywords": ["Occasion|Family"]})).unwrap();
+    assert!(!s.visible_cloned().contains(&id));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.visible_cloned().contains(&id));
+}
+
+#[test]
 fn smart_album_from_view_updates_live_and_persists() {
     let dir = temp_dir("smart");
     let mut s = open(&dir);
@@ -146,6 +162,33 @@ fn virtual_copies_are_independent_and_persist() {
     let s2 = open(&dir);
     assert_eq!(s2.catalog.to_snapshot(), expect);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn virtual_copy_batch_writes_shared_memberships_once_and_undoes_together() {
+    use lightcraft_catalog::{AlbumId, Op, PhotoId};
+
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    let album = s.execute("album.create", &json!({"name": "Batch", "addSelected": false})).unwrap();
+    let album = AlbumId(album["id"].as_u64().unwrap());
+    s.execute("album.addPhotos", &json!({"id": album.0, "ids": [a.0, b.0]})).unwrap();
+    s.execute("stack.group", &json!({"ids": [a.0, b.0], "top": a.0})).unwrap();
+    let before = s.pending_log.len();
+    let result = s.execute("photo.virtualCopy", &json!({"ids": [a.0, b.0, a.0]})).unwrap();
+    let made: Vec<_> = result["ids"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    let expected = vec![a, made[2], made[0], b, made[1]];
+    assert_eq!(s.catalog.album(album).unwrap().photos, expected);
+    assert_eq!(s.catalog.stack_of(a).unwrap().photos, expected);
+    let [Op::Batch { ops }] = &s.pending_log[before..] else { panic!("expected one journal batch") };
+    assert_eq!(ops.iter().filter(|op| matches!(op, Op::SetAlbumPhotos { id, .. } if *id == album)).count(), 1);
+    assert_eq!(ops.iter().filter(|op| matches!(op, Op::SetStack { .. })).count(), 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.album(album).unwrap().photos, vec![a, b]);
+    assert!(made.iter().all(|id| s.catalog.photo(*id).is_none()));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.stack_of(a).unwrap().photos, expected);
 }
 
 #[test]
@@ -376,6 +419,35 @@ fn filters_are_not_restored_when_a_library_reopens() {
     assert_eq!(s2.filter, lightcraft_catalog::Filter::default());
     assert_eq!(s2.visible_cloned().len(), all);
     assert_eq!(serde_json::to_value(s2.sort).unwrap()["key"], "fileName", "the rest of the view is restored");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_filter_fields_cannot_broaden_a_query_or_overwrite_a_view() {
+    let dir = temp_dir("filter-fields");
+    let mut s = open(&dir);
+    assert!(!s.visible().is_empty());
+    let absent = json!({"camera":"nonexistent-model"});
+    assert_eq!(s.execute("library.filter", &absent).unwrap()["count"], 0);
+    let before = s.filter.clone();
+    for (command, params) in [
+        ("catalog.query", json!({"filter":{"cameraModel":"nonexistent-model"}})),
+        ("library.filter", json!({"camera":null, "cameraModel":"nonexistent-model"})),
+        ("album.createSmart", json!({"name":"Unintended", "rules":{"cameraModel":"nonexistent-model"}})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("`cameraModel`") && error.contains("`camera`"), "{error}");
+    }
+    assert_eq!(s.filter, before);
+    assert!(s.visible().is_empty());
+    assert_eq!(s.execute("catalog.query", &json!({"filter":absent})).unwrap()["total"], 0);
+    // A field skipped when serializing defaults must still be recognized.
+    s.execute("library.filter", &json!({"camera":null, "flags":["pick"]})).unwrap();
+    assert_eq!(s.filter.flags, vec![Flag::Pick]);
+    // The command check must not make an older reader discard a preset written by a newer one.
+    let preset: crate::cmd::filters::FilterPreset =
+        serde_json::from_value(json!({"name":"Future", "filter":{"camera":"A", "futureField":true}})).unwrap();
+    assert_eq!(preset.filter.camera.as_deref(), Some("A"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -21,6 +21,15 @@ use craft_update::dialog::CheckResultResponse;
 #[cfg(not(target_arch = "wasm32"))]
 use craft_update::updater::{Action, Status, Updater};
 
+/// The update windows' words in the interface language, for craft-update's startup prompt and for
+/// the result dialog here. The English text is the catalog key, as for [`crate::i18n::tr`]; the
+/// `{app}`-style placeholders are filled after the lookup, so a translation may put them anywhere
+/// in its sentence.
+#[cfg(not(target_arch = "wasm32"))]
+fn translate(text: &str, args: &[(&str, &str)]) -> String {
+    craft_update::translate::fill(crate::i18n::tr(text), args)
+}
+
 pub(crate) struct Runtime {
     #[cfg(not(target_arch = "wasm32"))]
     updater: Updater,
@@ -43,7 +52,7 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")),
+            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate),
             #[cfg(not(target_arch = "wasm32"))]
             startup_check: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -243,8 +252,9 @@ fn result_choices(status: &Status) -> Vec<(&'static str, &'static str, CheckResu
 #[cfg(not(target_arch = "wasm32"))]
 fn result_body(ui: &mut egui::Ui, status: &Status) {
     ui.set_width(400.0_f32.min(ui.ctx().content_rect().width() - 64.0).max(160.0));
-    Text::new(format!("{} v{}", crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"))).show(ui);
-    Text::new(format!("by {}", crate::UPDATE_APP.developer)).show(ui);
+    let (app, version) = (crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"));
+    Text::new(format!("{app} v{version}")).show(ui);
+    Text::new(translate("by {developer}", &[("developer", crate::UPDATE_APP.developer)])).show(ui);
     match status {
         Status::Checking | Status::Installing => {
             ui.horizontal(|ui| {
@@ -271,25 +281,24 @@ fn result_body(ui: &mut egui::Ui, status: &Status) {
                 craft::ui::text::SelectableText::new("Update error", error).multiline().show(ui);
             });
             if matches!(status, Status::Failed(_)) {
-                Text::new(format!("All releases are listed at {}", crate::UPDATE_APP.releases_url())).show(ui);
+                Text::new(translate("All releases are listed at {url}", &[("url", &crate::UPDATE_APP.releases_url())])).show(ui);
             }
         }
         Status::Ready => {
-            Text::new(craft_update::updater::READY_TEXT.replace("{app}", crate::UPDATE_APP.name)).show(ui);
+            Text::new(translate(craft_update::updater::READY_TEXT, &[("app", app)])).show(ui);
         }
         Status::Managed => {
-            Text::new(format!(
-                "{} {} follows the version chosen in the launcher, so it does not update itself.",
-                crate::UPDATE_APP.name,
-                env!("CARGO_PKG_VERSION")
+            Text::new(translate(
+                "{app} {version} follows the version chosen in the launcher, so it does not update itself.",
+                &[("app", app), ("version", version)],
             ))
             .show(ui);
         }
-        Status::Updated(version) => {
-            Text::new(format!("{} updated to {version}.", crate::UPDATE_APP.name)).show(ui);
+        Status::Updated(updated) => {
+            Text::new(translate("{app} updated to {version}.", &[("app", app), ("version", updated)])).show(ui);
         }
         Status::UpToDate => {
-            Text::new(format!("{} {} is the newest version available.", crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"))).show(ui);
+            Text::new(translate("{app} {version} is the newest version available.", &[("app", app), ("version", version)])).show(ui);
         }
         Status::Idle => {}
     }
@@ -439,6 +448,32 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(app.updates_rt.updater.prompt_open());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn startup_prompt_keeps_cursor_visible_in_fullscreen_preview() {
+        let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("fullscreen-cursor-update", 1);
+        let mut app = lib.app();
+        app.ui.settings.gpu = false;
+        app.services.local_places = Some(Vec::new());
+        let no_pins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("no-launcher-pins.json");
+        app.updates_rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_pins_path(no_pins);
+        let release = craft_update::Release {
+            tag: "v99.0.0".into(),
+            version: craft_update::parse_version("99.0.0"),
+            name: "LightCraft 99.0.0".into(),
+            html_url: "https://github.com/storytold/lightcraft/releases/tag/v99.0.0".into(),
+            ..Default::default()
+        };
+        offer_and_wait(&mut app.updates_rt.updater, release);
+        app.ui.fullscreen = true;
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        for _ in 0..210 {
+            h.step();
+        }
+        assert!(h.app.ui.fullscreen && h.app.updates_rt.updater.prompt_open());
+        assert_ne!(h.last_cursor, egui::CursorIcon::None, "startup update prompt keeps cursor visible while idle");
     }
 
     #[test]
