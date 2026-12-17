@@ -158,7 +158,7 @@ impl fmt::Display for NoFrame {
             NoFrame::FillsScan => "no frame found: the picture fills the whole scan",
             NoFrame::NoBorder => "no frame found: the picture reaches the edge of the scan on several sides, with no film border or holder around it",
             NoFrame::NoStructure => "no frame found from the film holder: no film edges or sprocket holes that fit a film format",
-            NoFrame::FormatMismatch => "no frame found from the film holder: the film's holes or width do not fit the format asked for",
+            NoFrame::FormatMismatch => "no frame found from the film holder: the film's holes, width or frames do not fit the format asked for",
             NoFrame::Uncertain => "no frame found from the film holder: the frame's edges could not be placed from the film's geometry (they do not agree with the format's size, or too little of the film is in view)",
             NoFrame::Blank => "no frame found from the film holder: the frame nearest the center has no picture in it",
             NoFrame::BadMargin => "the margin is not a number",

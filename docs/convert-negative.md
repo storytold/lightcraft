@@ -136,7 +136,7 @@ function of the scan's pixels (film is a layer 1 crate) with two detectors, chos
   unexposed gaps between them, win. The complete frame nearest the scan's centre is the result, so a faded edge
   is placed from its neighbors. A confidence from the lattice's score and its margin over the next best, and the
   evidence of the long edges, scaled by how well the scale is known (the holes' pitch, the film's width or one
-  edge), must reach 0.55, else the detector declines. It never falls back.
+  edge), must reach 0.55, else the detector declines. A stated 35 mm, half frame or panoramic format competes with the other 35 mm formats as with Auto and is declined when another one fits the strip best. It never falls back.
 - **Picture** reads the picture against the film base, for scans with no film structure visible, such as a flatbed
   scan of one frame. It sorts the cells into holder, film base or light, and picture, keeps the largest connected
   picture area, picks the angle within ±10° that makes its row and column profiles sharpest, and takes the longest
