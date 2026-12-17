@@ -185,6 +185,7 @@ pub fn format(m: Modifiers, k: Key) -> Option<String> {
         Key::CloseBracket => "]",
         Key::Quote => "'",
         Key::Comma => ",",
+        Key::Period => ".",
         Key::Backtick => "`",
         k => k.name(),
     };
@@ -285,6 +286,7 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
                             "]" => Some(Key::CloseBracket),
                             "'" => Some(Key::Quote),
                             "," => Some(Key::Comma),
+                            "." => Some(Key::Period),
                             _ => None,
                         })
                         .filter(|k| !is_modifier(*k))?,
@@ -480,7 +482,8 @@ pub(crate) fn bound(app: &LightcraftApp, mods: Modifiers, key: Key) -> bool {
 /// its Cmd+K locks the markers instead of adding keywords (Lightroom Classic's Map module keys). In
 /// the Map view also: H hides / shows the pins (Remove elsewhere), O shows / hides the saved
 /// locations list (the mask overlay elsewhere), `=` / `-` zoom the map (the grid's thumbnail size
-/// elsewhere), and Cmd+= / Cmd+- / Cmd+0 zoom it in, out and fit it to the photos.
+/// elsewhere), Cmd+= / Cmd+- / Cmd+0 zoom it in, out and fit it to the photos, Cmd+1… pick the Map Style
+/// list's styles (the edit sections elsewhere) and Cmd+Shift+K shows / hides the map legend.
 /// Remapped brush and Show Original keys retain their action, and a saved assignment of the key to
 /// another command takes precedence over this default.
 fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id: &'static str, shortcut: (Modifiers, Key)) -> Option<&'static str> {
@@ -494,6 +497,13 @@ fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id
         (_, "view.zoomIn", (m, Key::Equals)) if map && m == Modifiers::COMMAND && !fullscreen => "map.zoomIn",
         (_, "view.zoomOut", (m, Key::Minus)) if map && m == Modifiers::COMMAND && !fullscreen => "map.zoomOut",
         (_, "view.zoomFit", (m, Key::Num0)) if map && m == Modifiers::COMMAND && !fullscreen => "map.fit",
+        (_, "panel.editKeywords", (m, Key::K)) if map && m == Modifiers::COMMAND | Modifiers::SHIFT && !fullscreen => "map.legend",
+        (_, "section.light", (m, Key::Num1)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style1",
+        (_, "section.color", (m, Key::Num2)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style2",
+        (_, "section.effects", (m, Key::Num3)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style3",
+        (_, "section.detail", (m, Key::Num4)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style4",
+        (_, "section.optics", (m, Key::Num5)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style5",
+        (_, "section.lensBlur", (m, Key::Num6)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style6",
         (true, "brush.smaller", (m, Key::OpenBracket)) if m == Modifiers::NONE => "photo.decreaseRating",
         (true, "brush.larger", (m, Key::CloseBracket)) if m == Modifiers::NONE => "photo.increaseRating",
         (true, "view.showOriginal", (m, Key::Backslash)) if m == Modifiers::NONE && !fullscreen => "view.filterBar",
@@ -502,9 +512,42 @@ fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id
     if keymap.iter().any(|(other, sc)| other != id && find_bindable(other).is_some() && parse(sc) == Some(shortcut)) { None } else { Some(command) }
 }
 
+/// The default thumbnail keys have no grid to size in Detail. Keep custom bindings independent
+/// and leave the plus alias and the native menu in sync with the regular shortcut pass.
+fn edit_key_command(app: &LightcraftApp, id: &'static str, key: (Modifiers, Key)) -> &'static str {
+    if tool_panel(app) != crate::state::RightPanel::Edit {
+        return id;
+    }
+    let target = match (id, key) {
+        ("view.thumbSizeUp", (m, Key::Equals | Key::Plus)) if m == Modifiers::NONE => "develop.nudgeFocused",
+        ("view.thumbSizeUp", (m, Key::Plus)) if m == Modifiers::SHIFT => "develop.increaseFocusedLarge",
+        ("view.thumbSizeDown", (m, Key::Minus)) if m == Modifiers::NONE => "develop.decreaseFocused",
+        _ => return id,
+    };
+    if app.ui.settings.keymap.contains_key(target) { id } else { target }
+}
+
+/// Whether the current view takes `sc`, the key of menu command `id`, for its own command (Cmd+1 picks a
+/// map style there, not the Light section): the menus then don't show it on `id`, so the macOS menu
+/// bar doesn't claim the key before the Map view sees it.
+pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
+    let (Some(b), Some(key)) = (find_bindable(id), parse(sc)) else { return false };
+    edit_key_command(app, b.id, key) != b.id
+        || (app.ui.view == crate::state::ViewMode::Map
+            && grid_key_command(&app.ui.settings.keymap, false, true, app.ui.fullscreen, b.id, key).is_some_and(|c| c != b.id))
+}
+
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
 fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    // a row of the Map view's saved-locations list keeps the keys it acts on (F2 renames it, not the photos)
+    if crate::panels::map::locations::row_has_focus(ctx) {
+        return ctx.input(|input| {
+            [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Space, Key::F2, Key::Menu, Key::F10]
+                .iter()
+                .any(|key| input.key_pressed(*key))
+        });
+    }
     // A framework stop keeps the keys it uses (the runtime takes them); only one that types owns the rest.
     if craft::ui::runtime::focus::focused_rec(ctx).is_some() {
         // A focused control that doesn't type still owns activation and navigation (Enter, Space, Tab and the
@@ -802,7 +845,7 @@ fn pressed_in(
                         aliased.push(("view.zoomToggle", json!({})));
                     }
                 } else {
-                    fire.push(id.to_string());
+                    fire.push(edit_key_command(app, id, (m, k)).to_string());
                 }
             }
         }
@@ -813,7 +856,7 @@ fn pressed_in(
                 && !taken.contains(&(m, k))
                 && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
             {
-                aliased.push((id, serde_json::from_str(params).unwrap_or_default()));
+                aliased.push((edit_key_command(app, id, (m, k)), serde_json::from_str(params).unwrap_or_default()));
             }
         }
         fixed_photo_keys(i, &native, &taken, grid_navigation, &mut fire);
@@ -878,6 +921,13 @@ fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advanc
     }
 }
 
+/// Whether a key's command that fails says why in a toast: an export that can't start, and the panel
+/// commands a locked workspace refuses.
+fn says_refusal(id: &str) -> bool {
+    matches!(id, "app.export" | "app.exportPrevious" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels")
+        || id.starts_with("panel.")
+}
+
 /// Run a fixed alias (a second key for a command).
 fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: serde_json::Value) {
     // a slideshow: Space pauses / resumes
@@ -913,10 +963,10 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
         }
         cull(app, id, params, advance);
     } else if let Err(e) = app.run(id, params)
-        && matches!(id, "app.export" | "app.exportPrevious")
+        && says_refusal(id)
     {
-        // an export that can't start (e.g. no folder) says why instead of doing nothing
-        app.toast(ctx, e);
+        // an export that can't start (e.g. no folder), or a panel a locked workspace keeps, says why instead of doing nothing
+        app.toast_error(ctx, e);
     }
 }
 
@@ -955,11 +1005,19 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         up_down_key(app, ctx, f);
         return;
     }
+    // Keep the panel's explanation if a photo has too few lines for the requested correction.
+    if f == "geometry.upright" || f.starts_with("geometry.upright.") {
+        match app.run(f, json!({})) {
+            Ok(result) => crate::panels::right::upright_note(app, ctx, Some(&result)),
+            Err(e) => app.toast(ctx, e),
+        }
+        return;
+    }
     // an export that can't start (e.g. no folder) says why instead of doing nothing
     if let Err(e) = app.run(f, json!({}))
-        && matches!(f, "app.export" | "app.exportPrevious")
+        && says_refusal(f)
     {
-        app.toast(ctx, e);
+        app.toast_error(ctx, e);
     }
     match f {
         "photo.pick" => flag_toast(app, ctx, lightcraft_catalog::Flag::Pick),

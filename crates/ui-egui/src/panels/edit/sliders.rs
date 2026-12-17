@@ -3,7 +3,7 @@ use super::{
     pos2, section_header, vec2,
 };
 use crate::state::InteractionOwner;
-use crate::widgets::slider_salted;
+use crate::widgets::{PANEL_LEFT, panel_row, slider_on};
 
 /// Commit a slider interaction: begin → live updates → end, so a drag is one undo step, and a typed value, a key
 /// step or a reset (which begin and stop at once) is one too. An abandoned drag cancels the interaction it began,
@@ -78,7 +78,7 @@ pub(crate) fn control_override(
     // a typed draft or a gesture belongs to the photo it began on
     let out = match label_override {
         Some(short) => crate::widgets::slider_short(ui, spec, v, enabled, short, egui::Id::unique(app.session.active())),
-        None => slider_salted(ui, spec, v, enabled, None, egui::Id::unique(app.session.active())),
+        None => slider_on(ui, spec, v, enabled, None, egui::Id::unique(app.session.active()), app.ui.settings.temp_scale),
     };
     apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
 }
@@ -233,7 +233,7 @@ fn publish_level(ui: &egui::Ui, depth: usize) {
 pub fn sub_title(ui: &mut egui::Ui, title: &str) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 24.0, r.center().y + 4.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.semibold(13.0), t.text_label);
+    ui.painter().text(pos2(r.left() + PANEL_LEFT, r.center().y + 4.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.semibold(13.0), t.text_label);
 }
 
 pub(super) fn section(
@@ -301,7 +301,7 @@ pub(super) fn hdr_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSet
 }
 
 fn hdr_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 4, bottom: 4 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
         use craft::behavior::Proposal;
         use craft::ui::choice::Checkbox;
         use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
@@ -453,7 +453,7 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
             }
             let response = QuickArrow {
                 common: Common::new(),
-                focus: crate::theme::Tokens::get(ui.ctx()).accent,
+                focus: crate::theme::Tokens::get(ui.ctx()).focus,
                 ink,
                 widgets,
                 padding,
@@ -478,9 +478,10 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
     (app.session.library_generation(), std::mem::discriminant(&app.ui.view), app.session.active(), &app.session.selection.ids).hash(&mut context);
     let owner = context.finish();
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 10 }).show(ui, |ui| {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.section)).show(ui, |ui| {
         ui.label(egui::RichText::new(crate::i18n::tr_format!("Quick Develop · {n} photos", n = n)).color(t.text_label).size(12.5));
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         let rows: [(&str, &str, f64, f64); 9] = [
             ("Exposure", "light.exposure", 1.0 / 3.0, 1.0),
             ("Contrast", "light.contrast", 5.0, 20.0),
@@ -492,7 +493,7 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
             ("Vibrance", "color.vibrance", 5.0, 20.0),
             ("Temp", "wb.temp", 100.0, 500.0),
         ];
-        egui::Grid::new("quick-develop").num_columns(5).spacing([4.0, 3.0]).show(ui, |ui| {
+        egui::Grid::new("quick-develop").num_columns(5).spacing([gap.inline, gap.row]).show(ui, |ui| {
             for (label, ctl, small, big) in rows {
                 ui.label(egui::RichText::new(crate::i18n::tr(label)).size(11.5).color(t.text_dim));
                 // Keep the existing automation ids while drawing all step arrows as vectors.
@@ -542,7 +543,8 @@ pub(super) struct HeaderClicks {
 /// row starts the next one (long translations in a narrow panel, such as German *Zurücksetzen* beside HDR), so none
 /// covers another; Reset stays right-aligned on whichever row it lands.
 pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: &str) -> HeaderClicks {
-    const GAP: f32 = 8.0;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let between = gap.item;
     let mut clicks = HeaderClicks::default();
     let avail = ui.available_width();
     let left = [("auto", "Auto", false), ("bw", "B&W", bw), ("hdr", "HDR", hdr)];
@@ -554,25 +556,28 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
         let w = crate::widgets::text_button_size(ui, label);
         if row.is_empty() {
             used = w;
-        } else if used + GAP + w > avail {
+        } else if used + between + w > avail {
             rows.push(std::mem::take(&mut row));
             used = w;
         } else {
-            used += GAP + w;
+            used += between + w;
         }
         row.push(i);
     }
     rows.push(row);
-    let reset_on_last = used + GAP + crate::widgets::text_button_size(ui, "Reset") <= avail;
+    let reset_on_last = used + between + crate::widgets::text_button_size(ui, "Reset") <= avail;
     let reset = |ui: &mut egui::Ui, clicks: &mut HeaderClicks| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            clicks.reset = crate::widgets::text_button(ui, "reset", crate::i18n::tr("Reset"), false).on_hover_text(reset_tip).clicked();
+            clicks.reset = crate::widgets::text_button_quiet(ui, "reset", crate::i18n::tr("Reset"), false).on_hover_text(reset_tip).clicked();
         });
     };
     let last = rows.len() - 1;
     for (r, row) in rows.iter().enumerate() {
+        if r > 0 {
+            ui.add_space(gap.row);
+        }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
+            ui.spacing_mut().item_spacing.x = between;
             for &i in row {
                 let (id, label, active) = left[i];
                 let mut resp = crate::widgets::text_button(ui, id, crate::i18n::tr(label), active);
@@ -593,6 +598,7 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
         });
     }
     if !reset_on_last {
+        ui.add_space(gap.row);
         ui.horizontal(|ui| reset(ui, &mut clicks));
     }
     clicks

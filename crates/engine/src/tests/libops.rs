@@ -10,7 +10,7 @@ use crate::Session;
 fn date_groups_follow_sort_and_grouping() {
     let mut s = Session::with_demo();
     let vis = s.visible_cloned();
-    let g = s.execute("library.groups", &json!({})).unwrap();
+    let g = s.execute("library.groups", &json!({"by": "day"})).unwrap();
     let groups = g.as_array().unwrap();
     assert!(groups.len() > 3, "{g}");
     let total: u64 = groups.iter().map(|x| x["count"].as_u64().unwrap()).sum();
@@ -22,6 +22,12 @@ fn date_groups_follow_sort_and_grouping() {
         next += x["count"].as_u64().unwrap();
         assert!(x["label"].as_str().unwrap().contains(", "), "{x}");
     }
+    // the default (Auto) is days with the sparse neighbours of a month folded: fewer headers, the same photos
+    let auto = s.execute("library.groups", &json!({})).unwrap();
+    assert_eq!(s.execute("library.groups", &json!({"by": "auto"})).unwrap(), auto);
+    let auto = auto.as_array().unwrap();
+    assert!(auto.len() < groups.len(), "{auto:?}");
+    assert_eq!(auto.iter().map(|x| x["count"].as_u64().unwrap()).sum::<u64>(), total);
     let months = s.execute("library.groups", &json!({"by": "month"})).unwrap();
     assert!(months.as_array().unwrap().len() < groups.len());
     assert_eq!(months[0]["key"].as_str().unwrap().len(), 7);
@@ -31,6 +37,50 @@ fn date_groups_follow_sort_and_grouping() {
     assert_eq!(s.execute("library.groups", &json!({})).unwrap(), json!([]), "no date headers when sorting by name");
     assert_eq!(s.sort.group, lightcraft_catalog::GroupBy::Year);
     assert!(s.execute("library.sort", &json!({"group": "week"})).is_err());
+}
+
+/// Date headers go by the source's own date, as the grid's do: import date in Recently Added, none in Recently Deleted (#5926).
+#[test]
+fn date_groups_follow_the_source() {
+    let mut s = Session::with_demo();
+    s.execute("library.source", &json!({"kind": "recentlyAdded"})).unwrap();
+    let vis = s.visible_cloned();
+    assert!(!vis.is_empty());
+    let by_import = |s: &mut Session| {
+        let g = s.execute("library.groups", &json!({"by": "day"})).unwrap();
+        let groups = g.as_array().unwrap().clone();
+        assert!(!groups.is_empty(), "{g}");
+        let mut total = 0;
+        for x in &groups {
+            let (start, count) = (x["start"].as_u64().unwrap() as usize, x["count"].as_u64().unwrap() as usize);
+            total += count;
+            for id in &vis[start..start + count] {
+                let p = s.catalog.photo(*id).unwrap();
+                assert_eq!(x["key"].as_str().unwrap(), &p.imported[..10], "{x}");
+            }
+        }
+        assert_eq!(total, vis.len());
+        g
+    };
+    // a photo captured on another day than it was imported, so the fixture tells the two apart
+    assert!(vis.iter().any(|id| {
+        let p = s.catalog.photo(*id).unwrap();
+        p.captured.as_deref().and_then(|c| c.get(..10)) != p.imported.get(..10)
+    }));
+    let by_capture_sort = by_import(&mut s);
+    // the sort does not change what Recently Added lists by
+    s.execute("library.sort", &json!({"key": "fileName"})).unwrap();
+    assert_eq!(by_import(&mut s), by_capture_sort);
+
+    // Recently Deleted has no headings
+    s.execute("library.sort", &json!({"key": "captureDate"})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    assert!(!s.visible_cloned().is_empty());
+    assert_eq!(s.execute("library.groups", &json!({})).unwrap(), json!([]));
+    assert_eq!(s.execute("library.groups", &json!({"by": "day"})).unwrap(), json!([]));
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -652,6 +702,34 @@ fn capture_time_raw_metadata_session(raw: Option<&str>) -> Session {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     s.selection = crate::Selection::single(id);
     s
+}
+
+#[test]
+fn capture_time_repairs_a_single_impossible_date() {
+    let raw = "2026-02-30T12:00:00";
+    let replacement = "2026-02-28T12:00:00";
+    for mut params in [json!({}), json!({"ids":[1]})] {
+        let mut s = capture_time_raw_metadata_session(Some(raw));
+        if params.get("ids").is_some() {
+            s.selection = Default::default();
+        }
+        params["time"] = json!(replacement);
+        let result = s.execute("photo.setCaptureTime", &params).unwrap();
+        assert_eq!(result["captured"], json!([replacement]));
+        assert_eq!(result["unreadable"], 0);
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(raw));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+    }
+}
+
+#[test]
+fn capture_time_keeps_the_fraction_and_zone_of_a_readable_single_photo() {
+    let mut s = capture_time_raw_metadata_session(Some("2026-02-28T12:00:00.25+02:00"));
+    s.execute("photo.setCaptureTime", &json!({"time":"2026-03-01T10:15:00"})).unwrap();
+    assert_eq!(captured(&s, 1).as_deref(), Some("2026-03-01T10:15:00.25+02:00"));
 }
 
 #[test]
