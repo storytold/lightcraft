@@ -64,9 +64,9 @@ pub fn active(s: &DevelopSettings) -> bool {
     b.enabled && b.amount.is_finite() && b.amount > 0.0 && s.section_enabled("lensBlur")
 }
 
-/// Whether [`apply`] changes anything: the global lens blur, or a mask's.
-pub fn renders(s: &DevelopSettings) -> bool {
-    active(s) || blurring_masks(s).next().is_some()
+/// Whether the global blur or a mask within [`masks::max_masks`] needs the blur pass.
+pub fn renders(s: &DevelopSettings, limit: usize) -> bool {
+    active(s) || blurring_masks(s, limit).next().is_some()
 }
 
 /// The largest circle of confusion (radius in output pixels) at `px_per_long` output pixels per
@@ -81,10 +81,9 @@ pub fn radius_px(s: &DevelopSettings, px_per_long: f64) -> f32 {
 
 /// The masks that blur what they select, or what they leave out (the Lens Blur block among a
 /// mask's local adjustments): shown, with components, the block on and some blur.
-fn blurring_masks(s: &DevelopSettings) -> impl Iterator<Item = &Mask> {
-    s.masks
-        .iter()
-        .filter(|m| m.visible && !m.components.is_empty() && !m.adjust.lens_blur_off && m.adjust.lens_blur.is_finite() && m.adjust.lens_blur > 0.0)
+fn blurring_masks(s: &DevelopSettings, limit: usize) -> impl Iterator<Item = &Mask> {
+    // A mask without blur still consumes a slot in the local adjustment budget.
+    masks::evaluated_up_to(&s.masks, limit).filter(|m| !m.adjust.lens_blur_off && m.adjust.lens_blur.is_finite() && m.adjust.lens_blur > 0.0)
 }
 
 /// The circle of confusion (radius in output pixels) where mask `m` fully selects.
@@ -116,17 +115,26 @@ fn boost_of(b: f64) -> f32 {
 }
 
 /// The farthest any lens blur of `s` reads (output pixels): the global one's (its blur, and how far
-/// it looks for the focus) or a mask's.
-pub fn reach_px(s: &DevelopSettings, px_per_long: f64) -> f32 {
+/// it looks for the focus) or a mask's within [`masks::max_masks`].
+pub fn reach_px(s: &DevelopSettings, limit: usize, px_per_long: f64) -> f32 {
     let global = radius_px(s, px_per_long) + transition_px(s, px_per_long);
-    blurring_masks(s).map(|m| mask_radius_px(m, px_per_long) + transition_of(m.adjust.lens_blur_transition, px_per_long)).fold(global, f32::max)
+    blurring_masks(s, limit)
+        .map(|m| mask_radius_px(m, px_per_long) + transition_of(m.adjust.lens_blur_transition, px_per_long))
+        .fold(global, f32::max)
 }
 
 /// `win` (a window of the `full_w × full_h` output) grown by the blur's reach, so a zoomed view
 /// blurs its edges with the pixels around them, as the whole render does (the render is cut back
 /// to `win`, see [`crate::Plan::keep`]).
-pub fn window_for_reads(s: &DevelopSettings, full_w: usize, full_h: usize, px_per_long: f64, win: crate::PixelWindow) -> crate::PixelWindow {
-    let r = reach_px(s, px_per_long);
+pub fn window_for_reads(
+    s: &DevelopSettings,
+    limit: usize,
+    full_w: usize,
+    full_h: usize,
+    px_per_long: f64,
+    win: crate::PixelWindow,
+) -> crate::PixelWindow {
+    let r = reach_px(s, limit, px_per_long);
     if r <= 0.0 {
         return win;
     }
@@ -137,8 +145,8 @@ pub fn window_for_reads(s: &DevelopSettings, full_w: usize, full_h: usize, px_pe
     crate::PixelWindow { x: x0, y: y0, w: x1.saturating_sub(x0).max(1), h: y1.saturating_sub(y0).max(1) }
 }
 
-/// What [`apply`] reads from `s`, for render cache keys (empty when no lens blur renders).
-pub fn key(s: &DevelopSettings) -> String {
+/// What [`apply`] reads from `s`, given [`masks::max_masks`], for render cache keys (empty when no lens blur renders).
+pub fn key(s: &DevelopSettings, limit: usize) -> String {
     let mut k = String::new();
     if active(s) {
         k = match focus_mask(s) {
@@ -146,7 +154,7 @@ pub fn key(s: &DevelopSettings) -> String {
             None => format!("{:?}", s.lens_blur),
         };
     }
-    for m in blurring_masks(s) {
+    for m in blurring_masks(s, limit) {
         k.push_str(&format!("|{m:?}"));
     }
     // a mask's luminance / colour ranges select on the exposed image
@@ -281,7 +289,9 @@ pub fn subject_estimate(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Matte
     if w == 0 || h == 0 {
         return None;
     }
-    let img = frame.sample(src, w, h);
+    let mut img = frame.sample(src, w, h);
+    // the subject of a negative is the positive's
+    crate::negative::apply_in(&mut img, s, Some(&frame));
     let log_l = img.map(crate::local::log_lum);
     let mut plane = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, None);
     // the saliency heuristic gives a flat centre about 0.5: in focus too
@@ -301,7 +311,9 @@ pub fn subject_point(src: &Rgb32f, s: &DevelopSettings, mattes: Option<&Mattes>)
     if w == 0 || h == 0 {
         return None;
     }
-    let img = frame.sample(src, w, h);
+    let mut img = frame.sample(src, w, h);
+    // the subject of a negative is the positive's
+    crate::negative::apply_in(&mut img, s, Some(&frame));
     let log_l = img.map(crate::local::log_lum);
     let a = masks::shape_alpha(&MaskShape::Subject, &frame, w, h, &img, &log_l, 0.0, mattes);
     let (i, _) = a.data.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|x, y| x.1.total_cmp(y.1))?;
@@ -343,7 +355,7 @@ pub fn apply_with(
         }
     }
     let ev = s.light.exposure as f32;
-    for m in blurring_masks(s) {
+    for m in blurring_masks(s, masks::max_masks(frame, w, h)) {
         let r = mask_radius_px(m, px_per_long);
         if r < 0.5 {
             continue;
@@ -489,18 +501,18 @@ fn blur(img: &mut Rgb32f, coc: &[f32], r: f32, boost: f32, origin: (usize, usize
     let w = img.width;
     // highlights brightened before they are spread (the bokeh), the rest as it is
     let gain = |c: [f32; 3]| 1.0 + BOOST_GAIN * boost * smooth(0.5, 1.0, lightcraft_color::luminance_2020(c));
-    let levels: Vec<Level> = (1..=LEVELS).map(|k| crate::timed("lens blur level", || level(img, coc, k, r, &gain, origin))).collect();
+    let levels = levels(img, coc, r, &gain, origin);
     // each pixel between the two levels around its circle of confusion (level 0: the image)
-    let src = img.clone();
     crate::for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let t = coc.get(i).copied().unwrap_or(0.0) * LEVELS as f32;
             let k = (t.floor().max(0.0) as usize).min(LEVELS - 1);
             let fr = (t - k as f32).clamp(0.0, 1.0);
+            let cur = *px;
             let at = |k: usize| match k {
-                0 => src.data.get(i).copied().unwrap_or(*px),
-                k => levels.get(k - 1).map_or(*px, |l| l.sample(x, y)),
+                0 => cur,
+                k => levels.get(k - 1).map_or(cur, |l| l.sample(x, y)),
             };
             let (a, b) = (at(k), at(k + 1));
             *px = std::array::from_fn(|c| a[c] + (b[c] - a[c]) * fr);
@@ -524,37 +536,123 @@ impl Level {
     }
 }
 
-/// Level `k` of [`LEVELS`] (radius `k / LEVELS · r` pixels): the disc blur of the pixels at least
-/// that far out of focus.
-fn level(img: &Rgb32f, coc: &[f32], k: usize, r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize)) -> Level {
+/// Rows of the image per band of the one-pass level fill (at least; a band is never shorter than
+/// the coarsest level's cells).
+const BAND_ROWS: usize = 64;
+
+/// One level's grid: radius `radius` pixels, cells `f` pixels wide, `lw × lh` of them, taking the
+/// pixels whose circle of confusion lies in `lo..hi`.
+struct Grid {
+    radius: f32,
+    f: usize,
+    shift: (usize, usize),
+    lw: usize,
+    lh: usize,
+    lo: f32,
+    hi: f32,
+}
+
+/// What a band of image rows adds to one level: the cell rows from `cy_lo` on it touches.
+#[derive(Default)]
+struct BandCells {
+    cy_lo: usize,
+    cells: Vec<[f32; 4]>,
+}
+
+/// The [`LEVELS`] levels (level `k`, from 1: radius `k / LEVELS · r` pixels, the disc blur of the
+/// pixels at least that far out of focus), filled in one pass over `img`: each pixel is read and
+/// its `gain` computed once, then added to every level's cells.
+fn levels(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize)) -> Vec<Level> {
+    crate::timed("lens blur levels", || levels_banded(img, coc, r, gain, origin, BAND_ROWS))
+}
+
+/// [`levels`] with bands of at least `min_band` rows. Bands are fixed by the rows (aligned to the
+/// whole output's), not by the threads, so the sums come out the same on any machine.
+fn levels_banded(img: &Rgb32f, coc: &[f32], r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize), min_band: usize) -> Vec<Level> {
     let (w, h) = (img.width, img.height);
-    let radius = r * k as f32 / LEVELS as f32;
-    let (f, shift, lw, lh) = level_grid(w, h, radius, origin);
-    let (grid_w, grid_h) = (w.saturating_add(shift.0), h.saturating_add(shift.1));
-    // a pixel counts in this level when its own circle of confusion reaches it
-    let (lo, hi) = ((k - 1) as f32 / LEVELS as f32, k as f32 / LEVELS as f32);
-    let mut cells = vec![[0f32; 4]; lw * lh];
-    crate::for_rows(&mut cells, lw, |cy, row| {
-        for (cx, cell) in row.iter_mut().enumerate() {
-            let mut acc = [0f32; 4];
-            for vy in cy * f..((cy + 1) * f).min(grid_h) {
-                for vx in cx * f..((cx + 1) * f).min(grid_w) {
-                    let (Some(x), Some(y)) = (vx.checked_sub(shift.0), vy.checked_sub(shift.1)) else { continue };
-                    let i = y * w + x;
-                    let (Some(c), Some(d)) = (img.data.get(i), coc.get(i)) else { continue };
-                    // (a non-finite pixel would spread over the whole disc: left out)
-                    if !c.iter().all(|v| v.is_finite()) {
-                        continue;
+    let grids: Vec<Grid> = (1..=LEVELS)
+        .map(|k| {
+            let radius = r * k as f32 / LEVELS as f32;
+            let (f, shift, lw, lh) = level_grid(w, h, radius, origin);
+            Grid { radius, f, shift, lw, lh, lo: (k - 1) as f32 / LEVELS as f32, hi: k as f32 / LEVELS as f32 }
+        })
+        .collect();
+    let band = grids.iter().map(|g| g.f).max().unwrap_or(1).max(min_band).max(1);
+    // where the first band's boundary falls above row 0 (the bands follow the whole output's rows)
+    let above = origin.1 % band;
+    let count = if h == 0 { 0 } else { (h - 1 + above) / band + 1 };
+    let mut bands: Vec<Vec<BandCells>> = (0..count).map(|_| Vec::new()).collect();
+    crate::for_rows(&mut bands, 1, |bi, slot| {
+        let Some(slot) = slot.first_mut() else { return };
+        let y0 = (bi * band).saturating_sub(above);
+        let y1 = ((bi + 1) * band).saturating_sub(above).min(h);
+        *slot = grids
+            .iter()
+            .map(|g| {
+                let cy_lo = (y0 + g.shift.1) / g.f;
+                let cy_hi = (y1.saturating_sub(1) + g.shift.1) / g.f;
+                BandCells { cy_lo, cells: vec![[0f32; 4]; g.lw.saturating_mul(cy_hi.saturating_sub(cy_lo) + 1)] }
+            })
+            .collect();
+        // each pixel's gain, once for all the levels (NaN: left out, a non-finite pixel would
+        // spread over the whole disc)
+        let mut gains = vec![f32::NAN; w];
+        for y in y0..y1 {
+            let Some(pixels) = img.data.get(y * w..(y + 1) * w) else { continue };
+            let cocs = coc.get(y * w..).unwrap_or(&[]);
+            for (g0, c) in gains.iter_mut().zip(pixels) {
+                *g0 = if c.iter().all(|v| v.is_finite()) { gain(*c) } else { f32::NAN };
+            }
+            for (g, bc) in grids.iter().zip(slot.iter_mut()) {
+                let Some(base) = ((y + g.shift.1) / g.f).checked_sub(bc.cy_lo).map(|r| r * g.lw) else { continue };
+                let Some(row) = bc.cells.get_mut(base..base + g.lw) else { continue };
+                let (mut cx, mut rem) = (g.shift.0 / g.f, g.shift.0 % g.f);
+                for ((c, d), g0) in pixels.iter().zip(cocs).zip(&gains) {
+                    if !g0.is_nan()
+                        && let Some(cell) = row.get_mut(cx)
+                    {
+                        let wt = FOCUS_WEIGHT + smooth(g.lo, g.hi, *d);
+                        let gw = g0 * wt;
+                        *cell = [cell[0] + c[0] * gw, cell[1] + c[1] * gw, cell[2] + c[2] * gw, cell[3] + wt];
                     }
-                    let wt = FOCUS_WEIGHT + smooth(lo, hi, *d);
-                    let g = gain(*c) * wt;
-                    acc = [acc[0] + c[0] * g, acc[1] + c[1] * g, acc[2] + c[2] * g, acc[3] + wt];
+                    rem += 1;
+                    if rem == g.f {
+                        rem = 0;
+                        cx += 1;
+                    }
                 }
             }
-            *cell = acc;
         }
     });
-    Level { img: disc(&cells, lw, lh, radius / f as f32), f, shift }
+    // each level's band partials, in band order, moved out so a level's are freed once it is summed
+    let mut parts: Vec<Vec<BandCells>> = (0..grids.len()).map(|_| Vec::with_capacity(bands.len())).collect();
+    for band in bands {
+        for (level, bc) in parts.iter_mut().zip(band) {
+            level.push(bc);
+        }
+    }
+    grids
+        .iter()
+        .zip(parts)
+        .map(|(g, parts)| {
+            let mut cells = vec![[0f32; 4]; g.lw * g.lh];
+            // one past the last cell row a band's partial holds
+            let end = |bc: &BandCells| bc.cy_lo + bc.cells.len().checked_div(g.lw).unwrap_or(0);
+            // a cell row is the sum of what the bands (in order) added to it; the bands' cell rows
+            // only grow, so the ones that reach row `cy` (one or two) are found by bisection
+            crate::for_rows(&mut cells, g.lw, |cy, row| {
+                let first = parts.partition_point(|bc| end(bc) <= cy);
+                for bc in parts.get(first..).unwrap_or(&[]).iter().take_while(|bc| bc.cy_lo <= cy) {
+                    let Some(part) = cy.checked_sub(bc.cy_lo).and_then(|r| bc.cells.get(r * g.lw..(r + 1) * g.lw)) else { continue };
+                    for (cell, p) in row.iter_mut().zip(part) {
+                        *cell = std::array::from_fn(|c| cell[c] + p[c]);
+                    }
+                }
+            });
+            drop(parts);
+            Level { img: disc(&cells, g.lw, g.lh, g.radius / g.f as f32), f: g.f, shift: g.shift }
+        })
+        .collect()
 }
 
 /// Grid scale and dimensions for one disc level, bounded even when a window's grid is offset.
@@ -708,6 +806,48 @@ mod tests {
         assert!(lw.saturating_mul(lh) <= MAX_CELLS, "offset window: {lw} × {lh}");
     }
 
+    #[test]
+    fn a_negatives_subject_is_estimated_on_the_positive() {
+        use crate::negative::{positive, scan_of};
+        // stripes on the scan that both convert to white: contrast everywhere on the scan, none
+        // in the positive
+        let (a, b) = (scan_of([1.0; 3]), scan_of([1.4; 3]));
+        let scan = Rgb32f::from_fn(384, 256, |x, _| if x % 8 < 4 { a } else { b });
+        let off = on(50.0);
+        let mut converting = off.clone();
+        converting.negative.enabled = true;
+        let estimate = |img: &Rgb32f, s: &DevelopSettings| subject_estimate(img, s, None).unwrap().plane.data;
+        let apart = |p: &[f32], q: &[f32]| p.iter().zip(q).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+        let of_positive = estimate(&positive(&scan, &converting), &off);
+        assert!(apart(&of_positive, &estimate(&scan, &off)) > 0.5, "the fixture tells the scan from the positive");
+        assert!(apart(&estimate(&scan, &converting), &of_positive) < 0.05);
+    }
+
+    #[test]
+    fn a_negatives_subject_point_is_found_on_the_positive() {
+        use crate::negative::{positive, scan_of};
+        // stripes on the scan that both convert to white, and one off-centre square that stays
+        // grey: the positive's only contrast is the square
+        let (a, b, square) = (scan_of([1.0; 3]), scan_of([1.4; 3]), scan_of([0.5; 3]));
+        let scan = Rgb32f::from_fn(384, 256, |x, y| {
+            if (276..346).contains(&x) && (141..205).contains(&y) {
+                square
+            } else if x % 8 < 4 {
+                a
+            } else {
+                b
+            }
+        });
+        let off = on(50.0);
+        let mut converting = off.clone();
+        converting.negative.enabled = true;
+        let point = |img: &Rgb32f, s: &DevelopSettings| subject_point(img, s, None).unwrap();
+        let apart = |p: Point, q: Point| (p.x - q.x).hypot(p.y - q.y);
+        let of_positive = point(&positive(&scan, &converting), &off);
+        assert!(apart(of_positive, point(&scan, &off)) > 0.1, "the fixture tells the scan from the positive");
+        assert!(apart(point(&scan, &converting), of_positive) < 0.05);
+    }
+
     /// Switched off, at Amount 0 or with the section's eye closed, the photo is untouched.
     #[test]
     fn off_amount_zero_or_section_hidden_changes_nothing() {
@@ -720,7 +860,7 @@ mod tests {
             let mut out = img.clone();
             apply(&mut out, &s, &frame(&s, 64, 48), 64.0, None);
             assert_eq!(out, img);
-            assert_eq!(key(&s), "");
+            assert_eq!(key(&s, 1), "");
         }
     }
 
@@ -859,7 +999,7 @@ mod tests {
         let mut out = img.clone();
         apply(&mut out, &plain, &frame(&plain, w, h), w as f64, None);
         assert!(stripes(&out, 80, 60) > 0.15);
-        assert_ne!(key(&plain), key(&s));
+        assert_ne!(key(&plain, 1), key(&s, 1));
     }
 
     /// Without a focus mask, a fixed shape keeps a circle, a wide or a tall oval sharp in the
@@ -963,6 +1103,39 @@ mod tests {
         assert!(v.iter().fold(f32::MIN, |p, q| p.max(*q)) - v.iter().fold(f32::MAX, |p, q| p.min(*q)) > 0.1, "{v:?}");
     }
 
+    #[test]
+    fn lens_blur_shares_the_local_mask_budget() {
+        // A small window at the centre of a full output with room for one mask.
+        let (fw, fh) = (30_000, 20_000);
+        let win = crate::PixelWindow { x: fw / 2 - 80, y: fh / 2 - 60, w: 160, h: 120 };
+        let mut s = DevelopSettings::default();
+        let frame = frame(&s, fw, fh).window(fw, fh, win);
+        let limit = masks::max_masks(&frame, win.w, win.h);
+        assert_eq!(limit, 1);
+        let mut blur = centre_mask(3, 0.2);
+        blur.adjust.lens_blur = 100.0;
+        let mut hidden = centre_mask(1, 0.2);
+        hidden.visible = false;
+        s.masks = vec![hidden, Mask::default(), blur];
+        let img = Rgb32f::from_fn(win.w, win.h, |x, _| if x % 4 < 2 { [0.3; 3] } else { [0.1; 3] });
+        let render = |s: &DevelopSettings| {
+            let mut out = img.clone();
+            apply(&mut out, s, &frame, 160.0, None);
+            out
+        };
+        assert!(renders(&s, limit) && !key(&s, limit).is_empty());
+        assert!(render(&s) != img);
+        assert_ne!(window_for_reads(&s, limit, fw, fh, 160.0, win), win);
+
+        // A visible mask consumes the slot even when it only adjusts exposure.
+        let mut first = centre_mask(2, 0.2);
+        first.adjust.exposure = 1.0;
+        s.masks.insert(2, first);
+        assert!(!renders(&s, limit) && key(&s, limit).is_empty());
+        assert!(render(&s) == img, "an over-budget mask blurred the image");
+        assert_eq!(window_for_reads(&s, limit, fw, fh, 160.0, win), win);
+    }
+
     /// A mask with Lens Blur blurs what it selects and nothing else; hidden, it blurs nothing.
     #[test]
     fn a_mask_blurs_only_what_it_selects() {
@@ -980,7 +1153,7 @@ mod tests {
         });
         m.adjust.lens_blur = 100.0;
         s.masks.push(m);
-        assert!(renders(&s) && !active(&s) && !key(&s).is_empty());
+        assert!(renders(&s, 1) && !active(&s) && !key(&s, 1).is_empty());
         let mut out = img.clone();
         apply(&mut out, &s, &frame(&s, w, h), w as f64, None);
         // left: the stripes are smoothed to their mean
@@ -993,7 +1166,7 @@ mod tests {
         }
         // the window grows by the mask's blur
         let win = crate::PixelWindow { x: 60, y: 40, w: 20, h: 20 };
-        assert!(window_for_reads(&s, w, h, w as f64, win).w > 20);
+        assert!(window_for_reads(&s, 1, w, h, w as f64, win).w > 20);
         // hidden or at 0: nothing
         for change in [|m: &mut Mask| m.visible = false, |m: &mut Mask| m.adjust.lens_blur = 0.0, |m: &mut Mask| m.adjust.lens_blur_off = true] {
             let mut t = s.clone();
@@ -1001,7 +1174,7 @@ mod tests {
             let mut out = img.clone();
             apply(&mut out, &t, &frame(&t, w, h), w as f64, None);
             assert_eq!(out, img);
-            assert!(!renders(&t) && key(&t).is_empty());
+            assert!(!renders(&t, 1) && key(&t, 1).is_empty());
         }
     }
 
@@ -1046,7 +1219,7 @@ mod tests {
         let win = crate::PixelWindow { x: 200, y: 40, w: 20, h: 20 };
         let mut no_t = s.clone();
         no_t.masks[0].adjust.lens_blur_transition = 0.0;
-        assert!(window_for_reads(&s, w, h, w as f64, win).w > window_for_reads(&no_t, w, h, w as f64, win).w);
+        assert!(window_for_reads(&s, 1, w, h, w as f64, win).w > window_for_reads(&no_t, 1, w, h, w as f64, win).w);
         // at Amount 0 the outside isn't blurred either
         s.masks[0].adjust.amount = 0.0;
         let mut out = img.clone();
@@ -1083,6 +1256,65 @@ mod tests {
         let p = subject_point(&src, &s, None).unwrap();
         assert!((0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y), "{p:?}");
         assert!(subject_point(&Rgb32f::new(0, 0), &s, None).is_none());
+    }
+
+    /// One level gathered cell by cell, as the one-pass fill replaced it: the reference for [`levels_banded`].
+    fn level_reference(img: &Rgb32f, coc: &[f32], k: usize, r: f32, gain: &(impl Fn([f32; 3]) -> f32 + Sync), origin: (usize, usize)) -> Level {
+        let (w, h) = (img.width, img.height);
+        let radius = r * k as f32 / LEVELS as f32;
+        let (f, shift, lw, lh) = level_grid(w, h, radius, origin);
+        let (grid_w, grid_h) = (w.saturating_add(shift.0), h.saturating_add(shift.1));
+        // a pixel counts in this level when its own circle of confusion reaches it
+        let (lo, hi) = ((k - 1) as f32 / LEVELS as f32, k as f32 / LEVELS as f32);
+        let mut cells = vec![[0f32; 4]; lw * lh];
+        crate::for_rows(&mut cells, lw, |cy, row| {
+            for (cx, cell) in row.iter_mut().enumerate() {
+                let mut acc = [0f32; 4];
+                for vy in cy * f..((cy + 1) * f).min(grid_h) {
+                    for vx in cx * f..((cx + 1) * f).min(grid_w) {
+                        let (Some(x), Some(y)) = (vx.checked_sub(shift.0), vy.checked_sub(shift.1)) else { continue };
+                        let i = y * w + x;
+                        let (Some(c), Some(d)) = (img.data.get(i), coc.get(i)) else { continue };
+                        // (a non-finite pixel would spread over the whole disc: left out)
+                        if !c.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
+                        let wt = FOCUS_WEIGHT + smooth(lo, hi, *d);
+                        let g = gain(*c) * wt;
+                        acc = [acc[0] + c[0] * g, acc[1] + c[1] * g, acc[2] + c[2] * g, acc[3] + wt];
+                    }
+                }
+                *cell = acc;
+            }
+        });
+        Level { img: disc(&cells, lw, lh, radius / f as f32), f, shift }
+    }
+
+    /// The one-pass fill of all four levels matches gathering each level on its own: bands that
+    /// cut cells, a window origin, a non-finite pixel and a varying circle of confusion included.
+    #[test]
+    fn one_pass_levels_match_gathering_each_level_alone() {
+        let (w, h) = (300, 200);
+        let mut img = scene(w, h, 150, 100);
+        img.set(40, 30, [3.0, 2.0, 1.0]);
+        img.set(251, 177, [6.0; 3]);
+        img.set(120, 60, [f32::NAN, 0.5, 0.5]);
+        let coc: Vec<f32> = (0..w * h).map(|i| ((i % w) as f32 / w as f32 + (i / w) as f32 / h as f32) / 2.0).collect();
+        let (r, origin) = (200.0, (37, 53));
+        let gain = |c: [f32; 3]| 1.0 + BOOST_GAIN * 0.7 * smooth(0.5, 1.0, lightcraft_color::luminance_2020(c));
+        let merged = levels_banded(&img, &coc, r, &gain, origin, 7);
+        assert_eq!(merged.len(), LEVELS);
+        let mut scales = Vec::new();
+        for (i, m) in merged.iter().enumerate() {
+            let alone = level_reference(&img, &coc, i + 1, r, &gain, origin);
+            assert_eq!((m.f, m.shift), (alone.f, alone.shift), "level {}", i + 1);
+            assert_eq!(m.img.data.len(), alone.img.data.len());
+            for (a, b) in m.img.data.iter().flatten().zip(alone.img.data.iter().flatten()) {
+                assert!((a - b).abs() <= 1e-5 * a.abs().max(b.abs()) + 1e-6, "level {}: {a} vs {b}", i + 1);
+            }
+            scales.push(m.f);
+        }
+        assert!(scales.windows(2).all(|p| p[0] < p[1]), "the levels share a grid: {scales:?}");
     }
 
     /// Hostile settings and images: no panic, no NaN.

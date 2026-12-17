@@ -42,9 +42,12 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("packaging/linux/flatpak/", &["lightcraft-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lightcraft-raw"]),
     ("docs/raf-corpus.sha256", &["lightcraft-raw"]),
+    ("docs/xmp-interop.md", &["lightcraft-engine"]),
     ("xtask/src/raw_samples.rs", &["lightcraft-raw"]),
     ("crates/ui-egui/src/menus.rs", &["xtask"]),
     ("crates/ui-egui/src/menus/", &["xtask"]),
+    ("crates/catalog/src/fixtures/v6-catalog.snap.json", &["lightcraft-engine"]),
+    ("crates/catalog/src/fixtures/v6-catalog.log.jsonl", &["lightcraft-engine"]),
 ];
 
 /// The packages that compile in `path` from outside their own directory.
