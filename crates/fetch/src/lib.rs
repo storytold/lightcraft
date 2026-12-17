@@ -334,6 +334,16 @@ fn new_part(part: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(part)
 }
 
+/// The partial download opened for appending, refusing a link: the check before it and this open are two steps, and a link
+/// put there between them must not be appended through (#6006). Where there is no such open flag, the check stands alone.
+fn open_append(part: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    options.open(part)
+}
+
 fn part_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.part"))
 }
@@ -359,7 +369,7 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
     if let Some(src) = local {
         copy_local(&src, &part, limit, f.size, cancel, report)?;
     } else if fetched {
-        let limits = Limits { connect: opts.connect_timeout, stall: opts.stall_timeout, cancel };
+        let limits = Limits { connect: opts.connect_timeout, stall: opts.stall_timeout, cancel, deadline: None };
         let mut url = Url::parse(url).map_err(|e| Fail::NextMirror(e.to_string()))?;
         let origin = url.host.clone();
         let mut redirects = 0;
@@ -404,7 +414,7 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
                 if !std::fs::symlink_metadata(&part).is_ok_and(|m| m.is_file()) {
                     return Err(Fail::Retry("the partial download changed; starting over".into()));
                 }
-                OpenOptions::new().append(true).open(&part).map_err(disk)?
+                open_append(&part).map_err(disk)?
             }
             416 => {
                 // the partial file doesn't fit what the server has: start over
@@ -567,7 +577,7 @@ fn copy_local(src: &Path, part: &Path, limit: u64, size: Option<u64>, cancel: &A
 fn http_fail(e: HttpError) -> Fail {
     match e {
         HttpError::Cancelled => Fail::Cancelled,
-        HttpError::Stalled | HttpError::Io(_) | HttpError::Protocol(_) => Fail::Retry(e.to_string()),
+        HttpError::Stalled | HttpError::TooSlow | HttpError::Io(_) | HttpError::Protocol(_) => Fail::Retry(e.to_string()),
         HttpError::BadUrl(_) | HttpError::Connect(_) | HttpError::Tls(_) => Fail::NextMirror(e.to_string()),
     }
 }
