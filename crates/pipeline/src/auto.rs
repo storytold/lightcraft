@@ -7,31 +7,101 @@ use crate::SourceInfo;
 
 pub use craft_develop::auto::AutoTone;
 
-/// The scene's log-average luminance under the current white balance, in EV relative to middle grey.
+/// Auto samples the source before WB, just as a small render does. Matrix products
+/// clamp negative channels, so transforming first changes the average in a box.
+fn proxy(src: &Rgb32f) -> Rgb32f {
+    use lightcraft_raster::resample::{Filter, fit};
+
+    // fit clamps each axis to at least one, inventing a black pixel for an empty source.
+    if src.data.is_empty() {
+        return src.clone();
+    }
+    let img = fit(src, 512, 512, Filter::Box);
+    if img.data.iter().flatten().all(|v| v.is_finite()) {
+        return img;
+    }
+    // Damaged input only: resample validity with RGB so a bad channel removes
+    // exactly one source pixel, not the entire box or just that channel.
+    let weighted = src.map(|[r, g, b]| if r.is_finite() && g.is_finite() && b.is_finite() { [r, g, b, 1.0] } else { [0.0; 4] });
+    fit(&weighted, 512, 512, Filter::Box).map(|[r, g, b, weight]| if weight > 1e-6 { [r / weight, g / weight, b / weight] } else { [f32::NAN; 3] })
+}
+
+/// The shared B&W estimator counts every cell toward mean lightness. Give empty
+/// cells that same mean and zero chroma so they contribute to no hue band.
+fn exclude_empty_cells(img: &mut Rgb32f) {
+    let valid = |p: &[f32; 3]| p.iter().all(|v| v.is_finite());
+    let count = img.data.iter().filter(|p| valid(p)).count();
+    if count == img.len() {
+        return;
+    }
+    let lab = craft_color_transform::oklab::OkLab::for_space(&craft_color_transform::REC2020);
+    let sum: f64 = img.data.iter().filter(|p| valid(p)).map(|p| f64::from(lab.from_rgb(*p)[0])).sum();
+    let neutral = lab.to_rgb([(sum / count.max(1) as f64) as f32, 0.0, 0.0]);
+    for p in &mut img.data {
+        if !valid(p) {
+            *p = neutral;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Measurement {
+    Tone,
+    Bw,
+}
+
+/// The shared estimator has no camera-space WB callback or Channel Mixer.
+/// Supply the render's scene colours, then ask it to measure them unchanged.
+/// Tone estimates exposure from scratch. B&W uses the current exposure once.
+fn measure<T>(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    kind: Measurement,
+    run: fn(&craft_develop::raster::Rgb32f, &craft_develop::local::WbSource, &craft_develop_model::DevelopSettings) -> T,
+) -> T {
+    let s = s.effective();
+    let mut settings = crate::bridge::to_craft_settings(&s);
+    let source = crate::bridge::to_craft_wb_source(info);
+    let matrix = crate::colorops::scene_colour_matrix(&s);
+    let wb = crate::local::wb_matrix_for(info, &s);
+    if matrix.is_none() && wb.is_none() {
+        return run(&crate::bridge::to_craft_rgb32f(src), &source, &settings);
+    }
+
+    let gain = if kind == Measurement::Bw { 2f32.powf(s.light.exposure as f32) } else { 1.0 };
+    let mut img = proxy(src);
+    img.map_in_place(|p| {
+        if !p.iter().all(|v| v.is_finite()) {
+            return p;
+        }
+        let balanced = match &wb {
+            Some(m) => crate::colorops::calibrate(p, Some(m), 0.0),
+            None => p.map(|v| v.max(0.0)),
+        };
+        crate::colorops::calibrate(balanced.map(|v| v * gain), matrix.as_ref(), 0.0)
+    });
+    if kind == Measurement::Bw {
+        exclude_empty_cells(&mut img);
+    }
+    settings.wb.mode = craft_develop_model::WbMode::AsShot;
+    settings.light.exposure = 0.0;
+    run(&crate::bridge::take_craft_rgb32f(&mut img), &source, &settings)
+}
+
+/// Log-average luminance after white balance and the scene colour matrix, in EV relative to middle grey.
 pub fn scene_log_mean(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<f64> {
-    craft_develop::auto::scene_log_mean(
-        &crate::bridge::to_craft_rgb32f(src),
-        &crate::bridge::to_craft_wb_source(info),
-        &crate::bridge::to_craft_settings(s),
-    )
+    measure(src, info, s, Measurement::Tone, craft_develop::auto::scene_log_mean)
 }
 
 /// Auto tone settings for `src`.
 pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTone {
-    craft_develop::auto::auto_tone(
-        &crate::bridge::to_craft_rgb32f(src),
-        &crate::bridge::to_craft_wb_source(info),
-        &crate::bridge::to_craft_settings(s),
-    )
+    measure(src, info, s, Measurement::Tone, craft_develop::auto::auto_tone)
 }
 
 /// Auto B&W mix for `src`.
 pub fn auto_bw_mix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> [f64; 8] {
-    craft_develop::auto::auto_bw_mix(
-        &crate::bridge::to_craft_rgb32f(src),
-        &crate::bridge::to_craft_wb_source(info),
-        &crate::bridge::to_craft_settings(s),
-    )
+    measure(src, info, s, Measurement::Bw, craft_develop::auto::auto_bw_mix)
 }
 
 /// Auto white balance `(temp, tint)` for `src`.
@@ -50,4 +120,181 @@ pub fn auto_wb(src: &Rgb32f, info: &SourceInfo) -> (f64, f64) {
 /// Current white balance `(temp, tint)` for `info` and `s`.
 pub fn current_wb(info: &SourceInfo, s: &DevelopSettings) -> (f64, f64) {
     craft_develop::auto::current_wb(&crate::bridge::to_craft_wb_source(info), &crate::bridge::to_craft_settings(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightcraft_develop::{MixRow, WbMode};
+
+    fn raw() -> SourceInfo {
+        SourceInfo { raw: true, as_shot_temp: 5200.0, ..Default::default() }
+    }
+
+    #[test]
+    fn empty_input_stays_empty_with_scene_transforms() {
+        let info = raw();
+        let plain = DevelopSettings::default();
+        let mut s = plain.clone();
+        s.channel_mixer.green = MixRow { red: 100.0, ..Default::default() };
+        for (w, h) in [(0, 0), (0, 5), (5, 0)] {
+            let src = Rgb32f::new(w, h);
+            assert_eq!(scene_log_mean(&src, &info, &s), None);
+            assert_eq!(auto_tone(&src, &info, &s).exposure, 0.0);
+            assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&src, &info, &plain));
+        }
+    }
+
+    #[test]
+    fn auto_tone_measures_the_mixed_scene() {
+        let info = raw();
+        let src = Rgb32f::from_fn(32, 16, |_, _| [0.4, 0.01, 0.02]);
+        let mixed = Rgb32f::from_fn(32, 16, |_, _| [0.4, 0.4, 0.02]);
+        let plain = DevelopSettings::default();
+        let mut s = plain.clone();
+        s.channel_mixer.green = MixRow { red: 100.0, ..Default::default() };
+        s.light.exposure = 2.0;
+        let expected = auto_tone(&mixed, &info, &plain);
+        assert!(expected.exposure < auto_tone(&src, &info, &plain).exposure);
+        assert_eq!(auto_tone(&src, &info, &s), expected);
+        assert_eq!(scene_log_mean(&src, &info, &s), scene_log_mean(&mixed, &info, &plain));
+        s.set_section_enabled("channelMixer", false);
+        assert_eq!(auto_tone(&src, &info, &s), auto_tone(&src, &info, &plain));
+    }
+
+    #[test]
+    fn auto_bw_bins_the_swapped_hues() {
+        let info = raw();
+        let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.8, 0.02, 0.01] } else { [0.01, 0.01, 0.04] });
+        let swapped = Rgb32f::from_fn(32, 16, |x, y| {
+            let [r, g, b] = src.data[y * 32 + x];
+            [b, g, r]
+        });
+        let plain = DevelopSettings::default();
+        let mut s = plain.clone();
+        std::mem::swap(&mut s.channel_mixer.red, &mut s.channel_mixer.blue);
+        let expected = auto_bw_mix(&swapped, &info, &plain);
+        assert_ne!(expected, auto_bw_mix(&src, &info, &plain));
+        assert_eq!(auto_bw_mix(&src, &info, &s), expected);
+    }
+
+    #[test]
+    fn auto_applies_primaries_after_white_balance_once() {
+        let info = raw();
+        let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.7, 0.1, 0.02] } else { [0.02, 0.05, 0.3] });
+        let mut s = DevelopSettings::default();
+        s.wb.mode = WbMode::Custom;
+        s.wb.temp = 7300.0;
+        s.calibration.red_hue = 80.0;
+        let mut reference = src.clone();
+        crate::local::white_balance(&mut reference, &info, &s);
+        let m = crate::colorops::calibration_matrix(&s.calibration).unwrap();
+        for p in &mut reference.data {
+            *p = crate::colorops::calibrate(*p, Some(&m), 0.0);
+        }
+        let plain = DevelopSettings::default();
+        assert_eq!(scene_log_mean(&src, &info, &s), scene_log_mean(&reference, &info, &plain));
+        assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&reference, &info, &plain));
+    }
+
+    #[test]
+    fn mixed_scene_excludes_invalid_pixels_before_downsampling() {
+        let info = raw();
+        let mut s = DevelopSettings::default();
+        s.channel_mixer.green.red = -100.0;
+        let clean = Rgb32f::from_fn(1024, 4, |_, _| [0.4, 0.1, 0.02]);
+        let mut damaged = clean.clone();
+        for p in damaged.data.iter_mut().step_by(2) {
+            p[0] = f32::NAN;
+        }
+        assert_eq!(scene_log_mean(&damaged, &info, &s), scene_log_mean(&clean, &info, &s));
+        damaged.data.fill([f32::NAN; 3]);
+        assert_eq!(scene_log_mean(&damaged, &info, &s), None);
+    }
+
+    #[test]
+    fn auto_uses_camera_white_balance_without_a_colour_mix() {
+        let info = SourceInfo { camera_color: Some(crate::tests::camera_color(5200.0, 0.0)), ..raw() };
+        let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.45, 0.12, 0.02] } else { [0.08, 0.13, 0.37] });
+        let mut s = DevelopSettings::default();
+        s.wb.mode = WbMode::Custom;
+        s.wb.temp = 3200.0;
+        let mut reference = src.clone();
+        crate::local::white_balance(&mut reference, &info, &s);
+        let plain = DevelopSettings::default();
+        assert_eq!(scene_log_mean(&src, &info, &s), scene_log_mean(&reference, &info, &plain));
+        assert_eq!(auto_tone(&src, &info, &s), auto_tone(&reference, &info, &plain));
+        assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&reference, &info, &plain));
+    }
+
+    #[test]
+    fn bw_applies_enabled_exposure_once_before_the_composed_matrix() {
+        let info = raw();
+        let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.15, 0.05, 0.02] } else { [0.02, 0.04, 0.14] });
+        let mut s = DevelopSettings::default();
+        s.wb.mode = WbMode::Custom;
+        s.wb.temp = 7100.0;
+        s.light.exposure = 1.5;
+        s.calibration.red_hue = 60.0;
+        std::mem::swap(&mut s.channel_mixer.red, &mut s.channel_mixer.blue);
+        for enabled in [true, false] {
+            s.set_section_enabled("light", enabled);
+            s.set_section_enabled("color", enabled);
+            let effective = s.effective();
+            let mut reference = src.clone();
+            crate::local::white_balance(&mut reference, &info, &effective);
+            let gain = 2f32.powf(effective.light.exposure as f32);
+            let m = crate::colorops::scene_colour_matrix(&effective);
+            for p in &mut reference.data {
+                *p = crate::colorops::calibrate(p.map(|v| v * gain), m.as_ref(), 0.0);
+            }
+            assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&reference, &info, &DevelopSettings::default()));
+        }
+    }
+
+    #[test]
+    fn auto_samples_before_clamping_mixed_channels() {
+        let mut s = DevelopSettings::default();
+        s.channel_mixer.green.red = -100.0;
+        let src = Rgb32f::from_fn(1024, 4, |x, _| if x % 2 == 0 { [0.5, 0.1, 0.0] } else { [0.0, 0.4, 0.0] });
+        let reference = Rgb32f::filled(512, 2, [0.25, 0.0, 0.0]);
+        assert_eq!(scene_log_mean(&src, &raw(), &s), scene_log_mean(&reference, &raw(), &DevelopSettings::default()));
+    }
+
+    #[test]
+    fn bw_excludes_invalid_samples_and_empty_cells() {
+        let mut s = DevelopSettings::default();
+        std::mem::swap(&mut s.channel_mixer.red, &mut s.channel_mixer.blue);
+        let clean = Rgb32f::from_fn(400, 2, |x, _| if x < 200 { [0.15, 0.05, 0.02] } else { [0.02, 0.04, 0.14] });
+        let damaged = Rgb32f::from_fn(1024, 4, |x, _| if x >= 800 || x % 2 == 1 { [f32::NAN, 0.4, f32::INFINITY] } else { clean.data[x / 2] });
+        let expected = auto_bw_mix(&clean, &raw(), &s);
+        assert_ne!(expected, [0.0; 8]);
+        assert_eq!(auto_bw_mix(&damaged, &raw(), &s), expected);
+        assert_eq!(auto_bw_mix(&Rgb32f::filled(5, 5, [f32::NAN; 3]), &raw(), &s), [0.0; 8]);
+    }
+
+    #[test]
+    fn neutral_and_disabled_matrices_keep_the_shared_results_bit_for_bit() {
+        let src = Rgb32f::from_fn(803, 31, |x, y| [x as f32 / 800.0, 0.01 * y as f32, 0.17]);
+        let info = raw();
+        let img = crate::bridge::to_craft_rgb32f(&src);
+        let source = crate::bridge::to_craft_wb_source(&info);
+        let mut s = DevelopSettings::default();
+        s.light.exposure = 0.75;
+        let settings = crate::bridge::to_craft_settings(&s);
+        let expected_mean = craft_develop::auto::scene_log_mean(&img, &source, &settings);
+        let expected_tone = craft_develop::auto::auto_tone(&img, &source, &settings);
+        let expected_bw = craft_develop::auto::auto_bw_mix(&img, &source, &settings);
+        let check = |s: &DevelopSettings| {
+            assert_eq!(scene_log_mean(&src, &info, s).map(f64::to_bits), expected_mean.map(f64::to_bits));
+            assert_eq!(serde_json::to_vec(&auto_tone(&src, &info, s)).unwrap(), serde_json::to_vec(&expected_tone).unwrap());
+            assert_eq!(auto_bw_mix(&src, &info, s).map(f64::to_bits), expected_bw.map(f64::to_bits));
+        };
+        check(&s);
+        s.channel_mixer.green.red = 50.0;
+        s.calibration.green_hue = 40.0;
+        s.set_section_enabled("channelMixer", false);
+        s.set_section_enabled("calibration", false);
+        check(&s);
+    }
 }

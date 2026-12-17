@@ -4,8 +4,8 @@ use craft::ui::style::TypeRole;
 
 use super::albums::top_level_drop_target;
 use super::rows::{
-    AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, heading_gutter, host_menu, measuring, rule, side_list,
-    tree_label_lead,
+    AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, heading_gutter, heading_height, host_menu, measuring, rule,
+    side_list, tree_label_lead,
 };
 use super::{Icon, LightcraftApp, Rect, SidebarSection, Tokens, icon_button, json, pos2, register, vec2};
 
@@ -134,7 +134,7 @@ pub(crate) fn section_drop_before(placed: &[PlacedSection], y: f32) -> Option<Si
 /// The drags of sections and albums are the framework's drag sessions (so Escape and a lost press end
 /// them): the app's own `dragging_section` and `dragging_album` follow the session, which the drop
 /// targets, the auto-scroll and the tests read. Called first thing, before the lists are drawn.
-pub(super) fn adopt_drags(app: &mut LightcraftApp, ui: &egui::Ui) {
+pub(crate) fn adopt_drags(app: &mut LightcraftApp, ui: &egui::Ui) {
     if app.drawing_offscreen {
         return;
     }
@@ -238,8 +238,10 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     // the list takes the header but for the room the button keeps at the visible edge
     let edge = r.right().min(visible_right(ui));
     let room = if button.is_some() { header_button_rect(ui, r).width() } else { 0.0 };
-    let start = r.min + vec2(heading_gutter(ui), 0.0);
-    let list = Rect::from_min_max(start, pos2((edge - room).max(start.x + 40.0), r.bottom()));
+    // (its row is shorter than the header: centred, so the title and the button share a line)
+    let height = heading_height(ui).min(r.height());
+    let start = pos2(r.left() + heading_gutter(ui), r.center().y - height / 2.0);
+    let list = Rect::from_min_max(start, pos2((edge - room).max(start.x + 40.0), start.y + height));
     let open = !app.ui.sidebar.is_collapsed(section);
     // (an album being dragged puts "Top Level" in the Albums header)
     let room_for_count = !(section == SidebarSection::Albums && app.ui.dragging_album.is_some());
@@ -397,7 +399,7 @@ pub(super) fn sections_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, on: Opti
 /// The menu of Albums' +: Create Album, Smart Album, Folder…
 fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if entry("new-album", crate::i18n::tr("Create Album…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true });
+        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None });
     }
     if entry("new-album", crate::i18n::tr("Create Smart Album…")).show(ui) {
         app.ui.dialog = Some(crate::state::Dialog::smart_rules(
@@ -411,7 +413,7 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
     }
     if entry("new-album", crate::i18n::tr("Create Folder…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false });
+        app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false, ids: None });
     }
     // only once the albums were put in an order by hand
     if app.session.catalog.album_children_are_ordered(None) {
@@ -467,11 +469,24 @@ const TITLE_HEIGHT: f32 = 44.0;
 /// takes seconds, a headless run's fast simulated clock would start the next one before settling.
 /// A catalog change during a timed refresh is pending from the frame it is seen, although its
 /// recount starts only when the refresh ends.
-pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
+///
+/// A count lists the files on the UI thread and checks them later on its thread, so a photo
+/// that moved, was relinked or left the library in between is found gone at its old place. Such
+/// a count is still shown, so the row keeps up while edits keep coming, but only with the files
+/// it found gone that are still the library's ([`still_listed`]): a move doesn't bring up a
+/// Missing Photos row that its recount then takes away, moving every row below it twice. Whether
+/// any of them is on a temporary KDE mount is read from those same files, set with the count.
+pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (usize, bool) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
     #[derive(Clone, Default)]
     struct Job {
+        /// The count shown: set on this thread from what a count found.
         n: std::sync::Arc<AtomicUsize>,
+        /// Whether a file counted in `n` is on a temporary KDE mount: set with `n`, from the same files.
+        kde_mount: std::sync::Arc<AtomicBool>,
+        /// What the last count found gone, and the catalog revision it listed the files at;
+        /// taken by the next frame.
+        found: std::sync::Arc<std::sync::Mutex<Option<(u64, Vec<String>)>>>,
         running: std::sync::Arc<AtomicBool>,
         at: f64,
         rev: u64,
@@ -483,6 +498,15 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize
     let now = ui.input(|i| i.time);
     let rev = app.session.catalog.revision;
     let mut job: Job = ui.data(|d| d.get_temp(id)).unwrap_or(Job { rev: u64::MAX, at: f64::MIN, ..Default::default() });
+    if let Some((listed_at, gone)) = job.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        let counted: Vec<&str> = if listed_at == rev {
+            gone.iter().map(String::as_str).collect()
+        } else {
+            still_listed(&gone, &lightcraft_engine::cmd::missing::candidates(&app.session.catalog))
+        };
+        job.kde_mount.store(counted.iter().any(|p| is_kde_session_mount(p)), Relaxed);
+        job.n.store(counted.len(), Relaxed);
+    }
     let running = job.running.load(Relaxed);
     if running && job.rev != rev && !job.owed {
         // the recount waits for the running count (a timed refresh, not waited for), but settling
@@ -508,16 +532,17 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize
         job.rev = rev;
         #[cfg(test)]
         let test_delay = app.missing_count_test_delay;
-        let (n, running, ctx, done) = (job.n.clone(), job.running.clone(), ui.ctx().clone(), pending.clone());
+        let (found, running, ctx, done) = (job.found.clone(), job.running.clone(), ui.ctx().clone(), pending.clone());
         let work = move || {
             #[cfg(test)]
             if let Some(d) = test_delay {
                 std::thread::sleep(d);
             }
-            let missing = if cfg!(target_arch = "wasm32") { 0 } else { paths.iter().filter(|p| !std::path::Path::new(p).exists()).count() };
-            n.store(missing, Relaxed);
+            let gone: Vec<String> =
+                if cfg!(target_arch = "wasm32") { Vec::new() } else { paths.into_iter().filter(|p| !std::path::Path::new(p).exists()).collect() };
+            *found.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((rev, gone));
             running.store(false, Relaxed);
-            // after the count is stored: a frame that sees the pending count drop also sees the row
+            // after the result is stored: a frame that sees the pending count drop also sees the row
             if let Some(d) = done {
                 d.fetch_sub(1, AcqRel);
             }
@@ -535,5 +560,30 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize
         work();
         ui.data_mut(|d| d.insert_temp(id, job.clone()));
     }
-    job.n.load(Relaxed)
+    (job.n.load(Relaxed), job.kde_mount.load(Relaxed))
+}
+
+fn is_kde_session_mount(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/run/user/") else { return false };
+    let mut parts = rest.split('/');
+    let uid = parts.next().unwrap_or_default();
+    !uid.is_empty()
+        && uid.bytes().all(|b| b.is_ascii_digit())
+        && parts.next().and_then(|part| part.strip_prefix("kio-fuse-")).is_some_and(|suffix| !suffix.is_empty())
+}
+
+#[test]
+fn kde_session_mount_matches_only_the_runtime_mount_component() {
+    assert!(is_kde_session_mount("/run/user/1000/kio-fuse-ABC123/smb/nas/photo.jpg"));
+    for ordinary in ["/mnt/nas/kio-fuse-ABC123/photo.jpg", "/run/user/1000/gvfs/photo.jpg", "/run/user/test/kio-fuse-ABC123/photo.jpg"] {
+        assert!(!is_kde_session_mount(ordinary));
+    }
+}
+
+/// The files a count found `gone` that are still among the library's files (`listed`, as
+/// [`lightcraft_engine::cmd::missing::candidates`] lists them now): one for each photo that still
+/// has it.
+fn still_listed<'a>(gone: &'a [String], listed: &[String]) -> Vec<&'a str> {
+    let listed: std::collections::HashSet<&str> = listed.iter().map(String::as_str).collect();
+    gone.iter().map(String::as_str).filter(|p| listed.contains(p)).collect()
 }
