@@ -298,7 +298,9 @@ Omit `serialNumber` for a model-wide rule. Duplicate rules for one body or model
 New photos from manual import, Auto Import and folder synchronization receive a matching credit
 only if the file and sidecar both lack one. It takes precedence over the general creator
 default. Explicit metadata presets still apply. The import tool's `useCreatorRules` parameter
-overrides the preference for one import. The default is off.
+overrides the preference for one import. The default is off. Browsing in Local leaves camera
+rules off. When you import that record into the library, the same rules can fill a missing
+creator while keeping any credit already on the record.
 
 Before using an older version without camera rules, save the `creatorRules` and
 `useCreatorRules` values from the `import` section of `library.preferences {}`.

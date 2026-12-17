@@ -1695,6 +1695,53 @@ fn copy_with_a_folder_template() {
 }
 
 #[test]
+fn camera_creator_rules_apply_when_a_browsed_photo_joins_the_library() {
+    let dir = temp_dir("creator-promotion");
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    s.execute(
+        "library.preferences",
+        &json!({"import":{
+            "useCreatorRules":true, "creatorRules":[{"make":"Studio", "model":"X2", "creator":"Team"}]
+        }}),
+    )
+    .unwrap();
+    let write = |path: &Path, seed| {
+        let camera = lightcraft_meta::Metadata { make: Some("Studio".into()), model: Some("X2".into()), ..Default::default() };
+        write_png_with_metadata(path, seed, None, Some(&lightcraft_meta::write_xmp(&camera, None)));
+    };
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let c = dir.join("c.png");
+    write(&a, 1);
+    write(&b, 2);
+    write_png(&c, 3);
+    let sidecar = lightcraft_meta::Metadata { artist: Some("Existing".into()), ..Default::default() };
+    std::fs::write(b.with_extension("xmp"), lightcraft_meta::write_xmp(&sidecar, None)).unwrap();
+    let browse = s.execute("library.import", &json!({"paths":[a,b,c],"local":true})).unwrap();
+    let by_name = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (one, two, three) = (by_name(&s, "a.png"), by_name(&s, "b.png"), by_name(&s, "c.png"));
+    assert!(s.catalog.photo(one).unwrap().meta.creator.is_empty());
+    assert_eq!(s.catalog.photo(two).unwrap().meta.creator, "Existing");
+    // The third file is replaced after browsing. Its camera comes from the new probe.
+    write(&c, 4);
+    let added = s.execute("library.import", &json!({"paths":[a,b,c]})).unwrap();
+    assert_eq!(added["imported"], browse["imported"]);
+    assert_eq!(s.catalog.photo(one).unwrap().meta.creator, "Team");
+    assert_eq!(s.catalog.photo(two).unwrap().meta.creator, "Existing");
+    let replaced = s.catalog.photo(three).unwrap();
+    assert_eq!(replaced.meta.creator, "Team");
+    assert_eq!(replaced.meta.make, "Studio");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let local = s.catalog.photo(one).unwrap();
+    assert!(local.local && local.meta.creator.is_empty());
+    s.execute("library.import", &json!({"paths":[a],"useCreatorRules":false})).unwrap();
+    let opted_out = s.catalog.photo(one).unwrap();
+    assert!(!opted_out.local && opted_out.meta.creator.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn camera_creator_rules_credit_new_photos_without_overwriting_embedded_or_sidecar_creators() {
     let dir = temp_dir("camera-creators");
     let lib = dir.join("library");

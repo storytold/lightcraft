@@ -101,7 +101,7 @@ impl ImportDefaults {
 
     /// The catalog stores the make separately and the make and model joined by a space.
     /// Prefer a matching serial, then the original Exif spelling, regardless of rule order.
-    fn camera_creator(&self, meta: &lightcraft_catalog::Meta) -> Option<&str> {
+    pub(super) fn camera_creator(&self, meta: &lightcraft_catalog::Meta) -> Option<&str> {
         let make = meta.make.trim();
         let model = meta.camera.strip_prefix(make)?.strip_prefix(char::is_whitespace)?.trim();
         let displayed = meta.camera_model_name();

@@ -261,6 +261,38 @@ impl Session {
     }
 }
 
+/// Admit a browsed record with its edits. If the file was replaced since
+/// browsing, use the new probe for both the reload and the camera match.
+fn promote(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, use_creator_rules: bool, ops: &mut Vec<Op>) {
+    let before_reload = ops.len();
+    if let Some(info) = fresh {
+        let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
+        crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, &mut Vec::new(), targets, |target| target == id);
+    }
+    let Some(photo) = s.catalog.photo(id).filter(|p| p.local) else { return };
+    let source = fresh.map_or(&photo.meta, |info| &info.meta);
+    // A browsed record already includes sidecar credits and user edits.
+    if use_creator_rules
+        && photo.meta.creator.trim().is_empty()
+        && let Some(rule) = s.import_defaults.camera_creator(source)
+    {
+        let credit = if source.creator.trim().is_empty() { rule } else { &source.creator };
+        // Keep any metadata the reload just filled, on this photo only.
+        let reloaded = ops[before_reload..].iter_mut().find_map(|op| match op {
+            Op::SetMeta { id: target, meta } if *target == id => Some(meta),
+            _ => None,
+        });
+        if let Some(meta) = reloaded {
+            meta.creator = credit.to_owned();
+        } else {
+            let mut meta = photo.meta.clone();
+            meta.creator = credit.to_owned();
+            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+        }
+    }
+    ops.push(Op::SetLocal { id, local: false });
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -268,6 +300,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
+    let use_creator_rules = opts.use_creator_rules.unwrap_or(s.import_defaults.use_creator_rules);
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
@@ -294,14 +327,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id, fresh) => {
-                // the file was replaced since it was browsed: the record takes what it is now before it joins the library
-                if let Some(info) = &fresh {
-                    let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
-                    crate::cmd::convert::reload_ops(&s.catalog, id, info, &mut ops, &mut Vec::new(), targets, |target| target == id);
-                }
-                if s.catalog.photo(id).is_some_and(|p| p.local) {
-                    ops.push(Op::SetLocal { id, local: false });
-                }
+                promote(s, id, fresh.as_deref(), !opts.local && use_creator_rules, &mut ops);
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 let content =
@@ -388,8 +414,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
                 if !opts.local {
-                    let defaults = &s.import_defaults;
-                    defaults.fill_creator(&mut info.meta, sidecar.as_mut(), opts.use_creator_rules.unwrap_or(defaults.use_creator_rules));
+                    s.import_defaults.fill_creator(&mut info.meta, sidecar.as_mut(), use_creator_rules);
                 }
                 if let Some(sc) = start_from_file(
                     s,
