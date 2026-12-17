@@ -223,7 +223,28 @@ fn crop_to_frame_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     Some("holder") => CROPPED_FROM_HOLDER,
                     _ => CROPPED_FROM_PICTURE,
                 };
-                app.toast(ui.ctx(), crate::i18n::tr(text));
+                let mut message = crate::i18n::tr(text).to_string();
+                // what the command did besides cropping: said, not shown as a plain success
+                let fell_back = r.get("note").is_some();
+                if fell_back {
+                    message = crate::i18n::tr_format!(
+                        "{cropped}. The picked film base found no frame, so the base estimated from the scan was used",
+                        cropped = message
+                    );
+                }
+                let not_measured = r.get("notMeasured").and_then(Value::as_str);
+                if let Some(why) = not_measured {
+                    message = crate::i18n::tr_format!(
+                        "{cropped}. The crop could not be measured, so the film preset's levels are used: {why}",
+                        cropped = message,
+                        why = why
+                    );
+                }
+                if fell_back || not_measured.is_some() {
+                    app.toast_for(ui.ctx(), message, 6.0);
+                } else {
+                    app.toast(ui.ctx(), message);
+                }
             }
             Err(e) => app.toast_error(ui.ctx(), e),
         }
