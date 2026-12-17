@@ -646,6 +646,62 @@ fn apply_import_metadata(s: &Session, opts: &ImportOptions, p: &mut Photo) {
     }
 }
 
+struct TransferBatch<'a> {
+    owners: HashMap<String, PhotoId>,
+    restored: std::collections::HashSet<PhotoId>,
+    cleanup: Vec<RedundantCopy>,
+    checks: &'a HashMap<PhotoId, RestoreCheck>,
+    regenerate: &'a HashMap<String, PhotoId>,
+}
+
+impl TransferBatch<'_> {
+    /// Check the output of each conversion before it can become a new photo, a
+    /// duplicate, or a replacement for a deleted DNG. A complete legacy repair
+    /// contributes operations directly and needs no further reconciliation.
+    fn reconcile(
+        &mut self,
+        s: &Session,
+        opts: &ImportOptions,
+        mut it: PreparedItem,
+        ops: &mut Vec<Op>,
+        report: &mut ImportReport,
+    ) -> Option<PreparedItem> {
+        // a raw copy that stays beside its DNG is reported whatever becomes of the photo
+        if let PreparedItem::Ready(r) = &mut it {
+            report.kept.extend(r.raw_left.take());
+        }
+        Some(match it {
+            PreparedItem::Ready(r) if invalid_generated_output(&r) => {
+                PreparedItem::Failed(r.path, format!("the converted output at {} changed before import", r.stored))
+            }
+            PreparedItem::Ready(r) if !opts.local => {
+                let (path, stored, backup) = (r.path.clone(), r.stored.clone(), r.backup.clone());
+                if let Some(id) = restore_regenerated(s, &r, self.regenerate, &self.owners, &self.restored, ops) {
+                    self.restored.insert(id);
+                    report.restored.push(id.0);
+                    self.owners.extend(r.info.content_hash.into_iter().chain(r.input_hash).map(|h| (h, id)));
+                    note_backup(report, &path, &stored, backup);
+                    return None;
+                }
+                let origin = r.input_hash.as_ref().or(r.info.content_hash.as_ref()).and_then(|h| self.regenerate.get(h));
+                let item = if let Some(id) = origin
+                    && (!r.generated_dng || r.info.content_hash.as_ref().and_then(|h| self.owners.get(h)) != Some(id))
+                {
+                    restore_by_origin(s, *r, *id, &mut self.cleanup)
+                } else {
+                    ready_duplicate(s, opts, &mut self.owners, &self.restored, self.checks, &mut self.cleanup, *r)
+                };
+                // a file that is no new photo keeps the backup copy made of it: the report says so
+                if !matches!(item, PreparedItem::Ready(_)) {
+                    note_backup(report, &path, &stored, backup);
+                }
+                item
+            }
+            it => it,
+        })
+    }
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -654,58 +710,30 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
     let mut ops = Vec::new();
-    let mut cleanup = Vec::new();
     let mut unverified_dng_paths = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
     let mut placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)> = Vec::new();
     // Current converted outputs, then this batch's additions and input aliases. Keep only the
     // hashes this batch asks about, even for a library of millions of photos.
-    let mut new_hash = prepared_hashes(s, opts, &prepared.items);
+    let mut batch = TransferBatch {
+        owners: prepared_hashes(s, opts, &prepared.items),
+        restored: Default::default(),
+        cleanup: Vec::new(),
+        checks: &prepared.restore_checks,
+        regenerate: &prepared.regenerate,
+    };
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
     let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
-    let mut restored = std::collections::HashSet::new();
     let mut existing_by_hash = None;
     let mut held_paths = prepared.held_paths;
     if let Some(paths) = &mut held_paths {
         paths.include_changes(s);
     }
-    for mut it in prepared.items {
-        // a raw copy that stays beside its DNG is reported whatever becomes of the photo
-        if let PreparedItem::Ready(r) = &mut it {
-            report.kept.extend(r.raw_left.take());
-        }
-        let it = match it {
-            PreparedItem::Ready(r) if invalid_generated_output(&r) => {
-                PreparedItem::Failed(r.path, format!("the converted output at {} changed before import", r.stored))
-            }
-            PreparedItem::Ready(r) if !opts.local => {
-                let (path, stored, backup) = (r.path.clone(), r.stored.clone(), r.backup.clone());
-                if let Some(id) = restore_regenerated(s, &r, &prepared.regenerate, &new_hash, &restored, &mut ops) {
-                    restored.insert(id);
-                    report.restored.push(id.0);
-                    new_hash.extend(r.info.content_hash.into_iter().chain(r.input_hash).map(|h| (h, id)));
-                    note_backup(&mut report, &path, &stored, backup);
-                    continue;
-                }
-                let origin = r.input_hash.as_ref().or(r.info.content_hash.as_ref()).and_then(|h| prepared.regenerate.get(h));
-                let item = if let Some(id) = origin
-                    && (!r.generated_dng || r.info.content_hash.as_ref().and_then(|h| new_hash.get(h)) != Some(id))
-                {
-                    restore_by_origin(s, *r, *id, &mut cleanup)
-                } else {
-                    ready_duplicate(s, opts, &mut new_hash, &restored, &prepared.restore_checks, &mut cleanup, *r)
-                };
-                // a file that is no new photo keeps the backup copy made of it: the report says so
-                if !matches!(item, PreparedItem::Ready(_)) {
-                    note_backup(&mut report, &path, &stored, backup);
-                }
-                item
-            }
-            it => it,
-        };
+    for item in prepared.items {
+        let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
             PreparedItem::Promote(id, fresh) => {
                 promote_photo(s, id, fresh.as_deref(), &mut ops);
@@ -723,7 +751,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
                 let existing = existing.or_else(|| {
                     let h = hash.as_ref()?;
-                    new_hash.get(h).copied().or_else(|| {
+                    batch.owners.get(h).copied().or_else(|| {
                         let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s));
                         index.get(h).copied()
                     })
@@ -736,13 +764,13 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 match trashed {
                     // (browsing a folder in Local only looks: it never restores)
                     Some(id) if opts.on_deleted == OnDeleted::Restore && !opts.local => {
-                        if !restored.contains(&id) {
+                        if !batch.restored.contains(&id) {
                             let Some(photo) = s.catalog.photo(id) else { continue };
                             let source =
                                 DuplicateSource { path: &path, reason, hash: hash.as_deref(), replacement: prepared.replacements.get(&path) };
                             match restore_duplicate(s, photo, source, &restore, prepared.restore_checks.get(&id), &mut held_paths, &mut ops) {
                                 Ok(()) => {
-                                    restored.insert(id);
+                                    batch.restored.insert(id);
                                     report.restored.push(id.0);
                                 }
                                 Err(reason) => report.failed.push((path, reason.into())),
@@ -762,7 +790,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
                 for h in info.content_hash.iter().chain(&input_hash) {
-                    new_hash.insert(h.clone(), id);
+                    batch.owners.insert(h.clone(), id);
                 }
                 for old in info.content_hash.iter().chain(&input_hash).filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
                     if purged.insert(*old) {
@@ -850,7 +878,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     }
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
     // after the catalog publishes its choice, and only when their original identity still matches.
-    for copy in cleanup {
+    for copy in batch.cleanup {
         copy.remove(s, &prepared.restore_checks, &mut report);
     }
     report_unverified_dng_paths(s, &mut report, unverified_dng_paths);
