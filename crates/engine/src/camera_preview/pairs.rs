@@ -1,4 +1,5 @@
 use super::hue_sat::{HueSat, fit_chroma, fit_hue_sat};
+use super::mono::fit_tone_only_on;
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
@@ -513,7 +514,8 @@ fn held_colour_error(pairs: &[Pair], look: &CameraLook, dro: bool) -> f64 {
 /// neutral fallback's generic camera ≈ sRGB colour). On the CC0 archive's proxies, with the
 /// matrix at full weight 2 of the 23 colourful photos without a look came out more than 2° further
 /// from the camera's hues than the neutral fallback, at half weight none (median hue error 9.6° with
-/// the generic colour, which the tone and chroma curves make visible, 5.1° at half weight).
+/// the generic colour, which the tone and chroma curves make visible, 5.1° at half weight). A scene with colour
+/// whose own matrix is refused takes the model's measured colour instead, where there is some ([`fit_partial`]).
 const PARTIAL_MATRIX_WEIGHT: f64 = 0.5;
 
 /// Smallest rank correlation of scene and camera JPEG luminance over a [`fit_partial`] look's pairs:
@@ -585,11 +587,22 @@ pub(super) fn rank_correlation_ties(pairs: &[([f64; 3], [f64; 3])]) -> f64 {
 /// and in gamma-encoded display values, and when the JPEG shows the same picture
 /// ([`PARTIAL_MIN_RANK_CORRELATION`]). There is no limit on its own error: it only has to be clearly
 /// closer to the camera JPEG than what the photo would get otherwise.
-pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck) -> Option<CameraLook> {
-    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, edge_limit, highlights))
+///
+/// When the scene has colour but its own matrix is refused ([`fit_matrix`]) and the model's colour is known from
+/// measured spectral sensitivities (`measured`, a look matrix; [`super::look_fit::measured_colour`]), the look is
+/// that colour with the tone curve fitted alone and a neutral chroma curve ([`fit_tone_only_on`], with its checks):
+/// the identity matrix with a chroma curve fitted to it can pass the gates by removing most of the colour (#6035).
+pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck, measured: Option<Mat3>) -> Option<CameraLook> {
+    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, edge_limit, highlights, measured))
 }
 
-fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, highlights: &HighlightCheck) -> Option<CameraLook> {
+fn fit_partial_on(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    edge_limit: Option<f32>,
+    highlights: &HighlightCheck,
+    measured: Option<Mat3>,
+) -> Option<CameraLook> {
     // as for a known colour model: enough signal for the tone, but no monochrome reference
     let (pairs, bright) = collect_pairs(sensor, reference, 0.005, edge_limit, false)?;
     let related = rank_correlation(&pairs);
@@ -601,7 +614,18 @@ fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, 
     }
     let spread = |y: &[f64; 3]| y.iter().copied().fold(f64::NEG_INFINITY, f64::max) - y.iter().copied().fold(f64::INFINITY, f64::min);
     let colourful = pairs.iter().filter(|(_, y)| spread(y) > 0.05).count() >= pairs.len() / 20;
-    let matrix = match colourful.then(|| fit_matrix(&pairs, true)).flatten() {
+    let own = colourful.then(|| fit_matrix(&pairs, true)).flatten();
+    if colourful
+        && own.is_none()
+        && let Some(m) = measured
+    {
+        if lightcraft_pipeline::profiling() {
+            eprintln!("[profile] camera look partial: own matrix refused: tone alone on the model's measured colour");
+        }
+        let check = HighlightCheck { pairs: highlights.pairs.clone(), dro: highlights.dro, grey: true };
+        return fit_tone_only_on(sensor, reference, &Some((m, None)), edge_limit, &check);
+    }
+    let matrix = match own {
         Some(own) => Mat3(std::array::from_fn(|r| {
             std::array::from_fn(|c| Mat3::IDENTITY.0[r][c] + PARTIAL_MATRIX_WEIGHT * (own.0[r][c] - Mat3::IDENTITY.0[r][c]))
         })),

@@ -86,7 +86,10 @@ pub(super) fn fit_tone_only(sensor: &Rgb32f, reference: &Rgb32f, colour: Option<
     fit_tone_only_with(sensor, reference, colour, &HighlightCheck { pairs: highlights(sensor, reference), dro: false, grey: true })
 }
 
-fn fit_tone_only_on(
+/// [`fit_tone_only_with`] on all pixels (`edge_limit` `None`) or on those away from edges. A partial look whose own
+/// matrix is refused also takes it, with the model's measured spectral colour as `colour`
+/// ([`super::pairs::fit_partial`]).
+pub(super) fn fit_tone_only_on(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     colour: &Option<(Mat3, Option<HsvTable>)>,

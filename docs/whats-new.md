@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Raw photos no longer open grey-green when their colour fit is refused
+- A raw with no colour matrix of its own, such as some Nikon D70 flash photos, could open nearly colourless with a
+  green cast when the colour fitted to its camera JPEG was refused (issue #6035). For models with measured colour
+  data and no camera profile, that colour is now used; thumbnails and smart previews are redrawn.
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no

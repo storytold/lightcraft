@@ -28,7 +28,8 @@ pub(crate) fn fit_preview(
     let dro = lightcraft_raw::embedded_preview_dynamic_range_optimized(bytes) == Some(true);
     let pooled = profile.as_ref().and_then(|p| p.tone);
     let profile_matrix = colour.as_ref().map(|c| c.0);
-    let fitted = fit_look_with(&sensor, &reference, &clipped, colour.clone(), dro);
+    let measured = if profile.is_some() { None } else { measured_colour(raw, transform) };
+    let fitted = fit_look_with(&sensor, &reference, &clipped, colour.clone(), dro, measured);
     let tone_only = |colour| {
         let unclipped = without_clipped(&sensor, &clipped);
         let bright = HighlightCheck { pairs: highlights(&sensor, &reference), dro, grey: true };
@@ -49,6 +50,21 @@ pub(crate) fn fit_preview(
         );
     }
     (Some(look), black_and_white)
+}
+
+/// The model's colour from measured spectral sensitivities (`lightcraft_raw::spectral`) as a look matrix: applied to the
+/// sensor proxy, which holds camera RGB developed through `transform` (its white balance, then its matrix), it gives
+/// what the spectral matrices give at the as-shot white. `None` for a model without spectral data, a raw with colour
+/// matrices of its own or a singular `transform`.
+pub(super) fn measured_colour(raw: &RawImage, transform: &CameraTransform) -> Option<Mat3> {
+    let camera = lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), raw.metadata.model.as_deref()?)?;
+    let mut color = raw.color.clone();
+    if !camera.fill(&mut color) {
+        return None;
+    }
+    let spectral = lightcraft_raw::color::camera_transform_of(&color, lightcraft_raw::color::as_shot_white_of(&color, raw.wb_multipliers));
+    let balance: [f64; 3] = std::array::from_fn(|i| f64::from(spectral.wb[i]) / f64::from(transform.wb[i]));
+    Some(spectral.matrix.mul(&Mat3::diag(balance[0], balance[1], balance[2])).mul(&transform.matrix.inverse()?))
 }
 
 /// `look` with its tone curve continued along the camera profile's `pooled` one ([`extend_tone`]), when the look
@@ -88,7 +104,7 @@ pub(super) const SENSOR_CLIP: f32 = 0.99;
 /// [`fit_look_with`] for a photo without Sony's DRO.
 #[cfg(test)]
 pub(super) fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], colour: Option<(Mat3, Option<HsvTable>)>) -> Option<CameraLook> {
-    fit_look_with(sensor, reference, clipped, colour, false)
+    fit_look_with(sensor, reference, clipped, colour, false, None)
 }
 
 /// The photo's look, refitted without the proxy pixels whose sensor values are clipped.
@@ -108,13 +124,14 @@ pub(super) fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], co
 /// its look and none switches attempt (a refit that just clears the gate on all pixels must not
 /// replace a look fitted away from edges). A photo that had no look gets one when the search
 /// without the clipped pixels finds it, and otherwise the [`fit_partial`] look when that is clearly
-/// closer to the camera JPEG than the neutral fallback.
+/// closer to the camera JPEG than the neutral fallback. `measured` ([`measured_colour`]) is for that partial look alone.
 pub(super) fn fit_look_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     clipped: &[bool],
     colour: Option<(Mat3, Option<HsvTable>)>,
     dro: bool,
+    measured: Option<Mat3>,
 ) -> Option<CameraLook> {
     let unclipped = without_clipped(sensor, clipped);
     // from the proxies as they are: the retries' filters (clipped pixels, edges) don't remove them
@@ -124,7 +141,7 @@ pub(super) fn fit_look_with(
             .as_ref()
             .and_then(|u| search_ordered(u, reference, colour, TONE_FITS, &bright))
             .map(|(look, _)| look)
-            .or_else(|| fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, &bright));
+            .or_else(|| fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, &bright, measured));
     };
     let Some(unclipped) = unclipped else { return Some(look) };
     let refit = fit_attempt(&unclipped, reference, &colour, attempt, &bright);

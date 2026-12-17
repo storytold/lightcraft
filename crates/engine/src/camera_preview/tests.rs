@@ -3206,6 +3206,74 @@ fn partial_look_when_a_lens_corrected_jpeg_misses_the_gates() {
     assert!(tone.apply(0.05) < tone.apply(0.2) && tone.apply(0.2) < tone.apply(0.8));
 }
 
+/// #6035: a colourful photo whose own matrix is refused (here its JPEG swaps red and blue, which no camera matrix
+/// does) keeps the model's measured colour in its partial look, with the tone curve alone, instead of the identity
+/// matrix with a chroma curve that removes colour.
+#[test]
+fn a_refused_partial_colour_takes_the_models_measured_colour() {
+    let measured = Mat3([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
+    let camera = |p: [f32; 3]| {
+        let q = measured.apply_f32(p);
+        let y = luminance_2020(q);
+        q.map(|v| (v * (1.0 - (-8.0 * y).exp()) / y).clamp(0.0, 0.999))
+    };
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    let mut seed = 0x2545_f491_u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed % 1000) as f32 / 1000.0
+    };
+    for (src, dst) in sensor.data.iter_mut().zip(&mut reference.data) {
+        let level = 0.01 + next() * 0.11;
+        *src = std::array::from_fn(|_| level * (0.35 + next() * 0.65));
+        *dst = camera(*src);
+    }
+    assert!(fit_pairs(&sensor, &reference).is_none(), "the photo's own matrix is refused");
+    let clipped = vec![false; sensor.data.len()];
+    let identity = fit_look_with(&sensor, &reference, &clipped, None, false, None).expect("a partial look");
+    assert_eq!(identity.matrix, Mat3::IDENTITY);
+    let look = fit_look_with(&sensor, &reference, &clipped, None, false, Some(measured)).expect("a partial look");
+    assert_eq!(look.matrix, measured);
+    assert!(look.hue_sat.is_none());
+    assert!(look.tone.chroma().iter().all(|k| *k == 1.0), "{:?}", look.tone.chroma());
+    let error = |look: &CameraLook| {
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        sensor
+            .data
+            .iter()
+            .zip(&reference.data)
+            .map(|(x, y)| {
+                let p = displayed(look.matrix.apply(x.map(f64::from)), &tone);
+                (0..3).map(|c| (p[c] - f64::from(y[c])).powi(2)).sum::<f64>()
+            })
+            .sum::<f64>()
+    };
+    assert!(error(&look) < error(&identity), "measured {}, identity {}", error(&look), error(&identity));
+}
+
+/// The measured colour, applied to the sensor proxy (developed through the neutral fallback), gives what the model's
+/// spectral matrices give the camera's own values.
+#[test]
+fn measured_colour_renders_as_the_spectral_matrices() {
+    let raw = raw_of(RawFormat::Nef, "NIKON CORPORATION", "NIKON D70", Default::default());
+    let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
+    assert!(t.matrix_is_fallback);
+    let m = measured_colour(&raw, &t).expect("the D70 has spectral data");
+    let mut color = raw.color.clone();
+    assert!(lightcraft_raw::spectral::find(Some("NIKON CORPORATION"), "NIKON D70").is_some_and(|c| c.fill(&mut color)));
+    let s = lightcraft_raw::color::camera_transform_of(&color, lightcraft_raw::color::as_shot_white_of(&color, raw.wb_multipliers));
+    for c in [[0.1_f64, 0.2, 0.15], [0.4, 0.2, 0.05], [0.05, 0.3, 0.5]] {
+        let through = |t: &CameraTransform| t.matrix.apply(std::array::from_fn(|i| c[i] * f64::from(t.wb[i])));
+        let (look, spectral) = (m.apply(through(&t)), through(&s));
+        assert!((0..3).all(|i| (look[i] - spectral[i]).abs() < 1e-5), "{look:?} {spectral:?}");
+    }
+    let grey = m.apply([1.0; 3]);
+    assert!(grey.iter().all(|v| (v - 1.0).abs() < 1e-3), "{grey:?}");
+}
+
 fn near_black_scene() -> (Rgb32f, Rgb32f) {
     let mut sensor = Rgb32f::new(96, 64);
     let mut reference = sensor.clone();
@@ -3350,7 +3418,7 @@ fn partial_look_only_when_clearly_better_than_the_neutral_fallback() {
     let mut reference = sensor.clone();
     reference.map_in_place(|p| displayed(p.map(f64::from), &neutral).map(|v| v as f32));
     let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
-    assert!(fit_partial(&sensor, &reference, &check).is_none(), "no clear gain over the fallback");
+    assert!(fit_partial(&sensor, &reference, &check, None).is_none(), "no clear gain over the fallback");
     // an unrelated picture
     for (i, p) in reference.data.iter_mut().enumerate() {
         *p = [0.05 + (i % 7) as f32 * 0.07, 0.05 + (i % 19) as f32 * 0.02, 0.05 + (i % 29) as f32 * 0.01];
@@ -4236,7 +4304,7 @@ fn a_narrow_curve_is_checked_as_lowered_for_dro() {
         *dst = p.map(|v| v * (0.6 + (y - 0.07) * 0.25) / y);
     }
     let neutral = luma(displayed([0.9; 3], &ToneMap::new(0.0, 0.0, 0.0)));
-    if let Some(look) = fit_look_with(&sensor, &reference, &vec![false; sensor.data.len()], None, true) {
+    if let Some(look) = fit_look_with(&sensor, &reference, &vec![false; sensor.data.len()], None, true, None) {
         let look = with_dro_off_tone(look);
         let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
         let correction = look.hue_sat.as_ref().and_then(HueSat::new);

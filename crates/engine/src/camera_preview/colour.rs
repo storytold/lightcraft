@@ -37,8 +37,10 @@ pub(crate) fn file_local_look(format: RawFormat) -> bool {
 /// The colour a raw starts from, first available first: the file's own colour matrices (DNG); a look fitted to the
 /// file's JPEG ([`fit_preview`]: with the camera profile for its model when there is one, else with colour fitted to
 /// this photo alone); the model's colour matrices from measured spectral sensitivities (`lightcraft_raw::spectral`);
-/// the neutral fallback. The spectral matrices only stand in for the neutral fallback, so a photo whose JPEG fit is
-/// accepted renders as without them; when used they are written into `raw.color`. A photo whose JPEG is black and
+/// the neutral fallback. The spectral matrices stand in for the neutral fallback, and when used that way are written
+/// into `raw.color`. Their colour can also arrive inside a JPEG fit: a partial look whose own matrix is refused takes
+/// it as its look matrix ([`super::pairs::fit_partial`]), and `raw.color` stays as it was. Any other accepted JPEG fit
+/// renders as without them. A photo whose JPEG is black and
 /// white (a monochrome picture style) has no colour to fit, but still gives its tone curve: with the camera profile's
 /// colour in [`fit_preview`], else on top of the spectral matrices or the fallback ([`monochrome_look`]). Returns the
 /// as-shot white, the camera transform at it and the fitted look.
