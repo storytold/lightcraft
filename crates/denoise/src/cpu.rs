@@ -68,8 +68,8 @@ pub struct NetRunner {
 
 impl NetRunner {
     pub fn new(net: &Net, tile: usize) -> Result<Self> {
-        if net.in_channels != 4 || net.out_channels() != 3 {
-            return Err(bad("the tile or Bayer-to-RGB contract does not fit the network"));
+        if !(net.in_channels == 4 || net.in_channels == 3) || net.out_channels() != 3 {
+            return Err(bad("the tile or Bayer/Linear-RGB contract does not fit the network"));
         }
         Self::for_tiles(net, tile)
     }

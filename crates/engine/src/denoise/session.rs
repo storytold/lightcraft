@@ -69,7 +69,7 @@ impl Session {
                 }
             };
             // Identical weights can be applied with different tiling or output scaling.
-            let fingerprint = json!([pin, i.manifest.domain, i.manifest.tile, i.manifest.overlap, i.manifest.gain]).to_string();
+            let fingerprint = i.fingerprint(&pin);
             i.manifest.sha256 = pin.sha256;
             let model = previous.filter(|a| a.manifest == i.manifest).map(|a| a.model.clone()).unwrap_or_default();
             let a = Active { id: pin.id, manifest: i.manifest, onnx: i.onnx, fingerprint, model, file_stamp };
