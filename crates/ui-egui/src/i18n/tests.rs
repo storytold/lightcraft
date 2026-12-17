@@ -6,7 +6,7 @@ use super::*;
 #[test]
 fn languages_switch_persist_and_keep_user_values() {
     use crate::control::{ControlRequest, Outcome};
-    let languages: [(Locale, &str, &[&str], &str); 8] = [
+    let languages: [(Locale, &str, &[&str], &str); 9] = [
         (Locale::Cs, "czech", &["cs", "cs-CZ", "cs_CZ.UTF-8", "cs-Latn-CZ"], "áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ„“"),
         (Locale::Id, "indonesian", &["id", "id-ID", "id_ID.UTF-8", "id-Latn-ID"], ""),
         (Locale::Sv, "swedish", &["sv", "sv-SE", "sv_SE.UTF-8", "sv-FI"], "åäöÅÄÖé”’"),
@@ -15,6 +15,7 @@ fn languages_switch_persist_and_keep_user_values() {
         (Locale::It, "italian", &["it", "it-IT", "it_IT.UTF-8", "it-Latn-IT", "it-CH"], ""),
         (Locale::Fi, "finnish", &["fi", "fi-FI", "fi_FI.UTF-8", "fi-Latn-FI"], ""),
         (Locale::Vi, "vietnamese", &["vi", "vi-VN", "vi_VN", "vi_VN.UTF-8"], ""),
+        (Locale::Ko, "korean", &["ko", "ko-KR", "ko_KR.UTF-8"], ""),
     ];
     for (locale, command, tags, letters) in languages {
         let command = format!("app.language.{command}");
@@ -677,6 +678,7 @@ fn language_commands_cover_every_language() {
         ("app.language.english", Locale::En),
         ("app.language.simplifiedChinese", Locale::ZhHans),
         ("app.language.japanese", Locale::Ja),
+        ("app.language.korean", Locale::Ko),
         ("app.language.portuguese", Locale::PtBr),
         ("app.language.french", Locale::Fr),
         ("app.language.spanish", Locale::Es),

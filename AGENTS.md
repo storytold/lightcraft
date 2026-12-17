@@ -84,3 +84,7 @@ L0 `geom`, `color`, `raster`, `fetch`, `sysmem`, `wincolor` -> L1 `raw`, `codecs
 
 ### Running the app
 `cargo run --release -p lightcraft -- --control 7980` starts the app with the control server (`docs/control-protocol.md`); `lightcraft-cli snapshot` renders headless screenshots; `lightcraft-cli mcp` serves MCP (`docs/mcp.md`). Long-running work uses the activity stack (`docs/background-tasks.md`). Status and priorities: `ROADMAP.md`, `docs/gaps.md`, `docs/parity-checklist.md` (tracker maintenance is described there). `plan/` is an optional gitignored notebook.
+
+## 이 앱
+
+이 포크는 사진 정리·보정 화면과 환경설정에 한국어를 제공합니다. 상위 변경을 가져올 때 `ko.json`, `ko-formats.json`과 한국어 등록을 유지합니다. 번역이 없는 새 문구는 영어로 표시됩니다.
