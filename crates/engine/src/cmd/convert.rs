@@ -1235,9 +1235,18 @@ mod tests {
         // a size the original never had renders from the Smart Preview, under the salted key only
         let other = s.thumb_job(id, THUMB_SIZES[1]).unwrap();
         let (own, original) = (other.cache.as_ref().unwrap().1, other.original_keys.cache.unwrap());
-        assert!(other.run().rendered.is_ok());
+        // The synchronous job already validated and decoded the proxy. Its pixels remain
+        // usable if the file disappears or availability is invalidated before rendering.
+        let path = crate::smart::PreviewPath::new(&dir, s.catalog.photo(id).unwrap());
+        std::fs::remove_file(path.write_path()).unwrap();
+        let result = other.run();
+        assert!(result.rendered.is_ok());
         assert!(cache.get(own).is_some());
         assert!(cache.get(original).is_none());
+        s.accept(&result);
+        let held = s.thumb_job(id, THUMB_SIZES[1]).unwrap();
+        assert_eq!(held.cache.as_ref().unwrap().1, own);
+        assert_eq!(held.original_keys.cache, Some(original));
     }
 
     #[test]

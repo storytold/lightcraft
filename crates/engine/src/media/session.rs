@@ -17,7 +17,7 @@ impl crate::Session {
             return 0;
         }
         let proxy = match source {
-            Some(SourceRef::Loaded(decoded) | SourceRef::Fit { from: decoded, .. }) => decoded.from_proxy,
+            Some(SourceRef::Loaded(decoded) | SourceRef::Fit { from: decoded, .. }) if decoded.from_proxy => true,
             Some(SourceRef::Smart { .. }) => true,
             _ => self.media.smart_availability.exists(dir, p),
         };
