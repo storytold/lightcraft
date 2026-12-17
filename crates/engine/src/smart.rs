@@ -101,7 +101,7 @@ impl PreviewPath {
         for path in self.candidates() {
             if path.exists() {
                 found = true;
-                if is_valid(&path) && self.raw.is_none_or(|raw| stored_raw(&path) == Some(raw)) {
+                if compatible_header(&path, self.raw) {
                     return is_stale(&path);
                 }
             }
@@ -116,21 +116,25 @@ impl PreviewPath {
 
     /// Framing alone cannot establish that the JPEG decodes or the facts match its consumer.
     pub(crate) fn load_with_path(&self) -> Result<(PathBuf, crate::media::DecodedSource), String> {
-        let mut error = format!("{}: missing or incomplete smart preview", self.current.display());
+        let mut error = None;
         for path in self.candidates() {
             match load_compatible(&path, self.raw) {
                 Ok(source) => return Ok((path, source)),
-                Err(e) => error = e,
+                Err(e) if error.is_none() && !matches!(path.try_exists(), Ok(false)) => {
+                    error = Some(format!("{}: {e}", path.display()));
+                }
+                Err(_) => {}
             }
         }
+        let error = error.unwrap_or_else(|| format!("{}: missing or incomplete smart preview", self.current.display()));
         Err(format!("{error}; reconnect the original and use Build Smart Previews"))
     }
 }
 
 fn load_compatible(path: &Path, expected: Option<bool>) -> Result<crate::media::DecodedSource, String> {
     // Unknown legacy raw facts cannot prove either interpretation. Rendered images keep their old fallback.
-    if !is_valid(path) || expected.is_some_and(|raw| stored_raw(path) != Some(raw)) {
-        return Err(format!("{}: missing or incompatible smart preview", path.display()));
+    if !compatible_header(path, expected) {
+        return Err("missing or incompatible smart preview".into());
     }
     let source = load(path)?;
     // Recheck the facts read with the pixels; the file may have changed since the cheap prefilter.
@@ -183,9 +187,12 @@ const FACTS_MAX: usize = 512 * 1024 * 1024;
 /// rather than allocating from an untrusted file length. Encoding obeys the same limit.
 const FILE_MAX: usize = 1024 * 1024 * 1024;
 
-/// Prefilter the bounded interpretation without allocating camera tables or matte planes.
-/// Loading validates the complete facts with their actual pixels.
-fn stored_raw(path: &Path) -> Option<bool> {
+/// Check framing and declared facts without decoding pixels or allocating camera tables or matte planes.
+fn compatible_header(path: &Path, expected: Option<bool>) -> bool {
+    is_valid(path) && compatible_facts(path, expected) == Some(true)
+}
+
+fn compatible_facts(path: &Path, expected: Option<bool>) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let file_len = f.metadata().ok()?.len();
@@ -197,7 +204,13 @@ fn stored_raw(path: &Path) -> Option<bool> {
     let rest = head.strip_prefix(MAGIC)?;
     let nl = rest.iter().position(|b| *b == b'\n')?;
     let header: serde_json::Value = serde_json::from_slice(rest.get(..nl)?).ok()?;
-    let tail = header.get("tail")?.as_u64()?;
+    let tail = match header.get("tail") {
+        None => 0,
+        Some(t) => t.as_u64()?,
+    };
+    if tail == 0 {
+        return Some(expected.is_none());
+    }
     let start = file_len.checked_sub(tail)?;
     if tail < 4 || start <= (MAGIC.len() + nl + 3) as u64 {
         return None;
@@ -214,9 +227,11 @@ fn stored_raw(path: &Path) -> Option<bool> {
     #[derive(serde::Deserialize)]
     struct Interpretation {
         raw: bool,
+        #[serde(default, deserialize_with = "read_mattes")]
+        mattes: Vec<StoredMatte>,
     }
     let facts: Interpretation = serde_json::from_reader(std::io::BufReader::new(f.take(n))).ok()?;
-    Some(facts.raw)
+    Some(expected.is_none_or(|raw| raw == facts.raw) && matte_bytes(&facts.mattes)? == tail - 4 - n)
 }
 
 /// The header field that records which version of the camera-look fit (`camera_preview::LOOK_VERSION`)
@@ -295,7 +310,7 @@ struct SmartFacts {
     #[serde(default, deserialize_with = "lenient_fact")]
     proraw: Option<lightcraft_pipeline::proraw::ProRawTone>,
     /// The semantic mattes whose bytes follow the facts, in this order.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_mattes")]
     mattes: Vec<StoredMatte>,
 }
 
@@ -319,8 +334,31 @@ struct StoredMatte {
     len: usize,
 }
 
-/// Most mattes a proxy's tail may hold; a tail with more is not trusted (the render keeps its header facts).
+/// Bound the list during deserialization, including when scanning a large facts tail.
 const MAX_STORED_MATTES: usize = 64;
+
+fn read_mattes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<StoredMatte>, D::Error> {
+    struct Shapes;
+    impl<'de> serde::de::Visitor<'de> for Shapes {
+        type Value = Vec<StoredMatte>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of smart preview mattes")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut mattes = Vec::new();
+            while let Some(matte) = seq.next_element()? {
+                if mattes.len() == MAX_STORED_MATTES {
+                    return Err(serde::de::Error::custom("too many smart preview mattes"));
+                }
+                mattes.push(matte);
+            }
+            Ok(mattes)
+        }
+    }
+    deserializer.deserialize_seq(Shapes)
+}
 
 /// Most pixels of a proxy's picture (8192 x 8192; a preview is about 2560 px on its long edge).
 const MAX_PROXY_PIXELS: u64 = 1 << 26;
@@ -332,18 +370,19 @@ fn parse_facts(json: &[u8], plane_bytes: u64) -> Option<SmartFacts> {
         return None;
     }
     let facts: SmartFacts = serde_json::from_slice(json).ok()?;
-    if facts.mattes.len() > MAX_STORED_MATTES {
-        return None;
-    }
+    (matte_bytes(&facts.mattes)? == plane_bytes).then_some(facts)
+}
+
+fn matte_bytes(mattes: &[StoredMatte]) -> Option<u64> {
     let mut total = 0_u64;
-    for m in &facts.mattes {
+    for m in mattes {
         MatteKind::from_code(m.kind)?;
         if m.w == 0 || m.h == 0 || m.w.checked_mul(m.h)? != m.len {
             return None;
         }
         total = total.checked_add(m.len as u64)?;
     }
-    (total == plane_bytes).then_some(facts)
+    Some(total)
 }
 
 /// The facts and mattes a proxy's tail holds: the length-prefixed JSON, then one byte plane per

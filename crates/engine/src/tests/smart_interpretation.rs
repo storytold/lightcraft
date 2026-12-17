@@ -309,7 +309,9 @@ fn build_repairs_or_rejects_undecodable_candidates() {
                 bytes[end + 3..tail - 2].fill(0); // SOI/EOI remain valid; actual JPEG decoding must reject it.
                 std::fs::write(&current, bytes).unwrap();
                 assert!(crate::smart::is_valid(&current));
-                assert!(crate::smart::load(&current).is_err());
+                let reason = crate::smart::load(&current).err().unwrap();
+                let error = crate::smart::PreviewPath::new(&dir, &photo).load().err().unwrap();
+                assert!(error.contains(&reason) && error.contains(current.to_str().unwrap()), "{error}");
                 if fallback {
                     write_proxy(&old_path(&dir, &photo, true), Some(&info), stale);
                 }
@@ -390,6 +392,7 @@ fn malformed_declared_facts_cannot_pass_status_build_or_loading() {
         std::fs::write(&path, &broken).unwrap();
         assert!(crate::smart::decode(&broken).is_err(), "malformed tail{i}");
         assert!(crate::smart::is_valid(&path), "JPEG framing alone cannot validate the tail");
+        assert!(crate::smart::PreviewPath::new(&x.smart_dir(), &photo).needs_refresh(|_| false), "the opening scan must repair malformed facts");
         std::fs::remove_file(&x.file).unwrap();
         assert!(!x.status(), "malformed tail{i}");
         assert!(!x.s.media.smart_availability.exists(&x.smart_dir(), &photo));
