@@ -285,6 +285,15 @@ impl PixelFormat {
     }
 }
 
+/// The photos to navigate are separate from the single photo a command acts on.
+/// Keep the user's order to restore it when the preview closes.
+#[derive(Clone, Debug, Default)]
+pub struct PreviewSelection {
+    pub(crate) library: u64,
+    pub(crate) order: Vec<lightcraft_catalog::PhotoId>,
+    pub(crate) members: std::collections::HashSet<lightcraft_catalog::PhotoId>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -672,6 +681,9 @@ pub struct UiState {
     pub auto_advance: bool,
     /// Full-screen preview (F): the photo alone on black, no chrome.
     pub fullscreen: bool,
+    /// Multi-selection when the preview opened. Empty means the usual whole-view navigation.
+    #[serde(skip)]
+    pub preview_selection: PreviewSelection,
     /// Lights Out (Shift+L): not saved, every launch starts with the lights on.
     #[serde(skip)]
     pub lights_out: LightsOut,
@@ -1050,6 +1062,7 @@ impl Default for UiState {
             spots_threshold: 50.0,
             auto_advance: false,
             fullscreen: false,
+            preview_selection: Default::default(),
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
@@ -1105,6 +1118,32 @@ pub struct HiddenPanels {
 }
 
 impl UiState {
+    pub(crate) fn begin_preview(&mut self, session: &mut lightcraft_engine::Session) -> Result<(), String> {
+        let selected = &session.selection.ids;
+        if matches!(self.view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::Detail)
+            && let [first, _, ..] = selected.as_slice()
+        {
+            let members: std::collections::HashSet<_> = selected.iter().copied().collect();
+            let active = session.active().filter(|id| members.contains(id)).unwrap_or(*first);
+            let preview = PreviewSelection { library: session.library_generation(), order: selected.clone(), members };
+            session.execute("library.select", &serde_json::json!({"ids":[active]})).map_err(|e| e.to_string())?;
+            self.preview_selection = preview;
+        } else {
+            self.preview_selection = Default::default();
+        }
+        self.fullscreen = true;
+        Ok(())
+    }
+
+    pub(crate) fn previewing_selection(&self) -> bool {
+        self.fullscreen && self.slideshow.is_none() && !self.preview_selection.order.is_empty()
+    }
+
+    pub(crate) fn end_preview(&mut self) {
+        self.fullscreen = false;
+        self.preview_selection = Default::default();
+    }
+
     /// The side panels, the Presets column and the filmstrip are all hidden.
     pub fn no_panel_shown(&self) -> bool {
         !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
@@ -1229,7 +1268,7 @@ impl UiState {
         self.sidebar.adopt_order_version(self.sidebar_order_version);
         self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);
         self.dialog = None;
-        self.fullscreen = false;
+        self.end_preview();
         self.show_clipping = false;
         self.composition_grid = false;
         // (a hand-edited settings file may name a space the scopes don't offer)

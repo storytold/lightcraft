@@ -1308,6 +1308,11 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
     if over_slider(app, ctx) {
         return;
     }
+    if app.ui.previewing_selection() {
+        // The grid's cached row positions do not describe the full-screen preview.
+        let _ = app.run(f, json!({}));
+        return;
+    }
     match crate::panels::grid::row_distance(app, f == "library.down") {
         Some(0) => {}
         Some(rows) => {

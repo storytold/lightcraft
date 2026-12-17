@@ -88,6 +88,7 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
     let (_, slides) = play.position();
     let out = json!({"slides": slides, "seed": seed, "settings": play.settings().to_json()});
     app.ui.slideshow = Some(Box::new(Run { play, controls_until: 0.0, pointer: None, unrenderable: Vec::new() }));
+    app.ui.preview_selection = Default::default();
     app.ui.fullscreen = true;
     app.ui.zoom = crate::state::Zoom::Fit;
     app.ui.tool.clear();
@@ -98,7 +99,7 @@ pub fn start(app: &mut LightcraftApp, p: &Value, now: f64) -> Result<Value, Stri
 /// End the slideshow (back to the view it started from, on the last photo shown).
 pub fn end(app: &mut LightcraftApp) {
     app.ui.slideshow = None;
-    app.ui.fullscreen = false;
+    super::compare::finish_preview(app);
     app.renderer.release_slides(&[]);
 }
 

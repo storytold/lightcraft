@@ -105,10 +105,9 @@ fn color_mixer_layout(app: &mut LightcraftApp, p: &Value) -> Result<Value, Strin
     app.ui.right = RightPanel::Edit;
     app.ui.view = ViewMode::Detail;
     // (full-screen preview and a slideshow show only the photo: the mixer would not appear)
-    if app.ui.slideshow.is_some() {
+    if app.ui.fullscreen || app.ui.slideshow.is_some() {
         crate::panels::slideshow::end(app);
     }
-    app.ui.fullscreen = false;
     if !app.ui.section_open("color") {
         app.ui.toggle_section("color");
     }
@@ -410,6 +409,14 @@ fn theme_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if matches!(id, "library.next" | "library.previous" | "library.up" | "library.down") && app.ui.previewing_selection() {
+        let steps = if matches!(id, "library.up" | "library.down") {
+            p.get("rows").and_then(Value::as_u64).unwrap_or(1).clamp(1, 1 << 20) as usize
+        } else {
+            1
+        };
+        return Some(crate::panels::compare::preview_step(app, matches!(id, "library.next" | "library.down"), steps));
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
     }
@@ -887,10 +894,12 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 // two fields directly left every rendered slide in the renderer.
                 crate::panels::slideshow::end(app);
             } else {
-                app.ui.fullscreen = true;
+                app.end_drag();
+                if let Err(e) = app.ui.begin_preview(&mut app.session) {
+                    return Some(Err(e));
+                }
                 app.ui.zoom = Zoom::Fit;
                 app.ui.tool.clear();
-                app.end_drag();
             }
             Ok(json!({"fullscreen": app.ui.fullscreen}))
         }
@@ -1510,10 +1519,9 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.right = RightPanel::Negative;
             app.ui.view = ViewMode::Detail;
             // (full-screen preview and a slideshow show only the photo: the panel would not appear)
-            if app.ui.slideshow.is_some() {
+            if app.ui.fullscreen || app.ui.slideshow.is_some() {
                 crate::panels::slideshow::end(app);
             }
-            app.ui.fullscreen = false;
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
             }
@@ -1746,10 +1754,9 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.right = RightPanel::Negative;
                     app.ui.view = ViewMode::Detail;
                     // (full-screen preview and a slideshow show only the photo, as for Convert Negative)
-                    if app.ui.slideshow.is_some() {
+                    if app.ui.fullscreen || app.ui.slideshow.is_some() {
                         crate::panels::slideshow::end(app);
                     }
-                    app.ui.fullscreen = false;
                     app.ui.tool = tool.into();
                 }
                 other => return Some(Err(format!("unknown tool `{other}`"))),

@@ -330,6 +330,9 @@ impl LightcraftApp {
         self.selection_changes();
         let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        if r.is_ok() && self.ui.previewing_selection() {
+            crate::panels::compare::after_preview_command(self, id);
+        }
         // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
         if self.ui.tool == "guidedUpright"
             && (id == "geometry.upright" || id.starts_with("geometry.upright."))
