@@ -542,9 +542,13 @@ fn open_input(path: &Path) -> io::Result<(File, u64)> {
     Ok((file, meta.len()))
 }
 
-// A hard link has its own name and survives unlinking src. A path through
-// a symbolic link to src would be left dangling even though its bytes match.
+// A hard link survives removal of the source name. A destination file
+// symlink can point to any other arrival, even one in a later worker batch.
+// Its matching bytes are not evidence that it will survive the move.
 fn separate_copy(src: &Path, dst: &Path) -> io::Result<bool> {
+    if !fs::symlink_metadata(dst)?.is_file() {
+        return Err(io::Error::other("a move needs a regular file at the destination"));
+    }
     if fs::canonicalize(src)? == fs::canonicalize(dst)? {
         return Err(io::Error::other("the destination points to the original"));
     }

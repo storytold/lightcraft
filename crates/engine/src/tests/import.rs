@@ -1763,6 +1763,77 @@ fn fresh_import_rechecks_a_deleted_path_replaced_after_review_at_the_same_size()
 }
 
 #[test]
+fn fresh_camera_tags_use_the_current_bytes_for_an_equivalent_review_path() {
+    let root = temp_dir("camera-tags-alias");
+    let file = root.join("Card/IMG.png");
+    let alias = root.join("Card/./IMG.png").to_string_lossy().to_string();
+    let dest = root.join("Output");
+    let mut s = Session::new().with_fs();
+    write_png(&file, 1);
+    let old = s.execute("library.import", &json!({"paths":[file]})).unwrap();
+    s.execute("photo.delete", &json!({"ids":old["imported"]})).unwrap();
+    let replace = |serial: &str| {
+        let meta = lightcraft_meta::Metadata { serial_number: Some(serial.into()), ..Default::default() };
+        write_png_with_metadata(&file, 2, None, Some(&lightcraft_meta::write_xmp(&meta, None)));
+    };
+    replace("007");
+    let review = crate::import::scan(&mut s, std::slice::from_ref(&alias));
+    assert_eq!(json!(review[0].existing), old["imported"][0]);
+    let hash = s.import_probes[&alias].content_hash.clone();
+    replace("008");
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), s.import_probes[&alias].file_size);
+    let report = s
+        .execute(
+            "library.import",
+            &json!({
+                "paths":[alias], "mode":"move", "destination":dest, "organize":"{camera_serial_number}", "onDeleted":"fresh"
+            }),
+        )
+        .unwrap();
+    let added = s.catalog.photo(PhotoId(report["imported"][0].as_u64().unwrap())).unwrap();
+    assert_ne!(added.content_hash, hash);
+    assert_eq!(added.meta.serial_number, "008");
+    assert!(dest.join("008/IMG.png").is_file(), "{report}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_two_cameras_preserves_an_xmp_linked_to_the_other_source() {
+    let root = temp_dir("camera-tags-batch");
+    let (card, dest) = (root.join("Card"), root.join("Output"));
+    let meta = lightcraft_meta::Metadata { make: Some("Studio".into()), ..Default::default() };
+    let data = lightcraft_meta::write_xmp(&meta, None);
+    for (name, seed) in [("a", 1), ("b", 2)] {
+        write_png_with_metadata(&card.join(format!("{name}.png")), seed, None, Some(&data));
+        std::fs::write(card.join(format!("{name}.xmp")), &data).unwrap();
+    }
+    let out = dest.join("Studio");
+    std::fs::create_dir_all(&out).unwrap();
+    std::os::unix::fs::symlink(card.join("b.xmp"), out.join("a.xmp")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.xmp.auto_write = false;
+    let report = s
+        .execute(
+            "library.import",
+            &json!({
+                "paths":[card.join("a.png"),card.join("b.png")],"mode":"move","destination":dest,"organize":"{camera_make}"
+            }),
+        )
+        .unwrap();
+    assert!(out.join("b.png").is_file(), "{report}");
+    assert_eq!(ids(&report, "failed"), 1, "the linked destination cannot prove an independent copy: {report}");
+    assert!(card.join("a.png").exists() && !out.join("a.png").exists(), "{report}");
+    for name in ["a", "b"] {
+        let folder = if out.join(format!("{name}.png")).exists() { &out } else { &card };
+        let xmp = folder.join(format!("{name}.xmp"));
+        assert!(xmp.is_file(), "{}: {report}", xmp.display());
+        assert_eq!(std::fs::read(xmp).unwrap(), data.as_bytes());
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn reviewing_a_deleted_path_uses_the_cameras_current_tags_for_a_fresh_import() {
     let root = temp_dir("camera-tags-fresh");
     let source = root.join("Card/IMG.png");

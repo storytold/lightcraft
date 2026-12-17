@@ -512,6 +512,7 @@ fn finish_moves(
         }
         return;
     }
+    let mut lost_backups = std::collections::HashSet::new();
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
         // a card is never wiped while the photo has one copy only: the backup is looked at again now,
@@ -523,6 +524,12 @@ fn finish_moves(
             (None, _) => None,
         };
         if let Some(why) = no_backup {
+            // A successful placement may have disappeared or changed while
+            // saving. Supersede that result without duplicating earlier failures.
+            if let Some(Ok(to)) = backup {
+                lost_backups.insert(to);
+                report.backup_failed.push(Kept { path: from.clone(), reason: why.clone() });
+            }
             let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
             continue;
@@ -538,6 +545,9 @@ fn finish_moves(
                 report.kept.push(Kept { path: from, reason });
             }
         }
+    }
+    if !lost_backups.is_empty() {
+        report.backups.retain(|b| !lost_backups.contains(Path::new(&b.to)));
     }
     if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);

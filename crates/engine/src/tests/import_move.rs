@@ -898,6 +898,9 @@ fn a_move_keeps_the_original_when_its_backup_is_gone_before_the_end() {
     let r = serde_json::to_value(commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap()).unwrap();
     assert_eq!(len(&r, "imported"), 1, "{r}");
     assert_eq!(len(&r, "moved"), 0, "{r}");
+    assert_eq!(len(&r, "backups"), 0, "{r}");
+    assert_eq!(len(&r, "backupFailed"), 1, "{r}");
+    assert_eq!(r["backupFailed"][0]["path"], json!(card.join("a.png")));
     assert!(r["kept"][0]["reason"].as_str().unwrap().contains("no backup copy"), "{r}");
     assert!(card.join("a.png").is_file(), "the original stays: {r}");
     let _ = std::fs::remove_dir_all(&base);

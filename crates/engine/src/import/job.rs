@@ -337,12 +337,14 @@ impl ImportJob {
     /// of the shared stem sidecars they read ([`crate::sidecar::ImportStems`]).
     fn look_up_library(&mut self) -> Option<lightcraft_catalog::Catalog> {
         let (library, fresh) = self.library.take()?;
+        let mut trashed = std::collections::HashSet::new();
         for p in library.photos() {
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
-                // The path can now hold different bytes of exactly the reviewed length.
-                if let Source::File { path } = &p.source {
-                    self.cache.remove(path);
+                if !self.cache.is_empty()
+                    && let Source::File { path } = &p.source
+                {
+                    trashed.insert(Path::new(path));
                 }
                 continue;
             }
@@ -358,6 +360,11 @@ impl ImportJob {
             {
                 self.by_hash.insert(h.clone(), Some(p.id));
             }
+        }
+        // Review matches path components. A replacement of the same size
+        // must be read again even if the caller used a spelling such as a/./b.
+        if !trashed.is_empty() {
+            self.cache.retain(|file, _| !trashed.contains(Path::new(file)));
         }
         Some(library)
     }
