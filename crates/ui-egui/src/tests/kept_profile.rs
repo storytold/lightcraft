@@ -52,16 +52,26 @@ fn sync_says_how_many_photos_kept_their_own_profile() {
 }
 
 /// Read Metadata from File whose result says both that a photo kept its own profile and that another photo couldn't
-/// be read (a mixed result) shows one error toast with both: the failure's toast doesn't replace the profile notice.
-/// Before, the failure alone was shown.
+/// be read (a mixed result) shows each in its own message: the kept-profile notice stays in the toast and the failure
+/// shows on its own line under it, as the kept Auto white balance warning does. Before, the two translated messages
+/// were stitched into one toast ("{kept}. {failed}"), a sentence no translation could word.
 #[test]
-fn a_mixed_metadata_read_says_the_kept_profile_and_the_failure() {
+fn a_mixed_metadata_read_shows_the_kept_profile_and_the_failure_apart() {
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), services);
     let both = json!({"keptOwnProfile": 1, "failed": [{"id": 7, "error": "no readable sidecar"}]});
-    let toast = crate::app::metadata_read_toast(&both).unwrap();
+    app.after_command("photo.readMetadataFromFile", &json!({}), &Ok(both.clone()));
     let kept = crate::app::kept_own_profile_text(1).unwrap();
-    assert!(toast.contains(&kept) && toast.contains("no readable sidecar"), "{toast}");
-    let failed = json!({"failed": [{"id": 7, "error": "no readable sidecar"}]});
-    let toast = crate::app::metadata_read_toast(&failed).unwrap();
-    assert!(!toast.contains(&kept) && toast.contains("no readable sidecar"), "{toast}");
-    assert_eq!(crate::app::metadata_read_toast(&json!({"keptOwnProfile": 1})), None, "no failure: the profile notice alone");
+    let failed = crate::app::metadata_read_failures(&both).unwrap();
+    assert!(failed.contains("no readable sidecar") && !failed.contains(&kept), "{failed}");
+    assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(kept.as_str()), "the profile notice is the toast");
+    assert_eq!(app.ui.metadata_failed_toast.as_ref().map(|t| t.0.as_str()), Some(failed.as_str()), "the failure is its own message");
+    let (shown, _) = crate::panels::shown_toast(&app.ui, app.tick_now()).unwrap();
+    assert_eq!(shown.lines().collect::<Vec<_>>(), [kept.as_str(), failed.as_str()], "both show, one per line");
+    // a read with a failure only: no profile notice
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+    app.after_command("photo.readMetadataFromFile", &json!({}), &Ok(json!({"failed": [{"id": 7, "error": "no readable sidecar"}]})));
+    assert!(app.ui.toast.is_none(), "{:?}", app.ui.toast);
+    assert_eq!(app.ui.metadata_failed_toast.as_ref().map(|t| t.0.as_str()), Some(failed.as_str()));
+    assert_eq!(crate::app::metadata_read_failures(&json!({"keptOwnProfile": 1})), None, "no failure: the profile notice alone");
 }

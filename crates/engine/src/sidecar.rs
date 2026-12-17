@@ -1013,30 +1013,54 @@ pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:
 /// capture time is removed from the sidecar, as [`GPS_OWNED`] does for the position.
 pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
 
+/// What a sidecar save knows of the photo's profile, to tell whether the profile reference (`crs:Look`) in the existing
+/// sidecar still stands ([`sidecar_contents`], [`look_reference_replaced`]).
+pub(crate) struct ProfileAtSave<'a> {
+    /// The photo's profile is one this library knows ([`Session::profile_reference_known`]), so the reference beside
+    /// develop settings of ours ([`DEVELOP_OWNED`]) is replaced as they are; otherwise the existing reference is kept.
+    pub known: bool,
+    /// The profile the photo had when another app's sidecar (one without develop settings of ours) was read: our read
+    /// never applies the other app's reference (nor any profile: only its develop settings, [`merge_into`]), so it is
+    /// the profile import gave the photo ([`lightcraft_catalog::Photo::import_defaults`]).
+    pub at_read: &'a str,
+    /// The imported profiles, which the other app's reference is resolved against
+    /// ([`crate::profile_refs::resolve`]).
+    pub luts: &'a [crate::cmd::lut_profiles::LutProfile],
+}
+
 /// Whether a save of `fresh` over the sidecar `old` replaces (or removes) the profile reference (`crs:Look`) `old`
-/// holds. It does when `fresh` names a profile of its own, or when `old`'s reference stood beside our develop settings
-/// (`lc:settings`) and the profile was ours to name: an imported profile's (written by us, [`with_look`]), or the photo
-/// has another profile now than the one `old` records (an explicit change). Otherwise the reference is another app's,
-/// which our read never applied (a profile reference beside the other app's own settings, or carried through a save
-/// that didn't change the profile): a save that doesn't change the profile (a rating) keeps it.
-fn look_reference_replaced(old: &str, fresh: &str) -> bool {
+/// holds. It does when `fresh` names a profile of its own, or when the photo's profile changed: beside our develop
+/// settings (`lc:settings`), the photo has another profile now than the one `old` records (an explicit change), or the
+/// reference is an imported profile's (written by us, [`with_look`]); beside the other app's settings (`old` has none
+/// of ours, the photo's first save after the other app's sidecar was read), the photo has another profile now than
+/// the one it had when the sidecar was read ([`ProfileAtSave::at_read`]) and than the one the reference resolves to
+/// here. Otherwise the reference is another app's, which our read never applied, and the photo's profile is the one
+/// it had beside it: a save that doesn't change the profile (a rating) keeps it.
+fn look_reference_replaced(old: &str, fresh: &str, profile: &ProfileAtSave) -> bool {
     let parse = |t: &str| lightcraft_meta::parse_xmp(t.strip_prefix('\u{feff}').unwrap_or(t)).ok();
     let Some(old) = parse(old) else { return true };
-    if crate::profile_refs::look_ref(&old.properties).is_none() {
-        return true;
-    }
     let Some(fresh) = parse(fresh) else { return true };
     if crate::profile_refs::look_ref(&fresh.properties).is_some() {
         return true;
     }
-    let profile = |settings: &str| {
+    let Some(look) = crate::profile_refs::look_ref(&old.properties) else { return true };
+    let profile_id = |settings: &str| {
         serde_json::from_str::<Value>(settings).ok().and_then(|v| v.pointer("/profile/id").and_then(Value::as_str).map(str::to_string))
     };
-    match (old.lc_settings.as_deref().map(profile), fresh.lc_settings.as_deref().map(profile)) {
+    match (old.lc_settings.as_deref().map(profile_id), fresh.lc_settings.as_deref().map(profile_id)) {
         // (an old reference beside settings of ours: theirs only when it stayed beside the same profile, not an
         // imported one)
         (Some(was), Some(now)) => was != now || was.is_some_and(|id| id.starts_with("lut:")),
-        // the other app's settings and reference: ours never applied it
+        // the other app's settings and reference, which our read never applied: theirs while the photo keeps the
+        // profile it had when they were read (or is given the one the reference names here)
+        (None, Some(Some(now))) => {
+            let named = match crate::profile_refs::resolve(&look, profile.luts) {
+                crate::profile_refs::Resolved::Imported(id) | crate::profile_refs::Resolved::BuiltIn(id) => Some(id),
+                crate::profile_refs::Resolved::OtherAppBuiltIn | crate::profile_refs::Resolved::NotImported => None,
+            };
+            now != profile.at_read && named.is_none_or(|id| id != now)
+        }
+        // (no profile of ours to compare with)
         (None, _) => false,
         (Some(_), None) => true,
     }
@@ -1086,16 +1110,15 @@ pub struct SidecarSaved {
 /// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
 /// Returns (contents, merged, backup).
 ///
-/// `look_owned`: the photo's profile is one this library knows (see [`Session::profile_reference_known`]), so the
-/// profile reference beside develop settings of ours ([`DEVELOP_OWNED`]) is replaced as they are; otherwise the
-/// existing reference is kept.
+/// `profile`: what the save knows of the photo's profile, which decides whether the existing profile reference is
+/// replaced ([`ProfileAtSave`]).
 fn sidecar_contents(
     path: &Path,
     fresh: String,
     stamp: &str,
     gps_owned: bool,
     captured_owned: bool,
-    look_owned: bool,
+    profile: &ProfileAtSave,
 ) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
@@ -1108,7 +1131,7 @@ fn sidecar_contents(
     }
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
-    if !look_owned || text.is_ok_and(|old| !look_reference_replaced(old, &fresh)) {
+    if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
@@ -1650,9 +1673,10 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
-        let look_owned = self.profile_reference_known(&p.develop);
+        let at_read = p.import_defaults().profile.id;
+        let profile = ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: &at_read, luts: &self.lut_profiles };
         let (data, merged, backup) =
-            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, look_owned).map_err(err)?;
+            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         Ok(SidecarSaved { path, merged, backup })
@@ -2225,7 +2249,9 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false, false, true).is_err());
+        assert!(
+            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: "lc.color", luts: &[] }).is_err()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
@@ -2240,7 +2266,9 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, "not xml at all").unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t", false, false, true).unwrap();
+        let (data, merged, backup) =
+            super::sidecar_contents(&path, fresh.clone(), "t", false, false, &super::ProfileAtSave { known: true, at_read: "lc.color", luts: &[] })
+                .unwrap();
         assert!(!merged && data == fresh);
         assert!(backup.is_some_and(|b| std::fs::read_to_string(b).unwrap() == "not xml at all"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -2260,7 +2288,9 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false, false, true).is_err());
+        assert!(
+            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: "lc.color", luts: &[] }).is_err()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
