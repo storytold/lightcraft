@@ -235,6 +235,26 @@ fn the_second_of_two_equal_saved_ratios_shows_its_own_name() {
     assert!(!shows(&h, "Client B"));
 }
 
+/// Review of #3762: `ui.set` rebuilds the UI state from JSON, which leaves out the ratio picked by name. Changing an
+/// unrelated setting after picking the second of two saved ratios of one shape keeps that name on the button.
+#[test]
+fn an_unrelated_ui_set_keeps_the_ratio_picked_by_name() {
+    let mut h = crop_panel();
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client A", "aspect": [4, 5]}));
+    exec(&mut h, "crop.customAspect.save", json!({"name": "Client B", "aspect": [4, 5]}));
+    let shows = |h: &Headless, text: &str| h.view.shapes.iter().any(|c| matches!(&c.shape, egui::epaint::Shape::Text(t) if t.galley.text() == text));
+    open_menu(&mut h);
+    click(&mut h, "button:cropAspectSaved-1");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client B"), "the aspect button shows the ratio picked");
+    let picked_last = h.app.ui.crop_aspect_picked_last.clone();
+    let r = h.request("ui.set", json!({"showFilenames": !h.app.ui.show_filenames}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(shows(&h, "Client B") && !shows(&h, "Client A"), "the name picked stays after an unrelated setting changed");
+    assert_eq!(h.app.ui.crop_aspect_picked_last, picked_last, "and goes with the remembered ratio to an untouched photo");
+}
+
 /// Review of #3762: a built-in and a saved ratio of the same shape are two choices. Picking the built-in 4 × 5 after a
 /// saved 4:5 shows and ticks 4 × 5, not the saved name, on this photo and on an untouched one.
 #[test]

@@ -488,6 +488,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_photo = app.ui.crop_pan_photo;
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
+                    // the saved or built-in ratio picked by name in the aspect menu (runtime only): two ratios of one shape
+                    // are told apart only by it (review of #3762). The one picked with the remembered ratio goes with
+                    // that ratio, so it stays only while this call leaves the remembered ratio as it is
+                    u.crop_aspect_picked = app.ui.crop_aspect_picked.clone();
+                    if u.crop_default_aspect == app.ui.crop_default_aspect {
+                        u.crop_aspect_picked_last = app.ui.crop_aspect_picked_last.clone();
+                    }
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
