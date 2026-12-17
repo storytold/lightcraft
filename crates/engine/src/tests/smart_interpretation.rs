@@ -626,6 +626,42 @@ fn orf_decoder_upgrades_keep_edits_and_require_explicit_rechecking_of_current_st
             assert!(result["deferred"][0][1].as_str().unwrap().contains("sensor read interrupted"));
             assert!(x.photo().preview_only_stale() && x.status(), "the previous offline edit remains usable for a retry");
             x.s.media.file_loader = loader;
+            let mut sensor = (*before).clone();
+            sensor.preview_only = None;
+            let destination = crate::smart::sharded_file_path(&dir, &sensor);
+            // Replace the source after the probe chose a key, keeping the same byte count.
+            let mut replacement = original.clone();
+            replacement[0] ^= 1;
+            let probe = x.s.media.file_probe.clone().unwrap();
+            let first = probe.clone();
+            x.s.media.file_probe = Some(Arc::new(move |path| {
+                let info = first(path)?;
+                std::fs::write(path, &replacement).unwrap();
+                Ok(info)
+            }));
+            let result = x.s.execute(command, &params).unwrap();
+            assert_eq!(result["deferred"][0][0], x.id.0, "{result}");
+            assert!(!destination.exists() && x.photo().preview_only_stale() && x.status());
+            x.s.media.file_probe = Some(probe);
+            std::fs::write(&x.file, &original).unwrap();
+
+            // On Windows the read guard prevents this rename. On Unix verify the stamp after decoding.
+            #[cfg(unix)]
+            {
+                let loader = x.s.media.file_loader.clone().unwrap();
+                let decode = loader.clone();
+                let swapped = x.dir.join("swapped.orf");
+                std::fs::write(&swapped, b"another original").unwrap();
+                x.s.media.file_loader = Some(Arc::new(move |path, edge, options| {
+                    std::fs::rename(&swapped, path).unwrap();
+                    decode(path, edge, options)
+                }));
+                let result = x.s.execute(command, &params).unwrap();
+                assert_eq!(result["deferred"][0][0], x.id.0, "{result}");
+                assert!(!destination.exists() && x.photo().preview_only_stale() && x.status());
+                x.s.media.file_loader = Some(loader);
+                std::fs::write(&x.file, &original).unwrap();
+            }
         }
         x.s.execute(command, &params).unwrap();
         let after = x.photo();

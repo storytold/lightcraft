@@ -1038,7 +1038,7 @@ pub(super) fn orf_upgrade(
         sensor.file_size = info.file_size;
         let path = crate::smart::PreviewPath::new(&dir, &sensor);
         let job = SmartJob { refresh_only: false, id, path, source: Some(source), ages: Ages::of(&sensor), availability };
-        let counts = smart_jobs(&dir, None, vec![job], None, Some(&previous));
+        let counts = smart_jobs(&dir, None, vec![job], None, Some((&previous, info)));
         counts.failed.into_iter().next().map_or(Ok(()), |(_, reason)| Err(reason))
     })
 }
@@ -1049,7 +1049,7 @@ fn smart_jobs(
     discard: Option<&std::sync::Mutex<DiscardRetention>>,
     jobs: Vec<SmartJob>,
     state: Option<(&PreviewBuild, &TaskGuard)>,
-    previous: Option<&crate::smart::PreviewPath>,
+    upgrade: Option<(&crate::smart::PreviewPath, &crate::media::ProbeInfo)>,
 ) -> SmartCounts {
     let mut n = SmartCounts::default();
     for SmartJob { id, path, source, ages, availability, refresh_only } in jobs {
@@ -1059,7 +1059,7 @@ fn smart_jobs(
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let candidates = path.candidates();
         // Only migrate a usable old preview. A discard may have run since the probe.
-        if previous.is_some_and(|old| old.load().is_err()) {
+        if upgrade.is_some_and(|(old, _)| old.load().is_err()) {
             continue;
         }
         // A discard can finish between the opening scan and this writer taking SMART_WRITE.
@@ -1126,7 +1126,13 @@ fn smart_jobs(
                 let mut loaded = false;
                 let r = source
                     .ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string())
-                    .and_then(|s| s.load_source())
+                    .and_then(|s| {
+                        let Some((_, info)) = upgrade else { return s.load_source() };
+                        let (crate::media::SourceRef::File { path, .. }, Some(hash)) = (&s, info.content_hash.as_deref()) else {
+                            return Err("cannot verify the probed original; recheck the photo".into());
+                        };
+                        crate::import::with_verified_source(path, hash, || s.load_source())
+                    })
                     .and_then(|src| {
                         if src.from_proxy || src.reduced {
                             return Err("smart previews need the original source".to_string());
@@ -1166,7 +1172,7 @@ fn smart_jobs(
                             }
                         }
                     }
-                    Err(e) if valid && stale && !loaded => {
+                    Err(e) if valid && stale && !loaded && upgrade.is_none() => {
                         // offline (or unreadable) original: the proxy is all there is, keep its look
                         log::info!("smart preview {} keeps its older look: {e}", existing.display());
                         n.built += 1;

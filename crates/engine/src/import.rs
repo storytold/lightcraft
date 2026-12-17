@@ -58,6 +58,8 @@ pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 pub(crate) use job::CopyOutput;
 #[cfg(test)]
 use job::PreparedItem;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use job::with_verified_source;
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
