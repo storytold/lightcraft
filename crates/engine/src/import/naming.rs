@@ -3,7 +3,8 @@ use super::Photo;
 use crate::rename;
 use craft_naming::NameInput;
 
-pub const EVENT_TOKEN: rename::TokenHelp = rename::TokenHelp { tag: "{event}", aliases: &[], meaning: "Event name entered for this import" };
+pub const EVENT_TOKEN: rename::TokenHelp =
+    rename::TokenHelp { tag: "{event}", aliases: &[], meaning: "Event name for this import. Enter {event} to keep the tag as text." };
 
 /// Whether one of the shared template engine's unknown tags is the import-only tag.
 pub fn event_tag(tag: &str) -> bool {
@@ -11,7 +12,14 @@ pub fn event_tag(tag: &str) -> bool {
 }
 
 pub fn uses_event(template: &str) -> bool {
-    rename::unknown_tokens(template).iter().any(|tag| event_tag(tag))
+    substitutes_event(template, "")
+}
+
+/// Older engines keep unknown tags exactly as typed. They produce the same
+/// name when the event repeats every event tag, including its spelling.
+pub fn substitutes_event(template: &str, event: &str) -> bool {
+    let event = event.trim();
+    rename::unknown_tokens(template).iter().any(|tag| event_tag(tag) && tag != event)
 }
 
 /// Expand once, then pass the result as a single literal value to the shared name builder.

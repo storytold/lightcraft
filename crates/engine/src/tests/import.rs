@@ -1695,6 +1695,26 @@ fn copy_with_a_folder_template() {
 }
 
 #[test]
+fn an_old_import_template_can_keep_the_event_tag_as_text() {
+    let root = temp_dir("literal-event");
+    let file = root.join("Card/a.png");
+    let dest = root.join("Archive");
+    write_png(&file, 1);
+    let report = Session::new()
+        .with_fs()
+        .execute(
+            "library.import",
+            &json!({
+                "paths":[file], "mode":"copy", "destination":dest,
+                "organize":"{event}", "rename":"{event}-{name}", "event":"{event}"
+            }),
+        )
+        .unwrap();
+    assert!(dest.join("{event}/{event}-a.png").is_file(), "{report}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn import_event_is_literal_in_folder_and_file_names_and_lasts_one_import() {
     let root = temp_dir("import-event");
     let src = root.join("Card");
