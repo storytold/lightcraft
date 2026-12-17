@@ -454,10 +454,10 @@ pub struct LightcraftApp {
     /// Windows only (`winit#4756`): the window was maximized when entering native full screen,
     /// so leaving full screen restores the maximized state.
     pub(crate) window_maximized_before_fullscreen: bool,
-    /// In-flight native full-screen transition `(target_fullscreen, expect_maximized, deadline_secs)`.
-    /// While the host viewport still reports the old window state, `draw_window` holds the
+    /// In-flight native full-screen transition `(target_fullscreen, expect_maximized, start_size, deadline_secs)`.
+    /// While the host viewport still reports the old window state or size, `draw_window` holds the
     /// previous presentation so entering or leaving preview does not flash at the wrong size.
-    pub(crate) window_fullscreen_transition: Option<(bool, bool, f64)>,
+    pub(crate) window_fullscreen_transition: Option<(bool, bool, egui::Vec2, f64)>,
     /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
     gpu_applied: Option<bool>,
     /// Say once, when the GPU device has been tried, that no graphics processor was found
