@@ -2534,15 +2534,24 @@ fn second_window_grid_and_comparisons_select_without_changing_the_main_view() {
     assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2], "an unrelated setting keeps the active photo on the right");
     exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
     h.settle(SETTLE);
-    let pair = |h: &Headless| [0, 1].map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo);
+    // (left, right) as the panes show them; each photo keeps its own tile slot, so find it there
+    let pair = |h: &Headless| {
+        let (a, b) = h.app.ui.second_compare.unwrap();
+        let painted = |id| h.app.renderer.textures.iter().any(|(s, t)| matches!(s, Slot::SecondTile(_)) && t.photo == id);
+        assert!(painted(a) && painted(b));
+        [a, b]
+    };
     let shown = pair(&h);
     assert_eq!(shown[0], ids[3], "a new selection starts a different comparison");
     click(&mut h, &format!("secondPhoto:{}", shown[1].0));
     assert_eq!(pair(&h), shown, "activating the right photo must not substitute a third one");
     click(&mut h, &format!("secondPhoto:{}", shown[0].0));
     click(&mut h, "button:secondView-survey");
-    let painted: Vec<_> = (0..3).map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo).collect();
-    assert_eq!(painted, &ids[1..4]);
+    let mut painted: Vec<_> = (0..3).map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo).collect();
+    painted.sort_by_key(|id| id.0);
+    let mut expected = ids[1..4].to_vec();
+    expected.sort_by_key(|id| id.0);
+    assert_eq!(painted, expected);
     assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
     assert!(h.app.run("view.secondWindow", json!({"view":"missing"})).is_err());
     exec(&mut h, "view.photoGrid", json!({}));
@@ -2554,6 +2563,28 @@ fn second_window_grid_and_comparisons_select_without_changing_the_main_view() {
     exec(&mut h, "view.secondWindow", json!({"show":false}));
     h.settle(SETTLE);
     assert!(h.app.renderer.wanted(Slot::Second).is_none());
+}
+
+#[test]
+fn second_window_survey_keeps_each_photos_render_slot_when_the_selection_changes() {
+    use crate::render::Slot;
+    let library = SyntheticLibrary::with_photos("second-survey-slots", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1], ids[2]],"active":ids[0]}));
+    exec(&mut h, "view.secondWindow", json!({"view":"survey"}));
+    h.settle(SETTLE);
+    let slot_of = |h: &Headless, id| (0..4).find(|&i| h.app.renderer.textures.get(&Slot::SecondTile(i)).is_some_and(|t| t.photo == id));
+    let before = [ids[1], ids[2]].map(|id| slot_of(&h, id));
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+    exec(&mut h, "library.select", json!({"ids":[ids[0]],"mode":"toggle"}));
+    h.settle(SETTLE);
+    assert_eq!([ids[1], ids[2]].map(|id| slot_of(&h, id)), before, "photos that stay keep their renders");
+    assert_eq!(slot_of(&h, ids[0]), None);
+    exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
+    h.settle(SETTLE);
+    assert_eq!([ids[1], ids[2]].map(|id| slot_of(&h, id)), before, "a photo joining does not move the others");
+    assert!(slot_of(&h, ids[3]).is_some());
 }
 
 #[test]

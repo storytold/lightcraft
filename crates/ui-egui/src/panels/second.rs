@@ -92,7 +92,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     // The main grid has already kept last frame's other visible cells.
     app.renderer.second_grid.clear();
     if !app.ui.second_window {
-        app.renderer.keep_second_tiles(0);
+        app.renderer.release_second_tiles();
         if app.renderer.wanted(Slot::Second).is_some() {
             app.renderer.forget(Slot::Second);
         }
@@ -141,7 +141,7 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     if app.ui.second_view == SecondView::Loupe {
         loupe(app, ui);
-        app.renderer.keep_second_tiles(0);
+        app.renderer.release_second_tiles();
         return;
     }
     let area = ui.available_rect_before_wrap();
@@ -153,13 +153,12 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if app.renderer.wanted(Slot::Second).is_some() {
         app.renderer.forget(Slot::Second);
     }
-    let count = if app.ui.second_view == SecondView::Grid {
+    if app.ui.second_view == SecondView::Grid {
         views::grid(app, ui);
-        0
+        app.renderer.release_second_tiles();
     } else {
-        views::tiles(app, ui)
-    };
-    app.renderer.keep_second_tiles(count);
+        views::tiles(app, ui);
+    }
 }
 
 fn loupe(app: &mut LightcraftApp, ui: &mut egui::Ui) {

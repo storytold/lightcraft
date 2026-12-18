@@ -530,7 +530,8 @@ pub struct Renderer {
     frame: u64,
     /// Slideshow slides may be held ([`Self::release_slides`] has something to do).
     slides_live: bool,
-    second_tiles: usize,
+    /// The [`Slot::SecondTile`] index each photo shown in the second window keeps while it stays.
+    second_tiles: HashMap<PhotoId, usize>,
     /// Thumbnails on the other display stay visible when the main grid scrolls.
     pub(crate) second_grid: std::collections::HashSet<PhotoId>,
     /// Thumbnails asked for while drawing this frame (the filmstrip, Compare and Survey stand-ins
@@ -694,7 +695,7 @@ impl Renderer {
             variant_want: 0,
             frame: 0,
             slides_live: false,
-            second_tiles: 0,
+            second_tiles: HashMap::new(),
             second_grid: Default::default(),
             thumbs_in_use: Default::default(),
             stages_trimmed: 0,
@@ -1351,12 +1352,25 @@ impl Renderer {
         self.prefetched.get(&slot) == Some(&key)
     }
 
-    /// A smaller selection, another mode or a closed window frees unused tile slots.
-    pub(crate) fn keep_second_tiles(&mut self, count: usize) {
-        for i in count..self.second_tiles {
+    /// The tile slot of each of `photos` in the second window: the one it had, else the lowest
+    /// free one. Slots of photos no longer shown are freed (their renders forgotten), so a photo
+    /// joining or leaving does not move the others' renders.
+    pub(crate) fn assign_second_tiles(&mut self, photos: &[PhotoId]) -> Vec<usize> {
+        let gone: Vec<usize> = self.second_tiles.iter().filter(|(id, _)| !photos.contains(id)).map(|(_, &i)| i).collect();
+        self.second_tiles.retain(|id, _| photos.contains(id));
+        for i in gone {
             self.forget(Slot::SecondTile(i));
         }
-        self.second_tiles = count;
+        let used: Vec<usize> = self.second_tiles.values().copied().collect();
+        let mut free = (0..).filter(move |i| !used.contains(i));
+        photos.iter().map(|id| *self.second_tiles.entry(*id).or_insert_with(|| free.next().unwrap_or_default())).collect()
+    }
+
+    /// Another mode or a closed window frees all tile slots.
+    pub(crate) fn release_second_tiles(&mut self) {
+        for (_, i) in std::mem::take(&mut self.second_tiles) {
+            self.forget(Slot::SecondTile(i));
+        }
     }
 
     /// Drop the slideshow slides other than `keep`: their textures and their requests that have

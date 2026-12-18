@@ -65,12 +65,13 @@ fn pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     app.ui.second_compare
 }
 
-pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
+pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let area = ui.available_rect_before_wrap();
     let (photos, cells) = if app.ui.second_view == SecondView::Compare {
         let Some((a, b)) = pair(app) else {
             announce_live(&ui.label(crate::i18n::tr("Choose two photos to compare")));
-            return 0;
+            app.renderer.release_second_tiles();
+            return;
         };
         let x = area.center().x;
         (vec![a, b], vec![Rect::from_min_max(area.min, pos2(x, area.bottom())), Rect::from_min_max(pos2(x, area.top()), area.max)])
@@ -78,7 +79,8 @@ pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
         let photos = compare::survey_photos(app);
         if photos.is_empty() {
             announce_live(&ui.label(crate::i18n::tr("Nothing to survey")));
-            return 0;
+            app.renderer.release_second_tiles();
+            return;
         }
         if app.session.selection.ids.len() > photos.len() {
             announce_live(&ui.label(crate::i18n::tr_format!("Showing {} of {}", photos.len(), app.session.selection.ids.len())));
@@ -88,10 +90,11 @@ pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
         (photos, cells)
     };
     ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
-    for (i, (&id, cell)) in photos.iter().zip(cells).enumerate() {
+    // each photo keeps its slot (and so its render) while others join or leave
+    let slots = app.renderer.assign_second_tiles(&photos);
+    for ((&id, cell), i) in photos.iter().zip(cells).zip(slots) {
         tile(app, ui, id, cell, Some(Slot::SecondTile(i)));
     }
-    photos.len()
 }
 
 fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slot: Option<Slot>) {
