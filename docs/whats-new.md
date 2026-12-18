@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Catalog format 23 remembers which raw a DNG came from
+- LightCraft now saves a content hash for both the original raw and the converted DNG. This lets Import recognise
+  the raw after you reopen the library and lets Restore check that the DNG still matches.
+- **Older versions cannot open a library upgraded to format 23**, even if you never convert a photo. On desktop,
+  LightCraft backs up the old catalog files in the library folder before upgrading. If it has to defer the upgrade,
+  compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
 ### Captions from a Lightroom catalog
 - A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
   lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the

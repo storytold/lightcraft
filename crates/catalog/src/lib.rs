@@ -256,6 +256,11 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
     },
+    /// The verified raw and DNG hashes paired by a conversion or legacy Restore.
+    SetDngOrigin {
+        id: PhotoId,
+        origin: Option<Box<(String, String)>>,
+    },
     /// The lens data a photo's file carries (what Reload finds when it was read after import).
     SetEmbeddedLens {
         id: PhotoId,
@@ -1021,7 +1026,7 @@ impl Catalog {
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
-            Op::SetLensChecked { .. } => self.changes.now = Aspects::NONE,
+            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1318,6 +1323,10 @@ impl Catalog {
             Op::SetEmbeddedLens { id, lens } => {
                 let p = self.photo_mut(id)?;
                 Op::SetEmbeddedLens { id, lens: std::mem::replace(&mut p.embedded_lens, lens) }
+            }
+            Op::SetDngOrigin { id, origin } => {
+                let p = self.photo_mut(id)?;
+                Op::SetDngOrigin { id, origin: std::mem::replace(&mut p.dng_origin, origin) }
             }
             Op::SetLensChecked { id, checked } => {
                 let p = self.photo_mut(id)?;
@@ -1654,6 +1663,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetContent { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetLensChecked { .. }
+        | Op::SetDngOrigin { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetSourceWb { .. }
         | Op::SetRating { .. }
