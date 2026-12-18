@@ -284,6 +284,106 @@ fn scan(s: &mut Session, path: &str) -> Value {
     s.execute("folder.scanChanges", &json!({"path": path})).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn sync_exclusions_compare_directory_names_not_drive_letters() {
+    let dir = Scratch::new("colon-in-name");
+    let mut s = library(&dir);
+    let root = dir.path("trip");
+    let keep = dir.path("trip/day1/a:EXPORTS/keep.png");
+    write_png(&keep, 3);
+    write_png(&dir.path("trip/day2/A:EXPORTS/skip.png"), 4);
+    let set = |s: &mut Session, names: Value| s.execute("folder.setSyncExclusions", &json!({"path":root,"names":names})).unwrap();
+    set(&mut s, json!(["A:EXPORTS"]));
+    assert_eq!(paths(&scan(&mut s, &root), "new"), [keep]);
+    let both = json!(["A:EXPORTS", "a:EXPORTS"]);
+    assert_eq!(set(&mut s, both.clone())["names"], both);
+    assert!(paths(&scan(&mut s, &root), "new").is_empty());
+}
+
+#[test]
+fn a_replacement_scan_cannot_expand_a_reviewed_sync() {
+    let dir = Scratch::new("replacement-policy");
+    let mut s = library(&dir);
+    let root = dir.path("trip");
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    write_png(&dir.path("trip/day1/new.png"), 3);
+    let before = holdings(&s);
+    s.execute("folder.setSyncExclusions", &json!({"path":root,"names":["day1"]})).unwrap();
+    let reviewed = scan(&mut s, &root);
+    assert!(paths(&reviewed, "missing").is_empty() && paths(&reviewed, "new").is_empty());
+    s.execute("folder.setSyncExclusions", &json!({"path":root,"names":[]})).unwrap();
+    let later = scan(&mut s, &root);
+    let mut choice = json!({"path":root,"scanned":true,"removeMissing":true});
+    assert!(s.execute("folder.synchronize", &choice).is_err(), "an ambiguous confirmation must not use the other scan");
+    choice["scanId"] = reviewed["scanId"].clone();
+    assert!(s.execute("folder.synchronize", &choice).is_err());
+    assert_eq!(holdings(&s), before);
+    choice["scanId"] = later["scanId"].clone();
+    let done = s.execute("folder.synchronize", &choice).unwrap();
+    assert_eq!((done["imported"].as_u64(), done["removed"].as_u64()), (Some(1), Some(1)));
+    assert!(s.execute("folder.synchronize", &choice).is_err(), "a review can be used only once");
+
+    // Completing a replacement doesn't rule out a late confirmation from the first caller.
+    write_png(&dir.path("trip/day1/another.png"), 4);
+    let next = scan(&mut s, &root);
+    let before = holdings(&s);
+    for late in [json!({"path":root,"scanned":true}), json!({"path":root,"scanId":null})] {
+        assert!(s.execute("folder.synchronize", &late).is_err(), "a late confirmation must not apply newer work");
+        assert_eq!(holdings(&s), before);
+    }
+    let applied = s.execute("folder.synchronize", &json!({"path":root,"scanId":next["scanId"]})).unwrap();
+    assert_eq!(applied["imported"], 1);
+}
+
+#[test]
+fn sync_exclusions_prune_new_subtrees_and_protect_catalogued_photos() {
+    let dir = Scratch::new("skip-subfolders");
+    let root = dir.path("Library");
+    let old = dir.path("Library/2025/EXPORTS/old.png");
+    write_png(&old, 1);
+    write_png(&dir.path("Library/2025/RAW/first.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[root]})).unwrap();
+    s.execute("folder.label", &json!({"path":root, "label":"green"})).unwrap();
+    std::fs::remove_file(&old).unwrap();
+    scan(&mut s, &root);
+    let earlier = s.folder_changes.clone().unwrap();
+    let set = |s: &mut Session, names: Value| s.execute("folder.setSyncExclusions", &json!({"path":root,"names":names}));
+    let saved = set(&mut s, json!(["**/EXPORTS/**", "EXPORTS"])).unwrap();
+    assert_eq!(saved["names"], json!(["EXPORTS"]));
+    assert!(s.catalog.folder_color_label(&root).is_some());
+    assert!(crate::sync::synchronize(&mut s, earlier, Default::default()).is_err());
+    assert!(s.execute("folder.synchronize", &json!({"path":root,"scanned":true,"removeMissing":true})).is_err());
+    assert!(set(&mut s, json!(["EXPORT*"])).is_err());
+    assert!(set(&mut s, json!(["../outside"])).is_err());
+    let keep = dir.path("Library/2026/Wedding/RAW/second.png");
+    let similar = dir.path("Library/2026/EXPORTS-old/proof.png");
+    write_png(&keep, 3);
+    write_png(&similar, 4);
+    write_png(&dir.path("Library/2026/Wedding/EXPORTS/extra/new.png"), 5);
+    write_png(&dir.path("Library/2025/EXPORTS/proof.png"), 6);
+    s.execute("folder.label", &json!({"path":root,"label":"none"})).unwrap();
+    let changes = scan(&mut s, &root);
+    assert_eq!(changes["excludedSubfolders"], json!(["EXPORTS"]));
+    assert_eq!(changes["missing"], json!([]));
+    let found = changes["new"].as_array().unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().any(|f| f["path"] == keep) && found.iter().any(|f| f["path"] == similar));
+    let done = s.execute("folder.synchronize", &json!({"path":root,"scanned":true,"removeMissing":true})).unwrap();
+    assert_eq!(done["imported"], 2);
+    assert_eq!(done["removed"], 0);
+    // The same disk paths under a different sync root have their own settings.
+    let nested = scan(&mut s, &dir.path("Library/2025"));
+    assert_eq!(nested["missing"][0]["path"], old);
+    assert_eq!(nested["new"].as_array().unwrap().len(), 1);
+    set(&mut s, json!([])).unwrap();
+    assert!(s.catalog.folder_record(&root).is_none());
+    assert_eq!(scan(&mut s, &root)["missing"][0]["path"], old);
+    s.undo_step().unwrap();
+    assert_eq!(scan(&mut s, &root)["missing"], json!([]));
+}
+
 /// A library made in a folder of photos (`TAKEN/` holds the catalog and `TAKEN/misc/`): a photo
 /// added to `misc/` is new, whether `misc/` or the library's whole folder is scanned, and
 /// synchronizing imports it. The thumbnail cache and the copied originals beside it are not new
@@ -453,7 +553,10 @@ fn fast_sync_finds_new_and_missing_files_and_leaves_existing_ones_for_a_full_sca
     assert_eq!(paths(&changes, "new"), [new]);
     assert_eq!(changes["sidecars"], 1);
     assert!(paths(&changes, "changed").is_empty() && paths(&changes, "metadata").is_empty());
-    let result = s.execute("folder.synchronize", &json!({"path":folder,"scanned":true,"removeMissing":true})).unwrap();
+    let mut choice = json!({"path":folder,"scanned":true,"removeMissing":true});
+    assert!(s.execute("folder.synchronize", &choice).is_err(), "Full and Fast were both previewed");
+    choice["scanId"] = changes["scanId"].clone();
+    let result = s.execute("folder.synchronize", &choice).unwrap();
     assert_eq!(result["removed"], 1);
     assert_eq!(result["imported"], 1);
     assert!(holdings(&s).contains(&("a.png".into(), true, 0)));

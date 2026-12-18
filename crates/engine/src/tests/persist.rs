@@ -19,6 +19,8 @@ struct Flaky {
     snapshots_only: bool,
     /// Only appends fail (a dead log handle; fresh files can still be written).
     appends_only: bool,
+    /// Simulate running out of space just after the upgrade snapshot.
+    full_after_snapshot: bool,
 }
 
 impl Flaky {
@@ -44,7 +46,11 @@ impl Store for Flaky {
         if self.failing() && !self.appends_only {
             return Err(std::io::Error::other("disk full"));
         }
-        self.files.write_atomic(name, data)
+        self.files.write_atomic(name, data)?;
+        if self.full_after_snapshot && name == "catalog.log" && data.is_empty() {
+            self.set_failing(true);
+        }
+        Ok(())
     }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         if self.failing() && !self.snapshots_only {
@@ -65,6 +71,24 @@ fn open(store: &Flaky, seed: bool) -> Session {
     let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
     s.open_library_in(stores, seed).unwrap();
     s
+}
+
+#[test]
+fn retrying_the_same_sync_exclusions_reports_a_pending_write() {
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    let root = "/photos";
+    s.commit("Set exclusions", s.catalog.sync_exclusions_op(root, vec!["EXPORTS".into()])).unwrap();
+    s.persist().unwrap();
+    store.set_failing(true);
+    let clear = |s: &mut Session| s.execute("folder.setSyncExclusions", &json!({"path":root,"names":[]}));
+    assert!(matches!(clear(&mut s), Err(EngineError::NotSaved(_))));
+    assert!(s.catalog.sync_exclusions(root).is_empty());
+    assert!(!open(&store.crash_copy(), false).catalog.sync_exclusions(root).is_empty());
+    assert!(matches!(clear(&mut s), Err(EngineError::NotSaved(_))), "still waiting for the same write");
+    store.set_failing(false);
+    clear(&mut s).unwrap();
+    assert!(open(&store.crash_copy(), false).catalog.sync_exclusions(root).is_empty());
 }
 
 #[test]
@@ -191,6 +215,53 @@ fn a_missing_preset_cannot_be_read_without_its_condition_by_an_older_build() {
     assert_eq!(s.filter_presets[0].filter.missing.as_deref(), Some("caption"));
     let (_, _, report) = lightcraft_catalog::Journal::open(Box::new(store.crash_copy())).unwrap();
     assert!(report.upgraded_from.is_none(), "the snapshot must already be current when the preset is written");
+}
+
+#[test]
+fn a_jpeg_album_write_after_flushing_older_changes_reports_failure() {
+    use lightcraft_catalog::{Album, Catalog, Op};
+    let store = Flaky { full_after_snapshot: true, ..Default::default() };
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":21,\"seq\":0,\"catalog\":{}}}\n", Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    // The next command can flush this older change and upgrade the snapshot, but its own append fails.
+    let first = Album::new(s.catalog.alloc_album_id(), "Earlier");
+    s.commit("Earlier", Op::AddAlbum { album: first }).unwrap();
+    store.set_failing(false);
+    let result = s.execute("album.createSmart", &json!({"name":"JPEG", "rules":{"jpegOnly":true}}));
+    assert!(s.unsaved().is_some(), "the new album is still waiting for the log: {result:?}");
+    assert!(matches!(result, Err(EngineError::NotSaved(_))), "{result:?}");
+    store.set_failing(false);
+    s.persist().unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.to_snapshot(), s.catalog.to_snapshot());
+}
+
+#[test]
+fn a_jpeg_preset_waits_for_a_snapshot_that_preserves_the_file_type() {
+    // v21 knows the missing-metadata filter but would drop the JPEG condition.
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot =
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":21,\"seq\":0,\"catalog\":{}}}\n", lightcraft_catalog::Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let preset = json!({"name":"Export picks"});
+    s.execute("library.filter", &json!({"rating":3})).unwrap();
+    s.execute("filter.savePreset", &preset).unwrap();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    assert!(s.execute("filter.savePreset", &preset).is_err(), "a v21 reader would include other file types");
+    s.execute("filter.applyPreset", &preset).unwrap();
+    assert!(!s.filter.jpeg_only, "the previous preset survives the failed upgrade");
+
+    store.set_failing(false);
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    s.execute("filter.savePreset", &preset).unwrap();
+    let (_, _, report) = lightcraft_catalog::Journal::open(Box::new(store.crash_copy())).unwrap();
+    assert!(report.upgraded_from.is_none(), "saving the preset must first upgrade the catalog");
+    s.execute("library.filter", &json!({"jpegOnly":false})).unwrap();
+    s.execute("filter.applyPreset", &preset).unwrap();
+    assert!(s.filter.jpeg_only);
 }
 
 #[test]

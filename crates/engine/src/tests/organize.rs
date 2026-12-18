@@ -138,6 +138,99 @@ fn missing_filter_accepts_any_case_and_stores_the_key() {
 }
 
 #[test]
+fn editing_a_jpeg_album_keeps_its_file_type_unless_explicitly_cleared() {
+    let mut s = Session::new();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let id = s.execute("album.createSmart", &json!({"name":"JPEG picks"})).unwrap()["id"].as_u64().unwrap();
+    let album = lightcraft_catalog::AlbumId(id);
+    s.execute("album.setRules", &json!({"id":id,"replace":true,"rules":{"rating":4}})).unwrap();
+    let filter = s.catalog.album(album).unwrap().smart.as_ref().unwrap();
+    assert!(filter.jpeg_only, "editing a different rule must not widen the album");
+    assert_eq!(filter.rating, 4);
+    s.execute("album.setRules", &json!({"id":id,"replace":true,"rules":{"jpegOnly":false}})).unwrap();
+    assert!(!s.catalog.album(album).unwrap().smart.as_ref().unwrap().jpeg_only);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.album(album).unwrap().smart.as_ref().unwrap().jpeg_only);
+}
+
+#[test]
+fn saving_a_jpeg_album_view_keeps_an_incompatible_source_kind() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let photo = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "one.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
+    s.commit("Add JPEG", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let raw = s.execute("album.createSmart", &json!({"name":"Raw", "rules":{"kind":"raw"}})).unwrap();
+    s.execute("library.source", &json!({"kind":"album","id":raw["id"]})).unwrap();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let album = s.execute("album.createSmart", &json!({"name":"JPEG in Raw"})).unwrap()["id"].clone();
+    s.execute("library.source", &json!({"kind":"album","id":album})).unwrap();
+    s.execute("library.filter", &json!({"kind":"image"})).unwrap();
+    assert!(s.visible().is_empty());
+    let saved = s.execute("album.createSmart", &json!({"name":"Current view"})).unwrap();
+    assert_eq!(saved["count"], 0, "the JPEG does not satisfy the source album");
+    let edited = s.execute("album.setRules", &json!({"id":album,"fromView":true})).unwrap();
+    assert_eq!(edited["count"], 0, "saving over the source keeps the same intersection");
+}
+
+#[test]
+fn intersecting_an_empty_rule_set_with_a_kind_keeps_the_album_editable() {
+    use lightcraft_catalog::{AlbumId, Op, Photo, PhotoId, Source};
+    for mode in ["all", "none", "any"] {
+        let mut s = Session::new();
+        let photo = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "one.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
+        s.commit("Add JPEG", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let rules = json!({"kind":"image","jpegOnly":true,"ruleSet":{"match":mode,"rules":[]}});
+        let created = s.execute("album.createSmart", &json!({"name":"Album","rules":rules})).unwrap();
+        let id = AlbumId(created["id"].as_u64().unwrap());
+        s.execute("library.source", &json!({"kind":"album","id":id.0})).unwrap();
+        s.execute("library.filter", &json!({"kind":"raw"})).unwrap();
+        let saved = s.execute("album.setRules", &json!({"id":id.0,"fromView":true})).unwrap();
+        assert_eq!(saved["count"], 0);
+        let filter = s.catalog.album(id).unwrap().smart.as_ref().unwrap();
+        let problems = filter.rule_set.as_ref().unwrap().check_for(&s.catalog, Some(id));
+        assert!(problems.is_empty(), "{mode}: {problems:?}");
+        let cleared = s.execute("album.setRules", &json!({"id":id.0,"rules":{"kind":null}})).unwrap();
+        assert_eq!(cleared["count"], created["count"], "clearing Raw restores the original {mode} predicate");
+    }
+}
+
+#[test]
+fn replacing_rules_keeps_both_types_of_a_jpeg_view_until_one_is_cleared() {
+    use lightcraft_catalog::{AlbumId, MediaKind};
+    let mut s = Session::new();
+    let raw = s.execute("album.createSmart", &json!({"name":"Raw", "rules":{"kind":"raw"}})).unwrap();
+    s.execute("library.source", &json!({"kind":"album","id":raw["id"]})).unwrap();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let id = s.execute("album.createSmart", &json!({"name":"JPEG in Raw"})).unwrap()["id"].as_u64().unwrap();
+    let types = |s: &Session| {
+        let f = s.catalog.album(AlbumId(id)).unwrap().smart.as_ref().unwrap();
+        (f.kind, f.jpeg_only)
+    };
+    assert_eq!(types(&s), (Some(MediaKind::Raw), true));
+    for (rules, expected) in [
+        (json!({"rating":4}), (Some(MediaKind::Raw), true)),
+        (json!({"jpegOnly":false}), (Some(MediaKind::Raw), false)),
+        (json!({"kind":null}), (None, true)),
+    ] {
+        s.execute("album.setRules", &json!({"id":id,"replace":true,"rules":rules})).unwrap();
+        assert_eq!(types(&s), expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_jpeg_filter_on_photos_has_one_removable_type_chip() {
+    let mut s = Session::new();
+    s.execute("library.filter", &json!({"kind":"image","jpegOnly":true,"rating":3})).unwrap();
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert!(!chips.iter().any(|c| c.clear.get("kind").is_some() && c.clear.get("jpegOnly").is_none()));
+    let jpeg = chips.iter().find(|c| c.clear.get("jpegOnly").is_some()).unwrap();
+    s.execute("library.filter", &jpeg.clear).unwrap();
+    assert!(!s.filter.jpeg_only);
+    assert_eq!(s.filter.rating, 3);
+}
+
+#[test]
 fn editing_a_missing_metadata_album_keeps_its_condition() {
     let mut s = Session::with_demo();
     blank_titles_and_captions(&mut s);

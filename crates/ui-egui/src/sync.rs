@@ -49,8 +49,8 @@ pub(crate) fn set_mode(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     let mode: SyncMode = serde_json::from_value(p["mode"].clone()).map_err(|_| "mode must be fast or full")?;
     if mode != app.ui.settings.sync_mode {
         let old = std::mem::replace(&mut app.ui.settings.sync_mode, mode);
-        if let Some(Dialog::SynchronizeFolder { path, name, disk, .. }) = app.ui.dialog.clone()
-            && let Err(e) = open(app, &path, &name, disk)
+        if let Some(Dialog::SynchronizeFolder { path, name, disk, exclusions, .. }) = app.ui.dialog.clone()
+            && let Err(e) = open_with_exclusions(app, &path, &name, disk, exclusions)
         {
             app.ui.settings.sync_mode = old;
             return Err(e);
@@ -61,6 +61,12 @@ pub(crate) fn set_mode(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
 
 /// Open the dialog for folder `path` (called `name` in it) and start scanning.
 pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Result<(), String> {
+    let exclusions = app.session.catalog.sync_exclusions(path).join("\n");
+    open_with_exclusions(app, path, name, disk, exclusions)
+}
+
+/// A mode change restarts the scan with the active policy but keeps the text being edited.
+fn open_with_exclusions(app: &mut LightcraftApp, path: &str, name: &str, disk: bool, exclusions: String) -> Result<(), String> {
     let input = SyncInput::new(&mut app.session, path, disk).map_err(|e| e.to_string())?;
     cancel(app);
     let mode = app.ui.settings.sync_mode;
@@ -79,6 +85,7 @@ pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Resu
     app.sync = Some(SyncTask { path: path.to_string(), name: name.to_string(), progress, rx, guard });
     let d = SyncChoice::default();
     app.ui.dialog = Some(Dialog::SynchronizeFolder {
+        exclusions,
         path: path.to_string(),
         name: name.to_string(),
         disk,
@@ -97,8 +104,8 @@ fn cancel(app: &mut LightcraftApp) {
     if let Some(t) = app.sync.take() {
         t.progress.files.cancel.store(true, Ordering::Relaxed);
     }
-    if std::mem::take(&mut app.sync_owns_changes) {
-        app.session.folder_changes = None;
+    if let Some(id) = app.sync_preview.take() {
+        app.session.folder_changes.take_if(|c| c.scan_id == id);
     }
 }
 
@@ -110,7 +117,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         _ => None,
     };
     let Some(open_for) = open_for else {
-        if app.sync.is_some() || app.sync_owns_changes {
+        if app.sync.is_some() || app.sync_preview.is_some() {
             cancel(app);
         }
         return;
@@ -142,6 +149,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     };
     app.sync = None;
     let c = SyncCounts {
+        scan_id: changes.scan_id,
         mode: changes.mode,
         sidecars: changes.sidecars,
         offline: changes.offline,
@@ -154,8 +162,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         metadata: changes.metadata.len(),
         moved: changes.moved.len(),
     };
+    app.sync_preview = Some(changes.scan_id);
     app.session.folder_changes = Some(changes);
-    app.sync_owns_changes = true;
     if let Some(Dialog::SynchronizeFolder { counts, .. }) = &mut app.ui.dialog {
         *counts = Some(c);
     }
@@ -178,9 +186,47 @@ fn progress(app: &LightcraftApp) -> Option<ScanStage> {
     })
 }
 
+/// Never run a sync from a preview made with a different set of exclusions.
+pub(crate) fn pending_exclusions(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    matches!(dlg, Dialog::SynchronizeFolder { path, exclusions, .. }
+        if *exclusions != app.session.catalog.sync_exclusions(path).join("\n") || app.session.sync_exclusions_pending(path))
+}
+
+fn exclusion_field(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, name: &str, disk: bool, exclusions: &mut String) -> bool {
+    let label = crate::i18n::tr("Skip subfolders named");
+    ui.label(label);
+    crate::text_field::TextField::multiline("field:syncExclusions", exclusions)
+        .label(label)
+        .hint(crate::i18n::tr("One name per line, at any depth"))
+        .rows(2)
+        .width(ui.available_width())
+        .show(ui);
+    let edited = *exclusions != app.session.catalog.sync_exclusions(path).join("\n");
+    if !edited && !app.session.sync_exclusions_pending(path) {
+        return false;
+    }
+    if crate::dialogs::dialog_button(ui, "button:syncSaveExclusions", "Save and Rescan") {
+        let names: Vec<_> = exclusions.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        let saved = app.run_typed("folder.setSyncExclusions", json!({"path":path,"names":names}));
+        // A failed write leaves the new settings active. A validation error keeps the draft.
+        if (saved.is_ok() || saved.as_ref().is_err_and(|e| e.kind == lightcraft_engine::ErrorKind::NotSaved))
+            && let Err(e) = open(app, path, name, disk)
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        if let Err(e) = saved {
+            app.toast_error(ui.ctx(), e.message);
+        }
+        return true;
+    }
+    edited
+}
+
 /// The dialog's body.
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
-    let Dialog::SynchronizeFolder { path, name, counts, import_new, relink_moved, remove_missing, read_metadata, .. } = dlg else { return };
+    let Dialog::SynchronizeFolder { path, name, disk, exclusions, counts, import_new, relink_moved, remove_missing, read_metadata } = dlg else {
+        return;
+    };
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(420.0);
     ui.label(crate::i18n::tr("Bring the library up to date with this folder and the folders inside it:"));
@@ -209,6 +255,9 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     }
     if mode == SyncMode::Fast {
         ui.label(crate::i18n::tr("Fast compares names for known photos. Choose Full to check sizes and read sidecar updates."));
+    }
+    if exclusion_field(app, ui, path, name, *disk, exclusions) {
+        return;
     }
     let Some(c) = counts.as_ref() else {
         ui.horizontal(|ui| {
@@ -285,29 +334,31 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
 /// stale (the folder's photos changed meanwhile) is refused and made again, keeping the choices.
 /// A folder that is up to date has nothing to hand over: confirming it only closes the dialog.
 pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
+    if pending_exclusions(app, dlg) {
+        return Err(crate::i18n::tr("Save the subfolder exclusions and rescan before synchronizing.").to_owned());
+    }
     let Dialog::SynchronizeFolder { path, name, disk, counts: Some(counts), import_new, relink_moved, remove_missing, read_metadata, .. } = dlg
     else {
         return Err("the folder is still being scanned".into());
     };
-    // (before the busy checks: nothing is imported or written, so a running import or
-    // synchronize can't clash with it, and the dialog closes either way. Like every result the
-    // dialog shows, it is the scan's: a file added since is found by the next Synchronize)
-    if counts.up_to_date() {
-        if counts.mode == SyncMode::Fast {
-            return Ok(json!({"mode":"fast","namesUnchanged":true,"sidecars":counts.sidecars}));
-        }
-        return Ok(json!({"upToDate": true}));
-    }
-    if app.sync_run.is_some() {
+    // Closing a current, empty preview neither imports nor writes anything.
+    if !counts.up_to_date() && app.sync_run.is_some() {
         return Err(crate::i18n::tr("A folder is already being synchronized").to_string());
     }
     // (an import readies its files against the library as it was: both could add the same file)
-    if app.import.is_some() {
+    if !counts.up_to_date() && app.import.is_some() {
         return Err(crate::i18n::tr("Wait for the import to finish").to_string());
     }
     let choice = SyncChoice { import_new: *import_new, relink_moved: *relink_moved, remove_missing: *remove_missing, read_metadata: *read_metadata };
-    app.sync_owns_changes = false;
-    let started = match app.session.take_folder_changes(path).filter(|c| c.mode == counts.mode) {
+    let reviewed = app.session.folder_changes.as_ref().is_some_and(|c| c.scan_id == counts.scan_id && c.mode == counts.mode);
+    let changes = if reviewed { app.session.take_folder_changes(path) } else { None };
+    let started = match changes {
+        Some(_) if counts.up_to_date() => {
+            if counts.mode == SyncMode::Fast {
+                return Ok(json!({"mode":"fast","namesUnchanged":true,"sidecars":counts.sidecars}));
+            }
+            return Ok(json!({"upToDate": true}));
+        }
         Some(changes) => SyncJob::start(&mut app.session, changes, choice).map_err(|e| e.to_string()),
         None => Err(format!("{path} changed since it was scanned: scan again")),
     };

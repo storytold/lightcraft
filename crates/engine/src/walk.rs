@@ -308,18 +308,30 @@ pub fn files_in_noting(root: &Path, library: Option<&Path>, limits: Limits, keep
     walk(root, library, limits, keep, |_| true, Some((note, false)), None)
 }
 
-/// Like [`files_in_noting`], but some regular files are needed only in the
-/// listing. Never put them into the import queue or ask for their attributes.
-/// Directories and links must still pass the normal traversal checks.
-pub(crate) fn files_in_noting_except(
+/// As in [`files_in_noting`], but a folder declined by `enter` is never listed and some regular
+/// files are needed only in the listing.
+pub(crate) fn files_in_noting_entering_except(
     root: &Path,
     library: Option<&Path>,
     limits: Limits,
     keep: impl FnMut(&Path) -> bool,
     note: NoteFolder,
+    enter: impl FnMut(&Path) -> bool,
     list_only: &dyn Fn(&Path) -> bool,
 ) -> Walked {
-    walk(root, library, limits, keep, |_| true, Some((note, false)), Some(list_only))
+    walk(root, library, limits, keep, enter, Some((note, false)), Some(list_only))
+}
+
+/// As in [`files_in_noting`], but a folder declined by `enter` is never listed.
+pub(crate) fn files_in_noting_entering(
+    root: &Path,
+    library: Option<&Path>,
+    limits: Limits,
+    keep: impl FnMut(&Path) -> bool,
+    note: NoteFolder,
+    enter: impl FnMut(&Path) -> bool,
+) -> Walked {
+    walk(root, library, limits, keep, enter, Some((note, false)), None)
 }
 
 /// [`files_in_noting`], also reading each folder's modification time (before it is listed; a round

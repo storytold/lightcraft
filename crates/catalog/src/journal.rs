@@ -51,8 +51,7 @@
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
-//! source facts before v18, measured lens shading before v20, missing-metadata smart album
-//! filters before v21.)
+//! source facts before v18, measured lens shading before v20, and newer saved filters or folder exclusions.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -78,6 +77,8 @@
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
 //! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
 //! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
+//! | 22 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
+//! | 23 | excluded subfolders on a synchronization root | `FolderRecord.sync_exclusions` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -97,9 +98,10 @@
 //!   restored from an older backup can reach the same format and change as a set kept before):
 //!   other bytes make both names end `-2` (then `-3`, … up to 100 sets, then the upgrade is
 //!   refused), the same bytes are the copy already. Put back under
-//!   their own names, they are the library as the older build left it (what a later snapshot
+//!   their own names, they are the catalog as the older build left it. The copies do not include
+//!   preferences such as filter presets (see `docs/catalog-persistence.md`). What a later snapshot
 //!   keeps is the library as it was at open: a torn tail already cut, and what a session of this
-//!   build appended while it stayed in its old format, which an older build may refuse). They stay unless the
+//!   build appended while it stayed in its old format, which an older build may refuse. They stay unless the
 //!   library on disk is known to be in its old format still: an upgrade at open that did not
 //!   happen leaves none of the copies it wrote (one that was there before stays), and one that was written keeps its copy whatever fails after it.
 //!   Nothing removes them afterwards: they are the user's to delete. (Not where the store says
@@ -136,12 +138,15 @@ const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
 /// refuses the whole library on one.
 const ATTENUATION_FORMAT_VERSION: u32 = 20;
-/// The format that records and replays smart album filters on missing metadata (`Filter.missing`); an older reader
-/// silently drops the constraint.
+/// The first format that preserves missing metadata filters, including nested rules.
 const MISSING_FORMAT_VERSION: u32 = 21;
+/// The first format that preserves the JPEG-only filter.
+const JPEG_FILTER_FORMAT_VERSION: u32 = 22;
+/// The first format that preserves excluded subfolders on a synchronization root.
+const SYNC_EXCLUSIONS_FORMAT_VERSION: u32 = 23;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 23;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -855,9 +860,8 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Only ops older readers cannot replay (source facts before v18, lens shading
-            // before v20, missing-metadata filters before v21) must wait for an upgrade
-            // ([`Journal::needs_snapshot_for`]): refusing every append would
+            // again). Only changes older readers cannot replay must wait for an upgrade
+            // ([`Journal::needs_snapshot_for`]). Refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
@@ -1053,16 +1057,18 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
-    /// A preset can outlive a session in the same way as an album. Older
-    /// readers of the library would silently ignore a missing-field filter.
+    /// Presets and smart albums must wait for a snapshot if an older
+    /// reader would silently drop a condition on the saved filter.
     pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
-        self.behind.is_some_and(|version| version < MISSING_FORMAT_VERSION) && filter.tests_missing_metadata()
+        self.behind.is_some_and(|version| {
+            (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata()) || (version < JPEG_FILTER_FORMAT_VERSION && filter.jpeg_only)
+        })
     }
 
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
-    /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21. Always false when the library is in this build's
-    /// format. Other format changes need not block writes when an upgrade is deferred.
+    /// must upgrade it first. Check each change against its own minimum version. Always
+    /// false when the library is in this build's format. Other format changes need not block
+    /// writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1076,6 +1082,9 @@ impl Journal {
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
                 Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => return true,
                 Op::SetAlbumRules { rules, .. } if self.needs_snapshot_for_filter(rules) => return true,
+                Op::SetFolderRecord { record: Some(record), .. } if behind < SYNC_EXCLUSIONS_FORMAT_VERSION && !record.sync_exclusions.is_empty() => {
+                    return true;
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -1090,7 +1099,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading or missing-metadata filters"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions or excluded folders"
             )));
         }
         let t0 = web_time::Instant::now();
