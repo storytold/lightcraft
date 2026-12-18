@@ -10,9 +10,13 @@ compacted into a new snapshot. This page covers what happens to a library's file
 
 ## Going back to an older version
 
-Opening a library saved in an older catalog format with a newer LightCraft rewrites it in that version's format, and
-versions that don't know that format then refuse it (safely: they say so and change nothing). So that this is not a
-one-way step, the upgrade first keeps the files the library was, byte for byte, beside it:
+**Before upgrading**, close LightCraft and back up the library, including `prefs.json` if present.
+That file holds filter presets separately from the catalog. A reader before format 22 can silently drop a
+JPEG-only condition. A reader before format 21 can drop a missing-metadata condition. Saving preferences
+in that version can erase the condition even if you later restore the newer catalog.
+
+Opening an older library upgrades its catalog. Older versions then refuse to open it and leave it untouched.
+The automatic upgrade copies cover the catalog snapshot and log only.
 
 - `catalog.snap.v<format>-<seq>` and `catalog.log.v<format>-<seq>`, where `<format>` is the format they are in and
   `<seq>` the number of the last change the library held when it was upgraded (or, where the upgrade was left for a
@@ -48,10 +52,19 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   a library (and `library.info` lists it under `settingsWarnings`). Delete them once the older version is no longer
   wanted. The browser build keeps none (it always runs the newest version).
 
-**To go back**, with LightCraft closed: move `catalog.snap` and `catalog.log` away, then rename each kept file that exists
+**To go back**, close LightCraft. Move the current `catalog.snap`, `catalog.log` and `prefs.json`, where present,
+to a separate folder together. Restore `prefs.json` from the backup made before upgrading. If you have no
+such copy, leave it absent. The older version will start with default library preferences and no saved filter
+presets. Keep the newer preferences out of the older library.
+
+Rename each kept catalog file that exists
 to `catalog.snap` and `catalog.log` (a library that had no log, or only a log, kept only the one file: rename only that
 one, and leave the other name unused). Where the log was damaged, the kept log is `catalog.log.damaged-<seq>`: it takes
 the place of `catalog.log` like any kept log (the older version reads it up to the damage and handles it as it did
 before), beside the kept snapshot when there is one. The older version opens the library as it was when it was upgraded (where the upgrade came
 from a later snapshot: as it was when it was opened, so the changes made between that and the upgrade are not carried
 back either); changes made since, in the newer version, are in the files that were moved away.
+
+**To return to the newer version**, close LightCraft and set aside all three current files again in a different
+folder. Put back the newer snapshot, log and preferences together, leaving any missing file absent. Changes
+made in the older version stay in its separate copy.

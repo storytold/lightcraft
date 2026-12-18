@@ -12,6 +12,14 @@ fn new_smart_rules_instance() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Saved conditions explicitly cleared in the smart album editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
+pub struct ClearedAlbumFilters {
+    pub missing: bool,
+    pub jpeg: bool,
+    pub kind: bool,
+}
+
 impl Dialog {
     pub(crate) fn waits_for_path_copy(&self) -> bool {
         matches!(self, Dialog::EmptyRecentlyDeleted { copy_result: Some(_), .. })
@@ -24,7 +32,26 @@ impl Dialog {
 
     /// A new smart album rules dialog: a fresh one, whatever rules it holds.
     pub fn smart_rules(id: Option<u64>, name: String, rules: lightcraft_catalog::RuleSet, parent: Option<u64>) -> Dialog {
-        Dialog::SmartRules { id, name, rules, parent, allow_matching: false, remove_missing: false, instance: new_smart_rules_instance() }
+        Self::smart_rules_from(id, name, rules, parent, None)
+    }
+
+    pub(crate) fn smart_rules_from(
+        id: Option<u64>,
+        name: String,
+        rules: lightcraft_catalog::RuleSet,
+        parent: Option<u64>,
+        original: Option<lightcraft_catalog::Album>,
+    ) -> Dialog {
+        Dialog::SmartRules {
+            id,
+            name,
+            rules,
+            parent,
+            original: original.map(std::sync::Arc::new),
+            allow_matching: false,
+            cleared: ClearedAlbumFilters::default(),
+            instance: new_smart_rules_instance(),
+        }
     }
 }
 
@@ -247,12 +274,15 @@ pub enum Dialog {
         id: Option<u64>,
         name: String,
         rules: lightcraft_catalog::RuleSet,
+        /// A clear or rename applies only to the definition the editor opened.
+        #[serde(skip)]
+        original: Option<std::sync::Arc<lightcraft_catalog::Album>>,
         /// For an explicit no-match album, allow its original saved criteria to match again.
         #[serde(skip)]
         allow_matching: bool,
-        /// A missing-field filter is separate from the rule group. Keep it until explicitly cleared.
+        /// These conditions are independent of the editable rule group.
         #[serde(skip)]
-        remove_missing: bool,
+        cleared: ClearedAlbumFilters,
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,
