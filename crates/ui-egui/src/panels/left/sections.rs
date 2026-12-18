@@ -68,6 +68,23 @@ pub(super) fn visible_right_of(ctx: &egui::Context) -> f32 {
     ctx.data(|d| d.get_temp(egui::Id::unique("left-visible-right"))).unwrap_or(f32::MAX)
 }
 
+/// Draw sidebar rows outside the sidebar (the Map view's albums) with their own list's visible
+/// right edge `right`, then put the sidebar's back for its own rows.
+pub(crate) fn with_visible_right<R>(ui: &mut egui::Ui, right: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let key = egui::Id::unique("left-visible-right");
+    let sidebar = ui.data(|d| d.get_temp::<f32>(key));
+    ui.data_mut(|d| d.insert_temp(key, right));
+    let out = add(ui);
+    ui.data_mut(|d| {
+        if let Some(edge) = sidebar {
+            d.insert_temp(key, edge);
+        } else {
+            d.remove::<f32>(key);
+        }
+    });
+    out
+}
+
 /// The header of the open section whose own header has scrolled out of sight stays at the top of
 /// the sidebar (widget `sidebarSectionPinned:<id>`), so it is always clear which section the rows
 /// belong to, and the section can be folded, moved or hidden from anywhere in a long list. The

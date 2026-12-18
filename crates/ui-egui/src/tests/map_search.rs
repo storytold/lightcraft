@@ -96,6 +96,31 @@ fn typed_coordinates_centre_the_map_on_return_and_esc_clears_the_pin() {
     assert!(s["search"]["pin"].is_null() && s["search"]["query"] == "", "{}", s["search"]);
 }
 
+/// Given results listed while the field no longer edits (as after Tab took the focus to them),
+/// When the map is clicked, Then the list closes.
+#[test]
+fn a_click_on_the_map_closes_results_the_field_no_longer_edits() {
+    let mut h = demo();
+    type_in(&mut h, "35.6586, 139.7454");
+    let listed = h.app.ui.map.search_hits.clone();
+    key(&mut h, "Tab");
+    // the field's edit is over; the results are listed again without it
+    h.app.ui.map.search_hits = listed;
+    frames(&mut h, 2);
+    let hits = |h: &mut Headless| state(h)["search"]["hits"].as_array().map_or(0, Vec::len);
+    assert_eq!(hits(&mut h), 1, "listed");
+    let c = state(&mut h)["canvas"].clone();
+    let at = egui::pos2((c["x"].as_f64().unwrap() + 60.0) as f32, (c["y"].as_f64().unwrap() + c["height"].as_f64().unwrap() - 60.0) as f32);
+    h.app.synthetic.push(egui::Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.app.synthetic.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    frames(&mut h, 2);
+    assert_eq!(hits(&mut h), 0, "a click on the map closes the results");
+}
+
 #[test]
 fn a_hit_clicked_in_the_list_is_gone_to_and_map_find_does_the_same() {
     let mut h = demo();
