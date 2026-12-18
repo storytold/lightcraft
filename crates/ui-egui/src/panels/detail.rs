@@ -332,6 +332,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let shown;
     // the Before label's pill, painted once the window renders are down (they would cover it)
     let mut before_badge: Option<(Rect, std::sync::Arc<egui::Galley>)> = None;
+    let mut none_up = false;
     // below what else lives in the canvas' top-left corner: the filter pill, the info overlay
     let pill_inset = if !fullscreen && filter_pill_shown(app) { FILTER_PILL_INSET + FILTER_PILL_HEIGHT } else { 0.0 };
     let badge_top_inset = pill_inset.max(info_overlay_extent(app, &p, &photo));
@@ -359,9 +360,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else {
         shown = draw(Slot::Main, img_rect, canvas);
         if shown == "none" {
-            none_message(app, &p, &t, canvas, id);
+            none_up = none_message(app, &p, &t, canvas, id, now);
         }
     }
+    // (forgets the wait unless the canvas is still empty and waiting)
+    empty_rendering_overdue(ui.ctx(), id, none_up, now);
     // a wipe shows the Before whole-frame render on its side of the line…
     // (a turned or panned photo is cut where it is seen, not where it would sit unturned; and only
     // as far as it is drawn turned: renders that already hold the crop are drawn straight)
@@ -718,17 +721,38 @@ fn window_views(mode: ViewMode, v: &Views) -> Vec<WindowView> {
 }
 
 /// What the canvas says when nothing could be drawn: why the photo failed, or that it is rendering.
-fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect, id: PhotoId) {
-    match app.renderer.failure_of(Slot::Main, id) {
+/// With View Options' Show message when loading or rendering photos off, "Rendering…" waits until
+/// the canvas has been empty for [`SLOW_RENDERING_AFTER_SECS`], so a slow render isn't a blank canvas.
+/// It returns whether the canvas is waiting for a render (no failure to show).
+fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect, id: PhotoId, now: f64) -> bool {
+    let failure = app.renderer.failure_of(Slot::Main, id);
+    let overdue = empty_rendering_overdue(p.ctx(), id, failure.is_none(), now);
+    match failure {
         Some(e) => {
             p.text(canvas.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, crate::i18n::tr("This photo can't be opened"), t.semibold(14.0), t.text);
             p.text(canvas.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);
         }
-        None if app.ui.settings.loupe_messages => {
+        None if app.ui.settings.loupe_messages || overdue => {
             p.text(canvas.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), t.font(13.0), t.text_dim);
         }
         None => {}
     }
+    failure.is_none()
+}
+
+/// Whether the empty canvas has waited [`SLOW_RENDERING_AFTER_SECS`] for a render (`coming`; false
+/// forgets the wait, so the next empty canvas starts its own).
+fn empty_rendering_overdue(ctx: &egui::Context, id: PhotoId, coming: bool, now: f64) -> bool {
+    ctx.data_mut(|d| {
+        rendering_overdue_for(
+            d.get_temp_mut_or(egui::Id::unique("loupe-empty-rendering"), (id, None)),
+            id,
+            [None; 4],
+            coming,
+            now,
+            SLOW_RENDERING_AFTER_SECS,
+        )
+    })
 }
 
 /// The render failed while a stand-in is up: what is on screen is all there will be (also while a
@@ -1938,6 +1962,13 @@ mod tests {
         assert!(!rendering_overdue(&mut wait, key(1), true, 50.0, SLOW));
         assert!(!rendering_overdue(&mut wait, key(1), true, 50.0 + SLOW * 0.8, SLOW), "a render that is only a little slow stays quiet");
         assert!(rendering_overdue(&mut wait, key(1), true, 50.0 + SLOW * 1.2, SLOW), "one that stays slow says so");
+        // the pill came up after the short wait, then the message was turned off: a render not yet past
+        // the long wait loses it, one that is keeps it
+        let mut wait = None;
+        assert!(!rendering_overdue(&mut wait, key(1), true, 60.0, WAIT));
+        assert!(rendering_overdue(&mut wait, key(1), true, 60.0 + WAIT * 1.2, WAIT));
+        assert!(!rendering_overdue(&mut wait, key(1), true, 60.0 + WAIT * 1.4, SLOW), "a longer wait takes it down");
+        assert!(rendering_overdue(&mut wait, key(1), true, 60.0 + SLOW * 1.2, SLOW), "a render past the long wait keeps it");
     }
 
     /// The wait belongs to the photo on screen: a slow render's pill doesn't stay up for the next

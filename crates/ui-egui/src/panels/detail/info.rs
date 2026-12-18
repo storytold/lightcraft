@@ -321,8 +321,11 @@ pub(crate) fn rendering_overdue(wait: &mut RenderingWait, keys: [Option<u64>; 4]
     if !*up && *seen != keys {
         (*seen, *since) = (keys, now);
     }
-    *up |= now - *since > after;
-    *up
+    let due = now - *since > after;
+    *up |= due;
+    // `since` stays put once the pill is up, so a longer `after` later (the setting turned off) takes
+    // it down again unless the render is already past that wait
+    *up && due
 }
 
 /// [`rendering_overdue`] for a pane that shows one photo at a time: the wait belongs to the photo

@@ -5679,6 +5679,25 @@ fn an_empty_loupe_says_rendering_only_with_the_message_on() {
     }
 }
 
+/// With the message off, a render that stays slow over an empty canvas says so anyway, but not at once.
+#[test]
+fn a_slow_render_over_an_empty_loupe_says_so_even_with_the_message_off() {
+    use std::{cell::Cell, rc::Rc};
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    h.app.ui.settings.loupe_messages = false;
+    h.app.renderer.set_offload(Box::new(super::RenderGate::new(Rc::new(Cell::new(false)))));
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    let start = h.time();
+    let late = (0..600).any(|_| {
+        h.app.renderer.textures.clear();
+        h.step();
+        h.app.loupe_shown.map(|l| l.1) == Some("none") && h.painted_text().iter().any(|text| text == "Rendering…")
+    });
+    assert!(late, "a long wait over an empty canvas says so");
+    assert!(h.time() - start > 1.0, "but not at once");
+}
+
 /// A render that fails while the loupe shows a stand-in (the embedded JPEG, a thumbnail) left
 /// the stand-in up as if it were the photo: the loupe says the photo can't be opened, with the
 /// error on hover, and keeps saying so while a library change retries it.

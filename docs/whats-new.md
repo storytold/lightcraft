@@ -183,8 +183,9 @@
 ### A slow render says so even with the loading message off
 - With View Options' Show message when loading or rendering photos turned off, the loupe now still says "Rendering…"
   once a render has been on its way for 3 seconds, so the old picture on screen doesn't look like a frozen app. A render
-  that finishes sooner stays quiet, as the setting asks. With the message on, nothing changes: it still appears after half
-  a second.
+  that finishes sooner stays quiet, as the setting asks. The same goes for a photo with nothing on screen yet: its
+  centred "Rendering…" appears after 3 seconds. With the message on, nothing changes: it still appears after half a
+  second (at once over an empty canvas).
 
 ## 2026-12-01
 
