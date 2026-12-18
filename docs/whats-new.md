@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A person's page starts with three rows of their faces
+- A person's page shows three rows of their confirmed faces, chosen to look as different from each other as possible,
+  with the faces you just confirmed first. **Show all** opens the rest, so More is no longer far down the page for
+  someone with thousands of faces.
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no

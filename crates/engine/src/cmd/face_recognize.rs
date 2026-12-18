@@ -243,14 +243,16 @@ fn rect_json(r: &lightcraft_geom::Rect) -> Value {
 /// Most confirmed faces `faces.person` lists.
 const MAX_CONFIRMED: usize = 5000;
 
-/// `faces.person {name, more?}`: the faces named `name` (case-insensitively) across the library, and, when recognition is
-/// running, the unnamed faces that look most like them, to be confirmed one by one.
+/// `faces.person {name, more?, varied?}`: the faces named `name` (case-insensitively) across the library, and, when
+/// recognition is running, the unnamed faces that look most like them, to be confirmed one by one. With `varied`, that
+/// many confirmed faces that look as different from each other as possible come first.
 fn person(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.person";
     let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?;
     let key = name.to_lowercase();
     let limit = p.get("more").and_then(Value::as_u64).map_or(120, |n| usize::try_from(n).unwrap_or(120)).min(1000);
     let budget = p.get("budgetMs").and_then(Value::as_u64).map(|ms| std::time::Duration::from_millis(ms.clamp(1, 20)));
+    let varied = p.get("varied").and_then(Value::as_u64).map_or(0, |n| usize::try_from(n).unwrap_or(MAX_CONFIRMED)).min(MAX_CONFIRMED);
     // The UI already holds the confirmed list. Polling the matcher must not rebuild thousands
     // of JSON objects and parse them again on every animation frame.
     if p["moreOnly"] == true {
@@ -270,10 +272,14 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
             }
             total += 1;
             if confirmed.len() < MAX_CONFIRMED {
-                confirmed.push(json!({"photo": ph.id.0, "index": index, "rect": rect_json(&r.rect), "view": rect_json(&s.face_view(ph.id, r.rect))}));
+                confirmed.push((ph.id, index, r.rect));
             }
         }
     }
+    let confirmed: Vec<Value> = imp::varied_first(s, confirmed, varied)
+        .into_iter()
+        .map(|(photo, index, rect)| json!({"photo": photo.0, "index": index, "rect": rect_json(&rect), "view": rect_json(&s.face_view(photo, rect))}))
+        .collect();
     let similar = if total > 0 {
         imp::similar(s, &key, limit, budget)
     } else {
@@ -741,6 +747,26 @@ mod imp {
         }))
     }
 
+    /// `faces` (a person's confirmed faces, in the order the catalog lists them) with up to `count` faces that look as different
+    /// from each other as possible first (the most typical one first, see [`crate::faces_varied`]), then all the others in the order
+    /// they came. With a `count` of 0, or no embeddings, the faces are as they were.
+    pub fn varied_first(s: &Session, faces: Vec<(PhotoId, usize, Rect)>, count: usize) -> Vec<(PhotoId, usize, Rect)> {
+        if count == 0 {
+            return faces;
+        }
+        let embeddings: Vec<Option<&[f32]>> = faces.iter().map(|(photo, _, rect)| s.faces.index.get(photo.0, rect).map(|e| &e[..])).collect();
+        let picks = crate::faces_varied::pick(&embeddings, s.faces.index.dim, count);
+        let mut taken = vec![false; faces.len()];
+        for i in &picks {
+            if let Some(t) = taken.get_mut(*i) {
+                *t = true;
+            }
+        }
+        let mut out: Vec<(PhotoId, usize, Rect)> = picks.iter().filter_map(|i| faces.get(*i).copied()).collect();
+        out.extend(faces.iter().zip(&taken).filter(|(_, t)| !**t).map(|(f, _)| *f));
+        out
+    }
+
     /// The unnamed faces that look most like the person whose lower-cased name is `key`, best first, at most `limit`: each
     /// is scored like a suggestion (the mean of its two closest faces of theirs) and kept above four fifths of the
     /// model's suggestion bar, since a person looks at these before anything is named. Only faces already embedded can be
@@ -1180,6 +1206,43 @@ mod imp {
             assert!(similar(&mut s, "nobody", 10, None).items.is_empty());
             let _ = std::fs::remove_dir_all(&d);
         }
+
+        /// Ann's confirmed faces as `faces.person` lists them, as (photo, region) pairs.
+        fn confirmed(s: &mut Session, p: Value) -> Vec<(u64, u64)> {
+            let r = s.execute("faces.person", &p).unwrap();
+            r["confirmed"].as_array().unwrap().iter().map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap())).collect()
+        }
+
+        #[test]
+        fn a_persons_confirmed_faces_start_with_the_varied_picks_then_the_rest_as_before() {
+            let (mut s, d) = loaded("varied");
+            let (a, _) = two_photos(&s);
+            // eight faces of Ann in one photo, in three looks: regions 0 to 3 alike, 4 and 5 alike, 6 on its own, 7 not embedded
+            let xs = [0.0, 0.05, 0.1, 0.15, 0.3, 0.35, 0.5, 0.7];
+            set_regions(&mut s, a, xs.iter().map(|x| region(*x, Some("Ann"))).collect());
+            let looks = [0, 0, 0, 0, 1, 1, 2];
+            for (i, look) in looks.iter().enumerate() {
+                s.faces.index.insert(a.0, &region(xs[i], None).rect, unit(&[(*look, 1.0), (7, 0.01 * i as f32)]));
+            }
+            let today: Vec<(u64, u64)> = (0..8).map(|i| (a.0, i)).collect();
+            assert_eq!(confirmed(&mut s, json!({"name": "Ann"})), today, "without `varied` the list is as it was");
+            let all = confirmed(&mut s, json!({"name": "Ann", "varied": 3}));
+            let look_of = |(_, i): (u64, u64)| looks[i as usize];
+            let mut firsts: Vec<usize> = all[..3].iter().map(|f| look_of(*f)).collect();
+            assert_eq!(look_of(all[0]), 0, "the most typical face first: {all:?}");
+            firsts.sort_unstable();
+            assert_eq!(firsts, [0, 1, 2], "then the least alike: one of each look: {all:?}");
+            assert_eq!(all.len(), 8, "every face is listed once");
+            assert!(all[3..].windows(2).all(|w| w[0].1 < w[1].1), "the rest in today's order: {all:?}");
+            let mut sorted = all.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, today);
+            // more picks than faces with an embedding: the face without one comes last
+            let many = confirmed(&mut s, json!({"name": "Ann", "varied": 500}));
+            assert_eq!(many.last(), Some(&(a.0, 7)), "a face without an embedding after the embedded ones: {many:?}");
+            assert_eq!(many.len(), 8);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
@@ -1204,6 +1267,14 @@ mod imp {
 
     pub fn pump(_: &mut Session, _: &Value) -> Result<Value> {
         Ok(serde_json::json!({"active": false}))
+    }
+
+    pub fn varied_first(
+        _: &Session,
+        faces: Vec<(lightcraft_catalog::PhotoId, usize, lightcraft_geom::Rect)>,
+        _: usize,
+    ) -> Vec<(lightcraft_catalog::PhotoId, usize, lightcraft_geom::Rect)> {
+        faces
     }
 
     pub fn similar(_: &mut Session, _: &str, _: usize, _: Option<std::time::Duration>) -> super::Similar {
@@ -1276,7 +1347,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
+            "{name, more?: 120, varied?: 0, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. With `varied`, that many of the confirmed faces that look least alike come first (the most typical one, then each time the one least like those before it), and the others follow in catalog order. Confirm with `faces.setName` or `faces.nameFaces`",
             super::always,
             person
         ),

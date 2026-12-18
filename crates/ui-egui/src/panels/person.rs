@@ -42,6 +42,82 @@ pub struct PersonPage {
     pub matching: (usize, usize),
 }
 
+/// How many rows of tiles the confirmed faces take until "Show all" is pressed.
+const ROWS: usize = 3;
+/// The widest window the varied faces are asked for (points), and the smallest tile: a wider window shows fewer tiles in
+/// three rows than were asked for, never more.
+const WIDEST: f32 = 4096.0;
+const SMALLEST_EDGE: f32 = 56.0;
+/// The row under the confirmed tiles, with the button that shows the rest.
+const FOOT_H: f32 = 34.0;
+
+/// How many varied faces the page asks `faces.person` to put first: what three rows of the widest window hold, so that a
+/// change of the window's width never needs the engine again.
+fn varied_wanted() -> usize {
+    ROWS * super::people::columns(WIDEST, SMALLEST_EDGE)
+}
+
+/// How the confirmed faces are laid out during one visit to a person's page: whether all are shown, how many tiles a row
+/// has, and the faces confirmed during the visit, which come first. A page that was not drawn in the previous egui pass
+/// starts a new visit, with three rows again.
+#[derive(Clone, Debug, Default)]
+pub struct ConfirmedRows {
+    person: String,
+    pass: u64,
+    /// "Show all" was pressed.
+    pub expanded: bool,
+    /// Tiles in a row as of the last frame drawn (0: none yet).
+    cols: usize,
+    /// The confirmed faces the page has had since it was opened (`None` until the first list comes).
+    known: Option<std::collections::HashSet<(u64, usize)>>,
+    /// Faces confirmed since, the latest first.
+    fresh: Vec<(u64, usize)>,
+}
+
+impl ConfirmedRows {
+    /// The page of `person` is drawn in egui pass `pass`.
+    pub fn visit(&mut self, person: &str, pass: u64) {
+        if pass > self.pass.saturating_add(1) || self.person.trim().to_lowercase() != person.trim().to_lowercase() {
+            *self = Self::default();
+        }
+        self.person = person.to_string();
+        self.pass = pass;
+    }
+
+    /// The engine's list of confirmed faces now: those not there before were confirmed during this visit.
+    pub fn see(&mut self, faces: &[Face]) {
+        let present: std::collections::HashSet<(u64, usize)> = faces.iter().map(|f| (f.photo, f.index)).collect();
+        if let Some(known) = self.known.as_mut() {
+            let new: Vec<(u64, usize)> = faces.iter().map(|f| (f.photo, f.index)).filter(|k| !known.contains(k)).collect();
+            self.fresh.splice(0..0, new);
+            *known = present.clone();
+        } else {
+            self.known = Some(present.clone());
+        }
+        self.fresh.retain(|k| present.contains(k));
+    }
+
+    /// `faces` with the ones confirmed during this visit first, the latest first, then the others as they were.
+    pub fn order<'a>(&self, faces: &'a [Face]) -> Vec<&'a Face> {
+        if self.fresh.is_empty() {
+            return faces.iter().collect();
+        }
+        let mut out: Vec<&Face> = self.fresh.iter().filter_map(|k| faces.iter().find(|f| (f.photo, f.index) == *k)).collect();
+        out.extend(faces.iter().filter(|f| !self.fresh.contains(&(f.photo, f.index))));
+        out
+    }
+
+    /// Whether `total` faces need the button: more than the rows hold.
+    pub fn needs_button(&self, total: usize) -> bool {
+        self.cols > 0 && total > self.cols.saturating_mul(ROWS)
+    }
+
+    /// How many of `total` faces are on screen: all when "Show all" was pressed, else what three rows hold.
+    pub fn visible(&self, total: usize) -> usize {
+        if self.expanded || !self.needs_button(total) { total } else { self.cols.saturating_mul(ROWS) }
+    }
+}
+
 fn face_of(v: &Value) -> Option<Face> {
     let rect = |r: &Value| Some(lightcraft_geom::Rect { x0: r["x0"].as_f64()?, y0: r["y0"].as_f64()?, x1: r["x1"].as_f64()?, y1: r["y1"].as_f64()? });
     Some(Face {
@@ -85,7 +161,10 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     }
     let previous = app.caches.person_page.as_ref().filter(|(n, r, i, _, page)| n == name && *r == rev && (page.updating || *i == indexed));
     let retained = previous.map(|(_, _, i, _, page)| (*i, page.clone()));
-    let v = app.session.execute("faces.person", &json!({"name": name, "budgetMs": 4, "moreOnly": retained.is_some()})).unwrap_or(Value::Null);
+    let v = app
+        .session
+        .execute("faces.person", &json!({"name": name, "budgetMs": 4, "moreOnly": retained.is_some(), "varied": varied_wanted()}))
+        .unwrap_or(Value::Null);
     let mut page = parse(&v);
     let confirmed_indexed = if let Some((i, previous)) = retained {
         page.name = previous.name.clone();
@@ -170,6 +249,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     if page.updating {
         ui.ctx().request_repaint();
     }
+    let pass = ui.ctx().cumulative_pass_nr();
+    app.ui.person_rows.visit(name, pass);
+    app.ui.person_rows.see(&page.confirmed);
     let shown_name = if page.name.is_empty() { name.to_string() } else { page.name.clone() };
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -249,13 +331,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let ppp = ui.ctx().pixels_per_point();
     let edge = super::people::tile_edge(app.ui.thumb_size);
     let mut hit: Option<(Hit, Face)> = None;
+    // the faces confirmed during this visit first, then the varied ones the engine put first, then the rest
+    let confirmed = app.ui.person_rows.order(&page.confirmed);
     egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = super::people::columns(width, edge);
         let row_h = edge + super::people::TILE_GAP;
-        let confirmed_rows = page.confirmed.len().div_ceil(cols);
+        // three rows of the confirmed faces, or all of them once "Show all" was pressed
+        if super::detail::host::live(ui) {
+            app.ui.person_rows.cols = cols;
+        }
+        let on_screen = app.ui.person_rows.visible(confirmed.len());
+        let foot = if app.ui.person_rows.needs_button(confirmed.len()) { FOOT_H } else { 0.0 };
+        let confirmed_rows = on_screen.div_ceil(cols);
         let more_rows = more.len().div_ceil(cols);
-        let more_top = PAD + confirmed_rows as f32 * row_h + 12.0;
+        let more_top = PAD + confirmed_rows as f32 * row_h + foot + 12.0;
         let total_h = more_top + SECTION_H + more_rows as f32 * row_h + PAD;
         let (area, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
         let visible = |top: f32, rows: usize| {
@@ -266,13 +356,26 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         let mut shown = 0;
         for row in visible(PAD, confirmed_rows) {
             for col in 0..cols {
-                let Some(f) = page.confirmed.get(row * cols + col) else { break };
+                let Some(f) = confirmed.get(row * cols + col).copied().filter(|_| row * cols + col < on_screen) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (edge + super::people::TILE_GAP), PAD + row as f32 * row_h);
                 if let Hit::Open =
                     tile(app, ui, &TileSpec { r: Rect::from_min_size(min, vec2(edge, edge)), f, ppp, more: false, name: &shown_name, above_count: 0 })
                 {
                     hit = Some((Hit::Open, f.clone()));
+                }
+            }
+        }
+        if foot > 0.0 {
+            let expanded = app.ui.person_rows.expanded;
+            let label =
+                if expanded { crate::i18n::tr("Show fewer").to_string() } else { crate::i18n::tr_format!("Show all {n}", n = confirmed.len()) };
+            let r = Rect::from_min_size(area.min + vec2(PAD, PAD + confirmed_rows as f32 * row_h + 4.0), vec2(130.0, 24.0));
+            let b = Button::new(label).id_salt("person:showAll").show_at(ui, r);
+            if super::detail::host::live(ui) {
+                register_response("person:showAll", r, &b.response);
+                if b.clicked() {
+                    app.ui.person_rows.expanded = !expanded;
                 }
             }
         }

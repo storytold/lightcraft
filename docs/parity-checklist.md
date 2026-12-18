@@ -820,6 +820,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-18 | minor | LRC-LIB-PEOPLE: a person's page shows three rows of their confirmed faces (those confirmed during the visit first, then the ones that look least alike, `faces.person` `varied`) and the rest behind Show all; status unchanged |
 | 2026-12-16 | minor | LR-VIEW-PHOTOGRID: with Automatic grouping at day size, neighbouring days of one or two photos in the same month fold into one header (`library.groups` keys can be a month or an interval like `2026-09-01/2026-09-18`) (#5670); status unchanged (✅) |
 | 2026-12-14 | patch | LR-IMP-FORMATS, LRC-LIB-MISSING: Reload and Relink (`photo.relink`) update the catalog's file kind, format, lens data and As Shot white balance from a verified probe, with an exact Undo (catalog format 18); statuses unchanged |
 | 2026-12-01 | patch | LRC-MAP-LOCATIONS: the saved locations tree works by keys (Up / Down between rows, Right / Left to open, close and move in and out of folders, Return, F2 to rename); status unchanged (✅) |

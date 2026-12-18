@@ -487,6 +487,9 @@ pub struct UiState {
     /// The person whose page the People view shows (their faces and the faces that look like them); `None`: everyone.
     #[serde(skip)]
     pub person_page: Option<String>,
+    /// How the confirmed faces of the open person's page are laid out this visit (all shown or not, which are new).
+    #[serde(skip)]
+    pub person_rows: crate::panels::person::ConfirmedRows,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
     /// Escape goes back there (not to the grid), also after stepping to other photos, until the loupe is left.
     #[serde(skip)]
@@ -989,6 +992,7 @@ impl Default for UiState {
             sidebar_order_version: crate::sidebar::ORDER_VERSION,
             name_edit: None,
             person_page: None,
+            person_rows: Default::default(),
             person_from: None,
             last_person: None,
             cull_burst: None,

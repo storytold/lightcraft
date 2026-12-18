@@ -336,6 +336,22 @@ without this explicit action.
 already embedded, so it fills in as the scan goes; it shows faces scoring above four fifths of the model's suggestion bar,
 since you look at each one before anything is named.
 
+The page shows at most **three rows** of the person's confirmed faces, so that someone with thousands of them does not
+push More far down. A button under the rows, **Show all N**, opens the rest in place and then reads **Show fewer**; when
+every face fits in three rows there is no button, and opening the page again starts with three rows.
+
+- *Order.* The faces you confirmed during this visit come first, the latest first; they take places inside the three
+  rows and never add one. Then a varied set: the most typical face (the closest to the average of the person's embedded
+  faces), and each next face the one least like those already picked, so the rows show the person's different looks
+  rather than many near-identical frames. Faces without an embedding follow. With all shown, the same faces stay at the
+  top and the rest follow in catalog order.
+- *Where it is worked out.* In the engine, by `faces.person` with `varied: N` (`crates/engine/src/faces_varied.rs`). The
+  page asks for as many as three rows of a 4,096-point window with the smallest tiles hold, so a change of the window's
+  width never asks again: a narrower window shows the first of the same picks. It runs when the page asks for the
+  person's confirmed faces, which is when the catalog changes, never per frame. A face whose embedding is missing, has
+  the wrong length or holds a number that is not finite is never picked. `confirmed` stays capped at 5,000 faces; the
+  picks are made among them.
+
 How well it works: on 755 named faces of marble busts from one museum folder (each face hidden in turn and matched against
 shots taken more than five seconds apart), SFace named the right person first 95.5% of the time and AuraFace 94.7%; at
 the starting thresholds LightCraft suggests (SFace 0.55, AuraFace 0.40) about 97% of the suggestions were right. Busts are
@@ -381,7 +397,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, varied?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them; `varied: N` puts the N confirmed faces that look least alike first. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 
