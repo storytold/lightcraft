@@ -38,7 +38,7 @@ fn smart_preview_status(app: &mut LightcraftApp, params: &Value, reply: Sender<V
     let started = crate::tasks::spawn(
         app,
         LABEL,
-        Some("smartPreviews"),
+        Some("smartPreviewStatus"),
         move || lightcraft_engine::guard::catch(LABEL, job),
         move |app, _, result| {
             let response = if app.session.library_generation() != library {

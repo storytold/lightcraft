@@ -307,7 +307,12 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, cancel: Option<&AtomicBool>, forc
             return None;
         }
         if let Some(src) = &decoded
-            && !matches!(j.source, crate::media::SourceRef::Loaded(_))
+            && match &j.source {
+                crate::media::SourceRef::Loaded(_) => false,
+                crate::media::SourceRef::Fit { from, .. } => from.from_proxy == src.from_proxy,
+                crate::media::SourceRef::Smart { .. } => src.from_proxy,
+                _ => !src.from_proxy,
+            }
         {
             j.source = crate::media::SourceRef::Loaded(Box::new(src.clone()));
         }
@@ -860,6 +865,17 @@ pub(crate) struct DiscardRetention {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DiscardRetention {
+    /// Never wait for a removable drive on the command or UI thread.
+    pub(crate) fn for_edit(lock: &std::sync::Mutex<Self>) -> crate::Result<std::sync::MutexGuard<'_, Self>> {
+        match lock.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => Ok(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                Err(crate::EngineError::Other("Discard Smart Previews is removing a file. Try again when it finishes.".into()))
+            }
+        }
+    }
+
     fn new(
         dir: &std::path::Path,
         selected: std::collections::HashSet<lightcraft_catalog::PhotoId>,
@@ -1075,14 +1091,18 @@ fn smart_jobs(
             continue;
         }
         // A discard can finish between the opening scan and this writer taking SMART_WRITE.
-        if refresh_only && !candidates.iter().any(|candidate| candidate.exists()) {
+        if refresh_only && !candidates.iter().any(|candidate| candidate.exists() && !path.belongs_to_other_interpretation(candidate)) {
             continue;
         }
         // Read either the new shard or a pre-upgrade flat file, without making new work
         // depend on having the original online.
         if let Some(retention) = discard {
             let mut errors = Vec::new();
-            for path in &candidates {
+            for candidate in &candidates {
+                if path.belongs_to_other_interpretation(candidate) {
+                    continue;
+                }
+                let path = candidate;
                 let guard = retention.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
                     break;
@@ -1092,7 +1112,11 @@ fn smart_jobs(
                 }
                 // Keep the retention guard through the unlink, including on cancellation.
                 match std::fs::remove_file(path) {
-                    Ok(()) => n.removed += 1,
+                    Ok(()) => {
+                        n.removed += 1;
+                        drop(guard);
+                        availability.invalidate(std::slice::from_ref(path));
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
                 }
@@ -1105,6 +1129,9 @@ fn smart_jobs(
             let valid = reusable.is_some();
             let existing = reusable.unwrap_or_else(|| path.resolve());
             let expected_raw = path.expected_raw();
+            if valid {
+                availability.confirm(&existing, expected_raw);
+            }
             let path = path.write_path();
             // a complete, current proxy is kept; a missing or damaged one (cut short by a crash or a
             // full drive) is (re)built, and so is one written by an older encoding, camera-look
@@ -1174,6 +1201,7 @@ fn smart_jobs(
                     });
                 match r {
                     Ok(()) => {
+                        availability.invalidate(std::slice::from_ref(&path.to_owned()));
                         n.built += 1;
                         if stale {
                             n.refreshed += 1;
@@ -1194,7 +1222,6 @@ fn smart_jobs(
                 }
             }
         }
-        availability.invalidate(&candidates);
         if let Some((st, task)) = state {
             let done = st.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             task.progress(done as u64, st.total as u64);

@@ -50,6 +50,16 @@ impl Availability {
         }
     }
 
+    /// A build just validated this file. Keep an existing positive answer live.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn confirm(&self, path: &Path, expected: Option<bool>) {
+        let cache = self.cache_for(expected);
+        let path = path.to_string_lossy();
+        if cache.is_gone(&path) {
+            cache.invalidate(&path);
+        }
+    }
+
     pub fn exists(&self, dir: &Path, photo: &Photo) -> bool {
         let preview = super::PreviewPath::new(dir, photo);
         let cache = self.cache_for(preview.expected_raw());
