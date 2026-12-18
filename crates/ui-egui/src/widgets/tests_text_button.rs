@@ -456,7 +456,7 @@ fn translated_actions_match_the_width_helper_but_user_label_set_names_stay_liter
         assert!((action.rect.width() - text_button_size(ui, "Reset")).abs() < 0.01);
         let user = text_button(ui, "labelSet-Reset", "Reset", true);
         let t = Tokens::get(ui.ctx());
-        let raw = ui.painter().layout_no_wrap("Reset".to_owned(), t.semibold(11.5), t.text);
+        let raw = ui.painter().layout_no_wrap("Reset".to_owned(), crate::widgets::text_button_font(ui), t.text);
         assert!((user.rect.width() - crate::widgets::text_button_width(raw.size().x)).abs() < 0.01);
     });
     assert!(frames.nodes.contains_key(&translated));
