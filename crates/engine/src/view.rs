@@ -223,6 +223,11 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     if let Some(c) = f.virtual_copy {
         add(if c { "Virtual copies".into() } else { "Originals".into() }, json!({"virtualCopy": Null}));
     }
+    if let Some(field) = &f.missing
+        && let Some(label) = lightcraft_catalog::rules::choice_label("missing", field)
+    {
+        add(format!("Missing {label}"), json!({"missing": Null}));
+    }
     for (name, key, val) in
         [("Camera", "camera", &f.camera), ("Lens", "lens", &f.lens), ("Keyword", "keyword", &f.keyword), ("Person", "person", &f.person)]
     {
