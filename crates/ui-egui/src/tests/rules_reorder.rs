@@ -164,6 +164,61 @@ fn editing_a_jpeg_view_of_a_raw_album_does_not_widen_the_empty_intersection() {
 }
 
 #[test]
+fn clearing_a_smart_album_condition_cannot_erase_another_clients_replacement() {
+    use lightcraft_catalog::AlbumId;
+    for (field, initial, replacement) in [
+        ("field:smartMissing", json!({"missing":"caption"}), json!({"missing":"gps"})),
+        ("field:smartKind", json!({"kind":"raw"}), json!({"kind":"video"})),
+    ] {
+        let mut s = jpeg_and_raw();
+        s.execute("photo.setMeta", &json!({"ids":[1],"caption":"Sunset"})).unwrap();
+        let id = s.execute("album.createSmart", &json!({"name":"Proofs","rules":initial})).unwrap()["id"].as_u64().unwrap();
+        let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        h.app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
+        set_rules(&mut h, vec![rule(5)]);
+        assert_eq!(preview_count(&h), 1);
+        let toggle = widget(&h, field).center();
+        pointer(&mut h, toggle, Some(true));
+        h.step();
+        release(&mut h, toggle);
+        assert_eq!(preview_count(&h), 2);
+
+        h.app.session.execute("album.setRules", &json!({"id":id, "rules":replacement})).unwrap();
+        let updated = h.app.session.catalog.album(AlbumId(id)).unwrap().clone();
+        let draft = h.app.ui.dialog.clone().unwrap();
+        let warning = crate::dialogs::confirm_dialog(&mut h.app, &draft).unwrap_err();
+        h.settle(SETTLE);
+        assert!(
+            h.view
+                .accesskit
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| { node.live() == Some(egui::accesskit::Live::Polite) && node.label().or(node.value()) == Some(warning.as_str()) }),
+            "the editor announces the conflict"
+        );
+        let response = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(h.app.ui.dialog.is_some());
+        assert_eq!(h.app.session.catalog.album(AlbumId(id)), Some(&updated));
+
+        // Reopening and deliberately clearing the replacement is still possible.
+        h.app.run("dialog.smartAlbum", json!({"id":id})).unwrap();
+        h.settle(SETTLE);
+        let toggle = widget(&h, field).center();
+        pointer(&mut h, toggle, Some(true));
+        h.step();
+        release(&mut h, toggle);
+        // A change elsewhere in the catalog is not a competing edit to these rules.
+        h.app.session.execute("photo.rate", &json!({"ids":[1],"rating":4})).unwrap();
+        let draft = h.app.ui.dialog.take().unwrap();
+        assert_eq!(crate::dialogs::confirm_dialog(&mut h.app, &draft).unwrap()["count"], 2);
+    }
+}
+
+#[test]
 fn clearing_only_jpeg_keeps_raw_on_the_next_edit() {
     let mut s = jpeg_and_raw();
     let album = s.execute("album.createSmart", &json!({"name":"Both","rules":{"kind":"raw","jpegOnly":true}})).unwrap();

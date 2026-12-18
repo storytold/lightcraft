@@ -205,6 +205,10 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             app.run("photo.analyze", p)
         }
         Dialog::SmartRules { id, name, rules, parent, allow_matching, cleared, .. } => {
+            // Automation can confirm before the next frame has drawn the warning.
+            if let Some(message) = super::smart_album_conflict(app, dlg) {
+                return Err(message.to_owned());
+            }
             let name = if name.trim().is_empty() { "Smart Album".to_string() } else { name.trim().to_string() };
             if let Some(id) = *id
                 && super::no_match_album(app, Some(id)).is_some()

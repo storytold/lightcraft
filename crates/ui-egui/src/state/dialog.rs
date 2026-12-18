@@ -32,11 +32,22 @@ impl Dialog {
 
     /// A new smart album rules dialog: a fresh one, whatever rules it holds.
     pub fn smart_rules(id: Option<u64>, name: String, rules: lightcraft_catalog::RuleSet, parent: Option<u64>) -> Dialog {
+        Self::smart_rules_from(id, name, rules, parent, None)
+    }
+
+    pub(crate) fn smart_rules_from(
+        id: Option<u64>,
+        name: String,
+        rules: lightcraft_catalog::RuleSet,
+        parent: Option<u64>,
+        original: Option<lightcraft_catalog::Album>,
+    ) -> Dialog {
         Dialog::SmartRules {
             id,
             name,
             rules,
             parent,
+            original: original.map(std::sync::Arc::new),
             allow_matching: false,
             cleared: ClearedAlbumFilters::default(),
             instance: new_smart_rules_instance(),
@@ -256,6 +267,9 @@ pub enum Dialog {
         id: Option<u64>,
         name: String,
         rules: lightcraft_catalog::RuleSet,
+        /// A clear or rename applies only to the definition the editor opened.
+        #[serde(skip)]
+        original: Option<std::sync::Arc<lightcraft_catalog::Album>>,
         /// For an explicit no-match album, allow its original saved criteria to match again.
         #[serde(skip)]
         allow_matching: bool,
