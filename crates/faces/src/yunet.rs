@@ -68,6 +68,14 @@ pub fn probe_pixels(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i % 640) as f32 * 0.3 + ((i * 7919) % 97) as f32 + (i / 640 % 480) as f32 * 0.2) % 255.0).collect()
 }
 
+/// A photo made ready for the network ([`Detector::prepare`]).
+pub struct Prepared {
+    input: Tensor,
+    scale: f32,
+    width: usize,
+    height: usize,
+}
+
 pub struct Detector {
     net: Net,
     /// Side of the square network input.
@@ -119,20 +127,56 @@ impl Detector {
 
     /// Find faces in an upright `width` × `height` photo of 8-bit RGB pixels (`rgb` is `width * height * 3` bytes).
     pub fn detect(&self, rgb: &[u8], width: usize, height: usize, opts: &Options) -> Result<Vec<Face>, DetectError> {
+        let photo = self.prepare(rgb, width, height)?;
+        let outputs = self.net.run(photo.input)?;
+        self.faces(&outputs, photo.scale, photo.width, photo.height, opts)
+    }
+
+    /// Whether [`Self::detect_prepared`] runs several photos together (the network is on a device that takes a batch in
+    /// one go). On the CPU each photo is its own run, so a caller with several threads does better with [`Self::detect`]
+    /// on each of them.
+    pub fn batches(&self) -> bool {
+        self.net.accelerator().is_some()
+    }
+
+    /// The first half of [`Self::detect`]: the photo as the network's input. It is the part that costs processor time,
+    /// so several threads can each prepare their photo and hand them to [`Self::detect_prepared`] together.
+    pub fn prepare(&self, rgb: &[u8], width: usize, height: usize) -> Result<Prepared, DetectError> {
         if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
             return Err(DetectError::Input(format!("a {width} × {height} picture cannot be searched")));
         }
         if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
             return Err(DetectError::Input("the pixel data does not match the picture's size".into()));
         }
+        let scale = (self.side as f32 / width as f32).min(self.side as f32 / height as f32);
+        let input = self.letterbox(rgb, width, height, scale)?;
+        Ok(Prepared { input, scale, width, height })
+    }
+
+    /// The second half of [`Self::detect`] for several prepared photos at once: one run of the network for all of them
+    /// where it [`Self::batches`], and each photo's faces (or what went wrong with it) in the order given. A run that
+    /// fails fails every photo in it.
+    pub fn detect_prepared(&self, photos: Vec<Prepared>, opts: &Options) -> Vec<Result<Vec<Face>, DetectError>> {
+        let (inputs, sizes): (Vec<Tensor>, Vec<(f32, usize, usize)>) = photos.into_iter().map(|p| (p.input, (p.scale, p.width, p.height))).unzip();
+        match self.net.run_batch(inputs) {
+            Ok(outputs) if outputs.len() == sizes.len() => {
+                outputs.iter().zip(sizes).map(|(out, (scale, width, height))| self.faces(out, scale, width, height, opts)).collect()
+            }
+            Ok(_) => sizes.iter().map(|_| Err(DetectError::Model("the run gave the wrong number of results".into()))).collect(),
+            Err(e) => {
+                let why = e.to_string();
+                sizes.iter().map(|_| Err(DetectError::Model(why.clone()))).collect()
+            }
+        }
+    }
+
+    /// The faces in the network's `outputs` for a `width` × `height` photo that was scaled by `scale` into its input.
+    fn faces(&self, outputs: &[(String, Tensor)], scale: f32, width: usize, height: usize, opts: &Options) -> Result<Vec<Face>, DetectError> {
         let opts = Options {
             score: if opts.score.is_finite() { opts.score.clamp(0.0, 1.0) } else { 0.6 },
             nms_iou: if opts.nms_iou.is_finite() { opts.nms_iou.clamp(0.0, 1.0) } else { 0.3 },
             max_faces: opts.max_faces.min(10_000),
         };
-        let scale = (self.side as f32 / width as f32).min(self.side as f32 / height as f32);
-        let input = self.letterbox(rgb, width, height, scale)?;
-        let outputs = self.net.run(input)?;
         let find = |name: String| {
             outputs.iter().find(|(n, _)| *n == name).map(|(_, t)| t).ok_or_else(|| DetectError::Model(format!("the model has no output `{name}`")))
         };

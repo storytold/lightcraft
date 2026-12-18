@@ -277,18 +277,30 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   app in front (you are working elsewhere): **normal**, half of the processor's threads. Idle and looking at the progress
   (Settings ▸ Faces, or the People view): **full**, four fifths. Photos already running are never interrupted, and a
   change of pace takes effect at once.
-- **Threads and photos.** Most of a photo's cost is its parallel work (decoding, developing the picture), so the pace sets the
-  size of a pool of threads for that work: two, half the machine, four fifths. The scan has pools of its own, not the one the
-  loupe and exports use (which has no priorities), so a slider drag never queues behind a scan. Earlier measurements (with a different runner) on a 32-thread
-  desktop with 4 photos at once: about 6.4 photos a second at full pace (a pool of 25 threads), 6.0 at normal (16) and 1.8
-  when light (2 threads).
-- **Memory** limits the number of photos at once as much as the processor does: a photo in progress holds about 180 MB
-  (peak memory grew by that much per extra worker), so at most half of the memory budget (a quarter of the RAM, at most
-  1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
-  smaller) is given to them: about four photos at once on a default setup,
-  whatever the core count. Eight at once was not much faster and needed about twice the memory (a 2.0 GB peak against
-  1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. A couple more photos wait behind
-  the running ones, so a worker that finishes has its next photo at once.
+- **Threads and photos.** Each photo in progress has a thread of its own: half the processor's threads at normal pace,
+  four fifths at full, at most 24. Reading and decoding its picture runs on a pool of threads the pace sizes (two, half the
+  machine, four fifths). The scan has pools of its own, not the one the loupe and exports use (which has no priorities), so
+  a slider drag never queues behind a scan. Only the picture is made on that pool: a pool thread that waits for a model can
+  pick up another photo's work on top of its own, and when whole photos ran there, more photos at once was no faster and the
+  cores stood idle.
+- **The picture.** A raw is read through its embedded preview. A picture file (JPEG, PNG, TIFF and the like) is read as it
+  is, upright, 8-bit, fitted to 2048 pixels and never enlarged; it is not developed, since default settings change nothing
+  in it and developing cost a trip to the GPU per photo. Anything that cannot be read that way is rendered as before.
+- **The models on the GPU.** The photos that are ready for the detector at the same moment go to it in one run (up to 8),
+  and so do the faces for the recogniser (those of up to 16 photos); two runs of each model may be on their way at once,
+  within what the pace allows the GPU. A run costs a trip to the card and back, and photos that each made their own trips
+  kept it nearly idle. On the CPU each photo runs the models itself, on its own thread.
+- **Memory** limits the number of photos at once as much as the processor does: a photo in progress holds up to about
+  180 MB (measured with developed pictures; peak memory grew by that much per extra worker). They may hold half of the
+  memory budget (a quarter of the RAM, at most 1.5 GiB; a container's or cgroup's memory limit counts as the RAM when
+  smaller), or an eighth of the machine's memory where that is more: the budget
+  alone is four photos on any machine, however many cores and however much memory it has. A budget you set
+  (`LIGHTCRAFT_MEMORY_MB`) is not exceeded. `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. As
+  many photos again wait behind the running ones, so a worker that finishes has its next photo at once.
+- **Measured** on a 32-thread desktop with 128 GB and an RTX 4090, a library of 170,000 generated pictures (about
+  1 megapixel each, one or two faces), every face embedded again, headless: 42 photos a second before these changes
+  (4 photos at once, 5 cores busy, at either pace); after them about 100 at normal pace (16 at once) and about 140 at full
+  (24 at once, 13 cores busy). What limits it now is how fast the two models run on the GPU.
 - **Earlier scan speed (a different runner).** A mixed raw and JPEG library of 184 photos (the raws read through their embedded previews, 73 photos searched
   for faces) took about 29 seconds on that machine at full pace: roughly 6 photos a second, so the first scan of 10,000 photos
   is a matter of half an hour; after that only new photos are looked at. Settings ▸ Faces shows how many are left, with a progress bar, and the activity stack shows "Finding faces" meanwhile. After you accept a model's terms

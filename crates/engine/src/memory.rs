@@ -66,6 +66,23 @@ pub(crate) fn total_ram() -> Option<usize> {
     }
 }
 
+static MACHINE_RAM: AtomicUsize = AtomicUsize::new(0);
+
+/// Tell the engine how much physical memory the machine has, where the host knows it and [`total_ram`] cannot find
+/// out without a native call (Windows). The first value stays.
+pub fn set_machine_ram(bytes: usize) {
+    let _ = MACHINE_RAM.compare_exchange(0, bytes, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// The machine's physical memory: what the host said ([`set_machine_ram`]), else [`total_ram`]. For work that should
+/// grow with the machine (the face scan's photos in progress); the budget does not use it.
+pub(crate) fn machine_ram() -> Option<usize> {
+    match MACHINE_RAM.load(Ordering::Relaxed) {
+        0 => total_ram(),
+        n => Some(n),
+    }
+}
+
 /// Memory the system can give now without swapping (bytes), when the platform tells us without native calls: free and
 /// reclaimable memory on Linux, held to the room left under the process's cgroup limit when that is smaller; the
 /// installed memory elsewhere ([`total_ram`]; macOS compresses and purges memory, so "free" says little there). `None`

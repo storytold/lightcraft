@@ -540,12 +540,16 @@ impl crate::Session {
 
     /// The camera's embedded preview of a raw file, for the face scan. Faces are read from the unedited picture, so the
     /// photo's edits do not matter, and the camera's own JPEG (oriented, display-ready) costs a fraction of decoding the
-    /// raw. `None` for anything else, and where the host installed no loader.
+    /// raw. A picture file that needs no developing (anything but a raw or a video) is read as it is
+    /// ([`crate::files::fs_plain_loader`]); the last value says so: that picture is the whole photo, however small it
+    /// is. `None` where the host installed no loader.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn scan_preview_of(&self, p: &Photo) -> Option<(String, PreviewLoader)> {
-        match (&p.source, &self.media.preview_loader) {
-            (Source::File { path }, Some(l)) if p.kind == MediaKind::Raw => Some((path.clone(), l.clone())),
-            _ => None,
+    pub(crate) fn scan_preview_of(&self, p: &Photo) -> Option<(String, PreviewLoader, bool)> {
+        let Source::File { path } = &p.source else { return None };
+        match p.kind {
+            MediaKind::Raw => self.media.preview_loader.as_ref().map(|l| (path.clone(), l.clone(), false)),
+            MediaKind::Image => self.media.plain_loader.as_ref().map(|l| (path.clone(), l.clone(), true)),
+            MediaKind::Video => None,
         }
     }
 

@@ -127,6 +127,12 @@ impl Embedder {
         })
     }
 
+    /// Whether [`Self::embed_batch`] runs several faces together (the model is on a device that takes a batch in one
+    /// go). On the CPU each face is its own run, so a caller with several threads does better embedding on each of them.
+    pub fn batches(&self) -> bool {
+        self.plan.accelerator().is_some()
+    }
+
     /// The size of the aligned face picture the model wants (width, height).
     pub fn input_size(&self) -> (usize, usize) {
         (self.width, self.height)

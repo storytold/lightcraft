@@ -301,7 +301,7 @@ mod imp {
     use super::super::face_detect::{LABEL, MARK};
     use super::super::face_models::{finish_downloads, installed_models, read_settings};
     use super::Similar;
-    use crate::faces_worker::{Done, EDGE, PREFETCH, Pace, Prepared, Worker, max_workers, process, target_workers};
+    use crate::faces_worker::{Done, EDGE, Help, Pace, Prepared, Worker, max_workers, process, queued_behind, target_workers};
     use crate::{Result, Session};
 
     /// Defaults for suggestions, until a model's own threshold is known.
@@ -466,9 +466,9 @@ mod imp {
     }
 
     /// Embed every face region of `id` the index does not have yet, here and now. Returns (embedded, failed).
-    fn embed_photo(s: &mut Session, id: PhotoId, e: &Embedder) -> Result<(usize, usize)> {
+    fn embed_photo(s: &mut Session, id: PhotoId, e: &Arc<Embedder>) -> Result<(usize, usize)> {
         let Some(job) = prepare(s, id, false) else { return Ok((0, 0)) };
-        Ok(ingest(s, process(job, e)))
+        Ok(ingest(s, process(job, e, Help::default())))
     }
 
     /// Photos with a face that needs embedding (and, with `search`, photos to look for faces in): those the caller asked
@@ -709,7 +709,7 @@ mod imp {
         if target > 0 && s.faces.worker.is_none() && !s.faces.queue.is_empty() {
             s.faces.worker = Worker::start(max_workers());
         }
-        // the workers are allowed `target` photos at once; a couple more wait behind them, so a worker that finishes has its
+        // the workers are allowed `target` photos at once; as many again wait behind them, so a worker that finishes has its
         // next photo at once instead of waiting for the next frame to hand it one
         if let Some(w) = &s.faces.worker {
             w.allow(target, pace);
@@ -717,7 +717,7 @@ mod imp {
         // the GPU is held back the same way: a light pace leaves it mostly free for the window's own renders
         let (runs, share) = crate::faces_worker::gpu_pace(pace);
         lightcraft_gpu::faces::set_pace(runs, share);
-        while target > 0 && s.faces.in_flight.len() < target + PREFETCH {
+        while target > 0 && s.faces.in_flight.len() < target + queued_behind(target) {
             let Some(id) = s.faces.queue.pop() else { break };
             let Some(job) = prepare(s, id, true) else { continue };
             if s.faces.worker.as_ref().is_some_and(|w| w.submit(embedder.clone(), job)) {

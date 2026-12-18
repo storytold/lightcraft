@@ -113,6 +113,26 @@ fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<
     r
 }
 
+/// The filesystem hook for a picture file that needs no developing (a JPEG, a PNG, a TIFF: anything but a raw), for the
+/// face scan: the file as it is, upright, 8-bit sRGB, no larger than `max_edge` and never enlarged (a render enlarges
+/// a small picture to the size asked for, which adds nothing to find a face by). It skips the develop pipeline, which
+/// with default settings changes nothing in such a file but costs a round trip to the GPU for every photo. `None`
+/// for a file that cannot be read or decoded this way (the scan then renders it as before).
+pub fn fs_plain_loader() -> crate::media::PreviewLoader {
+    Arc::new(|path: &str, max_edge: usize| {
+        let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+        let gate = crate::memory::work_gate();
+        let weight = len.saturating_mul(2);
+        let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
+        let bytes = crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).ok()?;
+        // a raw named like a picture is not what this is for: its sensor data is not a picture yet
+        if lightcraft_raw::probe(&bytes).is_some() {
+            return None;
+        }
+        quick_image_srgb(&bytes, &bytes, false, max_edge)
+    })
+}
+
 /// The modification time in `meta` as ISO 8601 (see [`ProbeInfo::file_modified`]); `None` when the
 /// filesystem doesn't say or the time is before 1970. In the host's time zone, like every date the
 /// catalog stores: this is the capture date of a file that carries none of its own.
@@ -131,6 +151,7 @@ impl crate::Session {
         self.media.reduced_loader = Some(fs_reduced_loader());
         self.media.file_probe = Some(p);
         self.media.preview_loader = Some(fs_preview_loader());
+        self.media.plain_loader = Some(fs_plain_loader());
         self.media.denoise.loader = Some(fs_pair_loader());
         #[cfg(target_os = "macos")]
         {

@@ -5,6 +5,10 @@
 //! no face regions at all and has not been searched yet also gets its detections back, with their embeddings, so the
 //! scan decodes each photo once. The session thread only prepares the job (which needs the catalog) and later ingests
 //! the result, so the window never waits for a model.
+//!
+//! Many photos are in progress at once, each on a thread of its own ([`Worker`]). What a photo costs the processor (reading
+//! and decoding its file) runs side by side on as many cores as the pace allows; what it costs the GPU (the two models) is
+//! gathered across photos ([`Batchers`]), so the card gets a few large runs instead of two small ones per photo.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -17,6 +21,7 @@ use lightcraft_faces::align::{FaceCrop, Rgb, align_to_template, crop_box};
 use lightcraft_faces::runtime::Embedder;
 use lightcraft_faces::yunet::{Detector, Face, Options};
 use lightcraft_geom::Rect;
+use lightcraft_raster::Rgba8;
 
 use crate::media::{PreviewLoader, RenderJob};
 
@@ -37,8 +42,18 @@ const MAX_WORKERS: usize = 24;
 /// What one photo in progress holds: the file, its decoded picture and the copies the detector and recogniser read.
 /// Measured: peak memory grew by about 180 MB for each extra worker.
 const WORKER_BYTES: usize = 180 << 20;
-/// Photos queued behind the ones running, so a worker that finishes never waits for the next frame to be fed.
-pub(crate) const PREFETCH: usize = 2;
+/// Most photos whose faces go to the detector in one run, and most photos whose faces go to the recogniser in one run.
+const DETECT_BATCH: usize = 8;
+const EMBED_BATCH: usize = 16;
+/// Runs of each model that may be on their way to the GPU at once (the pace limits how many of them the card works on,
+/// [`gpu_pace`]).
+const MODEL_RUNS: usize = 2;
+
+/// Photos queued behind the `target` ones running, so a worker that finishes never waits for the next frame to be fed:
+/// as many again (a frame comes every 50 ms or so, and a photo can take less than that), and never fewer than two.
+pub(crate) fn queued_behind(target: usize) -> usize {
+    target.max(2)
+}
 
 /// How hard the background scan may work right now, as the app judges from what the user is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,10 +111,17 @@ fn cap_from_env() -> Option<usize> {
     std::env::var("LIGHTCRAFT_FACE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok())
 }
 
-/// The most photos the memory budget can hold in progress at once: half of it (the rest is the window's, the caches',
-/// the renders'), a worker at a time. Raising the budget (`LIGHTCRAFT_MEMORY_MB`) raises this.
+/// The most photos the memory can hold in progress at once, a worker at a time: half the budget (the rest is the
+/// window's, the caches', the renders'), or an eighth of the machine's memory where that is more. The budget stops
+/// at 1.5 GiB on every machine, which is four photos; a machine with memory to spare would never use its cores.
+/// A budget the user set (`LIGHTCRAFT_MEMORY_MB`) is the user's word and is not exceeded.
+fn memory_workers_for(budget: usize, ram: Option<usize>, budget_is_users: bool) -> usize {
+    let from_ram = if budget_is_users { 0 } else { ram.unwrap_or(0) / 8 };
+    ((budget / 2).max(from_ram) / WORKER_BYTES).max(1)
+}
+
 fn memory_workers() -> usize {
-    (crate::memory::budget() / 2 / WORKER_BYTES).max(1)
+    memory_workers_for(crate::memory::budget(), crate::memory::machine_ram(), std::env::var_os("LIGHTCRAFT_MEMORY_MB").is_some())
 }
 
 /// Photos to work on at once at `pace` on this machine: by the processor's threads and the pace, and never more than
@@ -149,8 +171,10 @@ pub(crate) struct Prepared {
     /// after an outside edit) since if it differs.
     pub content: String,
     pub job: RenderJob,
-    /// A raw's embedded preview, tried before the render job (much faster than decoding the raw).
-    pub preview: Option<(String, PreviewLoader)>,
+    /// The photo's picture read without developing it, tried before the render job: a raw's embedded preview (much
+    /// faster than decoding the raw), or a picture file as it is. The last value says the picture is the whole photo
+    /// (a picture file), which is used however small it is.
+    pub preview: Option<(String, PreviewLoader, bool)>,
     pub todo: Vec<Rect>,
     /// The photo has no face regions and has not been searched: look for faces too.
     pub detect: bool,
@@ -190,24 +214,48 @@ fn face_rect(f: &Face) -> Option<Rect> {
     (r.x1 - r.x0 > 0.005 && r.y1 - r.y0 > 0.005).then_some(r)
 }
 
+/// What the scan asks of the detector: a little below the bar for a new face region ([`REGION_SCORE`]), since a face that
+/// already has a region only needs its landmarks.
+fn scan_options() -> Options {
+    Options { score: 0.5, ..Options::default() }
+}
+
+/// What a photo's work may use besides the thread it is on.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Help<'a> {
+    /// The pace whose pool ([`scan_pool`]) the picture is read and decoded on; `None`: on the calling thread.
+    pub pace: Option<Pace>,
+    /// Where the model runs of several photos are gathered; `None`: this photo runs the models itself.
+    pub batch: Option<&'a Batchers>,
+}
+
 /// Do the work for one photo. Never panics: whatever goes wrong, its faces come back as `None`.
-pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
+pub(crate) fn process(p: Prepared, embedder: &Arc<Embedder>, help: Help<'_>) -> Done {
     let Prepared { tag, epoch, id, content, job, preview, todo, detect, detector } = p;
     let fallback = |todo: Vec<Rect>| todo.into_iter().map(|r| (r, None, r)).collect::<Vec<_>>();
     let rects = todo.clone();
     let run = catch_unwind(AssertUnwindSafe(|| {
-        let from_preview = preview.and_then(|(path, load)| load(&path, EDGE)).filter(|img| img.width.max(img.height) >= MIN_PREVIEW_EDGE);
-        let image = match from_preview {
-            Some(img) => img,
-            None => match job.run().rendered {
-                Ok(rendered) => rendered.image,
-                Err(_) => return (fallback(todo), None),
-            },
+        let load = move || -> Option<Rgba8> {
+            let from_preview =
+                preview.and_then(|(path, load, whole)| load(&path, EDGE).filter(|img| whole || img.width.max(img.height) >= MIN_PREVIEW_EDGE));
+            from_preview.or_else(|| job.run().rendered.ok().map(|r| r.image))
         };
+        // Only the picture is made on the scan's pool, so its parallel parts stay there. Nothing on the pool waits for a
+        // model: a pool thread that waits can pick up another photo's work on top of its own, and when that work waited
+        // for the GPU, both photos stood still with the cores idle.
+        let image = match help.pace.and_then(scan_pool) {
+            Some(pool) => pool.install(load),
+            None => load(),
+        };
+        let Some(image) = image else { return (fallback(todo), None) };
         let (w, h) = (image.width, image.height);
         let rgb: Vec<u8> = image.data.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
+        drop(image);
         // the detector's landmarks, where it finds the same face: faces are aligned by them, not cut by a box
-        let detected = detector.as_deref().and_then(|d| d.detect(&rgb, w, h, &Options { score: 0.5, ..Options::default() }).ok());
+        let detected = detector.as_ref().and_then(|d| match help.batch.filter(|_| d.batches()) {
+            Some(batch) => d.prepare(&rgb, w, h).ok().and_then(|photo| batch.detect(d, photo)),
+            None => d.detect(&rgb, w, h, &scan_options()).ok(),
+        });
         let found = detected.clone().unwrap_or_default();
         let img = Rgb { data: &rgb, width: w, height: h };
         let (iw, ih) = embedder.input_size();
@@ -247,14 +295,136 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
         } else {
             None
         };
-        let crops: Vec<&[u8]> = faces.iter().filter_map(|(_, c, _)| c.as_deref()).collect();
-        let mut embedded = embedder.embed_faces(&crops).into_iter();
+        let embedded: Vec<Option<Vec<f32>>> = match help.batch.filter(|_| embedder.batches()) {
+            Some(batch) => batch.embed(embedder, faces.iter().filter_map(|(_, c, _)| c.clone()).collect()),
+            None => {
+                let crops: Vec<&[u8]> = faces.iter().filter_map(|(_, c, _)| c.as_deref()).collect();
+                embedder.embed_faces(&crops).into_iter().map(Result::ok).collect()
+            }
+        };
+        let mut embedded = embedded.into_iter();
         let results: Vec<(Rect, Option<Vec<f32>>, Rect)> =
-            faces.into_iter().map(|(rect, crop, view)| (rect, crop.and_then(|_| embedded.next().and_then(Result::ok)), view)).collect();
+            faces.into_iter().map(|(rect, crop, view)| (rect, crop.and_then(|_| embedded.next().flatten()), view)).collect();
         (results, new_faces)
     }));
     let (results, found) = run.unwrap_or_else(|_| (fallback(rects), None));
     Done { tag, epoch, id, content, results, detect_wanted: detect, found }
+}
+
+/// One question to a [`Gather`] and where its answer goes.
+type Ask<Q, A> = (Q, std::sync::mpsc::SyncSender<A>);
+
+/// Gathers what several threads ask at the same moment into one call of `run`, on `threads` threads of its own: the
+/// first question waiting and every other that is already there, up to `most`. Nobody waits for company: a question that
+/// comes alone runs alone, and while it runs the next ones pile up and go together. So with one photo in progress it
+/// costs nothing, and with many the GPU gets a few large runs.
+struct Gather<Q, A> {
+    asks: Sender<Ask<Q, A>>,
+}
+
+impl<Q: Send + 'static, A: Send + 'static> Gather<Q, A> {
+    /// `run` answers its questions in their order. A question it leaves without an answer (or all of them, when it
+    /// panics) is answered `None` by [`Self::ask`].
+    fn start(name: &str, threads: usize, most: usize, run: impl Fn(Vec<Q>) -> Vec<A> + Send + Sync + 'static) -> Option<Self> {
+        let (asks, waiting) = channel::<Ask<Q, A>>();
+        let (waiting, run) = (Arc::new(Mutex::new(waiting)), Arc::new(run));
+        let mut started = 0;
+        for i in 0..threads.max(1) {
+            let (waiting, run) = (waiting.clone(), run.clone());
+            let work = move || {
+                loop {
+                    // the queue is held only while a batch is taken off it, never during the run; the threads end when the
+                    // last asker is gone
+                    let batch = {
+                        let waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                        let Ok(first) = waiting.recv() else { break };
+                        let mut batch = vec![first];
+                        while batch.len() < most.max(1) {
+                            match waiting.try_recv() {
+                                Ok(ask) => batch.push(ask),
+                                Err(_) => break,
+                            }
+                        }
+                        batch
+                    };
+                    let (questions, to): (Vec<Q>, Vec<std::sync::mpsc::SyncSender<A>>) = batch.into_iter().unzip();
+                    let Ok(answers) = catch_unwind(AssertUnwindSafe(|| run(questions))) else { continue };
+                    for (answer, to) in answers.into_iter().zip(to) {
+                        // an asker that went away does not want it any more
+                        let _ = to.send(answer);
+                    }
+                }
+            };
+            if std::thread::Builder::new().name(format!("{name}-{i}")).spawn(work).is_ok() {
+                started += 1;
+            }
+        }
+        (started > 0).then_some(Gather { asks })
+    }
+
+    fn ask(&self, question: Q) -> Option<A> {
+        let (to, answer) = std::sync::mpsc::sync_channel(1);
+        self.asks.send((question, to)).ok()?;
+        answer.recv().ok()
+    }
+}
+
+/// The questions that follow each other with the same model (`same`), taken off the front of `asks` together.
+fn next_run<M, T>(asks: &mut std::iter::Peekable<std::vec::IntoIter<(Arc<M>, T)>>) -> Option<(Arc<M>, Vec<T>)> {
+    let (model, first) = asks.next()?;
+    let mut run = vec![first];
+    while let Some((_, more)) = asks.next_if(|(other, _)| Arc::ptr_eq(other, &model)) {
+        run.push(more);
+    }
+    Some((model, run))
+}
+
+/// The detector and the recogniser, each run once for the photos that are ready for it at the same moment. A run takes a
+/// trip to the GPU and back that costs about the same for one face as for sixteen, so photos that each made their own
+/// trips kept the card nearly idle. Only for models on a device that takes a batch in one go ([`Detector::batches`],
+/// [`Embedder::batches`]): on the CPU each photo runs its own, on its own thread.
+pub(crate) struct Batchers {
+    detect: Gather<(Arc<Detector>, lightcraft_faces::yunet::Prepared), Option<Vec<Face>>>,
+    embed: Gather<(Arc<Embedder>, Vec<Vec<u8>>), Vec<Option<Vec<f32>>>>,
+}
+
+impl Batchers {
+    pub fn start() -> Option<Batchers> {
+        let detect =
+            Gather::start("lightcraft-faces-detect", MODEL_RUNS, DETECT_BATCH, |asks: Vec<(Arc<Detector>, lightcraft_faces::yunet::Prepared)>| {
+                let mut asks = asks.into_iter().peekable();
+                let mut out = Vec::new();
+                while let Some((detector, photos)) = next_run(&mut asks) {
+                    out.extend(detector.detect_prepared(photos, &scan_options()).into_iter().map(Result::ok));
+                }
+                out
+            })?;
+        let embed = Gather::start("lightcraft-faces-embed", MODEL_RUNS, EMBED_BATCH, |asks: Vec<(Arc<Embedder>, Vec<Vec<u8>>)>| {
+            let mut asks = asks.into_iter().peekable();
+            let mut out = Vec::new();
+            while let Some((embedder, photos)) = next_run(&mut asks) {
+                let crops: Vec<&[u8]> = photos.iter().flatten().map(Vec::as_slice).collect();
+                let mut embedded = embedder.embed_faces(&crops).into_iter().map(Result::ok);
+                out.extend(photos.iter().map(|faces| faces.iter().map(|_| embedded.next().flatten()).collect::<Vec<_>>()));
+            }
+            out
+        })?;
+        Some(Batchers { detect, embed })
+    }
+
+    /// The faces the detector finds in a prepared photo; `None` when the run failed.
+    fn detect(&self, detector: &Arc<Detector>, photo: lightcraft_faces::yunet::Prepared) -> Option<Vec<Face>> {
+        self.detect.ask((detector.clone(), photo)).flatten()
+    }
+
+    /// Each crop's embedding, in order; `None` for one that could not be made (all of them when the run failed).
+    fn embed(&self, embedder: &Arc<Embedder>, crops: Vec<Vec<u8>>) -> Vec<Option<Vec<f32>>> {
+        let n = crops.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        self.embed.ask((embedder.clone(), crops)).filter(|v| v.len() == n).unwrap_or_else(|| vec![None; n])
+    }
 }
 
 type Job = (Arc<Embedder>, Prepared);
@@ -324,20 +494,11 @@ fn scan_pool(pace: Pace) -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-/// Run one photo on the pool for the pace, so its parallel parts stay there.
-///
-/// It must NOT wait at the memory gate ([`crate::memory::work_gate`], which background decodes do): a job running on a
-/// pool thread that waits inside a nested rayon call can pick up another job to run on top of itself, and if that one waits
-/// for memory the first holds, neither can finish (seen as a few photos that never come back). The memory a scan may use is
-/// instead limited by how many photos run at once ([`memory_workers`]); its decodes count as interactive ones at the gate,
-/// which never wait.
-fn process_in_background(prepared: Prepared, embedder: &Embedder, pace: Pace) -> Done {
-    let work = || process(prepared, embedder);
-    match scan_pool(pace) {
-        Some(pool) => pool.install(work),
-        None => work(),
-    }
-}
+// What runs on the scan's pool ([`process`]'s picture) must NOT wait at the memory gate ([`crate::memory::work_gate`],
+// which background decodes do): a job running on a pool thread that waits inside a nested rayon call can pick up another
+// job to run on top of itself, and if that one waits for memory the first holds, neither can finish (seen as a few photos
+// that never come back). The memory a scan may use is instead limited by how many photos run at once
+// ([`memory_workers`]); its decodes count as interactive ones at the gate, which never wait.
 
 /// Threads that run [`process`] for the jobs they are given, each on one photo at a time.
 pub(crate) struct Worker {
@@ -352,9 +513,11 @@ impl Worker {
         let (done_tx, done) = channel::<Done>();
         let job_rx = Arc::new(Mutex::new(job_rx));
         let limit = Arc::new(Limit::new());
+        // (without the threads that gather the model runs, each photo runs the models itself)
+        let batch = Batchers::start().map(Arc::new);
         let mut started = 0;
         for i in 0..threads.clamp(1, MAX_WORKERS) {
-            let (rx, tx, limit) = (job_rx.clone(), done_tx.clone(), limit.clone());
+            let (rx, tx, limit, batch) = (job_rx.clone(), done_tx.clone(), limit.clone(), batch.clone());
             let spawned = std::thread::Builder::new().name(format!("lightcraft-faces-{i}")).spawn(move || {
                 loop {
                     // the lock is held only while waiting for a job, never while working on one; the threads end when
@@ -362,7 +525,7 @@ impl Worker {
                     let next = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
                     let Ok((embedder, prepared)) = next else { break };
                     limit.enter();
-                    let done = process_in_background(prepared, &embedder, limit.pace());
+                    let done = process(prepared, &embedder, Help { pace: Some(limit.pace()), batch: batch.as_deref() });
                     limit.leave();
                     if tx.send(done).is_err() {
                         break;
@@ -450,10 +613,58 @@ mod tests {
 
     #[test]
     fn memory_limits_the_workers_and_a_users_limit_replaces_it() {
-        // the default budget (a quarter of the RAM, at most 1.5 GiB) holds a few photos in progress, not dozens
-        assert!((1..=8).contains(&memory_workers()), "{}", memory_workers());
+        let (gib, budget) = (1usize << 30, 3usize << 29);
+        // the default budget alone (1.5 GiB at most) holds a few photos in progress
+        let small = memory_workers_for(budget, None, false);
+        assert!((1..=8).contains(&small), "{small}");
+        // a machine with little memory gets no more than that, one with a lot gets more, so its cores have work
+        assert_eq!(memory_workers_for(budget, Some(4 * gib), false), small);
+        let large = memory_workers_for(budget, Some(128 * gib), false);
+        assert!(large > 4 * small, "{large} workers on a large machine, {small} on a small one");
+        // a budget the user set is not exceeded, whatever the machine has
+        assert_eq!(memory_workers_for(budget, Some(128 * gib), true), small);
+        assert_eq!(memory_workers_for(0, None, false), 1);
         assert!(target_workers(Pace::Full) >= 1);
         assert_eq!(target_workers(Pace::Pause), 0);
+    }
+
+    /// Questions asked at the same moment are answered in one run, each asker gets its own answer, and a run that
+    /// fails answers nobody instead of hanging them.
+    #[test]
+    fn questions_asked_together_are_answered_in_one_run_each_with_its_own_answer() {
+        use std::sync::atomic::AtomicUsize;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (go, wait) = channel::<()>();
+        let wait = Mutex::new(wait);
+        let counted = runs.clone();
+        let gather = Arc::new(
+            Gather::start("test-gather", 1, 64, move |asks: Vec<u32>| {
+                // the first run waits until it is let go, so the others pile up behind it
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = wait.lock().unwrap().recv();
+                }
+                assert!(!asks.contains(&13), "a run that fails");
+                asks.into_iter().map(|n| n * 2).collect()
+            })
+            .unwrap(),
+        );
+        let askers: Vec<_> = (0..9u32)
+            .map(|n| {
+                let gather = gather.clone();
+                std::thread::spawn(move || (n, gather.ask(n)))
+            })
+            .collect();
+        // let every asker reach the queue, then let the first run go
+        std::thread::sleep(Duration::from_millis(200));
+        go.send(()).unwrap();
+        for a in askers {
+            let (n, answer) = a.join().unwrap();
+            assert_eq!(answer, Some(n * 2));
+        }
+        let used = runs.load(Ordering::SeqCst);
+        assert!(used < 9, "{used} runs for 9 questions: they were not gathered");
+        assert_eq!(gather.ask(13), None, "a failed run answers nobody");
+        assert_eq!(gather.ask(4), Some(8), "and the next one is answered again");
     }
 
     #[test]

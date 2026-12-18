@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Finding faces uses the machine
+- The background scan for faces works on as many photos at once as the processor and the memory allow (it stopped at
+  about four on every machine), reads JPEG, PNG and TIFF files directly instead of developing each one first, and sends
+  the faces of several photos to the GPU in one run. On a 32-thread desktop with an RTX 4090 and a library of small
+  pictures it went from about 42 photos a second to about 100 at normal pace and about 140 at full pace.
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no

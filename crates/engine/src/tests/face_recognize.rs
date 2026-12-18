@@ -835,3 +835,41 @@ fn converting_to_dng_keeps_the_faces() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// The face scan reads a picture file as it is instead of developing it with default settings. For a picture larger than
+/// the scan looks at, both give the same picture, so the faces are found and embedded from the same pixels as before. (A
+/// smaller one is left at its own size, like a raw's embedded preview; developing it enlarged it first.)
+#[test]
+fn a_picture_file_read_for_the_scan_is_the_picture_default_settings_develop() {
+    let d = temp("plain-scan");
+    let mut s = Session::new().with_fs();
+    s.open_library(d.join("lib"), false).unwrap();
+    let (w, h) = (2560usize, 1920usize);
+    // a smooth ramp each way and one across, so a shift, a flip or a tone change shows and the way each is scaled down does not
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            [(x * 255 / w) as u8, (y * 255 / h) as u8, ((x + y) * 255 / (w + h)) as u8, 255]
+        })
+        .collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    let path = d.join("photos").join("picture.png");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let edge = crate::faces_worker::EDGE;
+    let photo = (**s.catalog.photo(id).unwrap()).clone();
+    let (file, load, whole) = s.scan_preview_of(&photo).expect("a picture file is read without developing it");
+    assert!(whole, "the file is the whole photo, however small");
+    let plain = load(&file, edge).unwrap();
+    let rendered = s.preview_job(id, edge, edge, false, &lightcraft_develop::DevelopSettings::default()).unwrap().run().rendered.unwrap().image;
+    assert_eq!((plain.width, plain.height), (rendered.width, rendered.height));
+    assert_eq!(plain.width.max(plain.height), edge, "fitted to what the scan looks at");
+    let worst = plain.data.iter().zip(&rendered.data).flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c]))).max().unwrap();
+    assert!(worst <= 3, "the two pictures differ by up to {worst} of 255");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}

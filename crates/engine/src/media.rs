@@ -73,6 +73,9 @@ pub struct MediaCache {
     pub reduced_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
+    /// Reads a picture file that needs no developing straight to 8-bit sRGB (the face scan; see
+    /// [`crate::files::fs_plain_loader`]); `None`: such a file is rendered like any other.
+    pub plain_loader: Option<PreviewLoader>,
     /// Whether a file is online only in a cloud folder ([`crate::cloud_files::path_is_placeholder`]; tests swap it):
     /// grid thumbnails then come only from the thumbnail cache ([`RenderJob::cache_only`]).
     pub online_only: fn(&std::path::Path) -> bool,

@@ -31,6 +31,64 @@ pub fn release_free_memory() -> usize {
     }
 }
 
+/// The machine's physical memory in bytes, where finding it out takes a native call (Windows); `None` elsewhere
+/// (the engine reads it from the system there) and when the call fails.
+pub fn total_ram() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::total_ram()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows {
+    /// `MEMORYSTATUSEX` (sysinfoapi.h).
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// kernel32: fill `status` (whose `length` the caller sets) with the system's memory figures. Returns zero
+        /// on failure.
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+
+    pub fn total_ram() -> Option<u64> {
+        let mut status = MemoryStatusEx {
+            length: u32::try_from(std::mem::size_of::<MemoryStatusEx>()).ok()?,
+            memory_load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        // SAFETY: `GlobalMemoryStatusEx` is a documented, thread-safe kernel32 function. It writes only into the
+        // `MEMORYSTATUSEX` it is given: `status` is a live, exclusively borrowed value of exactly that layout
+        // (`repr(C)`, the fields of sysinfoapi.h in order), with `length` set to its size as the function requires.
+        // It keeps no pointer after returning.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        (ok != 0 && status.total_phys > 0).then_some(status.total_phys)
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos {
@@ -53,6 +111,14 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::release_free_memory;
+
+    #[test]
+    fn the_machines_memory_is_known_on_windows_and_plausible() {
+        let ram = super::total_ram();
+        assert_eq!(ram.is_some(), cfg!(windows), "known where it takes a native call, and only there");
+        // between 256 MiB and 64 TiB: a real machine, not a garbled struct
+        assert!(ram.is_none_or(|ram| (1u64 << 28..1u64 << 46).contains(&ram)), "{ram:?}");
+    }
 
     #[test]
     fn releasing_with_nothing_freed_is_harmless() {
