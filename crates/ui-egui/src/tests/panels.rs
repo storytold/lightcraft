@@ -2339,8 +2339,10 @@ fn show_in_folders_scrolls_the_filmstrip_back_to_the_photo() {
     let strip = widget(&h, "filmstrip");
     let r = h.request("ui.move", json!({"x": strip.center().x, "y": strip.center().y}), T);
     assert_eq!(r["ok"], true, "{r}");
+    // (toward the far end from wherever the photo is)
+    let dy = if top > 5000.0 { 2000.0 } else { -2000.0 };
     for _ in 0..10 {
-        let r = h.request("ui.scroll", json!({"dy": -2000.0}), T);
+        let r = h.request("ui.scroll", json!({"dy": dy}), T);
         assert_eq!(r["ok"], true, "{r}");
     }
     // as when the menu is used: the pointer leaves the strip
