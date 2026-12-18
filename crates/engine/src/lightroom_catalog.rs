@@ -265,6 +265,10 @@ pub struct CatalogPhoto {
     pub keywords: Vec<String>,
     pub history: Vec<Row>,
     pub snapshots: Vec<Row>,
+    /// The caption Lightroom shows, from its `AgLibraryIPTC` table: it can be missing from the cached XMP packet
+    /// ([`CatalogPhoto::xmp`]) Lightroom keeps for the image (issue #4043). Empty when the table has none.
+    #[serde(default)]
+    pub caption: String,
     /// Whether `path` may be looked at (derived when the catalog is read; not archived).
     #[serde(skip)]
     pub original: Original,
@@ -559,8 +563,9 @@ pub fn read_source(
     total: &AtomicUsize,
     done: &AtomicUsize,
 ) -> Result<CatalogImport, String> {
-    // 13 catalog tables plus one validation stage; ImportJob adds one unit per original path.
-    total.store(14, Ordering::Relaxed);
+    // 13 catalog tables, the optional IPTC table (captions, #4043) and one validation stage; ImportJob adds one unit
+    // per original path.
+    total.store(15, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
     ensure_read_active(cancel)?;
     if crate::lightroom_backup::is_backup(path) {
@@ -617,6 +622,14 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let roots: HashMap<_, _> = table("AgLibraryRootFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let folders: HashMap<_, _> = table("AgLibraryFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
+    // the caption each image has in Lightroom's own IPTC table (the cached XMP below may not restate it)
+    let mut captions: HashMap<_, _> = optional_table("AgLibraryIPTC", &mut warnings)?
+        .into_iter()
+        .filter_map(|r| {
+            let caption = text(&r, "caption");
+            (!caption.trim().is_empty()).then(|| (number(&r, "image"), caption.to_string()))
+        })
+        .collect();
     let develops: HashMap<_, _> = optional_table("Adobe_imageDevelopSettings", &mut warnings)?
         .into_iter()
         .map(|r| (number(&r, "image"), (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
@@ -766,6 +779,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             keywords: keywords.remove(&id).unwrap_or_default(),
             history: history.remove(&id).unwrap_or_default(),
             snapshots: snapshots.remove(&id).unwrap_or_default(),
+            caption: captions.remove(&id).unwrap_or_default(),
             original,
         });
     }
@@ -1449,6 +1463,13 @@ fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFra
     Ok(())
 }
 
+/// Lightroom's own caption, over the cached packet's (which can lack it or be older, #4043).
+fn apply_caption(p: &mut Photo, src: &CatalogPhoto) {
+    if !src.caption.is_empty() {
+        p.meta.caption = src.caption.clone();
+    }
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1628,6 +1649,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 warnings.push(format!("image {} XMP: {e}", src.source_id));
             }
         }
+        // Lightroom's own caption, over the cached packet's (which can lack it or be older)
+        apply_caption(&mut p, src);
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
         p.flag = match number(&src.image, "pick") {
             1 => Flag::Pick,

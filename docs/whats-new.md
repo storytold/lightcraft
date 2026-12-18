@@ -2,12 +2,23 @@
 
 ## Unreleased
 
+### Captions from a Lightroom catalog
+- A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
+  lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the
+  catalog, which often doesn't have them (issue #4043).
+
 ### The Before view no longer shows your edits while it renders
 - Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
   longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
   the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
   rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
   original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
+
+### Only you choose the program Edit In starts
+- A control-channel or MCP client can no longer make LightCraft start a program of its choosing (issue #2551). Edit In
+  and Open Original in Other Editor accept an editor named by automation only when it is the one set in
+  Settings ▸ External Editing, or PhotoCraft. Automation can't change those two settings either: `ui.set` refuses
+  them, and nothing it types or pastes into their fields stays. Type your editor there yourself, as before.
 
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
@@ -20,6 +31,11 @@
   overwritten until the link is removed. At `catalog.lock` the library still opens, but without its lock, so a
   second program could open it too until the entry is removed; a warning names the file and says to remove it. A hard
   link is a regular file and is used as before.
+
+### Go back to where a photo's History starts
+- A photo's first edit in History now also lists an **Import** step at the bottom: the photo's settings before that
+  edit. Click it to go back to them; the later steps stay listed until the next edit, as with any History step. Photos
+  that already have History keep their list as it is (issue #4203).
 
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
