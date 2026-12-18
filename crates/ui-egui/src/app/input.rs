@@ -176,6 +176,8 @@ impl LightcraftApp {
             self.cancel_gestures_for_barrier(batch_in_flight, "a modal prompt appeared");
             self.queue_pointer_cleanup();
         }
+        // A library waiting to open owns the keyboard: no key or text reaches a background widget.
+        crate::library_open::filter_raw_input(self, raw);
         // Enforce the stall deadline before injecting another event: a request that expired during
         // a long frame gap must not get one more event on the frame that resumes.
         self.expire_gestures();

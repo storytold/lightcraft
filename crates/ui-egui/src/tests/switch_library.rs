@@ -426,7 +426,14 @@ fn press(h: &mut crate::headless::Headless, key: egui::Key) {
 fn shortcuts_wait_while_a_library_is_opening() {
     let dir = temp("open-pending-keys");
     let second = dir.join("second");
-    lightcraft_engine::Session::new().with_fs().open_library(&second, false).unwrap();
+    // the destination has a photo of its own, so "no key acted there" is not true merely because it is empty
+    let mut seed = lightcraft_engine::Session::new().with_fs();
+    seed.open_library(&second, true).unwrap();
+    seed.close_library().unwrap();
+    seed.open_library(&second, false).unwrap();
+    let second_photo = seed.visible_cloned()[0];
+    let second_rating = seed.catalog.photo(second_photo).expect("the destination's photo").rating;
+    seed.close_library().unwrap();
     let mut session = lightcraft_engine::Session::new().with_fs();
     // a library with photos to rate (as in the first test: created with them, reopened from disk)
     session.open_library(dir.join("first"), true).unwrap();
@@ -455,7 +462,8 @@ fn shortcuts_wait_while_a_library_is_opening() {
     // the last of those keys came in the frame that opened the new library
     assert!(!first_open(&h), "the new library is open: {:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
     assert!(h.app.opening_library.is_none());
-    assert!(h.app.session.catalog.photo(photo).is_none_or(|p| p.rating == 0), "no key acted on the new library");
+    let acted = h.app.session.catalog.photo(second_photo).expect("the destination's photo is there");
+    assert_eq!(acted.rating, second_rating, "no key acted on the new library");
     h.app.run("app.openLibrary", json!({"path": dir.join("first").to_string_lossy()})).unwrap();
     assert_eq!(rating(&h, photo), before, "no key acted on the old library");
     // positive control: with nothing waiting, the same key rates the photo

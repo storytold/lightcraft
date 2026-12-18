@@ -50,6 +50,28 @@ pub fn blocks_input(app: &LightcraftApp) -> bool {
     app.opening_library.is_some()
 }
 
+/// Drop the host's key presses and text while an open waits, before egui sees them: a focused text
+/// field (the Enter Keywords box, say) would otherwise apply its edit to the library being left.
+/// Releases and modifier changes stay, so no key is left held once the message goes.
+pub fn filter_raw_input(app: &LightcraftApp, raw: &mut egui::RawInput) {
+    if !blocks_input(app) {
+        return;
+    }
+    raw.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::Key { pressed: true, .. }
+                | egui::Event::Text(_)
+                | egui::Event::Ime(_)
+                | egui::Event::Copy
+                | egui::Event::Cut
+                | egui::Event::Paste(_)
+                | egui::Event::PasteImage(_)
+                | egui::Event::MiddleClickPaste { .. }
+        )
+    });
+}
+
 /// At the start of a frame: open the waiting library once its message has been shown; a refusal
 /// or failure is a toast (the current library stays open).
 pub fn run_pending(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -70,7 +92,10 @@ pub fn run_pending(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 /// Draw the message of a waiting open over the whole window (which takes no input meanwhile).
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
-    if app.opening_library.as_ref().is_some_and(|p| p.opened) {
+    // (an offscreen draw, for a screenshot, shows the message but leaves the wait as it is: the
+    // window's own draw and shortcut pass count the frames)
+    let offscreen = app.drawing_offscreen;
+    if !offscreen && app.opening_library.as_ref().is_some_and(|p| p.opened) {
         app.opening_library = None;
         ctx.request_repaint();
         return;
@@ -95,6 +120,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         p.galley(r.center() - galley.size() / 2.0, galley, t.text);
         crate::widgets::register(ui, "libraryOpening", r);
     });
-    pending.painted = pending.painted.saturating_add(1);
+    if !offscreen {
+        pending.painted = pending.painted.saturating_add(1);
+    }
     ctx.request_repaint();
 }
