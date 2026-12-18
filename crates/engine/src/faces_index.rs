@@ -494,8 +494,11 @@ impl Index {
         }
         // a blocked archival is retried before writing; the failure is returned so the pending records
         // are kept rather than dropped
-        if self.archival_blocked {
-            self.retry_archival()?;
+        if self.archival_blocked
+            && let Err(e) = self.retry_archival()
+        {
+            // a cache that could not be read at all fails both ways: the load failure is the one reported
+            return Err(if self.load_failed { std::io::Error::other(LOAD_FAILED_MESSAGE) } else { e });
         }
         // a cache that could not be loaded is not written over; it is loaded again from time to time
         self.retry_load(&path);
