@@ -97,10 +97,20 @@ fn recheck_reports_a_deferred_orf_preview_upgrade() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let proxy = smart::encode(&lightcraft_raster::Rgb32f::filled(16, 12, [0.2; 3]), Some(&Default::default())).unwrap();
     std::fs::write(&path, &proxy).unwrap();
+    // Another stale raw in the same pass can be upgraded without replacing a proxy.
+    let mut second = (*photo).clone();
+    second.id = s.catalog.alloc_photo_id();
+    second.file_name = "two.dng".into();
+    let other = dir.0.join("files/two.dng");
+    std::fs::copy(dir.0.join("files/one.dng"), &other).unwrap();
+    second.source = lightcraft_catalog::Source::File { path: other.to_string_lossy().into_owned() };
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(second) }).unwrap();
     let native = s.media.file_probe.clone().unwrap();
     s.media.file_probe = Some(Arc::new(move |path| {
         let mut info = native(path)?;
-        info.format = "ORF".into();
+        if path.ends_with("one.dng") {
+            info.format = "ORF".into();
+        }
         Ok(info)
     }));
     s.media.file_loader = Some(Arc::new(|_, _, _| Err("original disconnected".into())));
@@ -108,6 +118,7 @@ fn recheck_reports_a_deferred_orf_preview_upgrade() {
     crate::recheck::tick(&mut app);
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
     assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _)| t.contains("Smart Previews")), "{:?}", app.ui.toast);
+    assert!(app.ui.toast.as_ref().is_some_and(|(t, _, _)| t.contains("1 raw can now be developed")), "{:?}", app.ui.toast);
     assert!(app.session.catalog.photo(id).unwrap().preview_only_stale());
     assert_eq!(std::fs::read(path).unwrap(), proxy);
 }

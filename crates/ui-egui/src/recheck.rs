@@ -38,18 +38,22 @@ fn start(app: &mut LightcraftApp, plan: impl FnOnce(&mut lightcraft_engine::Sess
             return;
         }
         match recheck::apply(&mut app.session, checked.results) {
-            Ok(_) if !checked.deferred.is_empty() => {
-                app.toast_error(
-                    ctx,
-                    crate::i18n::tr("Some ORF photos still use their previous Smart Previews. Reconnect the originals and recheck the photos."),
-                );
-            }
             Ok(r) => {
-                let n = r.cleared.len();
-                if n == 1 {
-                    app.toast(ctx, crate::i18n::tr("1 raw can now be developed from its raw data"));
-                } else if n > 1 {
-                    app.toast(ctx, crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n));
+                let mut message = match r.cleared.len() {
+                    0 => String::new(),
+                    1 => crate::i18n::tr("1 raw can now be developed from its raw data").to_owned(),
+                    n => crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n),
+                };
+                if !checked.deferred.is_empty() {
+                    if !message.is_empty() {
+                        message.push('\n');
+                    }
+                    message.push_str(crate::i18n::tr(
+                        "Some ORF photos still use their previous Smart Previews. Check that the Smart Previews folder is connected and writable, then recheck the photos.",
+                    ));
+                    app.toast_error(ctx, message);
+                } else if !message.is_empty() {
+                    app.toast(ctx, message);
                 }
             }
             Err(e) => log::warn!("recheck of preview-only raws: {e}"),

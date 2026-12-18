@@ -165,6 +165,7 @@ fn legacy_compressed_orf_and_copies_become_preview_only_without_losing_edits() {
         let p = x.s.catalog.photo(id).unwrap();
         assert_eq!(p.preview_only.as_deref(), Some("Olympus compressed ORF"));
         assert_ne!(p.preview_checked, before.preview_checked, "the legacy support stamp is refreshed");
+        assert_eq!(p.preview_checked, lightcraft_raw::ORF_DECODER_VERSION);
         assert!(!p.develops_raw());
         assert_eq!(*p.develop, *before.develop);
     }
