@@ -663,6 +663,12 @@ mod imp {
         s.faces.peak
     }
 
+    /// What `faces.pump` answers while the scan is not running. An order of the unnamed faces that was started before
+    /// that still finishes, so the answer goes on saying how many have.
+    fn inactive(s: &Session) -> Value {
+        json!({"active": false, "ordersDone": s.faces.arrange.ended, "ordering": s.faces.arrange.is_running(), "saveError": s.faces.save_error()})
+    }
+
     /// `faces.pump`: cheap to call every frame. Takes in what the background worker has finished and, when it is idle,
     /// hands it the next photo with faces to embed. Does nothing (and says so) until recognition is switched on in
     /// Settings with a model chosen.
@@ -678,17 +684,17 @@ mod imp {
         let enabled = s.face_models_dir.clone().is_some_and(|d| enabled_cached(s, &d));
         if !enabled {
             track(s, 0);
-            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
+            return Ok(inactive(s));
         }
         if s.faces.retry_at.is_some_and(|t| Instant::now() < t) {
             track(s, 0);
-            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
+            return Ok(inactive(s));
         }
         let Ok(embedder) = current_with(s, C, false) else {
             // the chosen model is gone or broken: look again in a few seconds, not every frame
             s.faces.retry_at = Some(Instant::now() + Duration::from_secs(3));
             track(s, 0);
-            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
+            return Ok(inactive(s));
         };
         s.faces.retry_at = None;
         let (embedded, _) = collect(s);
@@ -885,7 +891,12 @@ mod imp {
         // the one kept when the run for this state failed
         let older = ordering || s.faces.arrange.is_outdated();
         let named: std::collections::HashSet<&str> = if older {
-            s.catalog.photos().filter(|ph| ph.in_library()).flat_map(|ph| ph.meta.regions.iter().filter_map(|r| r.name.as_deref())).collect()
+            // (the names of faces: a pet or another region with the old name is not that person)
+            s.catalog
+                .photos()
+                .filter(|ph| ph.in_library())
+                .flat_map(|ph| ph.meta.regions.iter().filter(|r| r.kind == RegionKind::Face).filter_map(|r| r.name.as_deref()))
+                .collect()
         } else {
             Default::default()
         };
@@ -1255,7 +1266,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, scanRevisions, ordersDone, ordering, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); it also takes in the order of the unnamed faces (`ordersDone` counts the finished ones, so ask `faces.unnamed` again when it changes; `ordering` says one is being worked out); `scanRevisions` is how many of the catalog's revisions were the scan adding faces; inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
+            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, scanRevisions, ordersDone, ordering, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); it also takes in the order of the unnamed faces (`ordersDone` counts the finished ones, so ask `faces.unnamed` again when it changes; `ordering` says one is being worked out); `scanRevisions` is how many of the catalog's revisions were the scan adding faces; inactive (only `active`, `ordersDone`, `ordering` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
             super::always,
             imp::pump
         ),

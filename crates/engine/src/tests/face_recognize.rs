@@ -671,12 +671,48 @@ fn naming_a_face_does_not_wait_for_the_unnamed_faces_to_be_put_in_order_again() 
 }
 
 #[test]
+fn the_pump_goes_on_saying_how_the_order_of_the_unnamed_faces_is_doing_while_the_scan_is_off() {
+    let d = temp("unnamed-off");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    // an order is started and cannot finish yet
+    let hold = s.faces.arrange.hold.clone();
+    let held = hold.lock().unwrap();
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap()["ordering"], true);
+    let before = s.faces.arrange.ended;
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    let off = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!((off["active"].clone(), off["ordering"].clone(), off["ordersDone"].clone()), (json!(false), json!(true), json!(before)), "{off}");
+    drop(held);
+    // it finishes with the scan still off, and the pump says so: whoever waits for the order hears of it
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let v = s.execute("faces.pump", &json!({})).unwrap();
+        if v["ordersDone"].as_u64() > Some(before) {
+            assert_eq!((v["active"].clone(), v["ordering"].clone()), (json!(false), json!(false)), "{v}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the order never finished: {v}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn an_order_kept_after_a_failed_run_does_not_offer_a_name_nobody_has_any_more() {
     let d = temp("unnamed-failed");
     let (mut s, _) = setup(&d, 64);
     s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
     let (a, b) = two_photos(&s);
-    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    // (a pet with the person's name is not that person: it does not keep the name on offer)
+    let mut pet = region(0.6, Some("Ann"));
+    pet.kind = RegionKind::Pet;
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), pet]);
     set_regions(&mut s, b, vec![region(0.1, None)]);
     s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
     s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
