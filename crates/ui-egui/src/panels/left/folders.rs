@@ -341,9 +341,14 @@ pub(super) fn find_missing_here_item(app: &mut LightcraftApp, ui: &mut egui::Ui,
         .tip(crate::i18n::tr("Looks in this folder and the folders inside it for the library's missing photos, and relinks them"))
         .widget("folderFindMissingHere")
         .show(ui)
-        && let Err(e) = app.run("file.findMissing", json!({"folder": path}))
     {
-        app.toast(ui.ctx(), e);
+        // Checked at the click, not while the menu is open, so no frame stats the folder. A folder that moved or was
+        // deleted outside LightCraft has nothing to search in: point to Locate Missing Files… instead.
+        if !std::path::Path::new(path).is_dir() {
+            app.toast(ui.ctx(), crate::i18n::tr("This folder is not on disk. Use Locate Missing Files… to choose where its files went"));
+        } else if let Err(e) = app.run("file.findMissing", json!({"folder": path})) {
+            app.toast(ui.ctx(), e);
+        }
     }
 }
 
