@@ -243,7 +243,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
-    s.prepare_dng_save()?;
+    let mut prepared = false;
     let mut batch: Vec<PlannedConversion> = Vec::new();
     // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
     // not change until the batch is committed
@@ -267,6 +267,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             ]));
             continue;
+        }
+        if !prepared {
+            s.prepare_dng_save()?;
+            prepared = true;
         }
         let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
@@ -353,9 +357,11 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         for op in &plan.ops {
             if let Op::Relink { id, .. } = op
                 && let Some(previous) = s.catalog.photo(*id)
-                && super::missing::stored_hash(previous).is_none_or(|h| h == plan.input_hash)
             {
-                verified.insert(*id, (plan.original.clone(), plan.input_stamp, output_stamp));
+                // A stale RAW hash rules out reusing faces, but Redo still
+                // has to check the destination against the verified DNG.
+                let input = plan.input_stamp.filter(|_| super::missing::stored_hash(previous).is_none_or(|h| h == plan.input_hash));
+                verified.insert(*id, (plan.original.clone(), input, output_stamp));
             }
         }
         converted.push(json!({"id": plan.id.0, "path": plan.dng.path, "original": plan.original, "reused": plan.reused}));

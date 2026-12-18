@@ -637,6 +637,8 @@ pub struct Session {
     pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
+    /// A cleanup worker must keep its copy if catalog file ownership has changed.
+    cleanup_identity: Arc<()>,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
@@ -821,6 +823,7 @@ impl Session {
             recent_keywords: Vec::new(),
             before: Default::default(),
             import_probes: Default::default(),
+            cleanup_identity: Arc::default(),
             folder_changes: None,
             detector_region_edits: Default::default(),
             activity: Default::default(),
@@ -1220,6 +1223,10 @@ impl Session {
             let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.as_ref());
             #[cfg(not(target_arch = "wasm32"))]
             let discard = retention.filter(|_| !invalidated.is_empty()).map(|r| cmd::previews::DiscardRetention::for_edit(r)).transpose()?;
+            if !invalidated.is_empty() {
+                // Disassociate the weak references captured by pending import cleanups.
+                Arc::make_mut(&mut self.cleanup_identity);
+            }
             let applied = apply(&mut self.catalog, op);
             // A partially applied batch changed the catalog, so refresh its retention and caches too.
             if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
@@ -1250,7 +1257,7 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         for id in replaced {
-            if !preserve_faces.is_some_and(|verified| verified.contains_key(&id)) {
+            if preserve_faces.and_then(|verified| verified.get(&id)?.1).is_none() {
                 self.faces.content_replaced(id);
             }
         }
