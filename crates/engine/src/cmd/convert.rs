@@ -439,7 +439,13 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
-    let mut r = s.execute("library.import", &json!({"paths": [out]}))?;
+    // A photo in Recently Deleted is matched by its content hash too, and that hash may be just as stale: import is
+    // first told to leave a trashed match where it is (`onDeleted: skip`, so it comes back among the duplicates, as a
+    // photo in the library does) and Edit In proves it like any other match before anything brings it back.
+    let import = |s: &mut Session, stale_content: &[u64], on_deleted: &str| {
+        s.execute("library.import", &json!({"paths": [out], "staleContent": stale_content, "onDeleted": on_deleted}))
+    };
+    let mut r = import(s, &[], "skip")?;
     // A library photo import took the render for by content, while its file holds other bytes now: an editor saved over
     // that file, and the content hash the library stored for it went stale. Edit In has just proved that photo is no
     // copy of the render, so the next import is told so (`staleContent`: its stored hash is no proof of a duplicate)
@@ -477,61 +483,77 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
                 "warning": format!("{path} changed on disk since the library read it, and could not be read again ({why}): its photo was left as it was"),
             }));
         }
-        r = s.execute("library.import", &json!({"paths": [out], "staleContent": stale_content}))?;
+        r = import(s, &stale_content, "skip")?;
     }
-    let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
-        // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
-        // is the one to open, and the file just written is an orphan nobody would ever see (#3617), unless import
-        // restored a trashed copy by relinking it to this very file
-        // Use export's expanded, filesystem-safe name. The original stem may contain
-        // leading dots or reserved characters that never made it to disk (#4252).
-        let name = opts.file_name_for(&ph, 1);
-        let existing = r["restored"]
-            .get(0)
-            .and_then(Value::as_u64)
-            .or_else(|| r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()))
-            .and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)))
-            .filter(|p| !p.deleted)
-            .and_then(|p| match &p.source {
-                // only a copy this command could have made (next to the original, named `<name>-Edit…`, or still
-                // stacked with the original as Edit In left it, which survives a rename of either file: same bytes
-                // alone don't make another photo this one's copy) and whose file still holds exactly the render.
-                // Import matched the render against the content hash the library stored for the copy, which goes
-                // stale once an editor saves over the file: only the file itself proves the copy was never changed.
-                Source::File { path }
-                    if (is_edit_copy_name(&name, &dir, path) || s.catalog.stack_of(p.id).is_some_and(|st| st.photos.contains(&id)))
-                        && Path::new(path).is_file()
-                        && (*path == out || crate::import_move::same_bytes(Path::new(&out), Path::new(path)).unwrap_or(false)) =>
-                {
-                    Some((p.id.0, path.clone()))
-                }
-                _ => None,
-            });
-        if existing.as_ref().is_none_or(|(_, path)| *path != out) {
-            let _ = std::fs::remove_file(&out);
+    // what import matched is proved, and it is in Recently Deleted: import may now bring it back (and relink it to the
+    // render when its file is gone), as it does for any file whose photo was trashed
+    if r["imported"].get(0).is_none() && r["duplicates"].get(0).is_some_and(|d| d["existingDeleted"] == json!(true)) {
+        r = import(s, &stale_content, "restore")?;
+    }
+    // every successful return goes through here, so the warnings gathered on the way are never dropped
+    let (copy, path) = match r["imported"].get(0).and_then(Value::as_u64) {
+        Some(new) => {
+            stack_on_top(s, new, id.0);
+            (new, out)
         }
-        return match existing {
-            Some((copy, path)) => {
-                // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a restored
-                // copy left its stack when it was deleted, and one still in it may be under the original or collapsed
-                let shown = s
-                    .catalog
-                    .stack_of(lightcraft_catalog::PhotoId(copy))
-                    .is_some_and(|st| st.photos.contains(&id) && st.top().0 == copy && !st.collapsed);
-                if !shown {
-                    stack_on_top(s, copy, id.0);
-                }
-                Ok(json!({"path": path, "id": copy, "original": id.0}))
-            }
-            None => Err(bad(C, not_added_reason(s, &r))),
-        };
+        None => reused_copy(s, &r, &ph, id, opts, &dir, &out)?,
     };
-    stack_on_top(s, new, id.0);
-    let mut copy = json!({"path": out, "id": new, "original": id.0});
+    let mut copy = json!({"path": path, "id": copy, "original": id.0});
     if !warnings.is_empty() {
         copy["warnings"] = json!(warnings);
     }
     Ok(copy)
+}
+
+/// The render `out` was not added (`r`, its import's report): it is the same bytes as a copy of `original` the library
+/// already has, which is then the one to open → (its id, its path). The file just written is an orphan nobody would ever
+/// see (#3617) and is removed, unless import restored a trashed copy by relinking it to this very file. An error when
+/// the photo import matched is no such copy.
+fn reused_copy(
+    s: &mut Session,
+    r: &Value,
+    ph: &lightcraft_catalog::Photo,
+    original: lightcraft_catalog::PhotoId,
+    opts: &crate::export::ExportOptions,
+    dir: &str,
+    out: &str,
+) -> Result<(u64, String)> {
+    // Use export's expanded, filesystem-safe name. The original stem may contain
+    // leading dots or reserved characters that never made it to disk (#4252).
+    let name = opts.file_name_for(ph, 1);
+    let existing = r["restored"]
+        .get(0)
+        .and_then(Value::as_u64)
+        .or_else(|| r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()))
+        .and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)))
+        .filter(|p| !p.deleted)
+        .and_then(|p| match &p.source {
+            // only a copy this command could have made (next to the original, named `<name>-Edit…`, or still
+            // stacked with the original as Edit In left it, which survives a rename of either file: same bytes
+            // alone don't make another photo this one's copy) and whose file still holds exactly the render.
+            // Import matched the render against the content hash the library stored for the copy, which goes
+            // stale once an editor saves over the file: only the file itself proves the copy was never changed.
+            Source::File { path }
+                if (is_edit_copy_name(&name, dir, path) || s.catalog.stack_of(p.id).is_some_and(|st| st.photos.contains(&original)))
+                    && Path::new(path).is_file()
+                    && (path == out || crate::import_move::same_bytes(Path::new(out), Path::new(path)).unwrap_or(false)) =>
+            {
+                Some((p.id.0, path.clone()))
+            }
+            _ => None,
+        });
+    if existing.as_ref().is_none_or(|(_, path)| path != out) {
+        let _ = std::fs::remove_file(out);
+    }
+    let Some((copy, path)) = existing else { return Err(bad("photo.editExternal", not_added_reason(s, r))) };
+    // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a restored
+    // copy left its stack when it was deleted, and one still in it may be under the original or collapsed
+    let shown =
+        s.catalog.stack_of(lightcraft_catalog::PhotoId(copy)).is_some_and(|st| st.photos.contains(&original) && st.top().0 == copy && !st.collapsed);
+    if !shown {
+        stack_on_top(s, copy, original.0);
+    }
+    Ok((copy, path))
 }
 
 /// The file path of library photo `id`, for a message (empty when it has none).

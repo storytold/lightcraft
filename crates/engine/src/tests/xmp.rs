@@ -2412,6 +2412,94 @@ fn external_edit_again_adds_the_render_when_the_changed_copy_cannot_be_read() {
     }
 }
 
+/// Review of #5593: two copies hold the render's content hash, one changed on disk into bytes this version can't read
+/// and one whose file still holds exactly the render. When import meets the changed copy first (the library indexes the
+/// newer photo of a content hash), Edit In proves and warns about it, then reuses the unchanged copy: that result must
+/// carry the warning. Before, the reuse returned early without the warnings gathered, so neither the command nor the
+/// app's notice said the changed copy was left as it was. When import meets the unchanged copy first, it is reused at
+/// once and the changed copy is never examined (import compares hashes only): there is nothing to warn about.
+#[test]
+fn external_edit_reusing_a_copy_keeps_the_warning_about_a_changed_copy_met_first() {
+    for changed_met_first in [true, false] {
+        let dir = temp_dir(&format!("extedit-reuse-warning-{changed_met_first}"));
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+        let first_path = first["path"].as_str().unwrap().to_string();
+        let first_id = first["id"].as_u64().unwrap();
+        // a second copy of the same render, added after the first
+        let second_path = dir.join("beach-Edit-2.tif").to_string_lossy().to_string();
+        std::fs::copy(&first_path, &second_path).unwrap();
+        let added = s.execute("library.import", &json!({"paths": [second_path], "staleContent": [first_id]})).unwrap();
+        let second_id = added["imported"][0].as_u64().expect("the second copy is a photo of its own");
+        // import meets the newer photo of a content hash first
+        let ((changed, changed_path), (same, same_path)) =
+            if changed_met_first { ((second_id, second_path), (first_id, first_path)) } else { ((first_id, first_path), (second_id, second_path)) };
+        std::fs::write(&changed_path, b"edited in another app").unwrap();
+        let before = serde_json::to_value(&**s.catalog.photo(PhotoId(changed)).unwrap()).unwrap();
+        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+        let at = format!("changed met first {changed_met_first}: {again}");
+        assert_eq!(again["id"], json!(same), "the unchanged copy is reused: {at}");
+        assert_eq!(again["path"], json!(same_path), "{at}");
+        if changed_met_first {
+            let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("the changed copy's warning is kept: {at}"));
+            assert_eq!(warnings.len(), 1, "{at}");
+            assert_eq!(warnings[0]["id"], json!(changed), "{at}");
+            assert_eq!(warnings[0]["path"], json!(changed_path), "{at}");
+            assert_eq!(again["copies"][0]["warnings"], again["warnings"], "{at}");
+        } else {
+            assert!(again.get("warnings").is_none(), "{at}");
+        }
+        let after = serde_json::to_value(&**s.catalog.photo(PhotoId(changed)).unwrap()).unwrap();
+        assert_eq!(after, before, "the changed copy is left as it was: {at}");
+        assert_eq!(std::fs::read(&changed_path).unwrap(), b"edited in another app");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Review of #5593: the first copy was moved to Recently Deleted, then changed on disk into bytes this version can't
+/// read, and the library still holds its old content hash. Import matches the render against that trashed photo; Edit In
+/// proves it is no copy of the render before anything brings it back, so the first Edit In adds the render, leaves the
+/// changed copy in Recently Deleted as it was, and warns about it. Before, import restored it (among `restored`, which
+/// the stale-match check never read), the byte check then rejected it, the render was deleted and Edit In failed.
+#[test]
+fn external_edit_proves_a_trashed_copy_changed_behind_a_stale_hash() {
+    let dir = temp_dir("extedit-trashed-stale");
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+    let first_path = first["path"].as_str().unwrap().to_string();
+    let first_id = PhotoId(first["id"].as_u64().unwrap());
+    s.execute("photo.delete", &json!({"ids": [first_id.0]})).unwrap();
+    assert!(s.catalog.photo(first_id).unwrap().deleted);
+    std::fs::write(&first_path, b"edited in another app").unwrap();
+    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
+    let undo_before = s.undo.len();
+    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("the first Edit In works");
+    assert_eq!(s.undo.len(), undo_before + 1, "Edit In is one undo step");
+    let path = again["path"].as_str().unwrap();
+    assert_ne!(path, first_path, "{again}");
+    let copy = s.catalog.photo(PhotoId(again["id"].as_u64().unwrap())).expect("the render is in the library");
+    assert_ne!(copy.id, first_id);
+    assert_eq!(copy.source, lightcraft_catalog::Source::File { path: path.to_string() });
+    assert!(std::path::Path::new(path).is_file(), "the render is kept");
+    assert!(s.catalog.stack_of(copy.id).is_some_and(|st| st.top() == copy.id && st.photos.contains(&orig)), "on top");
+    // the changed copy stays in Recently Deleted, its record and file as they were
+    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "left as it was");
+    assert_eq!(std::fs::read(&first_path).unwrap(), b"edited in another app");
+    let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("a warning: {again}"));
+    assert_eq!(warnings.len(), 1, "{again}");
+    assert_eq!(warnings[0]["id"], json!(first_id.0));
+    assert_eq!(warnings[0]["path"], json!(first_path));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #3617, review of #3628: the unchanged copy was moved to Recently Deleted and its file is gone. Import then
 /// restores that photo by pointing it at the file just rendered, so that file must be kept.
 #[test]
