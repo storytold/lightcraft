@@ -199,6 +199,7 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
+            lightroom_waiting: Vec::new(),
             lightroom_queue: None,
             lightroom_results: Vec::new(),
             review_pending: None,

@@ -1809,6 +1809,24 @@ impl Session {
         note_upgrade_kept(lib);
     }
 
+    /// Protect presets in preferences as well as smart albums in the log. On a
+    /// library that could not upgrade at open, try before changing either one.
+    /// A failed upgrade then leaves the log available for older-format edits.
+    pub(crate) fn prepare_filter_save(&mut self, filter: &lightcraft_catalog::Filter) -> Result<()> {
+        if !self.library.as_ref().is_some_and(|lib| lib.journal.needs_snapshot_for_filter(filter)) {
+            return Ok(());
+        }
+        self.persist()?;
+        if let Some(lib) = self.library.as_mut()
+            && lib.journal.needs_snapshot_for_filter(filter)
+        {
+            let saved = snapshot_for_upgrade(&mut lib.journal, &self.catalog, 0, self.interaction.as_ref());
+            note_upgrade_kept(lib);
+            saved?;
+        }
+        Ok(())
+    }
+
     /// Compact the log into a snapshot now.
     pub fn compact_library(&mut self) -> Result<()> {
         self.persist()?;

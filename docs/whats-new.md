@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### The Before view no longer shows your edits while it renders
+- Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
+  longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
+  the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
+  rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
+  original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
+
 ### Only you choose the program Edit In starts
 - A control-channel or MCP client can no longer make LightCraft start a program of its choosing (issue #2551). Edit In
   and Open Original in Other Editor accept an editor named by automation only when it is the one set in
@@ -103,6 +110,11 @@
   can't be saved at all, the import goes on and warns, naming the folder, as documented. An `Interop` folder that can't
   be written to at all (or is a link) is refused before any photo is imported, naming it, since the import index must
   be saved there; a failed import-index write now names the file instead of reporting "invalid parameters".
+
+### A taller filmstrip
+- Drag the filmstrip's top edge up to make it taller, with bigger thumbnails and easier-to-read stars, as in
+  Lightroom; double-click the edge for the usual height. From the keyboard, Tab to the edge and use Up and Down,
+  Home for the usual height and End for the tallest. LightCraft remembers the height (issue #4110).
 
 ## 0.23.0 (2026-12-13)
 
