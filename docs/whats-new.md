@@ -18,6 +18,14 @@
 - A floating-point DNG that LightCraft writes stores its white level as a whole number, as the DNG format requires,
   so strict readers accept it.
 
+### One Enter Full Screen row in the macOS View menu
+- On macOS the View menu showed two "Enter Full Screen" rows: LightCraft's and the one macOS adds itself (not with
+  LightCraft in German). Now there is one, LightCraft's. It reads "Exit Full Screen" while the window is full screen
+  and uses the system's key, ⌃⌘F, instead of ⇧⌘F. Windows and Linux are unchanged (⇧Ctrl+F). (A `--memory` session
+  doesn't change the setting that switches macOS's row off, so on a Mac where LightCraft only ever ran that way,
+  macOS's row stays. When a launch argument or an installed profile keeps macOS's row on, LightCraft says so at
+  start.)
+
 ### Captions from a Lightroom catalog
 - A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
   lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the

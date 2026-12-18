@@ -36,6 +36,10 @@ pub const CRASH_REPORTING_UNAVAILABLE: &str = "Crash reporting unavailable";
 /// Heading of a notice that the library's saved map source can't be used, so the map shows OpenStreetMap.
 pub const MAP_SOURCE_UNAVAILABLE: &str = "Map source unavailable";
 
+/// Heading of a notice that a macOS setting outside LightCraft keeps a system menu row on, so the
+/// row can show twice in the menu bar.
+pub const SYSTEM_MENU_ROW_SHOWN: &str = "System menu row shown twice";
+
 /// A notice the user must not miss: its heading (an English translation key) and text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
