@@ -266,7 +266,8 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                     crate::panels::grid::begin_photo_drag(app, *id);
                 }
             }
-            // the same photo actions as the grid and loupe (Restore / Delete Permanently in Recently Deleted)
+            // the same photo actions as the grid and loupe (Restore / Delete Permanently in Recently Deleted); in
+            // Compare and Survey the right-clicked photo is the one the rating rows judge
             host::context_menu_with_badge(ui, &resp, badge.as_ref(), crate::i18n::tr("Photo"), |ui| {
                 crate::panels::grid::context_menu(app, ui, *id);
             });
