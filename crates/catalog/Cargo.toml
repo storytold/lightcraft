@@ -26,6 +26,7 @@ web-time = { workspace = true }
 fault-injection = []
 
 [target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW, O_NONBLOCK, ELOOP and ENXIO for the library's own files (safe_file); MIT OR Apache-2.0
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
