@@ -354,6 +354,8 @@ impl LightcraftApp {
         // After the first library, invalidate state that refers to the previous library's photo IDs.
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            // the aspect ratios picked per photo are of the other library's photos, which share ids with these
+            self.ui.crop_aspect_picked.clear();
             self.ui.second_follow = crate::state::SecondFollow::Normal;
             self.ui.ignored_faces = None;
             self.ui.person_selection = Default::default();

@@ -42,6 +42,30 @@ fn sample() -> CatalogImport {
         skipped: Vec::new(),
     }
 }
+#[test]
+fn file_type_counts_include_video_once_and_virtual_copies_stay_with_their_master() {
+    let mut data = sample();
+    let mut video = data.photos[1].clone();
+    video.source_id = 3;
+    video.uuid = "clip".into();
+    video.path = "/missing/clip.MoV".into();
+    video.image = row(json!({"id_local":3,"fileFormat":"VIDEO"}));
+    data.photos.push(video);
+    refuse_non_media(&mut data);
+    let info = data.inspection(true);
+    assert_eq!(info["fileTypes"], json!({"arw":1, "mov":1}));
+    assert!(info.get("missing").is_none());
+    let mut stills = data.clone();
+    stills.keep_masters(stills.selected_masters(&FileTypes::from(["arw".into()])).unwrap());
+    assert_eq!(stills.photos.len(), 2);
+    assert_eq!(stills.members, data.members);
+    validate(&stills).unwrap();
+    data.keep_masters(data.selected_masters(&FileTypes::from(["mov".into()])).unwrap());
+    assert!(data.members.is_empty());
+    assert_eq!(data.photos.len(), 1);
+    assert!(is_catalog_video(&data.photos[0]));
+}
+
 /// A crafted `.lrcat` that names a program as a photo's original gets no record for it, so
 /// Photo ▸ Edit In ▸ Open Original has nothing to hand the system opener (#2135). Its virtual
 /// copies go with it; the catalog's real photos still import.
@@ -2283,6 +2307,61 @@ fn catalog_with_files(path: &Path, photos: &Path, names: &[&str]) {
     std::fs::write(path, native_catalog_rows(&tables, None)).unwrap();
 }
 
+#[test]
+fn complementary_file_type_imports_reuse_the_complete_recovery_archive() {
+    let root = std::env::temp_dir().join(format!("lightcraft-lrcat-type-archive-{}", std::process::id()));
+    let catalog = root.join("Travel.lrcat");
+    catalog_with_files(&catalog, &root, &["photo.arw", "edit.psd"]);
+    std::fs::remove_dir_all(root.join("Photos")).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(root.join("library"), false).unwrap();
+    let mut first = None;
+    for kind in ["arw", "psd"] {
+        let mut job =
+            crate::lightroom_job::LightroomJob::new(&mut s, catalog.clone(), false).unwrap().with_file_types(Some(FileTypes::from([kind.into()])));
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        assert_eq!(prepared.photo_count(), 1);
+        assert!(prepared.data.photos[0].path.ends_with(kind));
+        let path = prepared.archive_path.unwrap();
+        let archive = crate::lightroom_fixture::read_archive(&path);
+        assert_eq!(archive["photos"].as_array().unwrap().len(), 2, "the recovery copy includes excluded catalog rows");
+        assert_eq!(&path, first.get_or_insert_with(|| path.clone()), "another selection must not consume a retention slot");
+    }
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn excluded_file_types_are_never_probed_or_imported() {
+    let root = std::env::temp_dir().join(format!("lightcraft-lrcat-file-types-{}", std::process::id()));
+    let catalog = root.join("Travel.lrcat");
+    catalog_with_files(&catalog, &root, &["photo.ArW", "edit.PSD"]);
+    let mut s = crate::Session::new().with_fs();
+    assert!(s.execute("library.inspectLightroom", &json!({"path":catalog, "typesOnly":"yes"})).is_err());
+    let request = json!({"path":catalog, "fileTypes":[".ARW"]});
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, catalog.clone(), false)
+        .unwrap()
+        .with_file_types(parse_file_types(&request).unwrap())
+        .with_placeholder_check(|path| {
+            assert!(path.ends_with("photo.ArW"), "probed excluded original: {path:?}");
+            true
+        });
+    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+    assert_eq!(prepared.cloud_only.len(), 1);
+    assert_eq!(prepared.photo_count(), 1);
+    for bad in [json!([]), json!("arw"), json!(["*.arw"]), json!(["tif"])] {
+        assert!(s.execute("library.importLightroom", &json!({"path": catalog, "fileTypes":bad})).is_err());
+        assert!(s.catalog.is_empty());
+    }
+    // Missing originals are normally added as offline photos. Exclusions apply to these too.
+    std::fs::remove_dir_all(root.join("Photos")).unwrap();
+    let report = s.execute("library.importLightroom", &request).unwrap();
+    assert_eq!(report["excludedImages"], 1);
+    assert_eq!(s.catalog.len(), 1);
+    assert_eq!(album_named(&s, "Keepers").photos.len(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A failed import leaves the photos its file step touched as they were: the one it added is gone, the one browsed in
 /// Local is Local again, the one already in the library is unchanged; the undo and redo history are too. The failure
 /// is the catalog step's refusal (a catalog without an id at a path an earlier catalog with one had), after the file
@@ -3064,7 +3143,7 @@ fn an_xmp_packet_past_the_per_image_cap_is_left_out_without_dropping_later_ones(
     let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
     std::fs::remove_file(&path).unwrap();
     let reader = Reader { tables: db.live_tables().unwrap(), db };
-    let (rows, warnings) = reader.xmp_table_within(small.len() + 1).unwrap();
+    let (rows, warnings) = reader.xmp_table_within(small.len() + 1, MAX_XMP_TOTAL, &AtomicBool::new(false)).unwrap();
     assert_eq!(rows.len(), 10);
     assert_eq!(rows.iter().filter(|r| r.contains_key("xmp")).count(), 8, "only the two oversized packets are dropped");
     assert!(!rows[1].contains_key("xmp") && !rows[2].contains_key("xmp") && rows[2]["image"] == 3);
@@ -3112,9 +3191,46 @@ fn a_text_xmp_past_the_per_image_cap_is_left_out_alone() {
     let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
     std::fs::remove_file(&path).unwrap();
     let reader = Reader { tables: db.live_tables().unwrap(), db };
-    let (rows, warnings) = reader.xmp_table_within(12).unwrap();
+    let (rows, warnings) = reader.xmp_table_within(12, MAX_XMP_TOTAL, &AtomicBool::new(false)).unwrap();
     assert_eq!(rows.iter().filter(|r| r.contains_key("xmp")).count(), 2);
     assert!(!rows[1].contains_key("xmp") && warnings.len() == 1 && warnings[0].starts_with("image 2:"), "{warnings:?}");
+}
+
+/// Decoded XMP across `Adobe_AdditionalMetadata` is bounded in total: packets past the catalog-wide budget
+/// are left out without inflating them (reported once), a later packet that still fits is kept, and
+/// cancellation stops the loop immediately.
+#[test]
+fn xmp_packets_past_the_total_budget_are_left_out_with_one_warning_and_respect_cancel() {
+    use SqlValue::{Blob as B, Integer as I, Null as N};
+    let zip = |text: &str| {
+        let mut out = (text.len() as u32).to_be_bytes().to_vec();
+        out.extend(miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 6));
+        out
+    };
+    let big = "x".repeat(512 << 10);
+    let bigger = "x".repeat(768 << 10);
+    let small = "<x:xmpmeta/>";
+    // row 4 has invalid zlib bytes: if the loop tried to inflate a packet that doesn't fit, it would warn per-image
+    let mut unread = (512u32 << 10).to_be_bytes().to_vec();
+    unread.extend([0xff; 8]);
+    // row 2 overflows what is left after row 1; row 3 is small and still fits; row 4 no longer fits
+    let rows = vec![vec![N, I(1), B(zip(&big))], vec![N, I(2), B(zip(&bigger))], vec![N, I(3), B(zip(small))], vec![N, I(4), B(unread)]];
+    let bytes = native_catalog_rows(&[("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", rows)], None);
+    let path = std::env::temp_dir().join(format!("lightcraft-xmp-budget-{}.lrcat", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let (rows, warnings) = reader.xmp_table_within(MAX_XMP_PACKET, 1 << 20, &AtomicBool::new(false)).unwrap();
+    assert_eq!(rows.len(), 4, "every row is still read");
+    let kept = rows.iter().map(|r| r.contains_key("xmp")).collect::<Vec<_>>();
+    assert_eq!(kept, [true, false, true, false], "the packets that fit are kept, even after one that didn't");
+    let left_out = rows.iter().filter(|r| !r.contains_key("xmp")).count();
+    assert_eq!(warnings.len(), 1, "one summary warning, not one per packet: {warnings:?}");
+    assert!(warnings[0].starts_with(&left_out.to_string()), "the warning leads with the number of packets left out: {warnings:?}");
+    assert!(warnings[0].contains("Adobe_AdditionalMetadata"), "the warning names the table: {warnings:?}");
+    assert!(warnings[0].contains("more than 1 MiB"), "the warning names the budget that was exceeded: {warnings:?}");
+    assert_eq!(reader.xmp_table_within(MAX_XMP_PACKET, 1 << 20, &AtomicBool::new(true)).unwrap_err(), "Lightroom import cancelled");
 }
 
 /// A catalog whose settings decode to more than the budget keeps every row, archives the settings that fit, and
