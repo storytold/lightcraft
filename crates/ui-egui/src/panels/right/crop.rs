@@ -390,8 +390,12 @@ fn straighten_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_d
     let from = app.ui.crop_angle_from;
     let (stopped, cancelled) = (out.drag_stopped, out.cancelled);
     if cancelled {
-        // Esc in the value gives up the typed angle and only leaves the field: the next Esc is the crop tool's
+        // Esc in the value gives up the typed angle and only leaves the field, letting the keyboard go as the Angle
+        // field did: the next Esc is the crop tool's
         crate::widgets::take_escape(ui.ctx());
+        if let Some(rec) = craft::ui::runtime::focus::focused_rec(ui.ctx()) {
+            ui.ctx().memory_mut(|memory| memory.surrender_focus(rec.stop.root));
+        }
     }
     // (an angle is kept to hundredths of a degree, as the value shows it)
     crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| straighten(app, (v * 100.0).round() / 100.0, from));
@@ -496,9 +500,15 @@ fn overlay_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let font = Tokens::get(ui.ctx()).font(12.0);
         let names = ["Overlay", "Dragging moves"];
         let widths = names.map(|name| text_width(ui, crate::i18n::tr(name), &font));
-        let half = ui.available_width() * 0.5;
-        let stacked = widths.map(|w| w > half);
-        let col = widths.iter().zip(stacked).filter(|(_, stacked)| !stacked).map(|(w, _)| *w).fold(0.0, f32::max);
+        let avail = ui.available_width();
+        let col = widths.iter().copied().fold(0.0, f32::max);
+        // beside the captions the menu must still show its longest choice whole (with room for Flip Overlay, so
+        // choosing Spiral never moves the row), and both choices of the bar theirs; else the captions go above
+        let longest = overlays.iter().map(|(_, label, _)| text_width(ui, crate::i18n::tr(label), &font)).fold(0.0, f32::max);
+        let menu = longest + 2.0 * 8.0 + 12.0 + 4.0 + SMALL_ICON.x + 4.0;
+        let bar = ["Photo", "Frame"].iter().map(|label| crate::widgets::text_button_size(ui, label)).fold(0.0, f32::max) * 2.0 + 4.0;
+        let beside = col <= avail * 0.5 && col + 8.0 + menu.max(bar) <= avail;
+        let stacked = [!beside; 2];
 
         let flip_shown = matches!(app.ui.crop_overlay, O::Triangle | O::Spiral);
         // scoped to the photo: a menu opened (or a row held) for one photo never picks for another
