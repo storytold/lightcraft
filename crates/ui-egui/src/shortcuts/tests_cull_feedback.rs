@@ -261,7 +261,8 @@ fn the_count_and_the_state_follow_the_interface_language() {
     let german = toast(&mut app).unwrap();
     set_language(Locale::En);
     assert!(german.starts_with(Locale::De.tr("Flagged as Reject")), "{german}");
-    assert_ne!(german, "Flagged as Reject · 3 photos", "the count wording comes from the catalog too");
+    // the count wording is English until the translation repository adds a German one
+    assert_ne!(german, "Flagged as Reject · 3 photos", "the flag text comes from the catalog");
     assert!(german.contains('3'), "{german}");
 }
 
