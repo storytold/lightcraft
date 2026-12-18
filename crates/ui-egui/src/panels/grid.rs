@@ -559,15 +559,18 @@ pub(crate) enum Follow {
     /// Bring the active photo into view.
     Active,
     /// The person asked for another arrangement (a sort, a reshuffle, a date grouping) and nothing
-    /// else changed: the photos moved, so the active photo is brought into view if it was on screen
-    /// before, else the strip starts over at its beginning.
+    /// else changed: the photos moved. The grid brings the active photo into view if it was on screen
+    /// before, else it starts over at the top. The filmstrip has no start-over: it centres the active
+    /// photo when it is outside the strip's view, and does nothing without an active photo.
     NewOrder,
 }
 
 /// Should a scrolling photo strip (`key`: the grid, the filmstrip) bring the active photo into
 /// view on this pass? Yes when the active photo changed since the strip was last drawn, or when
 /// the strip was not drawn on the previous pass (view switch, panel shown again), or when the
-/// person asked for another arrangement (sort key, direction, shuffle or date grouping). Otherwise the scroll position
+/// person asked for another arrangement (sort key, direction, shuffle or date grouping; the grid
+/// then brings the photo into view only if it was on screen, else starts at the top, see
+/// [`Follow::NewOrder`]). Otherwise the scroll position
 /// is the user's: time passing, finished renders, edits to the photo (even one that moves it in
 /// the order, a rating under a rating sort) or a released scroll bar never move it (issue #11).
 pub(crate) fn follow_active(ctx: &egui::Context, key: egui::Id, now: Seen) -> Follow {
