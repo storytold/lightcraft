@@ -205,11 +205,16 @@ fn deferred_dng_upgrade_does_not_block_a_rating() {
     let mut photo = Photo::new(id, Source::File { path: file.to_string_lossy().into() }, "source.orf", "ORF", 8, 8, "");
     photo.kind = MediaKind::Raw;
     catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let jpeg = catalog.alloc_photo_id();
+    let rendered = Photo::new(jpeg, Source::File { path: "other.jpg".into() }, "other.jpg", "JPEG", 8, 8, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(rendered) }).unwrap();
     let store = Flaky { snapshots_only: true, ..Default::default() };
     let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":22,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
     store.files.set("catalog.snap", snapshot.into_bytes());
     store.set_failing(true);
     let mut s = open(&store, false).with_fs();
+    let result = s.execute("photo.convertToDng", &json!({"ids":[jpeg]})).unwrap();
+    assert_eq!(result["skipped"][0][0], jpeg.0);
     assert!(s.execute("photo.convertToDng", &json!({"ids":[id]})).is_err());
     assert!(!file.with_extension("dng").exists() && s.unsaved().is_none());
     s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();

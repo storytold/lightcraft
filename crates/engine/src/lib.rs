@@ -637,6 +637,8 @@ pub struct Session {
     pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
+    /// A cleanup worker must keep its copy if catalog file ownership has changed.
+    cleanup_identity: Arc<()>,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
@@ -821,6 +823,7 @@ impl Session {
             recent_keywords: Vec::new(),
             before: Default::default(),
             import_probes: Default::default(),
+            cleanup_identity: Arc::default(),
             folder_changes: None,
             detector_region_edits: Default::default(),
             activity: Default::default(),
@@ -1214,6 +1217,10 @@ impl Session {
                 _ => {}
             }
         }
+        if !invalidated.is_empty() {
+            // Disassociate the weak references captured by pending import cleanups.
+            Arc::make_mut(&mut self.cleanup_identity);
+        }
         // (a batch that was only partly taken back changed the catalog all the same: what hangs on its photos goes too)
         let applied = apply(&mut self.catalog, op);
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
@@ -1236,7 +1243,7 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         for id in replaced {
-            if !preserve_faces.is_some_and(|verified| verified.contains_key(&id)) {
+            if preserve_faces.and_then(|verified| verified.get(&id)?.1).is_none() {
                 self.faces.content_replaced(id);
             }
         }
