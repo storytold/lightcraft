@@ -490,6 +490,27 @@ one pixel.
   (clicks, keys, drags) has played out. Widget ids for `ui.clickWidget` come from `ui.widgets`
   (e.g. `dropdown:upright`, then `upright:auto` from its menu). A 1600×1000 demo snapshot takes ~1–2 s (debug build).
 
+## Capture date timeline
+
+`library.dateHistogram` counts photos in the current view by capture date. Pass `by` as
+`year` (the default), `month` or `day`. The result includes `by`, a `counts` object keyed
+by ISO date prefixes and an `undated` count. Sorting by name or rating leaves the counts
+alone. Missing or invalid capture dates contribute only to `undated`.
+
+In the app, run `view.timeline` with `{"on":true}` to show the chart above the grid.
+Opening the chart exits full-screen preview. Changing the filter or switching folders
+returns to the first page and cancels any unfinished range, even if the photos stay the same.
+The calendar button in the Filter Bar (`filter:timeline`) toggles it. An explicit `by`
+selects the same intervals as the query. The default `auto` goes from years to months
+to days as you choose bars. A large view shows progress until the count is complete.
+Headless snapshots wait for a visible chart to finish counting.
+
+Activate a bar such as `timeline:2024` or `timeline:2024-02` to filter by that date.
+Drag across bars for an inclusive range in either direction. With a keyboard, Tab to
+the first date, press Shift+Enter, then move to the other end and press Enter.
+**All dates** clears just the date constraints. To set the same range directly, run
+`library.filter` with `{"date":null,"dateFrom":"2024-02","dateTo":"2024-04"}`.
+
 ## Import album picker
 
 In the Import Photos review, `albumPicker:import-album` opens the destination picker.
