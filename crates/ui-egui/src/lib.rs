@@ -58,6 +58,7 @@ pub mod sync;
 pub mod tasks;
 pub mod theme;
 mod thumb;
+mod title_bar;
 pub mod widgets;
 pub mod window_place;
 
@@ -167,7 +168,7 @@ pub struct LightcraftApp {
     pub perf: Perf,
     /// macOS: the host draws the traffic lights over our top bar.
     pub integrated_titlebar: bool,
-    /// The `movable` flag last given to the window (macOS, `craft_window::title_bar::sync_movable`).
+    /// The `movable` flag last given to the window (macOS, `crate::title_bar::sync_movable`).
     pub window_movable: Option<bool>,
     /// The host installed a native menu bar (no in-window menus then).
     pub native_menu: bool,
@@ -432,6 +433,8 @@ pub struct LightcraftApp {
     pub shown_library: Option<u64>,
     /// A background export in progress.
     pub export: Option<export_task::ExportTask>,
+    /// Image exports asked for while `export` runs, started in turn after it (issue #2965).
+    pub export_queue: std::collections::VecDeque<export_task::Queued>,
     /// Background file-system work of other commands (Find Missing Photos, auto import…).
     pub tasks: tasks::Tasks,
     /// The files of the last finished background export (`ui.inspect` → `export.last`).

@@ -444,7 +444,9 @@ impl Headless {
                     self.window_commands.push(c);
                 }
                 // recorded, not carried out: the simulated pointer moves only when a test moves it
-                ViewportCommand::StartDrag | ViewportCommand::CursorPosition(_) | ViewportCommand::CursorGrab(_) => self.window_commands.push(c),
+                ViewportCommand::Minimized(_) | ViewportCommand::StartDrag | ViewportCommand::CursorPosition(_) | ViewportCommand::CursorGrab(_) => {
+                    self.window_commands.push(c)
+                }
                 _ => {}
             }
         }
@@ -462,7 +464,7 @@ impl Headless {
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
             || self.app.import.is_some()
-            || self.app.export.is_some()
+            || self.exporting()
             || self.app.session.denoise_busy()
             // a watermark preview's render, on its own thread: not a render the renderer counts
             || crate::dialogs::export::previews_rendering(&self.view.ctx)
@@ -471,6 +473,12 @@ impl Headless {
             || !self.app.synthetic.is_empty()
             || !self.app.pending_gestures.is_empty()
             || !self.events.is_empty()
+    }
+
+    /// An export runs or waits its turn (issue #2965). A waiting one may be the only export left (it waits for Apple
+    /// Photos) and still needs frames to start, so a run that ends while this is true would drop it.
+    pub fn exporting(&self) -> bool {
+        self.app.export.is_some() || !self.app.export_queue.is_empty()
     }
 
     /// Run frames until nothing is pending (renders finished, input consumed) for a few frames in
