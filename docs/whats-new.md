@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Automatic sources for spots near a photo's edge
+- A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
+  that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
+  (issue #5622). Spots already saved without a source look as they did.
+
 ### Older Nikon raws open with their own white balance
 - A Nikon D70 raw could open nearly colourless with a green cast, because the white balance it records was not read
   (issue #6035). It is now read, so the photo opens close to the camera's JPEG; thumbnails and smart previews are
