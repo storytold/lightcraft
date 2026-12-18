@@ -51,11 +51,57 @@ pub struct ImportTask {
     /// The user chose another photo or view while the import ran.
     moved_on: bool,
     run: Option<ImportRun>,
+    cleanup: lightcraft_engine::import::ImportCleanup,
+    #[cfg(not(target_arch = "wasm32"))]
+    cleanup_result: Option<std::sync::mpsc::Receiver<usize>>,
     /// The import's row in the activity stack (its ✕ and `activity.cancel` set the run's cancel flag).
     guard: Option<lightcraft_engine::activity::TaskGuard>,
 }
 
 impl ImportTask {
+    // Keep this import in the activity stack while the worker checks the
+    // retained files and removes unused copies. No network reads on tick.
+    fn cleanup_done(&mut self, session: &lightcraft_engine::Session) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rx) = &self.cleanup_result {
+            match rx.try_recv() {
+                Ok(failed) => self.failed += failed,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    log::warn!("import cleanup worker stopped before reporting");
+                    self.failed += 1;
+                }
+            }
+            return true;
+        }
+        let Some(job) = std::mem::take(&mut self.cleanup).job(session) else { return true };
+        let work = move || {
+            let failures = job();
+            for (path, reason) in &failures {
+                log::warn!("import: kept {path}: {reason}");
+            }
+            failures.len()
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.failed += work();
+            true
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Err(e) = std::thread::Builder::new().name("lc-import-cleanup".into()).spawn(move || {
+                let _ = tx.send(work());
+            }) {
+                log::warn!("import: could not start duplicate cleanup: {e}");
+                self.failed += 1;
+                return true;
+            }
+            self.cleanup_result = Some(rx);
+            false
+        }
+    }
+
     /// Whether it has its row in the activity list yet (it gets one on its first tick).
     pub fn listed(&self) -> bool {
         self.guard.is_some()
@@ -359,7 +405,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             task.cancelled = true;
         }
     }
-    if !finished {
+    if !finished || !task.cleanup_done(&app.session) {
         app.import = Some(task);
         return;
     }
@@ -372,7 +418,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
     let n = prepared.len();
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     let r = app.session.execute_fn("library.import", |s| {
-        let report = lightcraft_engine::import::commit_prepared(s, opts, now, prepared)?;
+        let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup)?;
         lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
     });
     match r {

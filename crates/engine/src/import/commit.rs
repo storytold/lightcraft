@@ -183,7 +183,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                 let left = copy
                     .take()
                     .ok_or_else(|| std::io::Error::other("missing copy identity"))
-                    .and_then(|copy| copy.remove(&stored, info.content_hash.as_deref()))
+                    .and_then(|copy| copy.remove(&stored, info.content_hash.as_deref(), || true))
                     .err()
                     .map(|e| format!("could not remove the copied raw: {e}. The photo uses the DNG at {dng}"));
                 raw_left = left.map(|reason| Kept { path: stored.clone(), reason });
@@ -307,6 +307,7 @@ fn same_import_file(a: &str, b: &str) -> bool {
         || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
 }
 
+#[derive(Debug)]
 struct RedundantCopy {
     path: String,
     output: Option<CopyOutput>,
@@ -314,29 +315,70 @@ struct RedundantCopy {
     owner: PhotoId,
 }
 
+/// Redundant files from committed batches. The desktop collects these until
+/// the last batch, then runs the readback and removal on a worker.
+#[derive(Debug, Default)]
+pub struct ImportCleanup {
+    copies: Vec<RedundantCopy>,
+    checks: HashMap<PhotoId, RestoreCheck>,
+}
+
+impl ImportCleanup {
+    /// Snapshot the catalog decision without touching the file system.
+    pub fn job(self, s: &Session) -> Option<impl FnOnce() -> Vec<(String, String)> + Send + use<>> {
+        if self.copies.is_empty() {
+            return None;
+        }
+        let current = std::sync::Arc::downgrade(&s.cleanup_identity);
+        // Local, deleted and virtual photos can all reference the output.
+        let mut candidates: std::collections::HashSet<_> = self.copies.iter().map(|copy| normalize_import_path(&copy.path)).collect();
+        for photo in s.catalog.photos() {
+            if let Source::File { path } = &photo.source {
+                candidates.remove(&normalize_import_path(path));
+            }
+        }
+        let pending: Vec<_> = self
+            .copies
+            .into_iter()
+            .filter(|copy| candidates.contains(&normalize_import_path(&copy.path)))
+            .map(|copy| {
+                let owner = s
+                    .catalog
+                    .photo(copy.owner)
+                    .filter(|p| !p.deleted)
+                    .and_then(|photo| Some((photo.library_file()?.to_owned(), crate::cmd::missing::stored_hash(photo)?.to_owned())));
+                (copy, owner)
+            })
+            .collect();
+        Some(move || {
+            let mut failed = Vec::new();
+            for (mut copy, owner) in pending {
+                let check = self.checks.get(&copy.owner);
+                if let Err(error) = copy.remove(owner, check, &current) {
+                    failed.push((copy.path, error));
+                }
+            }
+            failed
+        })
+    }
+}
+
 impl RedundantCopy {
-    fn remove(self, s: &Session, checks: &HashMap<PhotoId, RestoreCheck>, report: &mut ImportReport) {
-        {
-            let id = self.owner;
-            let Some(photo) = s.catalog.photo(id).filter(|p| !p.deleted) else {
-                report.failed.push((self.path, "the owner is unavailable; the redundant output was kept".into()));
-                return;
-            };
-            if photo.library_file().is_some_and(|path| same_import_file(path, &self.path)) {
-                return;
-            }
-            if !photo.library_file().is_some_and(|path| has_verified_content(path, crate::cmd::missing::stored_hash(photo), checks.get(&id))) {
-                report.failed.push((self.path, "the retained source changed; the redundant output was kept".into()));
-                return;
-            }
+    fn remove(&mut self, owner: Option<(String, String)>, check: Option<&RestoreCheck>, current: &std::sync::Weak<()>) -> Result<(), String> {
+        let Some((path, hash)) = owner else {
+            return Err("the owner is unavailable; the redundant output was kept".into());
+        };
+        if same_import_file(&path, &self.path) {
+            return Ok(());
         }
-        let result = self
-            .output
+        if !has_verified_content(&path, Some(&hash), check) || current.strong_count() == 0 {
+            return Err("the retained source changed; the redundant output was kept".into());
+        }
+        self.output
+            .take()
             .ok_or_else(|| std::io::Error::other("unknown copy identity"))
-            .and_then(|output| output.remove(&self.path, self.hash.as_deref()));
-        if let Err(e) = result {
-            report.failed.push((self.path, format!("could not remove the duplicate output: {e}")));
-        }
+            .and_then(|output| output.remove(&self.path, self.hash.as_deref(), || current.strong_count() != 0))
+            .map_err(|e| format!("could not remove the duplicate output: {e}"))
     }
 }
 
@@ -748,7 +790,24 @@ fn check_promotions(s: &Session, prepared: &mut Prepared) {
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
-pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, mut prepared: Prepared) -> crate::Result<ImportReport> {
+pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
+    let mut cleanup = ImportCleanup::default();
+    let mut report = commit_batch(s, opts, now, prepared, &mut cleanup)?;
+    if let Some(job) = cleanup.job(s) {
+        report.failed.extend(job());
+    }
+    Ok(report)
+}
+
+/// Like [`commit_prepared`], leaving duplicate verification and removal to
+/// [`ImportCleanup::job`] after the last batch.
+pub fn commit_batch(
+    s: &mut Session,
+    opts: &ImportOptions,
+    now: &str,
+    mut prepared: Prepared,
+    cleanup: &mut ImportCleanup,
+) -> crate::Result<ImportReport> {
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
@@ -923,7 +982,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, mut pre
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
     // after the catalog publishes its choice, and only when their original identity still matches.
     for copy in batch.cleanup {
-        copy.remove(s, &prepared.restore_checks, &mut report);
+        if let Some(check) = prepared.restore_checks.get(&copy.owner) {
+            cleanup.checks.insert(copy.owner, check.clone());
+        }
+        cleanup.copies.push(copy);
     }
     report_unverified_dng_paths(s, &mut report, unverified_dng_paths);
     if !placed.is_empty() {
@@ -1242,11 +1304,36 @@ mod tests {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let cleanup = RedundantCopy { path: copy.clone(), output: Some(output), hash: Some(hash), owner: id };
         s.commit("Restore", Op::SetDeleted { id, deleted: false }).unwrap();
+        let job = ImportCleanup { copies: vec![cleanup], ..Default::default() }.job(&s).unwrap();
         std::fs::write(path, b"replaced since restore").unwrap();
-        let mut report = ImportReport::default();
-        cleanup.remove(&s, &HashMap::new(), &mut report);
+        let failures = std::thread::spawn(job).join().unwrap();
         assert_eq!(std::fs::read(copy).unwrap(), content);
-        assert_eq!(report.failed.len(), 1);
+        assert_eq!(failures.len(), 1);
+    }
+
+    #[test]
+    fn a_local_photo_can_acquire_the_redundant_output_before_cleanup() {
+        let dir = crate::tests::TestDir::new("local-before-cleanup");
+        let mut s = Session::new();
+        let bytes = b"same pixels";
+        let hash = lightcraft_preview::hash_bytes(bytes).to_string();
+        let mut add = |name: &str, local| {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, bytes).unwrap();
+            let id = s.catalog.alloc_photo_id();
+            let mut photo = Photo::new(id, Source::File { path: path.clone() }, name, "DNG", 1, 1, "");
+            photo.content_hash = Some(hash.clone());
+            photo.local = local;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            (id, path)
+        };
+        let (owner, _) = add("library.dng", false);
+        let (_, path) = add("local.dng", true);
+        let output = CopyOutput::new(std::fs::File::open(&path).unwrap(), Some(&hash), &path);
+        let copy = RedundantCopy { path: path.clone(), output: Some(output), hash: Some(hash), owner };
+        let job = ImportCleanup { copies: vec![copy], ..Default::default() }.job(&s).unwrap();
+        assert!(job().is_empty());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     fn mixed_dng_outputs(converted_first: bool) {

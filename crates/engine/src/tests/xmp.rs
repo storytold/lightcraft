@@ -2169,6 +2169,20 @@ fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
 }
 
 #[test]
+fn redo_checks_the_dng_even_when_the_raw_changed_before_conversion() {
+    let dir = super::TestDir::new("stale-conversion-history");
+    let (mut s, id) = shot_nef_session(&dir);
+    std::fs::write(dir.join("shot.nef"), synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    let result = s.execute("photo.convertToDng", &json!({"ids":[id.0]})).unwrap();
+    let dng = result["converted"][0]["path"].as_str().unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    std::fs::write(dng, b"other pixels").unwrap();
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+    assert_eq!(s.catalog.photo(id).unwrap(), &before);
+}
+
+#[test]
 fn converting_skips_a_new_or_reused_dng_replaced_before_commit() {
     for reuse in [false, true] {
         let dir = super::TestDir::new(&format!("todng-batch-replaced-{reuse}"));
