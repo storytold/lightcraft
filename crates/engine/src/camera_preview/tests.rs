@@ -2837,12 +2837,12 @@ fn a_white_reflection_stays_neutral_in_a_warm_scene() {
     let mut clipped = vec![false; sensor.data.len()];
     clipped[0] = true;
     let look = fit_look(&sensor, &reference, &clipped, None).expect("a full look on the warm midtones");
-    let [red, green, blue] = look.matrix.apply([1.0; 3]);
-    assert!((red - green).abs().max((blue - green).abs()) < 0.05, "reflection {red} {green} {blue}");
-    // Just below clipping the raw pipeline applies the look without rebuilding white.
-    let p = look.matrix.apply([0.35; 3]);
     let correction = look.hue_sat.as_ref().and_then(HueSat::new);
-    let rgb = correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from));
+    let colour = |p: [f64; 3]| correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from));
+    let [red, green, blue] = colour(look.matrix.apply([1.0; 3]));
+    assert!((red - green).abs().max((blue - green).abs()) < 0.05, "reflection {red} {green} {blue}");
+    // A neutral well below clipping, where the raw pipeline applies the look without rebuilding white.
+    let rgb = colour(look.matrix.apply([0.35; 3]));
     let [r, g, b] = displayed(rgb, &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0));
     assert!(g > 0.5 && (r - g).abs().max((b - g).abs()) < 0.05, "edge {r} {g} {b}");
     let [r, g, b] = look.matrix.apply_f32(sensor.data[36]);

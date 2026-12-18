@@ -326,15 +326,15 @@ pub(super) fn fit_attempt(
     // A narrow range of midtone hues can teach a matrix that more than doubles one
     // channel relative to another on white (0.45, 1.19, 1.23 on a warm ILCE-6400
     // still life). The white reflection in the JPEG is too bright to enter the fit.
-    let white = look.matrix.apply([1.0; 3]);
+    let white = rendered_white(&look);
     let skewed = white.into_iter().fold(f64::MIN, f64::max) > 2.0 * white.into_iter().fold(f64::MAX, f64::min);
     // Retain every existing acceptance gate. The retry must improve both the
     // reflection colour and the combined squared error on this same set of pixels.
     if !attempt.profile
         && skewed
-        && let Some(old) = reflection_error(look.matrix, bright)
+        && let Some(old) = reflection_error(&look, bright)
         && let Some((retry, new_error)) = fit_pairs_on(sensor, reference, None, attempt, bright, true)
-        && let Some(new) = reflection_error(retry.matrix, bright)
+        && let Some(new) = reflection_error(&retry, bright)
         && new < old
         && new_error + new < error + old
     {
@@ -343,12 +343,23 @@ pub(super) fn fit_attempt(
     Some(look)
 }
 
+/// Balanced grey as the render shows it before the tone curve: through the matrix, then the
+/// hue/saturation table when the look has one.
+fn rendered_white(look: &CameraLook) -> [f64; 3] {
+    let white = look.matrix.apply([1.0; 3]);
+    match look.hue_sat.as_ref().and_then(HueSat::new) {
+        Some(correction) => correction.apply(white.map(|v| v as f32)).map(f64::from),
+        None => white,
+    }
+}
+
 /// A reflection can clip a photosite and corrupt the sensor proxy's channel ratios. Test the
-/// matrix on balanced grey instead, at the JPEG's luminance. Ignore coloured lights and JPEG
-/// channels at the colour-pair ceiling. Count all reflections as one pixel in the comparison
+/// look on balanced grey instead (matrix and hue/saturation table, as rendered), at the JPEG's
+/// luminance. Skip every pixel with a coloured light or a JPEG channel at the colour-pair
+/// ceiling, all its channels included. Count all reflections as one pixel in the comparison
 /// with the held-out midtones, so a large white sky gets no more weight than a single glint.
-fn reflection_error(matrix: Mat3, bright: &HighlightCheck) -> Option<f64> {
-    let white = matrix.apply([1.0; 3]);
+fn reflection_error(look: &CameraLook, bright: &HighlightCheck) -> Option<f64> {
+    let white = rendered_white(look);
     let light = luma(white);
     if light <= 0.0 {
         return None;
