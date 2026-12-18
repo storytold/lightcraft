@@ -96,6 +96,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         metadata_preset,
         convert_dng: bool_or(p, "dng", false),
         backup,
+        import_anyway: strs(p, "importAnyway").into_iter().collect(),
         local: bool_or(p, "local", false),
         // (only the Lightroom import makes records of duplicates)
         read_duplicates: false,

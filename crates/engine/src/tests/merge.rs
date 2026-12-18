@@ -78,6 +78,34 @@ fn hdr_merge_command_creates_and_imports_a_dng() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A repeat still reuses the result when its only catalog record is an Import Anyway copy.
+#[test]
+fn repeat_merge_reuses_an_import_anyway_copy() {
+    use crate::merge::{MergeFinish, MergeJob, MergeKind, MergeOutput};
+    use lightcraft_catalog::{Op, PhotoId};
+    let dir = temp_dir("hdr-import-anyway");
+    let bytes = lightcraft_merge::synth::bracket_dngs(64, 48, &[0.0]).unwrap().remove(0);
+    let original = dir.join("result.dng").to_string_lossy().into_owned();
+    let copy = dir.join("result-copy.dng").to_string_lossy().into_owned();
+    std::fs::write(&original, &bytes).unwrap();
+    std::fs::write(&copy, &bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    let original_id = PhotoId(import(&mut s, vec![original.clone()])[0]);
+    let r = s.execute("library.import", &json!({"paths": [copy], "importAnyway": [copy]})).unwrap();
+    assert_eq!(r["importedAnyway"], 1, "{r}");
+    let copy_id = r["imported"][0].as_u64().unwrap();
+    s.catalog.apply(Op::RemovePhoto { id: original_id }).unwrap();
+    let job = MergeJob {
+        kind: MergeKind::Hdr { hdr: Default::default() },
+        finish: MergeFinish::default(),
+        sources: vec![(original_id, original)],
+        preview: None,
+        read: std::sync::Arc::new(|_| Err("the merge bytes are already available".into())),
+    };
+    let r = s.finish_merge(&job, MergeOutput { dng: bytes, preview: None, crop: None, info: json!({}) }).unwrap();
+    assert_eq!((r["id"].as_u64(), r["reused"].as_bool()), (Some(copy_id), Some(true)), "{r}");
+}
+
 /// An HDR merge keeps the reference frame's lens corrections. The sources carry an off-centre `WarpRectilinear` and
 /// `FixVignetteRadial` for their active area and have a default crop; the merged DNG must give "Enable Profile
 /// Corrections" the same correction as the reference photo, upright and for a vertical bracket (whose DNG keeps the

@@ -521,17 +521,27 @@ pub(crate) fn content_facts_op(
     info: &crate::media::ProbeInfo,
 ) -> Option<Op> {
     let preview_checked = lightcraft_catalog::preview_stamp_for(format, &info.preview_only);
-    let same = info.content_hash == ph.content_hash
+    // (a Duplicate's hash is its original's plus a suffix: the same content)
+    let same = info.content_hash.as_deref().map(crate::sync::base_hash) == ph.content_hash.as_deref().map(crate::sync::base_hash)
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
         && preview_checked == ph.preview_checked;
-    (!same).then(|| Op::SetContent {
+    if same {
+        return None;
+    }
+    // A fresh byte digest replaces the old digest, not the identity of an independent copy.
+    let suffix = ph.content_hash.as_deref().and_then(|h| h.split_once(":dup")).map(|(_, suffix)| suffix);
+    let content_hash = info.content_hash.clone().map(|h| match suffix {
+        Some(s) => format!("{h}:dup{s}"),
+        None => h,
+    });
+    Some(Op::SetContent {
         id,
         width: info.width,
         height: info.height,
         file_size: info.file_size,
-        content_hash: info.content_hash.clone(),
+        content_hash,
         preview_only: info.preview_only.clone(),
         preview_checked,
     })
