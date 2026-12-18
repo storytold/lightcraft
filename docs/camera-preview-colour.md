@@ -323,6 +323,11 @@ A proxy older than the constant is brought up to date by the existing Build Smar
 - when the original can't be read (offline drive), the proxy and its curve are kept exactly as they are (`staleKept`). The old version in its header is the mark: the next Build Smart Previews with the original online rebuilds it. A rebuilt proxy carries the current version, so nothing is rebuilt twice. A proxy is only ever rebuilt from the original, never from another proxy;
 - the two never write the same proxy at once: each proxy is checked and written under one lock.
 
+Older RAW Smart Previews may have a content-only name. LightCraft can still use them when their stored decoder
+facts agree with the catalog. Without those facts, it cannot tell sensor data from the embedded JPEG. For an
+unusable preview, reconnect the original and choose **Build Smart Previews**. When the original is offline,
+the opening scan leaves the file in place and finishes so it need not scan the whole library on each open.
+
 A raw's proxy also holds the source its decode made, which the fit does not decide: previews of sensors too small to
 bin at preview size are demosaiced like full-size developments. `SOURCE_VERSION` in `crates/engine/src/smart.rs` is
 that decode's version, recorded as `source_version` (missing or malformed: 0). **Bump it in any change that makes a
