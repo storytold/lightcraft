@@ -135,3 +135,21 @@ fn masking_text_stays_inside_a_narrow_german_panel() {
         assert!(bounds.left() >= -0.5 && bounds.right() <= width + 0.5, "{:?} is painted outside the panel: {bounds:?}", text.galley.job.text);
     }
 }
+
+/// The four actions of the selected mask share one row in a narrow German panel, side by side and inside it.
+#[test]
+fn mask_actions_share_one_row_in_a_narrow_german_panel() {
+    let width = 250.0;
+    let (_, widgets) = panel(width, 1.0, Locale::De, false);
+    let rects: Vec<Rect> = ["maskAddComp", "maskSubComp", "maskIntComp", "maskInvert"]
+        .iter()
+        .map(|id| widgets.iter().find(|(w, _)| w == &format!("button:{id}")).unwrap_or_else(|| panic!("no button:{id}")).1)
+        .collect();
+    for (i, r) in rects.iter().enumerate() {
+        assert!((r.top() - rects[0].top()).abs() <= 1.0, "action {i} is on another row: {r:?} vs {:?}", rects[0]);
+        assert!(r.left() >= 0.0 && r.right() <= width, "action {i} is outside the panel: {r:?}");
+        if let Some(next) = rects.get(i + 1) {
+            assert!(r.right() <= next.left(), "action {i} overlaps the next: {r:?} {next:?}");
+        }
+    }
+}

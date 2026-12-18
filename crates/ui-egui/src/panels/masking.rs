@@ -518,16 +518,18 @@ fn component_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_dev
 /// while it is the tool, and Refine Edges.
 fn shape_tools(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &lightcraft_develop::Mask) {
     egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(6.0, 6.0)).show(ui, |ui| {
-        // wraps: the four actions are wider than a narrow panel
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            let add = text_button(ui, "maskAddComp", crate::i18n::tr("Add"), false);
+        // one row of four equal icon buttons: the words wrapped into two rows in a narrow German panel
+        let gap = 6.0;
+        let size = vec2((ui.available_width() - 3.0 * gap) / 4.0, 30.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let add = mask_action(ui, "maskAddComp", Icon::MaskAdd, size, false, "Add", true);
             opener_menu(ui, &add, "maskAddComp", "Add", |ui| component_menu(app, ui, "add", "maskAddComp"));
-            let sub = text_button(ui, "maskSubComp", crate::i18n::tr("Subtract"), false);
+            let sub = mask_action(ui, "maskSubComp", Icon::MaskSubtract, size, false, "Subtract", true);
             opener_menu(ui, &sub, "maskSubComp", "Subtract", |ui| component_menu(app, ui, "subtract", "maskSubComp"));
-            let int = text_button(ui, "maskIntComp", crate::i18n::tr("Intersect"), false);
+            let int = mask_action(ui, "maskIntComp", Icon::MaskIntersect, size, false, "Intersect", true);
             opener_menu(ui, &int, "maskIntComp", "Intersect", |ui| component_menu(app, ui, "intersect", "maskIntComp"));
-            if text_button(ui, "maskInvert", crate::i18n::tr("Invert"), m.invert).clicked() {
+            if craft::ui::contract::clicked(&mask_action(ui, "maskInvert", Icon::Invert, size, m.invert, "Invert", false)) {
                 let _ = app.run("mask.invert", json!({}));
             }
         });
@@ -540,6 +542,22 @@ fn shape_tools(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &ligh
     }
     const REFINE: ControlSpec = spec("refine", "Refine Edges", 0.0, 100.0, 1.0, 0, Track::Plain);
     mask_local_scalar(app, ui, (id, m.id), &REFINE, m.refine);
+}
+
+/// One of the mask's action buttons: a filled icon button also known to automation as `button:{id}` (as when it was
+/// a text button). `menu` marks a button that opens a menu with a caret in its corner.
+fn mask_action(ui: &mut egui::Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, name: &str, menu: bool) -> egui::Response {
+    let response = crate::widgets::icon_button_filled(ui, id, icon, size, active, true, name).response;
+    if !measuring(ui) {
+        crate::widgets::register_response(format!("button:{id}"), response.rect, &response);
+        if menu {
+            let at = response.rect.right_bottom() - vec2(5.0, 5.0);
+            let tri = vec![pos2(at.x - 6.0, at.y - 4.0), pos2(at.x, at.y - 4.0), pos2(at.x - 3.0, at.y)];
+            let dim = Tokens::get(ui.ctx()).text_dim;
+            ui.painter().add(egui::Shape::convex_polygon(tri, dim, Stroke::NONE));
+        }
+    }
+    response
 }
 
 /// The selected mask's adjustments: Effect, Amount, the groups of sliders and Lens Blur.
@@ -1458,12 +1476,20 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                         .size(11.5),
                 );
                 let picking = app.ui.tool == "colorRange";
-                if text_button(ui, &format!("colorPick{comp}"), crate::i18n::tr("Pick"), picking)
-                    .on_hover_text(crate::i18n::tr("Click the photo to pick a colour; ⇧-click adds more (up to 5)"))
-                    .clicked()
-                {
-                    app.ui.tool = if picking { String::new() } else { "colorRange".into() };
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let id = format!("colorPick{comp}");
+                    let pick = crate::widgets::icon_button_filled(ui, &id, Icon::Picker, vec2(36.0, 26.0), picking, true, "Pick");
+                    if !measuring(ui) {
+                        crate::widgets::register_response(format!("button:{id}"), pick.response.rect, &pick.response);
+                        // the tooltip is the name; the longer hint is what a screen reader adds
+                        ui.ctx().accesskit_node_builder(pick.response.id, |node| {
+                            node.set_description(crate::i18n::tr("Click the photo to pick a colour; ⇧-click adds more (up to 5)").to_owned());
+                        });
+                    }
+                    if pick.clicked() {
+                        app.ui.tool = if picking { String::new() } else { "colorRange".into() };
+                    }
+                });
             });
             let spec = ControlSpec {
                 id: "refine",
@@ -1827,7 +1853,7 @@ fn describe_field(app: &mut LightcraftApp, ui: &mut egui::Ui, new_mask: bool) {
 /// menu from the others'. Nothing is drawn while only measuring.
 fn opener_menu(
     ui: &mut egui::Ui,
-    opener: &crate::widgets::TextButtonOutput,
+    opener: &egui::Response,
     key: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
     mut body: impl FnMut(&mut egui::Ui),
@@ -1838,24 +1864,24 @@ fn opener_menu(
     }
     // The open state lives here, a pass at a time: a menu whose opener stops drawing closes.
     let pass = ui.ctx().cumulative_pass_nr();
-    let open_id = opener.response.id.with("mask-opener-menu-open");
+    let open_id = opener.id.with("mask-opener-menu-open");
     let mut open = ui
         .data(|d| d.get_temp::<(u64, bool)>(open_id))
         .filter(|(last, _)| *last == pass || last.saturating_add(1) == pass)
         .is_some_and(|(_, open)| open);
     // Escape closes it while the keyboard is still on the button, outside the menu: a long press opens it there, and
     // the button has no use for the Escape the runtime hands it.
-    let opener_id = opener.response.id;
+    let opener_id = opener.id;
     // The button's own activation (pointer, long release, keyboard) toggles it; Manual, as the presets menu does, so
     // the menu's pointer trigger does not toggle it a second time.
-    if opener.clicked() {
+    if craft::ui::contract::clicked(opener) {
         open = !open;
     }
     let layer_id = open_id.with("layer");
     let menu_layer = ui.data(|d| d.get_temp::<egui::LayerId>(layer_id));
     Menu::new(crate::i18n::tr(label).to_owned())
         .id_salt(("mask-opener-menu", key))
-        .opened_by(&opener.response, Trigger::Manual)
+        .opened_by(opener, Trigger::Manual)
         .open(Bind::bound(&mut open))
         .show(ui, |ui, _| {
             // the rows' layer, so a later Escape on a row is known to be this menu's

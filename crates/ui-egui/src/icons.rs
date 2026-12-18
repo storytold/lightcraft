@@ -79,6 +79,12 @@ pub enum Icon {
     RotateDrag,
     Flip,
     Invert,
+    /// Two overlapping discs, all filled: the mask grows by the new part.
+    MaskAdd,
+    /// A disc with a bite taken out by a second, outlined one: the new part is cut away.
+    MaskSubtract,
+    /// Two outlined discs with the overlap filled: only where both apply.
+    MaskIntersect,
     Dots,
     Video,
     Heart,
@@ -606,6 +612,50 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
                 color,
                 Stroke::NONE,
             ));
+        }
+        MaskAdd => {
+            pen.dot(7.5, 10.0, 5.5);
+            pen.dot(12.5, 10.0, 5.5);
+        }
+        MaskSubtract => {
+            // The left disc less the right one, as a strip of triangles between the left circle's outer arc and the
+            // right circle's arc inside it: no face colour has to be painted over the bite.
+            let theta = (2.5f32 / 5.5).acos();
+            let n = 16;
+            let sweep = |from: f32, span: f32, cx: f32, i: usize| {
+                let a = from + span * i as f32 / n as f32;
+                pen.pt(cx + 5.5 * a.cos(), 10.0 + 5.5 * a.sin())
+            };
+            let mut mesh = egui::epaint::Mesh::default();
+            for i in 0..=n {
+                mesh.colored_vertex(sweep(theta, std::f32::consts::TAU - 2.0 * theta, 7.5, i), color);
+                mesh.colored_vertex(sweep(std::f32::consts::PI - theta, 2.0 * theta, 12.5, i), color);
+            }
+            for i in 0..n as u32 {
+                let q = 2 * i;
+                mesh.add_triangle(q, q + 1, q + 2);
+                mesh.add_triangle(q + 1, q + 2, q + 3);
+            }
+            pen.p.add(Shape::mesh(mesh));
+            pen.circle(12.5, 10.0, 5.5);
+        }
+        MaskIntersect => {
+            // The lens is convex: the left circle's arc inside the right one, then the right circle's inside the left.
+            let theta = (2.5f32 / 5.5).acos();
+            let n = 12;
+            let arc = |from: f32, cx: f32| -> Vec<Pos2> {
+                (0..=n)
+                    .map(|i| {
+                        let a = from + 2.0 * theta * i as f32 / n as f32;
+                        pen.pt(cx + 5.5 * a.cos(), 10.0 + 5.5 * a.sin())
+                    })
+                    .collect()
+            };
+            let mut lens = arc(-theta, 7.5);
+            lens.extend(arc(std::f32::consts::PI - theta, 12.5));
+            pen.p.add(Shape::convex_polygon(lens, color, Stroke::NONE));
+            pen.circle(7.5, 10.0, 5.5);
+            pen.circle(12.5, 10.0, 5.5);
         }
         Video => {
             pen.rect(2.5, 5.0, 13.0, 15.0, 1.5);
