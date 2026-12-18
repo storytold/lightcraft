@@ -327,6 +327,20 @@ fn has_person(p: &Photo, name: &str) -> bool {
 }
 
 impl Filter {
+    /// Constraints outside the rule group retained by both a smart album preview and
+    /// `album.setRules` with `replace`. A JPEG filter over a Raw or Video album is
+    /// an empty intersection, not a request to replace the album's media kind.
+    pub fn album_rule_scope(&self) -> Self {
+        Self {
+            library_folder: self.library_folder.clone(),
+            album: self.album,
+            missing: self.missing.clone(),
+            jpeg_only: self.jpeg_only,
+            kind: if self.jpeg_only { self.kind } else { None },
+            ..Default::default()
+        }
+    }
+
     /// The labels that `label` and `labels` (with [`Filter::unlabeled`]) let through together (they
     /// AND), in `labels`' order; `None` when neither is set, empty when they exclude each other or
     /// only the photos without a label pass ([`Filter::unlabeled_shown`]). The chip and the filter
