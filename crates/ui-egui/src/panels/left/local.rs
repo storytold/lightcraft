@@ -1001,14 +1001,14 @@ mod tests {
         use super::super::rows::{set_tree_open_at, tree_inside_at};
         let ctx = egui::Context::default();
         let mut admitted = super::LocalExpandAdmitted::with_limit(1);
-        let root = egui::Id::new("first-place");
+        let root = egui::Id::unique("first-place");
         let first = root.with("first-child");
         set_tree_open_at(&ctx, root, true, true);
         let stamp = tree_inside_at(&ctx, root, None).unwrap();
         assert!(admitted.admit(stamp, first));
 
         for n in 0..64 {
-            let place = egui::Id::new(("other-place", n));
+            let place = egui::Id::unique(("other-place", n));
             set_tree_open_at(&ctx, place, true, true);
             assert!(admitted.admit(tree_inside_at(&ctx, place, None).unwrap(), place.with("child")));
         }
