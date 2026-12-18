@@ -19,6 +19,8 @@ struct Flaky {
     snapshots_only: bool,
     /// Only appends fail (a dead log handle; fresh files can still be written).
     appends_only: bool,
+    /// Simulate running out of space just after the upgrade snapshot.
+    full_after_snapshot: bool,
 }
 
 impl Flaky {
@@ -44,7 +46,11 @@ impl Store for Flaky {
         if self.failing() && !self.appends_only {
             return Err(std::io::Error::other("disk full"));
         }
-        self.files.write_atomic(name, data)
+        self.files.write_atomic(name, data)?;
+        if self.full_after_snapshot && name == "catalog.log" && data.is_empty() {
+            self.set_failing(true);
+        }
+        Ok(())
     }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         if self.failing() && !self.snapshots_only {
@@ -209,6 +215,26 @@ fn a_missing_preset_cannot_be_read_without_its_condition_by_an_older_build() {
     assert_eq!(s.filter_presets[0].filter.missing.as_deref(), Some("caption"));
     let (_, _, report) = lightcraft_catalog::Journal::open(Box::new(store.crash_copy())).unwrap();
     assert!(report.upgraded_from.is_none(), "the snapshot must already be current when the preset is written");
+}
+
+#[test]
+fn a_jpeg_album_write_after_flushing_older_changes_reports_failure() {
+    use lightcraft_catalog::{Album, Catalog, Op};
+    let store = Flaky { full_after_snapshot: true, ..Default::default() };
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":21,\"seq\":0,\"catalog\":{}}}\n", Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    // The next command can flush this older change and upgrade the snapshot, but its own append fails.
+    let first = Album::new(s.catalog.alloc_album_id(), "Earlier");
+    s.commit("Earlier", Op::AddAlbum { album: first }).unwrap();
+    store.set_failing(false);
+    let result = s.execute("album.createSmart", &json!({"name":"JPEG", "rules":{"jpegOnly":true}}));
+    assert!(s.unsaved().is_some(), "the new album is still waiting for the log: {result:?}");
+    assert!(matches!(result, Err(EngineError::NotSaved(_))), "{result:?}");
+    store.set_failing(false);
+    s.persist().unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.to_snapshot(), s.catalog.to_snapshot());
 }
 
 #[test]

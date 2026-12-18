@@ -2479,7 +2479,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
         .and_then(Value::as_u64)
         .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)).filter(|a| a.is_smart()).cloned());
     app.ui.dialog = Some(match album {
-        Some(a) => Dialog::smart_rules(
+        Some(a) => Dialog::smart_rules_from(
             Some(a.id.0),
             a.name.clone(),
             // older rules read as they always matched (RuleSet::upgrade)
@@ -2492,6 +2492,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
                 })
                 .unwrap_or_default(),
             None,
+            Some(a),
         ),
         None => Dialog::smart_rules(
             None,

@@ -328,15 +328,15 @@ fn has_person(p: &Photo, name: &str) -> bool {
 
 impl Filter {
     /// Constraints outside the rule group retained by both a smart album preview and
-    /// `album.setRules` with `replace`. A JPEG filter over a Raw or Video album is
-    /// an empty intersection, not a request to replace the album's media kind.
+    /// `album.setRules` with `replace`. Kind and JPEG are independent constraints.
+    /// Clearing one must keep the other across later edits.
     pub fn album_rule_scope(&self) -> Self {
         Self {
             library_folder: self.library_folder.clone(),
             album: self.album,
             missing: self.missing.clone(),
             jpeg_only: self.jpeg_only,
-            kind: if self.jpeg_only { self.kind } else { None },
+            kind: self.kind,
             ..Default::default()
         }
     }

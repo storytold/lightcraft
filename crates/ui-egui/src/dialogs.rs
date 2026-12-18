@@ -1043,6 +1043,9 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 /// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
 /// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed.
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
+    if smart_album_conflict(app, dlg).is_some() {
+        return false;
+    }
     let rename_blocked = match dlg {
         Dialog::RenamePerson { from, to, merge } => {
             let plan = person_rename_plan(&app.session.catalog, from, to);
@@ -1556,6 +1559,16 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     });
 }
 
+/// Another client can edit a smart album while the dialog is open. Only the
+/// name and rules are written here. Changes to photos or the cover are fine.
+fn smart_album_conflict(app: &LightcraftApp, dlg: &Dialog) -> Option<&'static str> {
+    let Dialog::SmartRules { original: Some(original), .. } = dlg else { return None };
+    if app.session.catalog.album(original.id).is_some_and(|a| a.name == original.name && a.smart == original.smart) {
+        return None;
+    }
+    Some(crate::i18n::tr("This smart album changed. Reopen it to review the current rules before saving."))
+}
+
 /// A saved view that matches nothing regardless of its stored criteria.
 fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_catalog::Filter> {
     id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
@@ -1565,6 +1578,7 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
 
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
+    let conflict = smart_album_conflict(app, dlg);
     let Dialog::SmartRules { id, name, rules, instance, allow_matching, cleared, .. } = dlg else { return };
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if real {
@@ -1590,6 +1604,13 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     // also covers Escape-reason Revert and must not be treated as proof of a physical key.
     *close |= eligible && shown.escaped;
     ui.add_space(6.0);
+    if let Some(message) = conflict {
+        let status = ui.label(egui::RichText::new(message).color(t.caution));
+        if real {
+            crate::widgets::announce_live(&status);
+        }
+        return;
+    }
     if let Some(saved) = no_match_album(app, *id).cloned() {
         smart_rules_no_match_body(app, ui, allow_matching, saved);
         return;
@@ -1602,16 +1623,16 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
         dialog_check(ui, name, label, &mut keep);
         *removed = !keep;
     };
-    if let Some(filter) = saved.filter(|f| f.jpeg_only) {
+    if saved.is_some_and(|f| f.jpeg_only) {
         condition("field:smartJpeg", "JPEG photos only", &mut cleared.jpeg);
-        if let Some(kind) = filter.kind {
-            let label = match kind {
-                lightcraft_catalog::MediaKind::Image => "Photos only",
-                lightcraft_catalog::MediaKind::Raw => "Raw files only",
-                lightcraft_catalog::MediaKind::Video => "Videos only",
-            };
-            condition("field:smartKind", label, &mut cleared.kind);
-        }
+    }
+    if let Some(kind) = saved.and_then(|f| f.kind) {
+        let label = match kind {
+            lightcraft_catalog::MediaKind::Image => "Photos only",
+            lightcraft_catalog::MediaKind::Raw => "Raw files only",
+            lightcraft_catalog::MediaKind::Video => "Videos only",
+        };
+        condition("field:smartKind", label, &mut cleared.kind);
     }
     if let Some(field) = saved.and_then(|f| f.missing.as_deref()) {
         let label = lightcraft_catalog::rules::choice_label("missing", field).unwrap_or(field);
