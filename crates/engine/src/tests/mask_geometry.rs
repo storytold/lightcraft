@@ -1027,3 +1027,123 @@ fn erasing_a_mask_with_no_shapes_takes_from_what_it_selects() {
         assert_eq!(a[4 * 20 + 4] > 0.99, invert, "invert {invert}: elsewhere is as it was");
     }
 }
+
+/// A mask of one radial at the centre (radius 0.45 of the 20 × 20 render, no feather), selected, optionally inverted.
+fn big_radial(invert: bool) -> Session {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.45, ry: 0.45, angle: 0.0, feather: 0.0, invert: false };
+    d.masks = vec![Mask {
+        id: 1,
+        invert,
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }],
+        ..Default::default()
+    }];
+    s.set_develop(id, d, "Radial").unwrap();
+    s.active_mask = Some(1);
+    s
+}
+
+/// Sends a stroke at `at` (paint, or erase) to the selected mask and asserts the invariant of #5582 on mask 0: paint
+/// never shrinks the visible selection and erase never grows it, and the stroke has its effect where it lands (the
+/// pixel under `at` is selected after paint, unselected after erase). `extra` adds request fields (`continue`).
+fn stroke_keeps_the_invariant(s: &mut Session, points: serde_json::Value, erase: bool, extra: serde_json::Value, what: &str) {
+    let at = points.as_array().and_then(|p| p.last()).cloned().unwrap();
+    let (x, y) = (at[0].as_f64().unwrap(), at[1].as_f64().unwrap());
+    let px = (y * 20.0) as usize * 20 + (x * 20.0) as usize;
+    let before = rendered(s, 0);
+    let mut req = json!({"points": points, "size": 0.15, "feather": 0, "erase": erase});
+    if let (Some(r), Some(e)) = (req.as_object_mut(), extra.as_object()) {
+        r.extend(e.clone());
+    }
+    s.execute("mask.brushStroke", &req).unwrap();
+    let after = rendered(s, 0);
+    let mask = &active_dev(s).masks[0];
+    for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+        let (bx, by) = (i % 20, i / 20);
+        if erase {
+            assert!(*a <= *b + 1e-6, "{what}: an erase grew ({bx}, {by}) {b} → {a}: {mask:?}");
+        } else {
+            assert!(*a >= *b - 1e-6, "{what}: paint shrank ({bx}, {by}) {b} → {a}: {mask:?}");
+        }
+    }
+    if erase {
+        assert!(after[px] < 0.01, "{what}: the erased spot ({x}, {y}) stays selected: {}: {mask:?}", after[px]);
+    } else {
+        assert!(after[px] > 0.99, "{what}: the painted spot ({x}, {y}) is not selected: {}: {mask:?}", after[px]);
+    }
+}
+
+/// Review of #5582: on a radial, an erase at its centre starts a Subtract brush and a paint stroke there a new Add
+/// brush. That Add brush is the stroke's, not the user's: a later erase elsewhere inside the radial is refused by it
+/// and starts a Subtract brush, so it unselects the spot. Before, the Add brush counted as one the user made and took
+/// the erase as an erase stroke, which takes only that brush's own paint: the spot stayed selected.
+#[test]
+fn erasing_after_paint_on_a_radial_takes_where_it_lands() {
+    let mut s = big_radial(false);
+    let none = json!({});
+    stroke_keeps_the_invariant(&mut s, json!([[0.5, 0.5]]), true, none.clone(), "erase at the centre");
+    stroke_keeps_the_invariant(&mut s, json!([[0.5, 0.5]]), false, none.clone(), "paint at the centre");
+    stroke_keeps_the_invariant(&mut s, json!([[0.3, 0.3]]), true, none, "erase inside the radial");
+    let mask = active_dev(&s).masks.remove(0);
+    assert!(mask.components.iter().skip(1).all(|c| c.from_stroke), "every brush the strokes started is theirs: {mask:?}");
+}
+
+/// Review of #5582: a long run of mixed strokes (paint, erase, a stroke sent again as it grows, strokes on spots
+/// painted, erased, selected and unselected before) on a radial, an inverted radial, and an inverted mask with no
+/// shapes: every paint stroke selects its spot and shrinks nothing, every erase unselects its spot and grows nothing.
+#[test]
+fn mixed_strokes_keep_paint_growing_and_erase_shrinking() {
+    let seq: [(serde_json::Value, bool, serde_json::Value); 14] = [
+        (json!([[0.5, 0.5]]), true, json!({})),
+        (json!([[0.5, 0.5]]), false, json!({})),
+        (json!([[0.3, 0.3]]), true, json!({})),
+        (json!([[0.3, 0.3], [0.35, 0.3]]), true, json!({"continue": true})),
+        (json!([[0.05, 0.05]]), false, json!({})),
+        (json!([[0.05, 0.05], [0.1, 0.05]]), false, json!({"continue": true})),
+        (json!([[0.7, 0.7]]), false, json!({})),
+        (json!([[0.05, 0.05]]), true, json!({})),
+        (json!([[0.3, 0.3]]), false, json!({})),
+        (json!([[0.9, 0.1]]), true, json!({})),
+        (json!([[0.9, 0.1]]), false, json!({})),
+        (json!([[0.9, 0.1]]), true, json!({})),
+        (json!([[0.5, 0.5]]), true, json!({})),
+        (json!([[0.7, 0.7]]), true, json!({})),
+    ];
+    for start in ["radial", "inverted radial", "inverted, no shapes"] {
+        let mut s = big_radial(start != "radial");
+        if start == "inverted, no shapes" {
+            let mut d = active_dev(&s);
+            d.masks[0].components.clear();
+            let id = s.active().unwrap();
+            s.set_develop(id, d, "Empty").unwrap();
+        }
+        for (n, (points, erase, extra)) in seq.iter().enumerate() {
+            stroke_keeps_the_invariant(&mut s, points.clone(), *erase, extra.clone(), &format!("{start}, stroke {n}"));
+        }
+    }
+}
+
+/// Review of #5582: an inverted mask with no shapes selects everything; a paint stroke on it (and the same stroke sent
+/// again as it grows) unselects nothing, and an erase after it then takes its spot. Before, the paint went into an Add
+/// brush under the whole-mask inversion and unselected what it painted.
+#[test]
+fn painting_an_inverted_mask_with_no_shapes_unselects_nothing() {
+    let mut s = big_radial(true);
+    let mut d = active_dev(&s);
+    d.masks[0].components.clear();
+    let id = s.active().unwrap();
+    s.set_develop(id, d, "Empty").unwrap();
+    assert!(rendered(&s, 0).iter().all(|a| *a > 0.99), "everything is selected");
+    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0})).unwrap();
+    let lost = rendered(&s, 0).iter().filter(|a| **a < 0.99).count();
+    assert_eq!(lost, 0, "painting unselected {lost} pixels: {:?}", active_dev(&s).masks[0]);
+    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5], [0.6, 0.5]], "size": 0.15, "feather": 0, "continue": true})).unwrap();
+    let lost = rendered(&s, 0).iter().filter(|a| **a < 0.99).count();
+    assert_eq!(lost, 0, "the stroke sent again unselected {lost} pixels: {:?}", active_dev(&s).masks[0]);
+    let mask = active_dev(&s).masks.remove(0);
+    assert_eq!(mask.components.len(), 1, "one brush for the stroke: {mask:?}");
+    assert!(mask.invert && mask.inverted_prefixes.is_empty(), "the inversion stays on the whole mask: {mask:?}");
+    stroke_keeps_the_invariant(&mut s, json!([[0.5, 0.5]]), true, json!({}), "erase after it");
+}
