@@ -922,19 +922,6 @@ fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo:
     }
 }
 
-/// A click on a photo in the grid, or a double click on a sidebar row, hands the keyboard to the photos: a
-/// control that holds the focus (a sidebar row a press focused, say) gives it up, so the arrow keys move between
-/// photos rather than through that list. Photos are no focus stop: with nothing focused, the app's shortcuts get
-/// the keys.
-pub(crate) fn take_keys_for_photos(ctx: &egui::Context) {
-    let root = craft::ui::runtime::focus::focused_rec(ctx).map(|rec| rec.stop.root);
-    ctx.memory_mut(|memory| {
-        for id in root.into_iter().chain(memory.focused()) {
-            memory.surrender_focus(id);
-        }
-    });
-}
-
 fn cell_interaction(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
@@ -956,7 +943,6 @@ fn cell_interaction(
         return;
     }
     if resp.clicked() {
-        take_keys_for_photos(ui.ctx());
         let m = ui.input(|i| i.modifiers);
         let mode = if m.shift {
             "range"
