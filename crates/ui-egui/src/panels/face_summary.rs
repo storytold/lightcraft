@@ -13,15 +13,16 @@ pub struct Who {
 
 /// Count the face regions (other regions are not faces). A name is trimmed; two spellings that differ only in
 /// case are one person (as the People view groups them) and the first, left to right, is shown. Left to right is as
-/// the photo is shown: regions are stored on the unturned photo, and `orientation` is how the user has turned it (the
-/// face boxes are placed the same way).
-pub fn who(regions: &[Region], orientation: Orientation) -> Who {
+/// the photo is shown: regions are stored on the unturned photo, `orientation` is how the user has turned it and
+/// `mirrored` whether it is flipped horizontally (the face boxes are placed the same way).
+pub fn who(regions: &[Region], orientation: Orientation, mirrored: bool) -> Who {
     let mut faces: Vec<(f64, &Region)> = regions
         .iter()
         .filter(|r| r.kind == RegionKind::Face)
         .map(|r| {
             let shown = orientation.map_norm_rect(r.rect);
             let centre = (shown.x0 + shown.x1) / 2.0;
+            let centre = if mirrored { 1.0 - centre } else { centre };
             (if centre.is_finite() { centre } else { 0.0 }, r)
         })
         .collect();
@@ -68,7 +69,7 @@ mod tests {
     }
 
     fn say(regions: &[Region]) -> Option<String> {
-        text(&who(regions, Orientation::Normal))
+        text(&who(regions, Orientation::Normal, false))
     }
 
     #[test]
@@ -77,10 +78,19 @@ mod tests {
         (high.rect.y0, high.rect.y1) = (0.6, 0.8);
         let r = [face(0.1, Some("Amelia")), high];
         let half_turn = Orientation::Normal.rotated(true).rotated(true);
-        assert_eq!(text(&who(&r, half_turn)).as_deref(), Some("Bruno, Amelia"));
+        assert_eq!(text(&who(&r, half_turn, false)).as_deref(), Some("Bruno, Amelia"));
         // after a quarter turn, the two orders are the two ways round: which face was higher up decides
-        let (cw, ccw) = (who(&r, Orientation::Normal.rotated(true)).names, who(&r, Orientation::Normal.rotated(false)).names);
+        let (cw, ccw) = (who(&r, Orientation::Normal.rotated(true), false).names, who(&r, Orientation::Normal.rotated(false), false).names);
         assert_ne!(cw, ccw);
+    }
+
+    #[test]
+    fn a_photo_flipped_horizontally_lists_the_names_the_other_way_round() {
+        let r = [face(0.1, Some("Amelia")), face(0.6, Some("Bruno"))];
+        assert_eq!(text(&who(&r, Orientation::Normal, true)).as_deref(), Some("Bruno, Amelia"));
+        // a half turn and a flip together put them back in the stored order
+        let half_turn = Orientation::Normal.rotated(true).rotated(true);
+        assert_eq!(text(&who(&r, half_turn, true)).as_deref(), Some("Amelia, Bruno"));
     }
 
     #[test]
