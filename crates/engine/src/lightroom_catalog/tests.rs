@@ -3387,6 +3387,53 @@ fn a_repeated_catalog_row_starts_from_what_the_earlier_row_staged() {
     assert!(r.get("keptOwnProfile").is_none(), "{r}");
 }
 
+/// Every before/after comparison of a repeated catalogue row is with the photo as the earlier row staged it. Here the
+/// first row carries a partial packet from the other app (only an exposure value), which records the profile at that
+/// read; the second row of the same file carries our own full sidecar packet, which reads none. Before, the second
+/// row's empty marker was compared with the stored record's (also empty), no op cleared it, and the photo ended with
+/// the second row's settings but the first row's marker, so a later sidecar save took its profile as read from the
+/// other app's sidecar.
+#[test]
+fn a_repeated_catalog_row_compares_the_sidecar_read_profile_with_the_earlier_row() {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+    });
+    assert_eq!(s.catalog.photo(id).unwrap().sidecar_read_profile, None);
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    data.photos[0].settings = String::new();
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+        .into();
+    // the second row of the same file carries our own full packet
+    let mut ours = Photo::new(PhotoId(0), Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.light.exposure = -0.5;
+    ours.develop = Arc::new(d);
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid, twin.xmp) = (9005, "a-twin-with-our-packet".into(), crate::sidecar::sidecar_packet(&ours, &s.catalog));
+    data.photos.push(twin);
+    // (the first row alone records the profile at that read)
+    let mut first_only = data.clone();
+    first_only.photos.truncate(1);
+    let mut alone = crate::Session::new();
+    let alone_id = library_photo(&mut alone, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+    });
+    apply(&mut alone, first_only, true).unwrap();
+    assert!(alone.catalog.photo(alone_id).unwrap().sidecar_read_profile.is_some(), "the first row's read is recorded");
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!((r["mapping"]["1"].as_u64(), r["mapping"]["9005"].as_u64()), (Some(id.0), Some(id.0)), "{r}");
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!(photo.develop.light.exposure, -0.5, "the second row's settings: {r}");
+    assert_eq!(photo.sidecar_read_profile, None, "the second row read our own packet: {r}");
+}
+
 /// A catalogue photo the other app marks untouched keeps a file import's settings, and that meets the profile a photo
 /// keeps over one made for another camera: the untouched row's own profile is no edit and isn't carried, so it isn't
 /// counted as kept; a photo this import's file step made, which kept its own profile over its default preset's, is

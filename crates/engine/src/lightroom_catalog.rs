@@ -1759,12 +1759,16 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         } else {
             None
         };
-        if let Some(old) = s.catalog.photo(p.id) {
-            // (the kind the batch gives the record before this row's ops: an earlier row's repair already did)
-            if earlier.as_ref().map_or(old.kind, |e| e.kind) != p.kind {
+        if let Some(stored) = s.catalog.photo(p.id).cloned() {
+            // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
+            // (its ops come before this row's), else the stored record. Every before/after comparison below goes
+            // through it, so a field an earlier row set and this row sets back is changed back. (Whether the library
+            // keeps its own edits is decided above, from the stored record.)
+            let before = earlier.map_or(stored, Arc::new);
+            if before.kind != p.kind {
                 // Repair older imports with existing reversible operations. Removing just the
                 // record leaves album/stack membership intact; the enclosing batch is atomic.
-                let mut repaired = earlier.unwrap_or_else(|| (**old).clone());
+                let mut repaired = (*before).clone();
                 repaired.kind = p.kind;
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
             }
@@ -1781,7 +1785,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             ]);
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
             ops.extend(
-                (old.sidecar_read_profile != p.sidecar_read_profile)
+                (before.sidecar_read_profile != p.sidecar_read_profile)
                     .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
             );
         } else {
