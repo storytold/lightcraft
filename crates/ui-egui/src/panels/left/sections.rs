@@ -3,6 +3,7 @@ use craft::ui::menu::Menu;
 use craft::ui::style::TypeRole;
 
 use super::albums::top_level_drop_target;
+use super::people::{adopt_person_drag, new_person_folder, people_top_level_drop};
 use super::rows::{
     AlbumDrag, MenuAt, ROW_HEIGHT, SectionDrag, SideEvent, SideRow, SideSpec, entry, heading_gutter, heading_height, host_menu, measuring, rule,
     side_list, tree_label_lead,
@@ -138,6 +139,7 @@ pub(crate) fn adopt_drags(app: &mut LightcraftApp, ui: &egui::Ui) {
     if app.drawing_offscreen {
         return;
     }
+    adopt_person_drag(app, ui);
     let ctx = ui.ctx();
     let down = ui.input(|i| i.pointer.primary_down());
     let (section, album) = (craft::ui::runtime::drag::active::<SectionDrag>(ctx), craft::ui::runtime::drag::active::<AlbumDrag>(ctx));
@@ -243,8 +245,12 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     let start = pos2(r.left() + heading_gutter(ui), r.center().y - height / 2.0);
     let list = Rect::from_min_max(start, pos2((edge - room).max(start.x + 40.0), start.y + height));
     let open = !app.ui.sidebar.is_collapsed(section);
-    // (an album being dragged puts "Top Level" in the Albums header)
-    let room_for_count = !(section == SidebarSection::Albums && app.ui.dragging_album.is_some());
+    // (an album or a person being dragged puts "Top Level" in the header)
+    let room_for_count = match section {
+        SidebarSection::Albums => app.ui.dragging_album.is_none(),
+        SidebarSection::People => app.ui.dragging_person.is_none(),
+        _ => true,
+    };
     let note = (!open && rows > 0 && app.ui.show_counts && room_for_count).then(|| rows.to_string());
     let row = SideRow::new(format!("section:{id}"), "folder", title)
         .no_icon()
@@ -281,6 +287,9 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     let open = !app.ui.sidebar.is_collapsed(section);
     if section == SidebarSection::Albums {
         top_level_drop_target(app, ui, r);
+    }
+    if section == SidebarSection::People {
+        people_top_level_drop(app, ui, r);
     }
     if let Some(button) = button {
         show_header_button(app, ui, r, &button, pinned);
@@ -319,6 +328,9 @@ fn header_button(section: SidebarSection) -> Option<HeaderButton> {
         }
         SidebarSection::Keywords => {
             Some(HeaderButton { id: "keywordNew", icon: Icon::Plus, tooltip: "Create Keyword Tag", action: HeaderAction::Run(new_keyword) })
+        }
+        SidebarSection::People => {
+            Some(HeaderButton { id: "personFolderNew", icon: Icon::Plus, tooltip: "Create Folder", action: HeaderAction::Run(new_person_folder) })
         }
         SidebarSection::Local | SidebarSection::ByDate | SidebarSection::Folders => None,
     }

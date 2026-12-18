@@ -605,6 +605,9 @@ pub struct UiState {
     /// An album or folder row being dragged in the sidebar (dropped on a folder to move it there).
     #[serde(skip)]
     pub dragging_album: Option<u64>,
+    /// The row of a person or a folder of people being dragged in the sidebar (dropped on a folder to move it there).
+    #[serde(skip)]
+    pub dragging_person: Option<String>,
     /// A sidebar section being dragged by its header (dropped between sections to move it there).
     #[serde(skip)]
     pub dragging_section: Option<crate::sidebar::SidebarSection>,
@@ -1025,6 +1028,7 @@ impl Default for UiState {
             reveal_keyword: None,
             reveal_folder: None,
             dragging_album: None,
+            dragging_person: None,
             dragging_section: None,
             curve_channel: "parametric".into(),
             mixer_mode: "red".into(),
@@ -1131,9 +1135,13 @@ impl UiState {
         }
     }
 
-    /// Whether photos, an album, a sidebar section or a keyword are being dragged.
+    /// Whether photos, an album, a person, a sidebar section or a keyword are being dragged.
     pub fn drag_active(&self) -> bool {
-        self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
+        self.dragging_photos.is_some()
+            || self.dragging_album.is_some()
+            || self.dragging_person.is_some()
+            || self.dragging_section.is_some()
+            || self.dragging_keyword.is_some()
     }
 
     /// Which colour grading wheels (shadows, midtones, highlights) are hidden for viewing `photo`.

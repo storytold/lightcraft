@@ -16,6 +16,7 @@ mod dates;
 mod folders;
 mod keywords;
 mod local;
+mod people;
 mod rows;
 mod sections;
 
@@ -34,6 +35,8 @@ use folders::{folder_rows, reveal_chosen};
 use keywords::keyword_rows;
 pub(crate) use local::{fs_cached, fs_cached_running, same_folder};
 use local::{local_now, local_rows};
+pub use people::person_drag_feedback;
+use people::{people_at_top, people_rows};
 pub(crate) use rows::disclosure_name;
 #[cfg(test)]
 pub(crate) use rows::{INDENT_STEP, MIN_INDENT_STEP, indent_step, step_for};
@@ -174,6 +177,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                             reveal_chosen(app, ui, &tree);
                             folder_rows(app, ui, &tree);
                         })
+                    }
+                    SidebarSection::People => {
+                        let people = app.caches.people_by_name(&app.session.catalog);
+                        let rows = people_at_top(&app.session.catalog, &people);
+                        section(app, ui, s, rows, |app, ui| people_rows(app, ui, &people))
                     }
                     SidebarSection::Keywords => {
                         let tree = app.caches.keyword_tree(&app.session.catalog);

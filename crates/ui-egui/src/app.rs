@@ -985,6 +985,7 @@ impl LightcraftApp {
             panels::left::forget_hover(self, ctx);
         }
         self.ui.dragging_photos = None;
+        self.ui.dragging_person = None;
         self.ui.dragging_section = None;
         self.ui.dragging_keyword = None;
     }

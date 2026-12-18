@@ -73,6 +73,64 @@ const READS_KEYWORDS: lightcraft_catalog::Aspects =
 
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
+/// The photos of each folder of people, with the list of people and the folders they were counted for.
+pub(crate) type PersonFolderCounts = (
+    std::sync::Arc<Vec<(String, usize)>>,
+    std::collections::BTreeMap<u64, lightcraft_catalog::PersonFolder>,
+    std::sync::Arc<std::collections::HashMap<u64, usize>>,
+);
+
+/// Everyone named in the library, kept through edits: an edit looks again only at the photos it changed.
+#[derive(Default)]
+pub(crate) struct NamedPeople {
+    /// Who is in each library photo with anyone named in it.
+    photos: std::collections::BTreeMap<lightcraft_catalog::PhotoId, Vec<String>>,
+    /// Most photos first, as `Catalog::people` orders them.
+    names: std::sync::Arc<Vec<String>>,
+    /// By name, with how many photos each is in.
+    by_name: std::sync::Arc<Vec<(String, usize)>>,
+}
+
+impl NamedPeople {
+    fn of(cat: &lightcraft_catalog::Catalog) -> Self {
+        let mut all = NamedPeople::default();
+        for p in cat.photos() {
+            all.look_at(cat, p.id);
+        }
+        all.tally();
+        all
+    }
+
+    /// Read who is in the photo `id` now. Whether that changed.
+    fn look_at(&mut self, cat: &lightcraft_catalog::Catalog, id: lightcraft_catalog::PhotoId) -> bool {
+        let photo = cat.photo(id).filter(|p| p.in_library());
+        let people = photo.map(|p| p.people()).unwrap_or_default();
+        if self.photos.get(&id).map_or(people.is_empty(), |was| *was == people) {
+            return false;
+        }
+        if people.is_empty() {
+            self.photos.remove(&id);
+        } else {
+            self.photos.insert(id, people.into_iter().map(str::to_string).collect());
+        }
+        true
+    }
+
+    /// Count the photos of each person. A name spelled two ways is shown as the lowest photo id spells it.
+    fn tally(&mut self) {
+        let mut counts: std::collections::BTreeMap<String, (String, usize)> = Default::default();
+        for name in self.photos.values().flatten() {
+            counts.entry(name.to_lowercase()).or_insert_with(|| (name.clone(), 0)).1 += 1;
+        }
+        let by_name: Vec<(String, usize)> = counts.into_values().collect();
+        let mut most: Vec<&(String, usize)> = by_name.iter().collect();
+        // (stable: by name among people with as many photos)
+        most.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        self.names = std::sync::Arc::new(most.into_iter().map(|(name, _)| name.clone()).collect());
+        self.by_name = std::sync::Arc::new(by_name);
+    }
+}
+
 const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
 
 const READS_FLAG: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::FLAG);
@@ -214,14 +272,14 @@ impl Caches {
             }
         }
     }
-    /// The people named on faces among the photos the filter lets through (its own `person` aside),
+    /// The people named on faces among the photos the filter lets through (its own people aside),
     /// with photo counts.
     pub fn people(
         &mut self,
         cat: &lightcraft_catalog::Catalog,
         filter: &lightcraft_catalog::Filter,
     ) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
-        let key = lightcraft_catalog::Filter { person: None, ..filter.clone() };
+        let key = filter.without_people();
         match &self.people {
             Some((r, f, t)) if *r == cat.revision && *f == key => t.clone(),
             _ => {
@@ -255,10 +313,55 @@ impl Caches {
     }
     /// Everyone named on a face in the library (for completing a name as it is typed).
     pub fn person_names(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<Vec<String>> {
-        let kept = self.person_names.take().filter(|(r, _)| still_right(cat, *r, READS_PEOPLE)).map(|(_, v)| v);
-        let v = kept.unwrap_or_else(|| std::sync::Arc::new(cat.people().into_iter().map(|p| p.name).collect::<Vec<_>>()));
-        self.person_names = Some((cat.revision, v.clone()));
-        v
+        self.named_people(cat).names.clone()
+    }
+    /// Everyone named on a face in the library with how many photos they are in, by name (the sidebar's People and the
+    /// filter bar's People menu).
+    pub fn people_by_name(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<Vec<(String, usize)>> {
+        self.named_people(cat).by_name.clone()
+    }
+    /// How many photos each folder of people stands for: those with anyone in it or in a folder inside it, each once.
+    pub(crate) fn person_folder_counts(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<std::collections::HashMap<u64, usize>> {
+        use lightcraft_catalog::person_folders::person_key;
+        let folders = cat.person_folders();
+        // (the list is made anew whenever a photo's people change)
+        let by_name = self.people_by_name(cat);
+        let mut counts = std::collections::HashMap::new();
+        if let Some((names, sorted, counts)) = &self.person_folder_counts
+            && std::sync::Arc::ptr_eq(names, &by_name)
+            && sorted == folders
+        {
+            return counts.clone();
+        }
+        if !folders.is_empty() {
+            let mut above: std::collections::HashMap<String, Vec<u64>> = Default::default();
+            for (id, folder) in folders {
+                let all: Vec<u64> = folders.keys().copied().filter(|up| cat.person_folder_within(*id, *up)).collect();
+                above.extend(folder.people.iter().map(|name| (person_key(name), all.clone())));
+            }
+            for names in self.named_people(cat).photos.values() {
+                let within: std::collections::BTreeSet<u64> = names.iter().filter_map(|n| above.get(&person_key(n))).flatten().copied().collect();
+                within.into_iter().for_each(|id| *counts.entry(id).or_insert(0) += 1);
+            }
+        }
+        let counts = std::sync::Arc::new(counts);
+        self.person_folder_counts = Some((by_name, folders.clone(), counts.clone()));
+        counts
+    }
+    fn named_people(&mut self, cat: &lightcraft_catalog::Catalog) -> &NamedPeople {
+        let kept = match self.person_names.take() {
+            Some((r, v)) if still_right(cat, r, READS_PEOPLE) => Some(v),
+            Some((r, mut v)) => cat.touched_since(r).map(|ids| {
+                // (every photo is looked at, not only up to the first that changed)
+                if ids.into_iter().filter(|id| v.look_at(cat, *id)).count() > 0 {
+                    v.tally();
+                }
+                v
+            }),
+            None => None,
+        };
+        let v = kept.unwrap_or_else(|| NamedPeople::of(cat));
+        &self.person_names.insert((cat.revision, v)).1
     }
     /// The By Date tree.
     pub fn date_groups(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<Vec<lightcraft_catalog::DateGroup>> {

@@ -14,7 +14,7 @@ use super::{CommandSpec, bad, cmd};
 use crate::{Result, Session};
 
 /// The `name` parameter of the naming commands: a name, or none (`null`, empty) to clear it.
-fn name_param(p: &Value, c: &str) -> Result<Option<String>> {
+pub(super) fn name_param(p: &Value, c: &str) -> Result<Option<String>> {
     let name = match p.get("name") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().ok_or_else(|| bad(c, "`name` must be text or null"))?.trim().to_string()).filter(|n| !n.is_empty()),
@@ -171,15 +171,12 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("{to} is already another person; pass merge: true to combine them")));
     }
     let photos = ops.len();
+    ops.extend(super::person_folders::rename_ops(&s.catalog, &from, &to, other));
     s.commit(if other { "Merge People" } else { "Rename Person" }, Op::Batch { ops })?;
     s.skip_auto_write = true;
-    if s.filter.person.as_deref().is_some_and(|n| n.trim().to_lowercase() == from_key) {
-        s.filter.person = Some(to.clone());
-    }
-    if let Some(f) = s.shelved_filter.as_mut()
-        && f.person.as_deref().is_some_and(|n| n.trim().to_lowercase() == from_key)
-    {
-        f.person = Some(to.clone());
+    s.filter.rename_person(&from, &to);
+    if let Some(f) = s.shelved_filter.as_mut() {
+        f.rename_person(&from, &to);
     }
     Ok(json!({"faces": faces, "photos": photos, "from": from, "to": to, "merged": other}))
 }

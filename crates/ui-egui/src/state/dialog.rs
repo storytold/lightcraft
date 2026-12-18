@@ -82,6 +82,13 @@ pub enum Dialog {
         id: u64,
         name: String,
     },
+    /// A folder of the sidebar's People section: a new one in `parent` holding `people`, or (`id`) a new name for one.
+    PersonFolder {
+        id: Option<u64>,
+        name: String,
+        parent: Option<u64>,
+        people: Vec<String>,
+    },
     /// One text field; OK runs `command` with `params` plus `{key: value}` (rename a preset or a
     /// version, move a preset to a new group…).
     TextPrompt {

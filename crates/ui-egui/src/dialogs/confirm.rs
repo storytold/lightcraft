@@ -32,6 +32,8 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                 filter["virtualCopy"] = serde_json::Value::Null;
                 filter["unlabeled"] = json!(false);
                 filter["flags"] = json!([]);
+                filter["people"] = json!([]);
+                filter["peopleAll"] = json!(false);
                 filter["ruleSet"] = serde_json::Value::Null;
                 app.run("library.filter", filter)?;
                 app.run("library.select", json!({"ids": [first]}))?;
@@ -62,6 +64,8 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             created_in(app, "album.create", params)
         }
         Dialog::RenameAlbum { id, name } => app.run("album.rename", json!({"id": id, "name": name})),
+        Dialog::PersonFolder { id: Some(id), name, .. } => app.run("people.renameFolder", json!({"id": id, "name": name})),
+        Dialog::PersonFolder { name, parent, people, .. } => app.run("people.createFolder", json!({"name": name, "parent": parent, "names": people})),
         Dialog::TextPrompt { value, command, params, key, .. } => {
             // Rename Folder opens with the folder's own name typed: confirming it unchanged renames nothing, as it always has
             // (the engine would refuse it as a name that "already exists"). A name with spaces at its ends is the same

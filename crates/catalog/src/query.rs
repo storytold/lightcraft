@@ -66,6 +66,13 @@ pub struct Filter {
     pub missing: Option<String>,
     /// A person: photos with a named face region of this name (case-insensitive), as read from XMP.
     pub person: Option<String>,
+    /// Several people (the filter bar's People picker, compared as `person` is): photos with any of them, or with all of
+    /// them when `people_all`; empty = no constraint.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_empty")]
+    pub people: Vec<String>,
+    /// A photo needs every one of `people`, not just one of them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub people_all: bool,
     pub camera: Option<String>,
     /// Lens (case-insensitive substring).
     pub lens: Option<String>,
@@ -323,6 +330,11 @@ fn has_person(p: &Photo, name: &str) -> bool {
     p.people().iter().any(|n| n.to_lowercase() == name)
 }
 
+/// The same person: names compare trimmed and ignoring capitalization.
+fn same_person(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
 impl Filter {
     /// The labels that `label` and `labels` (with [`Filter::unlabeled`]) let through together (they
     /// AND), in `labels`' order; `None` when neither is set, empty when they exclude each other or
@@ -340,6 +352,48 @@ impl Filter {
     /// is on and `label` (one colour) doesn't exclude them. The No label button is lit by this.
     pub fn unlabeled_shown(&self) -> bool {
         self.unlabeled && self.label.is_none()
+    }
+
+    /// The people the filter names: `people`, or the one in `person`.
+    pub fn people_shown(&self) -> Vec<&str> {
+        if self.people.is_empty() { self.person.as_deref().into_iter().collect() } else { self.people.iter().map(String::as_str).collect() }
+    }
+
+    /// Whether `name` is one of [`Filter::people_shown`].
+    pub fn names_person(&self, name: &str) -> bool {
+        self.people_shown().into_iter().any(|n| same_person(n, name))
+    }
+
+    /// `people` trimmed, each person once; one alone becomes `person` when that is free, so a filter by one person is the
+    /// same filter however they were chosen. "All of them" says nothing without several people.
+    pub fn tidy_people(&mut self) {
+        let mut kept: Vec<String> = Vec::new();
+        for name in self.people.drain(..) {
+            let name = name.trim();
+            if !name.is_empty() && !kept.iter().any(|k| same_person(k, name)) {
+                kept.push(name.to_string());
+            }
+        }
+        if kept.len() == 1 && self.person.is_none() {
+            self.person = kept.pop();
+        }
+        self.people = kept;
+        self.people_all &= self.people.len() > 1;
+    }
+
+    /// The filter after the person `from` was renamed (or merged into) `to`.
+    pub fn rename_person(&mut self, from: &str, to: &str) {
+        for name in self.person.iter_mut().chain(&mut self.people) {
+            if same_person(name, from) {
+                *name = to.to_string();
+            }
+        }
+        self.tidy_people();
+    }
+
+    /// The filter without its people: what is counted for choosing among them.
+    pub fn without_people(&self) -> Filter {
+        Filter { person: None, people: Vec::new(), people_all: false, ..self.clone() }
     }
 
     /// Human-readable summary of the active rules (smart album tooltips, `album.list`).
@@ -414,6 +468,9 @@ impl Filter {
             if let Some(x) = val {
                 v.push(format!("{name} {x}"));
             }
+        }
+        if !self.people.is_empty() {
+            v.push(format!("people {}", self.people.join(if self.people_all { " and " } else { " or " })));
         }
         match (&self.date_from, &self.date_to) {
             (Some(a), Some(b)) => v.push(format!("captured {a} – {b}")),
@@ -630,6 +687,13 @@ impl Filter {
         {
             return false;
         }
+        if !self.people.is_empty() {
+            let there: Vec<String> = p.people().into_iter().map(str::to_lowercase).collect();
+            let has = |name: &String| !there.is_empty() && there.contains(&name.trim().to_lowercase());
+            if !(if self.people_all { self.people.iter().all(has) } else { self.people.iter().any(has) }) {
+                return false;
+            }
+        }
         if let Some(c) = &self.camera
             && !p.meta.camera.eq_ignore_ascii_case(c)
         {
@@ -794,11 +858,11 @@ impl Catalog {
         self.people_in(&Filter::default())
     }
 
-    /// [`Self::people`] among the photos `filter` lets through (its `person` is ignored): what the
+    /// [`Self::people`] among the photos `filter` lets through (its own people are ignored): what the
     /// People view offers while other filters (a date, a rating, an album…) are active, so picking
     /// a person never ends in an empty grid.
     pub fn people_in(&self, filter: &Filter) -> Vec<Person> {
-        let filter = Filter { person: None, ..filter.clone() };
+        let filter = filter.without_people();
         let mut m: std::collections::HashMap<String, (Person, f64)> = Default::default();
         let prepared = filter.prepare(self);
         for p in self.photos().filter(|p| filter.matches_in(p, self, &prepared)) {

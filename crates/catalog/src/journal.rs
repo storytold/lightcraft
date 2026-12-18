@@ -52,7 +52,7 @@
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
-//! filters before v21.)
+//! filters before v21, smart album filters by several people before v22.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -78,6 +78,8 @@
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
 //! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
 //! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
+//! | 22 | smart albums by several people | `Filter.people`, `Filter.people_all` |
+//! | 23 | folders of people | `Op::SetPersonFolder`, `Catalog.person_folders` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -139,9 +141,12 @@ const ATTENUATION_FORMAT_VERSION: u32 = 20;
 /// The format that records and replays smart album filters on missing metadata (`Filter.missing`); an older reader
 /// silently drops the constraint.
 const MISSING_FORMAT_VERSION: u32 = 21;
+/// The format that records and replays smart album filters by several people (`Filter.people`, `Filter.people_all`);
+/// an older reader silently drops the constraint.
+const PEOPLE_FORMAT_VERSION: u32 = 22;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 23;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -856,7 +861,7 @@ impl Journal {
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again). Only ops older readers cannot replay (source facts before v18, lens shading
-            // before v20, missing-metadata filters before v21) must wait for an upgrade
+            // before v20, missing-metadata filters before v21, filters by several people before v22) must wait for an upgrade
             // ([`Journal::needs_snapshot_for`]): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
@@ -1054,15 +1059,17 @@ impl Journal {
     }
 
     /// A preset can outlive a session in the same way as an album. Older
-    /// readers of the library would silently ignore a missing-field filter.
+    /// readers of the library would silently ignore a missing-field filter, and one by several people.
     pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
-        self.behind.is_some_and(|version| version < MISSING_FORMAT_VERSION) && filter.tests_missing_metadata()
+        self.behind.is_some_and(|version| {
+            (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata()) || (version < PEOPLE_FORMAT_VERSION && !filter.people.is_empty())
+        })
     }
 
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21. Always false when the library is in this build's
-    /// format. Other format changes need not block writes when an upgrade is deferred.
+    /// filters on missing metadata before v21 and by several people before v22. Always false when the
+    /// library is in this build's format. Other format changes need not block writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1090,7 +1097,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading or missing-metadata filters"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters or filters by several people"
             )));
         }
         let t0 = web_time::Instant::now();

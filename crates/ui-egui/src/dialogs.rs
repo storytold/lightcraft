@@ -837,6 +837,8 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::NewAlbum { folder: true, .. } => "Create Folder",
         Dialog::NewAlbum { .. } => "Create Album",
         Dialog::RenameAlbum { .. } => "Rename Album",
+        Dialog::PersonFolder { id: None, .. } => "Create Folder",
+        Dialog::PersonFolder { .. } => "Rename Folder",
         Dialog::Rename { .. } => "Rename Photos",
         Dialog::Import { .. } => "Import Photos",
         Dialog::LightroomResult { .. } => "Lightroom Catalog Import",
@@ -987,12 +989,13 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         | Dialog::NewAlbum { .. }
         | Dialog::NewSmartAlbum { .. }
         | Dialog::SmartRules { id: None, .. }
+        | Dialog::PersonFolder { id: None, .. }
         | Dialog::CreatePreset { .. } => "Create",
         Dialog::SmartRules { .. } | Dialog::LabelNames { .. } => "Save",
         Dialog::RenameKeyword { from, to } if app.session.catalog.has_keyword(to) && !lightcraft_catalog::keywords::same(from, to) => {
             "Merge Keywords"
         }
-        Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenameKeyword { .. } => "Rename",
+        Dialog::RenameAlbum { .. } | Dialog::PersonFolder { .. } | Dialog::Rename { .. } | Dialog::RenameKeyword { .. } => "Rename",
         Dialog::AutoStack { .. } => "Create Stacks",
         Dialog::CaptureTime { .. } => "Change Time",
         Dialog::Cull { .. } => "Cull",
@@ -2378,6 +2381,11 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::NewAlbum { .. } => new_album_body(app, ui, confirm, dlg),
         Dialog::RenameAlbum { name, .. } => {
             if dialog_field(ui, "field:albumName", name, "Name") {
+                *confirm = true;
+            }
+        }
+        Dialog::PersonFolder { name, .. } => {
+            if dialog_field(ui, "field:personFolderName", name, "Name") {
                 *confirm = true;
             }
         }

@@ -369,7 +369,7 @@ fn move_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
 
 /// Whether the pointer is over `rect` and over what the panel shows of it (a row scrolled out of
 /// sight is not a drop target).
-fn pointer_over(ui: &egui::Ui, rect: Rect) -> bool {
+pub(super) fn pointer_over(ui: &egui::Ui, rect: Rect) -> bool {
     crate::docking::drop_target(ui, rect, ui.input(|i| i.pointer.latest_pos()))
 }
 
@@ -403,11 +403,12 @@ pub fn auto_scroll_speed(y: f32, top: f32, bottom: f32) -> f32 {
     SCROLL_MAX_SPEED * (depth(bottom - y) - depth(y - top))
 }
 
-/// While an album, or photos from the grid, are dragged over the sidebar: scrolls it when the
+/// While an album, a person, or photos from the grid, are dragged over the sidebar: scrolls it when the
 /// pointer is near its top or bottom edge, so rows beyond the visible part can be reached. Call
 /// inside the scroll area.
 pub(crate) fn drag_auto_scroll(app: &LightcraftApp, ui: &egui::Ui) {
-    if app.ui.dragging_album.is_none() && app.ui.dragging_photos.is_none() && app.ui.dragging_section.is_none() {
+    let rows = app.ui.dragging_album.is_some() || app.ui.dragging_person.is_some();
+    if !rows && app.ui.dragging_photos.is_none() && app.ui.dragging_section.is_none() {
         return;
     }
     let view = ui.clip_rect();
@@ -600,17 +601,22 @@ pub(crate) fn top_level_drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, 
     if !can_drop_album(app, dragged, None) {
         return;
     }
+    if top_level_mark(ui, "albumDrop:top", header) {
+        drop_album(app, ui, dragged, None);
+    }
+}
+
+/// A section's header as the place to drop a row for the top level: outlined, with a hint. Whether one is dropped now.
+pub(super) fn top_level_mark(ui: &mut egui::Ui, widget: &str, header: Rect) -> bool {
     let t = Tokens::get(ui.ctx());
-    register(ui, "albumDrop:top", header);
+    register(ui, widget, header);
     let over = pointer_over(ui, header);
     let stroke = if over { egui::Stroke::new(1.5, t.accent) } else { egui::Stroke::new(1.0, t.text_dim.gamma_multiply(0.5)) };
     ui.painter().rect_stroke(header.shrink2(vec2(8.0, 3.0)), 4.0, stroke, egui::StrokeKind::Inside);
     // right-aligned, left of the + button
     let edge = header.right().min(ui.clip_rect().right());
     ui.painter().text(pos2(edge - 56.0, header.center().y), Align2::RIGHT_CENTER, crate::i18n::tr("Top Level"), t.font(12.5), t.text_dim);
-    if over && ui.input(|i| i.pointer.primary_released()) {
-        drop_album(app, ui, dragged, None);
-    }
+    over && ui.input(|i| i.pointer.primary_released())
 }
 
 /// While an album is dragged in the sidebar: its name at the pointer; the drag ends when the

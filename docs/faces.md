@@ -322,6 +322,30 @@ same kind of box: the detector's own box once the scan has looked at it (kept be
 from another tool does not make one face look farther away than the next; before the scan has looked at a face it is shown
 by its own box.
 
+### Filtering by people
+
+The filter bar's **People** menu lists everyone named on a face in the photos the other filters let through, with how many
+of those photos they are in. Type part of a name to find someone, and tick one person or several. With several ticked,
+**Any of these people** shows photos with at least one of them and **All of these people** only photos with every one.
+Each person is a chip under the grid header that can be removed alone; **Clear** removes them all. Filter presets and
+**Save as Smart Album…** keep the people and the choice between any and all, and renaming or combining people updates the
+filter in use. In `library.filter` this is `people: [names]` and `peopleAll`; `person` still filters by one person.
+
+The sidebar's **People** section lists everyone named in the library by name, with how many photos they are in (the
+whole library, as Keywords counts). A click filters by that person, a second one by nobody; Ctrl-click (Cmd-click on a
+Mac) adds or removes someone. More than four people in the filter show as one chip that names the first four and counts
+the rest.
+
+**Folders of people.** The People section's **+**, and **New Folder…** under **Move to** in a person's menu, make a
+folder; a person goes into one by dragging or with **Move to**, and folders go inside folders the same way. Dropping on
+the section's header takes someone back to the top level. A person is in one folder at most. A click on a folder filters
+by anyone in it or in the folders inside it, and its count is the photos with any of them, each once. The filter holds
+the people who were in the folder at the click, so it does not follow people moved in or out later, nor does a preset
+saved from it. Deleting a folder moves what is in it one level up. Folders are kept in the catalog under the person's
+name (`Catalog::person_folders`, format 23), each change is one undo step, and Rename Person and merging carry the
+folder along (in a merge the person who stays keeps theirs). Commands: `people.folders`, `people.createFolder`,
+`people.renameFolder`, `people.deleteFolder`, `people.moveFolder`, `people.moveToFolder`.
+
 ### A person's page
 
 In **People**, a click on a person opens their page: **only cropped faces**, never whole photos. First the faces named
