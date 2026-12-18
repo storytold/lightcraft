@@ -1701,7 +1701,7 @@ fn ai_unfinished(m: &lightcraft_develop::Mask) -> bool {
 /// Whether the all-masks overlay can show: some visible mask has a shape, and none has an AI
 /// selection still being computed (`busy`), whose stand-in would look like the result.
 pub(crate) fn all_masks_showable(d: &DevelopSettings, busy: bool) -> bool {
-    d.masks.iter().any(|m| m.visible && !m.components.is_empty()) && !(busy && d.masks.iter().any(|m| m.visible && ai_unfinished(m)))
+    d.masks.iter().any(|m| m.visible && m.selects()) && !(busy && d.masks.iter().any(|m| m.visible && ai_unfinished(m)))
 }
 
 /// The diagnostic overlay the loupe shows (an Alt-drag preview, the selected mask, Point Color's
@@ -1732,7 +1732,7 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     if shown
         && app.ui.right == RightPanel::Masking
         && let Some(m) = overlay_mask(app, d)
-        && !m.components.is_empty()
+        && m.selects()
         && !ai_computing(app, m)
     {
         return Overlay::Mask {

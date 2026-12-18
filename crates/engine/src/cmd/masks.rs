@@ -29,7 +29,9 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
             ry: f64_or(p, "ry", 0.16),
             angle: f64_or(p, "angle", 0.0),
             feather: f64_or(p, "feather", 50.0),
-            invert: bool_or(p, "invert", false),
+            // An added component already consumes this flag on MaskComponent.
+            // Only a standalone radial stores it on the shape itself.
+            invert: c == "mask.add" && bool_or(p, "invert", false),
         },
         "sky" => MaskShape::Sky,
         "subject" => MaskShape::Subject,
@@ -265,7 +267,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let name = str_param(p, "name").map(str::to_string);
                 if let Later::Text(text) = &later {
                     let id = s.active().ok_or_else(|| bad("mask.add", "no active photo"))?;
-                    segment(s, |s| s.segment_text_later(id, None, "add", name, text))?;
+                    segment(s, |s| s.segment_text_later(id, None, "add", false, name, text))?;
                     return Ok(json!({"pending": true}));
                 }
                 let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
@@ -275,7 +277,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     masks.push(Mask {
                         id: next,
                         name: name.unwrap_or_else(|| format!("Mask {next}")),
-                        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+                        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }],
                         adjust,
                         ..Default::default()
                     });
@@ -290,7 +292,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add/Subtract/Intersect Mask",
             [],
             None,
-            "{id?: maskId, op: add|subtract|intersect, kind, ...shape params, interaction?: number}",
+            "{id?: maskId, op: add|subtract|intersect, invert?: bool, kind, ...shape params, interaction?: number}",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("brush").to_string();
@@ -306,13 +308,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 let later = resolve_ai(s, &mut shape, "mask.addComponent")?;
                 if let Later::Text(text) = &later {
                     let op = p.get("op").and_then(Value::as_str).unwrap_or("add");
-                    segment(s, |s| s.segment_text_later(id, Some(mid), op, None, text))?;
+                    let invert = bool_or(p, "invert", false);
+                    segment(s, |s| s.segment_text_later(id, Some(mid), op, invert, None, text))?;
                     return Ok(json!({"pending": true}));
                 }
                 let mut comp = 0;
                 let out = masks_edit(s, "mask.addComponent", "Edit Mask", |masks, _| {
                     let i = find(masks, mid, "mask.addComponent")?;
-                    masks[i].components.push(MaskComponent { name: None, op, invert: bool_or(p, "invert", false), shape });
+                    masks[i].append_component(MaskComponent { from_stroke: false, name: None, op, invert: bool_or(p, "invert", false), shape });
                     comp = masks[i].components.len() - 1;
                     Ok(())
                 })?;
@@ -362,42 +365,52 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     };
                     let m = &mut masks[i];
-                    if let Some(MaskComponent { shape: MaskShape::Brush { strokes }, .. }) =
-                        m.components.iter_mut().rev().find(|c| matches!(c.shape, MaskShape::Brush { .. }))
-                    {
-                        // the previous stroke's end and its brush values (not its points)
-                        let anchor = strokes.last().filter(|_| connect).and_then(|l| {
-                            Some((
-                                *l.points.last()?,
-                                BrushStroke {
-                                    points: Vec::new(),
-                                    size: l.size,
-                                    feather: l.feather,
-                                    flow: l.flow,
-                                    // the pressure the last dab was painted with, when the stroke recorded any
-                                    pressure: if l.pressure.is_empty() { Vec::new() } else { vec![l.pressure_at(l.points.len().saturating_sub(1))] },
-                                    ..BrushStroke::default()
-                                },
-                            ))
-                        });
-                        match anchor {
-                            Some((from, last)) => {
-                                strokes.extend(connected_strokes(from, &last, stroke));
-                                connected = true;
-                            }
-                            // the stroke being painted, sent again as it grew: it replaces itself
-                            None => match strokes.last_mut() {
+                    // the previous stroke's end and its brush values (not its points), also from a brush
+                    // before an inversion: the line starts where the last stroke ended
+                    let anchor = m.last_brush_stroke().filter(|_| connect).and_then(|l| {
+                        Some((
+                            *l.points.last()?,
+                            BrushStroke {
+                                points: Vec::new(),
+                                size: l.size,
+                                feather: l.feather,
+                                flow: l.flow,
+                                // the pressure the last dab was painted with, when the stroke recorded any
+                                pressure: if l.pressure.is_empty() { Vec::new() } else { vec![l.pressure_at(l.points.len().saturating_sub(1))] },
+                                ..BrushStroke::default()
+                            },
+                        ))
+                    });
+                    // paint goes into the visible selection: a brush under an inversion would take it away. Which
+                    // brush, and how the stroke is stored there, follows what the stroke means (paint grows the
+                    // visible selection, erase takes from it): `Mask::brush_for_stroke_mut`
+                    match (m.brush_for_stroke_mut(stroke.erase, again), anchor) {
+                        (Some((strokes, erase)), Some((from, last))) => {
+                            strokes.extend(connected_strokes(from, &last, BrushStroke { erase, ..stroke }));
+                            connected = true;
+                        }
+                        // the stroke being painted, sent again as it grew: it replaces itself
+                        (Some((strokes, erase)), None) => {
+                            let stroke = BrushStroke { erase, ..stroke };
+                            match strokes.last_mut() {
                                 Some(last) if again => *last = stroke,
                                 _ => strokes.push(stroke),
-                            },
+                            }
                         }
-                    } else {
-                        m.components.push(MaskComponent {
-                            name: None,
-                            op: MaskOp::Add,
-                            invert: false,
-                            shape: MaskShape::Brush { strokes: vec![stroke] },
-                        });
+                        // no brush for the stroke past the latest inversion (or none at all): a new brush past it,
+                        // its operation following the stroke (`Mask::new_stroke_brush`)
+                        (None, anchor) => {
+                            let (op, erase, from_stroke) = m.new_stroke_brush(stroke.erase);
+                            let stroke = BrushStroke { erase, ..stroke };
+                            let strokes = match anchor {
+                                Some((from, last)) => {
+                                    connected = true;
+                                    connected_strokes(from, &last, stroke)
+                                }
+                                None => vec![stroke],
+                            };
+                            m.append_component(MaskComponent { from_stroke, name: None, op, invert: false, shape: MaskShape::Brush { strokes } });
+                        }
                     }
                     Ok(())
                 })?;
@@ -805,16 +818,21 @@ pub fn specs() -> Vec<CommandSpec> {
                     let comps = &mut masks[i].components;
                     let comp = comps.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
                     match action.as_str() {
-                        "invert" => comp.invert = !comp.invert,
-                        "rename" => comp.name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
-                        "op" => comp.op = op.ok_or_else(|| bad(c, "missing op"))?,
-                        "duplicate" => {
-                            let copy = comp.clone();
-                            comps.insert(k + 1, copy);
+                        // choosing a brush's inversion or operation makes it the user's: strokes then follow it
+                        // (`Mask::brush_for_stroke_mut`)
+                        "invert" => {
+                            comp.invert = !comp.invert;
+                            comp.from_stroke = false;
                         }
+                        "rename" => comp.name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
+                        "op" => {
+                            comp.op = op.ok_or_else(|| bad(c, "missing op"))?;
+                            comp.from_stroke = false;
+                        }
+                        "duplicate" => masks[i].duplicate_component(k),
                         _ => {
-                            comps.remove(k);
-                            if comps.is_empty() {
+                            masks[i].remove_component(k);
+                            if masks[i].components.is_empty() {
                                 masks.remove(i);
                                 *active = masks.last().map(|m| m.id);
                             }

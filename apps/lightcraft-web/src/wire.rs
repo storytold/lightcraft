@@ -507,7 +507,13 @@ mod tests {
         use lightcraft_engine::develop::{BrushStroke, Mask, MaskComponent, MaskShape};
         let points = serde_json::from_value(serde_json::json!([{"x": -4000.0, "y": 0.5}, {"x": 4000.0, "y": 0.5}])).unwrap();
         let far = BrushStroke { points, size: 0.05, ..Default::default() };
-        let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
+        let component = MaskComponent {
+            from_stroke: false,
+            name: None,
+            op: Default::default(),
+            invert: false,
+            shape: MaskShape::Brush { strokes: vec![far; 10] },
+        };
         Arc::make_mut(&mut wire.settings).masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
     }
 

@@ -35,7 +35,7 @@ pub const H_SPAN_MAX: f32 = 8.0;
 /// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask.
 pub fn wanted(s: &lightcraft_develop::DevelopSettings) -> bool {
     let v18 = s.process.process() >= Process::V18;
-    v18 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.highlights != 0.0))
+    v18 && (s.light.highlights != 0.0 || s.masks.iter().any(|m| m.visible && m.selects() && m.adjust.highlights != 0.0))
 }
 
 impl FrameRange {

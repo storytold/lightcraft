@@ -371,6 +371,14 @@ pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
     divider(ui);
     egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 8, bottom: 8 }).show(ui, |ui| {
         for (i, c) in m.components.iter().enumerate() {
+            // where Invert turned the selection built so far into its complement before this shape was combined
+            if m.inverted_prefixes.contains(&i) {
+                // a label like the panel's other notes, so a screen reader reads it with the rows (cut short with …
+                // when the panel is narrow)
+                let text = egui::RichText::new(crate::i18n::tr("Inverted above")).small().color(t.text_label);
+                let marker = ui.add(egui::Label::new(text).selectable(false).truncate());
+                register(ui, format!("componentInversion:{i}"), marker.rect);
+            }
             let (kind, icon) = kind_label(&c.shape);
             let label = c.name.clone().unwrap_or_else(|| match &c.shape {
                 MaskShape::Prompt { text, .. } => format!("“{text}”"),

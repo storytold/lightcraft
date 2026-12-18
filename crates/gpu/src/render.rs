@@ -1773,7 +1773,12 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
         let frame = &*mframe;
         let warped = frame.mask_warp().is_some();
         let mut first = true;
-        for comp in &m.components {
+        for (index, comp) in m.components.iter().enumerate() {
+            if index > 0 && m.inverted_prefixes.contains(&index) {
+                // Complement the accumulated coverage only. Refine and amount
+                // still apply once, after every component has been combined.
+                cx.run("finalize", &[n as u32, 0, mi as u32, 1, 1f32.to_bits()], &[None, None, None, Some(&comp_plane), Some(&alpha)], groups1(n));
+            }
             let op = match comp.op {
                 _ if first => 0u32,
                 MaskOp::Add => 1,

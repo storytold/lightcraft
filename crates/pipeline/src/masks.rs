@@ -168,17 +168,19 @@ pub fn max_masks(frame: &Frame, w: usize, h: usize) -> usize {
     full.min(cap_for(w, h))
 }
 
-/// The visible masks with components that fit within [`max_masks`] for a `w` × `h` render of `frame`, in order.
+/// The visible masks that select something ([`Mask::selects`]) that fit within [`max_masks`] for a `w` × `h` render of `frame`, in order.
 pub fn evaluated<'a>(masks: &'a [Mask], frame: &Frame, w: usize, h: usize) -> impl Iterator<Item = &'a Mask> + use<'a> {
     evaluated_up_to(masks, max_masks(frame, w, h))
 }
 
-/// Select the same prefix during window planning, before the window's frame exists.
+/// Select the same prefix during window planning, before the window's frame exists. An inverted
+/// mask with no components counts ([`Mask::selects`]): it selects everything, as a stroke on it
+/// assumes (#5582).
 pub(crate) fn evaluated_up_to(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
-    masks.iter().filter(|m| m.visible && !m.components.is_empty()).take(limit)
+    masks.iter().filter(|m| m.visible && m.selects()).take(limit)
 }
 
-/// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
+/// The visible masks that select something, evaluated in order (`mattes`: the source's, see [`Mattes`]).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
     evaluated(masks, frame, w, h)
@@ -194,7 +196,10 @@ pub fn evaluate_one(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, l
     let frame = &*frame.for_mask(m.on_photo);
     let mut alpha = Plane::new(w, h);
     let mut first = true;
-    for comp in &m.components {
+    for (index, comp) in m.components.iter().enumerate() {
+        if m.inverted_prefixes.contains(&index) {
+            alpha.data.iter_mut().for_each(|v| *v = 1.0 - *v);
+        }
         let mut c = shape_alpha(&comp.shape, frame, w, h, img, log_l, ev, mattes);
         if comp.invert {
             c.data.iter_mut().for_each(|v| *v = 1.0 - *v);

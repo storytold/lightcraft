@@ -324,6 +324,7 @@ mod tests {
             s.color.saturation = global;
             let mut mask = Mask::default();
             mask.components.push(MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,

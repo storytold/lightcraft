@@ -159,6 +159,7 @@ fn mask_brightens_only_inside() {
     let mut s = DevelopSettings::default();
     s.masks.push(Mask {
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -410,6 +411,7 @@ fn color_range_sampling_respects_disabled_sections() {
         s.masks.push(lightcraft_develop::Mask {
             id: 1,
             components: vec![lightcraft_develop::MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: lightcraft_develop::MaskOp::Add,
                 invert: false,
@@ -1183,7 +1185,7 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
     s.masks.push(Mask {
         id: 100,
         visible: false,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
         ..Default::default()
     });
     s.masks.push(Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() });
@@ -1191,7 +1193,7 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
         s.masks.push(Mask {
             id,
             visible: true,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
             ..Default::default()
         });
     }

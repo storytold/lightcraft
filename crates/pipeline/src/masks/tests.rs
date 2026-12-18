@@ -160,6 +160,7 @@ fn refine_edges_on_an_enlarged_ai_mask_neither_halos_nor_tightens() {
     let f = frame(n, n);
     let mask = |refine: f64| Mask {
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -224,7 +225,7 @@ fn radial_inside_and_invert() {
     let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false };
     let a = shape_alpha(&shape, &f, 100, 100, &img, &l, 0.0, None);
     assert!(a.get(50, 50) > 0.99 && a.get(5, 5) < 0.01);
-    let m = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: true, shape }], ..Default::default() };
+    let m = Mask { components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: true, shape }], ..Default::default() };
     let e = evaluate(&[m], &f, 100, 100, &img, &l, 0.0, None);
     assert!(e[0].alpha.get(50, 50) < 0.01);
 }
@@ -414,7 +415,13 @@ fn brush_and_subtract() {
     let stroke = BrushStroke { points: vec![Point::new(0.1, 0.5), Point::new(0.9, 0.5)], size: 0.05, ..Default::default() };
     let erase = BrushStroke { points: vec![Point::new(0.5, 0.5)], size: 0.05, erase: true, feather: 0.0, ..Default::default() };
     let m = Mask {
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke, erase] } }],
+        components: vec![MaskComponent {
+            from_stroke: false,
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Brush { strokes: vec![stroke, erase] },
+        }],
         ..Default::default()
     };
     let e = evaluate(&[m], &f, 200, 100, &img, &l, 0.0, None);
@@ -422,6 +429,47 @@ fn brush_and_subtract() {
     assert!(a.get(40, 50) > 0.9, "{}", a.get(40, 50));
     assert!(a.get(100, 50) < 0.05, "erased centre {}", a.get(100, 50));
     assert!(a.get(40, 5) < 0.01);
+}
+
+/// A saved whole-mask complement stays last until another component is added.
+/// Exercise both component inversions independently of both mask inversions.
+#[test]
+fn visible_selection_algebra_at_fractional_coverage() {
+    let f = frame(8, 8);
+    let img = Rgb32f::new(8, 8);
+    let l = Plane::new(8, 8);
+    let gradient =
+        |end, invert, op| MaskComponent { from_stroke: false, name: None, op, invert, shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end } };
+    let x = Point::new(1.0, 0.0);
+    let y = Point::new(0.0, 1.0);
+    let eval = |m: &Mask| evaluate_one(m, &f, 8, 8, &img, &l, 0.0, None).data;
+    let combine = |op, a: f32, c: f32| match op {
+        MaskOp::Add => a.max(c),
+        MaskOp::Subtract => a * (1.0 - c),
+        MaskOp::Intersect => a * c,
+    };
+    let flip = |b, v: f32| if b { 1.0 - v } else { v };
+    for old_op in [MaskOp::Add, MaskOp::Subtract, MaskOp::Intersect] {
+        for op in [MaskOp::Add, MaskOp::Subtract, MaskOp::Intersect] {
+            for bits in 0..32 {
+                let flag = |i: u32| bits & (1 << i) != 0;
+                let mut m =
+                    Mask { components: vec![gradient(x, flag(0), MaskOp::Add), gradient(y, flag(1), old_op)], invert: flag(2), ..Default::default() };
+                let old = eval(&m);
+                m.append_component(gradient(x, flag(3), op));
+                m.invert = flag(4);
+                m.adjust.amount = 65.0;
+                for (i, got) in eval(&m).into_iter().enumerate() {
+                    let a = 1.0 - smooth(0.0, 1.0, ((i % 8) as f32 + 0.5) / 8.0);
+                    let b = 1.0 - smooth(0.0, 1.0, ((i / 8) as f32 + 0.5) / 8.0);
+                    let before = flip(flag(2), combine(old_op, flip(flag(0), a), flip(flag(1), b)));
+                    assert_eq!(old[i], before);
+                    let expected = flip(flag(4), combine(op, before, flip(flag(3), a))) * 0.65;
+                    assert!((got - expected).abs() < 1e-6, "{old_op:?} {op:?} {bits} {i}: {got} vs {expected}");
+                }
+            }
+        }
+    }
 }
 
 /// #518: holding the brush still adds no coverage. A press plus any number of stationary
@@ -583,6 +631,7 @@ fn refine_edges_follows_the_photo() {
     let f = Frame::new(w, h, &Default::default(), true);
     let soft = Mask {
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -796,7 +845,7 @@ fn evaluate_caps_visible_masks_at_max_masks() {
         Mask {
             id: 100,
             visible: false,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
             ..Default::default()
         },
         Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() },
@@ -805,7 +854,7 @@ fn evaluate_caps_visible_masks_at_max_masks() {
         masks.push(Mask {
             id,
             visible: true,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
             ..Default::default()
         });
     }
@@ -823,7 +872,10 @@ fn intersect_first_component_selects_its_shape() {
     let img = Rgb32f::new(100, 100);
     let l = Plane::new(100, 100);
     let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false };
-    let m = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Intersect, invert: false, shape }], ..Default::default() };
+    let m = Mask {
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Intersect, invert: false, shape }],
+        ..Default::default()
+    };
     let a = evaluate_one(&m, &f, 100, 100, &img, &l, 0.0, None);
     assert!(a.get(50, 50) > 0.99 && a.get(5, 5) < 0.01, "intersect first: {} {}", a.get(50, 50), a.get(5, 5));
 }

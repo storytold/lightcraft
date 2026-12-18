@@ -236,6 +236,7 @@ fn object_clicks_are_capped() {
     d.masks.push(lightcraft_develop::Mask {
         id: 1,
         components: vec![lightcraft_develop::MaskComponent {
+            from_stroke: false,
             name: None,
             op: lightcraft_develop::MaskOp::Add,
             invert: false,

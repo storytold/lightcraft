@@ -34,7 +34,7 @@ fn with_mask(shape: MaskShape) -> DevelopSettings {
     let mut s = DevelopSettings::default();
     s.masks.push(Mask {
         id: 1,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }],
         adjust: LocalAdjustments { exposure: 2.0, ..Default::default() },
         ..Default::default()
     });
@@ -153,4 +153,21 @@ fn masks_stay_on_the_content_under_every_geometry_change_on_the_gpu() {
             }
         }
     }
+}
+
+#[test]
+fn add_after_invert_covers_both_ends_of_a_gradient_on_the_gpu() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(marked(false));
+    let mut s = with_mask(MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) });
+    let m = &mut s.masks[0];
+    m.invert = true;
+    m.append_component(m.components[0].clone());
+    let img = on_gpu(&src, &s, None);
+    // max(a, 1-a) is symmetric and dimmest halfway along the gradient.
+    let row = (H / 2) * W;
+    let middle = luma(&img, row + W / 2);
+    assert!(luma(&img, row + 3) > middle + 5.0 && luma(&img, row + W - 4) > middle + 5.0);
 }

@@ -559,7 +559,12 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
             skipped += 1;
             continue;
         };
-        if by_name.get(&m.name).is_some_and(|ix| ix.iter().any(|&i| out.masks.get(i).is_some_and(|q| q.components == m.components))) {
+        m.retain_interior_inversions();
+        if by_name.get(&m.name).is_some_and(|ix| {
+            ix.iter().any(|&i| {
+                out.masks.get(i).is_some_and(|q| q.invert == m.invert && q.inverted_prefixes == m.inverted_prefixes && q.components == m.components)
+            })
+        }) {
             continue;
         }
         // ids run on from the first free one, past any a mask already has (a scan for the
@@ -580,6 +585,53 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stale_preset_boundaries_never_invert_future_additions() {
+        let component = json!({"shape":{"kind":"linear","start":{"x":0.0,"y":0.0},"end":{"x":1.0,"y":0.0}}});
+        let p = preset(json!({"masks":[{"components":[component], "inverted_prefixes":[0,1,2]}]}));
+        let imported = DevelopSettings::from_untrusted_json(&p.settings).unwrap();
+        assert!(imported.masks[0].inverted_prefixes.is_empty());
+        let mut settings = p.apply(&DevelopSettings::default(), 1.0);
+        let mask = &mut settings.masks[0];
+        mask.append_component(mask.components[0].clone());
+        assert!(!mask.inverted_prefixes.contains(&1), "adding a shape unexpectedly inverted the original");
+        mask.append_component(mask.components[0].clone());
+        assert!(mask.inverted_prefixes.is_empty());
+    }
+
+    #[test]
+    fn preset_keeps_nested_inversions_and_legacy_masks_omit_the_new_field() {
+        let shape = json!({"kind":"linear","start":{"x":0.0,"y":0.0},"end":{"x":1.0,"y":0.0}});
+        let old = json!({"masks":[{"id":1,"invert":true,"components":[{"shape":shape},{"shape":shape,"op":"subtract"}]}]});
+        let mut s = DevelopSettings::from_untrusted_json(&old).unwrap();
+        assert!(s.to_json()["masks"][0].get("inverted_prefixes").is_none());
+        let m = &mut s.masks[0];
+        for _ in 0..2 {
+            m.append_component(m.components[0].clone());
+            m.invert = true;
+        }
+        let bytes = serde_json::to_vec(&preset(extract_groups(&s, &[SettingsGroup::Masks]))).unwrap();
+        let restored: Preset = serde_json::from_slice(&bytes).unwrap();
+        let applied = restored.apply(&DevelopSettings::default(), 1.0);
+        assert_eq!(applied.masks, s.masks);
+        assert_eq!(restored.apply(&applied, 1.0).masks, s.masks);
+    }
+
+    #[test]
+    fn preset_masks_with_different_inversion_order_are_distinct() {
+        let gradient = json!({"shape":{"kind":"linear","start":{"x":0.0,"y":0.0},"end":{"x":1.0,"y":0.0}}});
+        let mut mask = crate::Mask::default();
+        let component: crate::MaskComponent = serde_json::from_value(gradient).unwrap();
+        mask.components.push(component.clone());
+        mask.invert = true;
+        mask.append_component(component);
+        let inverted = json!(mask);
+        mask.inverted_prefixes.clear();
+        let mut settings = DevelopSettings::default();
+        add_masks(&mut settings, &[json!(mask), inverted.clone(), inverted], 1.0);
+        assert_eq!(settings.masks.len(), 2);
+    }
 
     /// Copying the Channel Mixer group carries the channel mixer, and pasting an untouched one resets a mixed photo,
     /// though the identity isn't otherwise written (issue #2158).

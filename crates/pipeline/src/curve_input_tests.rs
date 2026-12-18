@@ -202,7 +202,7 @@ fn input_uses_the_display_primaries_and_effective_edit() {
 /// A visible brush mask of `strokes`.
 fn brush(strokes: Vec<lightcraft_develop::BrushStroke>) -> lightcraft_develop::Mask {
     use lightcraft_develop::{Mask, MaskComponent, MaskShape};
-    let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes } };
+    let component = MaskComponent { from_stroke: false, name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes } };
     Mask { visible: true, components: vec![component], ..Default::default() }
 }
 

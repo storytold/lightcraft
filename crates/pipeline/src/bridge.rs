@@ -292,7 +292,11 @@ pub fn to_craft_settings(s: &lc::DevelopSettings) -> DevelopSettings {
                 id: m.id,
                 visible: m.visible,
                 invert: m.invert,
-                components: if m.components.is_empty() {
+                // The planes a mask's sliders read follow what the render evaluates
+                // ([`lightcraft_develop::Mask::selects`]): an inverted mask with no components selects
+                // everything (#5582). The engine's plane sizing only counts a mask with components, so
+                // one that selects gets a stand-in shape: only its presence is read there.
+                components: if !m.selects() {
                     Vec::new()
                 } else {
                     vec![MaskComponent {

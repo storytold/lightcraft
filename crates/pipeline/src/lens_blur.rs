@@ -80,7 +80,7 @@ pub fn radius_px(s: &DevelopSettings, px_per_long: f64) -> f32 {
 }
 
 /// The masks that blur what they select, or what they leave out (the Lens Blur block among a
-/// mask's local adjustments): shown, with components, the block on and some blur.
+/// mask's local adjustments): shown, selecting something, the block on and some blur.
 fn blurring_masks(s: &DevelopSettings, limit: usize) -> impl Iterator<Item = &Mask> {
     // A mask without blur still consumes a slot in the local adjustment budget.
     masks::evaluated_up_to(&s.masks, limit).filter(|m| !m.adjust.lens_blur_off && m.adjust.lens_blur.is_finite() && m.adjust.lens_blur > 0.0)
@@ -164,20 +164,23 @@ pub fn key(s: &DevelopSettings, limit: usize) -> String {
     k
 }
 
-/// The mask that says what is in focus, if the settings name one that exists and selects something.
+/// The mask that says what is in focus, if the settings name one that exists and selects something
+/// ([`Mask::selects`]: an inverted mask with no components puts the whole frame in focus).
 /// An AI mask whose selection is still being computed (Find Subject on a slow machine) doesn't
 /// count yet: until it is, the subject estimate stays in focus rather than nothing.
 fn focus_mask(s: &DevelopSettings) -> Option<&Mask> {
     let id = s.lens_blur.focus_mask?;
-    s.masks.iter().find(|m| m.id == id && !m.components.is_empty() && !awaiting_ai(m))
+    s.masks.iter().find(|m| m.id == id && m.selects() && !awaiting_ai(m))
 }
 
-/// Whether every component of `m` is an AI selection (Object / Describe) not computed yet.
+/// Whether `m` has components and every one is an AI selection (Object / Describe) not computed
+/// yet. A mask with none awaits nothing: inverted, it selects everything (#5582).
 pub fn awaiting_ai(m: &Mask) -> bool {
-    m.components.iter().all(|c| match &c.shape {
-        MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } => seg.is_none() && detail.is_empty(),
-        _ => false,
-    })
+    !m.components.is_empty()
+        && m.components.iter().all(|c| match &c.shape {
+            MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } => seg.is_none() && detail.is_empty(),
+            _ => false,
+        })
 }
 
 /// Smoothstep: 0 below `e0`, 1 above `e1`, a smooth S-curve between.
@@ -762,6 +765,7 @@ mod tests {
     fn centre_mask(id: u32, r: f64) -> Mask {
         let mut m = Mask { id, ..Mask::default() };
         m.components.push(MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -1088,7 +1092,7 @@ mod tests {
         let mut s = on(100.0);
         let mut m = Mask { id: 9, ..Mask::default() };
         let pending = MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
-        m.components.push(MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: pending });
+        m.components.push(MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: pending });
         assert!(awaiting_ai(&m));
         s.masks.push(m);
         s.lens_blur.focus_mask = Some(9);
@@ -1101,6 +1105,38 @@ mod tests {
         // the middle (the estimate's subject) keeps its stripes
         let v: Vec<f32> = (76..84).map(|x| a.get(x, 60)[1]).collect();
         assert!(v.iter().fold(f32::MIN, |p, q| p.max(*q)) - v.iter().fold(f32::MAX, |p, q| p.min(*q)) > 0.1, "{v:?}");
+    }
+
+    /// Review of #5582 (round 10): an inverted mask with no components selects everything, so as the focus mask it
+    /// puts the whole frame in focus (nothing blurs), the same as a mask covering the photo. Before, the focus mask
+    /// needed components (and `awaiting_ai` held for a mask with none), so the subject estimate took over and the
+    /// photo blurred around it.
+    #[test]
+    fn an_inverted_mask_with_no_components_keeps_the_whole_frame_in_focus() {
+        let (w, h) = (160, 120);
+        let img = Rgb32f::from_fn(w, h, |x, _| if x % 4 < 2 { [0.3; 3] } else { [0.1; 3] });
+        let inverted = Mask { id: 9, invert: true, ..Mask::default() };
+        assert!(!awaiting_ai(&inverted), "a mask with no components awaits nothing");
+        let render = |m: Mask| {
+            let mut s = on(100.0);
+            s.masks.push(m);
+            s.lens_blur.focus_mask = Some(9);
+            let mut a = img.clone();
+            apply(&mut a, &s, &frame(&s, w, h), w as f64, None);
+            a
+        };
+        assert_eq!(render(inverted), img, "nothing blurs");
+        assert_eq!(render(centre_mask(9, 10.0)), img, "as under a mask covering the photo");
+        // an uninverted mask with no components selects nothing: the subject estimate stays the focus
+        let mut subject = on(100.0);
+        let mut a = img.clone();
+        apply(&mut a, &subject, &frame(&subject, w, h), w as f64, None);
+        subject.masks.push(Mask { id: 9, ..Mask::default() });
+        subject.lens_blur.focus_mask = Some(9);
+        let mut b = img.clone();
+        apply(&mut b, &subject, &frame(&subject, w, h), w as f64, None);
+        assert_ne!(a, img, "the estimate blurs around the subject");
+        assert_eq!(a, b, "an empty uninverted focus mask is no focus mask");
     }
 
     #[test]
@@ -1146,6 +1182,7 @@ mod tests {
         // the left half (a linear gradient with a short ramp in the middle)
         let mut m = Mask { id: 2, ..Mask::default() };
         m.components.push(MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -1188,6 +1225,7 @@ mod tests {
         // the left third selected
         let mut m = Mask { id: 2, ..Mask::default() };
         m.components.push(MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,

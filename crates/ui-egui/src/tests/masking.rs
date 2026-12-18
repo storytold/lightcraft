@@ -3544,7 +3544,7 @@ fn a_mask_hidden_with_o_stays_hidden_after_o_shows_another() {
 fn the_all_masks_overlay_waits_for_an_ai_selection() {
     use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
     use lightcraft_geom::Point;
-    let component = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let component = |shape| MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape };
     let linear = component(MaskShape::Linear { start: Point::new(0.5, 0.2), end: Point::new(0.5, 0.7) });
     let mut d = lightcraft_develop::DevelopSettings::default();
     d.masks.push(Mask { id: 1, components: vec![linear], visible: true, ..Default::default() });
@@ -4402,4 +4402,50 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
     let last = h.app.widgets.iter().find(|(w, _)| w == "slider:lens_blur_transition").map(|(_, r)| *r).expect("the Transition slider is drawn");
     assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
+}
+
+/// The component list marks where an Invert sits between components: the shapes above it were complemented before
+/// the next one was combined, which the Invert button (off again) no longer shows (#5582).
+#[test]
+fn the_component_list_marks_an_inversion_between_components() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.brushStroke", json!({"points": [[0.2, 0.2]]}));
+    h.settle(SETTLE);
+    assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("componentInversion:")), "no inversion yet");
+    exec(&mut h, "mask.invert", json!({}));
+    h.settle(SETTLE);
+    assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("componentInversion:")), "the whole mask's Invert shows on its button");
+    exec(&mut h, "mask.addComponent", json!({"kind": "linear", "start": [0.0, 0.0], "end": [0.0, 0.1]}));
+    h.settle(SETTLE);
+    let mut marks: Vec<_> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("componentInversion:")).map(|(w, r)| (w.clone(), *r)).collect();
+    marks.dedup_by(|a, b| a.0 == b.0);
+    assert_eq!(marks.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), ["componentInversion:1"], "between the brush and the gradient");
+    let row = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).expect(id);
+    let (above, below) = (row("component:0"), row("component:1"));
+    assert!(above.center().y < marks[0].1.center().y && marks[0].1.center().y < below.center().y, "{above:?} {:?} {below:?}", marks[0].1);
+    assert!(h.painted_text().iter().any(|t| t.contains("Inverted above")), "{:?}", h.painted_text());
+}
+
+/// The "Inverted above" marker is a label a screen reader reads with the component rows: an AccessKit Label node with
+/// that text where the marker is drawn. Before, it was only painted (and registered for tests), so nothing announced it.
+#[test]
+fn the_inversion_marker_is_announced_to_a_screen_reader() {
+    let mut h = detail("panel.masking");
+    h.view.ctx.enable_accesskit();
+    exec(&mut h, "mask.brushStroke", json!({"points": [[0.2, 0.2]]}));
+    exec(&mut h, "mask.invert", json!({}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "linear", "start": [0.0, 0.0], "end": [0.0, 0.1]}));
+    h.settle(SETTLE);
+    h.step();
+    let mark = h.app.widgets.iter().find(|(w, _)| w == "componentInversion:1").map(|(_, r)| *r).expect("the marker is drawn");
+    let tree = h.view.accesskit.as_ref().expect("an accessibility tree");
+    let node = tree
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == egui::accesskit::Role::Label && n.label().or(n.value()).is_some_and(|l| l.contains("Inverted above")))
+        .expect("a Label node for the marker");
+    let b = node.bounds().expect("the node has bounds");
+    let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+    assert!(mark.expand(1.0).contains(at), "the node {b:?} is where the marker {mark:?} is drawn");
 }

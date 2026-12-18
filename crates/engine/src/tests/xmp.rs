@@ -93,6 +93,11 @@ fn save_delete_library_reimport_restores_edits() {
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.8})).unwrap();
     s.execute("develop.set", &json!({"control": "effects.clarity", "value": 25})).unwrap();
     s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.invert", &json!({})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind":"brush", "op":"subtract"})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points":[[0.5,0.5]]})).unwrap();
+    s.execute("mask.invert", &json!({})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind":"luminanceRange", "op":"intersect"})).unwrap();
     let edited = s.catalog.photo(id).unwrap().clone();
     let r = s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
     assert_eq!(r["written"][0], src.join("dune.xmp").to_string_lossy().as_ref(), "{r}");

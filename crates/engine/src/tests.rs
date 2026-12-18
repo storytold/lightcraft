@@ -2817,7 +2817,13 @@ fn ai_masks_without_the_model_explain_themselves() {
     let mut d = (*s.develop_of(id).unwrap()).clone();
     d.masks.push(lightcraft_develop::Mask {
         id: 1,
-        components: vec![lightcraft_develop::MaskComponent { name: None, op: lightcraft_develop::MaskOp::Add, invert: false, shape }],
+        components: vec![lightcraft_develop::MaskComponent {
+            from_stroke: false,
+            name: None,
+            op: lightcraft_develop::MaskOp::Add,
+            invert: false,
+            shape,
+        }],
         ..Default::default()
     });
     s.set_develop(id, d, "test").unwrap();
