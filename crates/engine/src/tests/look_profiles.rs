@@ -1167,6 +1167,37 @@ fn a_sidecar_naming_a_fixed_amount_profile_by_its_own_id_stores_full_amount() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A sidecar with our settings naming a `.cube` profile of this library and another app's `crs:Look` naming one of
+/// its own basic profiles (earlier builds kept that reference byte for byte): Read Metadata from File keeps the
+/// `.cube` profile. Before, the reference replaced the id with one no profile has.
+#[test]
+fn a_cube_profile_survives_a_foreign_look_reference_beside_our_settings() {
+    let src = temp_dir("cubeforeign");
+    let lib = temp_dir("cubeforeign-lib");
+    let pack = src.join("Cube Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    write(&pack, "grey.cube", &cube(0.5));
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy()]})).unwrap();
+    let cube_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": cube_id, "amount": 70})).unwrap();
+    let theirs = json!({"name": "Adobe Color", "group": "Profiles", "amount": 100.0});
+    let packet = crate::sidecar::with_look(s.sidecar_packet_of(s.catalog.photo(photo).unwrap()), Some(&theirs));
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
+    std::fs::write(crate::sidecar::sidecar_path(path, crate::sidecar::SidecarNaming::Stem), packet).unwrap();
+    s.execute("develop.profile", &json!({"id": "lc.color", "amount": 100})).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    let got = s.develop_of(photo).unwrap().profile.clone();
+    assert_eq!((got.id.as_str(), got.amount), (cube_id.as_str(), 70.0));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// The other app's sidecar names a profile (`crs:Look`) this library hasn't imported: reading it leaves the photo's
 /// profile as it was, and a save that doesn't change the profile (a rating, with the sidecar written back) keeps the
 /// reference's name and UUID; an explicit switch to a built-in profile removes it. Before, the first save beside our
