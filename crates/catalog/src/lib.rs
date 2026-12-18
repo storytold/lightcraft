@@ -283,11 +283,17 @@ pub enum Op {
         path: String,
         info: Option<keywords::KeywordInfo>,
     },
-    /// What the library keeps about one of its folders (see [`folders::FolderRecord`]), under
-    /// its identity ([`query::sync_root_key`]); `None` or an empty record = keep nothing.
+    /// A record in the portable folder tree ([`query::folder_key`]).
+    /// `None` or an empty record = keep nothing.
     SetFolderRecord {
         folder: String,
         record: Option<FolderRecord>,
+    },
+    /// Replace only the exclusions of a native scan root ([`query::sync_root_key`]).
+    /// An empty list clears it without touching a label at the same key.
+    SetSyncExclusions {
+        folder: String,
+        names: Vec<String>,
     },
     /// Several ops as one step (undo applies the inverses in reverse).
     Batch {
@@ -1025,7 +1031,8 @@ impl Catalog {
             | Op::SetStack { .. }
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
-            | Op::SetFolderRecord { .. } => self.changes.broad = self.revision.saturating_add(1),
+            | Op::SetFolderRecord { .. }
+            | Op::SetSyncExclusions { .. } => self.changes.broad = self.revision.saturating_add(1),
             // A change to synonyms also affects searches, checked below.
             Op::SetKeyword { .. } => self.changes.keyword_list = self.revision.saturating_add(1),
         }
@@ -1363,15 +1370,21 @@ impl Catalog {
                 Op::SetBrowsed { folder, at: old }
             }
             Op::SetFolderRecord { folder, record } => {
-                // Older journals stored a label change (including an empty record
-                // to clear it) with the original spelling from the portable tree.
-                let folder = if record.as_ref().is_some_and(|r| r.sync_exclusions.is_empty()) { query::folder_key(&folder) } else { folder };
-                let key = folders::record_key(&folder).ok_or_else(|| CatalogError::Invalid(format!("not a folder: {folder}")))?;
+                let key = folders::record_key(&query::folder_key(&folder)).ok_or_else(|| CatalogError::Invalid(format!("not a folder: {folder}")))?;
                 let old = match record.filter(|r| !r.is_empty()) {
                     Some(r) => self.folder_records.insert(key.clone(), r),
                     None => self.folder_records.remove(&key),
                 };
                 Op::SetFolderRecord { folder: key, record: old }
+            }
+            Op::SetSyncExclusions { folder, names } => {
+                let key = folders::record_key(&folder).ok_or_else(|| CatalogError::Invalid(format!("not a folder: {folder}")))?;
+                let record = self.folder_records.entry(key.clone()).or_default();
+                let old = std::mem::replace(&mut record.sync_exclusions, names);
+                if record.is_empty() {
+                    self.folder_records.remove(&key);
+                }
+                Op::SetSyncExclusions { folder: key, names: old }
             }
             Op::Batch { ops } => {
                 let mut inverses = Vec::with_capacity(ops.len());
@@ -1657,7 +1670,8 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetLabelName { .. }
         | Op::SetBrowsed { .. }
         | Op::SetKeyword { .. }
-        | Op::SetFolderRecord { .. } => false,
+        | Op::SetFolderRecord { .. }
+        | Op::SetSyncExclusions { .. } => false,
     }
 }
 

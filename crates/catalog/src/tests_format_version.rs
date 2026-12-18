@@ -690,6 +690,7 @@ fn deferred_upgrades_only_block_changes_the_snapshot_cannot_replay() {
         jpeg.smart = Some(Box::new(Filter { jpeg_only: true, ..Default::default() }));
         check(Op::AddAlbum { album: jpeg }, version >= 22);
         check(catalog.sync_exclusions_op("/photos", vec!["EXPORTS".into()]), version >= 23);
+        check(catalog.sync_exclusions_op("/photos", Vec::new()), version >= 23);
         check(Op::SetRating { id, rating: 4 }, true);
     }
 }
@@ -740,6 +741,7 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
             Op::SetLensChecked { .. } => 16,
             Op::SetSourceWb { .. } => 18,
+            Op::SetSyncExclusions { .. } => 23,
         }
     }
     /// v23 adds `FolderRecord.sync_exclusions`.
@@ -750,6 +752,7 @@ fn op_variants_are_versioned() {
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
     const NEWEST_FIELDS: u32 = 23;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
+    let newest = newest.max(since(&Op::SetSyncExclusions { folder: "/photos".into(), names: Vec::new() }));
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 

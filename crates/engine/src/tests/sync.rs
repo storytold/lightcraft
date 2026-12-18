@@ -1138,6 +1138,86 @@ fn readied(s: &mut Session, dir: &Scratch, choice: crate::sync::SyncChoice) -> (
 }
 
 #[test]
+fn a_policy_change_does_not_undo_work_already_committed() {
+    let dir = Scratch::new("mid-run-exclusions");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/new.png"), 3);
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    let choice = crate::sync::SyncChoice { remove_missing: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let mut pending = steps.into_iter();
+    s.execute("folder.setSyncExclusions", &json!({"path":dir.path("trip/day1"), "names":["Proofs"]})).unwrap();
+    let before = holdings(&s);
+    commit.apply(&mut s, pending.next().unwrap());
+    let with_import = holdings(&s);
+    assert_ne!(before, with_import, "changing a different root does not stop this sync");
+    let root = dir.path("trip");
+    s.execute("folder.setSyncExclusions", &json!({"path":root, "names":["day1"]})).unwrap();
+    for step in pending {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!((report.imported, report.removed), (1, 0), "{report:?}");
+    assert_eq!(holdings(&s), with_import);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.sync_exclusions(&root).is_empty());
+    assert_eq!(holdings(&s), with_import, "undoing the list change leaves the import alone");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(holdings(&s), before);
+}
+
+#[test]
+fn queued_steps_are_dropped_if_the_reviewed_exclusions_change() {
+    let dir = Scratch::new("queued-exclusions");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/day1/new.png"), 3);
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    let choice = crate::sync::SyncChoice { remove_missing: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    assert!(steps.len() >= 2, "both import and removal are queued");
+    let root = dir.path("trip");
+    let before = holdings(&s);
+    s.execute("folder.setSyncExclusions", &json!({"path":root, "names":["day1"]})).unwrap();
+    let mut pending = steps.into_iter();
+    commit.apply(&mut s, pending.next().unwrap());
+    assert_eq!(holdings(&s), before, "the queued import must not enter the excluded folder");
+    // Undoing the list change must not revive the abandoned scan.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.sync_exclusions(&root).is_empty());
+    for step in pending {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!(holdings(&s), before);
+    assert_eq!((report.imported, report.removed), (0, 0));
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].1.contains("exclusions"), "{report:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn clearing_exclusions_after_a_move_keeps_the_portable_label() {
+    let dir = Scratch::new("moved-exclusions");
+    let mut s = library(&dir);
+    let trip = dir.path("trip");
+    let into = dir.path(r"archive/a\b");
+    std::fs::create_dir_all(&into).unwrap();
+    s.execute("folder.label", &json!({"path":trip, "label":"green"})).unwrap();
+    s.execute("folder.setSyncExclusions", &json!({"path":trip, "names":["day1"]})).unwrap();
+    s.execute("folder.move", &json!({"path":trip, "into":into})).unwrap();
+    let moved = dir.path(r"archive/a\b/trip");
+    assert_eq!(s.catalog.sync_exclusions(&moved), ["day1"]);
+    let clear = s.execute("folder.setSyncExclusions", &json!({"path":moved, "names":[]})).unwrap();
+    assert_eq!(clear["names"], json!([]));
+    assert!(s.catalog.folder_color_label(&moved).is_some());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.sync_exclusions(&moved), ["day1"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.sync_exclusions(&trip), ["day1"]);
+    assert!(s.catalog.folder_color_label(&trip).is_some());
+}
+
+#[test]
 fn steps_for_a_library_that_was_closed_meanwhile_are_not_applied() {
     let dir = Scratch::new("switched");
     let mut s = library(&dir);

@@ -260,6 +260,34 @@ fn replaying_pre_exclusion_labels_keeps_portable_separators() {
 
 #[cfg(unix)]
 #[test]
+fn moved_labels_and_exclusions_follow_their_own_keys() {
+    let mut c = library();
+    let from = "/pics/trip";
+    let to = r"/archive/a\b/trip";
+    let alias = "/archive/a/b/trip";
+    label(&mut c, from, Some(ColorLabel::Blue));
+    c.apply(c.sync_exclusions_op(from, vec!["Proofs".into()])).unwrap();
+    c.apply(c.sync_exclusions_op(alias, vec!["Exports".into()])).unwrap();
+    let before = c.to_snapshot();
+    let undo = c.apply(Op::Batch { ops: c.folder_records_follow(from, to) }).unwrap();
+    let mut reopened = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+    assert_eq!(reopened.folder_color_label(to), Some(ColorLabel::Blue));
+    assert_eq!(reopened.sync_exclusions(to), ["Proofs"]);
+    assert_eq!(reopened.sync_exclusions(alias), ["Exports"]);
+    let mut visible = reopened.clone();
+    add(&mut visible, &format!("{to}/photo.jpg"));
+    assert!(tree_labels(&visible).contains(&(alias.to_string(), ColorLabel::Blue)));
+    let back = visible.folder_records_follow(to, from);
+    visible.apply(Op::Batch { ops: back }).unwrap();
+    assert_eq!(visible.folder_color_label(from), Some(ColorLabel::Blue));
+    assert_eq!(visible.sync_exclusions(from), ["Proofs"]);
+    assert_eq!(visible.sync_exclusions(alias), ["Exports"]);
+    reopened.apply(undo).unwrap();
+    assert_eq!(reopened.to_snapshot(), before);
+}
+
+#[cfg(unix)]
+#[test]
 fn moving_a_parent_preserves_literal_subfolder_names_in_sync_settings() {
     let mut c = library();
     c.apply(c.sync_exclusions_op(r"/pics/a\b", vec!["Proofs".into()])).unwrap();

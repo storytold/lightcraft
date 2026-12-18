@@ -714,7 +714,7 @@ impl Session {
         let mut batches = vec![self.pending_log.iter()];
         while let Some(batch) = batches.last_mut() {
             match batch.next() {
-                Some(Op::SetFolderRecord { folder, .. }) if sync_root_key(folder) == key => return true,
+                Some(Op::SetSyncExclusions { folder, .. }) if sync_root_key(folder) == key => return true,
                 Some(Op::Batch { ops }) => batches.push(ops.iter()),
                 Some(_) => {}
                 None => {
@@ -815,6 +815,11 @@ pub struct SyncWork {
 pub struct SyncCommit {
     opts: ImportOptions,
     now: String,
+    /// Keep the reviewed policy across the worker handoff. A change discards
+    /// the remaining steps, even if the old list is subsequently restored.
+    root: String,
+    excluded_subfolders: Vec<String>,
+    exclusions_changed: bool,
     /// The library the run was readied for: steps never land in another one (File › Open
     /// Library while the work runs), whose photo ids name other photos.
     library: Arc<()>,
@@ -883,6 +888,9 @@ impl SyncJob {
         let commit = SyncCommit {
             opts,
             now,
+            root: changes.path,
+            excluded_subfolders: changes.excluded_subfolders,
+            exclusions_changed: false,
             library: Arc::clone(&s.library_identity),
             own: 0,
             after_last: None,
@@ -972,11 +980,28 @@ fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -
 }
 
 impl SyncCommit {
+    /// Stop the worker as soon as the reviewed list no longer applies. Check
+    /// again on receipt of a step, since it can already be in the channel.
+    pub fn stop_if_exclusions_changed(&mut self, s: &Session) -> bool {
+        if !self.exclusions_changed
+            && Arc::ptr_eq(&self.library, &s.library_identity)
+            && self.excluded_subfolders != s.catalog.sync_exclusions(&self.root)
+        {
+            self.exclusions_changed = true;
+            self.interleaved = true;
+            self.report.failed.push((self.root.clone(), "folder exclusions changed during synchronization: scan again".into()));
+        }
+        self.exclusions_changed
+    }
+
     /// Put a step into the catalog (no file is touched). A part that fails is reported in the
     /// end, and the rest is still done.
     pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             self.report.failed.push((String::new(), "another library was opened: the rest of the synchronize was dropped".into()));
+            return;
+        }
+        if self.stop_if_exclusions_changed(s) {
             return;
         }
         let commits = s.commits();

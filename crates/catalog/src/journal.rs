@@ -78,7 +78,7 @@
 //! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
 //! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
 //! | 22 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
-//! | 23 | excluded subfolders on a synchronization root | `FolderRecord.sync_exclusions` |
+//! | 23 | excluded subfolders on a synchronization root | `FolderRecord.sync_exclusions`, `Op::SetSyncExclusions` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -1082,6 +1082,7 @@ impl Journal {
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
                 Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => return true,
                 Op::SetAlbumRules { rules, .. } if self.needs_snapshot_for_filter(rules) => return true,
+                Op::SetSyncExclusions { .. } if behind < SYNC_EXCLUSIONS_FORMAT_VERSION => return true,
                 Op::SetFolderRecord { record: Some(record), .. } if behind < SYNC_EXCLUSIONS_FORMAT_VERSION && !record.sync_exclusions.is_empty() => {
                     return true;
                 }

@@ -540,6 +540,8 @@ Use **Synchronize Folder** → **Skip subfolders named** and enter one directory
 **Save and Rescan** saves the list on that folder and starts a fresh preview.
 A scan of that folder skips matching subfolders at any depth, including new ones.
 A photo already in a skipped subfolder stays in the catalog even if its file is missing.
+If the list changes during a desktop sync, the app stops and asks for a fresh scan.
+Batches already applied stay in the catalog. Queued batches are discarded.
 Scanning another root uses that root’s own list. On Unix, a literal backslash in
 an absolute sync path belongs to the folder name. For example, `/photos/a\b` and
 `/photos/a/b` have separate lists and previews. Imports and browsing are unchanged.

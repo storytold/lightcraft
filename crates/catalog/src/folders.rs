@@ -231,10 +231,7 @@ impl Catalog {
 
     /// Keep a folder's label when changing how it is synchronized.
     pub fn sync_exclusions_op(&self, path: &str, names: Vec<String>) -> Op {
-        let mut record = self.folder_record(path).cloned().unwrap_or_default();
-        record.sync_exclusions = names;
-        // An empty Some is the portable label-clear operation from older journals.
-        Op::SetFolderRecord { folder: path.to_string(), record: (!record.is_empty()).then_some(record) }
+        Op::SetSyncExclusions { folder: path.to_string(), names }
     }
 
     /// The op that gives folder `path` colour label `label` (`None`: takes it off), keeping the
@@ -265,31 +262,13 @@ impl Catalog {
 
     fn folder_records_carried(&self, from: &str, to: &str, clear_destination: bool) -> Vec<Op> {
         let (Some(root), Some(dest)) = (record_key(from), record_key(to)) else { return Vec::new() };
-        if root == dest {
-            return Vec::new();
-        }
-        // a folder located below itself: what is already at or below `to` belongs to the folders
-        // of the library there, not to the folder located, so it is neither carried nor cleared
-        // (the record of `from` itself still lands at `to`, replacing the one there)
-        let nested = !clear_destination && key_within(&dest, &root);
-        let carried = |k: &str| key_within(k, &root) && !(nested && key_within(k, &dest));
-        let moved: Vec<(String, FolderRecord)> = self
-            .folder_records
-            .iter()
-            .filter(|(k, _)| carried(k))
-            .filter_map(|(k, r)| {
-                // Both are already keys. Splitting them again would turn a
-                // literal Unix backslash into another directory level.
-                let rest = k.strip_prefix(root.trim_end_matches('/'))?.trim_start_matches('/');
-                let path = if rest.is_empty() { dest.clone() } else { format!("{}/{rest}", dest.trim_end_matches('/')) };
-                Some((path, r.clone()))
-            })
-            .collect();
-        // what was known at the old place goes, and so does what is left at the new one (also
-        // when the moved folder carries nothing: the folder now there is not the one it was about)
-        let stale = self.folder_records.keys().filter(|k| carried(k) || (clear_destination && key_within(k, &dest)));
-        let mut ops: Vec<Op> = stale.map(|k| Op::SetFolderRecord { folder: k.clone(), record: None }).collect();
-        ops.extend(moved.into_iter().map(|(k, r)| Op::SetFolderRecord { folder: k, record: Some(r) }));
+        // A move can separate a portable label from its native sync list, or join
+        // them again. Apply the label operations first, then change only the lists.
+        let labels = self.folder_records.iter().filter(|(_, r)| r.label.is_some()).map(|(k, r)| (k.as_str(), r.label));
+        let mut ops = carry_fields(labels, &folder_key(from), &folder_key(to), clear_destination, |k, label| self.folder_label_op(k, label));
+        let lists =
+            self.folder_records.iter().filter(|(_, r)| !r.sync_exclusions.is_empty()).map(|(k, r)| (k.as_str(), r.sync_exclusions.as_slice()));
+        ops.extend(carry_fields(lists, &root, &dest, clear_destination, |k, names| self.sync_exclusions_op(k, names.to_vec())));
         ops
     }
 
@@ -345,6 +324,39 @@ impl Catalog {
         mark_selectable(&mut tree, &mounts);
         tree
     }
+}
+
+/// Carry one property of a folder and its descendants. Clear the old keys before
+/// writing any new ones, since the trees can overlap when locating a folder.
+fn carry_fields<'a, T: Default>(
+    fields: impl Iterator<Item = (&'a str, T)>,
+    root: &str,
+    dest: &str,
+    clear_destination: bool,
+    set: impl Fn(&str, T) -> Op,
+) -> Vec<Op> {
+    if root == dest {
+        return Vec::new();
+    }
+    // When locating a folder below itself, leave the subtree already there alone.
+    let nested = !clear_destination && key_within(dest, root);
+    let mut stale = Vec::new();
+    let mut moved = Vec::new();
+    for (key, value) in fields {
+        let carried = key_within(key, root) && !(nested && key_within(key, dest));
+        if carried || (clear_destination && key_within(key, dest)) {
+            stale.push(set(key, T::default()));
+        }
+        // These are already keys. Splitting them again would treat a literal
+        // Unix backslash in a sync root as another directory level.
+        if carried && let Some(suffix) = key.strip_prefix(root.trim_end_matches('/')) {
+            let rest = suffix.trim_start_matches('/');
+            let path = if rest.is_empty() { dest.to_string() } else { format!("{}/{rest}", dest.trim_end_matches('/')) };
+            moved.push(set(&path, value));
+        }
+    }
+    stale.extend(moved);
+    stale
 }
 
 /// The node for `key` with everything below it (at most [`MAX_DEPTH`] deep).

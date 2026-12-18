@@ -500,6 +500,24 @@ fn confirm_with_worker_held_at_its_file(h: &mut Headless, dir: &Scratch) -> std:
 }
 
 #[test]
+fn a_changed_exclusion_list_stops_the_worker_and_requests_a_fresh_scan() {
+    let dir = Scratch::new("changed-during-sync");
+    let mut h = changed_folder(&dir);
+    h.view.ctx.enable_accesskit();
+    let gate = confirm_with_worker_held_at_its_file(&mut h, &dir);
+    h.app.session.execute("folder.setSyncExclusions", &json!({"path":dir.path("trip"), "names":["Proofs"]})).unwrap();
+    h.step();
+    gate.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()));
+    assert_eq!(in_library(&h), ["a.png", "b.png"]);
+    h.step();
+    let text = &h.app.ui.toast.as_ref().unwrap().0;
+    assert!(text.contains("exclusions") && text.contains("scan again"), "{text}");
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite) && n.value() == Some(text.as_str())));
+}
+
+#[test]
 fn a_cancelled_synchronize_says_it_was_stopped_and_stays_at_most_one_step() {
     let dir = Scratch::new("stop");
     let mut h = changed_folder(&dir);

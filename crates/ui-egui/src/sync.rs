@@ -542,6 +542,11 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     };
     let Some(mut commit) = run.commit.take() else { return };
+    let exclusions_changed = commit.stop_if_exclusions_changed(&app.session);
+    if exclusions_changed {
+        run.cancel();
+        steps.clear();
+    }
     let mut not_saved = Vec::new();
     for step in steps {
         // (a step that went in but couldn't be saved — a full disk — is said at the end)
@@ -588,6 +593,8 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     // how it ended comes first: never "up to date" for a run that was stopped or failed
     if crashed {
         parts.insert(0, crate::i18n::tr("Stopped by an error (see the log)").to_string());
+    } else if exclusions_changed {
+        parts.insert(0, crate::i18n::tr("Folder exclusions changed. Review the list and scan again.").to_string());
     } else if stopped {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
     }
@@ -595,7 +602,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         parts.push(format!("{}: {e}", crate::i18n::tr("Not saved")));
     }
     let text = if parts.is_empty() { crate::i18n::tr("The library is up to date with this folder.").to_string() } else { parts.join(" · ") };
-    if not_saved.is_empty() && !crashed {
+    if not_saved.is_empty() && !crashed && !exclusions_changed {
         app.toast(ctx, format!("{name}: {text}"));
     } else {
         app.toast_for(ctx, format!("{name}: {text}"), 12.0);
