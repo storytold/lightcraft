@@ -55,7 +55,7 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
 /// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
 /// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
 /// the photos that could not be measured are returned with the reason.
-fn paste_ops(s: &mut Session, ids: &[PhotoId], partial: &Value, label: &str) -> (Vec<Op>, Vec<(PhotoId, String)>) {
+fn paste_ops(s: &mut Session, ids: &[PhotoId], partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
     let mut items: Vec<(PhotoId, DevelopSettings)> =
         ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, lightcraft_develop::apply_partial(&d, partial, 1.0)))).collect();
     let failed = super::negative::measure_unmeasured(s, &mut items, partial);
@@ -1480,7 +1480,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if n > 0 {
                     s.commit("Paste from Previous", Op::Batch { ops })?;
                 }
-                let mut out = pasted(n, &failed);
+                failed.remember(s);
+                let mut out = pasted(n, &failed.listed);
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1508,7 +1509,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if n > 0 {
                     s.commit("Paste Settings", Op::Batch { ops })?;
                 }
-                Ok(pasted(n, &failed))
+                failed.remember(s);
+                Ok(pasted(n, &failed.listed))
             }
         ),
         cmd!(
@@ -1531,7 +1533,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if n > 0 {
                     s.commit("Sync Settings", Op::Batch { ops })?;
                 }
-                Ok(pasted(n, &failed))
+                failed.remember(s);
+                Ok(pasted(n, &failed.listed))
             }
         ),
         cmd!(
