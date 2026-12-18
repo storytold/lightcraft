@@ -173,7 +173,7 @@ fn scaled(c: &[Point], k: f64) -> Vec<Point> {
 /// profile's from `info`'s snapshot of the session's imported profiles).
 pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a, DevelopSettings> {
     let craft = crate::bridge::to_craft_settings(s);
-    let out = match craft_develop::profiles::effective(&craft) {
+    let mut out = match craft_develop::profiles::effective(&craft) {
         Cow::Borrowed(_) => Cow::Borrowed(s),
         Cow::Owned(modified) => {
             let mut out = s.clone();
@@ -181,6 +181,11 @@ pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a
             Cow::Owned(out)
         }
     };
+    // The flag describes this resolution only: settings already resolved once (and so carrying the flag) start over
+    // without it, and only a look this resolution applies below sets it again.
+    if out.profile_look_applied {
+        out.to_mut().profile_look_applied = false;
+    }
     let Some(look) = info.profiles.look(&s.profile.id).filter(|l| !l.is_empty()) else {
         return out;
     };
@@ -197,6 +202,30 @@ pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The look flag describes the resolution that returns it: resolving settings that already carry it, with a
+    /// profile whose look doesn't apply (Amount 0, or no look at all), gives settings without it. Before, the input's
+    /// flag passed through whenever no look applied, so settings resolved twice kept a stale `true`.
+    #[test]
+    fn a_resolution_where_no_look_applies_clears_the_look_flag() {
+        let mut l = DevelopSettings::default();
+        l.light.contrast = 30.0;
+        let mut info = crate::SourceInfo::default();
+        info.profiles.set("test:look-flag", crate::imported::Registration { look: Some(Look::new(&l, true)), ..Default::default() });
+        let mut s = DevelopSettings::default();
+        s.profile.id = "test:look-flag".into();
+        s.profile.amount = 100.0;
+        let once = effective(&s, &info).into_owned();
+        assert!(once.profile_look_applied, "the look applies at 100");
+        let mut stale = once.clone();
+        stale.profile.amount = 0.0;
+        assert!(!effective(&stale, &info).profile_look_applied, "Amount 0: no look applies");
+        stale.profile.id = "lc.color".into();
+        stale.profile.amount = 100.0;
+        assert!(!effective(&stale, &info).profile_look_applied, "a profile without a look");
+        // (and a look that applies again sets it again)
+        assert!(effective(&once, &info).profile_look_applied);
+    }
 
     #[test]
     fn a_registered_look_adds_to_the_sliders_at_the_amount() {
