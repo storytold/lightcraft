@@ -51,7 +51,8 @@
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
-//! source facts before v18, measured lens shading before v20, and ignored faces before v21.)
+//! source facts before v18, measured lens shading before v20, missing-metadata smart album
+//! filters before v21, and ignored faces before v22.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -76,7 +77,8 @@
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
 //! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
-//! | 21 | persistent ignored faces | `RegionKind::IgnoredFace` |
+//! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
+//! | 22 | persistent ignored faces | `RegionKind::IgnoredFace` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -135,10 +137,13 @@ const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
 /// refuses the whole library on one.
 const ATTENUATION_FORMAT_VERSION: u32 = 20;
-const IGNORED_FACES_FORMAT_VERSION: u32 = 21;
+/// The format that records and replays smart album filters on missing metadata (`Filter.missing`); an older reader
+/// silently drops the constraint.
+const MISSING_FORMAT_VERSION: u32 = 21;
+const IGNORED_FACES_FORMAT_VERSION: u32 = 22;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -406,18 +411,23 @@ thread_local! {
     pub(crate) static RESYNC_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Total bytes of candidate suffixes `resync` may decode per damaged line: every attempt reads
-/// the rest of the line, so trying every candidate of a crafted line would make
+/// Total bytes of candidate suffixes `resync` may decode per damaged line: every
+/// attempt reads the rest of the line, so trying every candidate of a crafted line would make
 /// [`Journal::open`] quadratic in the line length (CWE-407). The budget is far above any
 /// fragment-plus-retry a failed append can leave, but caps the stall; past it the line reads as
 /// damage, which is handled safely.
 pub(crate) const MAX_SCAN: usize = 64 << 20;
 
+/// Total bytes of candidate suffixes `resync` may decode in one [`Journal::open`], across all its damaged lines (#5997):
+/// about two seconds of decoding, and far above what the fragments and retries of failed appends add up to in a real log,
+/// so a real log is not cut short by it. Past it the line reads as damage, which is handled safely.
+pub(crate) const MAX_OPEN_SCAN: usize = 1 << 30;
+
 /// A line that doesn't decode but ends with a whole record: a fragment of a failed append followed
 /// by the record that retried it (the retry re-encodes the same ops with the same `seq`s). Returns
 /// the fragment's length and the record, if that record continues the log (`seq <= last + 1`).
 /// The record's CRC must match, so damage is never mistaken for it.
-fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
+fn resync(line: &[u8], last: u64, budget: &mut usize) -> Option<(usize, (u64, Op))> {
     const START: &[u8] = b"{\"seq\":";
     // The retry record starts with the `{"seq":` marker, but that marker can also occur inside
     // the op body (a smart-album rule value such as `{"seq":1}`); then the last occurrence is
@@ -453,8 +463,13 @@ fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
         let Some(suffix) = line.get(i..) else { continue };
         scanned = match scanned.checked_add(suffix.len()) {
             Some(total) if total <= MAX_SCAN => total,
-            _ => break, // the budget is spent: stop trying further candidates
+            _ => break, // the line's budget is spent: stop trying further candidates
         };
+        let Some(left) = budget.checked_sub(suffix.len()) else {
+            *budget = 0; // so is the open's: `Journal::open` keeps the log when it sees this, rather than cut a tail it didn't finish reading
+            break;
+        };
+        *budget = left;
         let Ok(text) = std::str::from_utf8(suffix) else { continue };
         #[cfg(test)]
         RESYNC_CANDIDATES.with(|c| c.set(c.get() + 1));
@@ -731,6 +746,8 @@ impl Journal {
         let mut good_end = 0usize;
         let mut damaged_at: Option<usize> = None;
         let mut needs_newline = false;
+        // one budget for every damaged line of this log, so a crafted log can't spend it again on each line (#5997)
+        let mut resync_budget = MAX_OPEN_SCAN;
         while pos < log.len() {
             let (line_end, next, has_nl) = match log[pos..].iter().position(|b| *b == b'\n') {
                 Some(i) => (pos + i, pos + i + 1, true),
@@ -744,7 +761,7 @@ impl Journal {
             }
             let mut record = line.and_then(decode_record);
             if record.is_none()
-                && let Some((at, r)) = resync(&log[pos..line_end], j.seq)
+                && let Some((at, r)) = resync(&log[pos..line_end], j.seq, &mut resync_budget)
             {
                 // the torn start of a failed append, then the retried records (older builds
                 // appended them right after the fragment)
@@ -784,7 +801,8 @@ impl Journal {
                             Ok(Line::Bad) | Err(_) => {}
                         }
                     }
-                    if rest_has_good {
+                    // (a spent resync budget means the line was not fully looked at: kept as damage, not cut as a torn tail)
+                    if rest_has_good || resync_budget == 0 {
                         damaged_at = Some(pos);
                     }
                     break;
@@ -1036,9 +1054,16 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
+    /// A preset can outlive a session in the same way as an album. Older
+    /// readers of the library would silently ignore a missing-field filter.
+    pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
+        self.behind.is_some_and(|version| version < MISSING_FORMAT_VERSION) && filter.tests_missing_metadata()
+    }
+
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
-    /// must upgrade it first: source facts before v18, measured lens shading before v20, and
-    /// ignored faces before v21. Always false when the library is in this build's format.
+    /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
+    /// filters on missing metadata before v21, and ignored faces before v22.
+    /// Always false when the library is in this build's format.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1055,6 +1080,8 @@ impl Journal {
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
                 Op::AddPhoto { photo } if needs_ignored_faces(&photo.meta.regions) => return true,
                 Op::SetMeta { meta, .. } if needs_ignored_faces(&meta.regions) => return true,
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => return true,
+                Op::SetAlbumRules { rules, .. } if self.needs_snapshot_for_filter(rules) => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -1068,7 +1095,9 @@ impl Journal {
             return Ok(());
         }
         if self.needs_snapshot_for(ops) {
-            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts, lens shading or ignored faces")));
+            return Err(CatalogError::Io(format!(
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters or ignored faces"
+            )));
         }
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
@@ -1366,10 +1395,23 @@ mod tests_resync {
         }
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
-        assert_eq!(resync(&line, 4).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
         // a retry is still recognised past `last`: the fragment logs nothing valid, but the CRC
         // matches, so the double `Some` is only reached with `last >= 4`
-        assert_eq!(resync(&line, 100).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 100, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+    }
+
+    /// #5997: the scan budget is shared by the damaged lines of one log: what one line spends is gone for the next.
+    #[test]
+    fn resync_spends_one_budget_across_lines() {
+        let record = encode_record(5, &Op::Batch { ops: vec![] });
+        let mut line = Vec::from(b"torn fragment" as &[u8]);
+        line.extend_from_slice(record.as_bytes());
+        let mut budget = record.len() + 10;
+        assert!(resync(&line, 4, &mut budget).is_some(), "the first line fits the budget");
+        assert!(budget < record.len(), "and spends it: {budget}");
+        assert!(resync(&line, 4, &mut budget).is_none(), "the next line finds it gone");
+        assert_eq!(budget, 0, "and says so, so that `open` keeps the log instead of cutting it");
     }
 
     /// A retry record whose op body holds more than eight nested `{"seq":` markers (a
@@ -1394,6 +1436,6 @@ mod tests_resync {
         let mut line = Vec::from(b"torn fragment" as &[u8]);
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
-        assert_eq!(resync(&line, 4).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
     }
 }

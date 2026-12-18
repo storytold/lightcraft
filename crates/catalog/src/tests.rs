@@ -172,6 +172,59 @@ fn filter_search_sort() {
     assert_eq!(c.keywords(), vec![("ocean".to_string(), 1), ("summer".to_string(), 1)]);
 }
 
+#[test]
+fn missing_metadata_matches_blank_fields_and_tracks_each_value_independently() {
+    let c = Catalog::new();
+    let mut empty = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo", "JPEG", 64, 48, "2026-01-01T10:00:00");
+    empty.meta.gps = Some((91.0, 0.0));
+    empty.meta.keywords = vec![" ".into(), "\t".into()];
+    for text in [
+        &mut empty.meta.camera,
+        &mut empty.meta.lens,
+        &mut empty.meta.title,
+        &mut empty.meta.caption,
+        &mut empty.meta.creator,
+        &mut empty.meta.copyright,
+    ] {
+        *text = " \n\t ".into();
+    }
+    for &(key, _) in rules::MISSING_FIELDS {
+        let mut filled = empty.clone();
+        match key {
+            "gps" => filled.meta.gps = Some((0.0, 0.0)),
+            "keywords" => filled.meta.keywords.push("Bird".into()),
+            "title" => filled.meta.title = "In flight".into(),
+            "caption" => filled.meta.caption = "A bird in flight".into(),
+            "camera" => filled.meta.camera = "Compact".into(),
+            "lens" => filled.meta.lens = "Prime".into(),
+            "creator" => filled.meta.creator = "Artist".into(),
+            "copyright" => filled.meta.copyright = "Studio".into(),
+            "rating" => filled.rating = 1,
+            "flag" => filled.flag = Flag::Reject,
+            "label" => filled.label = Some(ColorLabel::Blue),
+            _ => panic!("missing test value for {key}"),
+        }
+        let filter = Filter { missing: Some(key.into()), ..Default::default() };
+        let rule = |op: &str| Rule::Field { field: "missing".into(), op: op.into(), value: key.into() };
+        for (photo, missing) in [(&empty, true), (&filled, false)] {
+            assert_eq!(filter.matches(photo, &c), missing, "{key}");
+            assert_eq!(rule("is").matches(photo, &c), missing, "{key}");
+            assert_eq!(rule("isNot").matches(photo, &c), !missing, "{key}");
+        }
+    }
+}
+
+/// A stored filter (a preset, an album, a log record) with a `missing` value this build doesn't
+/// know still loads, and matches no photo: one value must not make the whole file unreadable.
+#[test]
+fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
+    let filter: Filter = serde_json::from_value(serde_json::json!({"missing": "altText"})).unwrap();
+    let photo = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo", "JPEG", 64, 48, "2026-01-01T10:00:00");
+    assert!(!filter.matches(&photo, &Catalog::new()));
+    assert_eq!(rules::missing_key(" Caption "), Some("caption"));
+    assert_eq!(rules::missing_key("altText"), None);
+}
+
 /// A search word with a colon whose left part is not a known field ("10:30", "Re:") is plain
 /// text, not a fielded token that matches nothing.
 /// `flags` (#2588) matches any of its flags; a filter saved before it, with the single `flag`, reads

@@ -61,6 +61,9 @@ pub struct Filter {
     pub library_folder: Option<String>,
     /// A keyword; hierarchical keywords match their children too (`travel` finds `travel|italy`).
     pub keyword: Option<String>,
+    /// Only photos without a value for this field (one of [`crate::rules::MISSING_FIELDS`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
     /// A person: photos with a named face region of this name (case-insensitive), as read from XMP.
     pub person: Option<String>,
     pub camera: Option<String>,
@@ -400,6 +403,7 @@ impl Filter {
         }
         for (name, val) in [
             ("keyword", &self.keyword),
+            ("missing", &self.missing),
             ("person", &self.person),
             ("camera", &self.camera),
             ("lens", &self.lens),
@@ -431,6 +435,11 @@ impl Filter {
         let mut out: Vec<crate::AlbumId> = self.album.into_iter().collect();
         out.extend(self.rule_set.as_ref().map(crate::RuleSet::albums_tested).unwrap_or_default());
         out
+    }
+
+    /// Both the filter picker and the smart album editor can test for absent metadata.
+    pub fn tests_missing_metadata(&self) -> bool {
+        self.missing.is_some() || self.rule_set.as_ref().is_some_and(|r| r.reads("missing"))
     }
 
     /// Whether matches depend on the clock (only "in the last…" rules do).
@@ -603,6 +612,11 @@ impl Filter {
         }
         if let Some(d) = &self.imported_from
             && p.imported.as_str() < d.as_str()
+        {
+            return false;
+        }
+        if let Some(key) = &self.missing
+            && crate::rules::missing_value(p, key) != Some(true)
         {
             return false;
         }

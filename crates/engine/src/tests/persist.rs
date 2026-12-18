@@ -137,6 +137,62 @@ fn switching_libraries_retries_the_queue_and_preserves_it_if_the_save_fails() {
     assert_eq!(open(&store, false).catalog.photo(id).unwrap().rating, 4);
 }
 
+/// An old catalog can still append ratings even when the upgrade snapshot
+/// fails. A new condition must neither block that log nor leak into prefs.
+#[test]
+fn a_missing_filter_waits_for_the_upgrade_without_blocking_older_edits() {
+    use lightcraft_catalog::{AlbumId, Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":19,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let created = s.execute("album.createSmart", &json!({"name":"Rated","rules":{"rating":3}})).unwrap();
+    let album = AlbumId(created["id"].as_u64().unwrap());
+    let edit = json!({"id":album.0,"name":"Uncaptioned","rules":{"missing":"caption"}});
+    let count = s.catalog.albums().count();
+    assert!(s.execute("album.setRules", &edit).is_err());
+    assert_eq!(s.catalog.album(album).unwrap().name, "Rated", "a refused edit must not rename the album");
+    s.execute("library.filter", &json!({"missing":"caption"})).unwrap();
+    assert!(s.execute("album.createSmart", &json!({"name":"Still blank"})).is_err());
+    assert_eq!(s.catalog.albums().count(), count);
+    assert!(s.unsaved().is_none());
+    s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+    store.set_failing(false);
+    s.execute("album.setRules", &edit).unwrap();
+    let reopened = open(&store.crash_copy(), false);
+    let saved = reopened.catalog.album(album).unwrap();
+    assert_eq!(saved.name, "Uncaptioned");
+    assert_eq!(saved.smart.as_deref().unwrap().missing.as_deref(), Some("caption"));
+}
+
+#[test]
+fn a_missing_preset_cannot_be_read_without_its_condition_by_an_older_build() {
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot =
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":19,\"seq\":0,\"catalog\":{}}}\n", lightcraft_catalog::Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let preset = json!({"name":"Review"});
+    s.execute("library.filter", &json!({"rating":3})).unwrap();
+    s.execute("filter.savePreset", &preset).unwrap();
+    s.execute("library.filter", &json!({"missing":"caption"})).unwrap();
+    assert!(s.execute("filter.savePreset", &preset).is_err());
+    assert!(s.filter_presets[0].filter.missing.is_none(), "the previous preset survives");
+    store.set_failing(false);
+    s.execute("filter.savePreset", &preset).unwrap();
+    assert_eq!(s.filter_presets[0].filter.missing.as_deref(), Some("caption"));
+    let (_, _, report) = lightcraft_catalog::Journal::open(Box::new(store.crash_copy())).unwrap();
+    assert!(report.upgraded_from.is_none(), "the snapshot must already be current when the preset is written");
+}
+
 #[test]
 fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};

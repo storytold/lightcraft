@@ -95,6 +95,20 @@ fn wrap(r: Result<Value, String>) -> Outcome {
     }
 }
 
+/// Keep the usual error message alongside structured face-request details.
+fn command_outcome(result: Result<Value, crate::CommandError>) -> Outcome {
+    match result {
+        Ok(v) => ok(v),
+        Err(e) => {
+            let mut reply = failure(&e);
+            if let lightcraft_engine::ErrorKind::FaceRequest(details) = e.kind {
+                reply["errorDetails"] = json!(details);
+            }
+            Outcome::Done(reply)
+        }
+    }
+}
+
 pub fn all_commands(app: &LightcraftApp) -> Value {
     let keymap = &app.ui.settings.keymap;
     let mut v: Vec<Value> = app
@@ -379,6 +393,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(id, "library.inspectLightroom" | "library.importLightroom") && params.get("wait").and_then(Value::as_bool) == Some(true) {
+                // the task runs on a worker: answered when it is done, not by holding this thread
+                let started = crate::lightroom_import::ask(app, id, &params, req.reply.clone());
+                ctx.request_repaint();
+                return started;
+            }
             if id == "library.findSimilar" {
                 // reads every photo: on a worker thread, answered when it is done
                 let started = crate::find_similar::ask(app, &params, req.reply.clone());
@@ -387,16 +408,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
             let r = app.run_typed(id, params);
             ctx.request_repaint();
-            match r {
-                Ok(v) => ok(v),
-                Err(e) => {
-                    let mut reply = failure(&e);
-                    if let lightcraft_engine::ErrorKind::FaceRequest(details) = e.kind {
-                        reply["errorDetails"] = json!(details);
-                    }
-                    Outcome::Done(reply)
-                }
-            }
+            command_outcome(r)
         }
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
