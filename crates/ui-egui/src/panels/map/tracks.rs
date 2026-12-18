@@ -103,10 +103,14 @@ pub fn folder_check(app: &mut LightcraftApp) {
         return;
     }
     app.map_tracks.folder_seen = Some(key.clone());
-    if let Some((dir, subfolders)) = key
-        && let Err(e) = load_folder(app, dir, subfolders)
-    {
-        log::warn!("{e}");
+    match key {
+        Some((dir, subfolders)) => {
+            if let Err(e) = load_folder(app, dir, subfolders) {
+                log::warn!("{e}");
+            }
+        }
+        // no folder shown now: the one still being read is no longer what the map shows
+        None => drop_folder_read(app),
     }
 }
 
@@ -158,6 +162,13 @@ pub fn load_folder(app: &mut LightcraftApp, dir: String, subfolders: bool) -> Re
     Ok(json!({"loadingFolder": dir}))
 }
 
+/// Stop a track log file being read (Load Tracklog…): a log loaded since wins over it.
+fn drop_file_read(app: &mut LightcraftApp) {
+    if let Some((_, _, old)) = app.map_tracks.pending.take() {
+        old.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Stop a folder's GPX files being read: a track log loaded or cleared since wins over them.
 fn drop_folder_read(app: &mut LightcraftApp) {
     if let Some((_, _, old)) = app.map_tracks.folder_pending.take() {
@@ -175,6 +186,8 @@ fn poll_folder(app: &mut LightcraftApp, ctx: &egui::Context) {
             match read {
                 FolderRead::Nothing => {}
                 FolderRead::Loaded(t) => {
+                    // the folder's log replaces the log: a file chosen before it, still being read, mustn't overwrite it
+                    drop_file_read(app);
                     let skipped = t.folder.as_ref().map_or(0, |f| f.skipped.len());
                     let files = t.folder.as_ref().map_or(0, |f| f.files.len());
                     let name = t.name.clone();
@@ -669,7 +682,9 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             // arrives, must not overwrite this (a query or an offset leaves it to come; a null
             // `path` / `gpx` is not given, as the engine reads it)
             let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-            let replaced = given("path") || given("gpx") || p.get("clear") == Some(&Value::Bool(true));
+            // (a folder replaces the log only when it loaded files: one without new ones leaves it)
+            let folder_loaded = given("folder") && r.as_ref().is_ok_and(|v| v["unchanged"] == false);
+            let replaced = given("path") || given("gpx") || folder_loaded || p.get("clear") == Some(&Value::Bool(true));
             if r.is_ok()
                 && replaced
                 && let Some((_, _, old)) = app.map_tracks.pending.take()
@@ -680,8 +695,7 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
                 drop_folder_read(app);
             }
             // (a null `active` means all tracks: a pick, so it fits too)
-            let moved =
-                given("path") || given("gpx") || p.get("active").is_some() || (given("folder") && r.as_ref().is_ok_and(|v| v["unchanged"] == false));
+            let moved = given("path") || given("gpx") || p.get("active").is_some() || folder_loaded;
             if r.is_ok() && moved && p.get("fit") != Some(&Value::Bool(false)) {
                 fit(app);
             }
@@ -703,9 +717,13 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
         }
         // {path?, subfolders?} (default: the folder the Library panel shows) — read on a worker thread
         "map.loadFolderTrackLogs" => {
-            let given = p.get("path").and_then(Value::as_str).map(|d| (d.to_string(), p.get("subfolders").and_then(Value::as_bool).unwrap_or(false)));
-            match given.or_else(|| lightcraft_engine::tracklog::shown_folder(&app.session)) {
-                Some((dir, subfolders)) => load_folder(app, dir, subfolders),
+            // the folder given, or the one shown with its own subfolders setting; an explicit `subfolders` wins either way
+            let folder = match p.get("path").and_then(Value::as_str) {
+                Some(d) => Some((d.to_string(), false)),
+                None => lightcraft_engine::tracklog::shown_folder(&app.session),
+            };
+            match folder {
+                Some((dir, shown)) => load_folder(app, dir, p.get("subfolders").and_then(Value::as_bool).unwrap_or(shown)),
                 None => Err("map.loadFolderTrackLogs: no folder is shown (pick one in the Library panel, or give `path`)".into()),
             }
         }

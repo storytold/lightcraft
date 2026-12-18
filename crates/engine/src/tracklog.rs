@@ -366,7 +366,7 @@ pub fn gpx_files_in(dir: &str, subfolders: bool) -> std::io::Result<Vec<GpxFile>
     let mut todo = vec![(std::path::PathBuf::from(dir), 0usize)];
     let mut seen = 0usize;
     let mut first = true;
-    while let Some((d, depth)) = todo.pop() {
+    'walk: while let Some((d, depth)) = todo.pop() {
         let entries = match std::fs::read_dir(&d) {
             Ok(e) => e,
             Err(e) if first => return Err(e),
@@ -376,7 +376,7 @@ pub fn gpx_files_in(dir: &str, subfolders: bool) -> std::io::Result<Vec<GpxFile>
         for e in entries.flatten() {
             seen += 1;
             if seen > MAX_FOLDER_ENTRIES {
-                break;
+                break 'walk;
             }
             let name = e.file_name();
             let name = name.to_string_lossy();
@@ -437,6 +437,8 @@ pub fn prepare_folder(dir: &str, subfolders: bool, found: Vec<GpxFile>, cancel: 
                 continue;
             }
             Ok(one) => one,
+            // a cancelled read is no file to skip: the whole load stops, never a part of it
+            Err(_) if cancel.load(Ordering::Relaxed) => return Err(format!("{C}: cancelled")),
             Err(e) => {
                 skipped.push((f.path.clone(), e.to_string()));
                 continue;

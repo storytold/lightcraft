@@ -292,7 +292,7 @@ Lightroom Classic's Map ▸ Tracklog does.
 | `map.trackLog` | `{path?, gpx?, active?: index or "all", offset?: "+02:00" or hours or null, clear?: true (alone)}`; `{}` reports | Load (synchronously), pick the track, set the offset or clear → `{loaded, path, name, points, untimed, tracks: [{index, name, points, segments, start, end, duration}], active, activePoints, start, end, duration, offset, startLocal, endLocal, loadMs, generation}` |
 | `photo.autoTagTracklog` | `{loaded: true, ids?, offset?, maxGap?, replace?, dryRun?}` (or `{path}` / `{gpx}` as before) | Tag from the Map view's log |
 | `map.loadTrackLog` | `{path?}` (without it, a file dialog) | Read a log on a worker thread (app only) → `{loading: path}` |
-| `map.loadFolderTrackLogs` | `{path?, subfolders?}` (default: the folder the Library panel shows) | Read a folder's GPX files on a worker thread (app only) → `{loadingFolder: path}` |
+| `map.loadFolderTrackLogs` | `{path?, subfolders?}` (default: the folder the Library panel shows, with its own subfolders setting; without `path`, no subfolders) | Read a folder's GPX files on a worker thread (app only) → `{loadingFolder: path}` |
 | `map.trackLog.folderAuto` | `{on?}` (without it, toggles) | Opening the Map view on a folder loads its GPX files (app only) → `{on}` |
 | `map.trackLog.autoTag` / `.setOffset` / `.fit` | `{offset?}` / `{offset?}` / — | The menu's Auto-Tag, Set Time Zone Offset… and Fit Map to Tracklog (app only) |
 
