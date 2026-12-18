@@ -165,7 +165,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                 if dng && let Err(e) = lightcraft_catalog::safe_file::require_new_output_id(Path::new(&p), &file) {
                     return PreparedItem::Failed(path, e.to_string());
                 }
-                copy = Some(CopyOutput::new(file, info.content_hash.as_deref(), &p));
+                // copy_into already verified the bytes. Bind a second readback to a
+                // stamp only for conversion. Other copies are rechecked on demand.
+                let expected = if dng { info.content_hash.as_deref() } else { None };
+                copy = Some(CopyOutput::new(file, expected, &p));
                 p
             }
             Err(e) => return PreparedItem::Failed(path, e),
@@ -326,11 +329,13 @@ pub struct ImportCleanup {
 
 impl ImportCleanup {
     /// Snapshot the catalog decision without touching the file system.
-    pub fn job(self, s: &Session) -> Option<impl FnOnce() -> Vec<(String, String)> + Send + use<>> {
+    pub fn job(self, s: &mut Session) -> Option<impl FnOnce() -> Vec<(String, String)> + Send + use<>> {
         if self.copies.is_empty() {
             return None;
         }
         let current = std::sync::Arc::downgrade(&s.cleanup_identity);
+        let (send, changes) = std::sync::mpsc::channel();
+        s.cleanup_changes.push(send);
         // Local, deleted and virtual photos can all reference the output.
         let mut candidates: std::collections::HashSet<_> = self.copies.iter().map(|copy| normalize_import_path(&copy.path)).collect();
         let mut references = Vec::new();
@@ -366,6 +371,7 @@ impl ImportCleanup {
                     paths.remove(&path);
                 }
             }
+            let mut changed = std::collections::HashSet::new();
             for (mut copy, owner) in pending {
                 let Ok(resolved) = std::fs::canonicalize(&copy.path) else {
                     failed.push((copy.path, "the duplicate output could not be located".into()));
@@ -375,7 +381,21 @@ impl ImportCleanup {
                     continue;
                 }
                 let check = self.checks.get(&copy.owner);
-                if let Err(error) = copy.remove(owner, check, &current) {
+                let result = copy.remove(owner, check, &current, |id| {
+                    // Drain while holding the final removal guard. Changes to other photos
+                    // matter only when they introduced a path to one of these outputs.
+                    for (photo, path) in changes.try_iter() {
+                        changed.insert(photo);
+                        if let Some(path) = path.and_then(|name| std::fs::canonicalize(name).ok()) {
+                            paths.remove(&path);
+                        }
+                    }
+                    if changed.contains(&id) {
+                        return Err("the retained photo changed; the duplicate output was kept".into());
+                    }
+                    Ok(paths.contains(&resolved))
+                });
+                if let Err(error) = result {
                     failed.push((copy.path, error));
                 }
             }
@@ -389,7 +409,8 @@ impl RedundantCopy {
         &mut self,
         owner: Option<(String, String)>,
         check: Option<&RestoreCheck>,
-        current: &std::sync::Weak<std::sync::Mutex<bool>>,
+        current: &std::sync::Weak<std::sync::Mutex<()>>,
+        still_unused: impl FnOnce(PhotoId) -> Result<bool, String>,
     ) -> Result<(), String> {
         let Some((path, hash)) = owner else {
             return Err("the owner is unavailable; the redundant output was kept".into());
@@ -402,9 +423,9 @@ impl RedundantCopy {
             return Err("the retained source changed; the redundant output was kept".into());
         }
         let token = current.upgrade().ok_or("the library closed; the duplicate output was kept")?;
-        let invalidated = token.lock().map_err(|_| "the catalog could not be checked; the duplicate output was kept")?;
-        if *invalidated {
-            return Err("the catalog changed; the duplicate output was kept".into());
+        let _claim = token.lock().map_err(|_| "the catalog could not be checked; the duplicate output was kept")?;
+        if !still_unused(self.owner)? {
+            return Ok(());
         }
         self.output
             .take()
@@ -1373,7 +1394,7 @@ mod tests {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let cleanup = RedundantCopy { path: copy.clone(), output: Some(output), hash: Some(hash.clone()), owner: id, owner_hash: Some(hash) };
         s.commit("Restore", Op::SetDeleted { id, deleted: false }).unwrap();
-        let job = ImportCleanup { copies: vec![cleanup], ..Default::default() }.job(&s).unwrap();
+        let job = ImportCleanup { copies: vec![cleanup], ..Default::default() }.job(&mut s).unwrap();
         std::fs::write(path, b"replaced since restore").unwrap();
         let failures = std::thread::spawn(job).join().unwrap();
         assert_eq!(std::fs::read(copy).unwrap(), content);
@@ -1398,10 +1419,10 @@ mod tests {
         };
         let (owner, _) = add("library.dng", false);
         let (_, path) = add("local.dng", true);
-        let verify = |path: &str| {
+        let mut verify = |path: &str| {
             let output = CopyOutput::new(std::fs::File::open(path).unwrap(), Some(&hash), path);
             let copy = RedundantCopy { path: path.to_owned(), output: Some(output), hash: Some(hash.clone()), owner, owner_hash: Some(hash.clone()) };
-            let job = ImportCleanup { copies: vec![copy], ..Default::default() }.job(&s).unwrap();
+            let job = ImportCleanup { copies: vec![copy], ..Default::default() }.job(&mut s).unwrap();
             assert!(job().is_empty());
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         };
@@ -1412,6 +1433,35 @@ mod tests {
             std::os::unix::fs::symlink(&*dir, &alias).unwrap();
             verify(&alias.join("local.dng").to_string_lossy());
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_new_reference_during_cleanup_protects_only_its_output() {
+        let dir = crate::tests::TestDir::new("cleanup-new-reference");
+        let mut s = Session::new();
+        let bytes = b"same pixels";
+        let hash = lightcraft_preview::hash_bytes(bytes).to_string();
+        let retained = dir.join("retained.dng");
+        std::fs::write(&retained, bytes).unwrap();
+        let owner = s.catalog.alloc_photo_id();
+        let mut p = Photo::new(owner, Source::File { path: retained.to_string_lossy().into() }, "retained.dng", "DNG", 1, 1, "");
+        p.content_hash = Some(hash.clone());
+        s.commit("Import", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let copy = |name| {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, bytes).unwrap();
+            let output = CopyOutput::new(std::fs::File::open(&path).unwrap(), None, &path);
+            RedundantCopy { path, output: Some(output), hash: Some(hash.clone()), owner, owner_hash: Some(hash.clone()) }
+        };
+        let copies = vec![copy("referenced.dng"), copy("unused.dng")];
+        let work = ImportCleanup { copies, ..Default::default() }.job(&mut s).unwrap();
+        let source = Source::File { path: dir.join("referenced.dng").to_string_lossy().into() };
+        let p = Photo::new(s.catalog.alloc_photo_id(), source, "referenced.dng", "DNG", 1, 1, "");
+        s.commit("Import another photo", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert!(work().is_empty());
+        assert_eq!(std::fs::read(dir.join("referenced.dng")).unwrap(), bytes);
+        assert!(!dir.join("unused.dng").exists());
     }
 
     #[test]
@@ -1429,7 +1479,7 @@ mod tests {
         let hash = lightcraft_preview::hash_bytes(b"original").to_string();
         let output = CopyOutput::new(std::fs::File::open(&copy).unwrap(), Some(&hash), &copy);
         let item = RedundantCopy { path: copy.clone(), output: Some(output), hash: Some(hash.clone()), owner, owner_hash: Some(hash) };
-        let work = ImportCleanup { copies: vec![item], ..Default::default() }.job(&s).unwrap();
+        let work = ImportCleanup { copies: vec![item], ..Default::default() }.job(&mut s).unwrap();
         assert!(!work().is_empty());
         assert_eq!(std::fs::read(copy).unwrap(), b"original");
     }

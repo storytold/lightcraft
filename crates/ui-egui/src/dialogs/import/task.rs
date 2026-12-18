@@ -63,7 +63,7 @@ pub struct ImportTask {
 impl ImportTask {
     // Keep this import in the activity stack while the worker checks the
     // retained files and removes unused copies. No network reads on tick.
-    fn cleanup_done(&mut self, session: &lightcraft_engine::Session) -> bool {
+    fn cleanup_done(&mut self, session: &mut lightcraft_engine::Session) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rx) = &self.cleanup_result {
             match rx.try_recv() {
@@ -416,7 +416,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             guard.set_cancellable(false);
         }
     }
-    if !finished || !task.cleanup_done(&app.session) {
+    if !finished || !task.cleanup_done(&mut app.session) {
         app.import = Some(task);
         return;
     }
