@@ -278,18 +278,22 @@ pub(super) fn fit_dng_tone(
         })
     });
     let Some(look) = look else { return refuse("fit") };
-    let plain = match raw.color.profile.tone_curve.as_ref().and_then(crate::files::dng_tone_curve) {
-        Some(curve) => ToneMap::camera(&curve, 0.0, 0.0, 0.0),
-        None => ToneMap::new(0.0, 0.0, 0.0),
-    };
-    let fitted = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
-    if clips_more(&sensor, &reference, &fitted, &plain) {
+    let plain = raw.color.profile.tone_curve.as_ref().and_then(crate::files::dng_tone_curve);
+    if dng_clips_more(&sensor, &reference, &look.tone, plain.as_ref()) {
         return refuse("clip");
     }
     if std::env::var_os("LIGHTCRAFT_PROFILE").is_some() {
         eprintln!("DNGTONE accepted");
     }
     Some(look)
+}
+
+/// Compare both curves with the SDR shoulder used by the raw renderer since process V5.
+/// The legacy extrapolation can predict white where the render still separates highlights.
+pub(super) fn dng_clips_more(sensor: &Rgb32f, reference: &Rgb32f, tone: &CameraTone, plain: Option<&CameraTone>) -> bool {
+    let rendered = |curve: &CameraTone| ToneMap::camera_rolloff_hdr(curve, 0.0, 0.0, 0.0, 1.0);
+    let plain = plain.map_or_else(|| ToneMap::rolloff_hdr(0.0, 0.0, 0.0, 1.0), rendered);
+    clips_more(sensor, reference, &rendered(tone), &plain)
 }
 
 /// Whether the fitted tone map puts clearly more of the photo's proxy pixels at or near white than both the plain
