@@ -726,7 +726,16 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
     let mut checked = std::collections::HashSet::new();
     for _ in 0..20 {
         press_key(&mut h, "Tab", &[]);
-        let Some(focus) = h.view.ctx.memory(|m| m.focused()).and_then(|id| h.view.ctx.read_response(id)) else { continue };
+        // Egui can focus the whole docking arena on behalf of one of its members. Read the
+        // SDK's actual collection stop so that the arena's rect can't match every row.
+        let ctx = &h.view.ctx;
+        let Some(focus) = craft::ui::runtime::focus::focused_rec(ctx)
+            .filter(|rec| rec.stop.part.is_none() && rec.stop.role.moves)
+            .and_then(|rec| ctx.read_response(rec.stop.id))
+            .filter(|response| response.has_focus())
+        else {
+            continue;
+        };
         for stop in stops {
             // Section headers and lists each own one focusable collection. Match its actual
             // rectangle to the registered header or a row inside that collection.
