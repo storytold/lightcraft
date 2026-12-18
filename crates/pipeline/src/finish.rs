@@ -951,7 +951,7 @@ fn scene_for_tone(
     (c, base)
 }
 
-/// Stage eight adjacent global SDR pixels together. This keeps the matrix and
+/// Stage global SDR pixels together. This keeps the matrix and
 /// transfer loops independent of the scene and tone lookup dependencies.
 fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
     let w = p.img.width;
@@ -964,13 +964,33 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
     let (vx, vy) = (vx.round() as usize, vy.round() as usize);
     for_rows(&mut out, w, |y, row| {
         let phase = &BAYER_F32[(vy + y) & 7];
-        for (block, dst) in row.chunks_mut(8).enumerate() {
-            let x0 = block * 8;
+        for (block, dst) in row.chunks_mut(32).enumerate() {
+            let x0 = block * 32;
             let start = y * w + x0;
-            let mut lanes = [[0.0; 3]; 8];
+            let mut lanes = [[0.0; 3]; 32];
             let lanes = &mut lanes[..dst.len()];
-            for (j, c) in lanes.iter_mut().enumerate() {
-                *c = scene_for_tone(p, fp, start + j, p.img.data[start + j], &local, range).0;
+            let mut luma = [0.0; 32];
+            let mut delta = [0.0; 32];
+            for (j, (c, l1)) in lanes.iter_mut().zip(&mut luma).enumerate() {
+                (*c, *l1) = adjust_scene_pixel(p, fp, start + j, p.img.data[start + j], &local);
+            }
+            let mut bases = [0.0; 32];
+            for (j, base) in bases[..lanes.len()].iter_mut().enumerate() {
+                let i = start + j;
+                let l0 = p.log_l.data[i] + fp.ev;
+                *base = p.base.data[i] + fp.ev + (luma[j] - l0);
+            }
+            global_tone_deltas(p, fp, start, &bases[..lanes.len()], &mut delta[..lanes.len()], range);
+            for (c, d) in lanes.iter_mut().zip(delta) {
+                if d != 0.0 {
+                    let gain = d.exp2();
+                    *c = c.map(|v| v * gain);
+                }
+            }
+            if fp.calib.is_some() || fp.shadow_tint != 0.0 {
+                for c in &mut *lanes {
+                    *c = crate::colorops::calibrate(*c, fp.calib.as_ref(), fp.shadow_tint);
+                }
             }
             for c in &mut *lanes {
                 *c = luminance_tone(&fp.tone, *c, 1.0, fp.rgb_tone, neutral);
@@ -996,6 +1016,60 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
         }
     });
     out
+}
+
+/// Apply each enabled global adjustment to a pixel block in scalar pipeline order.
+fn global_tone_deltas(p: &Prepared, fp: &FinishParams, start: usize, bases: &[f32], deltas: &mut [f32], range: Option<&crate::hs_range::FrameRange>) {
+    let highlights = fp.hl;
+    let shadows = fp.sh;
+
+    if highlights != 0.0 || shadows != 0.0 {
+        for (d, &base) in deltas.iter_mut().zip(bases) {
+            *d += shadow_delta(shadows, base);
+        }
+        if let Some(curve) = range {
+            for (d, &base) in deltas.iter_mut().zip(bases) {
+                *d += curve.highlights(highlights, base);
+            }
+        } else {
+            for (d, &base) in deltas.iter_mut().zip(bases) {
+                *d += highlight_delta(highlights, base);
+            }
+        }
+    }
+    let log = &p.log_l.data[start..start + deltas.len()];
+    let clarity = fp.clar;
+    if clarity != 0.0
+        && let Some(blur) = &p.clarity_blur
+    {
+        for (j, d) in deltas.iter_mut().enumerate() {
+            *d += clarity_delta(clarity, log[j] - blur.data[start + j], bases[j]);
+        }
+    }
+    let texture = fp.tex;
+    if texture != 0.0
+        && let Some(blur) = &p.texture_blur
+    {
+        for (j, d) in deltas.iter_mut().enumerate() {
+            let detail = log[j] - blur.data[start + j];
+            *d += texture_delta(texture, detail);
+        }
+    }
+    let sharpen = fp.sharpen;
+    if sharpen != 0.0 {
+        if fp.pixel_sharpen {
+            if let Some(blur) = &p.sharpen_blur {
+                for (j, d) in deltas.iter_mut().enumerate() {
+                    *d += sharpen * fp.sharpen_gain * sharpen_term(log[j] - blur.data[start + j], fp.sharpen_limit, fp.sharpen_mask);
+                }
+            }
+        } else if let Some(blur) = &p.texture_blur {
+            for (j, d) in deltas.iter_mut().enumerate() {
+                let detail = log[j] - blur.data[start + j];
+                *d += legacy_sharpen_delta(sharpen, fp.sharpen_mask, detail);
+            }
+        }
+    }
 }
 
 struct PixelLocalTerms {
@@ -1153,12 +1227,10 @@ fn local_tone_delta(
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
-        let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
-        let highlight_weight = smooth(-1.0, 2.8, base);
-        delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt();
+        delta += shadow_delta(shadows, base);
         delta += match range {
             Some(r) => r.highlights(highlights, base),
-            None => highlights * 1.7 * highlight_weight,
+            None => highlight_delta(highlights, base),
         };
     }
     if l_wh != 0.0 {
@@ -1174,17 +1246,14 @@ fn local_tone_delta(
     if clarity != 0.0
         && let Some(blur) = &p.clarity_blur
     {
-        let detail = (p.log_l.data[index] - blur.data[index]).clamp(-2.5, 2.5);
-        let midtone = (-(base / 3.2).powi(2)).exp();
-        delta += clarity * 0.85 * detail * (0.35 + 0.65 * midtone);
+        delta += clarity_delta(clarity, p.log_l.data[index] - blur.data[index], base);
     }
     let texture = fp.tex + l_tex;
     if texture != 0.0
         && let Some(blur) = &p.texture_blur
     {
         let detail = p.log_l.data[index] - blur.data[index];
-        let tame = 1.0 - 0.6 * smooth(0.4, 1.6, detail.abs());
-        delta += texture * 1.1 * detail.clamp(-1.0, 1.0) * tame;
+        delta += texture_delta(texture, detail);
     }
     let sharpen = l_sharp * 0.6 + fp.sharpen;
     if fp.pixel_sharpen {
@@ -1197,8 +1266,7 @@ fn local_tone_delta(
         && let Some(blur) = &p.texture_blur
     {
         let detail = p.log_l.data[index] - blur.data[index];
-        let mask = sharpen_mask_weight(fp.sharpen_mask, detail);
-        delta += sharpen * 1.3 * detail.clamp(-0.8, 0.8) * mask;
+        delta += legacy_sharpen_delta(sharpen, fp.sharpen_mask, detail);
     }
     if l_noise != 0.0
         && let Some(blur) = &p.texture_blur
@@ -1207,6 +1275,30 @@ fn local_tone_delta(
         delta -= l_noise.clamp(-1.0, 1.0) * 0.9 * detail * (1.0 - smooth(0.1, 0.5, detail.abs()));
     }
     delta
+}
+
+#[inline]
+fn shadow_delta(shadows: f32, base: f32) -> f32 {
+    let weight = 1.0 - smooth(-4.8, 0.3, base);
+    shadows * 1.7 * weight * weight.sqrt()
+}
+#[inline]
+fn highlight_delta(highlights: f32, base: f32) -> f32 {
+    highlights * 1.7 * smooth(-1.0, 2.8, base)
+}
+#[inline]
+fn clarity_delta(clarity: f32, detail: f32, base: f32) -> f32 {
+    let midtone = (-(base / 3.2).powi(2)).exp();
+    clarity * 0.85 * detail.clamp(-2.5, 2.5) * (0.35 + 0.65 * midtone)
+}
+#[inline]
+fn texture_delta(texture: f32, detail: f32) -> f32 {
+    let tame = 1.0 - 0.6 * smooth(0.4, 1.6, detail.abs());
+    texture * 1.1 * detail.clamp(-1.0, 1.0) * tame
+}
+#[inline]
+fn legacy_sharpen_delta(sharpen: f32, mask: f32, detail: f32) -> f32 {
+    sharpen * 1.3 * detail.clamp(-0.8, 0.8) * sharpen_mask_weight(mask, detail)
 }
 
 /// For the gamut warnings: `r` needed desaturating by `t` to fit, and isn't simply a neutral
@@ -1332,12 +1424,17 @@ mod tests {
         let mut settings = DevelopSettings::default();
         settings.light.highlights = -27.0;
         settings.light.exposure = 0.3;
+        settings.light.shadows = 19.0;
+        settings.effects.texture = -22.0;
+        settings.effects.clarity = 31.0;
+        settings.effects.dehaze = 14.0;
+        settings.detail.sharpen_amount = 65.0;
         let mut masked = settings.clone();
         let shape = MaskShape::Linear { start: Point::new(0.1, 0.5), end: Point::new(0.9, 0.5) };
         masked
             .masks
             .push(Mask { components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape }], ..Default::default() });
-        for w in [1, 7, 8, 9, 23] {
+        for w in [1, 7, 8, 9, 23, 31, 32, 33, 55] {
             let req = crate::RenderRequest { window: Some(crate::PixelWindow { x: 3, y: 5, w, h: 13 }), ..crate::RenderRequest::fit(61, 29) };
             let render = |s| crate::render(&src, &SourceInfo::default(), s, &req).image;
             assert_eq!(render(&settings), render(&masked), "width {w}");
