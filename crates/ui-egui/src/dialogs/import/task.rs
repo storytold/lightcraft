@@ -719,7 +719,7 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
         msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.failed));
     }
     if task.cleanup_warning {
-        msg.push_str(&crate::i18n::tr(" · Duplicate cleanup was incomplete. See the log for details."));
+        msg.push_str(crate::i18n::tr(" · Duplicate cleanup was incomplete. See the log for details."));
     }
     msg
 }
