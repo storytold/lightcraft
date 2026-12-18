@@ -2003,6 +2003,11 @@ fn convert_to_dng_is_verified_and_atomic() {
         s.faces.scanned.insert(id.0);
         s.execute("edit.redo", &json!({})).unwrap();
         assert!(!s.faces.index.contains(id.0, &rect) && !s.faces.scanned.contains(id.0), "Redo must drop faces indexed on the replacement");
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        std::fs::write(dir.join("shot-2.dng"), b"different DNG").unwrap();
+        assert!(s.execute("edit.redo", &json!({})).is_err());
+        assert_eq!(s.catalog.photo(id).unwrap(), &before, "Redo must not attribute old facts to the replacement");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2204,6 +2209,22 @@ fn converting_skips_a_new_or_reused_dng_replaced_before_commit() {
 }
 
 /// A matching DNG is found past a number nothing has.
+#[cfg(unix)]
+#[test]
+fn converting_skips_a_link_to_a_matching_dng() {
+    let dir = temp_dir("todng-link");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let next = dir.join("shot-2.dng");
+    std::fs::rename(dir.join("shot.dng"), &next).unwrap();
+    std::os::unix::fs::symlink(&next, dir.join("shot.dng")).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().source, lightcraft_catalog::Source::File { path: next.to_string_lossy().into() });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn converting_reuses_a_matching_dng_past_a_missing_number() {
     let dir = temp_dir("todng-gap");

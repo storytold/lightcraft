@@ -196,8 +196,9 @@ pub(crate) struct CommittedStep {
     pending: Option<usize>,
 }
 
-/// Verified input path, input hash and output hash for each conversion and its virtual copies.
-type ConversionHashes = HashMap<PhotoId, (String, String, String)>;
+/// File stamps taken during conversion. History checks metadata only, never
+/// reading whole RAWs or DNGs on the command thread.
+type ConversionHashes = HashMap<PhotoId, (String, Option<import::RestoreStamp>, import::RestoreStamp)>;
 
 /// One undo step: the inverse op and a label.
 #[derive(Clone, Debug)]
@@ -1624,11 +1625,36 @@ impl Session {
         self.active_spot = None;
     }
 
+    /// An offline destination remains undoable. Never replay a verified DNG's
+    /// facts onto a file known to have replaced it.
+    fn conversion_history(&self, entry: &UndoEntry) -> Result<Option<ConversionHashes>> {
+        let Some(verified) = &entry.preserve_faces else { return Ok(None) };
+        let Op::Batch { ops } = &entry.op else { return Ok(None) };
+        let mut unchanged = HashMap::new();
+        for step in ops {
+            let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = step else { continue };
+            let Some(proof @ (raw, before, after)) = verified.get(id) else { continue };
+            let Some(current) = self.catalog.photo(*id) else { continue };
+            let lightcraft_catalog::Source::File { path: from } = &current.source else { continue };
+            let undo = path == raw;
+            let (original, output) = if undo { (path, from) } else { (from, path) };
+            let stamp = import::copy_path_stamp(output);
+            if !undo && stamp != Some(*after) && std::fs::symlink_metadata(output).is_ok() {
+                return Err(EngineError::Other("The converted DNG changed. Convert the original again.".into()));
+            }
+            if stamp == Some(*after) && original == raw && before.is_some() && import::restore_stamp(original) == *before {
+                unchanged.insert(*id, proof.clone());
+            }
+        }
+        Ok(Some(unchanged))
+    }
+
     /// Apply an undo/redo op, first renaming the step's folder and moving the files its renames
     /// imply (all or nothing). Files that can't be moved back after a failure are reported and the
     /// library follows them (a logged change outside the undo history), so none goes missing; the
     /// folder is only moved back when no file was left behind at its new path.
     fn apply_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
+        let verified = self.conversion_history(entry)?;
         // The entry is detached from self.undo/self.redo: include it before any global
         // repair can retire, then retry revalidates it before moving its own packets.
         rename::validate_sidecars(fs, &entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
@@ -1674,36 +1700,6 @@ impl Session {
             inverses.append(&mut entry.retry_inverse);
             entry.retry_inverse = inverses;
             return Err(EngineError::Other(format!("can't move the files back: {message}")));
-        }
-        // The kept raw or generated DNG can be replaced while its history entry is pending.
-        let mut verified = entry.preserve_faces.as_deref().cloned();
-        if let Some(hashes) = &mut verified {
-            let mut reads = HashMap::new();
-            if let Op::Batch { ops } = &op {
-                for step in ops {
-                    if let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = step
-                        && let Some((original, raw, dng)) = hashes.get(id)
-                    {
-                        // Faces may have been indexed after Undo against a replacement
-                        // raw (or DNG). Both the source and destination must still match.
-                        let current = self.catalog.photo(*id).and_then(|p| match &p.source {
-                            lightcraft_catalog::Source::File { path } => Some(path),
-                            _ => None,
-                        });
-                        let matches = current.is_some_and(|from| {
-                            let (before, after) = if path == original { (dng, raw) } else { (raw, dng) };
-                            [(from, before), (path, after)]
-                                .into_iter()
-                                .all(|(file, expected)| reads.entry(file).or_insert_with(|| cmd::missing::file_hash(file)).as_ref() == Some(expected))
-                        });
-                        if !matches {
-                            hashes.remove(id);
-                        }
-                    }
-                }
-            } else {
-                hashes.clear();
-            }
         }
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {

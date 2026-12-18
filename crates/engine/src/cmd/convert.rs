@@ -183,7 +183,7 @@ fn find_same_dng(
     let mut first_taken = None;
     for cand in existing_dng_names(path) {
         let cand = cand.to_string_lossy().to_string();
-        if Path::new(&cand) == Path::new(path) {
+        if Path::new(&cand) == Path::new(path) || !std::fs::symlink_metadata(&cand).is_ok_and(|m| m.is_file()) {
             continue;
         }
         let bytes = match file_bytes {
@@ -233,6 +233,7 @@ struct PlannedConversion {
     dng: DngRef,
     reused: bool,
     input_hash: String,
+    input_stamp: Option<crate::import::RestoreStamp>,
     output_hash: String,
     output: crate::import::CopyOutput,
     ops: Vec<Op>,
@@ -242,6 +243,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
+    s.prepare_dng_save()?;
     let mut batch: Vec<PlannedConversion> = Vec::new();
     // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
     // not change until the batch is committed
@@ -278,6 +280,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // earlier in this batch (nothing is committed yet)
         let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.dng.same_file_as(dng));
+        let input_stamp = crate::import::restore_stamp(path);
         match write_or_find_dng_for(s, path, packet, &|dng| {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
@@ -321,10 +324,11 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
                 relink_converted_source(&s.catalog, &ph, &out, &file_name, &info, &mut ops);
-                if input_hash != output_hash {
+                // A physical Duplicate deliberately does not claim another import of the original.
+                if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
                     ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
                 }
-                batch.push(PlannedConversion { id, original: path.clone(), dng: out_ref, reused, input_hash, output_hash, output, ops });
+                batch.push(PlannedConversion { id, original: path.clone(), dng: out_ref, reused, input_hash, input_stamp, output_hash, output, ops });
             }
             Err(e) => skipped.push(json!([id.0, e])),
         }
@@ -332,19 +336,26 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ops = Vec::new();
     let mut converted = Vec::new();
     let mut verified = std::collections::HashMap::new();
-    for plan in &mut batch {
-        // A later conversion may take long enough for an earlier output to change, even
-        // when we reused a DNG that was already on disk.
-        if !plan.output.is_current(&plan.dng.path, Some(&plan.output_hash)) {
+    // A changed stamp can require an expensive read. Finish all such reads
+    // before checking the whole batch again with only metadata lookups.
+    let stamps: Vec<_> = batch
+        .iter()
+        .map(|plan| {
+            let path = &plan.dng.path;
+            crate::import::copy_path_stamp(path).filter(|_| plan.output.is_current(path, Some(&plan.output_hash)))
+        })
+        .collect();
+    for (plan, stamp) in batch.iter_mut().zip(stamps) {
+        let Some(output_stamp) = stamp.filter(|stamp| crate::import::copy_path_stamp(&plan.dng.path) == Some(*stamp)) else {
             skipped.push(json!([plan.id.0, format!("{} changed before conversion could be committed", plan.dng.path)]));
             continue;
-        }
+        };
         for op in &plan.ops {
             if let Op::Relink { id, .. } = op
                 && let Some(previous) = s.catalog.photo(*id)
                 && super::missing::stored_hash(previous).is_none_or(|h| h == plan.input_hash)
             {
-                verified.insert(*id, (plan.original.clone(), plan.input_hash.clone(), plan.output_hash.clone()));
+                verified.insert(*id, (plan.original.clone(), plan.input_stamp, output_stamp));
             }
         }
         converted.push(json!({"id": plan.id.0, "path": plan.dng.path, "original": plan.original, "reused": plan.reused}));

@@ -476,7 +476,7 @@ pub fn names_handle(path: &Path, file: &File) -> bool {
     #[cfg(windows)]
     {
         let Some(id) = open_file_id(file) else { return false };
-        File::open(path).is_ok_and(|current| open_file_id(&current) == Some(id))
+        open_regular(path, OpenOptions::new().read(true)).is_ok_and(|entry| entry.is_some_and(|current| open_file_id(&current) == Some(id)))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -663,6 +663,25 @@ pub fn same_file_identity(a: &Path, b: &Path) -> Option<bool> {
     {
         let _ = (a, b);
         None
+    }
+}
+
+/// Whether another directory entry could name this file. When the count
+/// cannot be read, keep checking other names instead of assuming uniqueness.
+pub fn has_multiple_links(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map_or(true, |m| m.nlink() > 1)
+    }
+    #[cfg(windows)]
+    {
+        File::open(path).and_then(|f| winapi_util::file::information(&f)).map_or(true, |i| i.number_of_links() > 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        true
     }
 }
 

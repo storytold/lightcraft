@@ -52,6 +52,7 @@ pub struct ImportJob {
     /// The deleted photos a Restore import can bring back, with the path and content each had.
     /// Filled by [`ImportJob::look_up_library`], on the thread that prepares the files.
     restore_sources: HashMap<PhotoId, RestoreSource>,
+    restore_index: Option<std::sync::Arc<RestorePaths>>,
     pub(super) probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
     /// Probes from a preceding scan (not read again).
@@ -94,6 +95,10 @@ pub struct Prepared {
 /// identities once on the preparation thread, then check each replacement at commit.
 #[derive(Debug, Default)]
 pub(super) struct RestorePaths {
+    /// The original job's index is shared across chunks. A commit adds only
+    /// paths acquired after the import started.
+    base: Option<std::sync::Arc<RestorePaths>>,
+    checked_links: bool,
     paths: std::collections::HashSet<String>,
     identities: std::collections::HashSet<RestoreIdentity>,
 }
@@ -140,14 +145,29 @@ impl RestorePaths {
         for photo in s.catalog.photos() {
             if let Source::File { path } = &photo.source
                 && !self.paths.contains(path)
+                && !self.base.as_ref().is_some_and(|base| base.paths.contains(path))
             {
                 self.add(path.clone());
             }
         }
     }
 
-    pub(super) fn contains(&self, path: &str) -> bool {
-        self.paths.contains(path) || RestoreIdentity::of(path).is_some_and(|id| self.identities.contains(&id))
+    pub(super) fn contains(&mut self, path: &str) -> bool {
+        if self.paths.contains(path) || self.base.as_ref().is_some_and(|base| base.paths.contains(path)) {
+            return true;
+        }
+        let Some(id) = RestoreIdentity::of(path) else { return true };
+        if self.identities.contains(&id) || self.base.as_ref().is_some_and(|base| base.identities.contains(&id)) {
+            return true;
+        }
+        // A known name can have become a hard link to this replacement since
+        // preparation. Only a multiply linked candidate needs this extra pass.
+        if !self.checked_links && lightcraft_catalog::safe_file::has_multiple_links(Path::new(path)) {
+            self.checked_links = true;
+            let known = self.base.iter().flat_map(|base| &base.paths).chain(&self.paths);
+            self.identities.extend(known.filter_map(|name| RestoreIdentity::of(name)));
+        }
+        self.identities.contains(&id)
     }
 }
 
@@ -159,16 +179,21 @@ struct RestoreSource {
 }
 
 impl RestoreSource {
-    fn regenerate_dng(&self, input: &str, hash: &str, cancel: &std::sync::atomic::AtomicBool) -> Option<bool> {
+    fn regenerate_dng(&self, input: &str, hash: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<(bool, Option<RestoreCheck>), RestoreError> {
         // A modern record knows both hashes. Match its verified conversion by output.
         if self.hash != hash {
-            return Some(true);
+            let (path, expected) = (self.path.clone(), self.hash.clone());
+            return cancellable_restore(cancel, move || {
+                let check = check_file(path, expected);
+                // Keep a fallback output ready in case the old path changes before commit.
+                (true, Some(check))
+            });
         }
         // A legacy record stores just the raw hash. If the original is present, compare
         // its sensor data with a fresh conversion before repairing it in place.
         let (original, input) = (self.path.clone(), input.to_owned());
         cancellable_restore(cancel, move || {
-            std::fs::metadata(original).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && !is_dng_file(&input)
+            (std::fs::metadata(original).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && !is_dng_file(&input), None)
         })
     }
 }
@@ -195,7 +220,7 @@ impl RestoreCheck {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RestoreStamp {
+pub(crate) struct RestoreStamp {
     len: u64,
     modified: std::time::SystemTime,
     #[cfg(unix)]
@@ -232,7 +257,7 @@ impl RestoreStamp {
     }
 }
 
-pub(super) fn restore_stamp(path: &str) -> Option<RestoreStamp> {
+pub(crate) fn restore_stamp(path: &str) -> Option<RestoreStamp> {
     RestoreStamp::from_metadata(std::fs::metadata(path).ok()?)
 }
 
@@ -245,8 +270,6 @@ pub(crate) struct CopyOutput {
     verified_hash: Option<String>,
     #[cfg(windows)]
     guard: Option<std::fs::File>,
-    #[cfg(windows)]
-    identity: Option<(u64, [u8; 16])>,
 }
 
 impl CopyOutput {
@@ -293,8 +316,6 @@ impl CopyOutput {
             verified_hash,
             #[cfg(windows)]
             guard,
-            #[cfg(windows)]
-            identity,
         }
     }
 
@@ -328,7 +349,11 @@ impl CopyOutput {
         let claimed = dir.join("copy");
         let result = fs::rename(source, &claimed).and_then(|_| {
             #[cfg(unix)]
-            let ours = lightcraft_catalog::safe_file::names_handle(&claimed, &guard);
+            let ours = lightcraft_catalog::safe_file::names_handle(&claimed, &guard)
+                && expected.is_some_and(|hash| {
+                    guard.metadata().ok().and_then(RestoreStamp::from_metadata).is_some_and(|stamp| verified_bytes(&guard, stamp, hash))
+                })
+                && lightcraft_catalog::safe_file::names_handle(&claimed, &guard);
             #[cfg(windows)]
             let ours = self.guard.as_ref().is_some_and(|file| lightcraft_catalog::safe_file::names_handle(&claimed, file));
             #[cfg(not(any(unix, windows)))]
@@ -372,7 +397,7 @@ impl CopyOutput {
             self.guard.is_some()
                 && self.stamp == Some(stamp)
                 && expected.is_none_or(|hash| self.verified_hash.as_deref() == Some(hash))
-                && crate::read_file::open_for_read(path).is_ok_and(|f| lightcraft_catalog::safe_file::open_file_id(&f) == self.identity)
+                && self.guard.as_ref().is_some_and(|f| lightcraft_catalog::safe_file::names_handle(Path::new(path), f))
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -382,7 +407,7 @@ impl CopyOutput {
     }
 }
 
-fn copy_path_stamp(path: &str) -> Option<RestoreStamp> {
+pub(crate) fn copy_path_stamp(path: &str) -> Option<RestoreStamp> {
     std::fs::symlink_metadata(path).ok().and_then(RestoreStamp::from_metadata)
 }
 
@@ -599,7 +624,7 @@ fn verify_restore(
     incoming: Option<(String, String)>,
     previous: Option<RestoreCheck>,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Option<RestoreResult> {
+) -> Result<RestoreResult, RestoreError> {
     let work = move || {
         let RestoreSource { path, hash, format } = source;
         let mut original =
@@ -627,16 +652,24 @@ fn verify_restore(
     cancellable_restore(cancel, work)
 }
 
+enum RestoreError {
+    Cancelled,
+    Failed(String),
+}
+
 /// A blocked share must not hold the import open after Cancel. The verification thread
 /// owns only read-only inputs. Dropping its receiver discards any late result.
-fn cancellable_restore<T: Send + 'static>(cancel: &std::sync::atomic::AtomicBool, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+fn cancellable_restore<T: Send + 'static>(
+    cancel: &std::sync::atomic::AtomicBool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, RestoreError> {
     use std::sync::atomic::Ordering::Relaxed;
     if cancel.load(Relaxed) {
-        return None;
+        return Err(RestoreError::Cancelled);
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Some(work())
+        Ok(work())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -647,12 +680,13 @@ fn cancellable_restore<T: Send + 'static>(cancel: &std::sync::atomic::AtomicBool
             .spawn(move || {
                 let _ = tx.send(work());
             })
-            .ok()?;
+            .map_err(|e| RestoreError::Failed(format!("could not start Restore verification: {e}")))?;
         loop {
             match rx.recv_timeout(std::time::Duration::from_millis(40)) {
-                Ok(result) => return Some(result),
-                Err(RecvTimeoutError::Timeout) if !cancel.load(Relaxed) => {}
-                Err(_) => return None,
+                Ok(result) => return Ok(result),
+                Err(_) if cancel.load(Relaxed) => return Err(RestoreError::Cancelled),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(RestoreError::Failed("Restore verification stopped unexpectedly".into())),
             }
         }
     }
@@ -772,6 +806,7 @@ impl ImportJob {
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
+            restore_index: None,
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
@@ -979,6 +1014,7 @@ impl ImportJob {
         let opts = self.opts.clone();
         let mode = self.mode;
         let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
         // files a preceding scan already probed are not read again (a network share is slow to read),
@@ -1085,10 +1121,24 @@ impl ImportJob {
                 && !changed.contains_key(&path)
                 && self.can_transfer(&path)
             {
-                let Some(regenerate) = old.regenerate_dng(&path, hash, cancel) else {
-                    out.cut_short = true;
-                    break;
+                let (regenerate, check) = match old.regenerate_dng(&path, hash, cancel) {
+                    Ok(regenerate) => regenerate,
+                    Err(RestoreError::Cancelled) => {
+                        out.cut_short = true;
+                        break;
+                    }
+                    Err(RestoreError::Failed(error)) => {
+                        self.done.fetch_add(1, Relaxed);
+                        plan.slots.push(Slot::Item(PreparedItem::Failed(path, error)));
+                        continue;
+                    }
                 };
+                if let Some(check) = check {
+                    if check.stamp.is_some() && check.content_matches == Some(true) {
+                        originals.insert(path.clone(), (*id, hash.clone()));
+                    }
+                    out.restore_checks.insert(*id, check);
+                }
                 if regenerate {
                     out.regenerate.insert(hash.clone(), *id);
                     duplicate_of = None;
@@ -1237,20 +1287,77 @@ impl ImportJob {
                 self.by_hash.remove(alias);
             }
         }
+        Self::restore_intact_outputs(&mut out, originals);
+        self.verify_promotion_owners(&mut out, cancel);
         self.prepare_restore_checks(&mut out, cancel);
         out
     }
 
+    fn restore_intact_outputs(out: &mut Prepared, mut originals: HashMap<String, (PhotoId, String)>) {
+        if originals.is_empty() {
+            return;
+        }
+        // An unwritable destination cannot prevent Restore when the existing
+        // output verified. Revalidate it like any other raw alias at commit.
+        for item in &mut out.items {
+            if let PreparedItem::Failed(path, _) = item
+                && let Some((id, hash)) = originals.remove(path)
+            {
+                *item = PreparedItem::Duplicate {
+                    path: std::mem::take(path),
+                    existing: Some(id),
+                    reason: "content",
+                    hash: Some(hash),
+                    restore: RestoreTarget::Keep,
+                    file: None,
+                };
+            }
+        }
+    }
+
+    /// A Local promotion can make a new DNG redundant. Verify only those owners,
+    /// on the worker, so a change before commit cannot lose the new conversion.
+    fn verify_promotion_owners(&self, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
+        let hashes: std::collections::HashSet<_> = out
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                PreparedItem::Ready(r) if r.generated_dng => r.info.content_hash.as_ref(),
+                _ => None,
+            })
+            .collect();
+        if hashes.is_empty() {
+            return;
+        }
+        let owners: HashMap<_, _> = self
+            .by_path
+            .iter()
+            .filter_map(|(path, (id, _, hash))| {
+                let hash = hash.as_ref()?;
+                hashes.contains(hash).then_some((*id, (path, hash)))
+            })
+            .collect();
+        for item in &out.items {
+            if let PreparedItem::Promote(id, _) = item
+                && let Some(&(path, hash)) = owners.get(id)
+                && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                out.restore_checks.insert(*id, check_file(path.clone(), hash.clone()));
+            }
+        }
+    }
+
     /// Verify only the old originals this batch matched, on the preparation worker.
-    fn prepare_restore_checks(&self, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
-        out.items.retain(|item| {
+    fn prepare_restore_checks(&mut self, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
+        let mut shared = self.restore_index.take();
+        out.items.retain_mut(|item| {
             let (id, incoming) = match item {
                 PreparedItem::Duplicate { path, existing, reason: "content" | "path", hash, restore: RestoreTarget::Decide { format }, .. } => (
                     existing.or_else(|| self.by_hash.get(hash.as_ref()?).copied().flatten()),
                     format.as_ref().map(|format| (path.clone(), format.clone())),
                 ),
                 PreparedItem::Ready(r) => {
-                    let origin = r.input_hash.as_ref().and_then(|hash| out.regenerate.get(hash).copied());
+                    let origin = r.input_hash.as_ref().or(r.info.content_hash.as_ref()).and_then(|hash| out.regenerate.get(hash).copied());
                     (origin.or_else(|| r.info.content_hash.as_ref().and_then(|hash| self.by_hash.get(hash).copied().flatten())), None)
                 }
                 _ => (None, None),
@@ -1263,16 +1370,27 @@ impl ImportJob {
             }
             let previous = out.restore_checks.get(&id).cloned();
             let result = verify_restore(source.clone(), incoming, previous, cancel);
-            let Some((check, replacement)) = result else {
-                out.cut_short = true;
-                return false;
+            let needs_paths = matches!(item, PreparedItem::Ready(_)) || matches!(&result, Ok((_, Some(_))));
+            let mut failed = |error| match error {
+                RestoreError::Cancelled => {
+                    out.cut_short = true;
+                    false
+                }
+                RestoreError::Failed(reason) => {
+                    *item = PreparedItem::Failed(source.path.clone(), reason);
+                    true
+                }
             };
-            if out.held_paths.is_none() && (replacement.is_some() || matches!(item, PreparedItem::Ready(_))) {
+            let (check, replacement) = match result {
+                Ok(pair) => pair,
+                Err(error) => return failed(error),
+            };
+            if needs_paths && shared.is_none() {
                 let paths: Vec<_> = self.by_path.keys().cloned().collect();
                 let running = std::sync::Arc::new(());
                 let active = std::sync::Arc::downgrade(&running);
-                out.held_paths = cancellable_restore(cancel, move || {
-                    let mut index = Box::<RestorePaths>::default();
+                let indexed = cancellable_restore(cancel, move || {
+                    let mut index = RestorePaths::default();
                     for path in paths {
                         if active.strong_count() == 0 {
                             break;
@@ -1281,10 +1399,13 @@ impl ImportJob {
                     }
                     index
                 });
-                if out.held_paths.is_none() {
-                    out.cut_short = true;
-                    return false;
+                match indexed {
+                    Ok(paths) => shared = Some(std::sync::Arc::new(paths)),
+                    Err(error) => return failed(error),
                 }
+            }
+            if needs_paths && out.held_paths.is_none() {
+                out.held_paths = Some(Box::new(RestorePaths { base: shared.clone(), ..Default::default() }));
             }
             out.restore_checks.insert(id, check);
             if let Some(replacement) = replacement {
@@ -1292,6 +1413,7 @@ impl ImportJob {
             }
             true
         });
+        self.restore_index = shared;
     }
 
     /// Run the transfers `plan` collected (on several threads) and append its items to `out` in
