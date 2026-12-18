@@ -307,6 +307,136 @@ fn arming_a_selector_mid_drag_finishes_the_targeted_adjustment() {
     }
 }
 
+/// A scan of 360 x 240 pixels: holder, film base with sprocket holes, and a textured frame at
+/// `[0.15, 0.2, 0.85, 0.8]`.
+fn film_scan() -> lightcraft_raster::Rgb32f {
+    let (w, h) = (360usize, 240usize);
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (u, v) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+        *px = if !(0.04..0.96).contains(&u) || !(0.08..0.92).contains(&v) {
+            [0.004; 3]
+        } else if (0.15..0.85).contains(&u) && (0.2..0.8).contains(&v) {
+            let k = 0.3 + 0.2 * ((u * 40.0).sin() + (v * 50.0).cos());
+            [0.8 * k, 0.45 * k, 0.2 * k]
+        } else if (u * 22.0).fract() > 0.3 && (u * 22.0).fract() < 0.7 && ((0.1..0.15).contains(&v) || (0.85..0.9).contains(&v)) {
+            [0.95; 3]
+        } else {
+            [0.8, 0.45, 0.2]
+        };
+    }
+    img
+}
+
+/// The Crop to Frame button crops the active photo to the frame of its scan.
+#[test]
+fn the_crop_to_frame_button_crops_the_active_photo() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    h.app.session.media.insert(id, lightcraft_engine::media::SourceLevel::Preview, std::sync::Arc::new(film_scan()));
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    let crop = |h: &Headless| h.app.session.develop_of(id).unwrap().crop.geometry.rect;
+    let before = crop(&h);
+    click(&mut h, "button:negative-crop-frame");
+    let r = crop(&h);
+    assert_ne!(r, before, "the crop changed");
+    assert!(r.x0 >= 0.14 && r.x1 <= 0.86 && r.y0 >= 0.19 && r.y1 <= 0.81, "{r:?} lies in the frame");
+    assert!(r.width() * r.height() > 0.9 * 0.7 * 0.6, "{r:?} covers most of it");
+}
+
+/// A 35 mm strip to scale (6.5 px per mm) on a 480 x 320 scan: holder, holes and a 36 x 24 mm frame.
+fn strip_scan() -> lightcraft_raster::Rgb32f {
+    let (w, h, k) = (480usize, 320usize, 6.5f32);
+    let (centre, start, pitch) = (165.0f32, 130.0f32, 38.0 * 6.5);
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+        let t = y - centre;
+        let from_edge = 17.5 * k - t.abs();
+        let rel = (x - start).rem_euclid(pitch);
+        *px = if from_edge < 0.0 {
+            [0.004; 3]
+        } else if from_edge > 2.0 * k
+            && from_edge < 4.0 * k
+            && (x - 3.0).rem_euclid(4.75 * k) > 0.975 * k
+            && (x - 3.0).rem_euclid(4.75 * k) < 3.775 * k
+        {
+            [1.4, 1.2, 1.1]
+        } else if rel < 36.0 * k && t.abs() < 12.0 * k {
+            let q = 0.3 + 0.2 * ((x * 0.1).sin() + (y * 0.07).cos());
+            [0.8 * q, 0.45 * q, 0.2 * q]
+        } else {
+            [0.8, 0.45, 0.2]
+        };
+    }
+    img
+}
+
+/// Opens a dropdown of the Convert Negative panel and picks a row.
+fn choose(h: &mut Headless, id: &str, key: &str) {
+    click(h, &format!("dropdown:{id}"));
+    click(h, &format!("{id}:{key}"));
+}
+
+/// Clicks Crop to Frame and returns the toast it raised (read before the settling that follows a
+/// click lets the toast expire).
+fn crop_and_toast(h: &mut Headless) -> String {
+    let r = h.request("ui.clickWidget", json!({"id": "button:negative-crop-frame"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let text = toast(h);
+    h.settle(SETTLE);
+    text
+}
+
+fn toast(h: &Headless) -> String {
+    h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+}
+
+/// The Film format and Method choices are remembered in the settings and reach `crop.toFilmFrame`:
+/// the holder method declines a scan with no film structure and a format that does not fit, and says
+/// so; the toasts name the method that found the frame.
+#[test]
+fn the_format_and_method_choices_reach_the_crop_command() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    h.app.session.media.insert(id, lightcraft_engine::media::SourceLevel::Preview, std::sync::Arc::new(film_scan()));
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    let crop = |h: &Headless| h.app.session.develop_of(id).unwrap().crop.geometry.rect;
+    let before = crop(&h);
+    assert_eq!((h.app.ui.settings.film_format.as_str(), h.app.ui.settings.frame_method.as_str()), ("auto", "auto"));
+
+    // Film holder on a scan whose holder and holes are not those of a film format: declined, nothing changes
+    choose(&mut h, "negative-frameMethod", "holder");
+    assert_eq!(h.app.ui.settings.frame_method, "holder");
+    let text = crop_and_toast(&mut h);
+    assert_eq!(crop(&h), before, "a declined frame changes nothing");
+    assert!(text.contains("method tried: holder"), "{text}");
+
+    // Picture finds it, and says so
+    choose(&mut h, "negative-frameMethod", "picture");
+    let text = crop_and_toast(&mut h);
+    assert_ne!(crop(&h), before);
+    assert!(text.contains("from the picture"), "{text}");
+
+    // a scan to scale: the holder method finds it; a format that does not fit is declined
+    h.app.session.media.insert(id, lightcraft_engine::media::SourceLevel::Preview, std::sync::Arc::new(strip_scan()));
+    h.request("edit.undo", json!({}), T);
+    h.settle(SETTLE);
+    let before = crop(&h);
+    choose(&mut h, "negative-frameMethod", "holder");
+    choose(&mut h, "negative-frameFormat", "6x6");
+    assert_eq!(h.app.ui.settings.film_format, "6x6");
+    let text = crop_and_toast(&mut h);
+    assert_eq!(crop(&h), before, "the 6x6 format does not fit a 35 mm strip");
+    assert!(text.contains("format"), "{text}");
+    choose(&mut h, "negative-frameFormat", "auto");
+    let text = crop_and_toast(&mut h);
+    assert_ne!(crop(&h), before);
+    assert!(text.contains("from the film holder"), "{text}");
+}
+
 /// A blank frame of film base has no tonal range to measure: the menu entry still converts it and
 /// opens the panel, and says why there is no measurement.
 #[test]
