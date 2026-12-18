@@ -147,6 +147,12 @@
   Lightroom; double-click the edge for the usual height. From the keyboard, Tab to the edge and use Up and Down,
   Home for the usual height and End for the tallest. LightCraft remembers the height (issue #4110).
 
+### Exports wait their turn
+- Starting an export while another is still running no longer fails with "an export is already running": the new
+  one waits as a "Waiting to export" row in the activity stack and starts as soon as the one before it ends.
+  One that adds to Apple Photos also waits while another import holds Photos. ✕ on a waiting export drops it. Each
+  export uses the photos as they were when you asked for it (issue #2965).
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
