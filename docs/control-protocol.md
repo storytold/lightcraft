@@ -380,6 +380,26 @@ empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"l
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
 
+### Lab histogram
+
+Right-click the Edit panel histogram or focus it and press Shift+F10 to switch
+between **RGB Histogram** and **Lab Histogram**. In Lab mode each channel
+has its own scale. The checkboxes choose which rows to show. The distribution
+uses the edited scope preview as it appears in sRGB, with D65 white, like
+Pixel Values. Switch back to RGB for the clipping buttons and status, EXIF strip,
+tonal-zone drags and HDR stop scale. J still toggles clipping warnings in Lab.
+Hiding the plot or switching to Lab during a tonal-zone drag commits the edit
+as one undo step. If saving fails, the command reports the error and keeps the
+RGB plot visible. The edit remains in memory.
+
+Use `engine.execute` with `view.setHistogram` and
+`{"show":true,"mode":"lab","l":true,"a":false,"b":true}` for L* and b*.
+At least one Lab channel must stay selected. The choices persist across
+mode changes. Omitted settings stay as they are. An empty object returns
+the current settings. Check for `view.setHistogram` in `engine.commands`
+before configuring an older window. Use `view.histogram` with no arguments
+to toggle visibility. This toggle returns `null`.
+
 ## External controllers
 
 External apps can use this channel to send commands and poll the running desktop app for feedback

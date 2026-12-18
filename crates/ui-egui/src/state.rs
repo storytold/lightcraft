@@ -20,6 +20,15 @@ pub use view::{
     RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
 
+/// Distribution shown in the Edit panel's histogram.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistogramMode {
+    #[default]
+    Rgb,
+    Lab,
+}
+
 /// Which photo to show on the second display. Photo ids only apply
 /// to the open library, so a lock lives for that session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -404,6 +413,9 @@ pub struct UiState {
     /// Session-only thirds over the loupe and Survey photos, independent of Crop's guides.
     pub composition_grid: bool,
     pub histogram: bool,
+    pub histogram_mode: HistogramMode,
+    /// L*, a*, b*, in display order. At least one stays visible.
+    pub lab_channels: [bool; 3],
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
     /// Waveform); with two or more on they are tabs.
     pub scopes: ScopeStack,
@@ -980,6 +992,8 @@ impl Default for UiState {
             show_clipping: false,
             composition_grid: false,
             histogram: true,
+            histogram_mode: HistogramMode::Rgb,
+            lab_channels: [true; 3],
             scopes: ScopeStack::default(),
             legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
@@ -1264,6 +1278,9 @@ impl UiState {
 
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
+        if !self.lab_channels.contains(&true) {
+            self.lab_channels = [true; 3];
+        }
         self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
         self.film_height = film_height(self.film_height, f32::INFINITY);
         self.import_thumb_size = crate::import::thumb_size(self.import_thumb_size);

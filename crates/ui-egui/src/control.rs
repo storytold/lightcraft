@@ -493,6 +493,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             lightcraft_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
+                    if !u.lab_channels.contains(&true) {
+                        return err("ui.set: keep at least one Lab channel visible".to_string());
+                    }
                     // the programs Edit In starts are the user's to choose, never a client's (#2551)
                     let (now, asked) = (&app.ui.settings, &u.settings);
                     if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
@@ -523,6 +526,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         }
                     }
                     u.collapsed_sidebar.clear();
+                    if let Err(e) = crate::panels::histogram::prepare_change(app, u.histogram, u.histogram_mode) {
+                        ctx.request_repaint();
+                        return err(e);
+                    }
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
                     u.second_follow = app.ui.second_follow;
