@@ -3278,7 +3278,7 @@ fn partial_look_only_when_clearly_better_than_the_neutral_fallback() {
     let mut reference = sensor.clone();
     reference.map_in_place(|p| displayed(p.map(f64::from), &neutral).map(|v| v as f32));
     let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
-    assert!(fit_partial(&sensor, &reference, &check, true).is_none(), "no clear gain over the fallback");
+    assert!(fit_partial(&sensor, &reference, &check).is_none(), "no clear gain over the fallback");
     // an unrelated picture
     for (i, p) in reference.data.iter_mut().enumerate() {
         *p = [0.05 + (i % 7) as f32 * 0.07, 0.05 + (i % 19) as f32 * 0.02, 0.05 + (i % 29) as f32 * 0.01];
@@ -4586,8 +4586,8 @@ fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
             *t = target.map(|c| c * out / luminance_2020(target));
         }
         let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
-        let filtered = fit_partial(&sensor, &reference, &check, false).unwrap();
-        let selected = fit_partial(&sensor, &reference, &check, true).unwrap();
+        let filtered = fit_partial_with(&sensor, &reference, &check, false).unwrap();
+        let selected = fit_partial(&sensor, &reference, &check).unwrap();
         if colour_matches {
             assert_eq!(selected.tone, filtered.tone, "keep the useful filtered subject tone");
         } else {

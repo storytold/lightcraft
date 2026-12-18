@@ -453,36 +453,6 @@ fn fit_pairs_on(
     // Matrix + table when the table helps the held-out pixels, else the matrix alone. Chosen by
     // error in gamma-encoded display values (closer to what is seen: in linear values a slightly
     // missed bright rock outweighs a clearly wrong dark shirt); the acceptance gates below stay linear.
-    let mut best: Option<(f64, f64, usize, CameraLook)> = None;
-    for (matrix, hue_sat) in candidates {
-        let correction = hue_sat.as_ref().and_then(HueSat::new);
-        let colour = |x: [f64; 3]| {
-            let p = matrix.apply(x);
-            correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
-        };
-        let Some(curve) = fit_tone_with_shadows(tone_fit, &pairs, sensor, reference, edge_limit, dark, colour) else { continue };
-        let mut look = CameraLook { matrix, tone: curve, hue_sat: hue_sat.clone() };
-        if let Some(tone) = fit_chroma(&bright, &look) {
-            look.tone = tone;
-        }
-        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
-        if !highlights_hold(&look.tone, highlights, colour) {
-            continue;
-        }
-        let (mut linear, mut perceptual, mut samples) = (0.0, 0.0, 0);
-        for (x, target) in pairs.iter().step_by(3) {
-            let corrected = displayed(colour(*x), &tone);
-            for c in 0..3 {
-                linear += (corrected[c] - target[c]).powi(2);
-                perceptual += (corrected[c].max(0.0).powf(1.0 / 2.2) - target[c].max(0.0).powf(1.0 / 2.2)).powi(2);
-                samples += 1;
-            }
-        }
-        if linear.is_finite() && perceptual.is_finite() && best.as_ref().is_none_or(|b| perceptual < b.0) {
-            best = Some((perceptual, linear, samples, look));
-        }
-    }
-    let (_, after, samples, look) = best?;
     let original_tone = ToneMap::new(0.0, 0.0, 0.0);
     let before: f64 = pairs
         .iter()
@@ -492,6 +462,54 @@ fn fit_pairs_on(
             (0..3).map(|c| (original[c] - target[c]).powi(2)).sum::<f64>()
         })
         .sum();
+    // Whether a completed look's held-out error misses the final gates below.
+    let misses_gates =
+        |after: f64, samples: usize| samples == 0 || after >= before * MIN_IMPROVEMENT || after / samples as f64 > MAX_HOLDOUT_RMS.powi(2);
+    let mut best: Option<(f64, f64, usize, CameraLook)> = None;
+    for (matrix, hue_sat) in candidates {
+        let correction = hue_sat.as_ref().and_then(HueSat::new);
+        let colour = |x: [f64; 3]| {
+            let p = matrix.apply(x);
+            correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
+        };
+        let Some((selected, original)) = fit_tone_choices(tone_fit, &pairs, sensor, reference, edge_limit, dark, colour) else { continue };
+        // The look completed with `curve`: chroma fitted, highlights checked, held-out error measured.
+        let complete = |curve: CameraTone| {
+            let mut look = CameraLook { matrix, tone: curve, hue_sat: hue_sat.clone() };
+            if let Some(tone) = fit_chroma(&bright, &look) {
+                look.tone = tone;
+            }
+            let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+            if !highlights_hold(&look.tone, highlights, colour) {
+                return None;
+            }
+            let (mut linear, mut perceptual, mut samples) = (0.0, 0.0, 0);
+            for (x, target) in pairs.iter().step_by(3) {
+                let corrected = displayed(colour(*x), &tone);
+                for c in 0..3 {
+                    linear += (corrected[c] - target[c]).powi(2);
+                    perceptual += (corrected[c].max(0.0).powf(1.0 / 2.2) - target[c].max(0.0).powf(1.0 / 2.2)).powi(2);
+                    samples += 1;
+                }
+            }
+            (linear.is_finite() && perceptual.is_finite()).then_some((perceptual, linear, samples, look))
+        };
+        let mut scored = complete(selected);
+        // The filtered curve's look can fail where the original curve's passes: the saturated colours
+        // it no longer trained on are still held out here.
+        if let Some(original) = original
+            && scored.as_ref().is_none_or(|s| misses_gates(s.1, s.2))
+            && let Some(fallback) = complete(original).filter(|s| !misses_gates(s.1, s.2))
+        {
+            scored = Some(fallback);
+        }
+        if let Some(scored) = scored
+            && best.as_ref().is_none_or(|b| scored.0 < b.0)
+        {
+            best = Some(scored);
+        }
+    }
+    let (_, after, samples, look) = best?;
     if lightcraft_pipeline::profiling() {
         eprintln!(
             "[profile] camera look holdout RMS {:.5} -> {:.5} ({samples} channels{}{})",
@@ -501,7 +519,7 @@ fn fit_pairs_on(
             if tone_fit == ToneFit::ConditionalMedian { ", conditional-median tone" } else { "" }
         );
     }
-    if samples == 0 || after >= before * MIN_IMPROVEMENT || after / samples as f64 > MAX_HOLDOUT_RMS.powi(2) {
+    if misses_gates(after, samples) {
         return None;
     }
     Some(look)
@@ -583,11 +601,17 @@ pub(super) fn rank_correlation_ties(pairs: &[([f64; 3], [f64; 3])]) -> f64 {
 /// and in gamma-encoded display values, and when the JPEG shows the same picture
 /// ([`PARTIAL_MIN_RANK_CORRELATION`]). There is no limit on its own error: it only has to be clearly
 /// closer to the camera JPEG than what the photo would get otherwise.
-pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck, unprofiled: bool) -> Option<CameraLook> {
-    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, edge_limit, highlights, unprofiled))
+pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck) -> Option<CameraLook> {
+    fit_partial_with(sensor, reference, highlights, true)
 }
 
-fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, highlights: &HighlightCheck, unprofiled: bool) -> Option<CameraLook> {
+/// [`fit_partial`], with `compare` false keeping the filtered curve's look whenever it passes, without the
+/// original curve's look as a fallback or the held-out colour comparison.
+pub(super) fn fit_partial_with(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck, compare: bool) -> Option<CameraLook> {
+    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, edge_limit, highlights, compare))
+}
+
+fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, highlights: &HighlightCheck, compare: bool) -> Option<CameraLook> {
     // as for a known colour model: enough signal for the tone, but no monochrome reference
     let (pairs, bright) = collect_pairs(sensor, reference, 0.005, edge_limit, false)?;
     let related = rank_correlation(&pairs);
@@ -608,7 +632,7 @@ fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, 
     let (selected, original) = fit_tone_choices(ToneFit::Quantile, &pairs, sensor, reference, edge_limit, false, |x| matrix.apply(x))?;
     let finish = |tone| finish_partial(matrix, tone, &pairs, &bright, edge_limit, highlights);
     let selected = finish(selected);
-    if !unprofiled {
+    if !compare {
         return selected;
     }
     let Some(original) = original else { return selected };
