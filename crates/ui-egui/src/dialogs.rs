@@ -270,6 +270,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::WhatsNew => 560.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
+        Dialog::ReportBug { .. } => 560.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
         Dialog::Export { .. } => 599.2,
         _ => 380.0,
@@ -853,6 +854,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::NewSmartAlbum { .. } => "Create Smart Album",
         Dialog::AllMetadata { .. } => "All Metadata",
         Dialog::SystemInfo { .. } => "System Info",
+        Dialog::ReportBug { .. } => "Report a Bug",
         Dialog::DenoiseModel { .. } => "AI Denoise Model",
         Dialog::FaceModel { info, .. } if info["download"].is_string() => "Download Face Model",
         Dialog::FaceModel { .. } => "Add Face Model",
@@ -1010,6 +1012,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
         Dialog::Welcome { .. } => "",
         Dialog::LensDatabase { .. } => "Download",
+        Dialog::ReportBug { .. } => "Create Report",
         Dialog::SynchronizeFolder { .. } if informational => "Close",
         Dialog::SynchronizeFolder { .. } => "Synchronize",
         Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
@@ -1095,6 +1098,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                     | Dialog::SaveEffect { .. }
                     | Dialog::CaptureTime { .. }
                     | Dialog::LensDatabase { .. }
+                    // a report that can't be written or opened keeps what was typed (#1128 review)
+                    | Dialog::ReportBug { .. }
             ) =>
         {
             app.toast(ctx, e)
@@ -1537,9 +1542,37 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     if !xmp.is_empty() {
         groups.push(("XMP".into(), xmp));
     }
+    // what LightCraft saved for the photo (a filled place, a typed caption), above what the file says
+    let fields: Vec<_> = rows["catalog"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let (name, value) = (r["name"].as_str()?, r["value"].as_str()?);
+            keep(name, value).then(|| (name.to_string(), value.to_string()))
+        })
+        .collect();
+    if !fields.is_empty() {
+        groups.insert(0, (crate::i18n::tr("Catalog · saved values").into(), fields));
+    }
+    if !groups.is_empty() && crate::widgets::text_button(ui, "copyMetadata", "Copy displayed metadata", false).clicked() {
+        let text = groups
+            .iter()
+            .map(|(g, fields)| format!("{g}\n{}", fields.iter().map(|(n, v)| format!("{n}: {v}")).collect::<Vec<_>>().join("\n")))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        ui.ctx().copy_text(text);
+    }
     egui::ScrollArea::vertical().max_height(list_height(ui, 440.0)).auto_shrink([false, true]).show(ui, |ui| {
-        if groups.is_empty() {
-            ui.label(egui::RichText::new(crate::i18n::tr(rows["note"].as_str().unwrap_or("No metadata found"))).color(t.text_dim));
+        // the note says the file was not inspected: kept next to the saved values, so absent is not mistaken for unread
+        match rows["note"].as_str() {
+            Some(note) => {
+                ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+            }
+            None if groups.is_empty() => {
+                ui.label(egui::RichText::new(crate::i18n::tr("No metadata found")).color(t.text_dim));
+            }
+            None => {}
         }
         for (g, list) in &groups {
             ui.add_space(6.0);
@@ -2359,6 +2392,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::FaceModel { info, accepted, .. } => crate::panels::faces::model_dialog(app, ui, t, info, accepted),
         Dialog::LightroomResult { .. } => lightroom_result_body(ui, dlg),
         Dialog::SystemInfo { .. } => system_info_body(ui, t, dlg),
+        Dialog::ReportBug { opts, rows, logs } => crate::bug_report::dialog_body(ui, t, opts, rows, logs),
         Dialog::AllMetadata { .. } => all_metadata_body(ui, t, dlg),
         Dialog::SmartRules { .. } => smart_rules_body(app, ui, t, close, dlg),
         Dialog::NewSmartAlbum { .. } => new_smart_album_body(app, ui, t, confirm, dlg),

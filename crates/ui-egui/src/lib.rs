@@ -18,6 +18,7 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod brush_live;
+pub mod bug_report;
 pub mod canvas_keys;
 pub mod channel;
 mod command_error;
@@ -34,6 +35,7 @@ pub mod headless;
 pub mod i18n;
 pub mod icons;
 pub mod lens_db;
+pub mod library_open;
 pub mod lightroom_import;
 pub mod links;
 pub mod loupe_timing;
@@ -233,6 +235,23 @@ pub struct LightcraftApp {
     /// A synthetic batch was injected into a pass and has not been consumed by a completed
     /// (nondiscarded) UI pass yet: a hidden logic tick must not inject another one.
     synthetic_in_flight: bool,
+    /// The batch in flight may edit text: it does more than move the pointer, scroll or zoom, or
+    /// a modifier of the client's is held (#2551).
+    synthetic_edits: bool,
+    /// The events in the input of the last hook while a batch is in flight, the batch among them:
+    /// a hidden logic tick's host hands them all to the next pass, ahead of its new input.
+    synthetic_input_len: usize,
+    /// The user's input held back from a pass a batch a hidden logic tick took goes into
+    /// ([`LightcraftApp::raw_input_hook`]).
+    held_input: Vec<egui::Event>,
+    /// The host's input for this pass cuts or pastes (the framework takes those events before a
+    /// field's caller sees them).
+    host_clipboard: bool,
+    /// The host pastes a client asked it for (the system clipboard) that no completed UI pass has
+    /// had yet: the host reads the clipboard later, so the focus may have moved by then.
+    client_pastes_asked: u32,
+    /// The host's pastes in the input for this pass, any of which may answer `client_pastes_asked`.
+    host_pastes: u32,
     /// Completed, nondiscarded root UI passes; host frames, not layout passes.
     ui_passes: u64,
     /// Test-only: the library barrier's per-pass decisions, so a first-return test can observe the
@@ -258,6 +277,12 @@ pub struct LightcraftApp {
     drop_cancel_requested: bool,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
+    /// The mouse's side buttons, Back / Forward (`Extra1` / `Extra2`), pressed in this host frame's
+    /// input with no other mouse button down (presses made mid-drag are left out). These are the
+    /// mouse's buttons, not the top bar's Back / Forward (`view.back`).
+    /// [`Self::raw_input_hook`] takes their events out of egui's input, so no widget treats them
+    /// as a press (a slider would jump to the pointer, issue #3303); the shortcuts read them here.
+    pub(crate) side_button_presses: Vec<egui::PointerButton>,
     /// A gesture was canceled after its synthetic pointer press reached egui. The next
     /// [`Self::raw_input_hook`] cancels that press before egui's next input pass, without a
     /// `PointerMoved` (which can start a drag) or a `PointerButton` release (which can become a
@@ -272,6 +297,8 @@ pub struct LightcraftApp {
     pub copied: Option<String>,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
+    /// A library opened from a menu or the Open Library dialog, waiting for its message to show (#2718).
+    pub opening_library: Option<library_open::Pending>,
     /// `library.missing` requests from the control channel and the check that answers them on a
     /// worker thread ([`missing_sweep`]).
     pub(crate) missing: missing_sweep::State,
@@ -405,6 +432,8 @@ pub struct LightcraftApp {
     pub shown_library: Option<u64>,
     /// A background export in progress.
     pub export: Option<export_task::ExportTask>,
+    /// Image exports asked for while `export` runs, started in turn after it (issue #2965).
+    pub export_queue: std::collections::VecDeque<export_task::Queued>,
     /// Background file-system work of other commands (Find Missing Photos, auto import…).
     pub tasks: tasks::Tasks,
     /// The files of the last finished background export (`ui.inspect` → `export.last`).
@@ -684,7 +713,10 @@ pub struct Caches {
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
-    people: Option<(u64, lightcraft_catalog::Filter, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
+    /// The People view's cards, by library revision and what the view shows ([`Caches::people_scope`]).
+    people: Option<(u64, String, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
+    /// Whether the People view's photos change with the clock, by library revision and scope ([`Caches::people_scope`]).
+    people_clocked: Option<(u64, String, bool)>,
     suggestions: Option<(u64, std::sync::Arc<Vec<String>>)>,
     /// What the Add keyword box offers for the text typed in it, by library revision, the
     /// selection's keywords and that text.
@@ -737,8 +769,9 @@ pub struct Caches {
     pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
     /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
     pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
-    /// The unnamed faces: (catalog revision, faces indexed, when it was asked for, the list).
-    pub unnamed: Option<(u64, u64, f64, std::sync::Arc<panels::unnamed::Unnamed>)>,
+    /// The unnamed faces: (catalog revision, what the view shows ([`Caches::people_scope`]), faces indexed, when it was
+    /// asked for, the list).
+    pub unnamed: Option<(u64, String, u64, f64, std::sync::Arc<panels::unnamed::Unnamed>)>,
     /// The most photos the face scan has had left at once since it last finished (the progress bar's whole).
     pub faces_peak: u64,
     person_names: Option<(u64, std::sync::Arc<Vec<String>>)>,

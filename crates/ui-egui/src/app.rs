@@ -122,6 +122,12 @@ impl LightcraftApp {
             dropped_files: vec![],
             deferred_dropped_file_count: 0,
             synthetic_in_flight: false,
+            synthetic_edits: false,
+            synthetic_input_len: 0,
+            held_input: Vec::new(),
+            host_clipboard: false,
+            client_pastes_asked: 0,
+            host_pastes: 0,
             ui_passes: 0,
             #[cfg(test)]
             library_passes: vec![],
@@ -134,11 +140,13 @@ impl LightcraftApp {
             fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
+            side_button_presses: vec![],
             pointer_cleanup: false,
             drop_hover: vec![],
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
+            opening_library: None,
             missing: Default::default(),
             synthetic_mods: egui::Modifiers::NONE,
             synthetic_mods_release: false,
@@ -200,6 +208,7 @@ impl LightcraftApp {
             review_pending_listed: None,
             shown_library: None,
             export: None,
+            export_queue: Default::default(),
             tasks: Default::default(),
             last_export_result: None,
             slideshow_export_reported: true,
@@ -924,6 +933,7 @@ impl LightcraftApp {
             self.accesskit_language = Some(language.to_owned());
         }
         let t0 = monotonic_ms();
+        crate::library_open::run_pending(self, ctx);
         self.note_max_texture_side(ctx);
         self.note_shot_geometry(ctx);
         self.ensure_fonts(ctx);
@@ -954,9 +964,35 @@ impl LightcraftApp {
                 }
             }
         });
+        self.open_requested_links(ctx);
         self.perf.frame_ms = monotonic_ms() - t0;
         self.perf.update_ms = self.perf.logic_ms + self.perf.frame_ms;
         self.perf.max_update_ms = self.perf.max_update_ms.max(self.perf.update_ms);
+    }
+
+    /// Links opened through egui this pass (`Context::open_url`: the update prompt's What's New and
+    /// Download) go to the host's `open_url`, as LightCraft's own links do: the desktop build
+    /// leaves out egui's own link opener (eframe without default features), so egui drops them
+    /// (issue #3689). A host without `open_url` keeps them for its own integration.
+    fn open_requested_links(&mut self, ctx: &egui::Context) {
+        if self.services.open_url.is_none() {
+            return;
+        }
+        let mut urls = Vec::new();
+        ctx.output_mut(|o| {
+            o.commands.retain(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => {
+                    urls.push(open.url.clone());
+                    false
+                }
+                _ => true,
+            });
+        });
+        for url in urls {
+            if let Err(e) = crate::links::open(self, &url) {
+                self.toast_error(ctx, crate::i18n::tr_format!("Couldn't open {url}: {e}", url = url, e = e));
+            }
+        }
     }
 
     /// Ends drags that must not go on, before any panel or dialog sees the frame: Esc gives up a
