@@ -369,9 +369,6 @@ pub fn specs() -> Vec<CommandSpec> {
                         x.name = name;
                     }
                 } else if s.dcp_profiles.iter().any(|x| x.id == id) {
-                    if s.dcp_profiles.iter().any(|x| x.id != id && taken(true, &x.name)) {
-                        return Err(bad(C, format!("there is already a camera profile named `{name}`")));
-                    }
                     if let Some(x) = s.dcp_profiles.iter_mut().find(|x| x.id == id) {
                         x.name = name;
                     }
