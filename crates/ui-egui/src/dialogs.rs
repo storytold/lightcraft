@@ -270,6 +270,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::WhatsNew => 560.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
+        Dialog::ReportBug { .. } => 560.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
         Dialog::Export { .. } => 599.2,
         _ => 380.0,
@@ -853,6 +854,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::NewSmartAlbum { .. } => "Create Smart Album",
         Dialog::AllMetadata { .. } => "All Metadata",
         Dialog::SystemInfo { .. } => "System Info",
+        Dialog::ReportBug { .. } => "Report a Bug",
         Dialog::DenoiseModel { .. } => "AI Denoise Model",
         Dialog::FaceModel { info, .. } if info["download"].is_string() => "Download Face Model",
         Dialog::FaceModel { .. } => "Add Face Model",
@@ -1010,6 +1012,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
         Dialog::Welcome { .. } => "",
         Dialog::LensDatabase { .. } => "Download",
+        Dialog::ReportBug { .. } => "Create Report",
         Dialog::SynchronizeFolder { .. } if informational => "Close",
         Dialog::SynchronizeFolder { .. } => "Synchronize",
         Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
@@ -1095,6 +1098,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                     | Dialog::SaveEffect { .. }
                     | Dialog::CaptureTime { .. }
                     | Dialog::LensDatabase { .. }
+                    // a report that can't be written or opened keeps what was typed (#1128 review)
+                    | Dialog::ReportBug { .. }
             ) =>
         {
             app.toast(ctx, e)
@@ -1565,7 +1570,7 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
 
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
-    let Dialog::SmartRules { id, name, rules, instance, allow_matching, .. } = dlg else { return };
+    let Dialog::SmartRules { id, name, rules, instance, allow_matching, remove_missing, .. } = dlg else { return };
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if real {
         crate::dialogs::rules_editor::rules_reorder::bind(ui.ctx(), *instance);
@@ -1594,13 +1599,19 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
         smart_rules_no_match_body(app, ui, allow_matching, saved);
         return;
     }
-    // the folder an album made from a folder view carries is not in the editor, but it counts
-    let folder = id
-        .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
-        .and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
+    // Keep the same constraints as album.setRules. A saved missing field must
+    // match even when the editor's rule group is set to Any or None.
+    let saved = id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
+    if let Some(field) = saved.and_then(|f| f.missing.as_deref()) {
+        let label = lightcraft_catalog::rules::choice_label("missing", field).unwrap_or(field);
+        let text = crate::i18n::tr_format!("Missing {field}", field = crate::i18n::tr(label));
+        let mut keep = !*remove_missing;
+        dialog_check(ui, "field:smartMissing", &text, &mut keep);
+        *remove_missing = !keep;
+    }
     // problems, count and albums: cached until the catalog or the rules change (not per frame)
     let now = (app.session.clock)();
-    let view = app.caches.rules_view(&app.session.catalog, rules, *id, folder, &now);
+    let view = app.caches.rules_view(&app.session.catalog, rules, *id, *remove_missing, &now);
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
     // a drag that began in another dialog is not this one's, whatever its rules say
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
@@ -1608,7 +1619,10 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     });
     ui.add_space(4.0);
     if view.problems.is_empty() {
-        ui.label(egui::RichText::new(smart_rules_match_text(view.count)).color(t.text_dim));
+        let status = ui.label(egui::RichText::new(smart_rules_match_text(view.count)).color(t.text_dim));
+        if real {
+            crate::widgets::announce_live(&status);
+        }
     } else {
         ui.label(egui::RichText::new(crate::i18n::tr("Fix the marked rules to save this album.")).color(t.caution));
     }
@@ -2350,6 +2364,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::FaceModel { info, accepted, .. } => crate::panels::faces::model_dialog(app, ui, t, info, accepted),
         Dialog::LightroomResult { .. } => lightroom_result_body(ui, dlg),
         Dialog::SystemInfo { .. } => system_info_body(ui, t, dlg),
+        Dialog::ReportBug { opts, rows, logs } => crate::bug_report::dialog_body(ui, t, opts, rows, logs),
         Dialog::AllMetadata { .. } => all_metadata_body(ui, t, dlg),
         Dialog::SmartRules { .. } => smart_rules_body(app, ui, t, close, dlg),
         Dialog::NewSmartAlbum { .. } => new_smart_album_body(app, ui, t, confirm, dlg),

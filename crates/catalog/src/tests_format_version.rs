@@ -708,10 +708,12 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v21: `Meta.film_stock`, `film_camera` and `film_lens`; v20: `EmbeddedVignette.k` attenuation.
+    /// v22: `Meta.film_stock`, `film_camera` and `film_lens`.
+    /// v21 adds `Filter.missing` to saved smart albums.
+    /// v20: `EmbeddedVignette.k` attenuation.
     /// v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 21;
+    const NEWEST_FIELDS: u32 = 22;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -764,18 +766,18 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
 /// A film note is a field an older build would drop without saying so, so a library from before it is upgraded (and
 /// its files kept) at open, and the note a later change set is not lost.
 #[test]
-fn format_21_film_notes_survive_the_upgrade() {
+fn format_22_film_notes_survive_the_upgrade() {
     let (catalog, _, _) = legacy_parts();
     let id = catalog.photos().next().unwrap().id;
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(20, &catalog, ""));
+    files.set(SNAPSHOT, snap_at(21, &catalog, ""));
     let mut meta = catalog.photo(id).unwrap().meta.clone();
     (meta.film_stock, meta.film_camera, meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
     files.set(LOG, format!("{}\n", encode_record(3, &Op::SetMeta { id, meta: Box::new(meta) })).into_bytes());
 
     let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
 
-    assert_eq!(report.upgraded_from, Some(20));
+    assert_eq!(report.upgraded_from, Some(21));
     let m = &reopened.photo(id).unwrap().meta;
     assert_eq!((m.film_stock.as_str(), m.film_camera.as_str(), m.film_lens.as_str()), ("Portra 400", "Pentax K1000", "SMC 50mm f/2"));
     assert_eq!(snapshot_version(&files), u64::from(VERSION));
@@ -869,15 +871,15 @@ fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
     assert_eq!(reopened.photo(id).unwrap(), base.photo(id).unwrap());
 }
 
-/// Given a library left at format 20 (its snapshot can't be written yet), when a film note or a smart album rule on a
-/// film field is journaled, then the append is refused until the snapshot is durable (a format-20 build would drop the
+/// Given a library left at format 21 (its snapshot can't be written yet), when a film note or a smart album rule on a
+/// film field is journaled, then the append is refused until the snapshot is durable (a format-21 build would drop the
 /// note, and ignore the rule so the album widened), and an ordinary metadata change still saves.
 #[test]
-fn film_fields_wait_for_the_format_21_snapshot() {
+fn film_fields_wait_for_the_format_22_snapshot() {
     use crate::{Album, AlbumId, Filter, Rule, RuleSet};
     let (base, log, _) = legacy_parts();
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(20, &base, ""));
+    files.set(SNAPSHOT, snap_at(21, &base, ""));
     files.set(LOG, log.into_bytes());
     let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
     let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
@@ -1043,6 +1045,63 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     assert_eq!(names, [LOG, "catalog.log.v6-8.tmp", SNAPSHOT], "nothing but the library and the name that was taken");
     assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap.as_bytes());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A format 18 reader would accept these records but treat the smart album as unfiltered.
+#[test]
+fn missing_metadata_smart_albums_wait_for_a_current_snapshot() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let mut album = Album::new(c.alloc_album_id(), "No caption");
+    let id = album.id;
+    let rules = Box::new(Filter { missing: Some("caption".into()), ..Default::default() });
+    album.smart = Some(rules.clone());
+    let add = Op::AddAlbum { album };
+    let change = Op::Batch { ops: vec![Op::SetAlbumRules { id, rules }] };
+    let before = files.get(LOG);
+    assert!(journal.append(std::slice::from_ref(&add)).is_err());
+    assert!(journal.append(&[change]).is_err());
+    assert_eq!(files.get(LOG), before);
+    drop(journal);
+
+    let (mut journal, _, upgrade) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(upgrade.upgraded_from, Some(18));
+    journal.append(&[add]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.album(id).unwrap().smart.as_ref().unwrap().missing.as_deref(), Some("caption"));
+}
+
+#[test]
+fn nested_missing_rules_wait_for_the_upgrade_but_older_rules_still_append() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let grouped = |field: &str, value: &str| -> Box<Filter> {
+        serde_json::from_value(serde_json::json!({"ruleSet":{"rules":[
+            {"group":{"match":"none","rules":[{"field":field, "op":"is", "value":value}]}}
+        ]}}))
+        .unwrap()
+    };
+    let id = c.alloc_album_id();
+    let mut album = Album::new(id, "With caption");
+    album.smart = Some(grouped("missing", "caption"));
+    let before = files.get(LOG);
+    assert!(journal.append(&[Op::AddAlbum { album: album.clone() }]).is_err());
+    assert_eq!(files.get(LOG), before);
+    album.smart = Some(grouped("flag", "pick"));
+    journal.append(&[Op::AddAlbum { album }]).unwrap();
+    let before = files.get(LOG);
+    let edit = Op::SetAlbumRules { id, rules: grouped("missing", "caption") };
+    assert!(journal.append(&[Op::Batch { ops: vec![edit] }]).is_err());
+    assert_eq!(files.get(LOG), before);
 }
 
 /// Given an older library whose upgrade can't be written, when it is opened, then it opens as it
@@ -1535,15 +1594,15 @@ fn source_facts_are_refused_only_below_format_18() {
     }
 }
 
-/// Given a library left at format 20, when a smart album's text holds a film search token (`film:portra`, a constraint here
-/// and plain text to a format-20 build), then the append is refused; a quoted phrase and an ordinary search are literal text
+/// Given a library left at format 21, when a smart album's text holds a film search token (`film:portra`, a constraint here
+/// and plain text to a format-21 build), then the append is refused; a quoted phrase and an ordinary search are literal text
 /// in both and save, whether the op sets an album's rules or adds a smart album inside a batch.
 #[test]
-fn film_search_tokens_wait_for_the_format_21_snapshot() {
+fn film_search_tokens_wait_for_the_format_22_snapshot() {
     use crate::{Album, AlbumId, Filter};
     let (base, log, _) = legacy_parts();
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(20, &base, ""));
+    files.set(SNAPSHOT, snap_at(21, &base, ""));
     files.set(LOG, log.into_bytes());
     let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
     let (mut journal, _, _) = Journal::open(Box::new(blocked)).unwrap();
