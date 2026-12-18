@@ -2228,9 +2228,9 @@ impl Session {
 
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
         let replaced = self.interaction.as_ref().map(|i| i.view.clone());
-        if self.interaction.is_some() {
-            self.end_interaction()?;
-        }
+        // the replaced drag is committed without moving the selection: the new one goes on with the same photo, and
+        // carries the view to move on from when it ends
+        self.commit_interaction()?;
         let id = self.active().ok_or_else(|| EngineError::Other("no active photo".into()))?;
         let original_edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
         // old masks go onto the photo before a drag moves the frame under them (they then stay on

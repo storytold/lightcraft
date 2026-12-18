@@ -164,6 +164,22 @@ fn a_drag_started_over_one_that_took_the_photo_out_of_the_view_moves_on_when_it_
 }
 
 #[test]
+fn a_drag_started_directly_over_one_that_took_the_photo_out_of_the_view_stays_on_its_photo() {
+    let mut s = tagged();
+    s.execute("library.filter", &json!({"edited": false})).unwrap();
+    open(&mut s, 4);
+    s.begin_interaction("Exposure").unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.4})).unwrap();
+    s.begin_interaction("Contrast").unwrap();
+    assert_eq!(s.selection, Selection::single(PhotoId(4)), "the new drag is on the same photo");
+    s.execute("develop.set", &json!({"control": "light.contrast", "value": 0.2})).unwrap();
+    assert_eq!(s.catalog.photo(PhotoId(5)).unwrap().edited, None, "the next photo is untouched");
+    s.end_interaction().unwrap();
+    assert_eq!(s.selection, Selection::single(PhotoId(5)));
+    assert_eq!(s.previous_active, Some(PhotoId(4)));
+}
+
+#[test]
 fn a_selection_hands_on_to_the_nearest_survivor_after_the_photo_or_else_before_it() {
     let mut s = tagged();
     s.execute("library.filter", &json!({"person": "Ann"})).unwrap();
