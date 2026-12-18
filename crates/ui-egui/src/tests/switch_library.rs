@@ -317,18 +317,27 @@ fn open_recent_library_says_it_is_opening_before_it_opens() {
         h.events.push(event);
         h.step();
     }
-    // the frames after the click: the menu closes (the framework's menu takes a pass to let go of
-    // its focus), the message is up, the library not opened yet
-    h.step();
-    h.step();
+    // the frames after the click: the menu closes (the framework's menu takes a pass or two to let
+    // go of its focus) while the message is up and the library not opened yet
     let open = |h: &crate::headless::Headless| h.app.session.library.as_ref().map(|l| l.dir.clone());
-    assert_eq!(open(&h), Some(dir.join("first")), "the old library is still open");
+    for _ in 0..10 {
+        h.step();
+        assert_eq!(open(&h), Some(dir.join("first")), "the old library stays open while the menu closes");
+        if find(&h, "menu-level:1").is_empty() && find(&h, "menu-level:2").is_empty() {
+            break;
+        }
+    }
     let message = h.app.opening_library.as_ref().map(|p| p.message.clone());
     assert_eq!(message.as_deref(), Some("Opening library “second”…"));
     assert!(!find(&h, "libraryOpening").is_empty(), "the message is drawn");
     assert!(find(&h, "menu-level:1").is_empty() && find(&h, "menu-level:2").is_empty(), "the menu is closed");
-    // the next frame opens it
-    h.step();
+    // a few frames later it opens
+    for _ in 0..10 {
+        h.step();
+        if h.app.opening_library.is_none() {
+            break;
+        }
+    }
     assert_eq!(
         open(&h).and_then(|d| d.canonicalize().ok()),
         second.canonicalize().ok(),
@@ -390,8 +399,13 @@ fn page_title_names_the_active_photo_and_unsaved_changes() {
 fn the_opening_message_is_announced_to_screen_readers() {
     let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
     let message = crate::i18n::tr_format!("Opening library “{name}”…", name = "second");
-    app.opening_library =
-        Some(crate::library_open::Pending { params: json!({"path": "/nowhere/second"}), message: message.clone(), painted: 0, opened: false });
+    app.opening_library = Some(crate::library_open::Pending {
+        params: json!({"path": "/nowhere/second"}),
+        message: message.clone(),
+        painted: 0,
+        last_frame: None,
+        opened: false,
+    });
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
     ctx.enable_accesskit();

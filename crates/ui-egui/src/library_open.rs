@@ -17,16 +17,18 @@ pub struct Pending {
     pub params: Value,
     /// "Opening library “name”…", in the UI language.
     pub message: String,
-    /// Frames drawn with the message.
+    /// Window frames drawn with the message and no menu left over it.
     pub(crate) painted: u8,
+    /// The last window frame counted in `painted` (a frame may draw more than once).
+    pub(crate) last_frame: Option<u64>,
     /// Opened at the start of this frame: the frame's keys were pressed while the message was up,
     /// so they still wait; the next draw drops the message.
     pub(crate) opened: bool,
 }
 
-/// Frames the message is drawn before the library opens: the frame of the click still draws the
-/// menu that was clicked, which the menu framework closes over the next pass; the library opens
-/// once a frame has drawn only the message.
+/// Frames the message is drawn with no menu over it before the library opens: the frame of the
+/// click still draws the menu that was clicked, which the menu framework closes over the next pass
+/// or two; those frames don't count.
 const FRAMES_SHOWN: u8 = 3;
 
 /// `app.openLibrary {path}` from a menu item or a folder dialog's answer: wait to open it until the
@@ -40,7 +42,7 @@ pub fn later(app: &mut LightcraftApp, id: &str, params: &Value) -> Option<Result
     let path = params.get("path").and_then(Value::as_str).filter(|_| id == "app.openLibrary")?;
     let name = crate::panels::settings::library_name(std::path::Path::new(path));
     let message = crate::i18n::tr_format!("Opening library “{name}”…", name = name);
-    app.opening_library = Some(Pending { params: params.clone(), message, painted: 0, opened: false });
+    app.opening_library = Some(Pending { params: params.clone(), message, painted: 0, last_frame: None, opened: false });
     Some(Ok(Value::Null))
 }
 
@@ -121,7 +123,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         p.galley(r.center() - galley.size() / 2.0, galley, t.text);
         crate::widgets::register(ui, "libraryOpening", r);
     });
-    if !offscreen {
+    // (one count per window frame, however often it draws, and none while the clicked menu is still
+    // closing: CodeRabbit on #2742)
+    let frame = ctx.cumulative_frame_nr();
+    let menu_up = egui::Popup::is_any_open(ctx) || crate::dialogs::popup_open(ctx);
+    if !offscreen && !menu_up && pending.last_frame != Some(frame) {
+        pending.last_frame = Some(frame);
         pending.painted = pending.painted.saturating_add(1);
     }
     ctx.request_repaint();
