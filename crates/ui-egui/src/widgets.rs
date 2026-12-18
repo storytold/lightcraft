@@ -357,6 +357,11 @@ pub fn escape_taken(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("lc-escape-taken"))) == Some(ctx.cumulative_frame_nr())
 }
 
+/// Whether a widget whose automation id starts with `prefix` was drawn so far in this pass.
+pub(crate) fn drawn(ctx: &egui::Context, prefix: &str) -> bool {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.iter().any(|(id, _)| id.starts_with(prefix)))
+}
+
 /// Take this pass's registered rectangles and their egui hit owners. The app publishes both only
 /// for a completed, nondiscarded pass.
 pub fn take_registries(ctx: &egui::Context) -> (Vec<(String, Rect)>, Vec<(String, WidgetHit)>) {

@@ -534,7 +534,7 @@ impl Unchanged {
 
 /// Reads the frames of `reads` a few at a time, `each(index, scan)` on every frame that loaded (the frames of a batch in
 /// parallel) and `sink(index, what each made, or why the frame has none)` on the calling thread in order. `progress(done,
-/// total)` follows each frame. Stops between frames when `cancel` is set (`None`); else the photos' facts the decoders
+/// total)` follows each frame, in order of `done`. Stops between frames when `cancel` is set (`None`); else the photos' facts the decoders
 /// read, for [`Session::learn_from_reads`].
 fn read_batches<T: Send>(
     reads: &[crate::media::FrameRead],
@@ -544,9 +544,11 @@ fn read_batches<T: Send>(
     mut sink: impl FnMut(usize, std::result::Result<T, String>),
 ) -> Option<Vec<(crate::PhotoId, lightcraft_pipeline::SourceInfo)>> {
     use rayon::prelude::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
     let stopped = || cancel.load(Ordering::Relaxed);
-    let (total, done) = (reads.len() as u64, AtomicU64::new(0));
+    // counted and reported under one lock: frames finish on several threads, and counting first then reporting
+    // outside it lets a later count reach `progress` before an earlier one
+    let (total, done) = (reads.len() as u64, std::sync::Mutex::new(0u64));
     progress(0, total);
     let mut learned = Vec::new();
     for (n, chunk) in reads.chunks(read_batch()).enumerate() {
@@ -563,7 +565,11 @@ fn read_batches<T: Send>(
                 }
                 let source = read.load()?;
                 let made = each(first + i, &source.image);
-                progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
+                {
+                    let mut done = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *done += 1;
+                    progress(*done, total);
+                }
                 Ok((made, source.info.clone().filter(|_| read.learns)))
             })
             .collect();
