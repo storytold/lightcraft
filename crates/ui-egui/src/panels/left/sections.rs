@@ -386,8 +386,9 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
     let (library, now) = (app.session.library_generation(), app.tick_now());
     let s = &app.session;
-    let checking = app.caches.check_files(&s.catalog, library, &s.media.availability, now);
+    // the count first: it notes the photos that changed unfollowed, which makes a check of every file due now
     let n = app.caches.missing_count(&s.catalog, library, &s.media.availability);
+    let checking = app.caches.check_files(&s.catalog, library, &s.media.availability, now);
     if app.caches.missing_walking() {
         ui.ctx().request_repaint();
     } else if checking {
