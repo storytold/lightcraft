@@ -317,10 +317,10 @@ fn open_recent_library_says_it_is_opening_before_it_opens() {
         h.events.push(event);
         h.step();
     }
-    // the frames after the click: the menu closes (the framework's menu takes a pass or two to let
-    // go of its focus) while the message is up and the library not opened yet
+    // the frames after the click: the menu fades out while the message is up and the library not
+    // opened yet (the bound only stops a menu that never closes)
     let open = |h: &crate::headless::Headless| h.app.session.library.as_ref().map(|l| l.dir.clone());
-    for _ in 0..10 {
+    for _ in 0..120 {
         h.step();
         assert_eq!(open(&h), Some(dir.join("first")), "the old library stays open while the menu closes");
         if find(&h, "menu-level:1").is_empty() && find(&h, "menu-level:2").is_empty() {

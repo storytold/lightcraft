@@ -27,8 +27,8 @@ pub struct Pending {
 }
 
 /// Frames the message is drawn with no menu over it before the library opens: the frame of the
-/// click still draws the menu that was clicked, which the menu framework closes over the next pass
-/// or two; those frames don't count.
+/// click still draws the menu that was clicked, which then fades out over several frames; those
+/// frames don't count, since opening a library holds the window still and would leave the menu on it.
 const FRAMES_SHOWN: u8 = 3;
 
 /// `app.openLibrary {path}` from a menu item or a folder dialog's answer: wait to open it until the
@@ -124,9 +124,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         crate::widgets::register(ui, "libraryOpening", r);
     });
     // (one count per window frame, however often it draws, and none while the clicked menu is still
-    // closing: CodeRabbit on #2742)
+    // closing: CodeRabbit on #2742. The framework no longer calls a menu open once it fades out, but
+    // still draws its rows, so the rows drawn this pass are what tells)
     let frame = ctx.cumulative_frame_nr();
-    let menu_up = egui::Popup::is_any_open(ctx) || crate::dialogs::popup_open(ctx);
+    let menu_up = egui::Popup::is_any_open(ctx) || crate::dialogs::popup_open(ctx) || crate::widgets::drawn(ctx, "menu-level:");
     if !offscreen && !menu_up && pending.last_frame != Some(frame) {
         pending.last_frame = Some(frame);
         pending.painted = pending.painted.saturating_add(1);
