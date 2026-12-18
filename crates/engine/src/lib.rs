@@ -196,9 +196,43 @@ pub(crate) struct CommittedStep {
     pending: Option<usize>,
 }
 
-/// File stamps taken during conversion. History checks metadata only, never
-/// reading whole RAWs or DNGs on the command thread.
-type ConversionHashes = HashMap<PhotoId, (String, Option<import::RestoreStamp>, import::RestoreStamp)>;
+/// The verified output is independent of whether the original was safe to
+/// reuse for face results.
+#[derive(Clone, Debug)]
+pub(crate) struct ConversionProof {
+    raw: String,
+    before: Option<import::RestoreStamp>,
+    after: import::RestoreStamp,
+    hash: String,
+}
+
+type ConversionHashes = HashMap<PhotoId, ConversionProof>;
+
+/// A desktop Redo that needed a fresh DNG read. The file guards on Windows
+/// stay alive through replay. A stale completion cannot redo a different step.
+pub struct CheckedDngRedo {
+    step: Arc<ConversionHashes>,
+    checked: Vec<(PhotoId, import::RestoreStamp, import::RestoreCheck)>,
+}
+
+impl CheckedDngRedo {
+    fn apply(self, session: &mut Session, fs: &dyn rename::MoveFs) -> Result<String> {
+        let Some(proofs) = session.redo.last_mut().and_then(|entry| entry.preserve_faces.as_mut()).filter(|p| Arc::ptr_eq(p, &self.step)) else {
+            return Err(EngineError::Other("The redo step changed while the DNG was being checked.".into()));
+        };
+        let updated = Arc::make_mut(proofs);
+        for (id, stamp, _) in &self.checked {
+            if let Some(proof) = updated.get_mut(id) {
+                proof.after = *stamp;
+            }
+        }
+        session.redo_checked_step(fs)
+    }
+
+    pub fn finish(self, session: &mut Session) -> Result<Value> {
+        session.execute_fn("edit.redo", |s| Ok(serde_json::json!({"redone": self.apply(s, &rename::RealFs)?})))
+    }
+}
 
 /// One undo step: the inverse op and a label.
 #[derive(Clone, Debug)]
@@ -638,7 +672,7 @@ pub struct Session {
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
     /// A cleanup worker must keep its copy if catalog file ownership has changed.
-    cleanup_identity: Arc<()>,
+    cleanup_identity: Arc<std::sync::Mutex<bool>>,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
@@ -1073,6 +1107,19 @@ impl Session {
         }
     }
 
+    // A worker holding this guard has claimed a duplicate. Never wait for its
+    // file system on the command thread, or publish a new reference during removal.
+    fn invalidate_import_cleanup(&mut self) -> Result<()> {
+        if Arc::weak_count(&self.cleanup_identity) != 0 {
+            *self
+                .cleanup_identity
+                .try_lock()
+                .map_err(|_| EngineError::Other("Duplicate cleanup is in progress. Try again when it finishes.".into()))? = true;
+            self.cleanup_identity = Arc::default();
+        }
+        Ok(())
+    }
+
     /// Convert verified equivalent sensor samples without discarding face results or the scan record.
     pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op, verified: ConversionHashes) -> Result<()> {
         self.commit_op(label, op, true, AutoWb::Refresh, Some(Arc::new(verified)))
@@ -1217,16 +1264,15 @@ impl Session {
                 _ => {}
             }
         }
+        if !invalidated.is_empty() {
+            self.invalidate_import_cleanup()?;
+        }
         let applied = {
             // Hold the discard lock through the catalog change and its retention updates.
             #[cfg(not(target_arch = "wasm32"))]
             let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.as_ref());
             #[cfg(not(target_arch = "wasm32"))]
             let discard = retention.filter(|_| !invalidated.is_empty()).map(|r| cmd::previews::DiscardRetention::for_edit(r)).transpose()?;
-            if !invalidated.is_empty() {
-                // Disassociate the weak references captured by pending import cleanups.
-                Arc::make_mut(&mut self.cleanup_identity);
-            }
             let applied = apply(&mut self.catalog, op);
             // A partially applied batch changed the catalog, so refresh its retention and caches too.
             if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
@@ -1257,7 +1303,7 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         for id in replaced {
-            if preserve_faces.and_then(|verified| verified.get(&id)?.1).is_none() {
+            if preserve_faces.and_then(|verified| verified.get(&id)?.before).is_none() {
                 self.faces.content_replaced(id);
             }
         }
@@ -1587,7 +1633,43 @@ impl Session {
         self.redo_step_with(&rename::RealFs)
     }
 
+    /// Unchanged Unix files have a change time. On Windows the exposed
+    /// timestamps can survive an in-place edit, so verify every online output.
+    pub fn dng_redo_job(&self) -> Option<impl FnOnce() -> Result<CheckedDngRedo> + Send + use<>> {
+        let entry = self.redo.last()?;
+        let step = entry.preserve_faces.clone()?;
+        let Op::Batch { ops } = &entry.op else { return None };
+        let mut files = Vec::new();
+        for op in ops {
+            let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = op else { continue };
+            let Some(proof) = step.get(id) else { continue };
+            if path != &proof.raw && (cfg!(windows) || import::copy_path_stamp(path) != Some(proof.after)) && std::fs::symlink_metadata(path).is_ok()
+            {
+                files.push((*id, path.clone(), proof.hash.clone()));
+            }
+        }
+        if files.is_empty() {
+            return None;
+        }
+        Some(move || {
+            let mut checked = Vec::new();
+            for (id, path, hash) in files {
+                let (stamp, guard) = import::check_dng_redo(path, hash)
+                    .ok_or_else(|| EngineError::Other("The converted DNG changed. Convert the original again.".into()))?;
+                checked.push((id, stamp, guard));
+            }
+            Ok(CheckedDngRedo { step, checked })
+        })
+    }
+
     pub(crate) fn redo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
+        if let Some(job) = self.dng_redo_job() {
+            return job()?.apply(self, fs);
+        }
+        self.redo_checked_step(fs)
+    }
+
+    fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         let album_order = self.album_removal_order(&e.op);
         // Finish the drag with its original Auto Sync selection. A new edit
@@ -1654,7 +1736,7 @@ impl Session {
         let mut unchanged = HashMap::new();
         for step in ops {
             let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = step else { continue };
-            let Some(proof @ (raw, before, after)) = verified.get(id) else { continue };
+            let Some(proof @ ConversionProof { raw, before, after, .. }) = verified.get(id) else { continue };
             let Some(current) = self.catalog.photo(*id) else { continue };
             let lightcraft_catalog::Source::File { path: from } = &current.source else { continue };
             let undo = path == raw;

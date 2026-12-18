@@ -52,6 +52,8 @@ pub struct ImportTask {
     moved_on: bool,
     run: Option<ImportRun>,
     cleanup: lightcraft_engine::import::ImportCleanup,
+    cleanup_started: bool,
+    cleanup_warning: bool,
     #[cfg(not(target_arch = "wasm32"))]
     cleanup_result: Option<std::sync::mpsc::Receiver<usize>>,
     /// The import's row in the activity stack (its ✕ and `activity.cancel` set the run's cancel flag).
@@ -65,11 +67,11 @@ impl ImportTask {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rx) = &self.cleanup_result {
             match rx.try_recv() {
-                Ok(failed) => self.failed += failed,
+                Ok(failed) => self.cleanup_warning = failed != 0,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return false,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     log::warn!("import cleanup worker stopped before reporting");
-                    self.failed += 1;
+                    self.cleanup_warning = true;
                 }
             }
             return true;
@@ -84,7 +86,7 @@ impl ImportTask {
         };
         #[cfg(target_arch = "wasm32")]
         {
-            self.failed += work();
+            self.cleanup_warning = work() != 0;
             true
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -94,7 +96,7 @@ impl ImportTask {
                 let _ = tx.send(work());
             }) {
                 log::warn!("import: could not start duplicate cleanup: {e}");
-                self.failed += 1;
+                self.cleanup_warning = true;
                 return true;
             }
             self.cleanup_result = Some(rx);
@@ -405,6 +407,15 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             task.cancelled = true;
         }
     }
+    if finished && !task.cleanup_started {
+        // Close the import undo group before the user can edit during cleanup.
+        let steps = app.session.undo.len().saturating_sub(task.undo0);
+        app.session.merge_undo(steps, &undo_label(&task));
+        task.cleanup_started = true;
+        if let Some(guard) = &task.guard {
+            guard.set_cancellable(false);
+        }
+    }
     if !finished || !task.cleanup_done(&app.session) {
         app.import = Some(task);
         return;
@@ -626,8 +637,6 @@ fn undo_label(task: &ImportTask) -> String {
 /// The import is done (or cancelled): one undo step, show and select the first photo (unless the
 /// user chose another meanwhile), say what happened.
 fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
-    let steps = app.session.undo.len().saturating_sub(task.undo0);
-    app.session.merge_undo(steps, &undo_label(&task));
     if task.auto || task.browse {
         quiet_finish(app, ctx, &task);
         return;
@@ -645,6 +654,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     if task.imported == 0
         && task.restored == 0
         && task.failed == 0
+        && !task.cleanup_warning
         && task.warnings.is_empty()
         && !task.cancelled
         && show_existing(app, ctx, &task.existing)
@@ -663,7 +673,9 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
 
 /// The end of an automatic import or of one that only browses: a toast only when there is something to warn about.
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
-    if !task.warnings.is_empty() {
+    if task.cleanup_warning {
+        app.toast_error(ctx, crate::i18n::tr("Duplicate cleanup was incomplete. See the log for details."));
+    } else if !task.warnings.is_empty() {
         app.toast_for(ctx, xmp_warnings_text(&task.warnings), 8.0);
     } else if task.auto && task.imported > 0 {
         app.toast(ctx, crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported)));
@@ -705,6 +717,9 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
     }
     if task.failed > 0 {
         msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.failed));
+    }
+    if task.cleanup_warning {
+        msg.push_str(&crate::i18n::tr(" · Duplicate cleanup was incomplete. See the log for details."));
     }
     msg
 }
