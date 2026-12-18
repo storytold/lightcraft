@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Captions from a Lightroom catalog
+- A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
+  lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the
+  catalog, which often doesn't have them (issue #4043).
+
 ### The Before view no longer shows your edits while it renders
 - Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
   longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
