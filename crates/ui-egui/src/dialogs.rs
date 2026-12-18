@@ -1388,7 +1388,9 @@ fn count_line(ui: &mut egui::Ui, t: &Tokens, count: crate::caches::Count, text: 
     }
     if count.n.is_some() && count.updating {
         let row = ui.label(egui::RichText::new(crate::i18n::tr("updating…")).small().italics().color(t.text_dim));
-        crate::widgets::register(ui, "label:countUpdating", row.rect);
+        if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+            crate::widgets::register(ui, "label:countUpdating", row.rect);
+        }
     } else {
         reserve_row(ui, egui::TextStyle::Small);
     }

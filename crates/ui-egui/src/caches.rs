@@ -347,7 +347,11 @@ impl LiveCount {
             }
             Err(e) => {
                 log::warn!("photo count: can't start a thread ({e}); counting here");
-                self.count_here(cat, what, stamp, &filter, now)
+                let began = std::time::Instant::now();
+                let counted = self.count_here(cat, what, stamp, &filter, now);
+                // (the next count of these rules rests as long as this one took, as one made on a worker does)
+                self.rest = Some((what, std::time::Instant::now() + began.elapsed().min(MAX_REST)));
+                counted
             }
         }
     }
@@ -711,6 +715,10 @@ impl Caches {
         now: &str,
         ctx: &egui::Context,
     ) -> Count {
+        // (a view that matches nothing is known to count 0: no copy of the catalog, no worker)
+        if filter.only_none {
+            return Count { n: Some(0), updating: false };
+        }
         let minute = if filter.depends_on_now() { now.get(..16).unwrap_or(now) } else { "" };
         let what = key_of((library, format!("{filter:?}")));
         self.new_smart_album_count.of(cat, what, minute, || filter.clone(), now, ctx)
