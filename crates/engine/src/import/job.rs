@@ -100,6 +100,7 @@ pub(super) struct RestorePaths {
     base: Option<std::sync::Arc<RestorePaths>>,
     checked_links: bool,
     directories: HashMap<PathBuf, Option<std::time::SystemTime>>,
+    links: Vec<String>,
     paths: std::collections::HashSet<String>,
     identities: std::collections::HashSet<RestoreIdentity>,
 }
@@ -144,6 +145,9 @@ impl RestorePaths {
         if let Some(dir) = Path::new(&path).parent() {
             self.directories.entry(dir.to_owned()).or_insert_with(|| Self::changed_at(dir));
         }
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+            self.links.push(path.clone());
+        }
         self.identities.extend(RestoreIdentity::of(&path));
         self.paths.insert(path);
     }
@@ -167,6 +171,9 @@ impl RestorePaths {
                     .filter_map(|path| RestoreIdentity::of(path)),
             );
         }
+        // A link in another directory can change without disturbing this
+        // directory's timestamp. Always refresh names that were themselves links.
+        batch.identities.extend(base.links.iter().filter_map(|path| RestoreIdentity::of(path)));
         batch.base = Some(base);
         batch
     }
@@ -230,7 +237,7 @@ impl RestoreSource {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct RestoreCheck {
+pub(crate) struct RestoreCheck {
     pub(super) path: String,
     pub(super) hash: String,
     pub(super) stamp: Option<RestoreStamp>,
@@ -623,6 +630,13 @@ pub(super) fn normalize_import_path(path: &str) -> String {
 fn is_dng_file(path: &str) -> bool {
     crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES)
         .is_ok_and(|bytes| lightcraft_raw::probe(&bytes) == Some(lightcraft_raw::RawFormat::Dng))
+}
+
+pub(crate) fn check_dng_redo(path: String, hash: String) -> Option<(RestoreStamp, RestoreCheck)> {
+    let before = copy_path_stamp(&path)?;
+    let checked = check_file(path, hash);
+    (checked.stamp == Some(before) && checked.content_matches == Some(true) && copy_path_stamp(&checked.path) == Some(before))
+        .then_some((before, checked))
 }
 
 fn check_file(path: String, hash: String) -> RestoreCheck {
@@ -1378,6 +1392,7 @@ impl ImportJob {
                 hashes.contains(hash).then_some((*id, (path, hash)))
             })
             .collect();
+        let mut skipped = std::collections::HashSet::new();
         out.items.retain_mut(|item| {
             let PreparedItem::Promote(id, _) = item else { return true };
             let Some(&(path, hash)) = owners.get(id) else { return true };
@@ -1387,13 +1402,18 @@ impl ImportJob {
                     out.restore_checks.insert(*id, check);
                 }
                 Err(RestoreError::Cancelled) => {
+                    skipped.insert(*id);
                     out.cut_short = true;
                     return false;
                 }
-                Err(RestoreError::Failed(reason)) => *item = PreparedItem::Failed(path.clone(), reason),
+                Err(RestoreError::Failed(reason)) => {
+                    skipped.insert(*id);
+                    *item = PreparedItem::Failed(path.clone(), reason);
+                }
             }
             true
         });
+        super::commit::reassign_twins(out, &skipped);
     }
 
     /// Verify only the old originals this batch matched, on the preparation worker.
