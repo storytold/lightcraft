@@ -73,7 +73,7 @@ impl Unit {
 pub struct TaskInfo {
     pub id: u64,
     /// A stable id: `import`, `export`, `scan`, `previews`, `smartPreviews`, `lightroom`, `merge`, `download`,
-    /// `faces`, `denoise`, `findMissing`, `applePhotos`, `cache`, `focus`.
+    /// `faces`, `denoise`, `findMissing`, `applePhotos`, `cache`, `focus`, `prep`, `lensLookup`.
     pub kind: &'static str,
     /// English; the frontend translates it.
     pub label: String,
@@ -234,10 +234,11 @@ impl Activity {
 }
 
 /// Whether a task of `kind` is work the person started and would not want cut short by the machine sleeping. The
-/// thumbnail cache tidy, the GPU check, the focus-point reading, the face scan and the checks of recent libraries and
-/// of raw files start by themselves (and the first can hang on an offline share).
+/// thumbnail cache tidy, the GPU check, the focus-point reading, the face scan, the checks of recent libraries and
+/// of raw files, the background preparation of photos and the lens-profile lookup start by themselves (and the first
+/// can hang on an offline share).
 fn holds_awake(kind: &str) -> bool {
-    !matches!(kind, "cache" | "facesGpu" | "focus" | "faces" | "library" | "recheck")
+    !matches!(kind, "cache" | "facesGpu" | "focus" | "faces" | "library" | "recheck" | "prep" | "lensLookup")
 }
 
 /// A task's place in the list, held by whoever owns the job; dropping it removes the row.
@@ -349,6 +350,8 @@ mod wake_tests {
         let _p = a.start("focus", "Reading focus points", Cancel::Yes);
         let _l = a.start("library", "Checking recent libraries", Cancel::No);
         let _r = a.start("recheck", "Checking raw files", Cancel::Yes);
+        let _b = a.start("prep", "Preparing photos in the background", Cancel::Yes);
+        let _k = a.start("lensLookup", "Looking up lens profiles", Cancel::No);
         assert_eq!(a.wake_reason(), None);
         let _e = a.start("import", "Importing", Cancel::Yes);
         assert_eq!(a.wake_reason().as_deref(), Some("Importing"));

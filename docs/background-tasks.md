@@ -8,7 +8,8 @@ a task that can stop is running. Agents see the same list through `activity.list
 
 On macOS a running job the person started also keeps the Mac awake: `Activity::wake_reason` names the oldest such job
 (housekeeping that starts by itself doesn't count: the thumbnail-cache tidy, the GPU check, the focus-point reading,
-the face scan and the checks of recent libraries and of raw files; neither does a job that was asked to stop), the UI tells
+the face scan, the checks of recent libraries and of raw files, the background preparation of photos and the
+lens-profile lookup; neither does a job that was asked to stop), the UI tells
 the host when that changes (`Services::keep_awake`), and the app holds an `NSProcessInfo` activity (user initiated,
 idle system sleep disabled) with that reason until the last job ends, is cancelled or the app quits.
 `pmset -g assertions` lists it. A new `kind` that is background housekeeping rather than something the person asked for
