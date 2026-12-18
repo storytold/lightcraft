@@ -2342,7 +2342,12 @@ impl Session {
         Ok(())
     }
 
+    /// Give up the interaction: the photo comes back to what the drag started from. Outside a command, a photo that an
+    /// earlier edit took out of the view (the drag this one replaced, which stays committed) moves on now, as in
+    /// [`Session::end_interaction`]; a photo the cancel brought back into the view stays.
     pub fn cancel_interaction(&mut self) -> Result<()> {
+        let watch = self.interaction.as_ref().map(|i| i.view.clone());
+        let was_active = self.active();
         // A snapshot an edit was committed over is not the photo's: the previews drawn after that
         // edit are given up and the photo comes back to what it left (CodeRabbit #4750).
         if let Some(i) = self.interaction.take() {
@@ -2352,6 +2357,9 @@ impl Session {
             };
             self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+        }
+        if self.depth == 0 && cmd::library::move_on_if_left(self, watch) {
+            self.note_left(was_active);
         }
         Ok(())
     }
