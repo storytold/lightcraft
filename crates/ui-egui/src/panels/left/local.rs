@@ -523,6 +523,11 @@ use lightcraft_catalog::query::{folder_key, folder_rest, folder_within};
 #[cfg(not(windows))]
 fn folder_key(path: &str) -> String {
     use std::path::Component;
+    // Keep the older aliases that have no native Unix root. A real Unix path
+    // starts with '/', so backslashes inside it are always literal.
+    if path.starts_with('\\') || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
+        return lightcraft_catalog::query::folder_key(path);
+    }
     let path = Path::new(path);
     let mut normal = std::path::PathBuf::new();
     for component in path.components() {
