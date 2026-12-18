@@ -672,7 +672,8 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut input = ctx.input(|i| i.clone());
     input.events = held;
     let popup_open = popup_open(app, ctx);
-    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open);
+    let side_buttons_ignored = side_buttons_ignored(app, ctx);
+    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, side_buttons_ignored);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
         let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
@@ -714,25 +715,32 @@ fn pressed_commands(
         !window_edits.is_empty()
     });
     let popup_open = popup_open(app, ctx);
-    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open))
+    let side_buttons_ignored = side_buttons_ignored(app, ctx);
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, side_buttons_ignored))
 }
 
 /// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's
 /// command (Back, which also closes dialogs) waits until nothing is.
 fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
-    // an open popup (a menu, a date picker's calendar) closes on Esc itself
-    // (the in-window menu bar's menus are the framework's, not egui popups)
-    let menu_open = egui::Popup::is_any_open(ctx)
-        || craft::ui::menu::bar::is_open(ctx)
-        || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
-    // the mouse's Back / Forward buttons are ignored while a menu is open (its actions are for the photo it
-    // was opened on) and while photos, an album or a keyword are carried
-    let side_buttons_ignored = menu_open || app.ui.drag_active();
     // Esc that just took a text field's focus away (it gives back the field's text) does nothing else
-    let popup_open = menu_open || app.text_focus;
+    let popup_open = menu_open(ctx) || app.text_focus;
     // a drag in progress: Esc gives it up (`LightcraftApp::end_drags`) and does nothing else, even when no
     // button is down any more (a hidden pass can take the release before `end_drags` sees it)
     popup_open || app.ui.drag_active()
+}
+
+/// Whether a popup (a menu, a date picker's calendar) is open: it closes on Esc itself
+/// (the in-window menu bar's menus are the framework's, not egui popups).
+fn menu_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx)
+        || craft::ui::menu::bar::is_open(ctx)
+        || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+}
+
+/// Whether the mouse's Back / Forward buttons are ignored: while a menu is open (its actions are for the photo
+/// it was opened on) and while photos, an album or a keyword are carried.
+fn side_buttons_ignored(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    menu_open(ctx) || app.ui.drag_active()
 }
 
 /// The keys of `i` as commands: the commands to fire, the aliases to run and whether an unmodified H was pressed
@@ -744,6 +752,7 @@ fn pressed_in(
     window_edits: &[egui::Event],
     window_escape: bool,
     popup_open: bool,
+    side_buttons_ignored: bool,
 ) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
     let mut fire: Vec<String> = Vec::new();
     // shortcuts the native menu bar handles (it consumes those key presses itself)
