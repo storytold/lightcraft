@@ -709,11 +709,12 @@ fn op_variants_are_versioned() {
             Op::SetSidecarReadProfile { .. } => 23,
         }
     }
-    /// v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`; v21 adds `Filter.missing` to saved smart albums;
+    /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
+    /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 23;
+    const NEWEST_FIELDS: u32 = 24;
     let newest = since(&Op::SetSidecarReadProfile { id: PhotoId(1), profile: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -761,6 +762,31 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+#[test]
+fn format_21_toning_controls_survive_the_upgrade() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(21, &catalog, ""));
+    let mut settings = (*catalog.photo(id).unwrap().develop).clone();
+    let n = &mut settings.negative;
+    (n.separation, n.highlight_hue, n.highlight_amount, n.highlight_reach) = (0.3, 40.0, 0.5, 20.0);
+    (n.shadow_hue, n.shadow_amount, n.shadow_reach, n.mid_hue, n.mid_amount) = (210.0, 0.4, 25.0, 120.0, 0.2);
+    (n.highlight_rolloff, n.shadow_rolloff) = (0.6, 0.7);
+    let expected = n.clone();
+    let set = Op::SetDevelop { id, settings: Arc::new(settings), label: "Toning".into(), edited: None };
+    files.set(LOG, format!("{}\n", encode_record(3, &set)).into_bytes());
+
+    let (journal, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(21));
+    assert_eq!(reopened.photo(id).unwrap().develop.negative, expected);
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    drop(journal);
+    let (_, again, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(again.photo(id).unwrap().develop.negative, expected);
 }
 
 #[test]
