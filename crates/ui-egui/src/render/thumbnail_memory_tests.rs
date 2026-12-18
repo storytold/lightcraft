@@ -26,7 +26,10 @@ fn tex(ctx: &egui::Context, id: u64, size: [usize; 2]) -> Tex {
         histogram: None,
         ms: 0.0,
         quick: None,
+        full_res: false,
+        first_pixel: None,
         pixels: None,
+        slide_photo: None,
     }
 }
 
@@ -202,7 +205,10 @@ fn a_thumbnail_request_notes_the_photo_for_the_trim() {
 fn a_print_cell_keeps_its_thumbnail_through_the_grids_trims() {
     let (mut app, ctx) = unreadable_library(3);
     app.renderer.textures.insert(Slot::Thumb(PhotoId(2)), tex(&ctx, 2, [256, 256]));
-    app.renderer.thumb_asked(PhotoId(2)); // (the frame before, when the cell still asked for it)
+    // (the picture is the one asked for: a cell asks every frame, and builds a job only for another)
+    let photo = app.session.catalog.photo(PhotoId(2)).expect("photo 2").clone();
+    app.renderer.remember_thumb(&photo, lightcraft_engine::media::thumb_bucket(256), 2, false, 10);
+    app.renderer.thumb_asked(PhotoId(2)); // (the frame before)
     for frame in 0..6 {
         app.renderer.evict_thumbs_within(&on_screen([1]), 0); // (the grid draws first)
         let shown = crate::dialogs::print_view::cell_thumbnail(&mut app, PhotoId(2), 256);
@@ -548,7 +554,8 @@ fn a_flood_of_thumbnail_failures_does_not_flood_the_log() {
     let held = app.renderer.thumb_warnings.held_back;
     assert_eq!(held as usize, traced);
     app.renderer.thumb_warnings.tokens = 1.0; // (an interval has passed)
-    app.renderer.warn_failure(Slot::Thumb(PhotoId(1)), "render Thumb(PhotoId(1)): again".into());
+    let warning = app.renderer.failure_warning(Slot::Thumb(PhotoId(1)), "render Thumb(PhotoId(1)): again".into()).expect("a warning");
+    app.renderer.log_warning(warning);
     let last = app.renderer.failure_messages.last().unwrap();
     assert!(last.starts_with("render Thumb(PhotoId(1)): again"), "{last}");
     assert!(last.contains(&format!("not logged since the last warning: {held};")), "{last}");

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::mask_effect_files as mef;
 use super::{CommandSpec, always, bad, cmd, str_param};
-use crate::preset_import::{group_from_dir, read_presets};
+use crate::preset_import::{group_from_dir, read_presets, read_with_effects};
 use crate::presets::{LCPRESET_EXT, expand_preset_paths, to_lcpreset};
 use crate::{Result, Session};
 
@@ -23,6 +23,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // .lceffect, also inside zips — become mask effects
     let mut effects = Vec::new();
     let mut effect_failed = Vec::new();
+    // every file's presets, added in one go below (adding one at a time indexed the library each time)
+    let mut pending: Vec<(lightcraft_develop::Preset, Value)> = Vec::new();
     for top in &paths {
         let from_dir = std::path::Path::new(top).is_dir();
         for f in expand_preset_paths(std::slice::from_ref(top)) {
@@ -39,18 +41,22 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             };
             let lower = f.to_ascii_lowercase();
-            let maybe_local = [".lrtemplate", ".xmp", ".zip", ".lceffect"].iter().any(|x| lower.ends_with(x));
-            let before = effects.len() + effect_failed.len();
-            let local = maybe_local && mef::found_in(&f, &bytes, rel.as_deref().and_then(mef::group_for_dir), &mut effects, &mut effect_failed);
-            // a zip may hold develop presets as well
-            if local && !lower.ends_with(".zip") {
-                continue;
-            }
-            let dir_group = rel.and_then(|d| group_from_dir(&d));
-            let parsed = read_presets(&f, &bytes, dir_group);
-            if local && parsed.is_err() && effects.len() + effect_failed.len() > before {
-                continue;
-            }
+            let effect_group = || rel.as_deref().and_then(mef::group_for_dir);
+            let dir_group = rel.as_deref().and_then(group_from_dir);
+            let parsed = if lower.ends_with(".zip") {
+                let take_effect = mef::zip_effects(&f, effect_group(), &mut effects, &mut effect_failed);
+                let mut errors = Vec::new();
+                let parsed = read_with_effects(&f, &bytes, dir_group, take_effect, &mut errors);
+                failed.extend(errors.into_iter().map(|(inner, e)| json!([format!("{f}/{inner}"), e])));
+                parsed
+            } else {
+                if [".lrtemplate", ".xmp", ".lceffect"].iter().any(|x| lower.ends_with(x))
+                    && mef::found_in(&f, &bytes, effect_group(), &mut effects, &mut effect_failed)
+                {
+                    continue;
+                }
+                read_presets(&f, &bytes, dir_group)
+            };
             match parsed {
                 Ok(list) => {
                     for mut it in list {
@@ -65,18 +71,31 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                             it.unmapped.extend(crate::profile_refs::report(&look, &r));
                             profile = json!({"name": look["name"], "id": it.preset.settings["profile"].get("id")});
                         }
-                        let (name, grp) = (it.preset.name.clone(), it.preset.group.clone());
-                        let id = if dry { Some(it.preset.id.clone()) } else { s.add_presets(vec![it.preset]).pop() };
-                        match id {
-                            Some(id) => {
-                                imported.push(json!({"id": id, "name": name, "group": grp, "file": f, "unmapped": it.unmapped, "profile": profile}))
-                            }
-                            None => skipped += 1,
+                        let mut row =
+                            json!({"name": it.preset.name, "group": it.preset.group, "file": f, "unmapped": it.unmapped, "profile": profile});
+                        if dry {
+                            // a dry run keeps nothing: the row is final, the parsed preset is dropped
+                            row["id"] = json!(it.preset.id);
+                            imported.push(row);
+                        } else {
+                            pending.push((it.preset, row));
                         }
                     }
                 }
                 Err(e) => failed.push(json!([f, e])),
             }
+        }
+    }
+    // split, not cloned: a large import holds one copy of the parsed presets
+    let (presets, rows): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+    let ids = if dry { Vec::new() } else { s.add_presets_each(presets) };
+    for (mut row, id) in rows.into_iter().zip(ids) {
+        match id {
+            Some(id) => {
+                row["id"] = json!(id);
+                imported.push(row);
+            }
+            None => skipped += 1,
         }
     }
     failed.extend(effect_failed.into_iter().map(|(f, e)| json!([f, e])));

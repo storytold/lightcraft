@@ -11,7 +11,7 @@ No model weights are part of LightCraft. Each one is a file you choose to get, f
 - **Face detection:** [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (232 KB, MIT).
   It runs in LightCraft's own code, with no extra runtime. It was trained on the WIDER FACE dataset; an MIT licence on
   weights does not settle that dataset's terms, so this is flagged for the maintainer. It finds faces; it does not
-  identify anyone. **Photo ▸ Detect Faces** offers the download the first time you use it.
+  identify anyone. **Photo ▸ Metadata ▸ Detect Faces** offers the download the first time you use it.
 - **Face recognition models** are large (AuraFace is 261 MB), and their licences and training data deserve a decision by
   the person installing them. Everything works without one: names from XMP, the People view, the face boxes.
 - **Recognition runs in LightCraft's own pure-Rust CPU interpreter**, shared with the detector. Dense
@@ -39,7 +39,7 @@ does check is listed under "Agreement and regression coverage".
 
 ## Downloading a model
 
-**Settings ▸ Faces ▸ Download** (or Photo ▸ Detect Faces, which offers it for the detector):
+**Settings ▸ Faces ▸ Download** (or Photo ▸ Metadata ▸ Detect Faces, which offers it for the detector):
 
 1. A dialog shows the model's licence, whether commercial use is allowed, what it was trained on (or that this is not
    known) and which site the file comes from. **Download stays disabled until you tick "I have read these terms and
@@ -226,7 +226,7 @@ a ResNet-100 (so it is not the accuracy choice its size suggests). InsightFace's
 
 ## Finding faces yourself
 
-**Photo ▸ Detect Faces** (`faces.detect`) runs the YuNet detector on the selected photos and adds what it finds as
+**Photo ▸ Metadata ▸ Detect Faces** (`faces.detect`) runs the YuNet detector on the selected photos and adds what it finds as
 unnamed face boxes, in one undo step. A new run replaces earlier detections; boxes that came from XMP, or that you drew or
 named, are never touched (and a face that already has one is not boxed a second time), and no sidecar is written. It looks at the photo upright and uncropped with default settings,
 so your edits and crops do not matter. `apply: false` only reports. It finds faces of about 10 pixels and up in a
@@ -248,9 +248,13 @@ suggest names for the ones you have not:
 - **Nothing is ever named for you.** A suggestion is only a label until you confirm it, and a suggestion appears only when
   the match is strong *and* clearly ahead of the next person: it is better to leave a face unnamed than to name it wrongly.
   Naming a face also makes it one of the faces the others are compared with, so the suggestions improve as you go.
-- Faces come from the names other apps wrote into your photos (read from XMP), from Photo ▸ Detect Faces, or both. A face is
+- Faces come from the names other apps wrote into your photos (read from XMP), from Photo ▸ Metadata ▸ Detect Faces, or both. A face is
   aligned using the detector's five landmarks (eyes, nose, mouth corners) when it finds the same face, and cut out by its box
-  otherwise.
+  otherwise. Each face goes through the model twice, as it is and mirrored left to right, and the two results are averaged
+  (issue #1920): the same person then matches more often. On 1,800 LFW pairs with AuraFace v1, at its match bar of 0.40,
+  94.3 % of a person's pairs matched instead of 93.1 % (92.9 % instead of 89.3 % for faces 37 pixels wide, 82.4 % instead
+  of 76.8 % at 24 pixels), and no pair of two different people matched either way. It doubles the time the model takes per
+  face. Faces scanned before this are embedded again, once, by the next scan.
 - Everything stays on your computer. The embeddings (one short list of numbers per face) are cached in the library folder in
   `face-embeddings-<model id>.bin`, one file per model, so switching models back and forth does not start over; they are
   not part of the catalog and not written to XMP.
@@ -280,7 +284,8 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   when light (2 threads).
 - **Memory** limits the number of photos at once as much as the processor does: a photo in progress holds about 180 MB
   (peak memory grew by that much per extra worker), so at most half of the memory budget (a quarter of the RAM, at most
-  1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise) is given to them: about four photos at once on a default setup,
+  1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
+  smaller) is given to them: about four photos at once on a default setup,
   whatever the core count. Eight at once was not much faster and needed about twice the memory (a 2.0 GB peak against
   1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. A couple more photos wait behind
   the running ones, so a worker that finishes has its next photo at once.
@@ -304,6 +309,14 @@ the named ones recognise carries the name they suggest along its bottom edge; cl
 To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed), type a
 name in the bar that appears (people already named complete as you type), press Enter: all of them are named at once, as
 one undo step. Selecting names nothing.
+
+The cards and the unnamed faces are those of the photos the view shows: the source chosen in the sidebar (a folder, an
+album, Picks, Recently Added…), whose name follows the **Named People** title, narrowed by the filter bar (a date, a
+rating, a keyword…; a person filter aside). Show a shoot's folder to name the faces in it. All Photos, Missing Photos and
+Recently Deleted list everyone in the library, and a file only browsed in a folder holds no one until it is added to the
+library. A person's page, Rename Person and the suggested names still look at the whole library. With an "in the
+last N days" rule (in the filter bar or a smart album shown), the cards and the unnamed faces move on with the clock as
+the grid does.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and
@@ -376,7 +389,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?}` (a person's faces and the unnamed faces that look like them), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

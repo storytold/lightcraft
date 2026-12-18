@@ -70,14 +70,15 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
 }
 
 /// The copy of saved profile file `file` in the open library's profiles folder `dir`, when it is there under the
-/// same name and `file` is not already it.
-fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
+/// same name and `file` is not already it. The name is the part after the last `/` or `\`: a library made on Windows
+/// keeps Windows paths, whose `\` isn't a separator to `Path` on macOS or Linux (the copies' own names hold neither).
+pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
     let saved = Path::new(file);
-    let here = dir.join(saved.file_name()?);
+    let here = dir.join(Path::new(file.rsplit(['/', '\\']).next()?).file_name()?);
     (here != saved && here.is_file()).then_some(here)
 }
 
-/// `.dcp` files under `paths` (folders searched).
+/// `.dcp` files under `paths` (folders searched), each once, as first given.
 pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
     let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
     let mut out = Vec::new();
@@ -89,6 +90,9 @@ pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
             out.push(path.to_path_buf());
         }
     }
+    // a folder and a file in it, overlapping folders or two spellings of one file: list it once
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|f| seen.insert(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())));
     out
 }
 
