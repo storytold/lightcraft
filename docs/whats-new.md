@@ -7,7 +7,8 @@
 - Matching names are listed below, the people the face looks most like first. Up and Down walk the list; Enter, Tab or
   a click outside then saves the name they are on, not the text in the box.
 - Tab and Shift-Tab save what you typed and move to the next or previous face of the photo.
-- Esc cancels. A click outside saves a name you changed. Going to another photo or view closes the box without saving.
+- Esc cancels. A click outside saves a name you changed, also a click on another photo in the filmstrip. When the
+  photo or the view changes in another way (a shortcut, a command), the box closes without saving.
 - A name that differs from an existing person only in capitalization gets that person's spelling.
 
 ### Library files are never read or locked through a link
