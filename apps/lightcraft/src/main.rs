@@ -240,6 +240,12 @@ fn adopt_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context)
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
+// Whether the host is inside its logic or UI pass on this thread: `on_exit` must not start a
+// nested pass there (the macOS menu quit calls it from `logic`), so it only drains there.
+std::thread_local! {
+    static IN_HOST_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable DirectComposition window is a presentation workaround;
@@ -247,6 +253,7 @@ impl eframe::App for App {
         egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        IN_HOST_PASS.with(|inside| inside.set(true));
         note_for_restart(&self.0);
         remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed), false);
         self.0.drain_ui_completions(ctx);
@@ -273,6 +280,7 @@ impl eframe::App for App {
             traffic_lights::centre_on_bar(bar.map(|(_, bar)| bar.height() * ctx.zoom_factor()));
         }
         self.1.tick(&mut self.0, ctx);
+        IN_HOST_PASS.with(|inside| inside.set(false));
     }
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
     /// modal/prompt input barriers and queued synthetic or dropped input ahead of the panels.
@@ -281,6 +289,7 @@ impl eframe::App for App {
         self.0.raw_input_hook(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        IN_HOST_PASS.with(|inside| inside.set(true));
         self.0.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
         // the GPU renderer adopted the window's device: its renders can be drawn as they are
         if lightcraft_engine::gpu::on_window_device()
@@ -289,10 +298,26 @@ impl eframe::App for App {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
         self.0.ui(ui);
+        IN_HOST_PASS.with(|inside| inside.set(false));
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(window) = &self.2 {
-            self.0.drain_ui_completions(&window.ctx);
+        let ctx = self.2.as_ref().map(|window| window.ctx.clone());
+        if let Some(ctx) = ctx {
+            self.0.drain_ui_completions(&ctx);
+            // No next frame will publish the last frame's body and widgets, so run
+            // one final pass with no input and drain its completion before saving.
+            // Inside a host pass (the macOS menu quit path) a nested pass is not possible;
+            // the drain above is all that can be taken there.
+            if !IN_HOST_PASS.with(|inside| inside.get()) {
+                IN_HOST_PASS.with(|inside| inside.set(true));
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    self.0.logic(ui.ctx());
+                    self.0.ui(ui);
+                })
+                .drop_without_applying_deltas();
+                IN_HOST_PASS.with(|inside| inside.set(false));
+                self.0.drain_ui_completions(&ctx);
+            }
         }
         // (a size the window was just given is remembered too)
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
@@ -511,6 +536,16 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
     Ok(AppCommand::Start(options))
 }
 
+/// Whether winit must be forced to X11: whenever `DISPLAY` is set, including on a Wayland
+/// session where XWayland provides it, unless `LIGHTCRAFT_WAYLAND` is set. winit has no file
+/// drag-and-drop on Wayland, so a Wayland session runs through XWayland by default; a
+/// non-empty `LIGHTCRAFT_WAYLAND` keeps the native Wayland backend.
+// plain decision: only the Unix (non-macOS) window setup calls it, and its tests run everywhere
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn force_x11(display: bool, _wayland_display: bool, lightcraft_wayland: bool) -> bool {
+    display && !lightcraft_wayland
+}
+
 fn main() -> eframe::Result {
     let started_at = std::time::Instant::now();
     let Some(args) = prepare_launch() else { return Ok(()) };
@@ -688,14 +723,19 @@ fn main() -> eframe::Result {
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut options = options;
     // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
-    // manager showed a "no" cursor. Run through XWayland when it's there; LIGHTCRAFT_WAYLAND=1
-    // keeps the native Wayland backend.
+    // manager showed a "no" cursor. Run through XWayland when it's there, including on a
+    // Wayland session; a non-empty LIGHTCRAFT_WAYLAND keeps the native Wayland backend.
     #[cfg(all(unix, not(target_os = "macos")))]
-    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
-        options.event_loop_builder = Some(Box::new(|b| {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            b.with_x11();
-        }));
+    {
+        let display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let lightcraft_wayland = std::env::var_os("LIGHTCRAFT_WAYLAND").is_some_and(|v| !v.is_empty());
+        if force_x11(display, wayland_display, lightcraft_wayland) {
+            options.event_loop_builder = Some(Box::new(|b| {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                b.with_x11();
+            }));
+        }
     }
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
@@ -976,4 +1016,69 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
     }
+
+    #[test]
+    fn wayland_session_with_xwayland_forces_x11_unless_opted_in() {
+        assert!(super::force_x11(true, true, false), "a Wayland session with XWayland forces X11");
+        assert!(!super::force_x11(true, true, true), "LIGHTCRAFT_WAYLAND keeps native Wayland");
+        assert!(super::force_x11(true, false, false), "an X11-only session forces X11");
+        assert!(!super::force_x11(true, false, true), "LIGHTCRAFT_WAYLAND keeps native Wayland");
+        assert!(!super::force_x11(false, true, false), "no DISPLAY forces no backend");
+        assert!(!super::force_x11(false, false, false), "no DISPLAY forces no backend");
+    }
+}
+
+#[cfg(test)]
+mod wayland_tests {
+    use super::force_x11;
+
+    #[test]
+    fn wayland_session_with_xwayland_forces_x11() {
+        assert!(force_x11(true, true, false), "a Wayland session with XWayland forces X11");
+        assert!(!force_x11(false, true, false), "Wayland without DISPLAY forces no backend");
+    }
+
+    #[test]
+    fn x11_only_session_forces_x11() {
+        assert!(force_x11(true, false, false), "an X11-only session selects X11");
+        assert!(!force_x11(false, false, false), "no display selects no backend");
+    }
+
+    #[test]
+    fn lightcraft_wayland_keeps_native_wayland() {
+        assert!(!force_x11(true, false, true), "LIGHTCRAFT_WAYLAND keeps native Wayland");
+        assert!(!force_x11(true, true, true), "LIGHTCRAFT_WAYLAND keeps native Wayland");
+    }
+}
+
+/// Source-only regression declaration: the real exit seam must drain before save/shutdown.
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn native_exit_drains_the_final_owned_output_before_shutdown_review_regression_1() {
+    if std::env::var_os("LIGHTCRAFT_TEST_COMPLETION_EXIT_REVIEW_1").is_some() {
+        let ctx = egui::Context::default();
+        let inner = LightcraftApp::new(Session::new(), Services::default());
+        inner.install_framework(&ctx);
+        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        app.0.ui.settings.gpu = false;
+        for _ in 0..3 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.0.logic(ui.ctx());
+                app.0.ui(ui);
+            })
+            .drop_without_applying_deltas();
+        }
+        app.0.widgets.clear(); // make the last pending publication observable at the actual exit seam
+        eframe::App::on_exit(&mut app, None);
+        assert!(!app.0.widgets.is_empty(), "exit failed to take the final body snapshot");
+        return;
+    }
+    // Shutdown is process-global: isolate it just like the existing native on_exit tests.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "native_exit_drains_the_final_owned_output_before_shutdown_review_regression_1", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_COMPLETION_EXIT_REVIEW_1", "1")
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
