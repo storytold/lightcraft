@@ -671,6 +671,36 @@ fn naming_a_face_does_not_wait_for_the_unnamed_faces_to_be_put_in_order_again() 
 }
 
 #[test]
+fn an_order_kept_after_a_failed_run_does_not_offer_a_name_nobody_has_any_more() {
+    let d = temp("unnamed-failed");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    let offered = |r: &Value| r["faces"][0]["suggestion"]["name"].as_str().map(str::to_string);
+    let before = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(offered(&before).as_deref(), Some("Ann"), "{before}");
+
+    s.faces.arrange.fail_next = true;
+    s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Anna"})).unwrap();
+    let failed = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!((failed["total"].clone(), failed["ordering"].clone()), (json!(1), json!(false)), "the face is listed and nothing is on its way");
+    assert_eq!(offered(&failed), None, "{failed}");
+    // nothing is tried again until something changes
+    let done = s.faces.arrange.ended;
+    assert_eq!(s.execute("faces.unnamed", &json!({"wait": false})).unwrap(), failed);
+    assert!(s.faces.arrange.ended == done && !s.faces.arrange.is_running());
+    // the next change starts a run, and its order has the new name
+    set_regions(&mut s, a, vec![region(0.1, Some("Anna")), region(0.8, None)]);
+    let after = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert!(after["faces"].as_array().unwrap().iter().any(|f| f["suggestion"]["name"] == "Anna"), "{after}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn every_scanned_face_is_shown_by_the_same_kind_of_box() {
     let d = temp("view");
     let (mut s, _) = setup(&d, 64);

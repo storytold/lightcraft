@@ -881,8 +881,10 @@ mod imp {
             })
             .collect();
         placed.sort_by_key(|(at, _)| *at);
-        // an order from before a rename must not offer the old name
-        let named: std::collections::HashSet<&str> = if ordering {
+        // an order from before a rename must not offer the old name: the one shown while a newer one is on its way, and
+        // the one kept when the run for this state failed
+        let older = ordering || s.faces.arrange.is_outdated();
+        let named: std::collections::HashSet<&str> = if older {
             s.catalog.photos().filter(|ph| ph.in_library()).flat_map(|ph| ph.meta.regions.iter().filter_map(|r| r.name.as_deref())).collect()
         } else {
             Default::default()
@@ -892,7 +894,7 @@ mod imp {
             .take(limit)
             .filter(|((group, _), _)| *group == 0)
             .filter_map(|((_, place), (photo, index, _))| Some(((*photo, *index), last.suggestion(*place)?.clone())))
-            .filter(|(_, (name, _))| !ordering || named.contains(name.as_str()))
+            .filter(|(_, (name, _))| !older || named.contains(name.as_str()))
             .collect();
         let ordered = placed.first().is_some_and(|((group, _), _)| *group == 0);
         all.extend(placed.into_iter().map(|(_, face)| face));

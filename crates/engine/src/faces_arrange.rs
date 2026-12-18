@@ -133,12 +133,17 @@ pub(crate) struct Jobs {
     last: Arc<Order>,
     /// What the last run that ended was for (it may have failed: then `last` is the one before).
     settled: Option<Stamp>,
+    /// The last run that ended failed, so `last` is older than `settled`.
+    failed: bool,
     running: Option<(Stamp, Receiver<Order>)>,
     /// How many runs have ended, so a frontend knows when to ask again.
     pub ended: u64,
     /// Tests hold a run back for as long as they keep this locked.
     #[cfg(test)]
     pub hold: Arc<std::sync::Mutex<()>>,
+    /// Tests make the next run fail, as one whose thread could not be started does.
+    #[cfg(test)]
+    pub fail_next: bool,
 }
 
 impl Jobs {
@@ -155,6 +160,12 @@ impl Jobs {
         self.running.is_some()
     }
 
+    /// Whether [`Jobs::last`] is from before the library's settled state, because the run for that state failed: its
+    /// names may no longer exist.
+    pub fn is_outdated(&self) -> bool {
+        self.failed
+    }
+
     /// Another library was opened: a run for the old one ends unheard.
     pub fn reset(&mut self) {
         *self = Jobs { ended: self.ended.wrapping_add(1), ..Jobs::default() };
@@ -166,9 +177,15 @@ impl Jobs {
         let got = if wait { result.recv().map_err(|_| TryRecvError::Disconnected) } else { result.try_recv() };
         match got {
             Err(TryRecvError::Empty) => return,
-            Ok(order) => self.last = Arc::new(order),
+            Ok(order) => {
+                self.last = Arc::new(order);
+                self.failed = false;
+            }
             // the thread panicked: the same input would end the same way, so it is not tried again until something changes
-            Err(TryRecvError::Disconnected) => log::warn!("putting the unnamed faces in order failed"),
+            Err(TryRecvError::Disconnected) => {
+                log::warn!("putting the unnamed faces in order failed");
+                self.failed = true;
+            }
         }
         self.settled = Some(*stamp);
         self.running = None;
@@ -189,6 +206,11 @@ impl Jobs {
             log::debug!("{} unnamed faces put in order in {:?}, {} compared with a person", order.faces.len(), started.elapsed(), order.compared);
             let _ = tx.send(order);
         };
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next) {
+            self.running = Some((stamp, rx));
+            return;
+        }
         // (when no thread can be started the sender goes with the closure, which reads as a run that failed)
         if let Err(e) = std::thread::Builder::new().name("face-order".into()).spawn(run) {
             log::warn!("could not start the thread that puts the unnamed faces in order: {e}");
