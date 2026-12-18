@@ -50,7 +50,17 @@ it on that connection runs. This keeps an HTTP request (for example a web page's
 UI thread, and at most 16 connections are served at once (further ones get an error line and are closed). Clients
 that hit an error reply should reconnect. The `--control` port has no authentication, so only enable it when you need it; the agents' server
 above has. The MCP server's connect
-mode ([mcp.md](mcp.md)) is a thin layer over this channel. Implementation:
+mode ([mcp.md](mcp.md)) is a thin layer over this channel. A client can't choose a program for LightCraft to start:
+`photo.editInExternal`, `photo.editInPhotoCraft` and `photo.openOriginalInExternal` take an `app` only when it names the
+editor set in Settings ▸ External Editing again, or PhotoCraft (by name or by the location set there, and it
+then starts the PhotoCraft Settings names); an empty `app` is the same as none, and an `app` that is not a string is refused. Neither `ui.set` nor typing or pasting there
+(`ui.text`, `ui.key`, `ui.clipboard`) changes which editors those are. While the user types in one of those two fields,
+input that may edit text waits for a frame without the user's typing; `ui.move`, `ui.hoverWidget`, `ui.scroll` and
+`ui.zoom` edit nothing and go ahead, unless the client still holds a modifier from an earlier `ui.key` or click; the
+`modifiers` given with a `ui.scroll` do not make it wait. A paste of the system clipboard a client
+asks for, by `ui.clipboard` or from a field's menu, is taken back if it lands in one of those fields, one host paste for
+each request; when the host never answers (an empty clipboard), the user's own next paste there is taken back instead. A
+prompt that drops the host's answer still counts it as answered. Implementation:
 `crates/ui-egui/src/control.rs` (methods) and `apps/lightcraft/src/control_server.rs` (transport).
 
 ## Agents in the open window
@@ -120,10 +130,10 @@ filmstrip is visible.
 | `ui.pointer` | `{events: [{kind: down\|drag\|up, x, y}], alt?, shift?, cmd?}` | Gesture in normalized image coordinates (Detail view) |
 | `ui.key` | `{key, action?: press\|down\|up, cmd?, shift?, alt?, ctrl?}` | Key press (default), or the key going `down` and staying held until an `up` (Space held over a `ui.pointer` drag); while a prompt is up only its Tab/Shift+Tab, Enter, Space and Escape are delivered, every other key is dropped |
 | `ui.text` | `{text}` | Text input; `text` must be a string (`""` is allowed), else the call fails |
-| `ui.clipboard` | `{action: cut\|copy\|paste, text?: string}` | Cut, copy or paste in the focused text field, as the system does for ⌘X / ⌘C / ⌘V; `paste` pastes `text`, or the system clipboard without it. Refused when no text field has the focus (outside one, ⌘C / ⌘V are the commands `develop.copy` / `develop.paste`). In the desktop app cut and copy write the system clipboard. Refused while a prompt or the blocking library window owns input, including a window in its creation frame. A `paste` without `text` queues egui's `RequestPaste` viewport command for the host: egui 0.37 gives that command no completion/correlation id, and egui-winit emits a later `Event::Paste` only for non-empty text (or a `PasteImage` fallback; asynchronous clipboard reads finish later), so the reply confirms the request was queued in egui, not that the host dispatched it or that it was delivered; a barrier created after the request can drop that later event. `paste` with `text` is synthetic and is canceled like other injected input. `ui.inspect` → `copied` is the text the UI last put on the clipboard |
+| `ui.clipboard` | `{action: cut\|copy\|paste, text?: string}` | Cut, copy or paste in the focused text field, as the system does for ⌘X / ⌘C / ⌘V; `paste` pastes `text`, or the system clipboard without it. Refused when no text field has the focus (outside one, ⌘C / ⌘V are the commands `develop.copy` / `develop.paste`), and `paste` without `text` is refused in Settings ▸ External Editing's PhotoCraft and Other editor fields: the programs Edit In starts are the user's to choose. If the focus has moved into one of those two fields by the time the host's paste arrives, that paste is taken back there too. In the desktop app cut and copy write the system clipboard. Refused while a prompt or the blocking library window owns input, including a window in its creation frame. A `paste` without `text` queues egui's `RequestPaste` viewport command for the host: egui 0.37 gives that command no completion/correlation id, and egui-winit emits a later `Event::Paste` only for non-empty text (or a `PasteImage` fallback; asynchronous clipboard reads finish later), so the reply confirms the request was queued in egui, not that the host dispatched it or that it was delivered; a barrier created after the request can drop that later event. `paste` with `text` is synthetic and is canceled like other injected input. `ui.inspect` → `copied` is the text the UI last put on the clipboard |
 | `ui.scroll` | `{dx, dy, source?, unit?, phase?, cmd?, ctrl?, shift?, alt?}` | Wheel / two-finger scroll at the current pointer; pans over the image, modifier-scroll zooms. `source` is `unknown` (default), `wheel`, `trackpad` or `momentum`; `unit` is `point` (default), `line` or `page`; `phase` is `move` (default), `start`, `end` or `cancel`. Wheel/line events drive the grid/filmstrip one-third wheel step and the loupe's notch zoom; trackpad/momentum phases drive kinetic scrolling and rubber-band boundaries. Invalid values are refused and queue nothing |
 | `ui.zoom` | `{factor}` | Pinch zoom at the current pointer (positive scale multiplier; 1 = unchanged). Position it first with `ui.move` or `ui.hoverWidget` |
-| `ui.set` | partial UI state, e.g. `{"view": "detail"}` | Resulting UI state |
+| `ui.set` | partial UI state, e.g. `{"view": "detail"}` | Resulting UI state. Refused when it would change `settings.externalEditor` or `settings.photocraftPath`, the programs Edit In starts: only the user sets those, in Settings ▸ External Editing |
 | `ui.dialog.confirm` / `ui.dialog.cancel` | — | Close the open dialog (confirm runs its action; Synchronize Folder with no actions returns `{"upToDate": true}` after a Full scan or `{"mode":"fast","namesUnchanged":true,"sidecars":…}` after a Fast scan. Use `engine.execute` with `view.syncMode` and `{"mode":"fast"}` or `{"mode":"full"}` to remember the choice and restart an open scan) |
 | `ui.resize` | `{width, height}` | Resize the window |
 | `ui.dropFiles` | `{paths: [..], hover?}` | Files dragged from the file manager. `hover: true` makes every following frame report `paths` as hovered over the window (the drop card appears, `ui.widgets` lists `dropOverlay`) until another `ui.dropFiles` replaces them; `{paths: [], hover: true}` ends the hover. Without `hover` the files are dropped: the hover ends and the next frame receives them as dropped files, exactly as an OS drop arrives (photos and folders open the import review, or import at once with Settings ▸ Import ▸ Import dropped files without review). An empty path stands for a file whose path the platform doesn't tell |
@@ -386,6 +396,11 @@ progress; ending a changed interaction commits it as one undo step (unchanged dr
 A controller can group `develop.set` / `develop.adjust` updates between
 `develop.beginInteraction {label}` and `develop.endInteraction {}`. The GUI and controllers share
 one interaction: another `develop.beginInteraction` or `library.select` ends the current one.
+The `label` of `develop.beginInteraction` names the History step the interaction ends in, and edits of the active photo
+made inside the interaction, `develop.merge` included, take that label instead of their own. A `develop.set` with `ids`
+is not grouped: it adds its own undo step with its own label, inside an interaction too. Outside an interaction the `label` of
+`develop.merge` names its own step. Both refuse `Import`, because History keeps that name for the step a photo's first
+edit adds below it.
 Update controller feedback from reads without sending the same values back as new edits.
 
 Each request is a separate snapshot. `photo.inspect` keeps identity and settings together; a

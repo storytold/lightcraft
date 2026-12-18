@@ -633,7 +633,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v21_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v22_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -645,7 +645,7 @@ fn upgrades_from_v15_through_v21_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in [15, 16, 17, 18, 19, 20, 21] {
+    for version in 15..=22 {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -762,7 +762,7 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 
     let mut step = DevelopSettings::default();
     step.enhance.denoise_on = Some(true);
-    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step) } };
+    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false } };
     let m = MemStore::new();
     let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes();
     m.set(SNAPSHOT, old.clone());
@@ -997,11 +997,11 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v22: `RegionKind::IgnoredFace`; v21: `Filter.missing` in saved smart albums.
-    /// v20: `EmbeddedVignette.k` attenuation.
-    /// v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
+    /// v23: `RegionKind::IgnoredFace`; v22: `HistoryStep.start`; v21: `Filter.missing` in saved smart albums;
+    /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
+    /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 22;
+    const NEWEST_FIELDS: u32 = 23;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1152,7 +1152,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in [18, 19, 20, 21] {
+    for version in 18..=22 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));
@@ -1160,7 +1160,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
         let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
         assert!(report.upgraded_from.is_none());
-        let smart_album = (version == 21).then(|| catalog.alloc_album_id());
+        let smart_album = (version >= 21).then(|| catalog.alloc_album_id());
         let photo = catalog.photos().next().unwrap();
         let mut meta = photo.meta.clone();
         meta.regions.push(lightcraft_meta::Region {
@@ -1188,6 +1188,15 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
             album.smart = Some(Box::new(Filter { missing: Some("caption".into()), ..Default::default() }));
             journal.append(&[Op::AddAlbum { album }]).unwrap();
         }
+        if version == 22 {
+            let step = HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true };
+            let marked = Op::PushHistory { id: photo.id, step };
+            journal.append(std::slice::from_ref(&marked)).unwrap();
+            let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+            let record: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            let change: Op = serde_json::from_value(record["op"].clone()).expect("format 22 can read the marked step without a protected tag");
+            assert_eq!(change, marked);
+        }
         drop(journal);
 
         let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
@@ -1198,6 +1207,9 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
         let reopened = catalog.photo(photo.id).unwrap();
         assert!(reopened.meta.regions.iter().any(|r| r.kind == RegionKind::IgnoredFace));
+        if version == 22 {
+            assert!(reopened.history.last().is_some_and(|step| step.start), "the format-22 Import marker survives the upgrade");
+        }
         if let Some(lens) = shading {
             assert_eq!(reopened.embedded_lens.as_deref(), Some(&lens));
         }
@@ -1208,6 +1220,38 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
 }
 
 // ---- an upgrade keeps what it replaces
+
+/// Review of #4216: while a library is still in an older format, an edit that holds History's marked Import step is
+/// logged under a tag no older build knows, so a build from format 15 to 21 refuses the library instead of reading the
+/// step without its marker. This build reads it back with the marker.
+#[test]
+fn a_marked_history_step_is_logged_so_an_older_build_refuses_it() {
+    let files = MemStore::new();
+    let (base, _, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":19,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.as_bytes().to_vec());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let seq = journal.seq();
+    let id = catalog.photos().next().unwrap().id;
+    let step = HistoryStep { label: IMPORT_STEP.into(), settings: std::sync::Arc::new(DevelopSettings::default()), start: true };
+    let marked = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
+    catalog.apply(marked.clone()).unwrap();
+    journal.append(std::slice::from_ref(&marked)).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let line = log.lines().last().unwrap();
+    assert_eq!(journal::decode_record(line), Some((seq + 1, marked.clone())), "this build reads it");
+    // A build from format 15 to 21 reads the body as an Op, else as a pinned denoiser change.
+    let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+    let tag = serde_json::from_str::<serde_json::Value>(body).unwrap()["op"].clone();
+    assert!(serde_json::from_str::<Op>(body).is_err() && tag != "pinnedDenoise", "an older build can't read it: {tag}");
+
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, old_snap.into_bytes());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert!(reopened.photo(id).unwrap().history.last().is_some_and(|h| h.start), "the replayed step keeps its marker");
+}
 
 /// A store whose writes of some files fail.
 struct Refusing {

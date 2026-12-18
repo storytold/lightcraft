@@ -132,6 +132,9 @@ impl LightcraftApp {
     /// Then the mouse's Back / Forward buttons are taken out of the input, the host's and the
     /// injected ones alike ([`Self::take_side_buttons`]).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.hold_user_edits(ctx, raw);
+        self.host_clipboard = raw.events.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_)));
+        self.host_pastes = u32::try_from(raw.events.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count()).unwrap_or(u32::MAX);
         self.prepare_raw_input(ctx, raw);
         let held = ctx.input(|i| HELD_BUTTONS.map(|b| i.pointer.button_down(b)));
         self.take_side_buttons(raw, held);
@@ -144,6 +147,25 @@ impl LightcraftApp {
         // retain clipboard events on the actual input egui gets for the shortcut pass.
         crate::shortcuts::reserve_panel_tab(ctx, raw);
         crate::shortcuts::note_clipboard(ctx, raw);
+        if self.synthetic_in_flight {
+            self.synthetic_input_len = raw.events.len();
+        }
+    }
+
+    /// A batch a hidden logic tick took is still in flight: the host hands that tick's input, the
+    /// batch with it, to the next pass, ahead of what came since. What came since waits for the
+    /// pass after it when it is the user's editing of a field naming a program Edit In starts, so
+    /// that it never shares a pass with a batch that may edit there (#2551). It comes back first.
+    fn hold_user_edits(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !(self.synthetic_in_flight && self.synthetic_edits) {
+            raw.events.splice(0..0, std::mem::take(&mut self.held_input));
+            return;
+        }
+        let since = self.synthetic_input_len.min(raw.events.len());
+        if !self.held_input.is_empty() || user_edits_a_program(ctx, &raw.events[since..]) {
+            self.held_input.extend(raw.events.drain(since..));
+            ctx.request_repaint();
+        }
     }
 
     /// Take the mouse's Back / Forward button events (`Extra1` / `Extra2`) out of `raw` and keep
@@ -217,6 +239,8 @@ impl LightcraftApp {
             self.cancel_gestures_for_barrier(batch_in_flight, "a modal prompt appeared");
             self.queue_pointer_cleanup();
         }
+        // A library waiting to open owns the keyboard: no key or text reaches a background widget.
+        crate::library_open::filter_raw_input(self, raw);
         // Enforce the stall deadline before injecting another event: a request that expired during
         // a long frame gap must not get one more event on the frame that resumes.
         self.expire_gestures();
@@ -257,6 +281,19 @@ impl LightcraftApp {
                 (r, q) => r.or(q).unwrap_or(self.synthetic.len()),
             }
         };
+        // What a synthetic pass that may edit text changes in the fields naming a program Edit In
+        // starts is taken back (#2551), so the user's own typing there never shares a pass with
+        // such a batch: it waits for the next one. A batch that only moves the pointer, scrolls or
+        // zooms, with no modifier of the client's held, edits nothing and goes ahead. An assistive
+        // technology's request (set the value, replace the selection) is the user's too: clients
+        // cannot send those. One naming such a field sets it without its focus.
+        let edits = self.synthetic_mods != egui::Modifiers::NONE
+            || !self.synthetic[..n].iter().all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
+        if edits && user_edits_a_program(ctx, &raw.events) {
+            ctx.request_repaint();
+            crate::panels::edit::prepare_keys(self, ctx, raw);
+            return;
+        }
         // A press needs the pointer at its position before the button event; the move that is
         // itself the first event is delivered by the drain below, so it must not be sent twice.
         if let Some(egui::Event::PointerButton { pos: p, .. }) = self.synthetic.first() {
@@ -320,8 +357,27 @@ impl LightcraftApp {
             gesture.deadline_ms = now + GESTURE_TIMEOUT_MS;
         }
         self.synthetic_in_flight = true;
+        self.synthetic_edits = edits;
         crate::panels::edit::prepare_keys(self, ctx, raw);
     }
+}
+
+/// The user's `events` edit a field naming a program Edit In starts: the focused one, or the one an
+/// assistive technology's request names.
+fn user_edits_a_program(ctx: &egui::Context, events: &[egui::Event]) -> bool {
+    events.iter().any(crate::dialogs::settings::program_field_targeted)
+        || crate::dialogs::settings::program_field_focused(ctx)
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Cut
+                        | egui::Event::Ime(_)
+                        | egui::Event::AccessKitActionRequest(_)
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
 }
 
 #[cfg(test)]

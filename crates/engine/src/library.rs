@@ -1063,6 +1063,7 @@ impl Session {
         self.interaction = None;
         self.pending_log.clear();
         self.sidecar_policies.clear();
+        self.place_names.fill_job = None;
         self.selection = Selection::default();
         self.source = LibrarySource::All;
         self.library_folder = None;

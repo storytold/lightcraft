@@ -2,12 +2,32 @@
 
 ## Unreleased
 
+### Keep unwanted faces out of People
+- Select one or several faces in Unnamed faces and choose **Ignore selected faces**. A person's page also offers
+  selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
+  across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
+  restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
+  Existing libraries upgrade to catalog format 23, retaining History Import markers, smart albums, measured lens
+  shading, negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser
+  settings and manually arranged culling bursts. Older builds cannot open an upgraded library.
+
+### Captions from a Lightroom catalog
+- A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
+  lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the
+  catalog, which often doesn't have them (issue #4043).
+
 ### The Before view no longer shows your edits while it renders
 - Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
   longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
   the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
   rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
   original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
+
+### Only you choose the program Edit In starts
+- A control-channel or MCP client can no longer make LightCraft start a program of its choosing (issue #2551). Edit In
+  and Open Original in Other Editor accept an editor named by automation only when it is the one set in
+  Settings ▸ External Editing, or PhotoCraft. Automation can't change those two settings either: `ui.set` refuses
+  them, and nothing it types or pastes into their fields stays. Type your editor there yourself, as before.
 
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
@@ -20,6 +40,11 @@
   overwritten until the link is removed. At `catalog.lock` the library still opens, but without its lock, so a
   second program could open it too until the entry is removed; a warning names the file and says to remove it. A hard
   link is a regular file and is used as before.
+
+### Go back to where a photo's History starts
+- A photo's first edit in History now also lists an **Import** step at the bottom: the photo's settings before that
+  edit. Click it to go back to them; the later steps stay listed until the next edit, as with any History step. Photos
+  that already have History keep their list as it is (issue #4203).
 
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
@@ -85,6 +110,27 @@
   of rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to Current
   Process. See [The colour mixer](mixer-stage.md).
 
+### The mouse's Back and Forward buttons go to the previous and next photo
+- The side buttons of a mouse now run Previous Photo and Next Photo, the commands ← and → run by default: Back shows
+  the previous photo and Forward the next one, in Loupe and Develop as in the grids, slideshows and the map. Before,
+  LightCraft ignored them. They keep these commands when the arrow keys are reassigned. Like the arrow keys, they do
+  nothing while a dialog or a text field has the keyboard, and they also do nothing while a menu is open or a drag is
+  under way. Pressed over a slider or another control, they only change the photo: the control under the pointer is
+  left as it was.
+
+### The update prompt's What's new link opens the release notes
+- In the window that offers a new version, the What's new link (and Download, where the update can't install itself)
+  did nothing on the desktop app: they asked egui to open the page, which this build of the app can't do on its own.
+  They now open in your browser, as LightCraft's other links do (issue #3689).
+
+### The People view follows the folder or album you are in
+- People lists the named people and unnamed faces of the photos the view shows: the folder, album, Picks or Recently
+  Added chosen in the sidebar, narrowed by the filter bar (issue #2516). The source's name follows the Named People
+  title. Before, the cards only followed the filter bar and Unnamed faces listed the whole library, so naming the faces
+  of one shoot meant scrolling past everyone else, and Show photos for someone from another shoot gave an empty grid.
+  All Photos, Missing Photos and Recently Deleted list everyone in the library, narrowed by the filter bar, which now
+  narrows Unnamed faces too.
+
 ### Convert Negative
 - Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
@@ -138,14 +184,6 @@
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
   menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
   (issue #2652).
-
-### The mouse's Back and Forward buttons go to the previous and next photo
-- The side buttons of a mouse now run Previous Photo and Next Photo, the commands ← and → run by default: Back shows
-  the previous photo and Forward the next one, in Loupe and Develop as in the grids, slideshows and the map. Before,
-  LightCraft ignored them. They keep these commands when the arrow keys are reassigned. Like the arrow keys, they do
-  nothing while a dialog or a text field has the keyboard, and they also do nothing while a menu is open or a drag is
-  under way. Pressed over a slider or another control, they only change the photo: the control under the pointer is
-  left as it was.
 
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
@@ -203,11 +241,6 @@
   vertical and makes a radial one a circle, and ⌥ (Alt) draws a linear one out both ways or a radial one from a
   corner. Esc puts the tool down, and one Undo removes the drawn gradient. By keyboard, and with L and R, a gradient
   is still placed at once.
-
-### The update prompt's What's new link opens the release notes
-- In the window that offers a new version, the What's new link (and Download, where the update can't install itself)
-  did nothing on the desktop app: they asked egui to open the page, which this build of the app can't do on its own.
-  They now open in your browser, as LightCraft's other links do (issue #3689).
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
@@ -652,16 +685,6 @@
   button. It is now a ring with a dot, centred, as the tool looks in Lightroom Classic. The tooltip and the message
   shown when the tool is on still say to drag up or down on the photo.
 
-## 2026-11-04
-
-### Keep unwanted faces out of People
-- Select one or several faces in Unnamed faces and choose **Ignore selected faces**. A person's page also offers
-  selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
-  across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
-  restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 22, retaining smart albums, measured lens shading, negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts;
-  older builds cannot open an upgraded library.
-
 ## 2026-11-02
 
 ### The Windows title bar is readable from the moment the window opens
@@ -732,6 +755,14 @@
 - In Survey (N) and Compare (C), ↑ and ↓ now step through the photos on screen, as → and ← do. Before, they ran the
   grid's Photo Below and Photo Above, which selected a single photo, so the survey shrank to that one photo
   (issue #3640).
+
+### Report a Bug
+- Help ▸ Report a Bug… (issue #1015), next to Send Feedback…: describe what happened and LightCraft saves a report
+  file with the system info and the logs (up to the last 4 MB of each), shows it in Finder or Explorer, and opens a
+  new GitHub issue in your browser filled in with what happened, the system info and the end of this run's log, for
+  you to check, attach the file to and submit. Your home folder and photo file names are hidden unless you untick the
+  box, and the dialog previews the issue and lists the logs the file takes. LightCraft uploads nothing itself; the
+  issue's text reaches GitHub when its page opens.
 
 ### The web version no longer offers a Lightroom catalog import it can't do
 - In LightCraft in the browser, File ▸ Import Lightroom Catalog… did nothing when chosen: the browser build can't read a
@@ -1272,6 +1303,11 @@
 - A library that already holds such a loop opens as before; only what the albums on it show changes.
 ## 2026-10-23
 
+### Opening a library says so
+- Choosing a library in File ▸ Open Recent Library, or in the Open Library dialog, now closes the menu and says
+  which library is opening until it is open (issue #2718). A large library used to open with the menu still on
+  screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
+
 ### AI Denoise works out of the box
 - Turning on AI Denoise no longer asks for an ONNX model and a `denoise-model.json`: LightCraft's own built-in
   denoiser runs automatically. Installing a model of your own is optional (Settings ▸ AI Denoise ▸ Your own model);
@@ -1482,14 +1518,6 @@
 
 
 ## 2026-10-22
-
-### The People view follows the folder or album you are in
-- People lists the named people and unnamed faces of the photos the view shows: the folder, album, Picks or Recently
-  Added chosen in the sidebar, narrowed by the filter bar (issue #2516). The source's name follows the Named People
-  title. Before, the cards only followed the filter bar and Unnamed faces listed the whole library, so naming the faces
-  of one shoot meant scrolling past everyone else, and Show photos for someone from another shoot gave an empty grid.
-  All Photos, Missing Photos and Recently Deleted list everyone in the library, narrowed by the filter bar, which now
-  narrows Unnamed faces too.
 
 ### The crash log moved to the settings folder
 - The desktop app keeps `lightcraft-panics.log` in its settings folder now, next to `logs/`, instead of the system

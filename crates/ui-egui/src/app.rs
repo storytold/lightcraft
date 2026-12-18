@@ -122,6 +122,12 @@ impl LightcraftApp {
             dropped_files: vec![],
             deferred_dropped_file_count: 0,
             synthetic_in_flight: false,
+            synthetic_edits: false,
+            synthetic_input_len: 0,
+            held_input: Vec::new(),
+            host_clipboard: false,
+            client_pastes_asked: 0,
+            host_pastes: 0,
             ui_passes: 0,
             #[cfg(test)]
             library_passes: vec![],
@@ -140,6 +146,7 @@ impl LightcraftApp {
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
+            opening_library: None,
             missing: Default::default(),
             synthetic_mods: egui::Modifiers::NONE,
             synthetic_mods_release: false,
@@ -925,6 +932,7 @@ impl LightcraftApp {
             self.accesskit_language = Some(language.to_owned());
         }
         let t0 = monotonic_ms();
+        crate::library_open::run_pending(self, ctx);
         self.note_max_texture_side(ctx);
         self.note_shot_geometry(ctx);
         self.ensure_fonts(ctx);

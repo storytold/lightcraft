@@ -616,7 +616,7 @@ pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
 }
 
 /// Dispatch the global shortcut pass. It yields while a dialog, prompt, blocking library window,
-/// text field, name edit or shortcut recording owns input, then fires saved command bindings,
+/// library waiting to open, text field, name edit or shortcut recording owns input, then fires saved command bindings,
 /// aliases and fixed photo keys, respecting native menu ownership and open popups.
 pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // Left/Right the value-hover pass took from the input: taken now, so they are consumed even when this pass
@@ -649,8 +649,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // pointer, so without this a rating or navigation shortcut would still act behind it. The
     // blocking library window (error or launch list) owns all app shortcuts for every settled
     // frame, not only its shield pass; its own list keys are consumed earlier by
-    // `library_problem::logic`, and its buttons remain reachable through the control channel.
-    if app.ui.dialog.is_some() || crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
+    // `library_problem::logic`, and its buttons remain reachable through the control channel. A
+    // library waiting to open (its message covers the window) owns them too (#2718).
+    if app.ui.dialog.is_some()
+        || crate::panels::notices::blocks_input(app)
+        || crate::panels::library_problem::blocks_dialog_input(app)
+        || crate::library_open::blocks_input(app)
+    {
         return;
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
