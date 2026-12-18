@@ -505,19 +505,18 @@ fn stock_sdk_button_and_dense_adapter_share_primary_and_keyboard_activation() {
 }
 
 #[test]
-fn actual_masking_plus_and_minus_popups_open_on_long_release_and_escape_dismisses_them() {
-    for (button, operation) in [("maskPlus", "add"), ("maskMinus", "subtract")] {
+fn actual_masking_add_and_subtract_popups_open_on_long_release_and_escape_dismisses_them() {
+    for (button, operation) in [("maskAddComp", "add"), ("maskSubComp", "subtract")] {
         let mut frames = Frames::new();
         frames.size = vec2(520.0, 1600.0);
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
         app.run("mask.add", serde_json::json!({"kind": "brush"})).unwrap();
         let photo = app.session.active().unwrap();
-        let mask = app.session.active_mask.unwrap();
-        // Draw the real Masking panel, including its real +/− caller and component_menu content;
+        // Draw the real Masking panel, including its real Add / Subtract caller and component_menu content;
         // no app logic/render worker or model is needed for this deterministic brush mask.
         let mut draw = |ui: &mut Ui| crate::panels::masking::show(&mut app, ui, photo);
         frames.settle(&mut draw);
-        let at = frames.rect(&format!("button:{button}:{mask}")).center();
+        let at = frames.rect(&format!("button:{button}")).center();
         frames.frame(vec![Event::PointerMoved(at)], &mut draw);
         frames.frame(vec![pointer(at, PointerButton::Primary, true)], &mut draw);
         frames.time += 2.0;
