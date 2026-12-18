@@ -17,6 +17,26 @@ pub mod limits;
 
 pub use limits::{available, effective_total};
 
+/// FreeBSD 15.1 provides a no-replace move for directories. The safe rustix
+/// rename-with-flags wrapper is unavailable on this target.
+#[cfg(target_os = "freebsd")]
+#[allow(unsafe_code)]
+pub mod freebsd {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// Move a path only if its destination is still free, in one system call.
+    pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        // SAFETY: Both NUL-terminated paths stay alive for the call. AT_FDCWD
+        // is valid for both directory arguments. The kernel retains no pointers.
+        let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+        if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+}
+
 /// Return free allocator pages to the system. Returns the number of bytes released (always 0 on
 /// platforms where freed large blocks are already unmapped). Safe to call at any time, from any
 /// thread.

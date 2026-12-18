@@ -133,7 +133,16 @@ fn claim(staging: tempfile::NamedTempFile<File>, path: &Path) -> io::Result<File
     if !same_directory(staging.as_file(), staging.path())? || fs::read_dir(staging.path())?.next().is_some() {
         return Err(io::Error::other("the staging folder changed during gallery export"));
     }
-    let handle = staging.persist_noclobber(path).map_err(|e| {
+    // On FreeBSD tempfile falls back to a hard link, which cannot publish a
+    // directory. Keep the staging handle across the kernel's no-replace move.
+    #[cfg(target_os = "freebsd")]
+    let moved = match lightcraft_sysmem::freebsd::rename_noreplace(staging.path(), path) {
+        Ok(()) => Ok(staging.into_file()),
+        Err(error) => Err(tempfile::PersistError { error, file: staging }),
+    };
+    #[cfg(not(target_os = "freebsd"))]
+    let moved = staging.persist_noclobber(path);
+    let handle = moved.map_err(|e| {
         // Never recursively clean up a directory a different writer could have populated.
         if same_directory(e.file.as_file(), e.file.path()).unwrap_or(false) {
             let _ = fs::remove_dir(e.file.path());
@@ -221,6 +230,17 @@ fn same_directory(_: &File, _: &Path) -> io::Result<bool> {
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_reservation_cannot_replace_an_empty_gallery() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fs::canonicalize(root.path()).unwrap().join("Proofs");
+        let first = Folder::create(&path).unwrap();
+        assert!(Folder::create(&path).is_err());
+        first.write("index.html", b"first").unwrap();
+        assert_eq!(fs::read(path.join("index.html")).unwrap(), b"first");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 
     #[cfg(unix)]
     #[test]

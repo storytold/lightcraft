@@ -6210,6 +6210,9 @@ dependencies = [
 [[package]]
 name = "lightcraft-sysmem"
 version = "0.23.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "lightcraft-testkit"
