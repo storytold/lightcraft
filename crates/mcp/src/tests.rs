@@ -598,6 +598,41 @@ fn modern_requests_receive_result_and_cache_fields() {
     assert!(rpc(&mut s, 2, "tools/list", json!({}))["result"].get("resultType").is_none());
 }
 
+#[test]
+fn missing_metadata_queries_refuse_an_unfiltered_page_after_reconnecting() {
+    struct Window {
+        app: Headless,
+        older: bool,
+    }
+    impl Backend for Window {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            if self.older && method == "engine.execute" && params["command"] == "catalog.query" {
+                // A window that ignores the unknown filter can still send a plausible page.
+                return Ok(json!({"total": 1, "photos": [{"id": 42}]}));
+            }
+            self.app.call(method, params)
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "connected window".into()
+        }
+    }
+    let mut window = Window { app: Headless::demo(), older: false };
+    let args = json!({"filter":{"missing":"caption"}, "limit":1});
+    let current = call_tool(&mut window, "query_photos", &args);
+    assert!(!current.is_error, "{current:?}");
+    window.older = true;
+    let nested = json!({"filter":{"ruleSet":{"rules":[{"group":{"rules":[{"field":"missing","op":"is","value":"gps"}]}}]}}});
+    for (name, query) in [("query_photos", &args), ("cmd_catalog_query", &nested)] {
+        let r = call_tool(&mut window, name, query);
+        assert!(r.is_error && r.structured.is_none(), "{r:?}");
+    }
+    let ordinary = call_tool(&mut window, "query_photos", &json!({"filter":{"rating":3}}));
+    assert!(!ordinary.is_error, "{ordinary:?}");
+}
+
 /// A running app's control channel, as far as the MCP server can tell: it records each call.
 struct Recorder(Vec<(String, Value)>);
 
