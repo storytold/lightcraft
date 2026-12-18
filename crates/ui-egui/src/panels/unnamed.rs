@@ -147,7 +147,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     // the name the named faces suggest, when every selected face has the same one
     let suggested: Option<String> = {
-        let list = app.caches.unnamed.as_ref().map(|c| c.4.clone());
+        let list = app.caches.unnamed.as_ref().map(|(_, _, _, _, list)| list.clone());
         list.and_then(|l| {
             let names: std::collections::BTreeSet<Option<&str>> =
                 l.faces.iter().filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index))).map(|f| f.suggestion.as_deref()).collect();
@@ -218,7 +218,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             .unnamed
             .as_ref()
             .into_iter()
-            .flat_map(|c| c.3.faces.iter())
+            .flat_map(|(_, _, _, _, list)| list.faces.iter())
             .filter(|face| app.ui.unnamed_selected.contains(&(face.photo, face.index)))
             .map(|face| json!({"photo": face.photo, "index": face.index, "rect": face.rect}))
             .collect();
