@@ -6580,6 +6580,33 @@ fn copy_as_dng_restores_the_original_conversion_with_its_embedded_edits() {
 }
 
 #[test]
+fn an_unusable_copy_destination_does_not_prevent_restoring_an_intact_dng() {
+    use crate::import::{ImportMode, ImportOptions};
+    let dir = super::TestDir::new("restore-without-write");
+    let source = dir.join("source.orf");
+    std::fs::write(&source, crate::files::tests::sensor_orf()).unwrap();
+    let paths = [source.to_string_lossy().into_owned()];
+    let mut s = Session::new().with_fs();
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(dir.join("copies").to_string_lossy().into()),
+        convert_dng: true,
+        ..Default::default()
+    };
+    let report = crate::import::import_with(&mut s, &paths, &opts).unwrap();
+    let id = report.imported[0];
+    let path = file_source_path(s.catalog.photo(PhotoId(id)).unwrap());
+    s.execute("photo.delete", &json!({"ids":[id]})).unwrap();
+    let blocked = dir.join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let retry = ImportOptions { destination: Some(blocked.to_string_lossy().into()), ..opts };
+    let report = crate::import::import_with(&mut s, &paths, &retry).unwrap();
+    assert_eq!(report.restored, [id], "{report:?}");
+    assert!(report.failed.is_empty() && report.imported.is_empty());
+    assert_eq!(file_source_path(s.catalog.photo(PhotoId(id)).unwrap()), path);
+}
+
+#[test]
 fn failed_dng_regeneration_keeps_the_deleted_photo_without_importing_the_raw() {
     use crate::import::{ImportMode, ImportOptions, Organize};
     let dir = super::TestDir::new("failed-dng-restore");

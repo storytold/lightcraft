@@ -1088,6 +1088,11 @@ impl Journal {
         self.behind.is_some_and(|version| version < MISSING_FORMAT_VERSION) && filter.tests_missing_metadata()
     }
 
+    /// DNG origins need format 23 before a conversion can be journaled.
+    pub fn needs_snapshot_for_dng_origin(&self) -> bool {
+        self.behind.is_some_and(|version| version < DNG_ORIGIN_FORMAT_VERSION)
+    }
+
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21 and DNG origins before v23. Always false in the current
@@ -1096,7 +1101,7 @@ impl Journal {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
         let shading = behind < ATTENUATION_FORMAT_VERSION;
-        let origin = behind < DNG_ORIGIN_FORMAT_VERSION;
+        let origin = self.needs_snapshot_for_dng_origin();
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {

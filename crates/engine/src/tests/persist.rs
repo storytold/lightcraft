@@ -194,6 +194,29 @@ fn a_missing_preset_cannot_be_read_without_its_condition_by_an_older_build() {
 }
 
 #[test]
+fn deferred_dng_upgrade_does_not_block_a_rating() {
+    use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
+
+    let dir = super::TestDir::new("deferred-dng");
+    let file = dir.join("source.orf");
+    std::fs::write(&file, crate::files::tests::sensor_orf()).unwrap();
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::File { path: file.to_string_lossy().into() }, "source.orf", "ORF", 8, 8, "");
+    photo.kind = MediaKind::Raw;
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":22,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false).with_fs();
+    assert!(s.execute("photo.convertToDng", &json!({"ids":[id]})).is_err());
+    assert!(!file.with_extension("dng").exists() && s.unsaved().is_none());
+    s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+}
+
+#[test]
 fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
 
