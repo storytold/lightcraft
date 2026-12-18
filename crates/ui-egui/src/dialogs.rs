@@ -1602,16 +1602,16 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
         dialog_check(ui, name, label, &mut keep);
         *removed = !keep;
     };
-    if let Some(filter) = saved.filter(|f| f.jpeg_only) {
+    if saved.is_some_and(|f| f.jpeg_only) {
         condition("field:smartJpeg", "JPEG photos only", &mut cleared.jpeg);
-        if let Some(kind) = filter.kind {
-            let label = match kind {
-                lightcraft_catalog::MediaKind::Image => "Photos only",
-                lightcraft_catalog::MediaKind::Raw => "Raw files only",
-                lightcraft_catalog::MediaKind::Video => "Videos only",
-            };
-            condition("field:smartKind", label, &mut cleared.kind);
-        }
+    }
+    if let Some(kind) = saved.and_then(|f| f.kind) {
+        let label = match kind {
+            lightcraft_catalog::MediaKind::Image => "Photos only",
+            lightcraft_catalog::MediaKind::Raw => "Raw files only",
+            lightcraft_catalog::MediaKind::Video => "Videos only",
+        };
+        condition("field:smartKind", label, &mut cleared.kind);
     }
     if let Some(field) = saved.and_then(|f| f.missing.as_deref()) {
         let label = lightcraft_catalog::rules::choice_label("missing", field).unwrap_or(field);

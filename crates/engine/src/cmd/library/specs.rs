@@ -1101,7 +1101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Smart Album…",
             [],
             None,
-            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
+            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, jpegOnly, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Smart Album").trim().to_string();
@@ -1150,7 +1150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Smart Album",
             [],
             None,
-            "{id, rules?: partial Filter merged onto the current rules (null clears an optional field), replace?: bool (keeps saved album, libraryFolder, missing, jpegOnly and any kind combined with JPEG unless specified), fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither. Clear the JPEG restriction with jpegOnly: false and the media kind with kind: null.",
+            "{id, rules?: partial Filter merged onto the current rules (null clears an optional field), replace?: bool (keeps saved album, libraryFolder, missing, jpegOnly and kind unless specified), fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither. Clear the JPEG restriction with jpegOnly: false and the media kind with kind: null.",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.setRules")?;

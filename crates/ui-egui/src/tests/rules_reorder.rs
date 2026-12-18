@@ -164,6 +164,28 @@ fn editing_a_jpeg_view_of_a_raw_album_does_not_widen_the_empty_intersection() {
 }
 
 #[test]
+fn clearing_only_jpeg_keeps_raw_on_the_next_edit() {
+    let mut s = jpeg_and_raw();
+    let album = s.execute("album.createSmart", &json!({"name":"Both","rules":{"kind":"raw","jpegOnly":true}})).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    for (field, before, after) in [(Some("field:smartJpeg"), 0, 1), (None, 1, 1), (Some("field:smartKind"), 1, 2)] {
+        h.app.run("dialog.smartAlbum", json!({"id":album["id"]})).unwrap();
+        set_rules(&mut h, vec![rule(5)]);
+        assert_eq!(preview_count(&h), before);
+        if let Some(field) = field {
+            let toggle = widget(&h, field).center();
+            pointer(&mut h, toggle, Some(true));
+            h.step();
+            release(&mut h, toggle);
+        }
+        assert_eq!(preview_count(&h), after);
+        let dlg = h.app.ui.dialog.take().unwrap();
+        assert_eq!(crate::dialogs::confirm_dialog(&mut h.app, &dlg).unwrap()["count"], after);
+    }
+}
+
+#[test]
 fn smart_album_preview_and_confirmation_keep_the_saved_jpeg_filter_until_removed() {
     use lightcraft_catalog::AlbumId;
     let mut s = jpeg_and_raw();
