@@ -392,6 +392,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "map.copyCoordinates",
             "map.pasteCoordinates",
             "metadata.reverseGeocode",
+            "metadata.fillLocations",
             "metadata.downloadPlaceNames",
             "---",
             "faces.detect",
