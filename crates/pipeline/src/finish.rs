@@ -60,6 +60,8 @@ pub struct Vig {
     pub power: f32,
     pub highlights: f32,
     pub style: VignetteStyle,
+    /// Paint renders as its own flat paint (process V20 and later); before that it renders like Color.
+    pub paint_flat: bool,
 }
 
 /// A vignette's falloff over the summed per-axis terms, with the band edges raised to the power once.
@@ -120,11 +122,12 @@ fn vignette(s: &DevelopSettings) -> Option<Vig> {
             power: if r >= 0.0 { 2.0 } else { 2.0 + (-r) * 6.0 },
             highlights: (v.highlights / 100.0) as f32,
             style: v.style,
+            paint_flat: s.process.process() >= Process::V20,
         }
     })
 }
 
-/// Paint Overlay's own level: where a painted corner settles, as a fraction of white. Not 0 or 1,
+/// Paint Overlay's own level (process V20 and later; before it, Paint renders like Color): where a painted corner settles, as a fraction of white. Not 0 or 1,
 /// because the paint has a density of its own and never quite reaches the base, which is the
 /// black-point lift (and the bright-side cap) that makes this style flatten a corner instead of
 /// scaling it.
@@ -165,6 +168,7 @@ impl GrainModel {
             | Process::V17
             | Process::V18
             | Process::V19
+            | Process::V20
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -178,7 +182,8 @@ impl GrainModel {
             | Process::V16
             | Process::V17
             | Process::V18
-            | Process::V19 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V19
+            | Process::V20 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -540,7 +545,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        Process::V18 | Process::V19 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        Process::V18 | Process::V19 | Process::V20 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -752,7 +757,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 if t > 0.0 {
                     let lum = luminance_2020(d).clamp(0.0, 1.0);
                     if v.amount < 0.0 {
-                        if v.style == VignetteStyle::PaintOverlay {
+                        if v.paint_flat && v.style == VignetteStyle::PaintOverlay {
                             // paint the corner: it settles on the paint's own level instead of scaling towards zero
                             let k = (-v.amount) * t;
                             d = d.map(|c| c * (1.0 - k) + PAINT_LEVEL * k);
@@ -763,7 +768,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                             }
                             d = d.map(|c| c * f);
                         }
-                    } else if v.style == VignetteStyle::PaintOverlay {
+                    } else if v.paint_flat && v.style == VignetteStyle::PaintOverlay {
                         let k = v.amount * t;
                         let flat = 1.0 - PAINT_LEVEL;
                         // never pulls a pixel down, so anything brighter than the paint (HDR highlights included)
@@ -1172,7 +1177,7 @@ mod tests {
         let vigs = [(2.0, 1.0, 0.25, 0.6), (2.0, 0.5, 0.3, 0.8), (5.0, 1.0, 0.3, 0.5), (5.0, 0.0, 0.4, 0.7)];
         for aspect in [1.5f32, 0.6] {
             for (power, aspect_mix, start, width) in vigs {
-                let v = Vig { amount: -0.5, start, width, aspect_mix, power, highlights: 0.0, style: VignetteStyle::default() };
+                let v = Vig { amount: -0.5, start, width, aspect_mix, power, highlights: 0.0, style: VignetteStyle::default(), paint_flat: false };
                 let f = VigFalloff::new(&v, aspect);
                 for y in 0..vh as usize {
                     for x in 0..vw as usize {

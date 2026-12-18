@@ -1122,6 +1122,43 @@ fn vignette_paint_style_differs_from_color() {
     assert_eq!(bright60, bright0, "positive Paint moved a channel above the paint level");
 }
 
+/// Paint is a process change: a photo saved on V19 or earlier keeps rendering it like Color, in both
+/// vignette directions; V20 renders it as its own flat paint.
+#[test]
+fn vignette_paint_style_follows_the_process() {
+    use lightcraft_develop::{Process, VignetteStyle};
+    let src = Rgb32f::from_fn(16, 16, |x, _| {
+        let g = 0.5 + 0.4 * (x as f32 / 15.0);
+        [g, g * 0.5, g * 0.25]
+    });
+    let data = |process: Process, style: VignetteStyle, amount: f64| {
+        let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+        s.vignette.amount = amount;
+        s.vignette.style = style;
+        s.vignette.midpoint = 0.0;
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(16, 16)).image.data
+    };
+    for amount in [-60.0, 60.0] {
+        for process in Process::ALL.into_iter().filter(|p| *p < Process::V20) {
+            assert_eq!(
+                data(process, VignetteStyle::PaintOverlay, amount),
+                data(process, VignetteStyle::ColorPriority, amount),
+                "{process:?} amount {amount}: Paint renders like Color before V20"
+            );
+        }
+        assert_ne!(
+            data(Process::V20, VignetteStyle::PaintOverlay, amount),
+            data(Process::V20, VignetteStyle::ColorPriority, amount),
+            "V20 amount {amount}: Paint differs from Color"
+        );
+        assert_ne!(
+            data(Process::V20, VignetteStyle::PaintOverlay, amount),
+            data(Process::V19, VignetteStyle::PaintOverlay, amount),
+            "amount {amount}: V20's Paint differs from V19's"
+        );
+    }
+}
+
 /// A crop a hair wide (or of no size, as a command or a sidecar can set) shown to fit made the
 /// tone, clarity and dehaze stages blur with sigmas of millions of pixels (infinite for no size):
 /// the box width's square overflowed (a panic in debug builds, a radius of billions of pixels and

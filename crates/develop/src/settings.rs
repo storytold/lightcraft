@@ -135,12 +135,16 @@ pub enum Process {
     V18,
     /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
     V19,
+    /// V19, with the vignette's Paint style flattening the corner onto a paint level of its own
+    /// (`lightcraft_pipeline::finish::PAINT_LEVEL`) instead of rendering as Color (issue #905); V1 to V19
+    /// render Paint like Color.
+    V20,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10).
-    pub const ALL: [Process; 16] = [
+    pub const ALL: [Process; 17] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -157,8 +161,9 @@ impl Process {
         Process::V17,
         Process::V18,
         Process::V19,
+        Process::V20,
     ];
-    pub const LATEST: Process = Process::V19;
+    pub const LATEST: Process = Process::V20;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -178,6 +183,7 @@ impl Process {
             Process::V17 => ProcessVersion(17),
             Process::V18 => ProcessVersion(18),
             Process::V19 => ProcessVersion(19),
+            Process::V20 => ProcessVersion(20),
         }
     }
 }

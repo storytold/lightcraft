@@ -532,6 +532,11 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.vignette.amount = -40.0;
             s.vignette.style = VignetteStyle::PaintOverlay;
         }),
+        ("vignette (paint, process V19)", |s| {
+            s.process = Process::V19.version();
+            s.vignette.amount = -40.0;
+            s.vignette.style = VignetteStyle::PaintOverlay;
+        }),
         ("grain", |s| {
             s.grain.amount = 50.0;
             s.grain.size = 40.0;
