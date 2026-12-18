@@ -286,6 +286,55 @@ fn scan(s: &mut Session, path: &str) -> Value {
 
 #[cfg(unix)]
 #[test]
+fn distinct_unix_sync_roots_keep_independent_lists_and_missing_photos() {
+    let dir = Scratch::new("independent-exclusions");
+    let literal = dir.path(r"Library/a\b");
+    let nested = dir.path("Library/a/b");
+    let first = dir.path(r"Library/a\b/one.png");
+    let second = dir.path("Library/a/b/two.png");
+    write_png(&first, 1);
+    write_png(&second, 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[literal, nested]})).unwrap();
+    let set = |s: &mut Session, path: &str, names: &[&str]| s.execute("folder.setSyncExclusions", &json!({"path":path,"names":names})).unwrap();
+    set(&mut s, &literal, &["Proofs"]);
+    set(&mut s, &nested, &["Exports"]);
+    std::fs::remove_file(&second).unwrap();
+    write_png(&dir.path(r"Library/a\b/Proofs/p.png"), 3);
+    write_png(&dir.path("Library/a/b/Exports/e.png"), 4);
+    let a = scan(&mut s, &literal);
+    assert_eq!(a["excludedSubfolders"], json!(["Proofs"]));
+    assert!(paths(&a, "new").is_empty());
+    assert!(paths(&a, "missing").is_empty(), "the missing original belongs to the nested root");
+    set(&mut s, &literal, &[]);
+    let b = s.execute("folder.scanChanges", &json!({"path":nested, "mode":"fast"})).unwrap();
+    assert_eq!(b["excludedSubfolders"], json!(["Exports"]));
+    assert!(paths(&b, "new").is_empty());
+    assert_eq!(paths(&b, "missing"), [second]);
+    assert_eq!(paths(&scan(&mut s, &literal), "new").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_preview_cannot_be_confirmed_for_a_different_unix_root() {
+    let dir = Scratch::new("review-root");
+    let literal = dir.path(r"Library/a\b");
+    let nested = dir.path("Library/a/b");
+    write_png(&dir.path(r"Library/a\b/one.png"), 1);
+    write_png(&dir.path("Library/a/b/two.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[literal, nested]})).unwrap();
+    write_png(&dir.path(r"Library/a\b/new.png"), 3);
+    let id = scan(&mut s, &literal)["scanId"].clone();
+    let before = holdings(&s);
+    assert!(s.execute("folder.synchronize", &json!({"path":nested, "scanId":id})).is_err());
+    assert_eq!(holdings(&s), before);
+    let done = s.execute("folder.synchronize", &json!({"path":format!("{literal}/./"), "scanId":id})).unwrap();
+    assert_eq!(done["imported"], 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn sync_exclusions_treat_a_backslash_inside_a_directory_as_literal() {
     let dir = Scratch::new("literal-backslash");
     let root = dir.path("Library");
@@ -302,6 +351,8 @@ fn sync_exclusions_treat_a_backslash_inside_a_directory_as_literal() {
         let changes = s.execute("folder.scanChanges", &json!({"path":root, "mode":mode})).unwrap();
         assert_eq!(paths(&changes, "missing").as_slice(), std::slice::from_ref(&literal));
     }
+    let alias = scan(&mut s, &format!("{root}/x/.."));
+    assert_eq!(paths(&alias, "missing"), [literal], "the same exclusions apply with a lexical parent component");
 }
 
 #[cfg(unix)]

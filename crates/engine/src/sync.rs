@@ -41,7 +41,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lightcraft_catalog::{Catalog, Filter, Op, Photo, PhotoId, Sort, Source};
+use lightcraft_catalog::query::sync_root_key;
+use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
 use serde::{Deserialize, Serialize};
 
 use crate::import::{ImportCandidate, ImportMode, ImportOptions, ScanInput, ScanProgress};
@@ -213,15 +214,13 @@ impl SyncInput {
     /// whole disk or share, or a folder that holds disks (`/Volumes`, `/mnt`…), only with `disk`
     /// (as for Remove Disk from Library: its missing photos can be a whole disk's).
     pub fn new(s: &mut Session, path: &str, disk: bool) -> Result<SyncInput> {
-        let path = path.trim();
-        if path.is_empty() {
+        if path.trim().is_empty() {
             return Err(invalid("missing `path`"));
         }
         if lightcraft_catalog::folders::is_startup_disk(path) {
             return Err(invalid("choose a folder, not the whole startup disk"));
         }
-        let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
-        let ids = s.catalog.query(&f, &Sort::default());
+        let ids = s.catalog.sync_photo_ids(path);
         if ids.is_empty() {
             return Err(invalid(format!("{path}: no photo in the library was imported from it")));
         }
@@ -266,6 +265,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     let skipped: std::collections::HashSet<_> = excluded_subfolders.iter().map(|name| exclusion_key(name)).collect();
     let skip = |name: &str| !skipped.is_empty() && skipped.contains(exclusion_key(name).as_ref());
     if !skipped.is_empty() {
+        let root = sync_root_key(&folder);
         ids.retain(|id| {
             let Some(file) = labels.photo(*id).and_then(|p| p.library_file()) else { return true };
             // Use the walker's native directory names when possible. A backslash in a
@@ -276,9 +276,11 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
             {
                 return !parent.iter().any(|part| part.to_str().is_some_and(skip));
             }
-            let Some(mut parts) = lightcraft_catalog::query::folder_rest(file, &folder) else { return true };
-            parts.pop(); // a file named like a skipped folder is still a file
-            !parts.iter().any(|name| skip(name))
+            // The same folder can be spelled with ".." or different case on Windows.
+            // Use the same keys that selected these photos. Skip the file itself.
+            let key = sync_root_key(file);
+            let Some(rest) = key.strip_prefix(root.trim_end_matches('/')) else { return true };
+            !rest.rsplit('/').skip(1).any(skip)
         });
     }
     // (how each photo's sidecar is named: a pass over the library, made here and not while the
@@ -707,12 +709,12 @@ impl Session {
         if self.unsaved().is_none() {
             return false;
         }
-        let key = lightcraft_catalog::query::folder_key(path);
+        let key = sync_root_key(path);
         // A rename or move carries the folder records in the same batch as the relinks.
         let mut batches = vec![self.pending_log.iter()];
         while let Some(batch) = batches.last_mut() {
             match batch.next() {
-                Some(Op::SetFolderRecord { folder, .. }) if lightcraft_catalog::query::folder_key(folder) == key => return true,
+                Some(Op::SetFolderRecord { folder, .. }) if sync_root_key(folder) == key => return true,
                 Some(Op::Batch { ops }) => batches.push(ops.iter()),
                 Some(_) => {}
                 None => {
@@ -730,13 +732,10 @@ impl Session {
     /// removal, a manual Detect Faces, an undo or a redo) does, also when it came while the scan ran.
     pub fn take_folder_changes(&mut self, path: &str) -> Option<FolderChanges> {
         let c = self.folder_changes.take()?;
-        if lightcraft_catalog::query::folder_key(&c.path) != lightcraft_catalog::query::folder_key(path)
-            || c.excluded_subfolders != self.catalog.sync_exclusions(path)
-        {
+        if sync_root_key(&c.path) != sync_root_key(path) || c.excluded_subfolders != self.catalog.sync_exclusions(path) {
             return None;
         }
-        let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
-        let mut now: Vec<PhotoId> = self.catalog.query(&f, &Sort::default());
+        let mut now = self.catalog.sync_photo_ids(path);
         let mut then: Vec<PhotoId> = c.seen.iter().map(|p| p.id).collect();
         now.sort();
         then.sort();

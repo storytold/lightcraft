@@ -284,7 +284,7 @@ pub enum Op {
         info: Option<keywords::KeywordInfo>,
     },
     /// What the library keeps about one of its folders (see [`folders::FolderRecord`]), under
-    /// its identity ([`query::folder_key`]); `None` or an empty record = keep nothing.
+    /// its identity ([`query::sync_root_key`]); `None` or an empty record = keep nothing.
     SetFolderRecord {
         folder: String,
         record: Option<FolderRecord>,
@@ -1363,6 +1363,9 @@ impl Catalog {
                 Op::SetBrowsed { folder, at: old }
             }
             Op::SetFolderRecord { folder, record } => {
+                // Older journals stored a label change (including an empty record
+                // to clear it) with the original spelling from the portable tree.
+                let folder = if record.as_ref().is_some_and(|r| r.sync_exclusions.is_empty()) { query::folder_key(&folder) } else { folder };
                 let key = folders::record_key(&folder).ok_or_else(|| CatalogError::Invalid(format!("not a folder: {folder}")))?;
                 let old = match record.filter(|r| !r.is_empty()) {
                     Some(r) => self.folder_records.insert(key.clone(), r),

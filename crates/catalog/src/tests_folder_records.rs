@@ -246,6 +246,35 @@ fn labels_survive_closing_and_reopening_the_library() {
     assert_eq!(reopened.folder_color_label("/pics/home"), Some(ColorLabel::Green));
 }
 
+#[cfg(unix)]
+#[test]
+fn replaying_pre_exclusion_labels_keeps_portable_separators() {
+    let mut c = library();
+    // Older journals stored the raw spelling for both setting and clearing.
+    for label in [Some(ColorLabel::Blue), None] {
+        let record = Some(FolderRecord { label, ..Default::default() });
+        c.apply(Op::SetFolderRecord { folder: r"/pics\trip".into(), record }).unwrap();
+        assert_eq!(c.folder_color_label("/pics/trip"), label);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_parent_preserves_literal_subfolder_names_in_sync_settings() {
+    let mut c = library();
+    c.apply(c.sync_exclusions_op(r"/pics/a\b", vec!["Proofs".into()])).unwrap();
+    c.apply(c.sync_exclusions_op("/pics/a/b", vec!["Exports".into()])).unwrap();
+    label(&mut c, r"/pics/a\b", Some(ColorLabel::Blue));
+    let undo = c.apply(Op::Batch { ops: c.folder_records_follow("/pics", "/moved") }).unwrap();
+    let mut reopened = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+    assert_eq!(reopened.folder_color_label("/moved/a/b"), Some(ColorLabel::Blue), "labels still use the portable folder tree");
+    assert_eq!(reopened.sync_exclusions(r"/moved/./a\b/"), ["Proofs"]);
+    assert_eq!(reopened.sync_exclusions("/moved/a/b"), ["Exports"]);
+    reopened.apply(undo).unwrap();
+    assert_eq!(reopened.sync_exclusions(r"/pics/a\b"), ["Proofs"]);
+    assert_eq!(reopened.sync_exclusions("/pics/a/b"), ["Exports"]);
+}
+
 #[test]
 fn a_library_saved_before_folder_records_opens_without_any() {
     let c = library();

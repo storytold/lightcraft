@@ -84,11 +84,8 @@ fn set_exclusions(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let previous = s.catalog.sync_exclusions(&root);
     if previous != keep {
-        if !keep.is_empty() {
-            let f = lightcraft_catalog::Filter { library_folder: Some(root.clone()), ..Default::default() };
-            if s.catalog.query(&f, &Default::default()).is_empty() {
-                return Err(bad(C, format!("{root}: no photo in the library was imported from it")));
-            }
+        if !keep.is_empty() && s.catalog.sync_photo_ids(&root).is_empty() {
+            return Err(bad(C, format!("{root}: no photo in the library was imported from it")));
         }
         let op = s.catalog.sync_exclusions_op(&root, keep);
         s.prepare_upgrade(|journal| journal.needs_snapshot_for(std::slice::from_ref(&op)))?;
@@ -119,7 +116,7 @@ fn sync(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "the preview was replaced: pass the reviewed scanId from folder.scanChanges or scan again"));
         }
         if requested.is_some_and(|mode| mode != c.mode)
-            || lightcraft_catalog::query::folder_key(&c.path) != lightcraft_catalog::query::folder_key(&path)
+            || lightcraft_catalog::query::sync_root_key(&c.path) != lightcraft_catalog::query::sync_root_key(&path)
         {
             return Err(bad(C, "the folder or scan mode differs from the preview: scan again"));
         }

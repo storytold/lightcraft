@@ -540,7 +540,9 @@ Use **Synchronize Folder** → **Skip subfolders named** and enter one directory
 **Save and Rescan** saves the list on that folder and starts a fresh preview.
 A scan of that folder skips matching subfolders at any depth, including new ones.
 A photo already in a skipped subfolder stays in the catalog even if its file is missing.
-Scanning another root uses that root’s own list. Imports and browsing are unchanged.
+Scanning another root uses that root’s own list. On Unix, a literal backslash in
+an absolute sync path belongs to the folder name. For example, `/photos/a\b` and
+`/photos/a/b` have separate lists and previews. Imports and browsing are unchanged.
 
 `folder.setSyncExclusions` accepts `{"path":"/photos","names":["EXPORTS","Proofs"]}`.
 Use `[]` to clear the list. A name matches a complete directory name with the library’s

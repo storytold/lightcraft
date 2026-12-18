@@ -24,8 +24,9 @@
 //! two rows. Each row is still consistent: choosing it shows exactly the photos it counts.
 //!
 //! A folder is otherwise only where photos are, but the library can also keep a
-//! [`FolderRecord`] about it (its colour label), stored under the folder's identity
-//! ([`crate::query::folder_key`]). A record follows its folder when the folder is renamed or moved
+//! [`FolderRecord`] about it. Labels belong to the portable folder tree. Synchronization
+//! settings belong to the root scanned on disk ([`crate::query::sync_root_key`]).
+//! A record follows its folder when the folder is renamed or moved
 //! here ([`Catalog::folder_records_follow`]); one about a folder that no longer holds a photo is
 //! kept (undo can bring the photos back) and shows again when the folder does.
 //!
@@ -36,7 +37,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::query::{folder_key, folder_rest, folder_within, key_within, split_path};
+use crate::query::{folder_key, folder_within, key_within, photo_in_root, split_path, sync_root_key};
 use crate::{Catalog, ColorLabel, Op, Source};
 
 /// Folder levels kept per photo. No real path comes near it; a deeper one is counted at its
@@ -89,10 +90,10 @@ impl FolderRecord {
     }
 }
 
-/// The identity a folder's record is kept under: its [`folder_key`]; `None` for a path that
+/// The identity a folder's record is kept under: its [`sync_root_key`]; `None` for a path that
 /// names no folder (empty, relative, `.`).
 pub(crate) fn record_key(path: &str) -> Option<String> {
-    let key = folder_key(path);
+    let key = sync_root_key(path);
     (split_path(path, true).absolute && !key.is_empty()).then_some(key)
 }
 
@@ -186,14 +187,41 @@ pub fn folder_label(path: &str) -> String {
 }
 
 impl Catalog {
-    /// What the library keeps about folder `path`, however it is spelled.
+    /// What the library keeps about folder `path`.
     pub fn folder_record(&self, path: &str) -> Option<&FolderRecord> {
         record_key(path).and_then(|k| self.folder_records.get(&k))
     }
 
     /// The colour label of folder `path`, however it is spelled.
     pub fn folder_color_label(&self, path: &str) -> Option<ColorLabel> {
-        self.folder_record(path).and_then(|r| r.label)
+        // Labels belong to the folder tree, which also accepts Windows separators on Unix.
+        self.folder_record(&folder_key(path)).and_then(|r| r.label)
+    }
+
+    /// Library originals under exactly the root the disk walker opens, in
+    /// default query order. Keep a portable path alias out of the missing list.
+    pub fn sync_photo_ids(&self, path: &str) -> Vec<crate::PhotoId> {
+        let root = sync_root_key(path);
+        let unix = cfg!(unix) && path.starts_with('/');
+        let literal = path.contains('\\');
+        let mut photos: Vec<_> = self
+            .photos()
+            .filter(|photo| {
+                let Some(file) = photo.library_file() else { return false };
+                if unix && (literal || file.contains('\\')) {
+                    if !file.starts_with('/') {
+                        return false;
+                    }
+                    let file = sync_root_key(file);
+                    file != root && key_within(&file, &root)
+                } else {
+                    photo_in_root(photo, &root)
+                }
+            })
+            .collect();
+        let sort = crate::Sort::default();
+        photos.sort_by(|a, b| sort.order(a, b));
+        photos.into_iter().map(|p| p.id).collect()
     }
 
     /// Names to skip when synchronizing this root. Child roots have independent settings.
@@ -205,15 +233,17 @@ impl Catalog {
     pub fn sync_exclusions_op(&self, path: &str, names: Vec<String>) -> Op {
         let mut record = self.folder_record(path).cloned().unwrap_or_default();
         record.sync_exclusions = names;
-        Op::SetFolderRecord { folder: path.to_string(), record: Some(record) }
+        // An empty Some is the portable label-clear operation from older journals.
+        Op::SetFolderRecord { folder: path.to_string(), record: (!record.is_empty()).then_some(record) }
     }
 
     /// The op that gives folder `path` colour label `label` (`None`: takes it off), keeping the
     /// rest of its record. Applying it checks the path.
     pub fn folder_label_op(&self, path: &str, label: Option<ColorLabel>) -> Op {
-        let mut record = self.folder_record(path).cloned().unwrap_or_default();
+        let path = folder_key(path);
+        let mut record = self.folder_record(&path).cloned().unwrap_or_default();
         record.label = label;
-        Op::SetFolderRecord { folder: path.to_string(), record: Some(record) }
+        Op::SetFolderRecord { folder: path, record: Some(record) }
     }
 
     /// The ops that carry the records of folder `from` and the folders inside it over to `to`
@@ -248,10 +278,11 @@ impl Catalog {
             .iter()
             .filter(|(k, _)| carried(k))
             .filter_map(|(k, r)| {
-                let rest = folder_rest(k, &root)?;
-                let base = dest.trim_end_matches('/');
-                let path = if rest.is_empty() { dest.clone() } else { format!("{base}/{}", rest.join("/")) };
-                Some((folder_key(&path), r.clone()))
+                // Both are already keys. Splitting them again would turn a
+                // literal Unix backslash into another directory level.
+                let rest = k.strip_prefix(root.trim_end_matches('/'))?.trim_start_matches('/');
+                let path = if rest.is_empty() { dest.clone() } else { format!("{}/{rest}", dest.trim_end_matches('/')) };
+                Some((path, r.clone()))
             })
             .collect();
         // what was known at the old place goes, and so does what is left at the new one (also

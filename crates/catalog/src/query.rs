@@ -909,6 +909,10 @@ pub(crate) fn split_path(path: &str, lower_drive: bool) -> SplitPath {
         (String::new(), s.clone())
     };
     let absolute = rest.starts_with('/') || !prefix.is_empty();
+    SplitPath { prefix, parts: path_parts(&rest, absolute), absolute }
+}
+
+fn path_parts(rest: &str, absolute: bool) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     for c in rest.split('/') {
         match c {
@@ -920,7 +924,7 @@ pub(crate) fn split_path(path: &str, lower_drive: bool) -> SplitPath {
             c => parts.push(c.to_string()),
         }
     }
-    SplitPath { prefix, parts, absolute }
+    parts
 }
 
 /// A folder path's identity, for telling whether two spellings name the same folder: `/` and
@@ -934,6 +938,15 @@ pub fn folder_key(path: &str) -> String {
     let SplitPath { prefix, parts, absolute } = split_path(path, true);
     let key = if absolute { format!("{prefix}/{}", parts.join("/")) } else { parts.join("/") };
     if cfg!(windows) { key.to_lowercase() } else { key }
+}
+
+/// Sync opens an actual directory. A backslash in an absolute Unix path
+/// belongs to the name, even if a portable folder view also accepts it as a separator.
+pub fn sync_root_key(path: &str) -> String {
+    if cfg!(unix) && path.starts_with('/') && path.contains('\\') {
+        return format!("/{}", path_parts(path, true).join("/"));
+    }
+    folder_key(path)
 }
 
 /// Whether `path` is folder `root` or lies somewhere inside it, however either is spelled

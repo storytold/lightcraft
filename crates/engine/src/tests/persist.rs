@@ -113,6 +113,8 @@ fn retry_finds_an_unsaved_folder_record_inside_a_batch() {
     let current = s.execute("folder.syncExclusions", &json!({"path":root})).unwrap();
     assert_eq!(current["pending"], true);
     assert_eq!(s.execute("folder.syncExclusions", &json!({"path":"/unrelated"})).unwrap()["pending"], false);
+    #[cfg(unix)]
+    assert_eq!(s.execute("folder.syncExclusions", &json!({"path":r"/photos\new"})).unwrap()["pending"], false);
     let change = json!({"path":root, "names":["EXPORTS"]});
     assert!(matches!(s.execute("folder.setSyncExclusions", &change), Err(EngineError::NotSaved(_))));
     store.set_failing(false);
