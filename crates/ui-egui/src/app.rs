@@ -2,12 +2,13 @@ use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
 use super::{
-    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp, MAX_PENDING_GESTURES,
-    MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver, SCREEN_PROFILE,
-    SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session, ShotGeometry,
-    TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import, lightroom_import, menus,
-    merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
+    MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
+    SCREEN_PROFILE, SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session,
+    ShotGeometry, TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import,
+    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
+use craft::host::target::{Caps, ShellInfo};
 
 mod completion;
 mod control;
@@ -17,14 +18,24 @@ mod prefs;
 mod screenshot;
 mod shell;
 
+pub(crate) use frame::FullscreenCursor;
 #[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
 
-/// Installs the framework runtime on `ctx` (once; a second call is a no-op), with egui's wheel modifiers.
+/// Installs the framework runtime for a context without a native menu service, such as a headless view.
 pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
-    let mut spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), std::sync::Arc::new(craft::window::system::NoWindows));
+    install_runtime_for_host(ctx, ShellInfo::default(), false)
+}
+
+/// Installs the runtime once per context, with egui's wheel modifiers and the menu service the host provides.
+fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_menu: bool) -> Result<(), String> {
+    if !native_menu {
+        // macOS can provide a native menu, but this host needs the SDK to draw its in-window titles.
+        shell.caps.remove(Caps::NATIVE_MENU_BAR);
+    }
+    let mut spec = craft::ui::InstallSpec::new(shell, std::sync::Arc::new(craft::window::system::NoWindows));
     ctx.options(|options| {
         spec.wheel.zoom = options.input_options.zoom_modifier;
         spec.wheel.sideways = options.input_options.horizontal_scroll_modifier;
@@ -48,8 +59,18 @@ impl LightcraftApp {
     }
 
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
+    /// Set `native_menu` to the host's choice before the first installation on this context.
     pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
-        install_runtime(ctx)?;
+        let shell = ShellInfo::default();
+        // Match the desktop launcher's XWayland preference. On native Wayland the runtime
+        // must know to avoid misaligned bitmap cursors under display scaling.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let shell = if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
+            shell
+        } else {
+            shell.backend(craft::host::target::Backend::from_env())
+        };
+        install_runtime_for_host(ctx, shell, self.native_menu)?;
         // (before LightCraft's own fonts reach the context in its first pass)
         theme::tell_framework_fonts(ctx);
         completion::install(ctx);
@@ -101,6 +122,12 @@ impl LightcraftApp {
             dropped_files: vec![],
             deferred_dropped_file_count: 0,
             synthetic_in_flight: false,
+            synthetic_edits: false,
+            synthetic_input_len: 0,
+            held_input: Vec::new(),
+            host_clipboard: false,
+            client_pastes_asked: 0,
+            host_pastes: 0,
             ui_passes: 0,
             #[cfg(test)]
             library_passes: vec![],
@@ -110,13 +137,16 @@ impl LightcraftApp {
             missing_count_test_delay: None,
             shadow: None,
             drawing_offscreen: false,
+            fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
+            side_button_presses: vec![],
             pointer_cleanup: false,
             drop_hover: vec![],
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
+            opening_library: None,
             missing: Default::default(),
             synthetic_mods: egui::Modifiers::NONE,
             synthetic_mods_release: false,
@@ -133,6 +163,7 @@ impl LightcraftApp {
             after_pane: None,
             grid_scroll: None,
             film_scroll: None,
+            film_hover: None,
             map_drawn: Default::default(),
             map_points: Default::default(),
             mini_map: None,
@@ -170,6 +201,7 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
+            lightroom_waiting: Vec::new(),
             lightroom_queue: None,
             lightroom_results: Vec::new(),
             review_pending: None,
@@ -272,8 +304,19 @@ impl LightcraftApp {
         self.gesture = None;
         self.brush_live = None;
         if went_live {
-            let _ = self.session.execute("develop.endInteraction", &serde_json::json!({}));
+            self.end_drag();
         }
+    }
+
+    /// Finish the drag in progress (a panel or tool that is left ends it first). It goes through the command, so an
+    /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
+    /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
+    pub(crate) fn end_drag(&mut self) {
+        // (with none open the command would do nothing but add an entry to the command journal)
+        if self.session.interaction.is_none() {
+            return;
+        }
+        let _ = self.run_command("develop.endInteraction", serde_json::json!({}));
     }
 
     /// Run a UI or engine command by id. The single entry point for every frontend path.
@@ -294,12 +337,40 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
+        if self.ui.tool == "guidedUpright"
+            && (id == "geometry.upright" || id.starts_with("geometry.upright."))
+            && r.as_ref().is_ok_and(|v| v["mode"] != "guided")
+        {
+            self.ui.tool.clear();
+        }
+        // a gradient picked to draw a component goes into the mask selected when it was picked: selecting another
+        // mask (or another photo) puts it down, so the drag can't add it to a mask nobody chose it for
+        if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {
+            self.ui.tool.clear();
+        }
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        self.end_stale_mask_preview();
+        // after each command, not at the next frame: the next command of the same frame (a script) must not find
+        // a way back left over from a loupe since left
+        self.forget_person_from_outside_loupe();
         r
+    }
+
+    /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
+    /// view forgets it (People does so itself), so a later Escape doesn't jump to People.
+    fn forget_person_from_outside_loupe(&mut self) {
+        if !matches!(
+            self.ui.view,
+            state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
+        ) {
+            self.ui.person_from = None;
+        }
     }
 
     /// How many times the selection has been seen to change, counting a change to other photos and
@@ -311,6 +382,46 @@ impl LightcraftApp {
             self.selection_seen = (key, self.selection_seen.1.wrapping_add(1));
         }
         self.selection_seen.1
+    }
+
+    /// The toast for a command that measured several frames: how many could not be measured (a conversion of a
+    /// selection, a paste or a sync), or how many a roll measurement used.
+    fn toast_measurements(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        // several frames, some of which could not be measured (a conversion of a selection, a paste or a sync)
+        if matches!(id, "develop.negative" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
+            && let Some(list) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).filter(|l| !l.is_empty())
+        {
+            // one frame: the reason, as a conversion of one photo says it
+            let why = if let [one] = list.as_slice() { one.get("reason").and_then(Value::as_str) } else { None };
+            let message = match why {
+                Some(why) => i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why),
+                None => i18n::tr_format!(
+                    "{count} frame{} could not be measured, so the film preset's levels are used.",
+                    i18n::plural_s(list.len()),
+                    count = list.len()
+                ),
+            };
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
+        if id == "develop.negativeRoll"
+            && let Some(v) = r.as_ref().ok()
+        {
+            let measured = v.get("measured").and_then(Value::as_array).map_or(0, Vec::len);
+            let skipped = v.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+            let message = if skipped == 0 {
+                i18n::tr_format!("Measured {count} frame{} as a roll.", i18n::plural_s(measured), count = measured)
+            } else {
+                i18n::tr_format!(
+                    "Measured {count} frame{} as a roll. {skipped} could not be measured.",
+                    i18n::plural_s(measured),
+                    count = measured,
+                    skipped = skipped
+                )
+            };
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
     }
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
@@ -333,6 +444,13 @@ impl LightcraftApp {
             params
         };
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        self.after_command(id, &params, &r);
+        r
+    }
+
+    /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
+    /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
+    pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -379,10 +497,27 @@ impl LightcraftApp {
                 _ => None,
             };
             if let Some(message) = completed {
-                let now = self.tick_now();
-                self.ui.toast = Some((message, now + TOAST_SECONDS, None));
+                let until = self.tick_now() + TOAST_SECONDS;
+                self.ui.toast = Some((message, until, None));
             }
         }
+        // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
+        let kept = r.as_ref().ok().and_then(|v| v.get("autoWbKept")).and_then(Value::as_array).map_or(0, Vec::len);
+        if kept > 0 {
+            let message =
+                i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.kept_wb_toast = Some((message, until));
+        }
+        // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
+        if matches!(id, "develop.negative" | "develop.negativePick")
+            && let Some(why) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_str)
+        {
+            let message = i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why);
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
+        self.toast_measurements(id, r);
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");
@@ -397,7 +532,7 @@ impl LightcraftApp {
             let now = self.tick_now();
             self.ui.toast = Some((text, now + TOAST_SECONDS, label));
         }
-        match &r {
+        match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
@@ -407,6 +542,11 @@ impl LightcraftApp {
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
+            Ok(v) if id == "photo.readMetadataFromFile" => {
+                if let Some(message) = metadata_read_failures(v) {
+                    self.ui.toast = Some((message, self.tick_now() + ERROR_TOAST_SECONDS, None));
+                }
+            }
             Ok(v) if id == "faces.renamePerson" => {
                 let to = v["to"].as_str().unwrap_or("").to_string();
                 let from = params.get("from").and_then(Value::as_str).unwrap_or("");
@@ -416,7 +556,6 @@ impl LightcraftApp {
             }
             Ok(_) => {}
         }
-        r
     }
 
     /// The remembered ratio belongs to the tool until the user starts editing the crop.
@@ -613,8 +752,8 @@ impl LightcraftApp {
 
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
-        let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + secs, None));
+        let until = self.tick_now() + secs;
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -657,6 +796,10 @@ impl LightcraftApp {
         self.session.prep_tick(mode, at, backward);
         if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        // the build's photos are planned a slice a frame: the next frame goes on with them
+        if self.session.prep_planning() {
+            ctx.request_repaint();
         }
         // a build that couldn't start tries again at its time, also when nothing else draws a frame
         if let Some(wait) = self.session.prep_retry_in() {
@@ -742,10 +885,10 @@ impl LightcraftApp {
         }
     }
 
-    /// A toast for an error the user has to read and act on (stays 6 s).
+    /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
-        let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + 6.0, None));
+        let until = self.tick_now() + ERROR_TOAST_SECONDS;
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is
@@ -789,6 +932,7 @@ impl LightcraftApp {
             self.accesskit_language = Some(language.to_owned());
         }
         let t0 = monotonic_ms();
+        crate::library_open::run_pending(self, ctx);
         self.note_max_texture_side(ctx);
         self.note_shot_geometry(ctx);
         self.ensure_fonts(ctx);
@@ -797,6 +941,8 @@ impl LightcraftApp {
         // then draws with the new visuals. `ui` keeps its own call for a settings change made by
         // a command during the same pass; it is a no-op when the theme already matches.
         self.sync_theme(ctx);
+        // (also here, for a view changed without a command)
+        self.forget_person_from_outside_loupe();
         self.logic_background(ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }
@@ -817,9 +963,35 @@ impl LightcraftApp {
                 }
             }
         });
+        self.open_requested_links(ctx);
         self.perf.frame_ms = monotonic_ms() - t0;
         self.perf.update_ms = self.perf.logic_ms + self.perf.frame_ms;
         self.perf.max_update_ms = self.perf.max_update_ms.max(self.perf.update_ms);
+    }
+
+    /// Links opened through egui this pass (`Context::open_url`: the update prompt's What's New and
+    /// Download) go to the host's `open_url`, as LightCraft's own links do: the desktop build
+    /// leaves out egui's own link opener (eframe without default features), so egui drops them
+    /// (issue #3689). A host without `open_url` keeps them for its own integration.
+    fn open_requested_links(&mut self, ctx: &egui::Context) {
+        if self.services.open_url.is_none() {
+            return;
+        }
+        let mut urls = Vec::new();
+        ctx.output_mut(|o| {
+            o.commands.retain(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => {
+                    urls.push(open.url.clone());
+                    false
+                }
+                _ => true,
+            });
+        });
+        for url in urls {
+            if let Err(e) = crate::links::open(self, &url) {
+                self.toast_error(ctx, crate::i18n::tr_format!("Couldn't open {url}: {e}", url = url, e = e));
+            }
+        }
     }
 
     /// Ends drags that must not go on, before any panel or dialog sees the frame: Esc gives up a
@@ -905,6 +1077,14 @@ pub(crate) fn detect_summary(v: &Value) -> String {
     }
 }
 
+/// How many photos `photo.readMetadataFromFile` couldn't read, and the first one's reason; `None` when it read them all.
+fn metadata_read_failures(v: &Value) -> Option<String> {
+    let failed = v["failed"].as_array()?;
+    let reason = failed.first()?["error"].as_str().unwrap_or_default();
+    let n = failed.len();
+    Some(i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", i18n::plural_s(n), n = n, reason = reason))
+}
+
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is
 /// shown as an error toast. A cancel is told by `cancelled`, not by the error's words.
 pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::DownloadStatus) -> Option<(String, bool)> {
@@ -934,4 +1114,29 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
             | "edit.undo"
             | "edit.redo"
     )
+}
+
+#[cfg(test)]
+mod runtime_menu_tests {
+    use super::{Caps, ShellInfo, install_runtime_for_host};
+    use craft::host::target::{MenuPlacement, Os, Runtime};
+    use craft::ui::runtime::windows::WindowHost;
+
+    #[test]
+    fn installed_mac_shell_menu_follows_the_host_service() {
+        let mut mac = ShellInfo::default();
+        mac.os = Os::Mac;
+        mac.runtime = Runtime::Native;
+        mac.caps = Caps::native(Os::Mac);
+
+        for (native_menu, placement) in [(false, MenuPlacement::InWindow), (true, MenuPlacement::ScreenTop)] {
+            let ctx = egui::Context::default();
+            install_runtime_for_host(&ctx, mac.clone(), native_menu).unwrap();
+            let installed = WindowHost::of(&ctx).shell();
+            assert_eq!(installed.menu(), placement);
+            assert_eq!(installed.os, Os::Mac);
+            assert_eq!(installed.window.chrome, mac.window.chrome);
+            assert_eq!(installed.caps, if native_menu { mac.caps } else { mac.caps.difference(Caps::NATIVE_MENU_BAR) });
+        }
+    }
 }
