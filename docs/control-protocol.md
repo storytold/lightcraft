@@ -340,8 +340,11 @@ entry to `crop.applySuggestion`, the `applyCommand` in the response. An older ba
 will reject the command. Do not retry with `crop.set`, which older versions treat as
 a manual crop. The optional `initialAspect` pair locks the shape of an untouched crop.
 
-The command refuses a changed photo, edit or set of face boxes. Request new suggestions
-in that case. Finish any active edit first. With Auto Sync on, select only one photo
+The command refuses a changed session, photo, edit or set of face boxes. Request new
+suggestions after reopening the library or reconnecting to a new backend. If imported
+settings specify automatic perspective correction without a stored transform, run
+`geometry.upright` with that mode before requesting suggestions. Finish any active
+edit first. With Auto Sync on, select only one photo
 before applying a suggestion. The crop has been checked only for that photo.
 
 The top-level `faces` count refers to face regions already recorded on

@@ -116,7 +116,7 @@ pub(super) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
 fn suggestion_lock(s: &Session, id: PhotoId, p: &Value, guard: &Value) -> Result<Option<(u32, u32)>> {
     const CMD: &str = "crop.applySuggestion";
     if !s.catalog.photo(id).is_some_and(|photo| *guard == json!(crate::crop_suggest::target(s, photo))) {
-        return Err(bad(CMD, "the photo, edit or face regions changed. Request new crop suggestions"));
+        return Err(bad(CMD, "the session, photo, edit or face regions changed. Request new crop suggestions"));
     }
     if s.auto_sync_applies(id, "Crop") {
         return Err(bad(CMD, "turn off Auto Sync or select one photo before applying a crop suggestion"));

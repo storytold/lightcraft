@@ -55,7 +55,7 @@ pub struct Target {
 /// without replacing the photo in the catalog.
 pub fn target(s: &Session, photo: &Photo) -> Target {
     let mut key = lightcraft_preview::Hasher128::new();
-    key.u64(s.library_generation()).str(&s.view_keys(photo, true).0.to_string());
+    key.u64(s.crop_session).u64(s.library_generation()).str(&s.view_keys(photo, true).0.to_string());
     key.u64(photo.width.into()).u64(photo.height.into());
     for face in photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face) {
         let r = face.rect;
@@ -120,6 +120,11 @@ impl Job {
         let photo = s.catalog.photo(id).cloned().ok_or("Photo unavailable")?;
         if photo.is_video() {
             return Err("Crop suggestions need a still photo".into());
+        }
+        // Never check face bounds against identity while the renderer
+        // solves a different perspective for each source level.
+        if lightcraft_pipeline::upright::needs_resolution(&photo.develop) {
+            return Err("Apply Perspective Correction (geometry.upright) to store the transform before requesting crop suggestions".into());
         }
         let (mut w, mut h) = (photo.width.max(1) as f64, photo.height.max(1) as f64);
         if photo.develop.orientation.swaps_axes() {
@@ -369,6 +374,51 @@ mod tests {
             assert!((px.aspect() - 1.0).abs() < 1e-8);
             assert!(rect.area() >= 0.55 - 1e-8 && rect.intersect(&Rect::UNIT) == rect);
         }
+    }
+
+    #[test]
+    fn a_restarted_backend_cannot_reuse_a_choice_with_the_same_library_counter() {
+        let mut first = Session::with_demo();
+        let mut second = Session::with_demo();
+        // A fresh process can open the same photo and edit at the same counter.
+        second.library_generation = first.library_generation();
+        let request = json!({"aspect":[1,1],"maxTrim":0.65});
+        let choice = first.execute("crop.suggest", &request).unwrap()["suggestions"][0].clone();
+        let id = second.active().unwrap();
+        let before = second.develop_of(id).unwrap();
+        assert!(second.execute("crop.applySuggestion", &choice).is_err());
+        assert_eq!(second.develop_of(id).unwrap(), before);
+        let current = second.execute("crop.suggest", &request).unwrap()["suggestions"][0].clone();
+        assert_eq!(current["rect"], choice["rect"]);
+        second.execute("crop.applySuggestion", &current).unwrap();
+        assert_ne!(second.develop_of(id).unwrap().crop, before.crop);
+    }
+
+    #[test]
+    fn automatic_perspective_needs_a_stored_transform_before_suggesting_a_crop() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let mut settings = (*s.develop_of(id).unwrap()).clone();
+        settings.geometry.upright = lightcraft_develop::Upright::Auto;
+        settings.geometry.upright_transform = None;
+        settings.geometry.constrain_crop = true;
+        let install = |s: &mut Session, d| {
+            s.catalog
+                .apply(lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(d), label: "Imported settings".into(), edited: None })
+                .unwrap();
+        };
+        install(&mut s, settings.clone());
+        let request = json!({"aspect":[1,1],"maxTrim":0.65});
+        let refusal = s.execute("crop.suggest", &request).unwrap_err();
+        assert!(refusal.to_string().contains("geometry.upright"));
+        assert_eq!(*s.develop_of(id).unwrap(), settings);
+        let mut disabled = settings.clone();
+        disabled.set_section_enabled("geometry", false);
+        install(&mut s, disabled);
+        assert!(s.execute("crop.suggest", &request).is_ok());
+        install(&mut s, settings);
+        s.execute("geometry.upright", &json!({"mode":"auto"})).unwrap();
+        assert!(s.execute("crop.suggest", &request).is_ok());
     }
 
     #[test]
