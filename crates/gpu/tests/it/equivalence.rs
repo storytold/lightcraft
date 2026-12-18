@@ -461,8 +461,7 @@ fn clarity_on_an_inverted_empty_mask_matches_a_full_cover() {
     }
     let src = scene(0, 160, 96);
     let req = RenderRequest::fit(160, 96);
-    let mut adjust = lightcraft_develop::LocalAdjustments::default();
-    adjust.clarity = 100.0;
+    let adjust = lightcraft_develop::LocalAdjustments { clarity: 100.0, ..Default::default() };
     let everywhere = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 10.0, ry: 10.0, angle: 0.0, feather: 0.0, invert: false };
     let settings = |m: Mask| DevelopSettings { masks: vec![Mask { id: 1, adjust, ..m }], ..Default::default() };
     let inverted = settings(Mask { invert: true, ..Default::default() });
