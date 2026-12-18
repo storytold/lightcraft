@@ -15,6 +15,7 @@
 
 use craft::ui::buttons::{Button, Link};
 use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::primitives::HAlign;
 use egui::{Key, Modifiers, Pos2, RichText};
 
 use crate::panels::faces::Setup;
@@ -206,10 +207,16 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
                 let listed = rules::offered(state.query(), spec.candidates, spec.people);
                 for (i, offer) in listed.iter().enumerate() {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 24.0), egui::Sense::hover());
+                    let chosen = state.picked == Some(i);
+                    if chosen {
+                        // the name the arrows are on (the button's own selected look is too faint to find it by)
+                        ui.painter().rect_filled(rect, 4.0, t.hover);
+                    }
                     let b = Button::new(rules::label(offer))
                         .id_salt((spec.id, "pick", &offer.name))
                         .variant(craft::theme::Variant::GHOST)
-                        .selected(state.picked == Some(i))
+                        .align(HAlign::Start)
+                        .selected(chosen)
                         .show_at(ui, rect);
                     if real {
                         register_response(format!("{}:pick:{}", spec.id, offer.name), b.response.rect, &b.response);
