@@ -973,7 +973,7 @@ mod auto_wb_follows {
         d.wb.tint = 9.0;
         let auto = d.wb;
         let settings = std::sync::Arc::new(d);
-        let step = lightcraft_catalog::HistoryStep { label: "Auto step".into(), settings: settings.clone() };
+        let step = lightcraft_catalog::HistoryStep { label: "Auto step".into(), settings: settings.clone(), start: false };
         let ops = vec![
             lightcraft_catalog::Op::SetDevelop { id, settings, label: "Auto step".into(), edited: None },
             lightcraft_catalog::Op::PushHistory { id, step },
