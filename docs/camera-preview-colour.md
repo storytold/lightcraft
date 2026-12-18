@@ -307,7 +307,7 @@ is recorded here yet. Whether they should come before the file-local fit for the
 
 ## Smart previews and the look version
 
-**Before downgrading**, check that you can reconnect your originals. LightCraft includes the raw interpretation in Smart Preview names, even for files such as DNGs that have no embedded preview. Older builds that look up previews by file content alone cannot find these files. If you downgrade, reconnect the originals and run Build Smart Previews for all your raw photos in the older build before going offline.
+**Before downgrading**, check that you can reconnect your originals. LightCraft includes the raw interpretation in Smart Preview names, even for files such as DNGs that have no embedded preview. Older builds that look up previews by file content alone cannot find these files. First [restore the pre-upgrade catalog](catalog-persistence.md#going-back-to-an-older-version) if the older build cannot read the upgraded library. Reconnect originals and run Build Smart Previews for all RAW photos, including DNGs, in the older build before going offline.
 
 A smart preview keeps the result of the fit twice: the colour matrix is baked into its pixels and the tone and chroma curves are stored in its header. When the fit changes, a preview built earlier keeps the old look until it is rebuilt, and the render cache version does not reach it (renders are keyed on the library's files, proxies are files of their own).
 

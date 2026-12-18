@@ -87,6 +87,14 @@ impl PreviewPath {
         self.raw
     }
 
+    /// A shared legacy name may hold pixels only Undo can use. Damaged files
+    /// without usable facts are still candidates for repair or explicit discard.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn belongs_to_other_interpretation(&self, path: &Path) -> bool {
+        self.previous.as_ref().is_some_and(|old| old.file_name() == path.file_name())
+            && self.raw.is_some_and(|raw| compatible_facts(path, Some(!raw)) == Some(true))
+    }
+
     /// Retention and repair need to find any remaining file, even when its pixels cannot be used.
     pub(crate) fn resolve(&self) -> PathBuf {
         self.candidates().into_iter().find(|path| path.exists()).unwrap_or_else(|| self.current.clone())
@@ -193,14 +201,14 @@ const FACTS_MAX: usize = 512 * 1024 * 1024;
 /// rather than allocating from an untrusted file length. Encoding obeys the same limit.
 const FILE_MAX: usize = 1024 * 1024 * 1024;
 
-/// Check framing and declared facts without decoding pixels or allocating camera tables or matte planes.
+/// Check framing and declared facts without decoding JPEG pixels or copying matte planes.
 fn compatible_header(path: &Path, expected: Option<bool>) -> bool {
     is_valid(path) && compatible_facts(path, expected) == Some(true)
 }
 
 fn compatible_facts(path: &Path, expected: Option<bool>) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = crate::read_file::open_regular(path).ok()?;
     let file_len = f.metadata().ok()?.len();
     if file_len > FILE_MAX as u64 {
         return None;
@@ -230,13 +238,9 @@ fn compatible_facts(path: &Path, expected: Option<bool>) -> Option<bool> {
     if n > FACTS_MAX as u64 || n > tail - 4 {
         return None;
     }
-    #[derive(serde::Deserialize)]
-    struct Interpretation {
-        raw: bool,
-        #[serde(default, deserialize_with = "read_mattes")]
-        mattes: Vec<StoredMatte>,
-    }
-    let facts: Interpretation = serde_json::from_reader(std::io::BufReader::new(f.take(n))).ok()?;
+    // Use the same required fields and types as the loader. Stream only the JSON,
+    // leaving the JPEG and matte planes on disk.
+    let facts: SmartFacts = serde_json::from_reader(std::io::BufReader::new(f.take(n))).ok()?;
     Some(expected.is_none_or(|raw| raw == facts.raw) && matte_bytes(&facts.mattes)? == tail - 4 - n)
 }
 
@@ -713,7 +717,7 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
 /// fails it (and is then rebuilt by Build Smart Previews, not counted as there).
 pub fn is_valid(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(mut f) = crate::read_file::open_regular(path) else { return false };
     let mut head = Vec::with_capacity(1024);
     if (&mut f).take(HEADER_MAX).read_to_end(&mut head).is_err() {
         return false;
@@ -762,7 +766,7 @@ fn complete_header(path: &Path) -> Option<serde_json::Value> {
     if !is_valid(path) {
         return None;
     }
-    let Ok(f) = std::fs::File::open(path) else { return None };
+    let Ok(f) = crate::read_file::open_regular(path) else { return None };
     let mut head = Vec::with_capacity(1024);
     if f.take(HEADER_MAX).read_to_end(&mut head).is_err() {
         return None;
@@ -786,7 +790,7 @@ pub fn is_stale_for(path: &Path, look: bool) -> bool {
     if !is_valid(path) {
         return false;
     }
-    let Ok(f) = std::fs::File::open(path) else { return false };
+    let Ok(f) = crate::read_file::open_regular(path) else { return false };
     let mut head = Vec::with_capacity(1024);
     if f.take(HEADER_MAX).read_to_end(&mut head).is_err() {
         return false;
@@ -854,7 +858,7 @@ const SOURCE_MARKER: &str = "source-version";
 /// stops at the first word that is not a number.
 fn marker(dir: &Path, name: &str) -> Vec<u64> {
     use std::io::Read;
-    let Ok(f) = std::fs::File::open(dir.join(name)) else { return Vec::new() };
+    let Ok(f) = crate::read_file::open_regular(dir.join(name)) else { return Vec::new() };
     let mut text = String::new();
     if f.take(64).read_to_string(&mut text).is_err() {
         return Vec::new();
@@ -934,7 +938,7 @@ pub fn mark_source_checked(dir: &Path) -> Result<(), String> {
 /// Load a size-bounded proxy. Bound the actual read too, since a file can grow after metadata.
 pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = crate::read_file::open_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     if len > FILE_MAX as u64 {
         return Err("smart preview exceeds the file-size budget".into());

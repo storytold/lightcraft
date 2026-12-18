@@ -1218,7 +1218,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.as_ref());
             #[cfg(not(target_arch = "wasm32"))]
-            let discard = retention.filter(|_| !invalidated.is_empty()).map(|r| r.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let discard = retention.filter(|_| !invalidated.is_empty()).map(|r| cmd::previews::DiscardRetention::for_edit(r)).transpose()?;
             let applied = apply(&mut self.catalog, op);
             // A partially applied batch changed the catalog, so refresh its retention and caches too.
             if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {

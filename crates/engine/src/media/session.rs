@@ -4,6 +4,19 @@ use super::settings_hash::with_process;
 use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed, thumb_bucket};
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 
+/// Every render uses the same interpretation, including original-cache fallback
+/// and relative white balance. Keep the existing decoder-specific ORF identity.
+fn render_interpretation(p: &Photo) -> u64 {
+    let decoder = super::quick::decoder_key(p);
+    if decoder != 0 {
+        return decoder;
+    }
+    match crate::smart::raw_interpretation(p) {
+        Some(sensor) => Hasher128::new().str("raw-render").u64(u64::from(sensor)).finish().0 as u64 | 1,
+        None => 0,
+    }
+}
+
 impl crate::Session {
     /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
@@ -62,8 +75,11 @@ impl crate::Session {
         #[cfg(not(target_arch = "wasm32"))]
         let job = {
             let mut job = job;
-            if let SourceRef::Smart { path, decoded } = &mut job.source
+            if matches!(job.source, SourceRef::Smart { .. })
                 && !self.media.smart_availability.is_background()
+                && !job.cache_reads().any(|(cache, key)| cache.get_at(job.cache_generation, key).is_some())
+                && job.cached_view().is_none()
+                && let SourceRef::Smart { path, decoded } = &mut job.source
             {
                 *decoded = path.load().ok().map(Box::new);
             }
@@ -132,7 +148,7 @@ impl crate::Session {
         let content_key = content_key(&p);
         let content = Hasher128::new().str(&content_key).finish().0 as u64;
         let source_key = super::quick::source_identity(&p);
-        let decoder = super::quick::decoder_key(&p);
+        let decoder = render_interpretation(&p);
         // Temporary "before" settings must not replace the photo's cached develop hash.
         let settings_hash =
             if before { settings.hash64() ^ crate::files::hot_pixel_key(&settings) } else { self.media.settings_hashes.get(id, &settings) };
@@ -233,7 +249,7 @@ impl crate::Session {
         let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
         // (the photo's database lens profile stays part of it: a profile looked up again renders afresh)
         let lens = self.catalog.photo(id).map_or(0, |p| super::quick::lens_key(p));
-        let decoder = super::quick::decoder_key(&p);
+        let decoder = render_interpretation(&p);
         job.key = settings.hash64()
             ^ denoise_salt
             ^ self.denoise.texture_epoch(denoise_salt)
@@ -280,7 +296,7 @@ impl crate::Session {
         if lens != 0 {
             k.u64(lens);
         }
-        let decoder = super::quick::decoder_key(p);
+        let decoder = render_interpretation(p);
         if decoder != 0 {
             k.str("decoder").u64(decoder);
         }
@@ -467,7 +483,7 @@ impl crate::Session {
         if lens != 0 {
             k.u64(lens);
         }
-        let decoder = super::quick::decoder_key(p);
+        let decoder = render_interpretation(p);
         if decoder != 0 {
             k.str("decoder").u64(decoder);
         }
@@ -594,7 +610,10 @@ impl crate::Session {
     /// render, else the embedded preview of an unedited raw, else a cached or fresh thumbnail.
     pub fn quick_view_job(&mut self, id: PhotoId, max_edge: usize, apply_crop: bool) -> Option<QuickJob> {
         let p = self.catalog.photo(id)?.clone();
-        let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
+        if p.is_video() {
+            return None;
+        }
+        let small = if apply_crop { Some(Box::new(self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?)) } else { None };
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
         let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
         let (salted, original) = self.view_keys(&p, apply_crop);
@@ -608,7 +627,7 @@ impl crate::Session {
             .u64(id.0)
             .u64(profile_salt)
             .finish();
-        let key = h.0 as u64 ^ super::quick::decoder_key(&p).rotate_left(43) ^ self.smart_wb_key(&p).rotate_left(47);
+        let key = h.0 as u64 ^ render_interpretation(&p).rotate_left(43) ^ self.smart_wb_key(&p).rotate_left(47);
         let embedded = self.embedded_of(&p).map(|(path, l)| (path, l, max_edge.clamp(1, SourceLevel::Preview.max_edge())));
         let embedded_cache = embedded.as_ref().map(|(_, _, edge)| {
             let cache = self.media.rendered.clone();
@@ -624,7 +643,7 @@ impl crate::Session {
             embedded_cache,
             embedded_on_disk: false,
             minimum_embedded_edge: None,
-            small: apply_crop.then(|| Box::new(small)),
+            small,
             cache_only: None,
             tone_reference: None,
         })

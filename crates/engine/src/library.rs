@@ -1021,6 +1021,15 @@ impl Session {
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
+        // Cancel before changing any session state. If an unlink is already
+        // in progress, leave the current library intact and allow a retry.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(discard) = &self.preview_build
+            && let Some(retention) = &discard.discard_retention
+        {
+            let _guard = crate::cmd::previews::DiscardRetention::for_edit(retention)?;
+            discard.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let sidecar_notice = self.finish_sidecar_retries()?;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
@@ -1035,14 +1044,6 @@ impl Session {
         // never edited this session would look unchanged and show the old library's numbers.
         static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(discard) = &self.preview_build
-            && let Some(retention) = &discard.discard_retention
-        {
-            // Serialize cancellation with the worker's check and unlink before switching catalogs.
-            let _guard = retention.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            discard.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         self.catalog = catalog;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
         let dropped = self.activity.library_changed();

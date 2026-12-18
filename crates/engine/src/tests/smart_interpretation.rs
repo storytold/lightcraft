@@ -396,6 +396,7 @@ fn damaged_candidates_fall_back_in_every_layout() {
 #[test]
 fn malformed_declared_facts_cannot_pass_status_build_or_loading() {
     let cases = [
+        (Value::Null, vec![]),
         (json!([]), vec![0]),
         (json!([{"kind": 255, "w": 1, "h": 1, "len": 1}]), vec![0]),
         (json!([{"kind": 0, "w": 0, "h": 1, "len": 0}]), vec![]),
@@ -411,7 +412,11 @@ fn malformed_declared_facts_cannot_pass_status_build_or_loading() {
         let (_, end, mut head) = header(&bytes);
         let tail = bytes.len() - head["tail"].as_u64().unwrap() as usize;
         let mut facts: Value = serde_json::from_slice(&bytes[tail + 4..]).unwrap();
-        facts["mattes"] = mattes;
+        if mattes.is_null() {
+            facts["as_shot_temp"] = Value::Null;
+        } else {
+            facts["mattes"] = mattes;
+        }
         let facts = serde_json::to_vec(&facts).unwrap();
         head["tail"] = json!(4 + facts.len() + planes.len());
         let mut broken = format!("LCSP1\n{head}\n").into_bytes();
@@ -430,6 +435,33 @@ fn malformed_declared_facts_cannot_pass_status_build_or_loading() {
         assert_eq!(x.build()["built"], 0);
         assert_eq!(std::fs::read(&path).unwrap(), broken);
     }
+}
+
+#[test]
+fn discard_leaves_a_legacy_sensor_for_offline_undo() {
+    let mut x = Lib::new("discard-undo", true);
+    let path = old_path(&x.smart_dir(), &x.photo(), true);
+    let bytes = write_proxy(&path, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    std::fs::remove_file(&x.file).unwrap();
+    x.set_preview(true, true);
+    x.s.execute("library.smartPreviews", &json!({"id": x.id.0, "discard": true})).unwrap();
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert!(x.offline_source().unwrap().info.unwrap().raw);
+}
+
+#[test]
+fn identical_relative_white_balance_does_not_share_rendered_previews() {
+    let mut x = Lib::new("render-key", true);
+    let mut p = (*x.photo()).clone();
+    p.source_relative_wb = Some(true);
+    let sensor = Session::variant_key(&p, &p.develop, 128, 0);
+    let view = x.s.view_key(&p, true);
+    p.preview_only = Some("previous decoder".into());
+    assert_ne!(sensor, Session::variant_key(&p, &p.develop, 128, 0));
+    assert_ne!(view, x.s.view_key(&p, true));
+    x.set_preview(true, false);
+    assert!(x.s.quick_view_job(x.id, 128, false).unwrap().small.is_none());
 }
 
 #[test]
