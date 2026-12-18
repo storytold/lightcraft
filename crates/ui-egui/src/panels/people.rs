@@ -48,6 +48,19 @@ pub(super) fn columns(width: f32, edge: f32) -> usize {
 
 pub(super) const TILE_GAP: f32 = GAP;
 
+/// The tooltip of a name shown as `shown`, a shortened `full` (see [`fit`]): the whole name above `tip`; just `tip` when
+/// nothing was cut.
+pub(super) fn full_name_tip(full: &str, shown: &str, tip: &str) -> String {
+    if full == shown {
+        tip.to_string()
+    } else {
+        format!(
+            "{full}
+{tip}"
+        )
+    }
+}
+
 /// `text` shortened with "…" until it is no wider than `max_w` in `font` (measured, not guessed).
 pub(super) fn fit(painter: &egui::Painter, text: &str, font: egui::FontId, max_w: f32) -> String {
     let width = |s: &str| painter.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
@@ -174,15 +187,29 @@ fn photo_count_text(count: usize) -> String {
 fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, edge: f32, ppp: f32, selected: bool) {
     let t = Tokens::get(ui.ctx());
     let face = Rect::from_min_size(r.min, vec2(edge, edge));
+    let name_rect = Rect::from_min_max(pos2(r.left(), face.bottom()), r.max);
     let resp = super::detail::host::target(
         ui,
         ("person-card", &person.name),
-        r,
+        face,
         super::detail::host::Target::new(format!("{}, {}", person.name, photo_count_text(person.count)))
             .tooltip(crate::i18n::tr_format!("{} — show their photos", person.name)),
     );
+    // the name under the picture: a click edits it in place
+    let shown = fit(ui.painter(), &person.name, t.semibold(13.0), edge);
+    let name_resp = super::detail::host::target(
+        ui,
+        ("person-card-name", &person.name),
+        name_rect,
+        super::detail::host::Target::new(format!("{}, {}", person.name, crate::i18n::tr("Rename"))).tooltip(full_name_tip(
+            &person.name,
+            &shown,
+            crate::i18n::tr("Rename"),
+        )),
+    );
     if super::detail::host::live(ui) {
-        crate::widgets::register_response(format!("person:{}", person.name), r, &resp);
+        crate::widgets::register_response(format!("person:{}", person.name), face, &resp);
+        crate::widgets::register_response(format!("personName:{}", person.name), name_rect, &name_resp);
     }
     let view = app.session.face_view(person.photo, person.face);
     let p = ui.painter();
@@ -206,20 +233,75 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, ed
         p.rect_stroke(face, 3.0, Stroke::new(1.0, t.text_dim), StrokeKind::Outside);
     }
     // a long name must not run past the card
-    let name = fit(p, &person.name, t.semibold(13.0), edge);
-    p.text(pos2(r.left() + 2.0, face.bottom() + 14.0), Align2::LEFT_CENTER, name, t.semibold(13.0), t.text);
-    let full = person.name.clone();
-    super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Person"), |ui| {
-        let row = craft::ui::menu::MenuItem::new(crate::i18n::tr("Rename Person…")).id_salt("personMenu:rename").show(ui);
-        if super::detail::host::live(ui) {
-            crate::widgets::register_response("personMenu:rename", row.response.rect, &row.response);
-            if row.ran {
-                open_rename(app, &full);
+    p.text(pos2(r.left() + 2.0, face.bottom() + 14.0), Align2::LEFT_CENTER, &shown, t.semibold(13.0), t.text);
+    let (mut rename, mut editing) = (false, app.ui.card_name.as_ref().is_some_and(|e| e.from == person.name));
+    for r in [&resp, &name_resp] {
+        super::detail::host::context_menu(ui, r, crate::i18n::tr("Person"), |ui| {
+            let row = craft::ui::menu::MenuItem::new(crate::i18n::tr("Rename Person…")).id_salt("personMenu:rename").show(ui);
+            if super::detail::host::live(ui) {
+                crate::widgets::register_response("personMenu:rename", row.response.rect, &row.response);
+                rename |= row.ran;
             }
-        }
-    });
+        });
+    }
+    if rename {
+        open_rename(app, &person.name);
+    }
+    if name_resp.clicked() && !editing {
+        // one name box at a time: a box open on an unnamed tile closes
+        app.ui.name_edit = None;
+        let input = crate::name_box::NameBoxState::open(person.name.clone(), ui.ctx().cumulative_pass_nr());
+        app.ui.card_name = Some(crate::state::CardNameEdit { from: person.name.clone(), input });
+        editing = true;
+    }
+    if editing {
+        name_box(app, ui, person, pos2(r.left(), name_rect.bottom() + 2.0));
+    }
     if resp.clicked() {
         let _ = app.run("view.person", json!({"name": person.name}));
+    }
+}
+
+/// The name box under a card being renamed. It offers the people's names only: a card has no face to rank them by.
+fn name_box(app: &mut LightcraftApp, ui: &egui::Ui, person: &Person, at: egui::Pos2) {
+    let people = app.caches.person_names(&app.session.catalog);
+    let Some(edit) = app.ui.card_name.as_mut() else { return };
+    let spec = crate::name_box::NameBox {
+        id: "cardName",
+        candidates: &[],
+        people: &people,
+        current: Some(&person.name),
+        setup: super::faces::Setup::Running,
+    };
+    use crate::name_box::Outcome;
+    match crate::name_box::show(ui.ctx(), at, &mut edit.input, &spec) {
+        Outcome::Open => {}
+        Outcome::Save(name) => {
+            app.ui.card_name = None;
+            rename_to(app, ui.ctx(), &person.name, &name);
+        }
+        Outcome::Move { save, .. } => {
+            app.ui.card_name = None;
+            if let Some(name) = save {
+                rename_to(app, ui.ctx(), &person.name, &name);
+            }
+        }
+        Outcome::Cancel | Outcome::Untouched | Outcome::Setup => app.ui.card_name = None,
+    }
+}
+
+/// A name typed for a person: a new name renames every face; another person's asks before combining. An empty name or
+/// the name the card shows changes nothing.
+fn rename_to(app: &mut LightcraftApp, ctx: &egui::Context, from: &str, to: &str) {
+    let to = to.trim();
+    if to.is_empty() || to == from {
+        return;
+    }
+    let other = from.to_lowercase() != to.to_lowercase() && app.session.catalog.people().iter().any(|p| p.name.to_lowercase() == to.to_lowercase());
+    if other {
+        app.ui.dialog = Some(crate::state::Dialog::CombinePeople { from: from.to_string(), to: to.to_string() });
+    } else if let Err(error) = app.run("faces.renamePerson", json!({"from": from, "to": to})) {
+        app.toast_error(ctx, error);
     }
 }
 

@@ -191,6 +191,38 @@ pub(super) fn person_rename_plan(cat: &lightcraft_catalog::Catalog, from: &str, 
     PersonRenamePlan { faces, needs_merge: needs_merge && from_key != to_key, block }
 }
 
+/// How many faces in the library are named `name` (trimmed, any capitalization).
+pub(crate) fn person_faces(cat: &lightcraft_catalog::Catalog, name: &str) -> usize {
+    let key = name.trim().to_lowercase();
+    if key.is_empty() {
+        return 0;
+    }
+    cat.photos()
+        .filter(|p| p.in_library())
+        .flat_map(|p| p.meta.regions.iter())
+        .filter(|r| r.kind == lightcraft_meta::RegionKind::Face && r.name.as_deref().is_some_and(|n| n.trim().to_lowercase() == key))
+        .count()
+}
+
+/// The body of the Combine People dialog: both names and how many faces each has.
+pub(super) fn combine_people_body(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &Dialog) {
+    let Dialog::CombinePeople { from, to } = dlg else { return };
+    let faces = |name: &str| {
+        let n = person_faces(&app.session.catalog, name);
+        crate::i18n::tr_format!("{n} face{}", if n == 1 { "" } else { "s" }, n = n)
+    };
+    ui.label(egui::RichText::new(crate::i18n::tr_format!("“{to}” is already a person.", to = to)).color(t.text));
+    ui.add_space(4.0);
+    for name in [from, to] {
+        ui.label(egui::RichText::new(format!("{name}: {}", faces(name))).color(t.text_label));
+    }
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(crate::i18n::tr("Combining them makes one person; Undo separates them again. The files are not changed."))
+            .color(t.text_dim),
+    );
+}
+
 /// The body of the Rename dialog.
 pub(super) fn rename_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::Rename { template, start } = dlg else { return };

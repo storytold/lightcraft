@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Rename a person on their card
+- In People, click the name under a person's card and type the new name there. It is one undo step.
+- Typing the name of another person asks before the two are combined, and shows how many faces each has.
+
 ### Naming faces in the loupe by keyboard
 - The name box completes what you type, in the box itself, with the completed part selected: Backspace removes it.
 - Matching names are listed below, the people the face looks most like first. Up and Down walk the list.

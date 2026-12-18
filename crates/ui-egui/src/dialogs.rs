@@ -27,7 +27,9 @@ use frame::{
     DIALOG_CHROME_GUESS, DIALOG_MIN_BODY, DIALOG_SCREEN_MARGIN, clicked_backdrop, dialog_field, escaped_field, field, fit_lists, just_opened,
     only_shows, return_confirms,
 };
-use rename::{person_rename_plan, rename_body, rename_keyword_body, rename_person_body};
+#[cfg(test)]
+pub(crate) use rename::person_faces;
+use rename::{combine_people_body, person_rename_plan, rename_body, rename_keyword_body, rename_person_body};
 pub(crate) use sam_model::show_model_folder;
 use sam_model::{sam_by_hand, sam_model_body};
 use slideshow_export::slideshow_export_body;
@@ -844,6 +846,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::CaptureTime { .. } => "Edit Capture Time",
         Dialog::RenameKeyword { .. } => "Rename Keyword",
         Dialog::RenamePerson { .. } => "Rename Person",
+        Dialog::CombinePeople { .. } => "Combine People",
         Dialog::KeywordTag { editing: None, .. } => "Create Keyword Tag",
         Dialog::KeywordTag { .. } => "Edit Keyword Tag",
         Dialog::DeleteKeyword { .. } => "Delete Keyword",
@@ -1014,6 +1017,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::SynchronizeFolder { .. } => "Synchronize",
         Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
         Dialog::RenamePerson { .. } => "Rename",
+        Dialog::CombinePeople { .. } => "Combine",
         // the dialogs that only show something, or a model file that can't be used
         Dialog::About
         | Dialog::Shortcuts
@@ -2359,6 +2363,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         }
         Dialog::Rename { .. } => rename_body(app, ui, t, dlg),
         Dialog::RenamePerson { .. } => rename_person_body(app, ui, t, confirm, dlg),
+        Dialog::CombinePeople { .. } => combine_people_body(app, ui, t, dlg),
         Dialog::RenameKeyword { .. } => rename_keyword_body(app, ui, t, confirm, dlg),
         Dialog::MergeKeywords { .. } => merge_keywords_body(app, ui, t, confirm, dlg),
         Dialog::TextPrompt { value, hint, .. } => {
