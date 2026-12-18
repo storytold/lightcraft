@@ -92,6 +92,11 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lightcraft_catalog::Filt
         };
         return format!("{}: {names}", tr("Flag"));
     }
+    if chip.clear.get("people").is_some()
+        && let Some((word @ ("or" | "and"), name)) = chip.label.split_once(' ')
+    {
+        return format!("{} {name}", tr(word));
+    }
     if chip.clear.get("dateFrom").is_some() || chip.clear.get("dateTo").is_some() {
         return match (&filter.date_from, &filter.date_to) {
             (Some(from), Some(to)) => format!("{} {} – {}", tr("Captured"), date_group_label(from, false), date_group_label(to, false)),

@@ -1,10 +1,11 @@
 //! The library filter bar above the grid: rating (≥ / = / ≤), flags, colour labels, kind,
-//! edited state and camera / lens / keyword pickers — every control drives `library.filter`.
+//! edited state and camera / lens / keyword / people pickers — every control drives `library.filter`.
 //! "Save as Smart Album…" keeps the current view as a live album; "Clear" resets the filter.
 
 #[cfg(test)]
 #[path = "filterbar_actions_external155_tests.rs"]
 mod actions_external155_tests;
+mod people;
 #[cfg(test)]
 mod sdk_tests;
 #[cfg(test)]
@@ -27,8 +28,12 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
-/// Bar width (points) below which the controls take two rows.
-const WIDE: f32 = 1340.0;
+/// Bar width (points) below which the controls take two rows: on one row the last of them ends at 1684, and the row
+/// has a margin of 16.
+const WIDE: f32 = 1700.0;
+/// What the People picker adds to that while it shows who is chosen, which is longer than its own name (98 for two
+/// names cut at 22 letters; more for wide letters).
+const PEOPLE_WIDE: f32 = 120.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -175,6 +180,11 @@ fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, current: &str, a
     }
 }
 
+/// A dropdown's value, cut where it would take too much of the bar.
+fn cut(shown: String) -> String {
+    if shown.chars().count() > 22 { format!("{}…", shown.chars().take(21).collect::<String>()) } else { shown }
+}
+
 /// The media-kind dropdown: a framework menu of radio rows from the framework button that opens it.
 fn kind_picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let choices = [
@@ -308,7 +318,8 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // one row when there is room, else the metadata pickers and actions go to a second row
-    let two_rows = ui.available_width() < WIDE;
+    let people_chosen = !app.session.filter.people_shown().is_empty();
+    let two_rows = ui.available_width() < WIDE + if people_chosen { PEOPLE_WIDE } else { 0.0 };
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), if two_rows { 2.0 * HEIGHT - 8.0 } else { HEIGHT }), Sense::hover());
     ui.painter().rect_filled(bar, 0.0, t.chrome);
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.divider));
@@ -456,9 +467,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let mut items = vec![(format!("Any {}", all_label.to_lowercase()), json!({key: Value::Null}), current.is_none())];
         items.extend(values.into_iter().map(|v| (v.clone(), json!({key: v.clone()}), current.as_deref() == Some(v.as_str()))));
         let shown = current.clone().unwrap_or_else(|| all_label.to_string());
-        let shown = if shown.chars().count() > 22 { format!("{}…", shown.chars().take(21).collect::<String>()) } else { shown };
+        let shown = cut(shown);
         picker(app, ui, id, &shown, current.is_some(), items);
     }
+    people::picker(app, ui);
 
     // Missing values are independent of exact camera, lens and keyword filters.
     let mut items = vec![("Any photo".into(), json!({"missing": Value::Null}), f.missing.is_none())];

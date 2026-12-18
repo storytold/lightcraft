@@ -152,6 +152,19 @@ pub struct FilterChip {
     pub clear: serde_json::Value,
 }
 
+/// A chip for each of several people, so one of them can be taken out: its label, and the patch that leaves the others.
+fn people_chips(f: &Filter) -> impl Iterator<Item = (String, serde_json::Value)> + '_ {
+    f.people.iter().enumerate().map(move |(i, name)| {
+        let others: Vec<&String> = f.people.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, n)| n).collect();
+        let before = match (i, f.people_all) {
+            (0, _) => "Person:",
+            (_, true) => "and",
+            (_, false) => "or",
+        };
+        (format!("{before} {name}"), serde_json::json!({"people": others}))
+    })
+}
+
 /// The chips for every constraint in the filter bar / search / sidebar (not the source itself).
 pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     use lightcraft_catalog::{MediaKind, RatingOp};
@@ -235,6 +248,7 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
             add(format!("{name}: {x}"), json!({key: Null}));
         }
     }
+    people_chips(f).for_each(|(label, clear)| add(label, clear));
     if let Some(d) = &f.date {
         add(format!("Date: {}", date_label(d)), json!({"date": Null}));
     }

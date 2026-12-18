@@ -322,6 +322,15 @@ same kind of box: the detector's own box once the scan has looked at it (kept be
 from another tool does not make one face look farther away than the next; before the scan has looked at a face it is shown
 by its own box.
 
+### Filtering by people
+
+The filter bar's **People** menu lists everyone named on a face in the photos the other filters let through, with how many
+of those photos they are in. Type part of a name to find someone, and tick one person or several. With several ticked,
+**Any of these people** shows photos with at least one of them and **All of these people** only photos with every one.
+Each person is a chip under the grid header that can be removed alone; **Clear** removes them all. Filter presets and
+**Save as Smart Album…** keep the people and the choice between any and all, and renaming or combining people updates the
+filter in use. In `library.filter` this is `people: [names]` and `peopleAll`; `person` still filters by one person.
+
 ### A person's page
 
 In **People**, a click on a person opens their page: **only cropped faces**, never whole photos. First the faces named

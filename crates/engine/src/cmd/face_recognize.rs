@@ -173,13 +173,9 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     let photos = ops.len();
     s.commit(if other { "Merge People" } else { "Rename Person" }, Op::Batch { ops })?;
     s.skip_auto_write = true;
-    if s.filter.person.as_deref().is_some_and(|n| n.trim().to_lowercase() == from_key) {
-        s.filter.person = Some(to.clone());
-    }
-    if let Some(f) = s.shelved_filter.as_mut()
-        && f.person.as_deref().is_some_and(|n| n.trim().to_lowercase() == from_key)
-    {
-        f.person = Some(to.clone());
+    s.filter.rename_person(&from, &to);
+    if let Some(f) = s.shelved_filter.as_mut() {
+        f.rename_person(&from, &to);
     }
     Ok(json!({"faces": faces, "photos": photos, "from": from, "to": to, "merged": other}))
 }

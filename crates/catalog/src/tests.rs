@@ -573,6 +573,30 @@ fn folder_identity_ignores_spelling() {
     assert!(folder_within("C:\\x", "c:\\"));
 }
 
+/// One person is one `person` however they were chosen, several are each there once, and a rename is followed. What an
+/// earlier version saved reads as it did, and a filter by one person is still written that way.
+#[test]
+fn the_people_of_a_filter_are_tidied_follow_a_rename_and_keep_the_old_form() {
+    let people = |names: &[&str], all: bool| {
+        let mut f = Filter { people: names.iter().map(|n| n.to_string()).collect(), people_all: all, ..Default::default() };
+        f.tidy_people();
+        f
+    };
+    let ann = Filter { person: Some("Ann".into()), ..Default::default() };
+    assert_eq!(people(&[" Ann ", "ann", ""], true), ann);
+    let mut f = people(&["Ann", "Björk", "Cid"], true);
+    f.rename_person("BJÖRK", "Ann");
+    assert_eq!((f.people_shown(), f.people_all), (vec!["Ann", "Cid"], true), "two people who became one are there once");
+    let saved = serde_json::to_string(&f).unwrap();
+    assert_eq!(serde_json::from_str::<Filter>(&saved).unwrap(), f);
+    f.rename_person("Cid", "Ann");
+    assert_eq!(f, ann);
+    let old = r#"{"person":"Ann"}"#;
+    assert_eq!(serde_json::from_str::<Filter>(old).unwrap(), ann);
+    let written = serde_json::to_value(&ann).unwrap();
+    assert!(written.get("people").is_none() && written.get("peopleAll").is_none(), "{written}");
+}
+
 /// People come from named *face* regions: counted once per photo, case-insensitive, most photos
 /// first; pets and unnamed faces are not people; the `person` filter and `person:` token match.
 #[test]
@@ -617,6 +641,16 @@ fn people_from_named_face_regions() {
     assert!(q(Filter { person: Some("Rex".into()), ..Default::default() }).is_empty(), "a pet is not a person");
     assert_eq!(q(Filter { text: "person:SAM".into(), ..Default::default() }), vec![e], "the search token finds a person, any case");
     assert!(q(Filter { person: Some("Jane Doe".into()), ..Default::default() }).contains(&a));
+    // several people: any of them, or all of them in one photo
+    let of = |names: &[&str], all: bool| {
+        let mut got = q(Filter { people: names.iter().map(|n| n.to_string()).collect(), people_all: all, ..Default::default() });
+        got.sort();
+        got
+    };
+    assert_eq!(of(&["jane doe", " Sam "], false), vec![a, b, e]);
+    assert_eq!(of(&["Jane Doe", "John Roe"], true), vec![b], "only the photo with both");
+    assert_eq!(of(&["Jane Doe", "Sam"], true), vec![]);
+    assert_eq!(of(&["Rex", ""], false), vec![], "neither a pet nor an empty name lets anything through");
 
     // other filters narrow who is offered (so picking a person never ends in an empty grid); the
     // `person` filter itself does not
