@@ -61,6 +61,8 @@ fn pick_from(h: &mut Headless, dropdown: &str, text: &str) {
 #[test]
 fn missing_metadata_picker_combines_with_the_rating_and_clears_just_itself() {
     let mut h = fixture(1400.0);
+    h.app.ui.language = crate::i18n::Locale::En;
+    h.view.ctx.enable_accesskit();
     ask(&mut h, "engine.execute", json!({"command":"library.select","params":{"ids":[101]}}));
     ask(&mut h, "engine.execute", json!({"command":"photo.setMeta","params":{"ids":[101],"caption":"A hill"}}));
     ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":4}}));
@@ -68,6 +70,20 @@ fn missing_metadata_picker_combines_with_the_rating_and_clears_just_itself() {
     assert_eq!(before.len(), 2);
     pick_from(&mut h, "dropdown:filter-missing", "Caption");
     assert_eq!(visible(&mut h), vec![102]);
+    let opener = h.app.widgets.iter().find(|(id, _)| id == "dropdown:filter-missing").unwrap().1;
+    assert!(h.view.painted_shapes().iter().any(|s| matches!(s,
+        egui::Shape::Text(t) if t.galley.job.text == "Missing Caption" && opener.contains(t.pos + t.galley.rect.center().to_vec2())
+    )));
+    let names: Vec<_> = h
+        .view
+        .accesskit
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label().filter(|label| label.starts_with("Missing")).map(|label| (n.role(), label)))
+        .collect();
+    assert!(names.iter().any(|(role, name)| *role == egui::accesskit::Role::Button && name.starts_with("Missing Caption")), "{names:?}");
     pick_from(&mut h, "dropdown:filter-missing", "Any photo");
     assert_eq!(visible(&mut h), before);
 }
@@ -111,6 +127,29 @@ fn filter_kind_real_input_apply_cancel_no_match_and_clear_exact_identities() {
         assert_eq!(h.app.ui.search, "");
         assert_eq!(visible(&mut h), all, "clear restores the exact prior order and identities");
     }
+}
+
+#[test]
+fn a_kind_command_replaces_the_jpeg_choice_in_both_directions() {
+    let mut h = fixture(1400.0);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":3,"jpegOnly":true}}));
+    assert_eq!(visible(&mut h), vec![101]);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"kind":"raw"}}));
+    assert_eq!(visible(&mut h), vec![102]);
+    assert!(!h.app.session.filter.jpeg_only);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"jpegOnly":true}}));
+    assert_eq!(visible(&mut h), vec![101]);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"kind":"video"}}));
+    assert_eq!(h.app.session.filter.kind, Some(MediaKind::Video));
+    assert!(!h.app.session.filter.jpeg_only);
+    let before = h.app.session.filter.clone();
+    assert!(h.app.session.execute("library.filter", &json!({"kind":"raw","jpegOnly":true})).is_err());
+    assert_eq!(h.app.session.filter, before);
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"jpegOnly":true}}));
+    ask(&mut h, "engine.execute", json!({"command":"library.filter","params":{"kind":null}}));
+    let mut photos = visible(&mut h);
+    photos.sort_unstable();
+    assert_eq!(photos, vec![101, 102], "clearing the kind kept the rating");
 }
 
 #[test]

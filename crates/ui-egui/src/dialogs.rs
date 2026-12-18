@@ -9,7 +9,7 @@ use crate::theme::Tokens;
 
 mod confirm;
 mod cull;
-mod export;
+pub(crate) mod export;
 mod frame;
 mod keyword_set;
 mod rename;
@@ -882,6 +882,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::ManageEffects { .. } => "Manage Effect Presets",
         Dialog::DeleteEffects { names } if names.len() == 1 => "Delete Effect Preset",
         Dialog::DeleteEffects { .. } => "Delete Effect Presets",
+        Dialog::DeletePresetGroup { .. } => "Delete Preset Group",
         Dialog::RemoveFolder { disk: true, .. } => "Remove Disk from Library",
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
         Dialog::SynchronizeFolder { .. } => "Synchronize Folder",
@@ -980,7 +981,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::DenoiseModel { .. } if !informational => "Install",
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
-        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
+        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } | Dialog::DeletePresetGroup { .. } => "Delete",
         Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
         | Dialog::NewAlbum { .. }
@@ -1104,6 +1105,15 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                 *error = Some(e);
             }
         }
+        // Rename Group asked in another library closes: no other name makes that prompt go through
+        Err(e)
+            if matches!(&dlg, Dialog::TextPrompt { command, params, .. }
+                if command == "preset.renameGroup"
+                    && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))) =>
+        {
+            app.toast_error(ctx, e);
+            closed = true;
+        }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
         // a folder made on disk says so (the new folder holds no photos yet)
@@ -1124,8 +1134,9 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             }
             closed = true;
         }
-        // (nor is a refusal to empty Recently Deleted dropped in silence)
-        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. }) => {
+        // (nor is a refusal to empty Recently Deleted, or to delete a preset group, dropped in silence: another
+        // library opened, the group changed)
+        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. }) => {
             app.toast(ctx, e);
             closed = !dlg.waits_for_path_copy();
         }
@@ -1158,8 +1169,8 @@ const BACKDROP_SHOWN: &str = "dialog-backdrop-shown";
 /// listed (one opened by automation) has no verb to name and keeps "OK".
 fn prompt_verb(command: &str) -> &'static str {
     match command {
-        "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "mask.renameEffect" => "Rename",
-        "folder.create" | "mask.setEffectGroup" | "app.newLibrary" => "Create",
+        "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "preset.renameGroup" | "mask.renameEffect" => "Rename",
+        "folder.create" | "mask.setEffectGroup" | "app.newLibrary" | "preset.createGroup" => "Create",
         "preset.move" => "Move",
         "keyword.saveSet" | "filter.savePreset" | "curve.savePreset" | "metadata.savePreset" => "Save",
         "photo.tagFromTracklog" => "Add Locations",
@@ -1554,7 +1565,7 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
 
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
-    let Dialog::SmartRules { id, name, rules, instance, allow_matching, .. } = dlg else { return };
+    let Dialog::SmartRules { id, name, rules, instance, allow_matching, remove_missing, .. } = dlg else { return };
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if real {
         crate::dialogs::rules_editor::rules_reorder::bind(ui.ctx(), *instance);
@@ -1583,13 +1594,19 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
         smart_rules_no_match_body(app, ui, allow_matching, saved);
         return;
     }
-    // the folder an album made from a folder view carries is not in the editor, but it counts
-    let folder = id
-        .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
-        .and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
+    // Keep the same constraints as album.setRules. A saved missing field must
+    // match even when the editor's rule group is set to Any or None.
+    let saved = id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
+    if let Some(field) = saved.and_then(|f| f.missing.as_deref()) {
+        let label = lightcraft_catalog::rules::choice_label("missing", field).unwrap_or(field);
+        let text = crate::i18n::tr_format!("Missing {field}", field = crate::i18n::tr(label));
+        let mut keep = !*remove_missing;
+        dialog_check(ui, "field:smartMissing", &text, &mut keep);
+        *remove_missing = !keep;
+    }
     // problems, count and albums: cached until the catalog or the rules change (not per frame)
     let now = (app.session.clock)();
-    let view = app.caches.rules_view(&app.session.catalog, rules, *id, folder, &now);
+    let view = app.caches.rules_view(&app.session.catalog, rules, *id, *remove_missing, &now);
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
     // a drag that began in another dialog is not this one's, whatever its rules say
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
@@ -1597,7 +1614,10 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     });
     ui.add_space(4.0);
     if view.problems.is_empty() {
-        ui.label(egui::RichText::new(smart_rules_match_text(view.count)).color(t.text_dim));
+        let status = ui.label(egui::RichText::new(smart_rules_match_text(view.count)).color(t.text_dim));
+        if real {
+            crate::widgets::announce_live(&status);
+        }
     } else {
         ui.label(egui::RichText::new(crate::i18n::tr("Fix the marked rules to save this album.")).color(t.caution));
     }
@@ -2201,6 +2221,18 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     ui.label(egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
 }
 
+/// The body of the DeletePresetGroup dialog. Presets have no undo.
+fn delete_preset_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let Dialog::DeletePresetGroup { name, ids, .. } = dlg else { return };
+    let count = ids.len();
+    ui.label(if count == 1 {
+        crate::i18n::tr_format!("Delete the group “{name}” and its only preset?", name = name)
+    } else {
+        crate::i18n::tr_format!("Delete the group “{name}” and its {n} presets?", name = name, n = count)
+    });
+    ui.label(egui::RichText::new(crate::i18n::tr("This can't be undone. Export presets first to keep a copy.")).color(t.text_dim));
+}
+
 /// The body of the MovePhotos dialog.
 fn move_photos_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::MovePhotos { name, files, dont_ask, .. } = dlg else { return };
@@ -2387,6 +2419,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             crate::panels::mask_effects::manage_body(app, ui, search, selected, rename, confirm_delete, new_group)
         }
         Dialog::DeleteEffects { .. } => delete_effects_body(ui, t, dlg),
+        Dialog::DeletePresetGroup { .. } => delete_preset_group_body(ui, t, dlg),
         Dialog::ConfirmDelete { count } => {
             let what =
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };

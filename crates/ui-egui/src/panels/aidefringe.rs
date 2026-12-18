@@ -51,7 +51,7 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
 
 /// The AI Defringe check → whether it is on now.
 fn switch(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, mut on: bool) -> bool {
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 2 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         let r = ui.add(egui::Checkbox::new(&mut on, tr("AI Defringe"))).on_hover_text(tr(
             "Removes colour fringes of every hue (purple, blue, green) with the installed defringe model, leaving real colours alone. \
              The correction is made once in the background and kept; switching it off and on, or changing Amount, is instant.",
@@ -75,9 +75,9 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
     crate::panels::edit::sub_title(ui, tr("AI Defringe"));
     let status = app.caches.aidefringe.status.clone();
     let has_model = status["model"].is_object();
-    let pad = |top, bottom| egui::Margin { left: 24, right: 22, top, bottom };
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if !has_model {
-        egui::Frame::NONE.inner_margin(pad(2, 6)).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
             let why = if status["runtime"] == false {
                 "This build of LightCraft can't run AI models."
             } else {
@@ -85,7 +85,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
             };
             note(ui, tr(why), t.text_dim);
             if status["runtime"] != false {
-                ui.add_space(2.0);
+                ui.add_space(gap.row);
                 let r = ui.small_button(tr("Open Settings…"));
                 register(ui, "aidefringe:settings", r.rect);
                 if r.clicked() {
@@ -108,7 +108,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
     match photo["state"].as_str() {
         Some("running") | Some("waiting") => {
             let (done, total) = (photo["done"].as_u64().unwrap_or(0), photo["total"].as_u64().unwrap_or(0));
-            egui::Frame::NONE.inner_margin(pad(0, 6)).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
                 let fraction = crate::progress::fraction_of(done, total);
                 let text = match fraction {
                     Some(f) => tr_format!("Removing fringes… {pct}%", pct = crate::progress::percent(f)),
@@ -118,9 +118,9 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
             });
         }
         Some("failed") => {
-            egui::Frame::NONE.inner_margin(pad(0, 6)).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
                 note(ui, &tr_format!("AI Defringe failed: {why}", why = photo["error"].as_str().unwrap_or("")), t.caution);
-                ui.add_space(2.0);
+                ui.add_space(gap.row);
                 let r = ui.small_button(tr("Try again"));
                 register(ui, "aidefringe:retry", r.rect);
                 if r.clicked() {

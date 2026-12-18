@@ -24,7 +24,7 @@ impl Dialog {
 
     /// A new smart album rules dialog: a fresh one, whatever rules it holds.
     pub fn smart_rules(id: Option<u64>, name: String, rules: lightcraft_catalog::RuleSet, parent: Option<u64>) -> Dialog {
-        Dialog::SmartRules { id, name, rules, parent, allow_matching: false, instance: new_smart_rules_instance() }
+        Dialog::SmartRules { id, name, rules, parent, allow_matching: false, remove_missing: false, instance: new_smart_rules_instance() }
     }
 }
 
@@ -243,6 +243,9 @@ pub enum Dialog {
         /// For an explicit no-match album, allow its original saved criteria to match again.
         #[serde(skip)]
         allow_matching: bool,
+        /// A missing-field filter is separate from the rule group. Keep it until explicitly cleared.
+        #[serde(skip)]
+        remove_missing: bool,
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,
@@ -357,6 +360,15 @@ pub enum Dialog {
     /// Confirm deleting mask effect presets.
     DeleteEffects {
         names: Vec<String>,
+    },
+    /// Confirm deleting a preset group and the user presets in it.
+    DeletePresetGroup {
+        name: String,
+        /// The presets it holds as asked: the deletion is refused if they changed meanwhile, a swap too.
+        ids: Vec<String>,
+        /// The library it was asked in (`Session::library_generation`): another one opened
+        /// meanwhile can have a group of that name.
+        library: u64,
     },
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {

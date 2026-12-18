@@ -733,7 +733,7 @@ impl Session {
 
     /// Whether the jobs `p` has planned are out of date: another library's preview cache is in use (the plan is of
     /// the library before, though its view looks the same), the cache was cleared (the jobs would save into the
-    /// cache as it was and fail), or a photo's settings, file or presence changed since the plan was last found
+    /// cache as it was and fail), or the settings, file or presence of a photo it has planned changed since the plan was last found
     /// current (its jobs would render, and be keyed, as it was). A rating, a keyword or a photo's analysis (which no
     /// job reads) changes none of them. (A catalog the library has just loaded doesn't know what changed since its
     /// revision, but nothing has when the revision is the same.) The standard preview edge changing (the loupe's size)
@@ -745,7 +745,18 @@ impl Session {
         p.plan.edge() != Some(crate::cmd::previews::standard_edge(self))
             || !Arc::ptr_eq(&p.cache, &self.media.rendered)
             || p.cache.generation() != p.generation
-            || (self.catalog.revision != p.revision && self.catalog.aspects_since(p.revision).is_none_or(|changed| changed.any_of(RENDERED_FROM)))
+            || (self.catalog.revision != p.revision && self.rendered_photos_changed(p, RENDERED_FROM))
+    }
+
+    /// Whether what a photo's jobs render from changed (`reads`) since `p` was last found current, in a photo `p` has
+    /// planned already. A photo it has not reached is planned as it is when its turn comes, and one outside the view
+    /// is not planned at all, so an edit to either leaves the plan as it is. Not known what changed: yes.
+    fn rendered_photos_changed(&self, p: &Planning, reads: lightcraft_catalog::Aspects) -> bool {
+        match self.catalog.aspects_since(p.revision) {
+            None => true,
+            Some(changed) if !changed.any_of(reads) => false,
+            Some(_) => self.catalog.photos_changed_since(p.revision, reads).is_none_or(|ids| p.plan.reached_any(&ids)),
+        }
     }
 
     /// Another library than the one the preparation state is of is open: what it holds is of the library before and

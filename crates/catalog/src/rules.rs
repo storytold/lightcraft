@@ -76,6 +76,12 @@ pub const MISSING_FIELDS: &[(&str, &str)] = &[
     ("label", "Color Label"),
 ];
 
+/// The key of the [`MISSING_FIELDS`] entry `field` names, ignoring case and surrounding spaces as
+/// a Missing Value rule does; `None` for an unknown field.
+pub fn missing_key(field: &str) -> Option<&'static str> {
+    MISSING_FIELDS.iter().find(|c| c.0.eq_ignore_ascii_case(field.trim())).map(|c| c.0)
+}
+
 /// A blank string (including a list of nothing but blank keywords) is as good as no value.
 /// Unknown fields never match, even under a negative comparison.
 pub(crate) fn missing_value(p: &Photo, field: &str) -> Option<bool> {
