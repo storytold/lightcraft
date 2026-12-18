@@ -243,21 +243,38 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     if let Some(o) = r.as_object_mut() {
         o.insert("failed".into(), json!(failed));
     }
-    if let Some(e) = failed {
+    let file_name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // an earlier copy an editor changed that could not be read again was left as it was (the result's `warnings`):
+    // the toast says so too, or the app's user would never learn it
+    let mut warned: Vec<String> = Vec::new();
+    for name in r["warnings"].as_array().into_iter().flatten().filter_map(|w| w["path"].as_str()).map(file_name) {
+        if !warned.contains(&name) {
+            warned.push(name);
+        }
+    }
+    let notes: Vec<String> = warned
+        .iter()
+        .map(|name| crate::i18n::tr_format!("{name} changed on disk and could not be read again; it was left as it was", name = name))
+        .collect();
+    let message = match (failed, copies.as_slice()) {
         // the copies are in the library already (one undo step): an error would invite a retry
         // that makes another set, so the result says what failed and the toast says why
-        app.toast(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e));
-        return Ok(r);
-    }
-    match copies.as_slice() {
-        [(path, _)] => {
-            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            app.toast(ctx, crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name));
-        }
-        _ => app.toast(ctx, crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len())),
+        (Some(e), _) => crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e),
+        (None, [(path, _)]) => crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = file_name(path)),
+        (None, _) => crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len()),
+    };
+    if notes.is_empty() {
+        app.toast(ctx, message);
+    } else {
+        let sep = if message.ends_with(['.', '!', '?', '。']) { " " } else { ". " };
+        // (a note to read and act on: it stays longer)
+        app.toast_for(ctx, format!("{message}{sep}{}", notes.join(". ")), EDIT_IN_WARNING_SECONDS);
     }
     Ok(r)
 }
+
+/// How long an Edit In toast that also says an earlier copy was left as it was stays.
+const EDIT_IN_WARNING_SECONDS: f64 = 15.0;
 
 /// Most originals one Open Original hands the editor (each starts it once).
 const MAX_ORIGINALS: usize = 50;

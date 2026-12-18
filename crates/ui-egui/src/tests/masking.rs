@@ -1577,6 +1577,47 @@ fn edit_in_reports_an_editor_that_wont_open_without_failing() {
     h.settle(SETTLE);
 }
 
+/// Review of #5593: Edit In again, after an editor saved bytes this version can't read over the earlier copy (whose
+/// stored content hash is now stale), adds the render as its own photo and leaves the earlier copy as it was, a warning
+/// in the result. The app's user must be told too: the toast names the earlier copy and says it was left as it was.
+/// Before, the toast only said the new copy was opened.
+#[test]
+fn edit_in_tells_the_user_an_earlier_copy_it_could_not_read_was_left_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-ext-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    let first = h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy()}}), T);
+    assert_eq!(first["ok"], true, "{first}");
+    let first_path = first["result"]["path"].as_str().unwrap().to_string();
+    let first_name = std::path::Path::new(&first_path).file_name().unwrap().to_string_lossy().to_string();
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(!toast.contains("left as it was"), "nothing to warn about the first time: {toast}");
+    // the editor saved something this version can't decode over the first copy
+    std::fs::write(&first_path, b"saved by another editor").unwrap();
+    h.app.ui.toast = None;
+    // Edit In selects its copies: edit the original again
+    let original = first["result"]["original"].as_u64().unwrap();
+    let again =
+        h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy(), "ids": [original]}}), T);
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(again["result"]["warnings"][0]["path"], json!(first_path), "the engine warns: {again}");
+    let second = again["result"]["path"].as_str().unwrap();
+    assert_ne!(second, first_path, "{again}");
+    let second_name = std::path::Path::new(second).file_name().unwrap().to_string_lossy().to_string();
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains(&second_name), "the new copy is opened: {toast}");
+    assert!(
+        toast.contains(&format!("{first_name} changed on disk and could not be read again; it was left as it was")),
+        "the toast tells the user about the earlier copy: {toast}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// Edit in PhotoCraft: a PSD copy (what PhotoCraft saves back to), handed to "PhotoCraft" for
 /// the host to find; when the host can't find it, no copy is made.
 #[test]

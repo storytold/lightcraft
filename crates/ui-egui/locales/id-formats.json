@@ -189,6 +189,7 @@
   "Working on {what} for {} photos…": "Memproses {what} untuk {} foto…",
   "{label} {index} of {n}": "{label} {index} dari {n}",
   "{name} opened for editing; it is stacked with the original": "{name} dibuka untuk diedit dan ditumpuk dengan file aslinya",
+  "{name} changed on disk and could not be read again; it was left as it was": "{name} berubah di disk dan tidak dapat dibaca lagi; dibiarkan seperti semula",
   "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.": "{n} perubahan{0:.0} tidak dapat ditulis ke disk: {e}\nJika Anda keluar sekarang, perubahan tersebut akan hilang{1:.0}.",
   "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry": "{n} perubahan{:.0} tersimpan di memori, tetapi belum ditulis ke disk: {e} — LightCraft akan mencoba lagi",
   "{pid} (missing)": "{pid} (hilang)",
