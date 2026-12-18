@@ -436,7 +436,23 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         Ok(())
     };
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
+    // The render is never placed at a path a library record holds, in the library or in Recently Deleted, even when no
+    // file is there now (a copy trashed and its file deleted): import would take it for that photo by its path alone,
+    // a duplicate that proves nothing about the content, and that record would then stand for a file it never read
+    // (other dimensions and content once the original's edits changed). Beside it, the render is matched by content:
+    // an unchanged one still brings back and relinks a trashed copy whose file is gone ([`prove_match`]).
+    let held: std::collections::HashSet<String> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            Source::Demo { .. } => None,
+        })
+        .collect();
+    let native = crate::export::Disk::native();
+    let taken = |path: &str| held.contains(path) || (native.exists)(path);
+    let disk = crate::export::Disk { exists: &taken, same_file: native.same_file };
+    crate::export::export_batch(s, &[id], opts, &to, &mut write, disk).map_err(|e| bad(C, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
     // A photo in Recently Deleted is matched by its content hash too, and that hash may be just as stale: import is
@@ -463,10 +479,12 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     let mut examined = 0;
     let name = opts.file_name_for(&ph, 1);
     let reuse = loop {
+        // (`None` for a photo whose file is gone: there is nothing to read again)
         let (stale, unreadable) = match prove_match(s, &r, &out, &name, &dir, id) {
             Proof::Nothing | Proof::NotReusable => break None,
             Proof::Copy(copy) => break Some(copy),
-            Proof::Stale(stale, unreadable) => (stale, unreadable),
+            Proof::Stale(stale, unreadable) => (stale, Some(unreadable)),
+            Proof::Gone(gone) => (gone, None),
         };
         if examined == MAX_STALE_MATCHES || stale_content.contains(&stale.0) {
             // proved no copy of the render, but no more retries: this match is neither reloaded nor restored
@@ -487,11 +505,12 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         stale_content.extend(family.iter().map(|p| p.0));
         let trashed = family.iter().any(|p| s.catalog.photo(*p).is_some_and(|p| p.deleted));
         let failure = match unreadable {
-            Some(why) => Some((file.clone(), format!("{file} changed on disk since the library read it, and could not be read ({why})"))),
-            None if trashed => {
+            None => None,
+            Some(Some(why)) => Some((file.clone(), format!("{file} changed on disk since the library read it, and could not be read ({why})"))),
+            Some(None) if trashed => {
                 Some((file.clone(), format!("{file} changed on disk since the library read it, and its photo is in Recently Deleted")))
             }
-            None => match s.execute("photo.reload", &json!({"ids": [stale.0]})) {
+            Some(None) => match s.execute("photo.reload", &json!({"ids": [stale.0]})) {
                 Ok(reloaded) => reloaded["failed"].get(0).map(|f| {
                     let path = f["path"].as_str().map_or_else(|| file.clone(), str::to_string);
                     let why = f["error"].as_str().unwrap_or("it could not be read");
@@ -536,8 +555,12 @@ enum Proof {
     /// Its file holds other bytes than the render, or exists and can't be read (why): its stored content hash went stale
     /// and proves nothing.
     Stale(lightcraft_catalog::PhotoId, Option<String>),
-    /// The render's bytes, but not this photo's edit copy (same bytes alone don't make one), or a photo in the library
-    /// whose file is gone: never reused, restored or changed.
+    /// A photo in the library whose file is gone (and those sharing that file): its stored content hash, read from a file
+    /// that is no longer there, proves nothing about the render, which is added as a photo of its own. The photo is never
+    /// reused, relinked or changed: its file may be on a volume that is only offline, and it stays flagged as missing.
+    Gone(lightcraft_catalog::PhotoId),
+    /// The render's bytes, but not this photo's edit copy (same bytes alone don't make one): never reused, restored or
+    /// changed.
     NotReusable,
 }
 
@@ -555,21 +578,23 @@ fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str, origina
     // the file itself proves what the photo holds: the content hash import matched goes stale once an editor saves over
     // the file. A file that exists but can't be read proves nothing either way; a confirmed missing one is the case of a
     // trashed copy whose file is gone, which [`reused_copy`] relinks to the render when it restores it.
-    let same = if path == out {
-        Ok(true)
-    } else {
-        match Path::new(path).try_exists() {
-            Ok(false) => Err(None),
-            Ok(true) => crate::import_move::same_bytes(Path::new(out), Path::new(path)).map_err(|e| Some(e.to_string())),
-            Err(e) => Err(Some(e.to_string())),
-        }
+    // A match by the render's own path proves nothing about content (that record never read this file): the render is
+    // never placed at a path a record holds ([`edit_copy`]), so such a record was not made from it and is never reused.
+    if path == out {
+        return Proof::NotReusable;
+    }
+    let same = match Path::new(path).try_exists() {
+        Ok(false) => Err(None),
+        Ok(true) => crate::import_move::same_bytes(Path::new(out), Path::new(path)).map_err(|e| Some(e.to_string())),
+        Err(e) => Err(Some(e.to_string())),
     };
     let copy = match same {
         Ok(false) => return Proof::Stale(ph.id, None),
         Err(Some(why)) => return Proof::Stale(ph.id, Some(why)),
         Ok(true) => true,
         // (relinked only onto a path no other record holds, as import does)
-        Err(None) => ph.deleted && !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path == out)),
+        Err(None) if !ph.deleted => return Proof::Gone(ph.id),
+        Err(None) => !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path == out)),
     };
     // only a copy this command could have made (next to the original, named `<name>-Edit…`, or still stacked with the
     // original as Edit In left it, which survives a rename of either file)

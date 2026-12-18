@@ -2687,6 +2687,67 @@ fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_co
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a fresh library reads from `path` → (width, height, file size, content hash): what a record of that file holds.
+fn read_fresh(path: &str) -> (u32, u32, u64, Option<String>) {
+    let mut fresh = Session::new().with_fs();
+    fresh.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let p = fresh.catalog.photo(fresh.active().unwrap()).unwrap();
+    (p.width, p.height, p.file_size, p.content_hash.clone())
+}
+
+/// Review of #5593 (r9): the edit copy was trashed and its file deleted, then the original's crop changed. The vacant
+/// `beach-Edit.tif` is still the trashed record's path, so a render placed there was a path duplicate of that record,
+/// taken as proof of the same content: the record was restored for a file of other dimensions and content, keeping the
+/// old ones. A render is never placed at a path a library record holds (here it goes to `beach-Edit-2.tif`): the new
+/// content is added as a photo of its own, the trashed copy stays as it was, and it is all one undo step, undone exactly.
+#[test]
+fn external_edit_never_restores_a_trashed_copy_for_another_render_at_its_vacant_path() {
+    let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-vacant-path");
+    std::fs::remove_file(&first_path).unwrap();
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 0.5, 0.5], "angle": 0.0})).unwrap();
+    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
+    let catalog_before = s.catalog.photos().count();
+    let undo_before = s.undo.len();
+    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("Edit In adds the new render");
+    assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
+    let (id, path) = (PhotoId(again["id"].as_u64().unwrap()), again["path"].as_str().unwrap().to_string());
+    let p = s.catalog.photo(id).unwrap();
+    assert!(!p.deleted);
+    assert_eq!(p.source, lightcraft_catalog::Source::File { path: path.clone() });
+    assert_eq!((p.width, p.height, p.file_size, p.content_hash.clone()), read_fresh(&path), "the record holds what its file holds");
+    assert_ne!(path, first_path, "never at the path the trashed copy holds: {again}");
+    assert_ne!(id, first_id, "a photo of its own: {again}");
+    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "the trashed copy is left as it was");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photos().count(), catalog_before, "undo takes the new copy out");
+    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "and changes nothing else");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Review of #5593 (r9): an unchanged re-render after the copy was trashed and its file deleted still reuses that copy:
+/// restored, relinked to the render (placed beside the path the record held, never at it), and its record holds what the
+/// file holds. Undo puts it back in Recently Deleted at its old path.
+#[test]
+fn external_edit_again_relinks_a_trashed_copy_whose_file_is_gone_to_the_unchanged_render() {
+    let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-vacant-same");
+    std::fs::remove_file(&first_path).unwrap();
+    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
+    let undo_before = s.undo.len();
+    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("Edit In reuses the copy");
+    assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
+    assert_eq!(again["id"], json!(first_id.0), "the same copy: {again}");
+    let path = again["path"].as_str().unwrap().to_string();
+    let p = s.catalog.photo(first_id).unwrap();
+    assert!(!p.deleted, "restored");
+    assert_eq!(p.source, lightcraft_catalog::Source::File { path: path.clone() }, "relinked to the render");
+    assert_eq!((p.width, p.height, p.file_size, p.content_hash.clone()), read_fresh(&path), "the record holds what its file holds");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "the original and the render, nothing orphaned");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "undo is exact");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Review of #3628: the unchanged copy is still in the original's stack, but under it and collapsed. As for a new copy,
 /// the copy is put on top and the stack opened, so the editor's file shows in the grid.
 #[test]
