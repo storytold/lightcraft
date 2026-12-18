@@ -277,7 +277,8 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     let line = p.text(pos2(at.x, at.y + 24.0), Align2::LEFT_CENTER, &sub, t.font(12.0), t.text_dim);
     if real {
         // the line is painted: this puts what it says in the accessibility tree
-        ui.interact(line, ui.id().with("unnamed-status"), egui::Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &sub));
+        ui.interact(line, ui.scope_id().with("unnamed-status"), egui::Sense::hover())
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &sub));
     }
     if !list.ready && list.faces.is_empty() {
         let r = Rect::from_min_size(pos2(at.x, at.y + 38.0), vec2(120.0, 22.0));
