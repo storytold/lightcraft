@@ -4152,6 +4152,17 @@ fn a_connected_card_opens_the_import_review() {
 /// Clicking the folder being read again keeps the running read (and its progress).
 #[test]
 fn browsing_the_same_folder_again_does_not_restart() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct ReleaseProbe(Arc<AtomicBool>);
+
+    impl Drop for ReleaseProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     let mut h = demo([1200.0, 900.0]);
     let t = Duration::from_secs(10);
     let dir = std::env::temp_dir().join(format!("lc-browse-again-{}", std::process::id()));
@@ -4159,26 +4170,30 @@ fn browsing_the_same_folder_again_does_not_restart() {
     let img = lightcraft_raster::Rgba8::from_fn(8, 8, |x, y| [(x * 9) as u8, (y * 12) as u8, 80, 255]);
     let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
     std::fs::write(dir.join("a.png"), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
-    let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (g, n) = (gate.clone(), started.clone());
-    h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+    let release = ReleaseProbe(Arc::new(AtomicBool::new(false)));
+    let started = Arc::new(AtomicUsize::new(0));
+    let (gate, probes) = (release.0.clone(), started.clone());
+    h.app.session.media.file_probe = Some(Arc::new(move |_: &str| {
         let end = std::time::Instant::now() + Duration::from_secs(60);
-        while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
+        probes.fetch_add(1, Ordering::Relaxed);
+        while !gate.load(Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
     }));
     let browse = |h: &mut Headless| h.request("engine.execute", json!({"command": "library.browse", "params": {"path": dir.to_string_lossy()}}), t);
+    let scan_row = |h: &Headless| h.app.session.activity.list().iter().find(|task| task.kind == "scan").map(|task| task.id);
     assert_eq!(browse(&mut h)["result"]["scanning"], true);
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(h.step_until(t, |_| started.load(Ordering::Relaxed) > 0), "the first read did not reach the probe");
+    let first_scan = scan_row(&h).expect("the first read should still be active");
     assert_eq!(browse(&mut h)["result"]["scanning"], true);
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1, "the second click must not start another read");
-    gate.store(true, std::sync::atomic::Ordering::Relaxed);
-    h.settle(SETTLE);
+    for _ in 0..30 {
+        h.step();
+    }
+    assert_eq!(started.load(Ordering::Relaxed), 1, "the second click must not start another read");
+    assert_eq!(scan_row(&h), Some(first_scan), "the second click must keep the same scan active");
+    drop(release);
+    assert!(h.settle(SETTLE), "the scan did not finish after releasing the probe");
     assert_eq!(h.app.session.visible_cloned().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
