@@ -593,10 +593,11 @@ mod memory_budget_tests {
         assert_eq!(crate::memory::budget(), before, "nothing changed");
     }
 
-    /// A number in range is applied: the process-wide budget and this session's cache share. Run
-    /// in a process of its own, so the other tests in this one keep their budget.
+    /// A number in range is applied: the process-wide budget and this session's cache share; then
+    /// 0 goes back to the automatic budget. Run in a process of its own, so the other tests in this
+    /// one keep their budget.
     #[test]
-    fn a_memory_budget_in_range_is_applied() {
+    fn a_memory_budget_in_range_is_applied_and_0_goes_back_to_the_automatic_one() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "cmd::query::memory_budget_tests::applies_a_memory_budget_in_its_own_process", "--ignored", "--test-threads=1"])
             .env("LC_MEMORY_BUDGET_CHILD", "1")
@@ -606,9 +607,9 @@ mod memory_budget_tests {
         assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
-    /// The child of [`a_memory_budget_in_range_is_applied`].
+    /// The child of [`a_memory_budget_in_range_is_applied_and_0_goes_back_to_the_automatic_one`].
     #[test]
-    #[ignore = "run by a_memory_budget_in_range_is_applied in a process of its own"]
+    #[ignore = "run by a_memory_budget_in_range_is_applied_and_0_goes_back_to_the_automatic_one in a process of its own"]
     fn applies_a_memory_budget_in_its_own_process() {
         if std::env::var_os("LC_MEMORY_BUDGET_CHILD").is_none() {
             return;
@@ -625,5 +626,13 @@ mod memory_budget_tests {
             assert_eq!(r["cacheBudget"].as_u64(), Some(bytes / 2), "{r}");
             assert_eq!(crate::memory::budget() as u64, bytes);
         }
+        // 0, the one number below 64 that is accepted, leaves the explicit budget just set for the
+        // automatic one (#3072), as a fresh process computes it
+        let automatic = crate::memory::default_budget();
+        assert_ne!(crate::memory::budget(), automatic, "the budget set above is not the automatic one");
+        let r = s.execute("app.memoryBudget", &json!({ "mb": 0 })).unwrap();
+        assert_eq!(r["budget"].as_u64(), Some(automatic as u64), "{r}");
+        assert_eq!(r["cacheBudget"].as_u64(), Some(crate::memory::cache_share(automatic) as u64), "{r}");
+        assert_eq!(crate::memory::budget(), automatic);
     }
 }
