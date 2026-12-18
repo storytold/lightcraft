@@ -253,7 +253,7 @@ suggest names for the ones you have not:
   Within each group the people the face looks most like come first, each with its similarity as a percentage, and the
   box completes to the first one (`faces.rank` gives the ranking of every named person for a face; it uses only what the
   background scan has already embedded and never embeds anything). A face the scan has not looked at, or recognition
-  being off, gets the matching names alphabetically, without percentages. Up and Down walk the list, a click picks one. Enter saves (the
+  being off, gets the matching names alphabetically, without percentages. Up and Down walk the list (the name they are on is announced to a screen reader), a click picks one. Enter saves (the
   listed name, else the text), Esc cancels and restores what was there, a click outside saves text you changed and
   otherwise just closes the box. Tab and Shift-Tab save what you typed and move to the next or previous face of the
   photo; they never confirm a suggestion you did not touch. A name that differs from an existing person only in

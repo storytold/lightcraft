@@ -182,6 +182,28 @@ fn the_list_is_walked_with_the_arrows_and_a_name_in_it_is_clicked() {
 }
 
 #[test]
+fn the_name_the_arrows_are_on_is_announced_and_the_focus_stays_in_the_field() {
+    use egui::accesskit::Live;
+    let (mut h, _) = loupe([None, None, None]);
+    h.view.ctx.enable_accesskit();
+    open(&mut h, 0);
+    type_text(&mut h, "a");
+    let said = |h: &Headless| -> Vec<String> {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        tree.nodes.iter().filter(|(_, n)| n.live() == Some(Live::Polite)).filter_map(|(_, n)| n.value().map(str::to_string)).collect()
+    };
+    let focus = h.view.accesskit.as_ref().expect("accessibility tree").focus;
+    assert!(!said(&h).iter().any(|s| s.contains("Ann")), "nothing is chosen yet: {:?}", said(&h));
+    key(&mut h, "down");
+    let first = said(&h);
+    assert!(first.iter().any(|s| s.starts_with("Ann Lee")), "{first:?}");
+    key(&mut h, "down");
+    let second = said(&h);
+    assert!(second.iter().any(|s| s.starts_with("Joanna Ann")) && !second.iter().any(|s| s.starts_with("Ann Lee")), "{second:?}");
+    assert_eq!(h.view.accesskit.as_ref().expect("accessibility tree").focus, focus, "the keyboard stays in the text field");
+}
+
+#[test]
 fn escape_is_the_only_cancel_and_leaves_what_was_there() {
     let (mut h, id) = loupe([Some("Zed"), None, None]);
     let undo = h.app.session.undo.len();
