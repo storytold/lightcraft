@@ -416,4 +416,52 @@ mod tests {
         assert!(until(|| watch.get_scanned().is_some()));
         assert_eq!(watch.get_scanned(), Some(vec![card("NIKON Z 8")]));
     }
+
+    #[test]
+    fn paths_on_mounted_devices_are_recognized_without_false_matches() {
+        let base = std::env::temp_dir().join(format!("lc-device-match-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let card_root = base.join("EOS_DIGITAL");
+        let dcim_file = card_root.join("DCIM/100CANON/IMG_0001.jpg");
+        let extra_file = card_root.join("PRIVATE/CLIP.jpg");
+        let sibling_file = base.join("EOS_DIGITAL_BACKUP/IMG_0001.jpg");
+        let local_file = base.join("local/IMG_0002.jpg");
+        for f in [&dcim_file, &extra_file, &sibling_file, &local_file] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mounted = vec![Device {
+            name: "EOS_DIGITAL".into(),
+            path: card_root.join("DCIM").to_string_lossy().to_string(),
+            root: card_root.to_string_lossy().to_string(),
+        }];
+
+        assert!(path_on_device(&card_root, &mounted), "the card mount point itself");
+        assert!(path_on_device(&dcim_file, &mounted), "a file inside DCIM");
+        assert!(path_on_device(&extra_file, &mounted), "a file elsewhere on the same card");
+        assert!(!path_on_device(&sibling_file, &mounted), "a sibling folder sharing the name prefix");
+        assert!(!path_on_device(&local_file, &mounted), "a local file");
+        assert!(!path_on_device(&dcim_file, &[]), "no mounted devices");
+
+        // Parent-dir traversal escaping the card must not match, while staying inside does.
+        assert!(!path_on_device(&card_root.join("../local/IMG_0002.jpg"), &mounted));
+        assert!(path_on_device(&card_root.join("DCIM/../PRIVATE/CLIP.jpg"), &mounted));
+
+        // Mixed paths: if any file is on a card, the batch counts as on a device.
+        assert!(any_on_device([&local_file, &dcim_file], &mounted));
+        assert!(!any_on_device([&local_file, &sibling_file], &mounted));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_to_card = base.join("shortcut_to_card");
+            let link_to_local = card_root.join("link_outside");
+            symlink(&dcim_file, &link_to_card).unwrap();
+            symlink(&local_file, &link_to_local).unwrap();
+            assert!(path_on_device(&link_to_card, &mounted), "symlink pointing onto a card");
+            assert!(!path_on_device(&link_to_local, &mounted), "symlink on a card pointing off it");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
