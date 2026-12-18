@@ -86,6 +86,17 @@
   be written to at all (or is a link) is refused before any photo is imported, naming it, since the import index must
   be saved there; a failed import-index write now names the file instead of reporting "invalid parameters".
 
+### Show in Folders lands on the photo
+- Photo ▸ Show in Folders, and the same item in a photo's right-click menu, now make that photo the active one in its
+  folder. From a multi-selection that is the photo you right-clicked, and the selected photos in that folder stay
+  selected (issue #3455).
+- The grid and the filmstrip scroll back to the photo, also when its folder was already shown and you had scrolled away
+  (issue #3456).
+- A photo hidden under the top of a collapsed stack is shown: its stack opens (issue #3457).
+- When the filter bar hides the photo in its folder, Show in Folders says so and asks you to clear or change the
+  filter, instead of showing the folder without a word. In the Map view, when its Location Filter hides the photo,
+  the message says so and asks you to set it to None.
+
 ## 0.23.0 (2026-12-13)
 
 ### The loupe stays smooth in a big library
@@ -114,17 +125,6 @@
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
   menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
   (issue #2652).
-
-### Show in Folders lands on the photo
-- Photo ▸ Show in Folders, and the same item in a photo's right-click menu, now make that photo the active one in its
-  folder. From a multi-selection that is the photo you right-clicked, and the selected photos in that folder stay
-  selected (issue #3455).
-- The grid and the filmstrip scroll back to the photo, also when its folder was already shown and you had scrolled away
-  (issue #3456).
-- A photo hidden under the top of a collapsed stack is shown: its stack opens (issue #3457).
-- When the filter bar hides the photo in its folder, Show in Folders says so and asks you to clear or change the
-  filter, instead of showing the folder without a word. In the Map view, when its Location Filter hides the photo,
-  the message says so and asks you to set it to None.
 
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's

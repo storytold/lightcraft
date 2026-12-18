@@ -2322,6 +2322,47 @@ fn show_in_folders_scrolls_the_grid_back_to_the_photo() {
     assert!((back - top).abs() < 300.0, "back at the photo: {top} → {away} → {back}");
 }
 
+/// The same in the loupe: the filmstrip, scrolled away from the active photo, comes back to it when Show in Folders
+/// is used with the photo and its folder unchanged (#3456).
+#[test]
+fn show_in_folders_scrolls_the_filmstrip_back_to_the_photo() {
+    let paths: Vec<String> = (0..300).map(|i| format!("/pics/trip/{i:03}.jpg")).collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut h = folders_app_sized(&refs, [1000.0, 700.0]);
+    activate(&mut h, "/pics/trip/000.jpg");
+    h.app.run("app.showInFolders", json!({})).unwrap();
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let top = h.app.film_scroll.unwrap_or_default();
+    // scroll far away from the active photo, with the wheel over the filmstrip
+    let strip = widget(&h, "filmstrip");
+    let r = h.request("ui.move", json!({"x": strip.center().x, "y": strip.center().y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..10 {
+        let r = h.request("ui.scroll", json!({"dy": -2000.0}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    // as when the menu is used: the pointer leaves the strip
+    let r = h.request("ui.move", json!({"x": 20.0, "y": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for _ in 0..60 {
+        h.step();
+    }
+    let away = h.app.film_scroll.unwrap_or_default();
+    assert!((away - top).abs() > 1000.0, "scrolled away: {top} → {away}");
+    h.app.run("app.showInFolders", json!({})).unwrap();
+    for _ in 0..300 {
+        h.step();
+        if h.app.film_scroll.is_some_and(|x| (x - top).abs() < 300.0) {
+            break;
+        }
+    }
+    let back = h.app.film_scroll.unwrap_or_default();
+    assert!((back - top).abs() < 300.0, "back at the photo: {top} → {away} → {back}");
+}
+
 /// A folder deeper than the tree goes has no row: the entry is disabled rather than failing.
 #[test]
 fn show_in_folders_is_disabled_for_a_folder_below_the_trees_depth() {
