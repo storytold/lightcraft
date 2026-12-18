@@ -90,7 +90,9 @@ fn set_exclusions(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(C, format!("{root}: no photo in the library was imported from it")));
             }
         }
-        s.commit("Set Folder Sync Exclusions", s.catalog.sync_exclusions_op(&root, keep))?;
+        let op = s.catalog.sync_exclusions_op(&root, keep);
+        s.prepare_upgrade(|journal| journal.needs_snapshot_for(std::slice::from_ref(&op)))?;
+        s.commit("Set Folder Sync Exclusions", op)?;
     } else if s.sync_exclusions_pending(&root) {
         // An identical retry adds no operation for run_command to track.
         s.persist()?;

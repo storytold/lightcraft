@@ -49,8 +49,8 @@ pub(crate) fn set_mode(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     let mode: SyncMode = serde_json::from_value(p["mode"].clone()).map_err(|_| "mode must be fast or full")?;
     if mode != app.ui.settings.sync_mode {
         let old = std::mem::replace(&mut app.ui.settings.sync_mode, mode);
-        if let Some(Dialog::SynchronizeFolder { path, name, disk, exclusions, .. }) = app.ui.dialog.clone()
-            && let Err(e) = open_with_exclusions(app, &path, &name, disk, exclusions)
+        if let Some(Dialog::SynchronizeFolder { path, name, disk, exclusions, exclusion_source, .. }) = app.ui.dialog.clone()
+            && let Err(e) = open_with_exclusions(app, &path, &name, disk, exclusions, exclusion_source)
         {
             app.ui.settings.sync_mode = old;
             return Err(e);
@@ -61,12 +61,22 @@ pub(crate) fn set_mode(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
 
 /// Open the dialog for folder `path` (called `name` in it) and start scanning.
 pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Result<(), String> {
-    let exclusions = app.session.catalog.sync_exclusions(path).join("\n");
-    open_with_exclusions(app, path, name, disk, exclusions)
+    let names = app.session.catalog.sync_exclusions(path).to_vec();
+    open_with_exclusions(app, path, name, disk, names.join("\n"), (app.session.library_generation(), names))
 }
 
 /// A mode change restarts the scan with the active policy but keeps the text being edited.
-fn open_with_exclusions(app: &mut LightcraftApp, path: &str, name: &str, disk: bool, exclusions: String) -> Result<(), String> {
+fn open_with_exclusions(
+    app: &mut LightcraftApp,
+    path: &str,
+    name: &str,
+    disk: bool,
+    exclusions: String,
+    exclusion_source: (u64, Vec<String>),
+) -> Result<(), String> {
+    if exclusion_source.0 != app.session.library_generation() {
+        return Err(crate::i18n::tr("The library changed. Reopen the folder in the original library.").to_owned());
+    }
     let input = SyncInput::new(&mut app.session, path, disk).map_err(|e| e.to_string())?;
     cancel(app);
     let mode = app.ui.settings.sync_mode;
@@ -86,6 +96,7 @@ fn open_with_exclusions(app: &mut LightcraftApp, path: &str, name: &str, disk: b
     let d = SyncChoice::default();
     app.ui.dialog = Some(Dialog::SynchronizeFolder {
         exclusions,
+        exclusion_source,
         path: path.to_string(),
         name: name.to_string(),
         disk,
@@ -186,10 +197,22 @@ fn progress(app: &LightcraftApp) -> Option<ScanStage> {
     })
 }
 
+fn exclusion_conflict(app: &LightcraftApp, dlg: &Dialog) -> Option<&'static str> {
+    let Dialog::SynchronizeFolder { path, exclusion_source: (library, original), .. } = dlg else { return None };
+    if *library != app.session.library_generation() {
+        return Some(crate::i18n::tr("The library changed. Reopen the folder in the original library."));
+    }
+    if original != app.session.catalog.sync_exclusions(path) {
+        return Some(crate::i18n::tr("The list of skipped subfolders changed. Reloading discards this draft and scans with the current list."));
+    }
+    None
+}
+
 /// Never run a sync from a preview made with a different set of exclusions.
 pub(crate) fn pending_exclusions(app: &LightcraftApp, dlg: &Dialog) -> bool {
-    matches!(dlg, Dialog::SynchronizeFolder { path, exclusions, .. }
-        if *exclusions != app.session.catalog.sync_exclusions(path).join("\n") || app.session.sync_exclusions_pending(path))
+    exclusion_conflict(app, dlg).is_some()
+        || matches!(dlg, Dialog::SynchronizeFolder { path, exclusions, exclusion_source, .. }
+        if *exclusions != exclusion_source.1.join("\n") || app.session.sync_exclusions_pending(path))
 }
 
 fn exclusion_field(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, name: &str, disk: bool, exclusions: &mut String) -> bool {
@@ -207,9 +230,10 @@ fn exclusion_field(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, name:
     }
     if crate::dialogs::dialog_button(ui, "button:syncSaveExclusions", "Save and Rescan") {
         let names: Vec<_> = exclusions.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        let before = app.session.commits();
         let saved = app.run_typed("folder.setSyncExclusions", json!({"path":path,"names":names}));
         // A failed write leaves the new settings active. A validation error keeps the draft.
-        if (saved.is_ok() || saved.as_ref().is_err_and(|e| e.kind == lightcraft_engine::ErrorKind::NotSaved))
+        if (saved.is_ok() || (saved.as_ref().is_err_and(|e| e.kind == lightcraft_engine::ErrorKind::NotSaved) && app.session.commits() != before))
             && let Err(e) = open(app, path, name, disk)
         {
             app.toast_error(ui.ctx(), e);
@@ -224,7 +248,10 @@ fn exclusion_field(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, name:
 
 /// The dialog's body.
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
-    let Dialog::SynchronizeFolder { path, name, disk, exclusions, counts, import_new, relink_moved, remove_missing, read_metadata } = dlg else {
+    let conflict = exclusion_conflict(app, dlg);
+    let Dialog::SynchronizeFolder { path, name, disk, exclusions, exclusion_source, counts, import_new, relink_moved, remove_missing, read_metadata } =
+        dlg
+    else {
         return;
     };
     let t = Tokens::get(ui.ctx());
@@ -233,6 +260,17 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     ui.label(egui::RichText::new(name.as_str()).strong());
     ui.label(egui::RichText::new(path.as_str()).color(t.text_dim));
     ui.add_space(6.0);
+    if let Some(message) = conflict {
+        let notice = ui.label(egui::RichText::new(message).color(t.caution));
+        crate::widgets::announce_live(&notice);
+        if exclusion_source.0 == app.session.library_generation()
+            && crate::dialogs::dialog_button(ui, "button:syncReloadExclusions", "Reload and Rescan")
+            && let Err(e) = open(app, path, name, *disk)
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        return;
+    }
     let mode = app.ui.settings.sync_mode;
     let modes = [
         craft::ui::contract::Entry::new(SyncMode::Full, crate::i18n::tr("Full").to_string()),
@@ -334,6 +372,9 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
 /// stale (the folder's photos changed meanwhile) is refused and made again, keeping the choices.
 /// A folder that is up to date has nothing to hand over: confirming it only closes the dialog.
 pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
+    if let Some(message) = exclusion_conflict(app, dlg) {
+        return Err(message.to_owned());
+    }
     if pending_exclusions(app, dlg) {
         return Err(crate::i18n::tr("Save the subfolder exclusions and rescan before synchronizing.").to_owned());
     }

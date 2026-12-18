@@ -286,6 +286,26 @@ fn scan(s: &mut Session, path: &str) -> Value {
 
 #[cfg(unix)]
 #[test]
+fn sync_exclusions_treat_a_backslash_inside_a_directory_as_literal() {
+    let dir = Scratch::new("literal-backslash");
+    let root = dir.path("Library");
+    let literal = dir.path(r"Library/x\EXPORTS/photo.png");
+    let skipped = dir.path("Library/x/EXPORTS/other.png");
+    write_png(&literal, 1);
+    write_png(&skipped, 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[root]})).unwrap();
+    s.execute("folder.setSyncExclusions", &json!({"path":root, "names":["EXPORTS"]})).unwrap();
+    std::fs::remove_file(&literal).unwrap();
+    std::fs::remove_file(&skipped).unwrap();
+    for mode in ["full", "fast"] {
+        let changes = s.execute("folder.scanChanges", &json!({"path":root, "mode":mode})).unwrap();
+        assert_eq!(paths(&changes, "missing").as_slice(), std::slice::from_ref(&literal));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn sync_exclusions_compare_directory_names_not_drive_letters() {
     let dir = Scratch::new("colon-in-name");
     let mut s = library(&dir);

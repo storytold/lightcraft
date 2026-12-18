@@ -455,6 +455,9 @@ pub enum Dialog {
         /// One excluded directory name per line. Save and rescan before applying new rules.
         #[serde(default)]
         exclusions: String,
+        /// The library and list that the draft was based on, including across mode changes.
+        #[serde(skip)]
+        exclusion_source: (u64, Vec<String>),
         /// What the scan found (`None` while it runs).
         counts: Option<SyncCounts>,
         import_new: bool,

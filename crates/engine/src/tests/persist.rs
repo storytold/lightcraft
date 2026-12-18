@@ -74,6 +74,53 @@ fn open(store: &Flaky, seed: bool) -> Session {
 }
 
 #[test]
+fn an_exclusion_waits_for_the_upgrade_and_does_not_block_a_rating() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "/photos/old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":22,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let change = json!({"path":"/photos", "names":["EXPORTS"]});
+    assert!(s.execute("folder.setSyncExclusions", &change).is_err());
+    assert!(s.catalog.sync_exclusions("/photos").is_empty());
+    assert!(s.unsaved().is_none());
+    s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+    store.set_failing(false);
+    s.execute("folder.setSyncExclusions", &change).unwrap();
+    let reopened = open(&store.crash_copy(), false);
+    assert_eq!(reopened.catalog.sync_exclusions("/photos"), ["EXPORTS"]);
+    assert_eq!(reopened.catalog.photo(id).unwrap().rating, 4);
+}
+
+#[test]
+fn retry_finds_an_unsaved_folder_record_inside_a_batch() {
+    use lightcraft_catalog::Op;
+
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    let root = "/photos/new";
+    let moved = s.catalog.sync_exclusions_op(root, vec!["EXPORTS".into()]);
+    store.set_failing(true);
+    s.commit("Move folders", Op::Batch { ops: vec![Op::Batch { ops: vec![moved] }] }).unwrap();
+    assert!(s.persist().is_err());
+    let current = s.execute("folder.syncExclusions", &json!({"path":root})).unwrap();
+    assert_eq!(current["pending"], true);
+    assert_eq!(s.execute("folder.syncExclusions", &json!({"path":"/unrelated"})).unwrap()["pending"], false);
+    let change = json!({"path":root, "names":["EXPORTS"]});
+    assert!(matches!(s.execute("folder.setSyncExclusions", &change), Err(EngineError::NotSaved(_))));
+    store.set_failing(false);
+    s.execute("folder.setSyncExclusions", &change).unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.sync_exclusions(root), ["EXPORTS"]);
+}
+
+#[test]
 fn retrying_the_same_sync_exclusions_reports_a_pending_write() {
     let store = Flaky::default();
     let mut s = open(&store, false);

@@ -268,6 +268,14 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     if !skipped.is_empty() {
         ids.retain(|id| {
             let Some(file) = labels.photo(*id).and_then(|p| p.library_file()) else { return true };
+            // Use the walker's native directory names when possible. A backslash in a
+            // Unix name is literal. Keep the catalog comparison for other spellings.
+            if let Ok(relative) = Path::new(file).strip_prefix(&folder)
+                && let Some(parent) = relative.parent()
+                && !parent.components().any(|c| c == std::path::Component::ParentDir)
+            {
+                return !parent.iter().any(|part| part.to_str().is_some_and(skip));
+            }
             let Some(mut parts) = lightcraft_catalog::query::folder_rest(file, &folder) else { return true };
             parts.pop(); // a file named like a skipped folder is still a file
             !parts.iter().any(|name| skip(name))
@@ -700,7 +708,19 @@ impl Session {
             return false;
         }
         let key = lightcraft_catalog::query::folder_key(path);
-        self.pending_log.iter().any(|op| matches!(op, Op::SetFolderRecord { folder, .. } if lightcraft_catalog::query::folder_key(folder) == key))
+        // A rename or move carries the folder records in the same batch as the relinks.
+        let mut batches = vec![self.pending_log.iter()];
+        while let Some(batch) = batches.last_mut() {
+            match batch.next() {
+                Some(Op::SetFolderRecord { folder, .. }) if lightcraft_catalog::query::folder_key(folder) == key => return true,
+                Some(Op::Batch { ops }) => batches.push(ops.iter()),
+                Some(_) => {}
+                None => {
+                    batches.pop();
+                }
+            }
+        }
+        false
     }
 
     /// The last scan ([`Session::folder_changes`]) if it is of folder `path` and still current:

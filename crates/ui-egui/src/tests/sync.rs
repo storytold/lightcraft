@@ -196,6 +196,51 @@ fn sync_exclusions_rescan_before_confirm_and_return_with_the_folder() {
 }
 
 #[test]
+fn a_new_exclusion_policy_requires_review_before_saving_or_syncing() {
+    let dir = Scratch::new("other-policy");
+    let path = dir.path("trip");
+    let mut h = imported_folder(&dir, || write_png(&dir.path("trip/EXPORTS/proof.png"), 3));
+    h.view.ctx.enable_accesskit();
+    open_and_scan(&mut h, &path);
+    h.app.run("folder.setSyncExclusions", json!({"path":path,"names":["EXPORTS"]})).unwrap();
+    let draft = h.app.ui.dialog.clone().unwrap();
+    let warning = crate::sync::confirm(&mut h.app, &draft).unwrap_err();
+    h.settle(SETTLE);
+    assert!(
+        h.view
+            .accesskit
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.live() == Some(egui::accesskit::Live::Polite) && node.label().or(node.value()) == Some(warning.as_str()) }),
+        "the conflict is announced to the person editing the list"
+    );
+    assert!(!shown(&h, "button:syncSaveExclusions"), "the untouched list must not clear the new policy");
+    assert!(shown(&h, "button:syncReloadExclusions"));
+    let reload = |h: &mut Headless| {
+        let response = h.request("ui.clickWidget", json!({"id":"button:syncReloadExclusions"}), T);
+        assert_eq!(response["ok"], true, "{response}");
+        assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))
+            && !shown(h, "button:syncReloadExclusions")));
+    };
+    reload(&mut h);
+    assert!(counts(&h).up_to_date());
+    if let Some(Dialog::SynchronizeFolder { exclusions, .. }) = &mut h.app.ui.dialog {
+        *exclusions = "Prints".into();
+    }
+    h.app.run("folder.setSyncExclusions", json!({"path":path,"names":["Published"]})).unwrap();
+    h.app.run("view.syncMode", json!({"mode":"fast"})).unwrap();
+    h.settle(SETTLE);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { exclusions, .. }) if exclusions == "Prints"));
+    assert!(!shown(&h, "button:syncSaveExclusions"));
+    assert_eq!(h.app.session.catalog.sync_exclusions(&path), ["Published"]);
+    reload(&mut h);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { exclusions, .. }) if exclusions == "Published"));
+    assert_eq!(counts(&h).new, 1);
+}
+
+#[test]
 fn a_scan_mode_change_keeps_the_unapplied_exclusion_draft() {
     let dir = Scratch::new("draft");
     let path = dir.path("trip");
@@ -518,6 +563,7 @@ fn a_synchronize_and_an_import_never_run_at_once() {
     assert!(h.app.import.is_some());
     let d = Dialog::SynchronizeFolder {
         exclusions: String::new(),
+        exclusion_source: (h.app.session.library_generation(), Vec::new()),
         path: dir.path("trip"),
         name: "trip".into(),
         disk: false,
