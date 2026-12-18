@@ -37,8 +37,11 @@ impl Default for ReportOptions {
 /// One log the report can take: its file name, size and last lines (read when the dialog opens).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogInfo {
+    /// The log's file name.
     pub name: String,
+    /// The log's full path.
     pub path: String,
+    /// The log's size on disk.
     pub bytes: u64,
     /// The last [`EXCERPT_LINES`] lines.
     pub tail: String,
@@ -227,8 +230,11 @@ fn title(what: &str) -> String {
 /// its start, then what happened is shortened, until it fits. `attached`: a report file goes with it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Issue {
+    /// The issue title: the first line of what happened, shortened.
     pub title: String,
+    /// The issue text: what happened, the system rows and the end of the log.
     pub body: String,
+    /// The link that opens the issue pre-filled.
     pub url: String,
 }
 
@@ -281,8 +287,8 @@ fn issue_with(rows: &[(String, String)], opts: &ReportOptions, log: Option<&LogI
     }
 }
 
-/// The report file's text: what happened, the system rows and each log (up to its last 4 MB, which its name
-/// says when it is longer).
+/// The report file's text: what happened, the system rows and each log under the name it is given (the caller
+/// puts the note that it is only the last 4 MB in the name when the log is longer).
 pub fn file_text(rows: &[(String, String)], opts: &ReportOptions, logs: &[(String, String)], when: &str) -> String {
     let home = home_dir();
     let private = |t: &str| if opts.private { redact(t, home.as_deref()) } else { t.to_string() };
@@ -420,8 +426,8 @@ fn write_new_report(dir: &std::path::Path, stamp: &str, bytes: &[u8]) -> Result<
     Err(format!("{}: no free name for the report file", dir.display()))
 }
 
-/// The Report a Bug dialog's body: what happened, the two choices, and a preview of the issue and the
-/// report file.
+/// The Report a Bug dialog's body: what happened, the two choices, a preview of the issue (its title and
+/// text), and the names and sizes of the logs the report file holds (their text is not previewed).
 pub fn dialog_body(ui: &mut egui::Ui, t: &crate::theme::Tokens, opts: &mut ReportOptions, rows: &[(String, String)], logs: &[LogInfo]) {
     use crate::i18n::tr;
     ui.set_min_width(520.0);
@@ -438,6 +444,9 @@ pub fn dialog_body(ui: &mut egui::Ui, t: &crate::theme::Tokens, opts: &mut Repor
         .show(ui);
     let r = ui.checkbox(&mut opts.private, tr("Hide my home folder and photo file names"));
     crate::widgets::register(ui, "check:reportBugPrivate", r.rect);
+    if !opts.private {
+        ui.label(egui::RichText::new(tr("The issue is public: it will show your home folder and photo file names.")).color(t.caution));
+    }
     if logs.iter().any(|l| !l.current) {
         let r = ui.checkbox(&mut opts.previous_logs, tr("Also attach the logs of the two previous runs"));
         crate::widgets::register(ui, "check:reportBugPrevious", r.rect);
@@ -448,6 +457,7 @@ pub fn dialog_body(ui: &mut egui::Ui, t: &crate::theme::Tokens, opts: &mut Repor
     let chosen = chosen(logs, opts);
     let issue = issue(rows, opts, chosen.first().copied(), !chosen.is_empty());
     ui.label(egui::RichText::new(tr("The new issue")).color(t.text_label));
+    ui.label(egui::RichText::new(issue.title.as_str()).strong().color(t.text_label));
     egui::ScrollArea::vertical().id_salt("reportBugPreview").max_height(200.0).show(ui, |ui| {
         ui.add(egui::Label::new(egui::RichText::new(issue.body.as_str()).monospace().size(11.0).color(t.text_label)).wrap());
     });
@@ -458,7 +468,7 @@ pub fn dialog_body(ui: &mut egui::Ui, t: &crate::theme::Tokens, opts: &mut Repor
         format!("{} {}", tr("The report file holds the same, and these logs (up to the last 4 MB of each):"), names.join(", "))
     };
     ui.label(egui::RichText::new(files).color(t.text_dim));
-    let r = ui.button(tr("Copy to Clipboard"));
+    let r = ui.button(tr("Copy issue text"));
     crate::widgets::register(ui, "button:reportBugCopy", r.rect);
     if r.clicked() {
         ui.ctx().copy_text(issue.body);
