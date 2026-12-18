@@ -2490,6 +2490,20 @@ impl Session {
         f
     }
 
+    /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]),
+    /// stacks aside: a member of a collapsed stack that matches is shown once the stack opens. Nothing is changed.
+    pub fn view_matches(&self, id: PhotoId) -> bool {
+        self.filter_matches(id) && self.catalog.photo(id).is_some_and(|p| self.narrow.as_ref().is_none_or(|rules| rules.matches(p, &self.catalog)))
+    }
+
+    /// [`Session::view_matches`] without the view's narrowing: the source, folder and filter bar alone. Relative
+    /// rules ("in the last N days") are asked at the session's clock, as [`Session::visible`] asks them.
+    pub fn filter_matches(&self, id: PhotoId) -> bool {
+        lightcraft_catalog::rules::set_now(Some((self.clock)()));
+        let f = self.view_filter(self.source, &self.filter);
+        self.catalog.photo(id).is_some_and(|p| f.matches(p, &self.catalog))
+    }
+
     /// The photos the People view lists people and unnamed faces from: the ones the view shows (its source over the
     /// filter bar), the person filter aside. Where the People view lists everyone ([`Session::people_follow_source`]),
     /// the filter bar alone.

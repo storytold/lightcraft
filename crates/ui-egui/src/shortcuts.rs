@@ -300,8 +300,10 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
 /// The framework's own window keys LightCraft's keymap gives to its commands: Classic's F6 hides the filmstrip, so
 /// the framework's pane move (F6 / Shift+F6) and menu-bar key (F10) are unbound wherever a LightCraft binding or
 /// alias uses the same key. Without this the key stage takes the press for the pane move and the app never sees it.
+/// Its Quit key is always unbound: LightCraft's own Quit asks about unfinished work, and the framework's would close the
+/// window when the app takes the frame's output (`LightcraftApp::open_requested_links`).
 pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::commands::CommandInput {
-    use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand};
+    use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
     let uses = |sc: &str| {
         let chord = parse(sc);
         chord.is_some()
@@ -312,6 +314,7 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
         .into_iter()
         .filter(|(_, sc)| uses(sc))
         .map(|(command, _)| command.id())
+        .chain([QuitCommand::Quit.id()])
         .collect();
     // One `Arc` per unbound set: the runtime rebuilds its keymap only when the `Arc` changes.
     static LAST: std::sync::Mutex<Option<(Vec<&'static str>, std::sync::Arc<craft::keymap::Overrides>)>> = std::sync::Mutex::new(None);
