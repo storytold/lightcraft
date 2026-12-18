@@ -6347,6 +6347,18 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
     assert_ne!(std::fs::read(old).unwrap(), bytes);
 }
 
+/// The verification handle prevents changes that Unix has to detect at commit,
+/// including opening the file to change just its modification time.
+#[cfg(windows)]
+fn assert_verified_dng_locked(dir: &Path, old: &Path, output: &[u8]) {
+    let incoming = dir.join("incoming.dng");
+    std::fs::write(&incoming, changed_dng_sample(output)).unwrap();
+    assert!(std::fs::remove_file(old).is_err());
+    assert!(std::fs::File::create(old).is_err());
+    assert!(std::fs::File::options().write(true).open(old).is_err());
+    assert!(std::fs::rename(incoming, old).is_err());
+}
+
 #[test]
 fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
     use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
@@ -6387,14 +6399,7 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         let second = job.prepare(&source[1..], &cancel);
         #[cfg(windows)]
         if *case == 5 {
-            // The verification handle prevents the changes that Unix has to detect
-            // when the batch commits, including changing just the modification time.
-            let incoming = dir.join("incoming.dng");
-            std::fs::write(&incoming, changed_dng_sample(&output)).unwrap();
-            assert!(std::fs::remove_file(&old).is_err());
-            assert!(std::fs::File::create(&old).is_err());
-            assert!(std::fs::File::options().write(true).open(&old).is_err());
-            assert!(std::fs::rename(incoming, &old).is_err());
+            assert_verified_dng_locked(&dir, Path::new(&old), &output);
         }
         let replacement = matches!(*case, 2 | 4).then(|| {
             let mut image = lightcraft_raw::decode(&raw).unwrap();
