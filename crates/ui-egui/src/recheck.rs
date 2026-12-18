@@ -17,9 +17,18 @@ pub fn tick(app: &mut LightcraftApp) {
         return;
     }
     app.ui.rechecked_library = Some(library);
-    // a demo or browser session has no files to read
+    start(app, |s| recheck::stale(s, false));
+}
+
+/// Use the same offline preview safeguards when revisiting a Local folder.
+pub fn browsed(app: &mut LightcraftApp, files: &[String]) {
+    start(app, |s| recheck::browsed_orfs(s, files));
+}
+
+fn start(app: &mut LightcraftApp, plan: impl FnOnce(&mut lightcraft_engine::Session) -> Vec<recheck::Stale>) {
     let Some(probe) = recheck::file_probe(&app.session) else { return };
-    let stale = recheck::stale(&mut app.session, false);
+    let library = app.session.library_generation();
+    let stale = plan(&mut app.session);
     if stale.is_empty() {
         return;
     }

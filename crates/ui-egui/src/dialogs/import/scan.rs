@@ -350,6 +350,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         if let Some(root) = app.session.browse.as_ref().map(|b| b.path.clone()) {
             let shown: Vec<String> = out.candidates.iter().map(|c| c.path.clone()).collect();
             app.session.note_browsed(&root, &shown);
+            crate::recheck::browsed(app, &shown);
         }
         // records of files gone from the folder (deleted or moved by another app) that nothing was changed on go,
         // as `library.browse` forgets them (issue #1392)

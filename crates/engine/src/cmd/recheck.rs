@@ -35,6 +35,29 @@ pub fn stale(s: &mut Session, all: bool) -> Vec<Stale> {
         .filter(|p| p.preview_only_stale() || (all && (p.preview_only.is_some() || p.format.eq_ignore_ascii_case("orf"))))
         .map(|p| p.id)
         .collect();
+    plan(s, ids)
+}
+
+/// Local skips imports for known files. Only check stale ORFs on the current listing,
+/// without opening unrelated folders or waking drives the user browsed in the past.
+pub fn browsed_orfs(s: &mut Session, files: &[String]) -> Vec<Stale> {
+    let listed: std::collections::HashSet<_> = files.iter().map(std::path::Path::new).collect();
+    let ids = s
+        .catalog
+        .photos()
+        .filter(|p| {
+            p.local
+                && !p.deleted
+                && p.format.eq_ignore_ascii_case("orf")
+                && p.preview_only_stale()
+                && matches!(&p.source, lightcraft_catalog::Source::File { path } if listed.contains(std::path::Path::new(path)))
+        })
+        .map(|p| p.id)
+        .collect();
+    plan(s, ids)
+}
+
+fn plan(s: &mut Session, ids: Vec<PhotoId>) -> Vec<Stale> {
     let mut items = super::reload::plan_ids(s, ids);
     for item in &mut items {
         // Copies can recover their pixels, but their independent metadata may have been cleared.
@@ -108,10 +131,6 @@ impl Rechecked {
 /// them, since a restored copy of the same file may still use the result. A completed older read leaves newer
 /// pending reads usable.
 pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo, String>)>) -> Result<Rechecked> {
-    apply_results(s, results, false)
-}
-
-fn apply_results(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo, String>)>, include_local: bool) -> Result<Rechecked> {
     let mut ops = Vec::new();
     let mut out = Rechecked::default();
     let mut results: Vec<_> = results.into_iter().filter_map(|(item, info)| info.ok().map(|info| (item, info))).collect();
@@ -130,7 +149,8 @@ fn apply_results(s: &mut Session, results: Vec<(Stale, std::result::Result<Probe
     }
     let result = if ops.is_empty() { Ok(()) } else { s.apply_system(Op::Batch { ops }) };
     super::reload::finish_reads(&mut s.reload_tickets, accepted, result)?;
-    out.cleared.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.develops_raw() && !p.deleted && (include_local || !p.local)));
+    out.cleared
+        .retain(|id| s.catalog.photo(*id).is_some_and(|p| p.develops_raw() && !p.deleted && (!p.local || p.format.eq_ignore_ascii_case("orf"))));
     for id in &out.updated {
         s.media.forget(*id);
     }
@@ -145,7 +165,7 @@ fn recheck(s: &mut Session, p: &Value) -> Result<Value> {
     let listed = stale(s, all);
     let n = listed.len();
     let checked = probe_job(s, fp, listed)();
-    let mut r = apply_results(s, checked.results, all)?.to_json();
+    let mut r = apply(s, checked.results)?.to_json();
     if !checked.deferred.is_empty() {
         r["deferred"] = json!(checked.deferred);
     }
@@ -159,7 +179,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Recheck Preview-Only Raws",
         [],
         None,
-        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app does this in the background when a library opens; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata (except legacy shutter text, which is repaired), develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now), deferred?: [[id, reason]] (existing offline preview could not be upgraded)}",
+        "{all?: bool} — probe again library preview-only raws and ORFs whose support another app or decoder version checked (the app checks the library on open and Local ORFs on a folder visit; `all` rechecks every library preview-only raw and ORF and includes Local ORFs), and journal their refreshed source facts without creating an undo step; virtual-copy metadata (except legacy shutter text, which is repaired), develop settings, and history are kept; files that cannot be read are left for next time → {checked, updated: [ids], cleared: [ids] (develop from their raw data now), deferred?: [[id, reason]] (existing offline preview could not be upgraded)}",
         always,
         recheck
     )]

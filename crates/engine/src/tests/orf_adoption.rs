@@ -93,3 +93,55 @@ fn a_damaged_orf_sensor_still_imports_and_renders_its_embedded_preview() {
     assert_eq!(rendered.width.max(rendered.height), 320);
     assert!(lightcraft_codecs::decode(&rendered.bytes, Default::default()).is_ok());
 }
+
+/// A folder that Local already knows skips import. Recover just its listed, stale ORFs
+/// without importing them again or reusing the Smart Preview of the embedded JPEG.
+#[test]
+fn revisiting_a_local_folder_recovers_compressed_orfs_in_place() {
+    use lightcraft_catalog::{APP_VERSION, Op};
+    let dir = super::TestDir::new("orf-local-upgrade");
+    let file = dir.join("camera.ORF");
+    std::fs::write(&file, crate::files::tests::compressed_orf()).unwrap();
+    let mut s = Session::new().with_fs();
+    let browse = json!({"path": file.parent().unwrap()});
+    assert_eq!(s.execute("library.browse", &browse).unwrap()["new"], 1);
+    let id = s.active().unwrap();
+    let p = s.catalog.photo(id).unwrap().clone();
+    assert!(p.local && p.develops_raw());
+    s.apply_system(Op::SetContent {
+        id,
+        width: p.width / 2,
+        height: p.height / 2,
+        file_size: p.file_size,
+        content_hash: p.content_hash.clone(),
+        preview_only: Some("Olympus compressed ORF".into()),
+        preview_checked: APP_VERSION.into(),
+    })
+    .unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    let proxies = dir.join("proxies");
+    s.media.smart_dir = Some(proxies.clone());
+    assert!(crate::cmd::recheck::browsed_orfs(&mut s, &["elsewhere.ORF".into()]).is_empty());
+    let premature = s.execute("library.smartPreviews", &json!({"id": id.0})).unwrap();
+    assert_eq!(premature["built"], 0, "sensor pixels cannot be saved as a preview-only proxy");
+    let old = crate::smart::sharded_file_path(&proxies, &before);
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    let proxy = crate::smart::encode(&lightcraft_raster::Rgb32f::filled(8, 8, [0.2; 3]), Some(&Default::default())).unwrap();
+    std::fs::write(&old, &proxy).unwrap();
+    let loader = s.media.file_loader.take();
+    let failed = s.execute("library.browse", &browse).unwrap();
+    assert_eq!(failed["deferred"][0][0], id.0);
+    assert!(s.catalog.photo(id).unwrap().preview_only_stale());
+    s.media.file_loader = loader;
+    assert_eq!(s.execute("library.browse", &browse).unwrap()["new"], 0);
+    let current = s.catalog.photo(id).unwrap();
+    assert!(current.local && current.develops_raw() && !current.preview_only_stale());
+    assert_eq!((current.width, current.height), (p.width, p.height));
+    assert_eq!(current.content_hash, before.content_hash);
+    assert_ne!(crate::smart::sharded_file_path(&proxies, current), old);
+    assert_eq!(std::fs::read(old).unwrap(), proxy);
+    std::fs::remove_file(file).unwrap();
+    s.media.forget(id);
+    let offline = s.media.source_ref(s.catalog.photo(id).unwrap(), SourceLevel::Preview).load_source().unwrap();
+    assert!(offline.from_proxy && offline.info.unwrap().raw);
+}
