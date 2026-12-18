@@ -60,10 +60,10 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | V. Preferences (PREF) | 6 | 2 | 2 | 2 | 1/1 (100%) | 4/5 (80%) |
 | W. Cloud & AI infrastructure (CLOUD / AI) | 1 | 0 | 1 | 2 | — | — |
 | X. Cross-cutting behaviours (BEHAV) | 22 | 8 | 1 | 1 | 7/8 (88%) | 7/10 (70%) |
-| Y. Menus | 88 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
+| Y. Menus | 89 | 1 | 3 | 8 | 47/47 (100%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 427 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
+| **Total** | 428 | 75 | 50 | 35 | 192/203 (95%) | 147/163 (90%) |
 
 Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.1%** of 552 in-scope rows — P0 97.3% of 203 · P1 94.2% of 163 · P2 60.8% of 185.
 
