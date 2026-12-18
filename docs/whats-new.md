@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### The Before view no longer shows your edits while it renders
+- Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
+  longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
+  the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
+  rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
+  original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
@@ -132,6 +139,14 @@
   menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
   (issue #2652).
 
+### The mouse's Back and Forward buttons go to the previous and next photo
+- The side buttons of a mouse now run Previous Photo and Next Photo, the commands ← and → run by default: Back shows
+  the previous photo and Forward the next one, in Loupe and Develop as in the grids, slideshows and the map. Before,
+  LightCraft ignored them. They keep these commands when the arrow keys are reassigned. Like the arrow keys, they do
+  nothing while a dialog or a text field has the keyboard, and they also do nothing while a menu is open or a drag is
+  under way. Pressed over a slider or another control, they only change the photo: the control under the pointer is
+  left as it was.
+
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
   preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
@@ -188,6 +203,11 @@
   vertical and makes a radial one a circle, and ⌥ (Alt) draws a linear one out both ways or a radial one from a
   corner. Esc puts the tool down, and one Undo removes the drawn gradient. By keyboard, and with L and R, a gradient
   is still placed at once.
+
+### The update prompt's What's new link opens the release notes
+- In the window that offers a new version, the What's new link (and Download, where the update can't install itself)
+  did nothing on the desktop app: they asked egui to open the page, which this build of the app can't do on its own.
+  They now open in your browser, as LightCraft's other links do (issue #3689).
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
@@ -1462,6 +1482,14 @@
 
 
 ## 2026-10-22
+
+### The People view follows the folder or album you are in
+- People lists the named people and unnamed faces of the photos the view shows: the folder, album, Picks or Recently
+  Added chosen in the sidebar, narrowed by the filter bar (issue #2516). The source's name follows the Named People
+  title. Before, the cards only followed the filter bar and Unnamed faces listed the whole library, so naming the faces
+  of one shoot meant scrolling past everyone else, and Show photos for someone from another shoot gave an empty grid.
+  All Photos, Missing Photos and Recently Deleted list everyone in the library, narrowed by the filter bar, which now
+  narrows Unnamed faces too.
 
 ### The crash log moved to the settings folder
 - The desktop app keeps `lightcraft-panics.log` in its settings folder now, next to `logs/`, instead of the system

@@ -30,7 +30,7 @@ pub struct UnnamedFace {
 /// What `faces.unnamed` said.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Unnamed {
-    /// Unnamed faces in the library (more than are listed when the list was cut).
+    /// Unnamed faces in the photos the view shows (more than are listed when the list was cut).
     pub total: usize,
     pub faces: Vec<UnnamedFace>,
     /// Look-alikes are next to each other.
@@ -63,19 +63,21 @@ pub fn parse(v: &Value) -> Unnamed {
     }
 }
 
-/// The unnamed faces, asked for again only when the catalog changed, or (while the scan runs and learns more faces) at
-/// most every few seconds, since putting look-alikes together looks at every pair.
+/// The unnamed faces in the photos the view shows (its source and filter bar), asked for again only when the catalog or
+/// the view changed, or (while the scan runs and learns more faces) at most every few seconds, since putting look-alikes
+/// together looks at every pair.
 pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
-    let (rev, indexed) = (app.session.catalog.revision, app.caches.faces_indexed);
-    if let Some((r, i, at, list)) = &app.caches.unnamed
+    let (rev, scope, indexed) = (app.session.catalog.revision, app.caches.people_scope(&app.session), app.caches.faces_indexed);
+    if let Some((r, k, i, at, list)) = &app.caches.unnamed
         && *r == rev
+        && *k == scope
         && (*i == indexed || now - *at < 3.0)
     {
         return list.clone();
     }
-    let v = app.session.execute("faces.unnamed", &json!({})).unwrap_or(Value::Null);
+    let v = app.session.execute("faces.unnamed", &json!({"scope": "view"})).unwrap_or(Value::Null);
     let list = Arc::new(parse(&v));
-    if let Some((_, _, _, old)) = &app.caches.unnamed {
+    if let Some((_, _, _, _, old)) = &app.caches.unnamed {
         // Keep selections across unrelated edits and background detections, but never transfer
         // one to a different box that reuses its photo/index pair. Validate every refetch, since
         // recognition can also change display boxes/order without a catalog revision.
@@ -93,16 +95,14 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
         {
             app.ui.unnamed_anchor = None;
         }
-        if app.ui.unnamed_selected.is_empty() {
-            app.ui.unnamed_focus = false;
-        }
-    }
-    // what was selected and has since been named (or removed) is no longer selected
-    if app.caches.unnamed.is_none() && !app.ui.unnamed_selected.is_empty() {
+    } else if !app.ui.unnamed_selected.is_empty() {
         let present: std::collections::HashSet<_> = list.faces.iter().map(|f| (f.photo, f.index)).collect();
         app.ui.unnamed_selected.retain(|k| present.contains(k));
     }
-    app.caches.unnamed = Some((rev, indexed, now, list.clone()));
+    if app.ui.unnamed_selected.is_empty() {
+        app.ui.unnamed_focus = false;
+    }
+    app.caches.unnamed = Some((rev, scope, indexed, now, list.clone()));
     list
 }
 
@@ -147,7 +147,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     // the name the named faces suggest, when every selected face has the same one
     let suggested: Option<String> = {
-        let list = app.caches.unnamed.as_ref().map(|c| c.3.clone());
+        let list = app.caches.unnamed.as_ref().map(|c| c.4.clone());
         list.and_then(|l| {
             let names: std::collections::BTreeSet<Option<&str>> =
                 l.faces.iter().filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index))).map(|f| f.suggestion.as_deref()).collect();
@@ -457,7 +457,7 @@ mod tests {
         // A recognition-driven cache refresh changes only the display crop, not the catalog
         // revision or region. Seed the prior display crop and expire its embedding-count stamp.
         let revision = app.session.catalog.revision;
-        let (_, indexed, _, cached) = app.caches.unnamed.as_mut().unwrap();
+        let (_, _, indexed, _, cached) = app.caches.unnamed.as_mut().unwrap();
         *indexed = indexed.saturating_add(1);
         let old_view = lightcraft_geom::Rect { x0: 0.12, y0: 0.12, x1: 0.28, y1: 0.38 };
         Arc::make_mut(cached).faces[0].view = old_view;

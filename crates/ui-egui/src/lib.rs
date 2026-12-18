@@ -258,6 +258,12 @@ pub struct LightcraftApp {
     drop_cancel_requested: bool,
     /// Synthetic input events (from the control channel) injected one step per frame.
     pub synthetic: Vec<egui::Event>,
+    /// The mouse's side buttons, Back / Forward (`Extra1` / `Extra2`), pressed in this host frame's
+    /// input with no other mouse button down (presses made mid-drag are left out). These are the
+    /// mouse's buttons, not the top bar's Back / Forward (`view.back`).
+    /// [`Self::raw_input_hook`] takes their events out of egui's input, so no widget treats them
+    /// as a press (a slider would jump to the pointer, issue #3303); the shortcuts read them here.
+    pub(crate) side_button_presses: Vec<egui::PointerButton>,
     /// A gesture was canceled after its synthetic pointer press reached egui. The next
     /// [`Self::raw_input_hook`] cancels that press before egui's next input pass, without a
     /// `PointerMoved` (which can start a drag) or a `PointerButton` release (which can become a
@@ -684,7 +690,10 @@ pub struct Caches {
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
-    people: Option<(u64, lightcraft_catalog::Filter, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
+    /// The People view's cards, by library revision and what the view shows ([`Caches::people_scope`]).
+    people: Option<(u64, String, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
+    /// Whether the People view's photos change with the clock, by library revision and scope ([`Caches::people_scope`]).
+    people_clocked: Option<(u64, String, bool)>,
     suggestions: Option<(u64, std::sync::Arc<Vec<String>>)>,
     /// What the Add keyword box offers for the text typed in it, by library revision, the
     /// selection's keywords and that text.
@@ -737,8 +746,9 @@ pub struct Caches {
     pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
     /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
     pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
-    /// The unnamed faces: (catalog revision, faces indexed, when it was asked for, the list).
-    pub unnamed: Option<(u64, u64, f64, std::sync::Arc<panels::unnamed::Unnamed>)>,
+    /// The unnamed faces: (catalog revision, what the view shows ([`Caches::people_scope`]), faces indexed, when it was
+    /// asked for, the list).
+    pub unnamed: Option<(u64, String, u64, f64, std::sync::Arc<panels::unnamed::Unnamed>)>,
     /// The most photos the face scan has had left at once since it last finished (the progress bar's whole).
     pub faces_peak: u64,
     person_names: Option<(u64, std::sync::Arc<Vec<String>>)>,
