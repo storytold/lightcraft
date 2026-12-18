@@ -303,9 +303,12 @@ on there and then). The loupe's name box offers the same ("Set up name suggestio
 does a person's page.
 
 **People** shows a card for each named person (their face, with the number of photos they are in on the picture) and, below
-a line, the **Unnamed faces**: every face nobody has named, as cropped pictures. With recognition running, faces that look
-alike are next to each other (put in order by looking at every pair, for up to the first 1,500 embedded faces), and a face
-the named ones recognise carries the name they suggest along its bottom edge; click that name to accept it for that face.
+a line, the **Unnamed faces**: every face nobody has named, as cropped pictures. With recognition running, the faces
+the named ones recognise come first, the most certain suggestion first (different names mixed), each carrying the name
+they suggest along its bottom edge; click that name to accept it for that face. Then come the faces nothing is suggested
+for, with faces that look alike next to each other (put in order by looking at every pair, for up to the first 1,500 of
+them), and last the faces not embedded yet. Every embedded unnamed face is compared with the named people for this, not
+only the ones listed, so a face that clearly matches someone is at the top however many unnamed faces there are.
 To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed), type a
 name in the bar that appears (people already named complete as you type), press Enter: all of them are named at once, as
 one undo step. Selecting names nothing.
@@ -313,7 +316,9 @@ one undo step. Selecting names nothing.
 The faces are put in order on a thread of their own, so the window never waits for it. After an edit the last finished
 order stays on screen, without the faces just named, until the new one comes in; opening People before there is an order
 says "Putting the faces in order…" until the first one is ready. A run compares only what changed since the last one:
-after a naming, the unnamed faces are compared with that person again and with nobody else. While the scan runs, the list
+after a naming, the unnamed faces are compared with that person again and with nobody else. For each face the run keeps
+its four best people and a bound that everybody else is under, so what it keeps grows with the number of faces, not with
+faces times people; a face is compared with everybody again only when fewer than two of those are left above the bound. While the scan runs, the list
 takes in what the scan found at most every ten seconds, and at once when the scan is done.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
@@ -387,7 +392,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, wait?}` (`wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way; every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, wait?}` (`wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way; every unnamed face, the most certain suggestions first, then look-alikes together, then the faces not embedded yet; with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

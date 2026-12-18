@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### People: the likeliest names first
+- Unnamed faces start with the faces the named people recognise, the most certain suggestion first. The faces nothing
+  is suggested for follow, look-alikes next to each other as before. Every scanned unnamed face is compared with the
+  named people, so a clear match is at the top of the list even in a library with far more unnamed faces than are listed.
+
 ### Naming faces no longer makes the window wait
 - In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
   others stay where they are until the new order is ready. Only the faces the name can matter to are compared again.

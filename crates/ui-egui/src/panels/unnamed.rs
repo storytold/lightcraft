@@ -1,4 +1,4 @@
-//! The unnamed faces in the People view: every face nobody has named, as cropped pictures, with look-alikes next to each
+//! The unnamed faces in the People view: every face nobody has named, as cropped pictures, the likeliest names first and then look-alikes next to each
 //! other (once recognition has looked at them). Click faces to select them (Shift-click selects a range), type a name in
 //! the bar above, press Enter: they are all named at once, in one undo step. A face the named ones recognise carries the
 //! name they suggest; clicking that name accepts it for that face alone.
@@ -31,7 +31,7 @@ pub struct Unnamed {
     /// Unnamed faces in the library (more than are listed when the list was cut).
     pub total: usize,
     pub faces: Vec<UnnamedFace>,
-    /// Look-alikes are next to each other.
+    /// The faces are in order: the likeliest names first, then look-alikes next to each other.
     pub ordered: bool,
     /// Recognition is running.
     pub ready: bool,
@@ -270,7 +270,12 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     } else if waiting {
         crate::i18n::tr("Putting the faces in order…").to_string()
     } else if list.ordered {
-        "Faces that look alike are next to each other. Click to select, Shift-click for a range, then type a name.".to_string()
+        let order = if list.faces.iter().any(|f| f.suggestion.is_some()) {
+            crate::i18n::tr("The likeliest names come first, then faces that look alike are next to each other.")
+        } else {
+            crate::i18n::tr("Faces that look alike are next to each other.")
+        };
+        format!("{order} {}", crate::i18n::tr("Click to select, Shift-click for a range, then type a name."))
     } else {
         "Click faces to select them, Shift-click for a range, then type a name.".to_string()
     };

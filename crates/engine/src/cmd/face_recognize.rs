@@ -1,6 +1,6 @@
 //! Recognition commands: `faces.index` (embed the faces in the library), `faces.suggest` (who might an unnamed
 //! face be?), `faces.person` (one person's faces, and the unnamed faces that look like them), `faces.unnamed` (every
-//! unnamed face, look-alikes together) and `faces.setName` / `faces.nameFaces` (name one face, or many at once, which is
+//! unnamed face, the likeliest names first, then look-alikes together) and `faces.setName` / `faces.nameFaces` (name one face, or many at once, which is
 //! what teaches the suggestions). `faces.renamePerson` renames every in-library face of one person, or merges two
 //! people when asked.
 //!
@@ -189,7 +189,8 @@ const MAX_UNNAMED: usize = 3000;
 
 /// How the unnamed faces were laid out.
 struct Arranged {
-    /// Faces that look alike are next to each other (only the ones already embedded can be).
+    /// The faces are in order: the likeliest names first, then look-alikes next to each other (only the ones already
+    /// embedded can be).
     ordered: bool,
     /// Recognition is on and a model is loaded.
     ready: bool,
@@ -200,8 +201,8 @@ struct Arranged {
 }
 
 /// `faces.unnamed {limit?: 600, wait?: true}`: the faces nobody has named, to be named a group at a time. With recognition
-/// running, faces that look alike are next to each other, and a face the named faces recognise carries the name they
-/// suggest. With `wait: false` the answer is the last finished order, and `ordering` says when a newer one is on its way.
+/// running, the faces the named faces recognise come first, the most certain first, each with the name they suggest;
+/// then the others, look-alikes next to each other. With `wait: false` the answer is the last finished order, and `ordering` says when a newer one is on its way.
 fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     let limit = p.get("limit").and_then(Value::as_u64).map_or(600, |n| usize::try_from(n).unwrap_or(600)).clamp(1, MAX_UNNAMED);
     let mut all: Vec<(u64, usize, lightcraft_geom::Rect)> = Vec::new();
@@ -305,7 +306,7 @@ mod imp {
     use super::super::face_detect::{LABEL, MARK};
     use super::super::face_models::{finish_downloads, installed_models, read_settings};
     use super::Similar;
-    use crate::faces_arrange::{Embedding, Input, MAX_ARRANGED, Person};
+    use crate::faces_arrange::{Embedding, Input, Person};
     use crate::faces_worker::{Done, EDGE, PREFETCH, Pace, Prepared, Worker, max_workers, process, target_workers};
     use crate::{Result, Session};
 
@@ -835,8 +836,9 @@ mod imp {
         people
     }
 
-    /// Put the unnamed faces `all` in order of likeness (the ones already embedded; the rest follow in photo order) and
-    /// find a name for those the named faces recognise, for the first `limit` of them.
+    /// Put the unnamed faces `all` in order: those the named faces recognise first, the most certain first, then the
+    /// others by likeness (the ones already embedded; the rest follow in photo order). Every embedded face is compared
+    /// with the named people, whether or not it is among the first `limit`, so the most certain ones are.
     ///
     /// That is worked out on a thread of its own ([`crate::faces_arrange`]). With `wait` this waits for it; without, the
     /// faces are put as the last finished run had them, those it did not know after them, and `ordering` says that a run
@@ -857,7 +859,7 @@ mod imp {
                 if !s.faces.arrange.is_running() {
                     let input = Input {
                         people: named_people(s),
-                        faces: embedded.iter().flatten().take(MAX_ARRANGED).cloned().collect(),
+                        faces: embedded.iter().flatten().cloned().collect(),
                         threshold: embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD),
                         margin: DEFAULT_MARGIN,
                     };
@@ -1273,7 +1275,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unnamed Faces",
             [],
             None,
-            "{limit?: 600, wait?: true} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready, ordering} — the faces nobody has named; with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `view` is the box to show the face by. Name them with `faces.nameFaces`",
+            "{limit?: 600, wait?: true} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready, ordering} — the faces nobody has named; with recognition running, the faces the named ones recognise come first, the most certain first, each with the name they suggest, then the others with look-alikes next to each other. Every embedded unnamed face is compared with the named people, not only the ones listed. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `view` is the box to show the face by. Name them with `faces.nameFaces`",
             super::always,
             unnamed
         ),

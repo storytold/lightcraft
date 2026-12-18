@@ -202,7 +202,7 @@ fn until_the_first_order_is_ready_the_section_says_so_and_offers_nothing_to_sele
     // a newer order being worked out leaves the last one on screen
     p.list.ordered = true;
     p.frame(vec![], Pass::Real);
-    assert!(p.view.painted_text().join(" ").contains("Faces that look alike are next to each other"));
+    assert!(p.view.painted_text().join(" ").contains("look alike are next to each other"));
     p.target("unnamed:selectAll");
 }
 

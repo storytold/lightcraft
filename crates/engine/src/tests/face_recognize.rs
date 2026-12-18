@@ -594,7 +594,9 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     let faces = r["faces"].as_array().unwrap();
     let at = |f: &Value| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap());
     let order: Vec<(u64, u64)> = faces.iter().map(at).collect();
-    // look-alikes are neighbours: the two like Bob are adjacent, and the three like Ann are adjacent; the unembedded one is last
+    // the faces the named ones recognise come first, the most certain first
+    assert_eq!(order.get(..2), Some(&[(b.0, 0), (c.0, 0)][..]), "{order:?}");
+    // then look-alikes are neighbours: the two like Bob are adjacent; the unembedded one is last
     let pos = |x: (u64, u64)| order.iter().position(|o| *o == x).unwrap();
     assert_eq!(pos((a.0, 1)).abs_diff(pos((b.0, 1))), 1, "{order:?}");
     assert_eq!(order.last(), Some(&(a.0, 2)), "{order:?}");
@@ -609,6 +611,9 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     // a limit cuts the list, not the count
     let r = s.execute("faces.unnamed", &json!({"limit": 2})).unwrap();
     assert_eq!((r["total"].clone(), r["faces"].as_array().unwrap().len()), (json!(5), 2));
+    // and the most certain suggestion is listed however short the list is
+    let r = s.execute("faces.unnamed", &json!({"limit": 1})).unwrap();
+    assert_eq!((at(&r["faces"][0]), r["faces"][0]["suggestion"]["name"].clone()), ((b.0, 0), json!("Ann")), "{r}");
     // switched off, the faces are still listed, in photo order, without suggestions
     s.execute("faces.enable", &json!({"enabled": false})).unwrap();
     let r = s.execute("faces.unnamed", &json!({})).unwrap();
