@@ -32,6 +32,14 @@
   rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
   original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
 
+### Your own crop aspect ratios
+- The Crop panel's aspect menu keeps ratios you save under a name: type the width, height and a name in the Custom
+  rows and press Save. Edit List at the bottom of the menu reorders and deletes them and hides built-in ratios you
+  don't use (Free and Original always show). The list is the same in every library. Picking a saved ratio puts its
+  name on the aspect button. Agents driving the app reach the same list with `crop.aspects`,
+  `crop.customAspect.save`, `crop.customAspect.delete`, `crop.customAspect.move` and `crop.builtinAspect.hide`; a
+  `lightcraft-cli` or MCP session keeps its own list only while it runs (issue #1854).
+
 ### Only you choose the program Edit In starts
 - A control-channel or MCP client can no longer make LightCraft start a program of its choosing (issue #2551). Edit In
   and Open Original in Other Editor accept an editor named by automation only when it is the one set in

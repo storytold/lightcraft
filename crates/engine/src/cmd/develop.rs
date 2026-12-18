@@ -55,7 +55,7 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
 /// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
 /// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
 /// the photos that could not be measured are returned with the reason.
-fn paste_ops(s: &mut Session, ids: &[PhotoId], partial: &Value, label: &str) -> (Vec<Op>, Vec<(PhotoId, String)>) {
+fn paste_ops(s: &mut Session, ids: &[PhotoId], partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
     let mut items: Vec<(PhotoId, DevelopSettings)> =
         ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, lightcraft_develop::apply_partial(&d, partial, 1.0)))).collect();
     let failed = super::negative::measure_unmeasured(s, &mut items, partial);
@@ -276,7 +276,7 @@ fn numbers(v: Option<&Value>) -> Option<Vec<f64>> {
 
 /// A width × height lock stored as hundredths. Rejects non-finite, non-positive and
 /// extreme (beyond 20:1) shapes, which would give an empty or unusable crop.
-fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
+pub(crate) fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
     let ratio = x / y;
     if !(x.is_finite()
         && y.is_finite()
@@ -291,6 +291,10 @@ fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
     let (a, b) = (to(x), to(y));
     if a < 1.0 || b < 1.0 || a > f64::from(u32::MAX) || b > f64::from(u32::MAX) {
         return Err(bad(c, "aspect numbers are out of range"));
+    }
+    // what is stored is the rounded pair: `[0.0149, 0.297]` is 1:19.9 as given, but 1:30 once it is `(1, 30)`
+    if !(1.0 / lightcraft_geom::MAX_RATIO..=lightcraft_geom::MAX_RATIO).contains(&(a / b)) {
+        return Err(bad(c, "aspect needs two positive numbers with a ratio between 1:20 and 20:1"));
     }
     Ok((a as u32, b as u32))
 }
@@ -1476,7 +1480,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if n > 0 {
                     s.commit("Paste from Previous", Op::Batch { ops })?;
                 }
-                let mut out = pasted(n, &failed);
+                failed.remember(s);
+                let mut out = pasted(n, &failed.listed);
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1504,7 +1509,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if n > 0 {
                     s.commit("Paste Settings", Op::Batch { ops })?;
                 }
-                Ok(pasted(n, &failed))
+                failed.remember(s);
+                Ok(pasted(n, &failed.listed))
             }
         ),
         cmd!(
@@ -1527,7 +1533,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if n > 0 {
                     s.commit("Sync Settings", Op::Batch { ops })?;
                 }
-                Ok(pasted(n, &failed))
+                failed.remember(s);
+                Ok(pasted(n, &failed.listed))
             }
         ),
         cmd!(
