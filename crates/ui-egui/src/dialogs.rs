@@ -309,8 +309,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
     }
     // The framework dialog mounts its own modal layer; this area only gives it a parent `Ui` (the root `Ui` is
     // disabled under a dialog by `prepare`).
+    let scope = dialog_id(dlg);
     host_ui(ctx, egui::Id::unique("lightcraft.dialog.host"), |ui| {
-        craft::ui::runtime::overlay::stack_place(ctx, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), || shell(app, ui, blocked));
+        craft::ui::runtime::overlay::stack_place(ui, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), scope, |ui| shell(app, ui, blocked));
     });
 }
 
@@ -805,8 +806,7 @@ fn below_title_bar(screen: egui::Rect, band: Option<egui::Rect>) -> egui::Rect {
 /// The bar's controls are disabled under a dialog, and the modal layer takes the hits of the layers
 /// below it: this keeps the bar a window handle (drag to move, double-click to zoom), above the
 /// modal like a sheet's title bar. A tall dialog reaching into the band keeps its own clicks: the
-/// handle is the band on either side of it, and isn't run while the pointer is on the dialog (each
-/// handle records whether the window may move, and one the pointer isn't in would say yes).
+/// handle is the band on either side of it, and isn't run while the pointer is on the dialog.
 fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
     // (egui lifts an area that wasn't there the frame before above the rest: a handle drawn again as the pointer leaves
     // the dialog would sit over an open dropdown and take the press meant for its item)
@@ -826,7 +826,7 @@ fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
         // (above the order the framework's dialogs are in: it lists its layers above every other area of their order,
         // and egui gives the layers under its modal no hits)
         egui::Area::new(egui::Id::unique("dialog-title-bar").with(i)).order(egui::Order::Tooltip).fixed_pos(part.min).show(ctx, |ui| {
-            craft_window::title_bar::empty_area(ui, part);
+            crate::title_bar::empty_area(ui, part);
         });
     }
 }
@@ -2355,9 +2355,10 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
             crate::theme::font_credits(app.chinese_font.is_some())
         ));
     let dialog = AboutDialog::new(&info, credits::framework_credits());
-    let ctx = root.ctx().clone();
     let (out, record) = craft::ui::runtime::inspect::record(root, egui::Id::unique("about-app-contract"), |ui| {
-        craft::ui::runtime::overlay::stack_place(&ctx, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), || dialog.show(ui))
+        craft::ui::runtime::overlay::stack_place(ui, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), dialog_id(&Dialog::About), |ui| {
+            dialog.show(ui)
+        })
     });
     // The framework dialog's window and its OK under the names every dialog has, with their real responses.
     if !root.is_sizing_pass() && !craft::ui::runtime::measure::active(root.ctx()) {

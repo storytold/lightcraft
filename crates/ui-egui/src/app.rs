@@ -970,15 +970,25 @@ impl LightcraftApp {
         self.perf.max_update_ms = self.perf.max_update_ms.max(self.perf.update_ms);
     }
 
-    /// Links opened through egui this pass (`Context::open_url`: the update prompt's What's New and
-    /// Download) go to the host's `open_url`, as LightCraft's own links do: the desktop build
-    /// leaves out egui's own link opener (eframe without default features), so egui drops them
-    /// (issue #3689). A host without `open_url` keeps them for its own integration.
+    /// Links opened this pass go to the host's `open_url`, as LightCraft's own links do: those asked of
+    /// the framework (its `Link`s, such as the update prompt's What's New), which waits for the app to
+    /// open them, and those asked of egui (`Context::open_url`, such as the prompt's Download): the
+    /// desktop build leaves out egui's own link opener (eframe without default features), so egui
+    /// drops them (issue #3689). A host without `open_url` keeps them for its own integration.
     fn open_requested_links(&mut self, ctx: &egui::Context) {
+        use craft::ui::runtime::{frame, open};
+
         if self.services.open_url.is_none() {
             return;
         }
         let mut urls = Vec::new();
+        for request in frame::take_output(ctx).opened {
+            if let open::OpenRequest::Url { url, .. } = request {
+                urls.push(url);
+            } else if let Err(e) = open::run(ctx, &request) {
+                self.toast_error(ctx, e);
+            }
+        }
         ctx.output_mut(|o| {
             o.commands.retain(|c| match c {
                 egui::OutputCommand::OpenUrl(open) => {
