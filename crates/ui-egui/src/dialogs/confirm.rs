@@ -204,7 +204,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             p["resetBursts"] = json!(reset_bursts);
             app.run("photo.analyze", p)
         }
-        Dialog::SmartRules { id, name, rules, parent, allow_matching, remove_missing, .. } => {
+        Dialog::SmartRules { id, name, rules, parent, allow_matching, remove_missing, remove_jpeg, .. } => {
             let name = if name.trim().is_empty() { "Smart Album".to_string() } else { name.trim().to_string() };
             if let Some(id) = *id
                 && super::no_match_album(app, Some(id)).is_some()
@@ -228,6 +228,9 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                     let mut criteria = json!({"ruleSet": rules});
                     if *remove_missing {
                         criteria["missing"] = serde_json::Value::Null;
+                    }
+                    if *remove_jpeg {
+                        criteria["jpegOnly"] = json!(false);
                     }
                     app.run("album.setRules", json!({"id": id, "name": name, "replace": true, "rules": criteria}))
                 }

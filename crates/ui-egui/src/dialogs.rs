@@ -1565,7 +1565,7 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
 
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
-    let Dialog::SmartRules { id, name, rules, instance, allow_matching, remove_missing, .. } = dlg else { return };
+    let Dialog::SmartRules { id, name, rules, instance, allow_matching, remove_missing, remove_jpeg, .. } = dlg else { return };
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if real {
         crate::dialogs::rules_editor::rules_reorder::bind(ui.ctx(), *instance);
@@ -1594,9 +1594,14 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
         smart_rules_no_match_body(app, ui, allow_matching, saved);
         return;
     }
-    // Keep the same constraints as album.setRules. A saved missing field must
-    // match even when the editor's rule group is set to Any or None.
+    // Keep the same constraints as album.setRules, even when the rule group
+    // is set to Any or None.
     let saved = id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
+    if saved.is_some_and(|f| f.jpeg_only) {
+        let mut keep = !*remove_jpeg;
+        dialog_check(ui, "field:smartJpeg", "JPEG photos only", &mut keep);
+        *remove_jpeg = !keep;
+    }
     if let Some(field) = saved.and_then(|f| f.missing.as_deref()) {
         let label = lightcraft_catalog::rules::choice_label("missing", field).unwrap_or(field);
         let text = crate::i18n::tr_format!("Missing {field}", field = crate::i18n::tr(label));
@@ -1606,7 +1611,7 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     }
     // problems, count and albums: cached until the catalog or the rules change (not per frame)
     let now = (app.session.clock)();
-    let view = app.caches.rules_view(&app.session.catalog, rules, *id, *remove_missing, &now);
+    let view = app.caches.rules_view(&app.session.catalog, rules, *id, *remove_missing, *remove_jpeg, &now);
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
     // a drag that began in another dialog is not this one's, whatever its rules say
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {

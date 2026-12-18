@@ -138,6 +138,34 @@ fn missing_filter_accepts_any_case_and_stores_the_key() {
 }
 
 #[test]
+fn editing_a_jpeg_album_keeps_its_file_type_unless_explicitly_cleared() {
+    let mut s = Session::new();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let id = s.execute("album.createSmart", &json!({"name":"JPEG picks"})).unwrap()["id"].as_u64().unwrap();
+    let album = lightcraft_catalog::AlbumId(id);
+    s.execute("album.setRules", &json!({"id":id,"replace":true,"rules":{"rating":4}})).unwrap();
+    let filter = s.catalog.album(album).unwrap().smart.as_ref().unwrap();
+    assert!(filter.jpeg_only, "editing a different rule must not widen the album");
+    assert_eq!(filter.rating, 4);
+    s.execute("album.setRules", &json!({"id":id,"replace":true,"rules":{"jpegOnly":false}})).unwrap();
+    assert!(!s.catalog.album(album).unwrap().smart.as_ref().unwrap().jpeg_only);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.album(album).unwrap().smart.as_ref().unwrap().jpeg_only);
+}
+
+#[test]
+fn a_jpeg_filter_on_photos_has_one_removable_type_chip() {
+    let mut s = Session::new();
+    s.execute("library.filter", &json!({"kind":"image","jpegOnly":true,"rating":3})).unwrap();
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert!(!chips.iter().any(|c| c.clear.get("kind").is_some() && c.clear.get("jpegOnly").is_none()));
+    let jpeg = chips.iter().find(|c| c.clear.get("jpegOnly").is_some()).unwrap();
+    s.execute("library.filter", &jpeg.clear).unwrap();
+    assert!(!s.filter.jpeg_only);
+    assert_eq!(s.filter.rating, 3);
+}
+
+#[test]
 fn editing_a_missing_metadata_album_keeps_its_condition() {
     let mut s = Session::with_demo();
     blank_titles_and_captions(&mut s);
