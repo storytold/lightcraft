@@ -168,7 +168,13 @@ pub fn header(ui: &mut egui::Ui, title: &str) {
     let t = Tokens::get(ui.ctx());
     let title = crate::i18n::tr(title);
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, t.semibold(15.0), t.text);
+    ui.painter().text(
+        pos2(r.left() + 24.0, r.center().y + 2.0),
+        Align2::LEFT_CENTER,
+        title,
+        Tokens::role(ui, craft::theme::TypeRole::Heading),
+        t.text,
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
     // Keep the label's bounds, and expose the title as a heading with a single spoken name.
     ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -201,7 +207,7 @@ pub fn fold_title(app: &mut LightcraftApp, ui: &egui::Ui, id: &str, r: Rect, res
     if resp.has_focus() {
         p.rect_stroke(r.shrink(2.0), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
     }
-    p.text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, t.semibold(15.0), t.text);
+    p.text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, Tokens::role(ui, craft::theme::TypeRole::Heading), t.text);
     let chevron = Rect::from_center_size(pos2(r.right() - 30.0, r.center().y + 2.0), vec2(14.0, 14.0));
     paint(p, chevron, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.icon);
     if craft::ui::contract::clicked(resp) {
