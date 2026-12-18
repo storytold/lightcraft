@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Develop compressed Olympus and OM System ORFs
+- Supported lossless ORFs now open with their sensor data. To update a photo previously marked **Preview only**,
+  connect the original and open its library or revisit its folder in Local. LightCraft keeps your edits and history
+  and updates existing Smart Previews. See [ORF support and recovery](orf-compression.md).
+
 ### Catalog format 23 remembers which raw a DNG came from
 - LightCraft now saves a content hash for both the original raw and the converted DNG. This lets Import recognise
   the raw after you reopen the library and lets Restore check that the DNG still matches.
