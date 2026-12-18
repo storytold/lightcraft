@@ -12,6 +12,18 @@
 - A floating-point DNG that LightCraft writes stores its white level as a whole number, as the DNG format requires,
   so strict readers accept it.
 
+### Captions from a Lightroom catalog
+- A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
+  lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the
+  catalog, which often doesn't have them (issue #4043).
+
+### The Before view no longer shows your edits while it renders
+- Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
+  longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
+  the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
+  rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
+  original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
@@ -87,6 +99,27 @@
   than at small ones. The mixer now works before Whites, as in Lightroom, where it used to come after it. This is part
   of rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to Current
   Process. See [The colour mixer](mixer-stage.md).
+
+### The mouse's Back and Forward buttons go to the previous and next photo
+- The side buttons of a mouse now run Previous Photo and Next Photo, the commands ← and → run by default: Back shows
+  the previous photo and Forward the next one, in Loupe and Develop as in the grids, slideshows and the map. Before,
+  LightCraft ignored them. They keep these commands when the arrow keys are reassigned. Like the arrow keys, they do
+  nothing while a dialog or a text field has the keyboard, and they also do nothing while a menu is open or a drag is
+  under way. Pressed over a slider or another control, they only change the photo: the control under the pointer is
+  left as it was.
+
+### The update prompt's What's new link opens the release notes
+- In the window that offers a new version, the What's new link (and Download, where the update can't install itself)
+  did nothing on the desktop app: they asked egui to open the page, which this build of the app can't do on its own.
+  They now open in your browser, as LightCraft's other links do (issue #3689).
+
+### The People view follows the folder or album you are in
+- People lists the named people and unnamed faces of the photos the view shows: the folder, album, Picks or Recently
+  Added chosen in the sidebar, narrowed by the filter bar (issue #2516). The source's name follows the Named People
+  title. Before, the cards only followed the filter bar and Unnamed faces listed the whole library, so naming the faces
+  of one shoot meant scrolling past everyone else, and Show photos for someone from another shoot gave an empty grid.
+  All Photos, Missing Photos and Recently Deleted list everyone in the library, narrowed by the filter bar, which now
+  narrows Unnamed faces too.
 
 ### Convert Negative
 - Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
@@ -713,6 +746,14 @@
   grid's Photo Below and Photo Above, which selected a single photo, so the survey shrank to that one photo
   (issue #3640).
 
+### Report a Bug
+- Help ▸ Report a Bug… (issue #1015), next to Send Feedback…: describe what happened and LightCraft saves a report
+  file with the system info and the logs (up to the last 4 MB of each), shows it in Finder or Explorer, and opens a
+  new GitHub issue in your browser filled in with what happened, the system info and the end of this run's log, for
+  you to check, attach the file to and submit. Your home folder and photo file names are hidden unless you untick the
+  box, and the dialog previews the issue and lists the logs the file takes. LightCraft uploads nothing itself; the
+  issue's text reaches GitHub when its page opens.
+
 ### The web version no longer offers a Lightroom catalog import it can't do
 - In LightCraft in the browser, File ▸ Import Lightroom Catalog… did nothing when chosen: the browser build can't read a
   Lightroom catalog and has no dialog to pick one. The item is now greyed out there, as Import from Folder… already
@@ -1251,6 +1292,11 @@
   their photos again.
 - A library that already holds such a loop opens as before; only what the albums on it show changes.
 ## 2026-10-23
+
+### Opening a library says so
+- Choosing a library in File ▸ Open Recent Library, or in the Open Library dialog, now closes the menu and says
+  which library is opening until it is open (issue #2718). A large library used to open with the menu still on
+  screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
 
 ### AI Denoise works out of the box
 - Turning on AI Denoise no longer asks for an ONNX model and a `denoise-model.json`: LightCraft's own built-in

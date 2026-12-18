@@ -350,6 +350,16 @@ sequence in a folder, or an AV1 video (no audio). It runs in the background and 
 `cmd_slideshow_exportStatus` gives the result (`pages`, `files`, or `frames` / `samples` / `seconds` for video) or the
 error. With `wait: true` the call blocks and replies with the result.
 
+### Find photos with missing metadata
+
+Pass `{"filter":{"missing":"caption"}}` to `query_photos` to find blank captions.
+Other choices are `gps`, `keywords`, `title`, `camera`, `lens`, `creator`, `copyright`,
+`rating`, `flag` and `label`. You can combine this with other filters.
+
+In Connect mode the app must confirm `missingMetadataApplied: true` on each
+`catalog.query` page that uses this filter or a Missing Value rule. If an older app
+omits the confirmation, the MCP server returns a tool error and withholds the photo IDs.
+
 ### Preview-only raws after an update
 
 A raw LightCraft couldn't decode when it was imported is shown from its embedded preview

@@ -61,6 +61,14 @@ pub(crate) struct Runtime {
     pub(crate) status_message: Option<String>,
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl Runtime {
+    /// Tests: show the startup prompt for `release`, as a startup check that found it would.
+    pub(crate) fn offer(&mut self, release: craft_update::Release) {
+        self.updater.offer(release);
+    }
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self {
@@ -138,7 +146,7 @@ pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
     #[cfg(target_arch = "wasm32")]
     {
         app.updates_rt.manual_window_open = true;
-        app.updates_rt.status_message = Some("Update check is not supported in the web browser.".into());
+        app.updates_rt.status_message = Some(crate::i18n::tr("Update check is not supported in the web browser.").into());
         Ok(Value::Null)
     }
 }
