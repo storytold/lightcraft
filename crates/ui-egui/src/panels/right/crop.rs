@@ -658,7 +658,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         app.ui.spots_threshold = v as f32;
     }
     if lightcraft_pipeline::negative::enabled(&d) {
-        film_defects(app, ui, id, interactive, &d);
+        film_defects(app, ui, id, interactive);
     }
     padded(ui, |ui| {
         tool_overlay_options(app, ui);
@@ -676,7 +676,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 
 /// Find Film Defects, for a converted negative: the button, whether to search the whole scan or the
 /// crop, and the sensitivity. The scan is searched on a worker (`film_defects.rs`).
-fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interactive: bool, d: &lightcraft_develop::DevelopSettings) {
+fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interactive: bool) {
     divider(ui);
     padded(ui, |ui| {
         ui.push_id(("remove-film-defects", id), |ui| {
@@ -696,8 +696,7 @@ fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interac
             {
                 let mut params = json!({"sensitivity": f64::from(app.ui.film_defect_sensitivity)});
                 if app.ui.film_defect_crop {
-                    let r = d.crop.geometry.rect;
-                    params["area"] = json!([r.x0, r.y0, r.x1, r.y1]);
+                    params["area"] = json!("crop");
                 }
                 if let Err(e) = app.run("spot.findFilmDefects", params) {
                     app.toast(ui.ctx(), e);
