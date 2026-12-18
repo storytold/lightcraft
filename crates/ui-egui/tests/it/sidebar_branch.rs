@@ -730,7 +730,10 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
         for stop in stops {
             // Section headers and lists each own one focusable collection. Match its actual
             // rectangle to the registered header or a row inside that collection.
-            if !h.app.widgets.iter().any(|(id, rect)| id == stop && focus.rect.contains(rect.center())) || !checked.insert(stop) {
+            if !h.app.widgets.iter().any(|(id, rect)| {
+                id == stop && focus.rect.contains(egui::pos2(focus.rect.center().x, rect.center().y)) && focus.rect.intersects(*rect)
+            }) || !checked.insert(stop)
+            {
                 continue;
             }
             let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
@@ -784,7 +787,7 @@ fn local_collapse_before_first_draw_is_not_undone_by_browse_reveal() {
 #[cfg(unix)]
 #[test]
 fn local_branch_command_keeps_literal_backslashes_distinct_from_nested_folders() {
-    let root = std::env::temp_dir().join(format!("lc-local-backslash-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("lc-local-backslash-{}\\", std::process::id()));
     let literal = root.join(r"a");
     let nested = root.join("a").join("b");
     std::fs::create_dir_all(literal.join("literal-child")).unwrap();
