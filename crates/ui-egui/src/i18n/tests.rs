@@ -1440,6 +1440,7 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
         crate::panels::notices::CLOSED_UNEXPECTEDLY,
         crate::panels::notices::CRASH_REPORTING_UNAVAILABLE,
         crate::panels::notices::MAP_SOURCE_UNAVAILABLE,
+        crate::panels::notices::SYSTEM_MENU_ROW_SHOWN,
     ]);
     // the activity rows of background jobs reach `tr` through the row's label
     labels.extend([crate::negative_task::CONVERT_LABEL, crate::negative_task::ROLL_LABEL]);
