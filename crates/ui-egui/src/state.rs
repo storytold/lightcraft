@@ -1117,6 +1117,13 @@ impl UiState {
         }
     }
 
+    /// Keep the second window's pane order across `ui.set` even when the right photo is active.
+    pub(crate) fn keep_second_compare(&mut self, current: &Self) {
+        if self.second_window && self.second_view == SecondView::Compare {
+            self.second_compare = current.second_compare;
+        }
+    }
+
     /// Whether photos, an album, a sidebar section or a keyword are being dragged.
     pub fn drag_active(&self) -> bool {
         self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
