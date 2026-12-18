@@ -119,16 +119,14 @@ impl Look {
     /// Whether the look changed `effective` (the settings [`effective`] gave, the look applied) at strength `k` (the
     /// fraction its profile applies it at: [`crate::imported::ImportedProfile::look_strength`]): `k` is above 0 and
     /// something of it is in them. A look whose only part is a point curve the photo has one of its own of (which
-    /// stays: [`Self::apply`]) applied nothing.
+    /// stays: [`Self::apply`]) applied nothing. That is what the resolution step recorded
+    /// ([`DevelopSettings::profile_look_applied`]), not what the resolved curve looks like: the photo's own curve can
+    /// equal the look's, and the look then still changed nothing.
     pub fn applied_to(&self, effective: &DevelopSettings, k: f64) -> bool {
         if self.is_empty() || k.is_nan() || k <= 0.0 {
             return false;
         }
-        if !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() {
-            return true;
-        }
-        let c = &effective.curve;
-        self.curves.iter().zip([&c.master, &c.red, &c.green, &c.blue]).any(|(theirs, mine)| theirs.as_ref().is_some_and(|t| scaled(t, k) == *mine))
+        !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() || effective.profile_look_applied
     }
 
     /// Whether the look changes anything.
@@ -140,7 +138,7 @@ impl Look {
     /// carries (compare with them to find what it leaves out).
     pub fn at_full(&self) -> DevelopSettings {
         let mut d = DevelopSettings::default();
-        self.apply(&mut d, 1.0);
+        let _ = self.apply(&mut d, 1.0);
         d
     }
 
@@ -170,8 +168,10 @@ impl Look {
         h.finish()
     }
 
-    /// `s` with this look applied at `k` (the Amount as a fraction, 0–2).
-    fn apply(&self, s: &mut DevelopSettings, k: f64) {
+    /// `s` with this look applied at `k` (the Amount as a fraction, 0–2). Returns whether it put anything in them: a
+    /// slider, black and white, a vignette style, or a point curve where the photo had none of its own.
+    fn apply(&self, s: &mut DevelopSettings, k: f64) -> bool {
+        let mut applied = !self.deltas.is_empty() || self.bw || self.vignette_style.is_some();
         for (id, d) in &self.deltas {
             if let Some(v) = controls::get(s, id) {
                 controls::set(s, id, v + d * k);
@@ -190,8 +190,10 @@ impl Look {
                 && identity(mine)
             {
                 *mine = scaled(c, k);
+                applied = true;
             }
         }
+        applied
     }
 }
 
@@ -221,7 +223,8 @@ pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a
         return out;
     };
     let mut out = out.into_owned();
-    look.apply(&mut out, k);
+    // (what the look put in, recorded where it is applied: see `Look::applied_to`)
+    out.profile_look_applied = look.apply(&mut out, k);
     Cow::Owned(out)
 }
 
