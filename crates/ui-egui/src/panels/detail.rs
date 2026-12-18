@@ -588,15 +588,24 @@ fn face_boxes(
             app.ui.name_edit = None;
             super::faces::take_step(app, ui.ctx(), setup);
         }
-        Some(RegionEdit::Remove(index)) => {
-            let _ = app.run("photo.removeRegion", json!({"id": id.0, "index": index}));
-        }
+        Some(RegionEdit::Remove(index)) => match app.run("photo.removeRegion", json!({"id": id.0, "index": index})) {
+            Ok(_) => app.toast(ui.ctx(), crate::i18n::tr("Region removed. Undo to restore it.")),
+            Err(e) => app.toast_error(ui.ctx(), e),
+        },
         Some(RegionEdit::Name(index, name)) => {
             app.ui.name_edit = None;
             let _ = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name}));
+            if let Some(current) = app.session.catalog.photo(id) {
+                masks::remember_face(ui.ctx(), current, index);
+            }
         }
         Some(RegionEdit::Resize(index, r)) => {
-            let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
+            if let Err(e) = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": r})) {
+                app.toast_error(ui.ctx(), e);
+            }
+            if let Some(current) = app.session.catalog.photo(id) {
+                masks::remember_face(ui.ctx(), current, index);
+            }
         }
         None => {}
     }
