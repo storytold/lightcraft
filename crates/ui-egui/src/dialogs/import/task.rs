@@ -467,6 +467,9 @@ fn xmp_warning_text(warning: &ImportWarning) -> String {
         ImportWarningCode::UnmappedXmp => {
             crate::i18n::tr_format!("XMP adjustments were not imported for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
         }
+        ImportWarningCode::SkippedXmpMetadata => {
+            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
+        }
     }
 }
 
@@ -495,7 +498,8 @@ fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> 
                 }
                 _ => "upright:unsupported".to_owned(),
             },
-            ImportWarningCode::UnmappedXmp => {
+            // the two unmapped buckets hold disjoint fields, so they share one set-shaped key
+            ImportWarningCode::UnmappedXmp | ImportWarningCode::SkippedXmpMetadata => {
                 let mut fields = w.fields.clone();
                 fields.sort_unstable();
                 format!("xmp:{}", fields.join("\u{1f}"))
@@ -557,11 +561,18 @@ fn warning_line(w: &ImportWarning, n: usize) -> String {
         ImportWarningCode::UnmappedXmp => {
             crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
         }
+        ImportWarningCode::SkippedXmpMetadata => {
+            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
+        }
     }
 }
 
 fn xmp_warnings_text(warnings: &[ImportWarning]) -> String {
-    let groups = grouped_warnings(warnings);
+    let mut groups = grouped_warnings(warnings);
+    // render-affecting warnings outrank bookkeeping before the cap bites, or six early
+    // metadata groups can push a lost adjustment into "+N more" (#4338 review); the sort is
+    // stable, so first-seen import order holds inside each class
+    groups.sort_by_key(|(w, _)| matches!(w.code, ImportWarningCode::SkippedXmpMetadata));
     let mut lines: Vec<String> = groups.iter().take(MAX_WARNING_LINES).map(|(w, n)| warning_line(w, *n)).collect();
     if groups.len() > MAX_WARNING_LINES {
         lines.push(crate::i18n::tr_format!("+{n} more", n = groups.len() - MAX_WARNING_LINES));

@@ -127,7 +127,7 @@ fn import(tag: &str, fields: &[&str]) -> (Headless, PathBuf, String) {
 /// files must not cover the viewer with N repeated lines (#3050).
 #[test]
 fn identical_warnings_are_one_counted_line() {
-    let (h, dir, text) = import("same", &["AutoToneDigest", "AutoToneDigest"]);
+    let (h, dir, text) = import("same", &["Look", "Look"]);
     assert_eq!(h.app.session.catalog.len(), 2, "both photos imported");
     assert!(text.contains("Import warnings (2):"), "{text}");
     assert!(text.contains("for 2 photos"), "{text}");
@@ -138,7 +138,7 @@ fn identical_warnings_are_one_counted_line() {
 /// One photo with a warning keeps the full per-photo message with its path.
 #[test]
 fn a_single_warning_keeps_the_photo_path() {
-    let (h, dir, text) = import("one", &["AutoToneDigest"]);
+    let (h, dir, text) = import("one", &["Look"]);
     assert_eq!(h.app.session.catalog.len(), 1, "the photo imported");
     assert!(text.contains("Import warnings (1):"), "{text}");
     assert!(text.contains("img0.png"), "the path is the actionability of a single warning: {text}");
@@ -191,6 +191,30 @@ fn a_warning_taller_than_the_canvas_keeps_its_summary_and_announces_the_full_tex
     check_summary(&h, "+1 more");
     let tree = h.view.accesskit.as_ref().expect("accessibility tree");
     assert!(tree.nodes.iter().any(|(_, n)| n.value() == Some(text.as_str()) && n.live() == Some(egui::accesskit::Live::Polite)));
+}
+
+/// Render-affecting warnings stay inside the cap even when bookkeeping came first (#4338
+/// review): six early metadata groups must not crowd a late lost adjustment into the
+/// "+N more" line.
+#[test]
+fn adjustments_outrank_bookkeeping_when_the_cap_bites() {
+    let (_, dir, text) = import_with(
+        "late",
+        &[
+            "crs:AutoToneDigest=\"a\"",
+            "crs:AutoToneDigestNoSat=\"b\"",
+            "crs:InputDigestVersion=\"1\"",
+            "crs:LocalInputDigestVersion=\"1\"",
+            "crs:AutoToneDigest=\"a\" crs:AutoToneDigestNoSat=\"b\"",
+            "crs:AutoToneDigestNoSat=\"b\" crs:InputDigestVersion=\"1\"",
+            "crs:Highlight2012=\"1\"",
+        ],
+    );
+    assert!(text.contains("Import warnings (7):"), "{text}");
+    assert!(text.contains("were not imported"), "the late lost adjustment is inside the six shown lines: {text}");
+    assert!(text.contains("was skipped"), "bookkeeping keeps its own lines: {text}");
+    assert!(text.contains("+1 more"), "one group is behind the cap: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The same camera profile on several photos is one counted line naming the profile (#3050).
@@ -365,4 +389,30 @@ fn the_toast_closes_from_the_keyboard_and_is_named() {
     assert!(node.label().is_some_and(|l| l.starts_with(crate::i18n::tr("Close"))), "{:?}", node.label());
     key(&mut h, "enter");
     assert_eq!(toast(&h), "", "Return on the ✕ dismissed the toast");
+}
+
+/// Bookkeeping that cannot change the render keeps its own message with its path and never
+/// claims an adjustment was dropped (#3050).
+#[test]
+fn a_metadata_only_warning_says_it_cannot_differ() {
+    let (h, dir, text) = import("meta", &["AutoToneDigest"]);
+    assert_eq!(h.app.session.catalog.len(), 1, "the photo imported");
+    assert!(text.contains("Import warnings (1):"), "{text}");
+    assert!(text.contains("Non-rendering XMP metadata was skipped") && text.contains("img0.png"), "{text}");
+    assert!(!text.contains("XMP adjustments were not imported"), "bookkeeping is not sold as a lost adjustment: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An adjustment and skipped bookkeeping on the same photos are two counted lines, each kind
+/// with its own wording (#3050).
+#[test]
+fn adjustments_and_metadata_get_separate_lines() {
+    let (h, dir, text) =
+        import_with("split-kinds", &["crs:Look=\"{i}L\" crs:AutoToneDigest=\"{i}\"", "crs:Look=\"{i}L\" crs:AutoToneDigest=\"{i}\""]);
+    assert_eq!(h.app.session.catalog.len(), 2, "both photos imported");
+    assert!(text.contains("Import warnings (4):"), "{text}");
+    assert!(text.contains("XMP adjustments were not imported for 2 photos: Look."), "{text}");
+    assert!(text.contains("Non-rendering XMP metadata was skipped for 2 photos: AutoToneDigest."), "{text}");
+    assert!(!text.contains("img0.png") && !text.contains("img1.png"), "counted lines carry no paths: {text}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
