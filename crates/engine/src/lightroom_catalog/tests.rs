@@ -1491,6 +1491,61 @@ fn inverted_radial_mask_keeps_its_inversion_on_import() {
 }
 
 #[test]
+fn legacy_brush_keeps_feather_flow_radius_density() {
+    // An LR4 catalog's brush correction names its settings BrushRadius, BrushFeather, BrushFlow,
+    // BrushDensity and BrushDabs; the values arrive in the modern Mask/Paint names.
+    let s = r#"s = { PaintBasedCorrections = { { What = "Correction", CorrectionAmount = 1, LocalExposure2012 = 0.25,
+        CorrectionMasks = { { What = "Mask/Paint", BrushRadius = 0.08, BrushFeather = 0.2, BrushFlow = 0.4,
+            BrushDensity = 0.6, BrushDabs = { "d 0.1 0.2", "d 0.3 0.6" } } } } } }"#;
+    let (partial, _) = mapped_settings(s, crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
+    let stroke = &partial["masks"][0]["components"][0]["shape"]["strokes"][0];
+    assert!(matches!(partial["masks"][0]["components"][0]["shape"]["kind"].as_str(), Some("brush")), "{partial}");
+    assert_eq!(stroke["points"], json!([{"x": 0.1, "y": 0.2}, {"x": 0.3, "y": 0.6}]), "{partial}");
+    let near = |v: &serde_json::Value, want: f64| (v.as_f64().unwrap() - want).abs() < 1e-9;
+    assert!(near(&stroke["size"], 0.08) && near(&stroke["flow"], 40.0) && near(&stroke["density"], 60.0), "{partial}");
+    assert!(near(&stroke["feather"], 20.0), "BrushFeather is a feather, stored as hardness 1 - 0.2: {partial}");
+}
+
+/// A usable legacy brush value must not be thrown away just because the modern
+/// key is present but empty: `alias_legacy_brush` should fall back to the legacy
+/// value when the modern one is unusable. Today the legacy value is dropped
+/// whenever the modern key exists at all.
+#[test]
+fn legacy_brush_uses_legacy_when_modern_is_empty() {
+    let mut v = lightcraft_meta::XmpValue::Struct(BTreeMap::from([
+        ("crs:BrushFlow".into(), lightcraft_meta::XmpValue::Text("0.4".into())),
+        ("crs:Flow".into(), lightcraft_meta::XmpValue::Text("".into())),
+    ]));
+    alias_legacy_brush(&mut v);
+    assert_eq!(
+        v.field("crs:Flow").and_then(lightcraft_meta::XmpValue::text),
+        Some("0.4"),
+        "the empty modern crs:Flow must not discard the usable legacy crs:BrushFlow"
+    );
+}
+
+#[test]
+fn brush_center_weight_is_hardness_not_feather_on_import() {
+    // #4892: CenterWeight 0 is a fully soft brush (feather 100), 1 a fully hard one (feather 0); a
+    // missing one is a 50 feather. An erase stroke (MaskValue 0) keeps its flow at full density.
+    let brush = |fields: &str| {
+        let s = format!(
+            r#"s = {{ PaintBasedCorrections = {{ {{ What = "Correction", CorrectionAmount = 1, LocalExposure2012 = 0.25,
+            CorrectionMasks = {{ {{ What = "Mask/Paint", Radius = 0.05, {fields} Dabs = {{ "d 0.1 0.2" }} }} }} }} }} }}"#
+        );
+        let (partial, _) = mapped_settings(&s, crate::crs::Target::RawAbsolute, 1.5, Orientation::Normal, 1.5, Orientation::Normal).unwrap();
+        partial["masks"][0]["components"][0]["shape"]["strokes"][0].clone()
+    };
+    let feather = |s: &serde_json::Value| s["feather"].as_f64().unwrap();
+    let soft = brush("CenterWeight = 0, Flow = 0.4, MaskValue = 1,");
+    assert_eq!((feather(&soft), soft["flow"].as_f64(), soft["erase"].as_bool()), (100.0, Some(40.0), Some(false)), "{soft}");
+    assert_eq!(feather(&brush("CenterWeight = 1, MaskValue = 1,")), 0.0);
+    assert_eq!(feather(&brush("MaskValue = 1,")), 50.0);
+    let erase = brush("CenterWeight = 0.5, Flow = 0.7, MaskValue = 0,");
+    assert_eq!((erase["erase"].as_bool(), erase["density"].as_f64(), erase["flow"].as_f64()), (Some(true), Some(100.0), Some(70.0)), "{erase}");
+}
+
+#[test]
 fn inverted_radial_with_flipped_false_is_inverted_once_on_import() {
     // #3592: Lightroom Classic 15.6 stores an inverted radial as `Inverted = true` with
     // `Flipped = false`. The catalog's `Inverted` is the component's inversion (#3862), and reading
@@ -1522,7 +1577,7 @@ fn lightroom_crop(g: CropGeometry, o: Orientation, w: f64) -> String {
 
 #[test]
 fn straightened_catalog_crops_round_trip() {
-    let g = CropGeometry { rect: Rect::new(0.2, 0.15, 0.7, 0.8), angle: 6.5 };
+    let g: CropGeometry = serde_json::from_value(json!({"rect": {"x0": 0.2, "y0": 0.15, "x1": 0.7, "y1": 0.8}, "angle": 6.5})).unwrap();
     for o in [Orientation::Normal, Orientation::Rotate90, Orientation::Rotate270, Orientation::Rotate180, Orientation::FlipH] {
         for angle in [6.5, -6.5] {
             let g = CropGeometry { angle, ..g };

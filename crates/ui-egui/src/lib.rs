@@ -252,6 +252,8 @@ pub struct LightcraftApp {
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
     /// its own, so it must not end a drag the window's pointer is still holding.
     drawing_offscreen: bool,
+    /// Pointer inactivity state for auto-hiding the cursor in full-screen preview (#5532).
+    fullscreen_cursor: app::FullscreenCursor,
     /// Escape seen before the framework routes the input away from egui.
     drop_cancel_requested: bool,
     /// Synthetic input events (from the control channel) injected one step per frame.
@@ -387,6 +389,8 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Control requests that asked to `wait` for the Lightroom task: answered with its result when it ends (#6003).
+    pub lightroom_waiting: Vec<std::sync::mpsc::Sender<Value>>,
     /// File ▸ Import Lightroom Catalog… with several catalogs chosen and the first one's destination confirmed:
     /// the ones still to import, bound to the import they follow ([`lightroom_import::Batch`]).
     pub lightroom_queue: Option<lightroom_import::Batch>,
@@ -719,6 +723,7 @@ pub struct Caches {
     pub faces_active: bool,
     pub faces_indexed: u64,
     pub faces_pending: u64,
+    pub faces_save_error: Option<String>,
     pub faces_next_pump: f64,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,

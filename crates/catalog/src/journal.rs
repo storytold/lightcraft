@@ -50,8 +50,8 @@
 //! no header of its own, and is appended to under a snapshot of this build's format. (Except
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
-//! except the ops that carry source facts, which an older build cannot replay: those are refused
-//! until a snapshot of this build's format is written.)
+//! except that a snapshot must upgrade it before appending what its readers cannot replay:
+//! source facts before v18, measured lens shading before v20.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -75,6 +75,7 @@
 //! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
+//! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -130,9 +131,12 @@ const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
 /// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
 const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
+/// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
+/// refuses the whole library on one.
+const ATTENUATION_FORMAT_VERSION: u32 = 20;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -336,6 +340,10 @@ enum ProtectedOp<T> {
     PinnedDenoise { change: T },
 }
 
+fn has_attenuation(lens: &lightcraft_develop::EmbeddedLens) -> bool {
+    lens.vignette.is_some_and(|v| matches!(v.k, lightcraft_develop::VignettePolynomial::Attenuation { .. }))
+}
+
 fn has_denoiser_pin(op: &Op) -> bool {
     match op {
         Op::AddPhoto { photo } => photo.settings_holders().any(|s| s.enhance.denoise_model.is_some()),
@@ -396,18 +404,23 @@ thread_local! {
     pub(crate) static RESYNC_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Total bytes of candidate suffixes `resync` may decode per damaged line: every attempt reads
-/// the rest of the line, so trying every candidate of a crafted line would make
+/// Total bytes of candidate suffixes `resync` may decode per damaged line: every
+/// attempt reads the rest of the line, so trying every candidate of a crafted line would make
 /// [`Journal::open`] quadratic in the line length (CWE-407). The budget is far above any
 /// fragment-plus-retry a failed append can leave, but caps the stall; past it the line reads as
 /// damage, which is handled safely.
 pub(crate) const MAX_SCAN: usize = 64 << 20;
 
+/// Total bytes of candidate suffixes `resync` may decode in one [`Journal::open`], across all its damaged lines (#5997):
+/// about two seconds of decoding, and far above what the fragments and retries of failed appends add up to in a real log,
+/// so a real log is not cut short by it. Past it the line reads as damage, which is handled safely.
+pub(crate) const MAX_OPEN_SCAN: usize = 1 << 30;
+
 /// A line that doesn't decode but ends with a whole record: a fragment of a failed append followed
 /// by the record that retried it (the retry re-encodes the same ops with the same `seq`s). Returns
 /// the fragment's length and the record, if that record continues the log (`seq <= last + 1`).
 /// The record's CRC must match, so damage is never mistaken for it.
-fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
+fn resync(line: &[u8], last: u64, budget: &mut usize) -> Option<(usize, (u64, Op))> {
     const START: &[u8] = b"{\"seq\":";
     // The retry record starts with the `{"seq":` marker, but that marker can also occur inside
     // the op body (a smart-album rule value such as `{"seq":1}`); then the last occurrence is
@@ -443,8 +456,13 @@ fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
         let Some(suffix) = line.get(i..) else { continue };
         scanned = match scanned.checked_add(suffix.len()) {
             Some(total) if total <= MAX_SCAN => total,
-            _ => break, // the budget is spent: stop trying further candidates
+            _ => break, // the line's budget is spent: stop trying further candidates
         };
+        let Some(left) = budget.checked_sub(suffix.len()) else {
+            *budget = 0; // so is the open's: `Journal::open` keeps the log when it sees this, rather than cut a tail it didn't finish reading
+            break;
+        };
+        *budget = left;
         let Ok(text) = std::str::from_utf8(suffix) else { continue };
         #[cfg(test)]
         RESYNC_CANDIDATES.with(|c| c.set(c.get() + 1));
@@ -721,6 +739,8 @@ impl Journal {
         let mut good_end = 0usize;
         let mut damaged_at: Option<usize> = None;
         let mut needs_newline = false;
+        // one budget for every damaged line of this log, so a crafted log can't spend it again on each line (#5997)
+        let mut resync_budget = MAX_OPEN_SCAN;
         while pos < log.len() {
             let (line_end, next, has_nl) = match log[pos..].iter().position(|b| *b == b'\n') {
                 Some(i) => (pos + i, pos + i + 1, true),
@@ -734,7 +754,7 @@ impl Journal {
             }
             let mut record = line.and_then(decode_record);
             if record.is_none()
-                && let Some((at, r)) = resync(&log[pos..line_end], j.seq)
+                && let Some((at, r)) = resync(&log[pos..line_end], j.seq, &mut resync_budget)
             {
                 // the torn start of a failed append, then the retried records (older builds
                 // appended them right after the fragment)
@@ -774,7 +794,8 @@ impl Journal {
                             Ok(Line::Bad) | Err(_) => {}
                         }
                     }
-                    if rest_has_good {
+                    // (a spent resync budget means the line was not fully looked at: kept as damage, not cut as a torn tail)
+                    if rest_has_good || resync_budget == 0 {
                         damaged_at = Some(pos);
                     }
                     break;
@@ -829,8 +850,8 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Appends are not refused meanwhile, except the ops that carry source facts
-            // ([`Journal::needs_snapshot_for`]; they wait for a snapshot): refusing every append would
+            // again). Only ops older readers cannot replay (source facts before v18, lens shading
+            // before v20) must wait for an upgrade ([`Journal::needs_snapshot_for`]): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
@@ -1026,16 +1047,21 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
-    /// Older readers cannot replay these source facts, so the library needs a current snapshot.
+    /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
+    /// must upgrade it first: source facts before v18, measured lens shading before v20. Always
+    /// false when the library is in this build's format. Other format changes need not block
+    /// writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
-        if !self.behind.is_some_and(|version| version < SOURCE_FACTS_FORMAT_VERSION) {
-            return false;
-        }
+        let Some(behind) = self.behind else { return false };
+        let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
+        let shading = behind < ATTENUATION_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
-                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } => return true,
-                Op::AddPhoto { photo } if photo.source_relative_wb.is_some() => return true,
+                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
+                Op::AddPhoto { photo } if facts && photo.source_relative_wb.is_some() => return true,
+                Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
+                Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -1049,7 +1075,7 @@ impl Journal {
             return Ok(());
         }
         if self.needs_snapshot_for(ops) {
-            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts")));
+            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts or lens shading")));
         }
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
@@ -1347,10 +1373,23 @@ mod tests_resync {
         }
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
-        assert_eq!(resync(&line, 4).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
         // a retry is still recognised past `last`: the fragment logs nothing valid, but the CRC
         // matches, so the double `Some` is only reached with `last >= 4`
-        assert_eq!(resync(&line, 100).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 100, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+    }
+
+    /// #5997: the scan budget is shared by the damaged lines of one log: what one line spends is gone for the next.
+    #[test]
+    fn resync_spends_one_budget_across_lines() {
+        let record = encode_record(5, &Op::Batch { ops: vec![] });
+        let mut line = Vec::from(b"torn fragment" as &[u8]);
+        line.extend_from_slice(record.as_bytes());
+        let mut budget = record.len() + 10;
+        assert!(resync(&line, 4, &mut budget).is_some(), "the first line fits the budget");
+        assert!(budget < record.len(), "and spends it: {budget}");
+        assert!(resync(&line, 4, &mut budget).is_none(), "the next line finds it gone");
+        assert_eq!(budget, 0, "and says so, so that `open` keeps the log instead of cutting it");
     }
 
     /// A retry record whose op body holds more than eight nested `{"seq":` markers (a
@@ -1375,6 +1414,6 @@ mod tests_resync {
         let mut line = Vec::from(b"torn fragment" as &[u8]);
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
-        assert_eq!(resync(&line, 4).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
     }
 }

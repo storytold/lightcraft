@@ -379,6 +379,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(id, "library.inspectLightroom" | "library.importLightroom") && params.get("wait").and_then(Value::as_bool) == Some(true) {
+                // the task runs on a worker: answered when it is done, not by holding this thread
+                let started = crate::lightroom_import::ask(app, id, &params, req.reply.clone());
+                ctx.request_repaint();
+                return started;
+            }
             if id == "library.findSimilar" {
                 // reads every photo: on a worker thread, answered when it is done
                 let started = crate::find_similar::ask(app, &params, req.reply.clone());

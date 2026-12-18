@@ -18,6 +18,7 @@ mod prefs;
 mod screenshot;
 mod shell;
 
+pub(crate) use frame::FullscreenCursor;
 #[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
@@ -130,6 +131,7 @@ impl LightcraftApp {
             missing_count_test_delay: None,
             shadow: None,
             drawing_offscreen: false,
+            fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
             pointer_cleanup: false,
@@ -191,6 +193,7 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
+            lightroom_waiting: Vec::new(),
             lightroom_queue: None,
             lightroom_results: Vec::new(),
             review_pending: None,
