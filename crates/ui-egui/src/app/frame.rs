@@ -354,6 +354,8 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            // the aspect ratios picked per photo are of the other library's photos, which share ids with these
+            self.ui.crop_aspect_picked.clear();
             self.ui.second_follow = crate::state::SecondFollow::Normal;
         }
         self.shown_library = Some(generation);

@@ -175,8 +175,86 @@ opt-level = 2
 debug = false
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+# Tests keep opt-level = 1: with `lightcraft-ui-egui` at 0 its headless tests do not finish within
+# the gate's time limits, even with the crates below at 1. `cargo build` and `cargo run` stay at 0.
+[profile.test]
+opt-level = 1
+
+# Keep CPU denoise and engine crates at opt-level = 1 so denoise cache tests stay within their 30s timeout.
+[profile.dev.package.lightcraft-denoise]
+opt-level = 1
+
+[profile.dev.package.lightcraft-denoise-core]
+opt-level = 1
+
+[profile.dev.package.lightcraft-engine]
+opt-level = 1
+
+# Keep core image/tile pipeline crates at opt-level = 1 so UI tile-rendering tests stay fast.
+[profile.dev.package.lightcraft-pipeline]
+opt-level = 1
+
+[profile.dev.package.lightcraft-raster]
+opt-level = 1
+
+[profile.dev.package.lightcraft-color]
+opt-level = 1
+
+[profile.dev.package.lightcraft-develop]
+opt-level = 1
+
+[profile.dev.package.lightcraft-raw]
+opt-level = 1
+
+# Keep the merge crate and the per-pixel geometry/codec/scene crates it uses at opt-level = 1 so
+# HDR/panorama merge tests do not run several times slower.
+[profile.dev.package.lightcraft-merge]
+opt-level = 1
+
+[profile.dev.package.lightcraft-geom]
+opt-level = 1
+
+[profile.dev.package.lightcraft-codecs]
+opt-level = 1
+
+[profile.dev.package.lightcraft-scenes]
+opt-level = 1
+
+# Keep the other crates the UI test suite renders and loads through at opt-level = 1: at 0 the
+# `lightcraft-ui-egui` headless tests (slideshow, masking, before/after, compare, loupe) ran
+# several times slower and the gate stopped on its time limit.
+[profile.dev.package.lightcraft-gpu]
+opt-level = 1
+
+[profile.dev.package.lightcraft-film]
+opt-level = 1
+
+[profile.dev.package.lightcraft-catalog]
+opt-level = 1
+
+[profile.dev.package.lightcraft-preview]
+opt-level = 1
+
+[profile.dev.package.lightcraft-meta]
+opt-level = 1
+
+[profile.dev.package.lightcraft-lensdb]
+opt-level = 1
+
+[profile.dev.package.lightcraft-slideshow]
+opt-level = 1
+
+[profile.dev.package.lightcraft-faces]
+opt-level = 1
+
+[profile.dev.package.lightcraft-segment]
+opt-level = 1
+
+[profile.dev.package.lightcraft-mcp]
+opt-level = 1
 
 [profile.release]
 debug = "line-tables-only"

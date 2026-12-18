@@ -607,19 +607,25 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
 /// Its output keeps framework activation through tooltip chains; a menu it opens is a framework `Menu`
 /// opened by its response with `Trigger::Click`.
 pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active, text_button::Face::Filled)
+    text_button::show(ui, id, label, None, active, text_button::Face::Filled)
+}
+
+/// A [`text_button`] showing `label` whose accessible name is `name` (already translated), for a row of buttons whose
+/// labels alone would read the same ("Delete" in every row) or are only a glyph ("↑"): the name says what it acts on.
+pub fn text_button_named(ui: &mut Ui, id: &str, label: &str, name: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, Some(name), active, text_button::Face::Filled)
 }
 
 /// A [`text_button`] with a 1 px outline, for a strip or card filled with the canvas colour: in
 /// Paper the plain button fill is within 1.01:1 of the canvas and would read as bare text.
 pub fn text_button_outlined(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active, text_button::Face::Outlined)
+    text_button::show(ui, id, label, None, active, text_button::Face::Outlined)
 }
 
 /// A [`text_button`] of the same size with no fill until hovered, for actions beside the thing
 /// they act on (a header's Reset, a banner's action): the Ghost rule in `button.rs`.
 pub fn text_button_quiet(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active, text_button::Face::Quiet)
+    text_button::show(ui, id, label, None, active, text_button::Face::Quiet)
 }
 
 /// The width of a [`text_button`] whose label is `text_width` wide.
