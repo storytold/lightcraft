@@ -3,6 +3,25 @@ use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 
 mod core;
 
+/// Copy the active photo with the current draft. Leave the file export open and unchanged.
+pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &super::Dialog) {
+    use lightcraft_engine::export::{ExportOptions, MetadataPolicy};
+
+    let super::Dialog::Export { opts, full_size, resize, photos: None, .. } = dlg else { return };
+    if !opts.format.is_rendered() {
+        return;
+    }
+    // The clipboard never receives file metadata, destinations or naming preferences.
+    let pixels = ExportOptions { metadata: MetadataPolicy::None, ..opts.clone() };
+    let mut params = export_dialog_params(&pixels, *full_size, resize, 0);
+    if let Some(fields) = params.as_object_mut() {
+        fields.retain(|key, _| crate::export_task::clipboard_option(key));
+    }
+    if let Err(e) = app.run("app.copyPhoto", params) {
+        app.toast_error(ctx, e);
+    }
+}
+
 /// How many watermark previews for `ctx` are still rendering on their worker threads. The headless
 /// harness waits for them ([`crate::headless::Headless::busy`]): a render that lands after a test has
 /// scrolled to a field moves every row under the preview, and the field is no longer where the test clicks.

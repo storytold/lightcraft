@@ -526,7 +526,7 @@ visible menu bar yet: the menu model is only exposed through the control channel
 | MENU-FILE-NEWFOLDER | New Folder… | P0 | ✅ | `cmd:dialog.newFolder` | ⇧⌘N |
 | MENU-FILE-NEWSMART | New Smart Album… | P1 | ✅ | `cmd:dialog.newSmartAlbum` | saves the current view (source + filter) |
 | MENU-FILE-IMPORTPROFILES | Import Profiles & Presets… | P1 | ✅ | `cmd:file.importPresets` | presets in every common format and .cube LUT profiles (see LR-IMP-PROFILES) |
-| MENU-FILE-EXPORT | Export… | P0 | ✅ | `cmd:dialog.export` | |
+| MENU-FILE-EXPORT | Export… | P0 | 🟡 | `cmd:dialog.export`, `cmd:app.copyPhoto` | Export… works end to end. Copy the active photo to the desktop clipboard with the quick defaults or the dialog's size, sharpening and watermark: verified only against the headless host, so whether the OS receives the image is unverified (not on Windows, and Wayland may not take it) |
 | MENU-FILE-EXPORTPREV | Export with Previous | P0 | ✅ | `cmd:app.exportPrevious` | ⌥⇧⌘E |
 | MENU-FILE-EXPORTPRESETS | Export preset submenu | P0 | ✅ | `cmd:app.export` (`preset`), `crates/ui-egui/src/menus/menubar.rs` (Export with Preset) | built-ins, then user presets, then Custom… (the dialog); exports to the last folder |
 | MENU-FILE-SHARE | Share / get link / invite | OOS | 🚫 | | |

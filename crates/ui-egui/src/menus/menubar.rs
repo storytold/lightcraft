@@ -154,6 +154,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.exportKeywords",
             "---",
             "dialog.export",
+            "app.copyPhoto",
             "app.exportPrevious",
             "@Export with Preset",
             "---",
@@ -1263,6 +1264,12 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     NativeCommand::Run
 }
 
+/// Menu commands that can refuse after the click (no folder to export to, unsaved changes before a
+/// restore, a photo that can't be copied): their refusal is shown instead of doing nothing.
+fn says_why_it_refused(id: &str) -> bool {
+    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "file.backupLibrary" | "file.restoreLibrary")
+}
+
 /// Run one command resolved from a native menu event under [`native_command_policy`].
 ///
 /// The host calls this for every queued native command, so a macOS accelerator, click or About/
@@ -1272,7 +1279,11 @@ pub fn run_native_command(app: &mut LightcraftApp, id: &str, params: Value) -> N
     let policy = native_command_policy(app, id);
     match policy {
         NativeCommand::Run => {
-            let _ = run_item(app, id, params);
+            if let Err(e) = run_item(app, id, params)
+                && says_why_it_refused(id)
+            {
+                app.toast_error_now(e);
+            }
         }
         NativeCommand::Blocked => log::debug!("native menu: {id} is blocked while another window owns input"),
         NativeCommand::Quit => {}
@@ -1410,7 +1421,7 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary")
+            && says_why_it_refused(&id)
         {
             app.toast(ui.ctx(), e);
         }
