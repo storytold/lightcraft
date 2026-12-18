@@ -698,10 +698,10 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
-    /// The Masking panel shows its New Mask tiles although the photo has masks (the New Mask button).
-    /// Choosing a tile closes them. Not kept between sessions.
+    /// The photo the Masking panel's New Mask tiles were opened for (the New Mask button): they show although the
+    /// photo has masks, and only for that photo. Choosing a tile closes them. Not kept between sessions.
     #[serde(skip)]
-    pub mask_create_open: bool,
+    pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
     /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
     /// `maskEffectsGroup`, `maskDetail`); the others are folded. Only Light is open at first.
     #[serde(deserialize_with = "lenient_ids")]
@@ -1068,7 +1068,7 @@ impl Default for UiState {
             keywording_view: KeywordingView::default(),
             keyword_chips_all: None,
             folded_sections: Vec::new(),
-            mask_create_open: false,
+            mask_create_open: None,
             mask_open_groups: vec!["maskLight".into()],
             keyword_list_open: Vec::new(),
             keyword_list_selected: None,

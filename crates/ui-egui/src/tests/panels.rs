@@ -143,7 +143,7 @@ fn masking_contents_fit_the_right_panel_at_any_width() {
     let r = h.request("engine.execute", json!({"command": "mask.rename", "params": {"id": 1, "name": long}}), T);
     assert_eq!(r["ok"], true, "{r}");
     // the photo has masks: the tiles are shown once New Mask is open
-    h.app.ui.mask_create_open = true;
+    h.app.ui.mask_create_open = h.app.session.active();
     for width in [RIGHT_WIDTH.min, RIGHT_WIDTH.default, 330.0, RIGHT_WIDTH.max] {
         // a long Describe prompt being typed: the field and its Select button stay in the panel
         h.app.ui.describe = Some(("new".into(), long.repeat(2)));

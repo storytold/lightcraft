@@ -134,8 +134,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, panel: Rect) {
     let d = app.session.develop_of(id).unwrap_or_default();
     let has_masks = !d.masks.is_empty();
-    header_row(app, ui, has_masks);
-    creation_area(app, ui, panel, !has_masks || app.ui.mask_create_open);
+    let create_open = app.ui.mask_create_open == Some(id);
+    header_row(app, ui, id, has_masks);
+    creation_area(app, ui, panel, !has_masks || create_open);
     divider(ui);
     mask_list(app, ui, &d.masks);
     let selected = app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid));
@@ -153,19 +154,19 @@ pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
 
 /// "Masks", the eye that previews the photo without its masks, and New Mask (once there are masks: until then the
 /// tiles are always open).
-fn header_row(app: &mut LightcraftApp, ui: &mut egui::Ui, has_masks: bool) {
+fn header_row(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, has_masks: bool) {
     let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 46.0));
     header(ui, "Masks");
     let room = Rect::from_min_max(row.min, pos2(row.right() - crate::widgets::PANEL_RIGHT, row.bottom()));
     let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::right_to_left(egui::Align::Center)));
     if has_masks {
-        let open = app.ui.mask_create_open;
+        let open = app.ui.mask_create_open == Some(photo);
         let new = text_button(&mut controls, "maskNewToggle", crate::i18n::tr("New Mask"), open);
         if !measuring(&controls) {
             controls.ctx().accesskit_node_builder(new.response.id, |node| node.set_expanded(open));
         }
         if new.clicked() && !measuring(&controls) {
-            app.ui.mask_create_open = !open;
+            app.ui.mask_create_open = (!open).then_some(photo);
         }
     }
     let shown = !app.mask_effects_hidden();
@@ -242,7 +243,7 @@ fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let resp = if elided { resp.on_hover_text(label) } else { resp };
             if resp.clicked() {
                 create_mask(app, ui.ctx(), kind, resp.by_key());
-                app.ui.mask_create_open = false;
+                app.ui.mask_create_open = None;
             }
             if i % cols == cols - 1 {
                 ui.end_row();
@@ -1478,12 +1479,14 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 let picking = app.ui.tool == "colorRange";
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let id = format!("colorPick{comp}");
-                    let pick = crate::widgets::icon_button_filled(ui, &id, Icon::Picker, vec2(36.0, 26.0), picking, true, "Pick");
+                    let hint = crate::i18n::tr("Click the photo to pick a colour; ⇧-click adds more (up to 5)");
+                    // the button's name is "Pick"; the hover text says how to pick
+                    let pick = crate::widgets::icon_button_filled(ui, &id, Icon::Picker, vec2(36.0, 26.0), picking, true, "Pick").on_hover_text(hint);
                     if !measuring(ui) {
                         crate::widgets::register_response(format!("button:{id}"), pick.response.rect, &pick.response);
-                        // the tooltip is the name; the longer hint is what a screen reader adds
+                        // what a screen reader adds to the name
                         ui.ctx().accesskit_node_builder(pick.response.id, |node| {
-                            node.set_description(crate::i18n::tr("Click the photo to pick a colour; ⇧-click adds more (up to 5)").to_owned());
+                            node.set_description(hint.to_owned());
                         });
                     }
                     if pick.clicked() {

@@ -81,7 +81,16 @@ pub(super) fn overlay_row(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 fn show_overlay_check(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use craft::ui::contract::{Bind, Props as _, Show as _};
     let real = !measuring(ui);
-    let out = craft::ui::choice::Checkbox::new(Bind::given(app.ui.mask_overlay))
+    // what view.maskOverlay toggles: whether the selected mask's overlay is on screen, not the saved setting
+    let shown = app
+        .session
+        .active()
+        .and_then(|id| app.session.develop_of(id))
+        .and_then(|d| {
+            app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid).map(|m| crate::panels::detail::overlay_shown(app, m)))
+        })
+        .unwrap_or(app.ui.mask_overlay);
+    let out = craft::ui::choice::Checkbox::new(Bind::given(shown))
         .id_salt("mask-overlay-show")
         .label(crate::i18n::tr("Show Overlay").to_owned())
         .enabled(real)

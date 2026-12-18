@@ -19,7 +19,7 @@ fn panel(width: f32, scale: f32, locale: Locale, describe: bool) -> (Vec<egui::e
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
     app.run("mask.add", json!({"kind": "subject", "name": LONG_NAME})).unwrap();
     // the photo has a mask: its tiles are shown once New Mask is open
-    app.ui.mask_create_open = true;
+    app.ui.mask_create_open = app.session.active();
     app.ui.describe = describe.then(|| ("new".into(), LONG_NAME.repeat(4)));
     app.ui.detail_due = Some((100.0, 1));
     let photo = app.session.active().unwrap();
@@ -106,7 +106,7 @@ fn masking_text_stays_inside_a_narrow_german_panel() {
     app.run("mask.addComponent", json!({"op": "subtract", "kind": "radial"})).unwrap();
     app.run("mask.addComponent", json!({"op": "intersect", "kind": "linear"})).unwrap();
     app.run("mask.adjust", json!({"values": {"exposure": 0.5, "clarity": 10.0}})).unwrap();
-    app.ui.mask_create_open = true;
+    app.ui.mask_create_open = app.session.active();
     crate::panels::masking::open_all_mask_groups(&mut app);
     let photo = app.session.active().unwrap();
     let ctx = egui::Context::default();
