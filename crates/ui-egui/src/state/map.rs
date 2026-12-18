@@ -26,6 +26,9 @@ pub struct MapUi {
     /// The track logs loaded last (paths, newest first, at most [`RECENT_TRACKS`]): the Tracklog
     /// menu's Recent Tracklogs. Saved with the window state (`ui.json`), not with a library.
     pub recent_tracks: Vec<String>,
+    /// Opening the Map view on a folder (Library panel) loads the folder's GPX files as the track log
+    /// (`map.trackLog.folderAuto`; saved).
+    pub folder_tracks: bool,
     /// The unit Edit Radius… shows a saved location's radius in: m, km, ft or mi (saved).
     pub radius_unit: String,
     /// The Map view's Albums section is open (under the saved locations; saved).
@@ -145,6 +148,7 @@ impl MapUi {
             navigator_open: _,
             show_pins: _,
             recent_tracks: _,
+            folder_tracks: _,
             radius_unit: _,
             albums_open: _,
             toolbar_hidden: _,
@@ -253,6 +257,7 @@ impl Default for MapUi {
             navigator_open: true,
             show_pins: true,
             recent_tracks: Vec::new(),
+            folder_tracks: true,
             radius_unit: "km".into(),
             albums_open: false,
             toolbar_hidden: Vec::new(),

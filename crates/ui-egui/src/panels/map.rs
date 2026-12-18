@@ -393,7 +393,13 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
                 None => Err(format!("{style}: the Map Style list has no style {n}")),
             }
         }
-        "map.trackLog" | "map.loadTrackLog" | "map.trackLog.fit" | "map.trackLog.setOffset" | "map.trackLog.autoTag" => {
+        "map.trackLog"
+        | "map.loadTrackLog"
+        | "map.loadFolderTrackLogs"
+        | "map.trackLog.folderAuto"
+        | "map.trackLog.fit"
+        | "map.trackLog.setOffset"
+        | "map.trackLog.autoTag" => {
             return tracks::command(app, id, p);
         }
         // {mode?: visible|tagged|untagged|none}: without it, reports
@@ -1929,11 +1935,14 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
         }
         if shown("tracklog") {
             ui.add_space(12.0);
-            // the menu's Recent Tracklogs (Clear, and on the web a load) change app.ui.map, which this
-            // frame's map_ui overwrites at its end: run it on the frame's list and keep what it leaves
+            // the menu's Recent Tracklogs (Clear, and on the web a load) and Load Tracklogs from the
+            // Folder change app.ui.map, which this frame's map_ui overwrites at its end: run it on the
+            // frame's values and keep what it leaves
             app.ui.map.recent_tracks = map_ui.recent_tracks.clone();
+            app.ui.map.folder_tracks = map_ui.folder_tracks;
             tracks::button(app, ui);
             map_ui.recent_tracks = app.ui.map.recent_tracks.clone();
+            map_ui.folder_tracks = app.ui.map.folder_tracks;
         }
         if shown("fit") {
             ui.add_space(6.0);

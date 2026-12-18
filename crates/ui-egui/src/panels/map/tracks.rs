@@ -3,6 +3,11 @@
 //! camera's time zone offset, Auto-Tag the selected photos, fit, clear), and small marks where
 //! the selected photos' capture times fall on the track.
 //!
+//! Opening the Map view on a folder (the Library panel's folder on disk, or a library folder) loads
+//! the GPX files in it as the track log ([`folder_check`]), on a worker thread; a folder without one
+//! changes nothing, and the same files aren't read twice. Tracklog ▸ Load Tracklogs from the Folder
+//! turns it off.
+//!
 //! The track log lives in the session (`map.trackLog`, [`lightcraft_engine::tracklog`]): parsed,
 //! projected and ranked for simplification once when loaded. Here each frame only takes the
 //! points kept at the view's zoom ([`lightcraft_map::Level`], rebuilt when the whole zoom changes)
@@ -26,6 +31,7 @@ use lightcraft_geom::Point;
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
+use crate::state::ViewMode;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -66,6 +72,131 @@ pub struct TrackState {
     recent_gone: Vec<String>,
     recent_check: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     recent_open: bool,
+    /// The folder (path, subfolders) the Map view last looked in for GPX files, `Some(None)` when it
+    /// showed no folder; `None` outside the Map view, so coming back looks again.
+    folder_seen: Option<Option<(String, bool)>>,
+    /// A folder's GPX files being read on a worker thread, the folder, and what stops it.
+    folder_pending: Option<(std::sync::mpsc::Receiver<FolderRead>, String, Arc<AtomicBool>)>,
+}
+
+/// What reading a folder's GPX files on a worker thread found.
+enum FolderRead {
+    /// No GPX file there, or the same files are loaded already: nothing changes.
+    Nothing,
+    Loaded(Box<lightcraft_engine::tracklog::LoadedTrack>),
+    Failed(String),
+}
+
+/// Look in the folder the Library panel shows for GPX files when the Map view opens on it, or when
+/// another folder is picked while it is open (unless turned off in the Tracklog menu): see
+/// [`load_folder`]. Each folder is looked in once per visit of the Map view.
+pub fn folder_check(app: &mut LightcraftApp) {
+    if app.ui.view != ViewMode::Map {
+        app.map_tracks.folder_seen = None;
+        return;
+    }
+    if !app.ui.map.folder_tracks {
+        return;
+    }
+    let key = lightcraft_engine::tracklog::shown_folder(&app.session);
+    if app.map_tracks.folder_seen.as_ref() == Some(&key) {
+        return;
+    }
+    app.map_tracks.folder_seen = Some(key.clone());
+    if let Some((dir, subfolders)) = key
+        && let Err(e) = load_folder(app, dir, subfolders)
+    {
+        log::warn!("{e}");
+    }
+}
+
+/// Read the GPX files in `dir` (and its subfolders when `subfolders`) off the UI thread as one track
+/// log, as `map.trackLog {folder}` does; [`poll`] installs it and fits the map to it, says why when
+/// none could be read, and does nothing when the folder has no GPX file or the same files are
+/// loaded. The activity stack shows "Loading tracklogs" only once GPX files were found.
+pub fn load_folder(app: &mut LightcraftApp, dir: String, subfolders: bool) -> Result<Value, String> {
+    let loaded = app.session.map.track.as_ref().and_then(|t| t.folder.clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancel);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let read = {
+        let dir = dir.clone();
+        let activity = app.session.activity.clone();
+        move || {
+            let found = match lightcraft_engine::tracklog::gpx_files_in(&dir, subfolders) {
+                Ok(f) => f,
+                Err(e) => return FolderRead::Failed(format!("map.trackLog: can't read the folder {dir}: {e}")),
+            };
+            if found.is_empty() || loaded.is_some_and(|l| l.same(&dir, subfolders, &found)) || stop.load(Ordering::Relaxed) {
+                return FolderRead::Nothing;
+            }
+            let name = std::path::Path::new(&dir).file_name().map_or_else(|| dir.clone(), |n| n.to_string_lossy().into_owned());
+            let _row = activity.start(
+                "import",
+                &crate::i18n::tr_format!("Loading tracklogs from {name}", name = name),
+                lightcraft_engine::activity::Cancel::No,
+            );
+            match std::panic::catch_unwind(|| lightcraft_engine::tracklog::prepare_folder(&dir, subfolders, found, &stop)) {
+                Ok(Ok(t)) => FolderRead::Loaded(Box::new(t)),
+                Ok(Err(e)) => FolderRead::Failed(e),
+                Err(_) => FolderRead::Failed("map.trackLog: internal error reading the track logs".into()),
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::Builder::new()
+        .name("tracklog-folder".into())
+        .spawn(move || {
+            let _ = tx.send(read());
+        })
+        .map_err(|e| format!("map.loadFolderTrackLogs: can't start a thread: {e}"))?;
+    #[cfg(target_arch = "wasm32")]
+    let _ = tx.send(read());
+    if let Some((_, _, old)) = app.map_tracks.folder_pending.replace((rx, dir.clone(), cancel)) {
+        old.store(true, Ordering::Relaxed);
+    }
+    Ok(json!({"loadingFolder": dir}))
+}
+
+/// Stop a folder's GPX files being read: a track log loaded or cleared since wins over them.
+fn drop_folder_read(app: &mut LightcraftApp) {
+    if let Some((_, _, old)) = app.map_tracks.folder_pending.take() {
+        old.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A folder's track log read on a worker thread lands: installed and fitted, with a toast saying where
+/// it came from (and how many files couldn't be read), or the reason none could be read is shown.
+fn poll_folder(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let Some((rx, _, _)) = app.map_tracks.folder_pending.as_ref() else { return };
+    match rx.try_recv() {
+        Ok(read) => {
+            app.map_tracks.folder_pending = None;
+            match read {
+                FolderRead::Nothing => {}
+                FolderRead::Loaded(t) => {
+                    let skipped = t.folder.as_ref().map_or(0, |f| f.skipped.len());
+                    let files = t.folder.as_ref().map_or(0, |f| f.files.len());
+                    let name = t.name.clone();
+                    lightcraft_engine::tracklog::install(&mut app.session, *t);
+                    fit(app);
+                    // the log appears without being asked for: the toast (a live region) says where it came from
+                    let said = if skipped > 0 {
+                        crate::i18n::tr_format!("Loaded tracklogs from {n} GPX files; {m} could not be read", n = files, m = skipped)
+                    } else if files == 1 {
+                        crate::i18n::tr_format!("Showing the folder's tracklog {name}", name = name)
+                    } else {
+                        crate::i18n::tr_format!("Showing tracklogs from {n} GPX files in {name}", n = files, name = name)
+                    };
+                    app.toast(ctx, said);
+                }
+                FolderRead::Failed(e) => app.toast_error(ctx, e),
+            }
+            ctx.request_repaint();
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => app.map_tracks.folder_pending = None,
+    }
 }
 
 /// Read and prepare the track log at `path` off the UI thread, with a row on the activity stack
@@ -98,6 +229,7 @@ pub fn load(app: &mut LightcraftApp, path: String) -> Result<Value, String> {
         if let Some((_, _, old)) = app.map_tracks.pending.replace((rx, path.clone(), cancel)) {
             old.store(true, Ordering::Relaxed);
         }
+        drop_folder_read(app);
         Ok(json!({"loading": path}))
     }
     #[cfg(target_arch = "wasm32")]
@@ -187,6 +319,7 @@ fn recent_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// Take a track log a worker finished reading: install it and fit the map to it, or say why it
 /// was refused. Called every frame.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
+    poll_folder(app, ctx);
     let Some((rx, _, _)) = app.map_tracks.pending.as_ref() else { return };
     match rx.try_recv() {
         Ok(Ok(t)) => {
@@ -409,6 +542,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
             run(app, ui, "map.loadTrackLog", json!({}));
         }
         recent_menu(app, ui);
+        folder_auto(app, ui);
         return;
     }
     let dim = |s: String| egui::RichText::new(s).font(t.font(11.5)).color(t.text_label);
@@ -488,6 +622,20 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, r: &Value) {
     if item(ui, "clear", true, crate::i18n::tr("Clear Tracklog")).clicked() {
         run(app, ui, "map.trackLog", json!({"clear": true}));
     }
+    folder_auto(app, ui);
+}
+
+/// Load Tracklogs from the Folder: whether opening the Map view on a folder loads its GPX files.
+fn folder_auto(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    ui.separator();
+    let mut on = app.ui.map.folder_tracks;
+    let b = ui
+        .checkbox(&mut on, crate::i18n::tr("Load Tracklogs from the Folder"))
+        .on_hover_text(crate::i18n::tr("Opening the map on a folder shows the GPX files in it"));
+    register(ui, "map:tracklog:folderAuto", b.rect);
+    if b.changed() {
+        let _ = app.run("map.trackLog.folderAuto", json!({"on": on}));
+    }
 }
 
 /// The message after tagging (`photo.autoTagTracklog`'s answer).
@@ -528,8 +676,12 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             {
                 old.store(true, Ordering::Relaxed);
             }
+            if r.is_ok() && (replaced || given("folder")) {
+                drop_folder_read(app);
+            }
             // (a null `active` means all tracks: a pick, so it fits too)
-            let moved = given("path") || given("gpx") || p.get("active").is_some();
+            let moved =
+                given("path") || given("gpx") || p.get("active").is_some() || (given("folder") && r.as_ref().is_ok_and(|v| v["unchanged"] == false));
             if r.is_ok() && moved && p.get("fit") != Some(&Value::Bool(false)) {
                 fit(app);
             }
@@ -548,6 +700,25 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             };
             let Some(path) = path else { return Some(Ok(Value::Null)) };
             load(app, path)
+        }
+        // {path?, subfolders?} (default: the folder the Library panel shows) — read on a worker thread
+        "map.loadFolderTrackLogs" => {
+            let given = p.get("path").and_then(Value::as_str).map(|d| (d.to_string(), p.get("subfolders").and_then(Value::as_bool).unwrap_or(false)));
+            match given.or_else(|| lightcraft_engine::tracklog::shown_folder(&app.session)) {
+                Some((dir, subfolders)) => load_folder(app, dir, subfolders),
+                None => Err("map.loadFolderTrackLogs: no folder is shown (pick one in the Library panel, or give `path`)".into()),
+            }
+        }
+        // {on?}: without it, toggles
+        "map.trackLog.folderAuto" => {
+            let on = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.map.folder_tracks);
+            app.ui.map.folder_tracks = on;
+            // turned on in the Map view: look in the folder shown now
+            app.map_tracks.folder_seen = None;
+            if !on {
+                drop_folder_read(app);
+            }
+            Ok(json!({"on": on}))
         }
         "map.trackLog.fit" => {
             if fit(app) {
@@ -627,6 +798,8 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
 pub fn state(app: &LightcraftApp, s: &mut Value) {
     let mut r = report(app);
     r["loading"] = json!(app.map_tracks.pending.as_ref().map(|(_, p, _)| p.clone()));
+    r["loadingFolder"] = json!(app.map_tracks.folder_pending.as_ref().map(|(_, d, _)| d.clone()));
+    r["folderAuto"] = json!(app.ui.map.folder_tracks);
     if r["loaded"] == true {
         let tr = &app.map_tracks;
         r["drawn"] = json!({

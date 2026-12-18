@@ -900,7 +900,8 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     app.mini_map = None;
     // the Map view's location filter narrows the photos only while it is shown
     crate::panels::map::sync_location_filter(app);
-    // a track log read on a worker thread lands here
+    // opening the Map view on a folder reads its GPX files; a track log read on a worker thread lands here
+    crate::panels::map::tracks::folder_check(app);
     crate::panels::map::tracks::poll(app, ui.ctx());
     let (output, canvas) = {
         let mut content = Content { app: &mut *app, canvas: None };

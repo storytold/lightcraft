@@ -213,3 +213,81 @@ fn auto_tag_from_the_loaded_track_uses_its_active_track_and_offset_in_one_undo_s
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(ids.iter().all(|i| gps(&s, *i).is_none()), "one step undoes them all");
 }
+
+/// One more track, "Later" (14:12–14:20 UTC), for a second file in a folder.
+const LATER: &str = r#"<gpx><trk><name>Later</name><trkseg>
+    <trkpt lat="48.0000" lon="9.0000"><time>2026-05-01T14:12:00Z</time></trkpt>
+    <trkpt lat="48.1000" lon="9.1000"><time>2026-05-01T14:20:00Z</time></trkpt>
+</trkseg></trk></gpx>"#;
+
+/// `map.trackLog {folder}`: the folder's GPX files (any case of `.gpx`, the subfolders' only when
+/// asked) load as one log, each track named after its file; a file that can't be read is skipped and
+/// listed, hidden files and other files are passed over, and two files are never joined into one line.
+#[test]
+fn a_folders_gpx_files_load_as_one_log() {
+    let d = temp_dir("folder");
+    std::fs::write(d.join("a.gpx"), TWO_TRACKS).unwrap();
+    std::fs::write(d.join("bad.gpx"), "not a track log").unwrap();
+    std::fs::write(d.join(".hidden.gpx"), LATER).unwrap();
+    std::fs::write(d.join("notes.txt"), LATER).unwrap();
+    std::fs::create_dir(d.join("day2")).unwrap();
+    std::fs::write(d.join("day2").join("B.GPX"), LATER).unwrap();
+    let dir = d.to_string_lossy().to_string();
+    let mut s = Session::new();
+
+    let r = s.execute("map.trackLog", &json!({"folder": dir})).unwrap();
+    assert_eq!(r["unchanged"], false);
+    assert_eq!(r["files"].as_array().unwrap().len(), 1, "only this folder's readable GPX: {r}");
+    assert_eq!(r["tracks"].as_array().unwrap().len(), 2);
+    let skipped = r["skipped"].as_array().unwrap();
+    assert!(skipped.len() == 1 && skipped[0]["path"].as_str().unwrap().ends_with("bad.gpx"), "{r}");
+
+    let r = s.execute("map.trackLog", &json!({"folder": dir, "subfolders": true})).unwrap();
+    assert_eq!(r["files"].as_array().unwrap().len(), 2, "{r}");
+    let names: Vec<&str> = r["tracks"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"a.gpx: Walk") && names.contains(&"B.GPX: Later"), "each track named after its file: {names:?}");
+    assert!(r["end"].as_str().unwrap() > r["start"].as_str().unwrap());
+    // 14:11 falls between Ride's last point (a.gpx, 14:10) and Later's first (B.GPX, 14:12): the
+    // files are separate segments, so it is the nearest point, never a line between the files
+    let t = s.map.track.as_ref().unwrap();
+    let at = lightcraft_meta::DateTime::parse_iso("2026-05-01T14:11:00Z").unwrap().unix_seconds() as f64;
+    let (_, how) = t.log.locate(at, 600.0).unwrap();
+    assert_eq!(how, lightcraft_meta::Match::Nearest);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A folder without a GPX file, or with the files already loaded unchanged, changes nothing; a file
+/// that changed loads again; a folder that can't be read is refused and the loaded log stays.
+#[test]
+fn a_folder_without_new_gpx_files_changes_nothing() {
+    let d = temp_dir("folder-same");
+    let empty = temp_dir("folder-none");
+    std::fs::write(empty.join("photo.jpg"), b"jpeg").unwrap();
+    let mut s = Session::new();
+    s.execute("map.trackLog", &json!({"gpx": TWO_TRACKS})).unwrap();
+    let before = s.map.track_generation;
+    let r = s.execute("map.trackLog", &json!({"folder": empty.to_string_lossy()})).unwrap();
+    assert_eq!((r["unchanged"].clone(), r["name"].clone()), (json!(true), json!("GPX")), "the loaded log stays: {r}");
+    assert_eq!(s.map.track_generation, before);
+
+    std::fs::write(d.join("walk.gpx"), LATER).unwrap();
+    let dir = d.to_string_lossy().to_string();
+    s.execute("map.trackLog", &json!({"folder": dir})).unwrap();
+    let loaded = s.map.track_generation;
+    assert!(loaded > before);
+    let r = s.execute("map.trackLog", &json!({"folder": dir})).unwrap();
+    assert_eq!(r["unchanged"], true);
+    assert_eq!(s.map.track_generation, loaded, "the same files aren't read again");
+
+    std::fs::write(d.join("walk.gpx"), TWO_TRACKS).unwrap();
+    let r = s.execute("map.trackLog", &json!({"folder": dir})).unwrap();
+    assert_eq!(r["unchanged"], false);
+    assert_eq!(r["tracks"].as_array().unwrap().len(), 2, "the changed file is read again: {r}");
+
+    let gone = d.join("gone").to_string_lossy().to_string();
+    assert!(refused(s.execute("map.trackLog", &json!({"folder": gone}))).contains("can't read the folder"));
+    assert_eq!(s.map.track.as_ref().unwrap().tracks.len(), 2, "the loaded log stays");
+    assert!(refused(s.execute("map.trackLog", &json!({"folder": dir, "gpx": TWO_TRACKS}))).contains("not more than one"));
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&empty);
+}

@@ -3,6 +3,9 @@
 //! of a file that has several, sets the camera's time zone offset and clears it;
 //! `photo.autoTagTracklog {loaded: true}` tags photos from the active track with that offset.
 //!
+//! `map.trackLog {folder}` loads the GPX files of a folder (the one the Library panel shows, when
+//! the Map view opens) as one log: each file's tracks are listed, named after the file.
+//!
 //! A file is read whole, so it is bounded: [`MAX_GPX_BYTES`] on disk (or as text) and
 //! [`MAX_TRACK_POINTS`] timed points; past either the load is refused with an error saying so, and
 //! the track already loaded stays. Each track is projected and ranked for drawing once, here
@@ -13,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::map::TrackShape;
-use lightcraft_meta::{DateTime, Tracklog, parse_gpx};
+use lightcraft_meta::{DateTime, TrackPoint, Tracklog, parse_gpx};
 use serde_json::{Value, json};
 
 use crate::cmd::bad;
@@ -25,6 +28,43 @@ pub const MAX_GPX_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_TRACK_POINTS: usize = 2_000_000;
 /// Default `maxGap` of tagging (seconds): how far from a logged point a photo may be.
 pub const DEFAULT_MAX_GAP: f64 = 600.0;
+/// Most tracks in a log read from a folder (one file holds at most as many).
+pub const MAX_TRACKS: usize = 10_000;
+/// Most GPX files read from one folder (with its subfolders), in path order.
+pub const MAX_FOLDER_FILES: usize = 100;
+/// Most entries looked at in a folder with its subfolders, and the deepest subfolder level: a folder
+/// at the top of a large archive on a network share is not walked without end.
+const MAX_FOLDER_ENTRIES: usize = 200_000;
+const MAX_FOLDER_DEPTH: usize = 16;
+
+/// A GPX file found in a folder, with what tells a changed file apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpxFile {
+    pub path: String,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Where a log read from a folder came from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FolderLog {
+    /// The folder, and whether its subfolders were looked in.
+    pub dir: String,
+    pub subfolders: bool,
+    /// Every GPX file found there (those read and those skipped).
+    pub found: Vec<GpxFile>,
+    /// The files that were read into the log.
+    pub files: Vec<String>,
+    /// The files left out, and why (not GPX, no timed points, too large).
+    pub skipped: Vec<(String, String)>,
+}
+
+impl FolderLog {
+    /// The log already holds what `found` in `dir` would load.
+    pub fn same(&self, dir: &str, subfolders: bool, found: &[GpxFile]) -> bool {
+        self.dir == dir && self.subfolders == subfolders && self.found == found
+    }
+}
 
 /// One `<trk>` of the loaded file.
 #[derive(Clone, Debug)]
@@ -58,6 +98,8 @@ pub struct LoadedTrack {
     pub offset_minutes: Option<i64>,
     /// Time to parse, project and rank (ms).
     pub load_ms: f64,
+    /// The folder it was read from (`map.trackLog {folder}`); `None`: one file or text.
+    pub folder: Option<FolderLog>,
 }
 
 impl LoadedTrack {
@@ -177,6 +219,17 @@ pub(crate) fn read_gpx(cmd: &str, p: &Value, max: u64) -> Result<Option<(String,
 /// Parse and prepare a track log.
 pub(crate) fn load(cmd: &str, text: &str, path: Option<String>, cancel: &AtomicBool) -> Result<LoadedTrack> {
     let t0 = web_time::Instant::now();
+    let log = parse_checked(cmd, text, cancel)?;
+    let name = path
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "GPX".to_string());
+    Ok(build(log, path, name, None, t0))
+}
+
+/// Parse a GPX text into a log within the caps, with at least one timed point.
+fn parse_checked(cmd: &str, text: &str, cancel: &AtomicBool) -> Result<Tracklog> {
     if cancel.load(Ordering::Relaxed) {
         return Err(bad(cmd, "cancelled"));
     }
@@ -197,6 +250,11 @@ pub(crate) fn load(cmd: &str, text: &str, path: Option<String>, cancel: &AtomicB
         };
         return Err(bad(cmd, why));
     }
+    Ok(log)
+}
+
+/// Project and rank each track of `log` for drawing, and sum it up.
+fn build(log: Tracklog, path: Option<String>, name: String, folder: Option<FolderLog>, t0: web_time::Instant) -> LoadedTrack {
     // each track's lines: its segments, points in time order
     let mut lines: Vec<BTreeMap<u32, Vec<(f64, f64)>>> = vec![BTreeMap::new(); log.tracks];
     let mut tracks: Vec<TrackSummary> = log.names.iter().map(|n| TrackSummary { name: n.clone(), points: 0, segments: 0, span: None }).collect();
@@ -217,13 +275,8 @@ pub(crate) fn load(cmd: &str, text: &str, path: Option<String>, cancel: &AtomicB
         t.segments = l.len();
     }
     let shapes = lines.into_iter().map(|l| Arc::new(TrackShape::new(l.into_values()))).collect();
-    let name = path
-        .as_deref()
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "GPX".to_string());
     let log = Arc::new(log);
-    Ok(LoadedTrack {
+    LoadedTrack {
         path,
         name,
         active_log: log.clone(),
@@ -233,7 +286,8 @@ pub(crate) fn load(cmd: &str, text: &str, path: Option<String>, cancel: &AtomicB
         active: None,
         offset_minutes: None,
         load_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
+        folder,
+    }
 }
 
 /// `map.trackLog`'s answer: what is loaded.
@@ -274,6 +328,9 @@ pub fn report(t: Option<&LoadedTrack>, generation: u64) -> Value {
         "endLocal": span.map(|(_, b)| iso(b, off)),
         "loadMs": t.load_ms,
         "generation": generation,
+        "folder": t.folder.as_ref().map(|f| f.dir.clone()),
+        "files": t.folder.as_ref().map(|f| f.files.clone()),
+        "skipped": t.folder.as_ref().map(|f| f.skipped.iter().map(|(p, e)| json!({"path": p, "error": e})).collect::<Vec<_>>()),
     })
 }
 
@@ -288,6 +345,148 @@ pub fn prepare_file(path: &str, cancel: &AtomicBool) -> std::result::Result<Load
     }
     let (text, path) = read_gpx(C, &json!({"path": path}), MAX_GPX_BYTES).map_err(|e| e.to_string())?.ok_or_else(|| format!("{C}: no file"))?;
     load(C, &text, path, cancel).map_err(|e| e.to_string())
+}
+
+/// The folder the Library panel shows, and whether its subfolders are shown with it: a folder on
+/// disk (`library.browse`) or one the library's photos were imported from (always with the folders
+/// inside it). `None` for any other source.
+pub fn shown_folder(s: &Session) -> Option<(String, bool)> {
+    match s.source {
+        crate::LibrarySource::Folder => s.browse.as_ref().map(|b| (b.path.clone(), b.subfolders)),
+        crate::LibrarySource::LibraryFolder => s.library_folder.clone().map(|d| (d, true)),
+        _ => None,
+    }
+}
+
+/// The GPX files (`.gpx`, any case) in `dir`, and in its subfolders when `subfolders`, in path order
+/// (at most [`MAX_FOLDER_FILES`]). Hidden files and folders (a leading dot) and linked folders are
+/// passed over; a subfolder that can't be read is too. An error only when `dir` itself can't be.
+pub fn gpx_files_in(dir: &str, subfolders: bool) -> std::io::Result<Vec<GpxFile>> {
+    let mut found = Vec::new();
+    let mut todo = vec![(std::path::PathBuf::from(dir), 0usize)];
+    let mut seen = 0usize;
+    let mut first = true;
+    while let Some((d, depth)) = todo.pop() {
+        let entries = match std::fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(e) if first => return Err(e),
+            Err(_) => continue,
+        };
+        first = false;
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > MAX_FOLDER_ENTRIES {
+                break;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                if subfolders && depth < MAX_FOLDER_DEPTH {
+                    todo.push((e.path(), depth + 1));
+                }
+                continue;
+            }
+            let gpx = std::path::Path::new(&*name).extension().is_some_and(|x| x.eq_ignore_ascii_case("gpx"));
+            if !gpx {
+                continue;
+            }
+            // (a link to a file counts as the file)
+            let Ok(meta) = std::fs::metadata(e.path()) else { continue };
+            if meta.is_file() {
+                found.push(GpxFile { path: e.path().to_string_lossy().into_owned(), len: meta.len(), modified: meta.modified().ok() });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found.truncate(MAX_FOLDER_FILES);
+    Ok(found)
+}
+
+/// Read the GPX files `found` in `dir` into one log without the session (the Map view does it on a
+/// worker thread, then [`install`]s it). Each file is read with the checks and caps of
+/// `map.trackLog {path}`; one that fails them is skipped and listed with why, as is one that would
+/// take the log past [`MAX_TRACK_POINTS`] or [`MAX_TRACKS`]. With several files each track is named
+/// after its file. An error when no file could be read, or once `cancel` is set.
+pub fn prepare_folder(dir: &str, subfolders: bool, found: Vec<GpxFile>, cancel: &AtomicBool) -> std::result::Result<LoadedTrack, String> {
+    const C: &str = "map.trackLog";
+    let t0 = web_time::Instant::now();
+    let many = found.len() > 1;
+    let mut log = Tracklog::default();
+    let mut segments = 0u32;
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
+    for f in &found {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(format!("{C}: cancelled"));
+        }
+        let file_name = std::path::Path::new(&f.path).file_name().map_or_else(|| f.path.clone(), |n| n.to_string_lossy().into_owned());
+        let one = read_gpx(C, &json!({"path": f.path}), MAX_GPX_BYTES)
+            .and_then(|r| r.ok_or_else(|| bad(C, "no file")))
+            .and_then(|(text, _)| parse_checked(C, &text, cancel));
+        let one = match one {
+            Ok(one) if log.points.len() + one.points.len() > MAX_TRACK_POINTS => {
+                skipped.push((f.path.clone(), format!("{C}: the folder's track logs have more than {MAX_TRACK_POINTS} timed points")));
+                continue;
+            }
+            Ok(one) if log.tracks + one.tracks > MAX_TRACKS => {
+                skipped.push((f.path.clone(), format!("{C}: the folder's track logs have more than {MAX_TRACKS} tracks")));
+                continue;
+            }
+            Ok(one) => one,
+            Err(e) => {
+                skipped.push((f.path.clone(), e.to_string()));
+                continue;
+            }
+        };
+        // (both below MAX_TRACKS: the casts can't fail)
+        let track_base = u32::try_from(log.tracks).unwrap_or(u32::MAX);
+        // segments go on from the last file's, so no line or interpolation joins two files
+        let last_segment = one.points.iter().map(|p| p.segment).max().unwrap_or(0);
+        log.points.extend(one.points.iter().map(|p| TrackPoint {
+            track: p.track.saturating_add(track_base),
+            segment: p.segment.saturating_add(segments),
+            ..*p
+        }));
+        segments = segments.saturating_add(last_segment).saturating_add(1);
+        log.names.extend(one.names.iter().map(|n| match (many, n.is_empty()) {
+            (false, _) => n.clone(),
+            (true, true) => file_name.clone(),
+            (true, false) => format!("{file_name}: {n}"),
+        }));
+        log.tracks += one.tracks;
+        log.untimed += one.untimed;
+        files.push(f.path.clone());
+    }
+    if files.is_empty() {
+        return Err(match skipped.first() {
+            Some((p, e)) if skipped.len() == 1 => format!("{p}: {e}"),
+            Some((p, e)) => format!("none of the {} GPX files could be read ({p}: {e})", skipped.len()),
+            None => format!("{C}: no GPX file in {dir}"),
+        });
+    }
+    // one log in time order, as a single file's (stable: a file's own order is kept at equal times)
+    log.points.sort_by(|a, b| a.time.total_cmp(&b.time));
+    let (path, name) = match files.as_slice() {
+        [one] => (Some(one.clone()), std::path::Path::new(one).file_name().map_or_else(|| one.clone(), |n| n.to_string_lossy().into_owned())),
+        _ => (None, std::path::Path::new(dir).file_name().map_or_else(|| dir.to_string(), |n| n.to_string_lossy().into_owned())),
+    };
+    let folder = FolderLog { dir: dir.to_string(), subfolders, found, files, skipped };
+    Ok(build(log, path, name, Some(folder), t0))
+}
+
+/// `map.trackLog {folder, subfolders?}`: the folder's GPX files as the log, unless it already holds
+/// them unchanged. `Ok(None)` when nothing changed (no GPX file there, or the same files loaded).
+fn folder_log(s: &Session, dir: &str, subfolders: bool) -> Result<Option<LoadedTrack>> {
+    const C: &str = "map.trackLog";
+    let found = gpx_files_in(dir, subfolders).map_err(|e| bad(C, format!("can't read the folder {dir}: {e}")))?;
+    if found.is_empty() || s.map.track.as_ref().and_then(|t| t.folder.as_ref()).is_some_and(|f| f.same(dir, subfolders, &found)) {
+        return Ok(None);
+    }
+    prepare_folder(dir, subfolders, found, &AtomicBool::new(false)).map(Some).map_err(|e| bad(C, e))
 }
 
 /// Make `t` the loaded track log, as `map.trackLog {path}` does (it keeps the last log's offset),
@@ -308,10 +507,28 @@ pub(crate) fn track_log(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "`clear` is true or false"))?,
     };
+    let folder = match p.get("folder") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(f)) => Some(f.clone()),
+        Some(_) => return Err(bad(C, "`folder` is a folder path")),
+    };
+    let subfolders = match p.get("subfolders") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(C, "`subfolders` is true or false"))?,
+    };
+    if folder.is_some() && (p.get("path").is_some_and(|v| !v.is_null()) || p.get("gpx").is_some_and(|v| !v.is_null())) {
+        return Err(bad(C, "give `folder`, `path` or `gpx`, not more than one"));
+    }
     // everything is checked before anything changes
-    let loaded = match read_gpx(C, p, MAX_GPX_BYTES)? {
-        Some((text, path)) => Some(load(C, &text, path, &AtomicBool::new(false))?),
-        None => None,
+    let mut unchanged = false;
+    let loaded = match (&folder, read_gpx(C, p, MAX_GPX_BYTES)?) {
+        (Some(dir), _) => {
+            let l = folder_log(s, dir, subfolders)?;
+            unchanged = l.is_none();
+            l
+        }
+        (None, Some((text, path))) => Some(load(C, &text, path, &AtomicBool::new(false))?),
+        (None, None) => None,
     };
     let offset = match p.get("offset") {
         None => None,
@@ -323,7 +540,7 @@ pub(crate) fn track_log(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(a)) if a.eq_ignore_ascii_case("all") => Some(None),
         Some(v) => Some(Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "`active` is a track's index or \"all\""))?)),
     };
-    if clear && (loaded.is_some() || offset.is_some() || active.is_some()) {
+    if clear && (loaded.is_some() || folder.is_some() || offset.is_some() || active.is_some()) {
         return Err(bad(C, "`clear` goes alone"));
     }
     let tracks_after = loaded.as_ref().or(s.map.track.as_ref()).map(|t| t.tracks.len());
@@ -354,10 +571,18 @@ pub(crate) fn track_log(s: &mut Session, p: &Value) -> Result<Value> {
             t.offset_minutes = o;
         }
     }
-    if s.map.track_generation == before
-        && (p.get("path").is_some_and(|v| !v.is_null()) || p.get("gpx").is_some_and(|v| !v.is_null()) || offset.is_some() || active.is_some())
-    {
+    let changed = (folder.is_some() && !unchanged)
+        || p.get("path").is_some_and(|v| !v.is_null())
+        || p.get("gpx").is_some_and(|v| !v.is_null())
+        || offset.is_some()
+        || active.is_some();
+    if s.map.track_generation == before && changed {
         s.map.track_generation += 1;
     }
-    Ok(report(s.map.track.as_ref(), s.map.track_generation))
+    let mut r = report(s.map.track.as_ref(), s.map.track_generation);
+    if folder.is_some() {
+        // nothing loaded: no GPX file in the folder, or the same files are loaded already
+        r["unchanged"] = json!(unchanged);
+    }
+    Ok(r)
 }
