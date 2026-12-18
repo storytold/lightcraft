@@ -33,6 +33,8 @@ pub struct ImportJob {
     copy_root: Option<PathBuf>,
     /// [`ImportOptions::backup`], when the import copies or moves.
     backup_root: Option<PathBuf>,
+    /// Backup files that a later batch of this Move must keep.
+    backup_targets: Option<crate::import_move::BackupTargets>,
     /// The library as it was when the import was set up, until it is looked up
     /// ([`ImportJob::look_up_library`], with the first files): setting an import up is the
     /// session's thread, and a table of a library of millions of photos takes seconds. With it,
@@ -81,6 +83,7 @@ pub struct Prepared {
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
+    pub(super) backup_targets: Option<crate::import_move::BackupTargets>,
 }
 
 #[derive(Debug)]
@@ -201,12 +204,20 @@ pub fn backup_folder_error(mode: ImportMode, transfer: bool, root: Option<&Path>
         .then(|| format!("the backup folder {} must be outside the destination {} and not contain it", backup.display(), root.display()))
 }
 
+impl ImportMode {
+    /// Only a library on disk has an Originals folder. Browser libraries
+    /// already keep every added file in their own storage.
+    pub(crate) fn for_library(self, s: &Session) -> Self {
+        if s.library.as_ref().is_some_and(|l| !l.on_disk) { Self::Add } else { self }
+    }
+}
+
 /// Why `opts.backup` can't be this import's backup folder in `s`, if it can't ([`backup_folder_error`]
 /// with the mode and destination the import will use). `None` without a backup folder.
 pub fn backup_refusal(s: &Session, opts: &ImportOptions) -> Option<String> {
     let backup = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty())?;
     let transfer = matches!(opts.mode, ImportMode::Copy | ImportMode::Move);
-    let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { opts.mode };
+    let mode = opts.mode.for_library(s);
     let root = opts
         .destination
         .as_deref()
@@ -227,11 +238,7 @@ impl ImportJob {
     pub fn new(s: &mut Session, opts: ImportOptions) -> crate::Result<Self> {
         // a recipe is checked before any file is read or placed, not when the photos are committed
         crate::cmd::check_recipe(&opts.recipe).map_err(|e| crate::cmd::bad("library.import", e))?;
-        let mode = opts.mode;
-        // Only a library on disk has an `Originals/` folder. The browser build keeps the bytes of
-        // every added file in its own storage already, so "copy" there means "add".
-        let transfer = matches!(mode, ImportMode::Copy | ImportMode::Move);
-        let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { mode };
+        let mode = opts.mode.for_library(s);
         if mode == ImportMode::Move && opts.local {
             return Err(crate::EngineError::Other("browsing a folder never moves its files".into()));
         }
@@ -257,6 +264,7 @@ impl ImportJob {
             mode,
             lib_dir,
             copy_root,
+            backup_targets: (mode == ImportMode::Move && backup_root.is_some()).then(Default::default),
             backup_root,
             library: Some((s.catalog.clone(), fresh)),
             stem_rivals: None,
@@ -337,9 +345,15 @@ impl ImportJob {
     /// of the shared stem sidecars they read ([`crate::sidecar::ImportStems`]).
     fn look_up_library(&mut self) -> Option<lightcraft_catalog::Catalog> {
         let (library, fresh) = self.library.take()?;
+        let mut trashed = std::collections::HashSet::new();
         for p in library.photos() {
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
+                if !self.cache.is_empty()
+                    && let Source::File { path } = &p.source
+                {
+                    trashed.insert(Path::new(path));
+                }
                 continue;
             }
             if let Source::File { path } = &p.source {
@@ -354,6 +368,11 @@ impl ImportJob {
             {
                 self.by_hash.insert(h.clone(), Some(p.id));
             }
+        }
+        // Review matches path components. A replacement of the same size
+        // must be read again even if the caller used a spelling such as a/./b.
+        if !trashed.is_empty() {
+            self.cache.retain(|file, _| !trashed.contains(Path::new(file)));
         }
         Some(library)
     }
@@ -419,7 +438,7 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut out = Prepared { scanned: files.len(), backup_targets: self.backup_targets.clone(), ..Default::default() };
         let mut todo = Vec::new();
         // browsed files replaced since: probed again with `todo`, their records brought up to date as they join the library
         let mut changed: HashMap<String, PhotoId> = HashMap::new();
@@ -610,13 +629,14 @@ impl ImportJob {
                             continue;
                         };
                         self.seq = seq.checked_add(1);
-                        Some(crate::rename::expand(template, &q, seq))
+                        Some(super::file_name(template, &q, seq, &opts.event))
                     } else {
                         None
                     };
-                    let folders = opts.organize.folders(&q);
+                    let folders = opts.organize.folders_with_event(&q, &opts.event);
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
-                    let backup = self.backup_root.clone().map(|b| (root.to_path_buf(), b));
+                    let root = root.to_path_buf();
+                    let backup = self.backup_root.clone();
                     // the name this file gets depends on what a pending transfer of a like-named file
                     // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
@@ -643,7 +663,7 @@ impl ImportJob {
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng, backup });
+                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
                     continue;
                 }
                 (ImportMode::Move, _) => {

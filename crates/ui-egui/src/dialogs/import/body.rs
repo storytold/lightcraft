@@ -2,7 +2,7 @@ use craft::ui::contract::{Props as _, Show as _};
 use serde_json::json;
 
 use super::controls::{self, button, choice, register};
-use super::tags::{tag_field_width, tag_help, tag_toggle, unknown_tags_warning};
+use super::tags::{import_unknown_tags_warning, tag_field_width, tag_help_with, tag_toggle};
 use super::{Color32, ImportDialog, LightcraftApp, Rect, Sense, Slot, Stroke, StrokeKind, Tokens, Value, Vec2, pos2, vec2};
 
 /// The review dialog's first size (points). It can be resized; the photo grid takes the height.
@@ -416,7 +416,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 Some(e) => {
                     ui.label(egui::RichText::new(e).color(t.caution));
                 }
-                None => unknown_tags_warning(ui, &d.folder_template),
+                None => import_unknown_tags_warning(ui, &d.folder_template),
             }
             ui.label(
                 egui::RichText::new(crate::i18n::tr(
@@ -441,7 +441,12 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
         if tags_open {
             native_tag_help(ui, "importRename", &mut d.rename, rename_id);
         }
-        unknown_tags_warning(ui, &d.rename);
+        import_unknown_tags_warning(ui, &d.rename);
+        if d.needs_event() {
+            field(ui, "Event name", |ui| {
+                controls::text(ui, "field:importEvent", "Event name", &mut d.event, "For this import only", f32::INFINITY);
+            });
+        }
         if let Some(example) = example_destination(app, d) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
@@ -599,7 +604,8 @@ fn native_tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, id: egui::Id
         let height = ui.ctx().data(|data| data.get_temp::<f32>(height_key)).unwrap_or(212.0);
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     } else {
-        let shown = ui.scope(|ui| tag_help(ui, key, text, id));
+        let tags = lightcraft_engine::import::IMPORT_TOKENS.iter().map(|(tag, example)| (tag, crate::i18n::tr(example).to_owned()));
+        let shown = ui.scope(|ui| tag_help_with(ui, key, text, id, tags));
         ui.ctx().data_mut(|data| data.insert_temp(height_key, shown.response.rect.height()));
     }
 }
@@ -827,6 +833,10 @@ pub fn example_backup(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
 
 /// The first selected photo's folders and name as the import gives them, under `root`.
 fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<String> {
+    let event = d.event.trim();
+    if d.needs_event() && event.is_empty() {
+        return None;
+    }
     let c = d.candidates.iter().zip(&d.checked).enumerate().find(|(i, (_, on))| **on && d.importable(*i)).map(|(_, (c, _))| c)?;
     let organize = match d.organize_param().ok()? {
         Some(o) => lightcraft_engine::import::Organize::parse(&o)?,
@@ -847,10 +857,10 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
     if let Some(info) = app.session.import_probes.get(&c.path) {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::rename::expand(d.rename.trim(), &q, 1) };
+    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::import::file_name(d.rename.trim(), &q, 1, event) };
     let sep = std::path::MAIN_SEPARATOR_STR;
     let mut parts = vec![root];
-    parts.extend(organize.folders(&q));
+    parts.extend(organize.folders_with_event(&q, event));
     parts.push(name);
     Some(parts.join(sep))
 }
