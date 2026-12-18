@@ -173,8 +173,17 @@ pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens_make: 
         Some(_) => Coverage::Known,
         // A compact with several possible lenses needs its file's lens specification to pick one.
         None if lens.is_empty() && crate::lens_profiles::has_built_in_lens(db, camera) => Coverage::Known,
+        // a lens the file names only by specification, for which a profile was chosen by hand ([`crate::lens_memory`])
+        None if remembered_in(db, camera, lens) => Coverage::Known,
         None => Coverage::Unknown,
     }
+}
+
+/// Whether a profile chosen by hand for this camera and lens specification is in the database `db`.
+fn remembered_in(db: &lightcraft_lensdb::LensDb, camera: &str, lens: &str) -> bool {
+    crate::lens_memory::LensKey::spec(camera, lens)
+        .and_then(|key| crate::lens_memory::get(&key))
+        .is_some_and(|name| db.lenses.iter().any(|p| crate::lens_profiles::display_name(p).as_deref() == Some(name.as_str())))
 }
 
 /// Library raws with a file, no lens profile and a lens the database `db` knows by name, or no lens name and a camera

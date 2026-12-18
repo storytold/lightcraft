@@ -60,6 +60,17 @@ pub fn reload() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The remembered choices changed ([`crate::lens_memory`]): photos looked up before may now find a profile, as when the
+/// database changed ([`generation`]). With `changed` a choice was added or forgotten, so a profile the database gave
+/// before may be another one now: photos with one are looked up again too ([`replacements`]). Reading the choices at
+/// the start is no change.
+pub(crate) fn note_choices_changed(changed: bool) {
+    if changed {
+        REPLACED.fetch_add(1, Ordering::Relaxed);
+    }
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Changes whenever the database in use may have changed.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
@@ -168,7 +179,7 @@ pub fn has_built_in_lens(db: &LensDb, camera: &str) -> bool {
 
 /// The lens specification behind a lens name the library made from one ([`lightcraft_meta::lens_spec_name`]:
 /// "8.8-36.8 mm f/1.8-2.8", for a file that names no lens model); `None` for a name written any other way.
-fn spec_of(lens: &str) -> Option<[f64; 4]> {
+pub(crate) fn spec_of(lens: &str) -> Option<[f64; 4]> {
     let range = |s: &str| -> Option<(f64, f64)> {
         let (lo, hi) = s.split_once('-').unwrap_or((s, s));
         Some((lo.parse().ok()?, hi.parse().ok()?))
@@ -214,7 +225,13 @@ const LOOKUP_RULES: u32 = 4;
 /// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and
 /// [`LOOKUP_RULES`].
 pub fn stamp(db: &LensDb) -> String {
-    format!("{LOOKUP_RULES}:{:016x}", cache_key_for(Some(db)))
+    let base = format!("{LOOKUP_RULES}:{:016x}", cache_key_for(Some(db)));
+    // the remembered choices ([`crate::lens_memory`]) are part of it only once there are some, so a library that has
+    // none keeps the stamps it has
+    match crate::lens_memory::digest() {
+        0 => base,
+        choices => format!("{base}:{choices:016x}"),
+    }
 }
 
 /// Identity of exactly the database this process uses, not files that may have changed since it
@@ -297,19 +314,39 @@ fn cache_key_for(db: Option<&LensDb>) -> u64 {
 /// an unknown value).
 /// `None` without a database, focal length or unambiguous matching profile.
 pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orientation: lightcraft_geom::Orientation) -> Option<EmbeddedLens> {
+    lookup_with(db, m, w, h, orientation, crate::lens_memory::get)
+}
+
+/// [`lookup`] with `remembered` saying which profile a person chose by hand for a camera and a lens specification
+/// ([`crate::lens_memory::get`]). It is asked only for a file that names no lens model and whose specification no
+/// profile is named by, so a lens the database knows is never replaced by a choice.
+pub fn lookup_with(
+    db: &LensDb,
+    m: &lightcraft_meta::Metadata,
+    w: f64,
+    h: f64,
+    orientation: lightcraft_geom::Orientation,
+    remembered: impl Fn(&crate::lens_memory::LensKey) -> Option<String>,
+) -> Option<EmbeddedLens> {
     let focal = m.focal_length.filter(|f| f.is_finite() && *f > 0.0)?;
     let camera = db.find_camera(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default());
     let lens = match m.lens_model.as_deref() {
         Some(model) => db.find_lens(m.lens_make.as_deref(), model, camera)?,
-        // Nikon DSLRs record only the lens specification ("24-70mm f/2.8"); a profile must be named exactly that
-        // (a user's alias), since the specification fits other makers' lenses too. A compact's lens can't be changed,
-        // so its camera's own mount narrows the choice to that lens's profiles (an RX100 II ARW).
+        // Nikon DSLRs record only the lens specification ("24-70mm f/2.8"): the profile the person chose for this
+        // camera and specification, else one named exactly that (a user's alias), since the specification fits other
+        // makers' lenses too. A compact's lens can't be changed, so its camera's own mount narrows the choice to that
+        // lens's profiles (an RX100 II ARW).
         None => match m.lens_spec {
             Some(spec) => {
                 let name = lightcraft_lensdb::spec_name(spec);
                 // a specification with an unknown value (EXIF writes 0 for an aperture it doesn't know) is no lens
                 // text: the library shows none, and the built-in lens is found as without one
                 let built_in = if lightcraft_meta::lens_spec_name(spec).is_some() { name.as_str() } else { "" };
+                // what the person chose for this camera and specification comes first: a profile some other lens is
+                // named by that specification ("24-70mm f/2.8" is a Sigma's alias in lensfun) is only a guess
+                if let Some(chosen) = remembered_profile(db, m, spec, (w, h), orientation, remembered) {
+                    return Some(chosen);
+                }
                 db.find_lens_named(m.lens_make.as_deref(), &name, camera).or_else(|| db.find_built_in_lens(built_in, camera?))?
             }
             None => db.find_built_in_lens("", camera?)?,
@@ -319,6 +356,29 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
     let shot = Shot { focal, aperture: m.f_number, distance: None, crop_factor: crop, width: w, height: h };
     let corr = lens.correction(&shot)?;
     Some(EmbeddedLens { source: LensSource::Database, ..lightcraft_pipeline::optics::reorient_lens(&corr, orientation, w, h) })
+}
+
+/// The camera as the library shows it: the make and the model, as the catalog's `camera` field says.
+pub(crate) fn camera_text(m: &lightcraft_meta::Metadata) -> String {
+    [m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default()].join(" ").trim().to_string()
+}
+
+/// The profile chosen by hand for this camera and `spec` ([`crate::lens_memory`]), for the photo's size: the same
+/// correction the choice gave, marked as the database's, since the file named no lens.
+fn remembered_profile(
+    db: &LensDb,
+    m: &lightcraft_meta::Metadata,
+    spec: [f64; 4],
+    size: (f64, f64),
+    orientation: lightcraft_geom::Orientation,
+    remembered: impl Fn(&crate::lens_memory::LensKey) -> Option<String>,
+) -> Option<EmbeddedLens> {
+    let camera = camera_text(m);
+    let name = remembered(&crate::lens_memory::LensKey::spec(&camera, &lightcraft_meta::lens_spec_name(spec)?)?)?;
+    let make = m.make.clone().unwrap_or_default();
+    let shot =
+        ChosenFor { camera: (&make, &camera), focal: m.focal_length, focal_35mm: m.focal_length_35mm, aperture: m.f_number, size, orientation };
+    chosen(db, &name, &shot).ok().map(|lens| EmbeddedLens { source: LensSource::Database, ..lens })
 }
 
 /// The crop factor of the recorded frame, which scales the profile's radii: the body's (`camera`), else what the
@@ -345,7 +405,7 @@ pub fn for_raw(raw: &lightcraft_raw::RawInfo, meta: impl FnOnce() -> lightcraft_
 
 /// The name a profile is shown and chosen by: its maker, then its first model, unless the model already starts with
 /// the maker ("Canon EF 70-200mm f/2.8L IS II USM").
-fn display_name(p: &lightcraft_lensdb::Profile) -> Option<String> {
+pub(crate) fn display_name(p: &lightcraft_lensdb::Profile) -> Option<String> {
     let model = p.models.first()?;
     Some(if model.to_lowercase().starts_with(&p.maker.to_lowercase()) || p.maker.is_empty() { model.clone() } else { format!("{} {model}", p.maker) })
 }
