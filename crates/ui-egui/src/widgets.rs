@@ -357,6 +357,11 @@ pub fn escape_taken(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("lc-escape-taken"))) == Some(ctx.cumulative_frame_nr())
 }
 
+/// Whether a widget whose automation id starts with `prefix` was drawn so far in this pass.
+pub(crate) fn drawn(ctx: &egui::Context, prefix: &str) -> bool {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.iter().any(|(id, _)| id.starts_with(prefix)))
+}
+
 /// Take this pass's registered rectangles and their egui hit owners. The app publishes both only
 /// for a completed, nondiscarded pass.
 pub fn take_registries(ctx: &egui::Context) -> (Vec<(String, Rect)>, Vec<(String, WidgetHit)>) {
@@ -554,6 +559,23 @@ pub fn divider(ui: &mut Ui) {
     let w = ui.available_width();
     let (_, r) = ui.allocate_space(vec2(w, 1.0));
     ui.painter().rect_filled(r, 0.0, t.divider);
+}
+
+/// Left side margin of a panel's rows.
+pub(crate) const PANEL_LEFT: f32 = craft::theme::Space::S24.px();
+/// Right side margin of a panel's rows. Not a step of the scale; kept so rows, the sliders' tracks and their
+/// values stay the width they are in every panel that shows sliders.
+pub(crate) const PANEL_RIGHT: f32 = 22.0;
+
+/// The side margins of a panel's rows, so they line up with the sliders.
+pub(crate) fn panel_margin(top: f32, bottom: f32) -> egui::Margin {
+    egui::Margin { left: PANEL_LEFT as i8, right: PANEL_RIGHT as i8, top: top as i8, bottom: bottom as i8 }
+}
+
+/// A row of a section other than a slider (a check box, a choice, buttons): one row gap above and below it.
+pub(crate) fn panel_row(ui: &Ui) -> egui::Margin {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    panel_margin(gap.row, gap.row)
 }
 
 /// A flyout row inside a section (Curve, Color Mixer, Color Grading…): inset dark box with icon tile.

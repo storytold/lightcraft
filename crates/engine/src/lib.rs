@@ -1165,9 +1165,10 @@ impl Session {
             match op {
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
-                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
-                    // made from them stay, and the photo isn't searched again
-                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                    // the same bytes on record (Convert to DNG keeps the raw's hash, or that it has none, and records the
+                    // DNG's size): the faces made from them stay, and the photo isn't searched again (issue #5680). A
+                    // Reload reads the file's hash, so other bytes still count as a change, hash on record or not
+                    if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);
                     }
                 }
@@ -1649,9 +1650,17 @@ impl Session {
         let moves = self.file_moves(op);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let mut shares = self.stem_shares(fs, &moves);
-        rename::overlay_shares(&mut shares, &entry.stem_shares);
-        if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
+        let (mut shares, displaces) = self.stem_shares(fs, &moves);
+        // (a file recorded as owner of a stem it had no packet at yet stays the owner only while the library still ranks
+        // it first there: a file that ranks higher now owns the packet, and it is not this photo's to take)
+        let decided: rename::StemShares = entry
+            .stem_shares
+            .iter()
+            .filter(|((a, b), share)| !(**share == rename::StemShare::Owner && rename::share_of(&shares, a, b) == Some(rename::StemShare::Sibling)))
+            .map(|(k, s)| (k.clone(), *s))
+            .collect();
+        rename::overlay_shares(&mut shares, &decided);
+        if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
@@ -2517,6 +2526,36 @@ impl Session {
             f.library_folder = Some(self.library_folder.clone().unwrap_or_else(|| ".".into()));
         }
         f
+    }
+
+    /// The photos the People view lists people and unnamed faces from: the ones the view shows (its source over the
+    /// filter bar), the person filter aside. Where the People view lists everyone ([`Session::people_follow_source`]),
+    /// the filter bar alone.
+    pub fn people_filter(&self) -> Filter {
+        let f = if self.people_follow_source() { self.view_filter(self.source, &self.filter) } else { self.filter.clone() };
+        Filter { person: None, ..f }
+    }
+
+    /// Whether the People view's photos change with the clock: [`Session::people_filter`] has an "in the last…" rule,
+    /// its own or a smart album's it looks into. A cache of what the People view lists then keys on the clock's minute
+    /// too, so it moves on with the clock as the grid does. (Works out the filter: Recently Added looks through the
+    /// library for its start, so ask it when the source, filter or library changed, not every frame.)
+    pub fn people_depends_on_clock(&self) -> bool {
+        filter_depends_on_clock(&self.people_filter(), &self.catalog)
+    }
+
+    /// [`Catalog::people_in`] the People view's photos ([`Session::people_filter`]), "in the last…" rules counting
+    /// back from the session clock as the grid's do.
+    pub fn people_in_view(&self) -> Vec<lightcraft_catalog::Person> {
+        lightcraft_catalog::rules::set_now(Some((self.clock)()));
+        self.catalog.people_in(&self.people_filter())
+    }
+
+    /// Whether the People view lists only the people of the source shown (an album, a folder, Picks…). All Photos,
+    /// Missing Photos (no filter of its own) and Recently Deleted (photos out of the library, while a person's faces
+    /// are the library's) list everyone.
+    pub fn people_follow_source(&self) -> bool {
+        !matches!(self.source, LibrarySource::All | LibrarySource::Missing | LibrarySource::RecentlyDeleted)
     }
 
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).

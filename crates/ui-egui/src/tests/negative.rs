@@ -496,7 +496,9 @@ fn job_rows(app: &LightcraftApp) -> Vec<(&'static str, String, bool)> {
 }
 
 fn finish_job(app: &mut LightcraftApp, label: &str) {
-    assert!(crate::tasks::wait_for(app, &egui::Context::default(), label, Duration::from_secs(60)), "{label} did not end");
+    // (the coverage allowance: the conversion of demo photos runs past the native limit under instrumentation)
+    let timeout = crate::headless::test_wait(Duration::from_secs(60));
+    assert!(crate::tasks::wait_for(app, &egui::Context::default(), label, timeout), "{label} did not end");
 }
 
 fn app_toast(app: &LightcraftApp) -> String {

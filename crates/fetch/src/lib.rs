@@ -334,6 +334,16 @@ fn new_part(part: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(part)
 }
 
+/// The partial download opened for appending, refusing a link: the check before it and this open are two steps, and a link
+/// put there between them must not be appended through (#6006). Where there is no such open flag, the check stands alone.
+fn open_append(part: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    options.open(part)
+}
+
 fn part_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.part"))
 }
@@ -404,7 +414,7 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
                 if !std::fs::symlink_metadata(&part).is_ok_and(|m| m.is_file()) {
                     return Err(Fail::Retry("the partial download changed; starting over".into()));
                 }
-                OpenOptions::new().append(true).open(&part).map_err(disk)?
+                open_append(&part).map_err(disk)?
             }
             416 => {
                 // the partial file doesn't fit what the server has: start over
