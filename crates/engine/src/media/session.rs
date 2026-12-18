@@ -11,9 +11,10 @@ fn render_interpretation(p: &Photo) -> u64 {
     if decoder != 0 {
         return decoder;
     }
+    // Preserve existing cache hits for sensor raws whose decoder did not change.
     match crate::smart::raw_interpretation(p) {
-        Some(sensor) => Hasher128::new().str("raw-render").u64(u64::from(sensor)).finish().0 as u64 | 1,
-        None => 0,
+        Some(false) => Hasher128::new().str("raw-render").u64(0).finish().0 as u64 | 1,
+        _ => 0,
     }
 }
 

@@ -128,6 +128,23 @@ fn raw_smart_build_requires_facts_from_the_fresh_original() {
 }
 
 #[test]
+fn a_damaged_proxy_with_an_offline_original_does_not_repeat_the_opening_scan() {
+    let mut x = Lib::new("offline-damaged", true);
+    let path = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"incomplete").unwrap();
+    let online = x.dir.join("offline.dng");
+    std::fs::rename(&x.file, &online).unwrap();
+    crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+    assert!(crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).is_none());
+    assert!(!x.status());
+    assert!(!x.build()["failed"].as_array().unwrap().is_empty());
+    std::fs::rename(online, &x.file).unwrap();
+    assert_eq!(x.build()["built"], 1);
+    assert!(x.status());
+}
+
+#[test]
 fn stale_interpretation_mismatch_does_not_complete_the_refresh() {
     let mut x = Lib::new("stale-mismatch", false);
     let dir = x.smart_dir();

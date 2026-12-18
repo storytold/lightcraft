@@ -334,6 +334,8 @@ impl CopyOutput {
         #[cfg(windows)]
         let verified_hash =
             expected.filter(|h| guard.as_ref().zip(stamp).is_some_and(|(file, stamp)| verified_bytes(file, stamp, h))).map(str::to_owned);
+        #[cfg(windows)]
+        let stamp = stamp.filter(|_| expected.is_none() || verified_hash.is_some());
         #[cfg(not(windows))]
         let stamp = file.metadata().ok().and_then(RestoreStamp::from_metadata);
         // Publishing an output can change its ctime. Bind the stamp available after publication
@@ -432,10 +434,15 @@ impl CopyOutput {
         }
         #[cfg(windows)]
         {
-            self.guard.is_some()
-                && self.stamp == Some(stamp)
-                && expected.is_none_or(|hash| self.verified_hash.as_deref() == Some(hash))
-                && self.guard.as_ref().is_some_and(|f| lightcraft_catalog::safe_file::names_handle(Path::new(path), f))
+            let Some(mut file) = self.guard.as_ref() else { return false };
+            self.stamp == Some(stamp)
+                && expected.is_none_or(|hash| {
+                    use std::io::Seek;
+                    self.verified_hash
+                        .as_deref()
+                        .map_or_else(|| file.rewind().is_ok() && verified_bytes(file, stamp, hash), |verified| verified == hash)
+                })
+                && lightcraft_catalog::safe_file::names_handle(Path::new(path), file)
         }
         #[cfg(not(any(unix, windows)))]
         {

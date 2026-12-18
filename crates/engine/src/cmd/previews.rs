@@ -1162,16 +1162,16 @@ fn smart_jobs(
                 // atomic: a failed write leaves no partial proxy that would pass for a built one;
                 // and synced (issue #134): built so the photo can be edited while its original
                 // is offline, when it is the only copy — the sync is small next to the decode
+                let original = source.ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string()).and_then(|s| {
+                    let Some((_, info)) = upgrade else { return s.load_source() };
+                    let (crate::media::SourceRef::File { path, .. }, Some(hash)) = (&s, info.content_hash.as_deref()) else {
+                        return Err("cannot verify the probed original; recheck the photo".into());
+                    };
+                    crate::import::with_verified_source(path, hash, || s.load_source())
+                });
+                let unavailable = original.is_err();
                 let mut loaded = false;
-                let r = source
-                    .ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string())
-                    .and_then(|s| {
-                        let Some((_, info)) = upgrade else { return s.load_source() };
-                        let (crate::media::SourceRef::File { path, .. }, Some(hash)) = (&s, info.content_hash.as_deref()) else {
-                            return Err("cannot verify the probed original; recheck the photo".into());
-                        };
-                        crate::import::with_verified_source(path, hash, || s.load_source())
-                    })
+                let r = original
                     .and_then(|src| {
                         if src.from_proxy || src.reduced {
                             return Err("smart previews need the original source".to_string());
@@ -1217,6 +1217,11 @@ fn smart_jobs(
                         log::info!("smart preview {} keeps its older look: {e}", existing.display());
                         n.built += 1;
                         n.stale_kept += 1;
+                    }
+                    // As with an old look, retry an unreadable original on explicit Build.
+                    // A broken proxy is neither usable nor a reason to rescan the entire library.
+                    Err(e) if refresh_only && unavailable => {
+                        log::warn!("smart preview {} needs Build Smart Previews when the original is available: {e}", existing.display());
                     }
                     Err(e) => n.fail(id, e, state),
                 }

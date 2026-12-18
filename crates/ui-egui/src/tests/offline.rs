@@ -249,6 +249,31 @@ fn import_reads_files_off_the_ui_thread_and_can_be_cancelled() {
 }
 
 #[test]
+fn offline_headline_finds_a_compatible_raw_preview_under_its_old_name() {
+    use lightcraft_catalog::MediaKind;
+    use lightcraft_engine::smart;
+    let dir = std::env::temp_dir().join(format!("lc-ui-legacy-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = Source::File { path: dir.join("offline.nef").to_string_lossy().into_owned() };
+    let mut photo = Photo::new(PhotoId(1), source, "offline.nef", "NEF", 48, 32, "");
+    // A rendered image still uses the content-only name that older releases used for all photos.
+    photo.kind = MediaKind::Image;
+    let legacy = dir.join(smart::file_name(&photo));
+    photo.kind = MediaKind::Raw;
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    let bytes = smart::encode(&lightcraft_raster::Rgb32f::filled(48, 32, [0.2; 3]), Some(&info)).unwrap();
+    std::fs::write(&legacy, bytes).unwrap();
+    let mut session = Session::new().with_fs();
+    session.media.smart_dir = Some(dir.clone());
+    let app = LightcraftApp::new(session, Default::default());
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.step_until(Duration::from_secs(10), |h| crate::thumb::offline_original(&h.app, &photo) == Some(true)));
+    photo.preview_only = Some("embedded preview".into());
+    assert_eq!(crate::thumb::offline_original(&h.app, &photo), Some(false));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn smart_preview_status_checks_files_off_the_ui_thread() {
     let calls = Calls::default();
     let nas = Nas::asleep();
