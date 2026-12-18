@@ -168,6 +168,8 @@ impl HeadlessView {
                 }
             }
         }
+        // [`Headless::step`] has already moved `owed` into its input, before the app's hook; this
+        // is for a plain HeadlessView run
         raw.events.splice(0..0, std::mem::take(&mut self.owed));
         let mut out = self.ctx.run_ui(raw, run_ui);
         self.frames += 1;
@@ -401,6 +403,8 @@ impl Headless {
     pub fn step(&mut self) {
         (self.size, self.pixels_per_point) = bounded_viewport(self.size, self.pixels_per_point);
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
+        // what the pretend host owes the UI (a paste's text) arrives as a host's input does, before the app's hook
+        raw.events.splice(0..0, std::mem::take(&mut self.view.owed));
         raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.window_maximized);
         raw.max_texture_side = (self.reported_texture_side != Some(self.max_texture_side)).then_some(self.max_texture_side);
         self.reported_texture_side = Some(self.max_texture_side);
@@ -458,7 +462,7 @@ impl Headless {
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
             || self.app.import.is_some()
-            || self.app.export.is_some()
+            || self.exporting()
             || self.app.session.denoise_busy()
             // a watermark preview's render, on its own thread: not a render the renderer counts
             || crate::dialogs::export::previews_rendering(&self.view.ctx)
@@ -467,6 +471,12 @@ impl Headless {
             || !self.app.synthetic.is_empty()
             || !self.app.pending_gestures.is_empty()
             || !self.events.is_empty()
+    }
+
+    /// An export runs or waits its turn (issue #2965). A waiting one may be the only export left (it waits for Apple
+    /// Photos) and still needs frames to start, so a run that ends while this is true would drop it.
+    pub fn exporting(&self) -> bool {
+        self.app.export.is_some() || !self.app.export_queue.is_empty()
     }
 
     /// Run frames until nothing is pending (renders finished, input consumed) for a few frames in

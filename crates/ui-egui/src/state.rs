@@ -1224,6 +1224,16 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
+    /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
+    /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
+    pub(crate) fn keep_picked_aspect(&mut self, now: &Self) {
+        self.crop_aspect_picked = now.crop_aspect_picked.clone();
+        if self.crop_default_aspect == now.crop_default_aspect {
+            self.crop_aspect_picked_last = now.crop_aspect_picked_last.clone();
+        }
+    }
+
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
     /// names is the only one on and in front, `null` turns every scope off. Giving it with `scopes` is an error.
     pub(crate) fn fold_legacy_scope_key(&mut self, p: &serde_json::Value) -> Result<(), String> {

@@ -473,7 +473,7 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 
     let mut step = DevelopSettings::default();
     step.enhance.denoise_on = Some(true);
-    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step) } };
+    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false } };
     let m = MemStore::new();
     let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes();
     m.set(SNAPSHOT, old.clone());
@@ -708,11 +708,11 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v21 adds `Filter.missing` to saved smart albums.
-    /// v20: `EmbeddedVignette.k` attenuation.
-    /// v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
+    /// v22: `HistoryStep.start`; v21 adds `Filter.missing` to saved smart albums;
+    /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
+    /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 21;
+    const NEWEST_FIELDS: u32 = 22;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -851,6 +851,38 @@ fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
 }
 
 // ---- an upgrade keeps what it replaces
+
+/// Review of #4216: while a library is still in an older format, an edit that holds History's marked Import step is
+/// logged under a tag no older build knows, so a build from format 15 to 21 refuses the library instead of reading the
+/// step without its marker. This build reads it back with the marker.
+#[test]
+fn a_marked_history_step_is_logged_so_an_older_build_refuses_it() {
+    let files = MemStore::new();
+    let (base, _, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":19,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.as_bytes().to_vec());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let seq = journal.seq();
+    let id = catalog.photos().next().unwrap().id;
+    let step = HistoryStep { label: IMPORT_STEP.into(), settings: std::sync::Arc::new(DevelopSettings::default()), start: true };
+    let marked = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
+    catalog.apply(marked.clone()).unwrap();
+    journal.append(std::slice::from_ref(&marked)).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let line = log.lines().last().unwrap();
+    assert_eq!(journal::decode_record(line), Some((seq + 1, marked.clone())), "this build reads it");
+    // A build from format 15 to 21 reads the body as an Op, else as a pinned denoiser change.
+    let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+    let tag = serde_json::from_str::<serde_json::Value>(body).unwrap()["op"].clone();
+    assert!(serde_json::from_str::<Op>(body).is_err() && tag != "pinnedDenoise", "an older build can't read it: {tag}");
+
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, old_snap.into_bytes());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert!(reopened.photo(id).unwrap().history.last().is_some_and(|h| h.start), "the replayed step keeps its marker");
+}
 
 /// A store whose writes of some files fail.
 struct Refusing {
