@@ -390,12 +390,8 @@ fn straighten_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_d
     let from = app.ui.crop_angle_from;
     let (stopped, cancelled) = (out.drag_stopped, out.cancelled);
     if cancelled {
-        // Esc in the value gives up the typed angle and only leaves the field, letting the keyboard go as the Angle
-        // field did: the next Esc is the crop tool's
+        // Esc in the value gives up the typed angle and only leaves the field: the next Esc is the crop tool's
         crate::widgets::take_escape(ui.ctx());
-        if let Some(rec) = craft::ui::runtime::focus::focused_rec(ui.ctx()) {
-            ui.ctx().memory_mut(|memory| memory.surrender_focus(rec.stop.root));
-        }
     }
     // (an angle is kept to hundredths of a degree, as the value shows it)
     crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| straighten(app, (v * 100.0).round() / 100.0, from));

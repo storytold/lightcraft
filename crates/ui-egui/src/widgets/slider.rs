@@ -447,7 +447,10 @@ fn publish(
     // the field has applied its commit or put its text back first, so nothing is lost.
     // (The framework's key stage takes the keys from egui's events; it still says which keys are down.)
     let keyed = key_went_down(ctx, "Enter", egui::Id::unique(("lc-slider-enter-down", spec.id)).with(row.salt))
-        | key_went_down(ctx, "Escape", egui::Id::unique(("lc-slider-escape-down", spec.id)).with(row.salt));
+        | key_went_down(ctx, "Escape", egui::Id::unique(("lc-slider-escape-down", spec.id)).with(row.salt))
+        // An Escape pressed and let go within one input batch (a quick tap, automation) is never among the keys down;
+        // the key stage still says the pass had an Escape that cancelled.
+        | craft::ui::runtime::keys::escape_mods(ctx).is_some();
     // On the opening release's pass the key arrives before the field has the focus: it gives the keyboard back on
     // the next pass, once the focus has landed.
     let pending_key = egui::Id::unique(("lc-slider-blur-pending", spec.id)).with(row.salt);
