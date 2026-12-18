@@ -3,27 +3,45 @@
 use crate::LightcraftApp;
 use lightcraft_engine::cmd::film_defects as engine;
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(crate) const LABEL: &str = "Finding film defects";
 const ID: &str = "spot.findFilmDefects";
 
 /// `spot.findFilmDefects` from the app: start reading and searching → `{pending: true}`. `None`
-/// hands the command to the engine, which runs it in place (`wait: true`).
+/// hands the command to the engine, which runs it in place: `wait: true`, and `add: false` (a report
+/// of the findings has nothing to apply later, so it answers with them).
 pub(crate) fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, String>> {
-    if p.get("wait").and_then(Value::as_bool) == Some(true) {
+    if p.get("wait").and_then(Value::as_bool) == Some(true) || p.get("add").and_then(Value::as_bool) == Some(false) {
         return None;
     }
     Some(start(app, p))
+}
+
+/// The engine's check of a named `interaction` (`Session::dispatch`): it must be the live one.
+fn check_interaction(app: &LightcraftApp, p: &Value) -> Result<(), String> {
+    let Some(v) = p.get("interaction").filter(|v| !v.is_null()) else { return Ok(()) };
+    let serial = v.as_u64().ok_or("`interaction` must be a non-negative integer")?;
+    match app.session.interaction_serial() {
+        Some(current) if current == serial => Ok(()),
+        Some(current) if serial != 0 => Err(format!("interaction {serial} was replaced by interaction {current}")),
+        _ => Err(format!("unknown interaction {serial}")),
+    }
 }
 
 fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.tasks.is_running(LABEL) {
         return Err("Find Film Defects is already running".into());
     }
+    check_interaction(app, p)?;
     let plan = engine::plan(&mut app.session, p, ID).map_err(|e| e.to_string())?;
+    let source = photo_source(app, &plan);
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
+    let stopped = cancel.clone();
     crate::tasks::spawn_tracked(
         app,
         LABEL,
@@ -33,8 +51,10 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             let found = engine::run(&plan, &flag, &|done, total| task.progress(done as u64, total as u64));
             (plan, found)
         },
-        |app, ctx, (plan, found)| {
-            let message = match found.and_then(|found| apply(app, &plan, found)) {
+        move |app, ctx, (plan, found)| {
+            // a stop that came after the worker finished still stops the apply
+            let found = if stopped.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { found };
+            let message = match found.and_then(|found| apply(app, &plan, &source, found)) {
                 Ok(0) => crate::i18n::tr("No film defects found").to_string(),
                 Ok(n) => crate::i18n::tr_format!("Healed {n} film defect{}", if n == 1 { "" } else { "s" }, n = n),
                 Err(e) if e == "cancelled" => crate::i18n::tr("Find Film Defects stopped").to_string(),
@@ -46,14 +66,21 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"pending": true}))
 }
 
-/// Writes the spots unless the library, the history or the photo's settings moved meanwhile.
-fn apply(app: &mut LightcraftApp, plan: &engine::Plan, found: engine::Detected) -> Result<usize, String> {
+fn photo_source(app: &LightcraftApp, plan: &engine::Plan) -> Option<lightcraft_catalog::Source> {
+    app.session.catalog.photo(plan.id).map(|p| p.source.clone())
+}
+
+/// Writes the spots unless the library, the photo's settings or the photo's source moved meanwhile.
+/// Other photos' edits do not matter.
+fn apply(
+    app: &mut LightcraftApp,
+    plan: &engine::Plan,
+    source: &Option<lightcraft_catalog::Source>,
+    found: engine::Detected,
+) -> Result<usize, String> {
     let moved = app.session.develop_of(plan.id).is_none_or(|now| now != plan.settings);
-    if app.session.library_generation() != plan.library || app.session.commits() != plan.commits || moved {
+    if app.session.library_generation() != plan.library || photo_source(app, plan) != *source || moved {
         return Err(crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again").to_string());
-    }
-    if !plan.add {
-        return Ok(0);
     }
     let added = std::cell::Cell::new(0);
     app.session
@@ -93,6 +120,59 @@ mod tests {
         assert!(app.session.develop_of(id).unwrap().spots.is_empty());
         assert!(app.ui.toast.is_some());
         assert!(app.session.activity.list().iter().all(|t| t.kind != "filmDefects"), "the row ends with the job");
+    }
+
+    /// A named `interaction` is checked as the engine route checks it: an unknown one starts nothing.
+    #[test]
+    fn an_unknown_interaction_starts_nothing() {
+        let mut app = app();
+        for bad in [json!(0), json!(7), json!("x")] {
+            let err = app.run(ID, json!({"interaction": bad})).unwrap_err();
+            assert!(err.contains("interaction"), "{err}");
+            assert!(!app.tasks.is_running(LABEL));
+            assert!(app.session.activity.list().iter().all(|t| t.kind != "filmDefects"));
+        }
+    }
+
+    /// A stop that arrives after the worker finished, before the UI polls, adds nothing.
+    #[test]
+    fn a_stop_after_the_result_is_ready_adds_nothing() {
+        let mut app = app();
+        let id = app.session.active().unwrap();
+        app.run(ID, json!({"area": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "sensitivity": 100})).unwrap();
+        crate::tasks::wait_until_ready(&mut app, LABEL);
+        let row = app.session.activity.list().into_iter().find(|t| t.kind == "filmDefects").unwrap();
+        app.session.activity.cancel(row.id).unwrap();
+        let ctx = egui::Context::default();
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(crate::i18n::tr("Find Film Defects stopped")));
+        assert!(app.session.develop_of(id).unwrap().spots.is_empty());
+        assert!(app.session.activity.list().iter().all(|t| t.kind != "filmDefects"));
+    }
+
+    /// Editing another photo meanwhile does not discard the result.
+    #[test]
+    fn an_edit_of_another_photo_meanwhile_keeps_the_result() {
+        let mut app = app();
+        let a = app.session.active().unwrap();
+        let b = app.session.catalog.photos().map(|p| p.id).find(|id| *id != a).unwrap();
+        app.run(ID, json!({})).unwrap();
+        let mut d = (*app.session.develop_of(b).unwrap_or_default()).clone();
+        d.light.exposure += 0.5;
+        app.session.set_develop(b, d, "Edit").unwrap();
+        let ctx = egui::Context::default();
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap();
+        assert!(!toast.contains("not applied"), "{toast}");
+    }
+
+    /// A report-only call answers in place with the findings and starts no task.
+    #[test]
+    fn add_false_answers_in_place() {
+        let mut app = app();
+        let reply = app.run(ID, json!({"add": false})).unwrap();
+        assert!(reply.get("pending").is_none() && reply["added"] == 0 && reply["spots"].is_array(), "{reply}");
+        assert!(!app.tasks.is_running(LABEL));
     }
 
     /// `wait: true` runs the engine's command in place.
