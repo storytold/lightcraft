@@ -1082,6 +1082,8 @@ impl Session {
         auto_wb: AutoWb,
         preserve_faces: Option<Arc<ConversionHashes>>,
     ) -> Result<()> {
+        // a running Fill view sees each place field typed while it runs (cmd::geocode)
+        self.place_names.note_edit(&op);
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
         // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
         self.auto_wb_memo.clear();
@@ -2226,10 +2228,17 @@ impl Session {
             }
         }
         let settings = Arc::new(settings);
-        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone() };
-        Some(Op::Batch {
-            ops: vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }, Op::PushHistory { id, step }],
-        })
+        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), start: false };
+        let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
+        // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to (#4203)
+        if let Some(start) = before.filter(|_| self.catalog.photo(id).is_some_and(|p| p.history.is_empty())) {
+            ops.push(Op::PushHistory {
+                id,
+                step: lightcraft_catalog::HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: start, start: true },
+            });
+        }
+        ops.push(Op::PushHistory { id, step });
+        Some(Op::Batch { ops })
     }
 
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`
@@ -2537,6 +2546,36 @@ impl Session {
             f.library_folder = Some(self.library_folder.clone().unwrap_or_else(|| ".".into()));
         }
         f
+    }
+
+    /// The photos the People view lists people and unnamed faces from: the ones the view shows (its source over the
+    /// filter bar), the person filter aside. Where the People view lists everyone ([`Session::people_follow_source`]),
+    /// the filter bar alone.
+    pub fn people_filter(&self) -> Filter {
+        let f = if self.people_follow_source() { self.view_filter(self.source, &self.filter) } else { self.filter.clone() };
+        Filter { person: None, ..f }
+    }
+
+    /// Whether the People view's photos change with the clock: [`Session::people_filter`] has an "in the last…" rule,
+    /// its own or a smart album's it looks into. A cache of what the People view lists then keys on the clock's minute
+    /// too, so it moves on with the clock as the grid does. (Works out the filter: Recently Added looks through the
+    /// library for its start, so ask it when the source, filter or library changed, not every frame.)
+    pub fn people_depends_on_clock(&self) -> bool {
+        filter_depends_on_clock(&self.people_filter(), &self.catalog)
+    }
+
+    /// [`Catalog::people_in`] the People view's photos ([`Session::people_filter`]), "in the last…" rules counting
+    /// back from the session clock as the grid's do.
+    pub fn people_in_view(&self) -> Vec<lightcraft_catalog::Person> {
+        lightcraft_catalog::rules::set_now(Some((self.clock)()));
+        self.catalog.people_in(&self.people_filter())
+    }
+
+    /// Whether the People view lists only the people of the source shown (an album, a folder, Picks…). All Photos,
+    /// Missing Photos (no filter of its own) and Recently Deleted (photos out of the library, while a person's faces
+    /// are the library's) list everyone.
+    pub fn people_follow_source(&self) -> bool {
+        !matches!(self.source, LibrarySource::All | LibrarySource::Missing | LibrarySource::RecentlyDeleted)
     }
 
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
