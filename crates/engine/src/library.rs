@@ -413,6 +413,9 @@ struct PrefsFile {
     /// Runs of photo ids whose cached views need more than the standard allowance.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
     retained_preview_edges: Option<crate::prep::ViewEdges>,
+    /// Automatic was selected while an older build could still write the retained views.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
+    verify_preview_edges: Option<bool>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -1082,6 +1085,7 @@ impl Session {
         self.prep.prepared = prefs.prepared_previews;
         let views = prefs.retained_preview_edges.unwrap_or_default();
         self.prep.retained_extra = views.extra();
+        self.prep.verify_on_automatic = self.prep.retained_extra != 0 && (self.cache_mb != 0 || prefs.verify_preview_edges == Some(true));
         self.prep.view_edges = std::sync::Arc::new(std::sync::Mutex::new(views));
         self.prep.largest_loupe = 0;
         self.slideshow = prefs.slideshow.sanitized();
@@ -1229,6 +1233,11 @@ impl Session {
         // a library open is a new session for the low-disk alert: look at the drive now
         self.disk_alert.reset();
         self.check_disk_space(true);
+        // Only an interrupted switch to Automatic needs to check headers at open.
+        if on_disk && self.cache_mb == 0 && self.prep.verify_on_automatic && self.refresh_preview_sizes() {
+            self.fit_disk_cache();
+            self.save_preview_sizes();
+        }
         Ok(())
     }
 
@@ -1681,6 +1690,7 @@ impl Session {
             prepared_previews: self.prep.prepared.clone(),
             retained_preview_edges: (self.prep.retained_extra > 0)
                 .then(|| self.prep.view_edges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()),
+            verify_preview_edges: (self.cache_mb == 0 && self.prep.verify_on_automatic).then_some(true),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
@@ -1782,12 +1792,11 @@ impl Session {
             }
             false
         });
-        if before != self.prep.reservations.len() {
-            let extra = self.prep.view_edges.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extra();
-            if extra != self.prep.retained_extra {
-                self.prep.retained_extra = extra;
-                self.save_preview_sizes();
-            }
+        let finished = before != self.prep.reservations.len();
+        if (finished || leaving) && self.refresh_preview_sizes() {
+            self.save_preview_sizes();
+        }
+        if finished {
             self.fit_disk_cache();
         }
     }
@@ -1824,7 +1833,15 @@ impl Session {
     /// stay (the next write trims to the new size), and so do the textures shown from them.
     /// Saved with the library preferences.
     pub fn set_cache_mb(&mut self, mb: u32) -> Result<()> {
+        let was_explicit = self.cache_mb != 0;
         self.cache_mb = mb;
+        if was_explicit && mb == 0 {
+            // Save the need to check along with the mode if the last writer hasn't finished.
+            if !self.prep.reservations.is_empty() && self.prep.retained_extra != 0 {
+                self.prep.verify_on_automatic = true;
+            }
+            self.refresh_preview_sizes();
+        }
         if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) {
             let (dir, gate) = (lib.thumbs_dir(), disk_gate(lib.folder.as_ref()));
             self.media.set_disk_cache_bytes(&dir, self.cache_bytes(), gate);

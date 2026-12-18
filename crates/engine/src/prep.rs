@@ -212,9 +212,13 @@ pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 pub(crate) struct ViewEdges(std::collections::BTreeMap<u64, u16>);
 
 impl ViewEdges {
+    fn edge(&self, id: u64) -> u16 {
+        self.0.range(..=id).next_back().map_or(0, |(_, &e)| e)
+    }
+
     pub(crate) fn keep(&mut self, id: u64, edge: usize) {
         let edge = edge.min(8192) as u16;
-        let old = self.0.range(..=id).next_back().map_or(0, |(_, &e)| e);
+        let old = self.edge(id);
         if edge <= old || usize::from(edge) <= crate::cmd::previews::STANDARD_EDGE {
             return;
         }
@@ -292,6 +296,8 @@ pub struct PrepState {
     pub(crate) view_edges: Arc<std::sync::Mutex<ViewEdges>>,
     /// Cached total so asking for the budget every frame doesn't scan the ranges.
     pub(crate) retained_extra: u64,
+    /// An earlier session or a build still writing may have pruned the cache under its explicit limit.
+    pub(crate) verify_on_automatic: bool,
     /// Keep a replaced background build here until its last lane has stopped writing.
     pub(crate) reservations: Vec<Arc<PreviewBuild>>,
     /// Largest loupe used in this library since the cache was opened or discarded.
@@ -481,27 +487,31 @@ pub(crate) fn prepared_marker(s: &Session, sig: u64, ids: &[u64]) -> u64 {
 /// (in the view's order), so no frame goes over the whole view for it.
 pub(crate) struct ViewMarker {
     h: lightcraft_preview::Hasher128,
-    /// Most photos share their settings: each shared value is hashed once, by its address. (The settings are held,
-    /// so their address isn't reused by other settings while the marker is worked out; an address, not a pointer, so
-    /// the plan can be sent with the session.)
-    settings: std::collections::HashMap<usize, (Arc<lightcraft_develop::DevelopSettings>, u64)>,
+    settings: ViewSettings,
+}
+
+/// Hash each shared settings value once. Keep the Arc so the address cannot be
+/// reused while computing the keys. A plan must be sendable with the session.
+#[derive(Default)]
+struct ViewSettings(std::collections::HashMap<usize, (Arc<lightcraft_develop::DevelopSettings>, u64)>);
+
+impl ViewSettings {
+    fn hash(&mut self, settings: &Arc<lightcraft_develop::DevelopSettings>) -> u64 {
+        self.0.entry(Arc::as_ptr(settings).addr()).or_insert_with(|| (settings.clone(), settings.hash64() ^ crate::files::hot_pixel_key(settings))).1
+    }
 }
 
 impl ViewMarker {
     pub(crate) fn new(sig: u64) -> Self {
         let mut h = lightcraft_preview::Hasher128::new();
         h.u64(sig);
-        ViewMarker { h, settings: std::collections::HashMap::new() }
+        ViewMarker { h, settings: ViewSettings::default() }
     }
 
     pub(crate) fn add(&mut self, s: &Session, id: PhotoId) {
         self.h.u64(id.0);
         let Some(p) = s.catalog.photo(id) else { return };
-        let hash = self
-            .settings
-            .entry(Arc::as_ptr(&p.develop).addr())
-            .or_insert_with(|| (p.develop.clone(), p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop)))
-            .1;
+        let hash = self.settings.hash(&p.develop);
         let key = s.original_view_key(p, true, hash, s.aidefringe_identity(p));
         self.h.u64(key.0 as u64).u64((key.0 >> 64) as u64);
     }
@@ -586,6 +596,45 @@ impl Session {
         self.prep.settings()
     }
 
+    /// Check only after an eviction or when returning to Automatic, including
+    /// recovery if the session ended before that check could finish. Ordinary
+    /// frames and library opens still use the saved total.
+    pub(crate) fn refresh_preview_sizes(&mut self) -> bool {
+        let mut views = self.prep.view_edges.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = false;
+        let pending = self.cache_mb == 0 && self.prep.verify_on_automatic;
+        // Wait until the last writer has finished or retired before checking headers.
+        if self.prep.reservations.is_empty()
+            && let Some(disk) = self.media.rendered.disk()
+            && (disk.take_pruned() || pending)
+            && !views.0.is_empty()
+        {
+            self.prep.verify_on_automatic = false;
+            changed = pending; // clear the saved request even when all views survived
+            // Iterate real photos, never expand ranges supplied by a preferences file.
+            let mut kept = ViewEdges::default();
+            let mut settings = ViewSettings::default();
+            for photo in self.catalog.photos().filter(|p| views.edge(p.id.0) != 0) {
+                let (key, original) = self.view_keys_with_hash(photo, true, settings.hash(&photo.develop));
+                for (w, h) in original.into_iter().chain([key]).filter_map(|k| disk.dims(k)) {
+                    kept.keep(photo.id.0, w.max(h));
+                }
+            }
+            if views.0 != kept.0 {
+                *views = kept;
+                // The old whole-view markers can no longer promise a complete set.
+                self.prep.prepared.clear();
+                self.prep.pending = None;
+                self.prep.largest_loupe = self.loupe_edge;
+                changed = true;
+            }
+        }
+        let extra = views.extra();
+        changed |= self.prep.retained_extra != extra;
+        self.prep.retained_extra = extra;
+        changed
+    }
+
     /// Discard the hints too, even if some files could only be trimmed later.
     /// A worker finishing after the clear mustn't restore a view or its reservation.
     pub(crate) fn forget_preview_sizes(&mut self) {
@@ -595,6 +644,7 @@ impl Session {
         // A late worker still holds the old map and can't repopulate this one.
         let previous = std::mem::take(&mut self.prep.view_edges);
         self.prep.retained_extra = 0;
+        self.prep.verify_on_automatic = false;
         let changed = !previous.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_empty() || !self.prep.prepared.is_empty();
         self.prep.prepared.clear();
         self.fit_disk_cache();

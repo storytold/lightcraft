@@ -344,6 +344,96 @@ fn an_explicit_build_keeps_its_cache_space_after_a_no_op_and_restart() {
 }
 
 #[test]
+fn automatic_space_follows_the_large_views_left_after_pruning() {
+    let (mut s, root, a) = large_library("diskroom-pruned");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    let build = |s: &mut Session, id: PhotoId| {
+        let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id.0], "wait": true})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        s.cache_bytes()
+    };
+    let one = build(&mut s, a);
+    let both = build(&mut s, b);
+    assert!(both > one && one > small);
+    s.set_cache_mb(1).unwrap();
+    drop(s);
+    let mut s = reopen(&root);
+    let a_key = s.view_key(s.catalog.photo(a).unwrap(), true);
+    let b_key = s.view_key(s.catalog.photo(b).unwrap(), true);
+    let disk = s.media.rendered.disk().unwrap();
+    // Keep only the recently used view. The amount of space depends on the encoded image.
+    assert!(disk.get(b_key).is_some());
+    let hex = b_key.to_string();
+    let bytes = std::fs::metadata(disk.dir().join(&hex[..2]).join(format!("{hex}.lcthumb"))).unwrap().len();
+    disk.set_budget(bytes + bytes / 2);
+    disk.prune();
+    assert!(disk.dims(a_key).is_none());
+    assert!(disk.dims(b_key).is_some());
+    s.set_cache_mb(0).unwrap();
+    assert_eq!(s.cache_bytes(), one, "only the surviving preview still needs space");
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(s.cache_bytes(), one);
+    assert_eq!(build(&mut s, a), both, "the rebuilt view needs space again");
+    for clean_close in [true, false] {
+        if !clean_close {
+            assert_eq!(build(&mut s, b), one);
+        }
+        s.set_cache_mb(1).unwrap();
+        let disk = s.media.rendered.disk().unwrap();
+        disk.set_budget(1);
+        disk.prune();
+        assert_eq!(disk.size(), 0);
+        if clean_close {
+            s.close_library().unwrap();
+        }
+        drop(s);
+        s = reopen(&root);
+        s.set_cache_mb(0).unwrap();
+        assert_eq!(s.cache_bytes(), small, "an empty cache must not restore the old allowance (clean close: {clean_close})");
+    }
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_interrupted_return_to_automatic_recovers_the_views_left_by_the_last_writer() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, a) = large_library("diskroom-interrupted");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    let result = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a.0, b.0], "wait": true})).unwrap();
+    assert_eq!(result["failed"], 0, "{result}");
+    let both = s.cache_bytes();
+    s.set_cache_mb(1).unwrap();
+    let disk = s.media.rendered.disk().unwrap();
+    disk.set_budget(1);
+    disk.prune();
+    assert_eq!(disk.size(), 0);
+
+    let gate = PreviewGate::new();
+    let release = ReleaseOnDrop(gate.clone());
+    test_gate::install(gate.clone());
+    s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a.0], "force": true})).unwrap();
+    assert!(gate.wait_entered(1));
+    s.set_cache_mb(0).unwrap();
+    drop(release);
+    let build = s.preview_build.as_ref().unwrap();
+    assert!(wait_finished(build));
+    assert_eq!(build.failed.load(Ordering::Relaxed), 0);
+    drop(s); // no tick or clean close to save the finished build
+
+    let s = reopen(&root);
+    let room = s.media.rendered.disk().unwrap().budget();
+    assert!(small < room && room < both, "only the rebuilt view needs space after reopening");
+    assert_eq!(s.cache_bytes(), room);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn an_all_hit_build_recovers_the_allowance_for_previews_without_a_saved_hint() {
     let (mut s, root, id) = large_library("diskroom-hits");
     let small = s.cache_bytes();
