@@ -1819,7 +1819,10 @@ impl Renderer {
         }
         if self.thumb_bytes() > max_bytes {
             self.textures.retain(|s, _| !matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !shown(id)));
-            self.quick_tried.retain(|s, _| !matches!(s, Slot::ThumbQuick(id) if !shown(id)));
+            // (a failure still remembered keeps its note: `request_quick` decides from the note
+            // alone, so the unreadable file would be decoded again when its photo comes back)
+            let failed = &self.failed;
+            self.quick_tried.retain(|s, k| !matches!(s, Slot::ThumbQuick(id) if !shown(id)) || failed.get(s).map(|f| f.0) == Some(*k));
         }
         // A failure is remembered so that the grid, which asks every frame, doesn't send the same
         // unreadable file back to the decoder: the cells on screen keep theirs. A stand-in is asked

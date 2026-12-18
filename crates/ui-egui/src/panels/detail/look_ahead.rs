@@ -28,6 +28,8 @@ pub struct LookAhead {
     /// requests were made for: a new source, filter or sort changes the neighbours without an edit,
     /// and a change of the preparation settings what may be made.
     made_for: Option<(PhotoId, i8, u64, u64, usize, bool, Prepare, u64)>,
+    /// (photo, visible list generation, position) of the photo in the list, for the thumbnail trim.
+    position: Option<(PhotoId, u64, usize)>,
 }
 
 /// Which photos the look-ahead may prepare, from Settings ▸ Performance for what the user is doing
@@ -97,7 +99,7 @@ pub(crate) fn look_ahead(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop
     let (visible_gen, ids) = app.session.visible_shared();
     // before the early return below: the limit moves with the memory budget, and thumbnails arrive
     // while the loupe rests on a photo, so being over it is not a matter of a step
-    trim_thumbs(app, &ids, id);
+    trim_thumbs(app, &ids, visible_gen, id);
     // (the renderer's epoch: a reset drops the stand-ins made, which are then asked for again)
     let want = (id, app.look_ahead.dir, rev, visible_gen, edge, crop, prepare, app.renderer.epoch());
     if app.look_ahead.made_for == Some(want) {
@@ -119,11 +121,25 @@ pub(crate) fn look_ahead(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop
 /// Stepping through a whole wedding in the loupe would keep every thumbnail it ever drew: once the
 /// thumbnails are over their limit, keep the ones around the open photo `id` (what the filmstrip
 /// can show, see [`keep_window`]) and drop the rest.
-fn trim_thumbs(app: &mut LightcraftApp, ids: &[PhotoId], id: PhotoId) {
+///
+/// The photo's position in the list is looked up once for each (photo, list) pair, not on every
+/// frame the thumbnails stay over their limit (a trim can leave them over it, with the photos a
+/// view asked about kept).
+fn trim_thumbs(app: &mut LightcraftApp, ids: &[PhotoId], visible_gen: u64, id: PhotoId) {
     if !app.renderer.thumbs_over_limit() {
         return;
     }
-    let Some(i) = ids.iter().position(|p| *p == id) else { return };
+    let i = match app.look_ahead.position {
+        Some((p, g, i)) if p == id && g == visible_gen => i,
+        _ => {
+            let Some(i) = ids.iter().position(|p| *p == id) else {
+                app.look_ahead.position = None;
+                return;
+            };
+            app.look_ahead.position = Some((id, visible_gen, i));
+            i
+        }
+    };
     let keep = keep_window(&app.renderer, ids, i);
     app.renderer.evict_thumbs(&keep);
 }
