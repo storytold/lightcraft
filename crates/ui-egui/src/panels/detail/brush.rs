@@ -31,10 +31,10 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                     *r = grab_radius(s, b.long);
                 }
             }
-            spot_under(&b.bodies, b.active, resp.hover_pos()?)
+            spot_under(&b.bodies, b.active, crate::panels::wheel_hover_pos(ui.ctx(), resp)?)
         })
         .map(|(index, ..)| index);
-    let in_use = brush_in_use(app, right) && resp.hovered();
+    let in_use = brush_in_use(app, right) && crate::panels::wheel_hovered(ui.ctx(), resp);
     // one wheel gesture on a spot is one undo step: it ends after a pause, off that spot, or when the tool goes
     if let Some((spot, last)) = ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))) {
         let pressed = ui.input(|i| i.pointer.any_down());
@@ -151,7 +151,8 @@ pub(super) fn brush_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui
     };
     let (mods, secondary) = ui.input(|i| (i.modifiers, i.pointer.secondary_down()));
     if resp.drag_started()
-        && ((mods.ctrl && mods.alt) || (mods.alt && secondary))
+        && mods.alt
+        && (mods.ctrl || secondary)
         && let Some(o) = ui.input(|i| i.pointer.press_origin())
     {
         deselect_spot(app, right);

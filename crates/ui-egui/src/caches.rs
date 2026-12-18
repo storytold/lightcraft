@@ -48,6 +48,14 @@ pub struct RulesView {
     pub albums: Vec<album_picker::AlbumEntry>,
 }
 
+/// The saved smart album the rule dialog edits: its id, and whether the dialog has dropped the missing-photos
+/// constraint the album keeps ([`Caches::rules_view`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Editing {
+    pub id: u64,
+    pub remove_missing: bool,
+}
+
 /// How many photos a dialog's filter matches ([`LiveCount::of`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Count {
@@ -441,7 +449,8 @@ const READS_FILE: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRE
 const READS_META: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::META);
 
 /// The keyword tree: the keywords photos carry, and the keyword list's own.
-const READS_KEYWORDS: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::KEYWORD_LIST);
+const READS_KEYWORDS: lightcraft_catalog::Aspects =
+    lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::KEYWORDS).with(lightcraft_catalog::Aspects::KEYWORD_LIST);
 
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
@@ -467,6 +476,40 @@ impl Caches {
         let t = kept.unwrap_or_else(|| std::sync::Arc::new(cat.keyword_tree()));
         self.keyword_tree = Some((cat.revision, t.clone()));
         t
+    }
+    /// The Keyword List's keywords in the tree's order, with their counts: read again with each new
+    /// keyword tree, and laid out again only when the keywords themselves change.
+    pub(crate) fn keyword_flat(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<panels::keyword_list::Flat> {
+        let tree = self.keyword_tree(cat);
+        match &self.keyword_flat {
+            Some((t, f)) if std::sync::Arc::ptr_eq(t, &tree) => f.clone(),
+            last => {
+                let f = std::sync::Arc::new(panels::keyword_list::Flat::after(last.as_ref().map(|(_, f)| f.as_ref()), &tree));
+                self.keyword_flat = Some((tree, f.clone()));
+                f
+            }
+        }
+    }
+    /// The Keyword List's rows for a `filter` and the `open` levels, worked out again only when
+    /// one of them or the keywords change (not every frame: a vocabulary can run to 200 000). While
+    /// a filter is set the open levels don't count: the filter opens the levels itself.
+    pub(crate) fn keyword_rows(
+        &mut self,
+        cat: &lightcraft_catalog::Catalog,
+        filter: &str,
+        open: &[String],
+    ) -> (std::sync::Arc<panels::keyword_list::Flat>, std::sync::Arc<Vec<panels::keyword_list::Shown>>) {
+        let flat = self.keyword_flat(cat);
+        let filter_key = filter.trim().to_lowercase();
+        let key = key_of((&filter_key, if filter_key.is_empty() { open } else { &[] }));
+        match &self.keyword_rows {
+            Some((f, k, rows)) if f.same_layout(&flat) && *k == key => (flat, rows.clone()),
+            _ => {
+                let rows = std::sync::Arc::new(flat.rows(filter, open));
+                self.keyword_rows = Some((flat.clone(), key, rows.clone()));
+                (flat, rows)
+            }
+        }
     }
     /// The Keywording box's read-only names for the selection: what exported files carry
     /// (`export`), or the keywords with those containing them.
@@ -552,19 +595,36 @@ impl Caches {
             }
         }
     }
-    /// The people named on faces among the photos the filter lets through (its own `person` aside),
-    /// with photo counts.
-    pub fn people(
-        &mut self,
-        cat: &lightcraft_catalog::Catalog,
-        filter: &lightcraft_catalog::Filter,
-    ) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
-        let key = lightcraft_catalog::Filter { person: None, ..filter.clone() };
-        match &self.people {
-            Some((r, f, t)) if *r == cat.revision && *f == key => t.clone(),
+    /// What the People view lists people and unnamed faces from, as a cache key: the source, the folder it shows, the
+    /// filter bar (its person aside) and, when an "in the last…" rule is among them, the session clock's minute. Whether
+    /// such a rule is there is worked out again only when the rest of the key or the library changes.
+    pub(crate) fn people_scope(&mut self, s: &lightcraft_engine::Session) -> String {
+        let filter = lightcraft_catalog::Filter { person: None, ..s.filter.clone() };
+        let base = format!("{:?}|{:?}|{:?}|{filter:?}", s.source, s.browse, s.library_folder);
+        let clocked = match &self.people_clocked {
+            Some((r, b, c)) if *r == s.catalog.revision && *b == base => *c,
             _ => {
-                let t = std::sync::Arc::new(cat.people_in(&key));
-                self.people = Some((cat.revision, key, t.clone()));
+                let c = s.people_depends_on_clock();
+                self.people_clocked = Some((s.catalog.revision, base.clone(), c));
+                c
+            }
+        };
+        if !clocked {
+            return base;
+        }
+        let now = (s.clock)();
+        format!("{base}|{}", now.get(..16).unwrap_or(&now))
+    }
+    /// The people named on faces among the photos the view shows (its source and filter bar, the
+    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with photo counts.
+    pub fn people(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
+        let key = self.people_scope(s);
+        match &self.people {
+            Some((r, k, t)) if *r == s.catalog.revision && *k == key => t.clone(),
+            _ => {
+                // (asked only when something changed: Recently Added looks through the library for its start)
+                let t = std::sync::Arc::new(s.people_in_view());
+                self.people = Some((s.catalog.revision, key, t.clone()));
                 t
             }
         }
@@ -584,7 +644,7 @@ impl Caches {
                 if p.flag == lightcraft_catalog::Flag::Pick {
                     c.picks += 1;
                 }
-            } else if p.deleted && !p.local {
+            } else if p.deleted {
                 c.deleted += 1;
             }
         }
@@ -663,24 +723,30 @@ impl Caches {
     /// all bump its revision) and — only while some smart album has an "in the last…" rule —
     /// when `now` (the session clock, ISO) enters a new minute, so such counts follow the clock
     /// within a minute without rescanning every frame.
-    /// [`RulesView`] for `rules` edited in smart album `editing` (`None`: a new album), within the folder that album
-    /// was made from when it was made from a folder view: worked out again only when the catalog, the rules, the
-    /// language or (for "in the last…" rules) the minute changes, not every frame. How many photos the rules match in
-    /// the library `library` ([`lightcraft_engine::Session::library_generation`]) is counted on a worker thread
-    /// ([`LiveCount`]): the [`Count`] is the last one made while the catalog changes under it (an import commits a
-    /// batch per frame), and none while a rule edit's count is still running.
+    /// [`RulesView`] for `rules` edited in smart album `editing` (`None`: a new album), within the folder and album
+    /// that album was made from and the missing-photos constraint it keeps (unless `remove_missing`): worked out
+    /// again only when the catalog, the rules, the language or (for "in the last…" rules) the minute changes, not
+    /// every frame. How many photos the rules match in the library `library`
+    /// ([`lightcraft_engine::Session::library_generation`]) is counted on a worker thread ([`LiveCount`]): the
+    /// [`Count`] is the last one made while the catalog changes under it (an import commits a batch per frame), and
+    /// none while a rule edit's count is still running.
     pub fn rules_view(
         &mut self,
         cat: &lightcraft_catalog::Catalog,
         library: u64,
         rules: &lightcraft_catalog::RuleSet,
-        editing: Option<u64>,
+        editing: Option<Editing>,
         now: &str,
         ctx: &egui::Context,
     ) -> (std::sync::Arc<RulesView>, Count) {
-        // the folder an album made from a folder view carries is not in the editor, but it counts
-        let folder =
-            editing.and_then(|id| cat.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
+        let remove_missing = editing.is_some_and(|e| e.remove_missing);
+        let editing = editing.map(|e| e.id);
+        // the folder, album and missing-photos constraint a saved album carries are not in the editor, but they count
+        // (a saved missing field matches even when the rule group is Any or None, until it is removed)
+        let saved = editing.and_then(|id| cat.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
+        let folder = saved.and_then(|f| f.library_folder.clone());
+        let album = saved.and_then(|f| f.album);
+        let missing = saved.filter(|_| !remove_missing).and_then(|f| f.missing.clone());
         let relative = rules.depends_on_now();
         let minute = if relative { now.get(..16).unwrap_or(now) } else { "" };
         let written = serde_json::to_string(rules).unwrap_or_default();
@@ -699,8 +765,14 @@ impl Caches {
             return (view, Count::default());
         }
         // (each library's catalog starts again at revision 0: the library tells their counts apart)
-        let what = key_of((library, &written, &folder));
-        let filter = || lightcraft_catalog::Filter { rule_set: Some(rules.clone()), library_folder: folder.clone(), ..Default::default() };
+        let what = key_of((library, &written, &folder, album.map(|a| a.0), &missing));
+        let filter = || lightcraft_catalog::Filter {
+            rule_set: Some(rules.clone()),
+            library_folder: folder.clone(),
+            album,
+            missing: missing.clone(),
+            ..Default::default()
+        };
         let count = self.rules_count.of(cat, what, minute, filter, now, ctx);
         (view, count)
     }
@@ -883,13 +955,28 @@ impl Caches {
 
 #[cfg(test)]
 mod cache_tests {
-    use lightcraft_catalog::{Album, AlbumId, Catalog, Filter, Op, Photo, PhotoId, RuleSet, Source};
+    use lightcraft_catalog::{Album, AlbumId, Catalog, Filter, Op, Photo, PhotoId, RuleSet, Sort, Source};
 
     fn photo(id: u64, captured: &str, rating: u8) -> Op {
         let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &format!("p{id}.jpg"), "JPEG", 60, 40, "2026-01-01T00:00:00");
         p.captured = Some(captured.into());
         p.rating = rating;
         Op::AddPhoto { photo: Box::new(p) }
+    }
+
+    /// The sidebar's Recently Deleted badge counts what the view lists, deleted Local photos included (#5584).
+    #[test]
+    fn the_recently_deleted_count_is_what_the_view_lists() {
+        let mut cat = Catalog::default();
+        for (id, local, deleted) in [(1, false, true), (2, true, true), (3, true, false), (4, false, false)] {
+            let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &format!("p{id}.jpg"), "JPEG", 60, 40, "2026-01-01T00:00:00");
+            p.local = local;
+            p.deleted = deleted;
+            cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let listed = cat.query(&Filter { deleted: true, ..Default::default() }, &Sort::default()).len();
+        assert!(listed > 0, "the view lists deleted photos");
+        assert_eq!(super::Caches::default().counts(&cat).deleted, listed);
     }
 
     fn smart(id: u64, rules: serde_json::Value) -> Op {
@@ -918,6 +1005,27 @@ mod cache_tests {
 
     fn counted(c: &mut super::Caches, cat: &Catalog, now: &str) -> Counts {
         counted_in(c, cat, 0, now)
+    }
+
+    /// The sidebar asks for the keyword tree every frame: metadata set without touching the keywords
+    /// (the face scan adds a region to photo after photo) keeps the tree; a keyword change builds it
+    /// anew (#5465).
+    #[test]
+    fn the_keyword_tree_is_kept_until_a_keyword_changes() {
+        let mut cat = Catalog::default();
+        let mut c = super::Caches::default();
+        cat.apply(photo(1, "2026-09-30T11:00:00", 0)).unwrap();
+        let tagged = lightcraft_catalog::Meta { keywords: vec!["travel|Rome".into()], ..Default::default() };
+        cat.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(tagged.clone()) }).unwrap();
+        let tree = c.keyword_tree(&cat);
+        let titled = lightcraft_catalog::Meta { title: "Forum".into(), ..tagged };
+        cat.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(titled.clone()) }).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&tree, &c.keyword_tree(&cat)), "the same tree");
+        let renamed = lightcraft_catalog::Meta { keywords: vec!["travel|Roma".into()], ..titled };
+        cat.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(renamed) }).unwrap();
+        let after = c.keyword_tree(&cat);
+        assert!(!std::sync::Arc::ptr_eq(&tree, &after), "a new tree");
+        assert!(after[0].children.iter().any(|k| k.name == "Roma"), "{after:?}");
     }
 
     /// Smart-album counts: unchanged frames reuse them; metadata and rule changes and (for
