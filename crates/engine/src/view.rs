@@ -200,7 +200,11 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         };
         add(format!("Label: {names}"), json!({"label": Null, "labels": [], "unlabeled": false}));
     }
-    if let Some(k) = f.kind {
+    // JPEG is already a subset of Photos. Clearing a separate Photos chip
+    // would reset the file type as well.
+    if let Some(k) = f.kind
+        && (!f.jpeg_only || k != MediaKind::Image)
+    {
         let n = match k {
             MediaKind::Image => "Photos",
             MediaKind::Raw => "Raw",

@@ -98,9 +98,10 @@
 //!   restored from an older backup can reach the same format and change as a set kept before):
 //!   other bytes make both names end `-2` (then `-3`, … up to 100 sets, then the upgrade is
 //!   refused), the same bytes are the copy already. Put back under
-//!   their own names, they are the library as the older build left it (what a later snapshot
+//!   their own names, they are the catalog as the older build left it. The copies do not include
+//!   preferences such as filter presets (see `docs/catalog-persistence.md`). What a later snapshot
 //!   keeps is the library as it was at open: a torn tail already cut, and what a session of this
-//!   build appended while it stayed in its old format, which an older build may refuse). They stay unless the
+//!   build appended while it stayed in its old format, which an older build may refuse. They stay unless the
 //!   library on disk is known to be in its old format still: an upgrade at open that did not
 //!   happen leaves none of the copies it wrote (one that was there before stays), and one that was written keeps its copy whatever fails after it.
 //!   Nothing removes them afterwards: they are the user's to delete. (Not where the store says

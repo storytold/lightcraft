@@ -1150,7 +1150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Smart Album",
             [],
             None,
-            "{id, rules?: partial Filter merged onto the current rules (null clears a field), replace?: bool, fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither}",
+            "{id, rules?: partial Filter merged onto the current rules (null clears an optional field), replace?: bool (keeps saved album, libraryFolder, missing and jpegOnly unless specified), fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither. Set jpegOnly to false in rules to remove the JPEG restriction.",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.setRules")?;
@@ -1175,7 +1175,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     view
                 } else {
                     let replace = bool_or(p, "replace", false);
-                    let (folder, album, missing) = (cur.library_folder.clone(), cur.album, cur.missing.clone());
+                    let (folder, album, missing, jpeg_only) = (cur.library_folder.clone(), cur.album, cur.missing.clone(), cur.jpeg_only);
                     let base = if replace { Default::default() } else { cur };
                     let mut r = merge_rules(&base, p.get("rules").unwrap_or(&Value::Null), "album.setRules", &s.catalog, Some(id))?;
                     // the rules dialog has no folder field: replacing its rules keeps the folder
@@ -1192,6 +1192,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     // removes it with `missing: null`.
                     if replace && p.get("rules").and_then(|r| r.get("missing")).is_none() {
                         r.missing = missing;
+                    }
+                    // The JPEG choice is independent of the editable rule group.
+                    if replace && p.get("rules").and_then(|r| r.get("jpegOnly")).is_none() {
+                        r.jpeg_only = jpeg_only;
                     }
                     r
                 };
