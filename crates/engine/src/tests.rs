@@ -1562,10 +1562,10 @@ fn auto_sync_refits_a_crop_like_sync() {
     assert_eq!(auto.0, synced.0);
 }
 
-/// Review of #3056: Auto Sync carries only the crop fields the edit changed. A new crop rect on the
-/// active photo is refitted to each other photo at that photo's own angle, which it keeps.
+/// A new crop rect on the active photo goes over with its angle (issue #5909) and is refitted to a
+/// photo of another shape, staying inside it.
 #[test]
-fn auto_sync_of_a_crop_rect_keeps_each_photos_angle() {
+fn auto_sync_of_a_crop_rect_refits_it_with_its_angle_onto_another_shape() {
     let mut s = demo();
     let (a, b, tall) = photos_by_shape(&mut s);
     for (id, angle) in [(b, 5.0), (tall, -3.0)] {
@@ -1578,13 +1578,13 @@ fn auto_sync_of_a_crop_rect_keeps_each_photos_angle() {
     let src = s.develop_of(a).unwrap().crop.geometry;
     assert_eq!(src.angle, 0.0);
     let d = s.develop_of(b).unwrap();
-    assert_eq!((d.crop.geometry.rect, d.crop.geometry.angle), (src.rect, 5.0), "same shape: the rect, at b's own angle");
+    assert_eq!(d.crop.geometry, src, "same shape: the rect with its angle");
     let d = s.develop_of(tall).unwrap();
-    assert_eq!(d.crop.geometry.angle, -3.0, "the portrait keeps its angle");
+    assert_eq!(d.crop.geometry.angle, src.angle, "the portrait takes the active photo's angle");
     let p = s.catalog.photo(tall).unwrap();
     assert!(d.crop.geometry.is_within_image(p.width as f64, p.height as f64), "{:?}", d.crop.geometry);
     let r = crop_px(&s, tall);
-    assert!((r.aspect() - 1.0).abs() < 1e-6, "the square, refitted at the portrait's angle: {r:?}");
+    assert!((r.aspect() - 1.0).abs() < 1e-6, "the square, refitted onto the portrait: {r:?}");
 }
 
 /// Review of #3056: dragging one edge changes one leaf of the rect. A photo of another shape takes
@@ -1600,13 +1600,13 @@ fn auto_sync_of_one_crop_edge_refits_the_whole_crop_onto_another_shape() {
     s.execute("crop.set", &json!({"rect": [0.0, 0.0, 0.6, 1.0]})).unwrap();
     let (src, r) = (crop_px(&s, a), crop_px(&s, tall));
     assert!((r.aspect() - src.aspect()).abs() < 1e-6, "the active crop's shape: {src:?} vs {r:?}");
-    assert_eq!(s.develop_of(tall).unwrap().crop.geometry.angle, -3.0, "the portrait keeps its angle");
+    assert_eq!(s.develop_of(tall).unwrap().crop.geometry.angle, s.develop_of(a).unwrap().crop.geometry.angle, "with its angle (#5909)");
 }
 
-/// Review of #3056: a new angle on the active photo (its crop still fits, so only the angle
-/// changes) turns the other photos and leaves their own crop rect and aspect lock alone.
+/// A new angle on the active photo (its crop still fits, so only the angle changes) goes over with
+/// the active rect (issue #5909); each photo keeps its own aspect lock, which the edit didn't change.
 #[test]
-fn auto_sync_of_a_crop_angle_keeps_each_photos_rect_and_lock() {
+fn auto_sync_of_a_crop_angle_brings_the_active_rect_and_keeps_each_photos_lock() {
     let mut s = demo();
     let (a, b, tall) = photos_by_shape(&mut s);
     s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
@@ -1625,8 +1625,9 @@ fn auto_sync_of_a_crop_angle_keeps_each_photos_rect_and_lock() {
     for (id, was) in [b, tall].iter().zip(&before) {
         let d = s.develop_of(*id).unwrap();
         assert_eq!(d.crop.geometry.angle, 3.0, "the angle is synced");
-        assert_eq!((d.crop.geometry.rect, d.crop.aspect), (was.geometry.rect, was.aspect), "its own rect and lock");
+        assert_eq!(d.crop.aspect, was.aspect, "its own lock");
     }
+    assert_eq!(s.develop_of(b).unwrap().crop.geometry.rect, rect, "same shape: the active rect");
 }
 
 /// A crop of no size (or a hair wide), as a sidecar can set it, made the render's
