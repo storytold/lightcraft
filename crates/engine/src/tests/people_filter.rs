@@ -1,0 +1,80 @@
+//! Filtering by several people: the command, its chips, and what is saved from it.
+
+use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use serde_json::{Value, json};
+
+use crate::Session;
+
+/// Photo 1 has Ann, 2 Ann and Bob, 3 Bob, 4 Cid and 5 nobody.
+fn add_photos(s: &mut Session) {
+    for (id, names) in [(1, vec!["Ann"]), (2, vec!["Ann", "Bob"]), (3, vec!["Bob"]), (4, vec!["Cid"]), (5, vec![])] {
+        let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &format!("p{id}.jpg"), "JPEG", 64, 64, "2026-11-19T00:00:00");
+        for (i, name) in names.into_iter().enumerate() {
+            let x0 = 0.1 + 0.4 * i as f64;
+            p.meta.regions.push(lightcraft_meta::Region {
+                rect: lightcraft_meta::Rect { x0, y0: 0.2, x1: x0 + 0.2, y1: 0.5 },
+                kind: lightcraft_meta::RegionKind::Face,
+                name: Some(name.into()),
+                description: None,
+            });
+        }
+        s.commit("setup", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+}
+
+fn shown(s: &mut Session) -> Vec<u64> {
+    let mut ids: Vec<u64> = s.visible_cloned().iter().map(|id| id.0).collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn filter(s: &mut Session, patch: Value) -> Vec<u64> {
+    s.execute("library.filter", &patch).unwrap_or_else(|e| panic!("{patch}: {e}"));
+    shown(s)
+}
+
+fn chips(s: &Session) -> Vec<String> {
+    crate::filter_chips(&s.filter, &s.catalog).into_iter().map(|c| c.label).collect()
+}
+
+#[test]
+fn several_people_are_chips_to_remove_one_by_one_and_follow_a_rename() {
+    let mut s = Session::new();
+    add_photos(&mut s);
+    assert_eq!(filter(&mut s, json!({"people": ["Ann", "Bob", "Cid"], "text": "jpg"})), [1, 2, 3, 4]);
+    assert_eq!(filter(&mut s, json!({"people": ["Ann", "Bob"], "peopleAll": true})), [2]);
+    s.execute("faces.renamePerson", &json!({"from": "bob", "to": "Robert"})).unwrap();
+    assert_eq!((shown(&mut s), chips(&s).len()), (vec![2], 3), "{:?}", chips(&s));
+    let of_ann = crate::filter_chips(&s.filter, &s.catalog).into_iter().find(|c| c.label.ends_with("Ann")).unwrap();
+    assert_eq!(filter(&mut s, of_ann.clear), [2, 3], "Robert is left, and the search too: {:?}", chips(&s));
+    assert_eq!(chips(&s).len(), 2);
+    // the old form of the command does what it did
+    s.execute("library.clearFilter", &json!({})).unwrap();
+    assert_eq!(filter(&mut s, json!({"person": "Ann"})), [1, 2]);
+    assert_eq!(filter(&mut s, json!({"person": null})).len(), 5);
+}
+
+#[test]
+fn a_preset_and_a_smart_album_keep_the_people_and_whether_all_are_needed() {
+    let d = std::env::temp_dir().join(format!("lc-people-filter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut s = Session::new().with_fs();
+    s.open_library(&d, false).unwrap();
+    add_photos(&mut s);
+    filter(&mut s, json!({"people": ["Ann", "Bob"], "peopleAll": true}));
+    s.execute("filter.savePreset", &json!({"name": "Both"})).unwrap();
+    let album = s.execute("album.createSmart", &json!({"name": "Both"})).unwrap()["id"].as_u64().unwrap();
+    s.flush_log().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&d, false).unwrap();
+    assert_eq!(shown(&mut s).len(), 5);
+    s.execute("filter.applyPreset", &json!({"name": "Both"})).unwrap();
+    assert_eq!(shown(&mut s), [2]);
+    s.execute("library.clearFilter", &json!({})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    assert_eq!(shown(&mut s), [2]);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}

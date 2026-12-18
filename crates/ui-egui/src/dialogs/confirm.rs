@@ -32,6 +32,8 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                 filter["virtualCopy"] = serde_json::Value::Null;
                 filter["unlabeled"] = json!(false);
                 filter["flags"] = json!([]);
+                filter["people"] = json!([]);
+                filter["peopleAll"] = json!(false);
                 filter["ruleSet"] = serde_json::Value::Null;
                 app.run("library.filter", filter)?;
                 app.run("library.select", json!({"ids": [first]}))?;

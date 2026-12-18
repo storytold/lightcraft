@@ -106,7 +106,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     }
     let ppp = ui.ctx().pixels_per_point();
-    let active = app.session.filter.person.clone();
+    let filter = app.session.filter.clone();
     let (edge, tile) = (card_edge(thumb), tile_edge(thumb));
     egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
         let width = ui.available_width();
@@ -138,7 +138,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 let Some(person) = people.get(row * cols + col) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (edge + GAP), PAD + row as f32 * row_h);
-                let selected = active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&person.name));
+                let selected = filter.names_person(&person.name);
                 card(app, ui, person, Rect::from_min_size(min, vec2(edge, edge + NAME_H)), edge, ppp, selected);
             }
         }

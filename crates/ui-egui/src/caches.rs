@@ -214,14 +214,14 @@ impl Caches {
             }
         }
     }
-    /// The people named on faces among the photos the filter lets through (its own `person` aside),
+    /// The people named on faces among the photos the filter lets through (its own people aside),
     /// with photo counts.
     pub fn people(
         &mut self,
         cat: &lightcraft_catalog::Catalog,
         filter: &lightcraft_catalog::Filter,
     ) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
-        let key = lightcraft_catalog::Filter { person: None, ..filter.clone() };
+        let key = filter.without_people();
         match &self.people {
             Some((r, f, t)) if *r == cat.revision && *f == key => t.clone(),
             _ => {

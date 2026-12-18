@@ -53,6 +53,7 @@ mod negative;
 #[cfg(unix)]
 mod opened_folder;
 mod organize;
+mod people_filter;
 mod persist;
 mod prefs;
 mod preset_groups;

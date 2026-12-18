@@ -708,11 +708,12 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
+    /// v22 adds `Filter.people` and `Filter.people_all` to saved smart albums.
     /// v21 adds `Filter.missing` to saved smart albums.
     /// v20: `EmbeddedVignette.k` attenuation.
     /// v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 21;
+    const NEWEST_FIELDS: u32 = 22;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1013,6 +1014,41 @@ fn missing_metadata_smart_albums_wait_for_a_current_snapshot() {
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
     assert_eq!(reopened.album(id).unwrap().smart.as_ref().unwrap().missing.as_deref(), Some("caption"));
+}
+
+/// A format 21 reader would accept these records but show every photo in the smart album.
+#[test]
+fn smart_albums_by_several_people_wait_for_a_current_snapshot_and_one_person_does_not() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(21, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let album = |c: &mut Catalog, rules: Filter| {
+        let mut album = Album::new(c.alloc_album_id(), "People");
+        album.smart = Some(Box::new(rules));
+        album
+    };
+    // one person is the field older builds read: it appends as before
+    let one = album(&mut c, Filter { person: Some("Ann Lee".into()), ..Default::default() });
+    journal.append(&[Op::AddAlbum { album: one.clone() }]).unwrap();
+    let several = Filter { people: vec!["Ann Lee".into(), "Bob".into()], people_all: true, ..Default::default() };
+    let two = album(&mut c, several.clone());
+    let id = two.id;
+    let before = files.get(LOG);
+    assert!(journal.append(&[Op::AddAlbum { album: two.clone() }]).is_err());
+    assert!(journal.append(&[Op::Batch { ops: vec![Op::SetAlbumRules { id: one.id, rules: Box::new(several) }] }]).is_err());
+    assert_eq!(files.get(LOG), before);
+    drop(journal);
+
+    let (mut journal, _, upgrade) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(upgrade.upgraded_from, Some(21));
+    journal.append(&[Op::AddAlbum { album: two }]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let kept = reopened.album(id).unwrap().smart.as_ref().unwrap();
+    assert_eq!((kept.people.len(), kept.people_all), (2, true));
 }
 
 #[test]

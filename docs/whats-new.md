@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Filter the grid by people
+- The filter bar has a People menu: everyone named on a face in the photos the other filters let through, with photo
+  counts and a search. Tick one person or several, and choose photos with any of them or with all of them.
+- Each person is a chip that can be removed alone. Filter presets and Save as Smart Album… keep the people and the
+  choice between any and all.
+- Catalog format 22 stores the several people of a smart album. Once this version has opened a library, older
+  versions refuse it, as with every format change.
+
 ### The Before view no longer shows your edits while it renders
 - Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
   longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from

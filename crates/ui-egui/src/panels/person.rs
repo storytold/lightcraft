@@ -212,7 +212,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 register_response("person:photos", response.rect, &response);
             }
             if real_pass && clicked {
-                let _ = app.run("library.filter", json!({"person": shown_name}));
+                let _ = app.run("library.filter", json!({"person": shown_name, "people": [], "peopleAll": false}));
                 let _ = app.run("view.photoGrid", json!({}));
             }
         });
