@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Older Nikon raws open with their own white balance
+- A Nikon D70 raw could open nearly colourless with a green cast, because the white balance it records was not read
+  (issue #6035). It is now read, so the photo opens close to the camera's JPEG; thumbnails and smart previews are
+  redrawn.
+
+### Colour edits and floating-point DNGs
+- A black-and-white photo no longer changes with Color Mixer settings left over from when it was in colour.
+- A floating-point DNG that LightCraft writes stores its white level as a whole number, as the DNG format requires,
+  so strict readers accept it.
+
 ### Captions from a Lightroom catalog
 - A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
   lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the
