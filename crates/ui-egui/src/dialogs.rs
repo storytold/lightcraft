@@ -1559,8 +1559,15 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
         ui.ctx().copy_text(text);
     }
     egui::ScrollArea::vertical().max_height(list_height(ui, 440.0)).auto_shrink([false, true]).show(ui, |ui| {
-        if groups.is_empty() {
-            ui.label(egui::RichText::new(crate::i18n::tr(rows["note"].as_str().unwrap_or("No metadata found"))).color(t.text_dim));
+        // the note says the file was not inspected: kept next to the saved values, so absent is not mistaken for unread
+        match rows["note"].as_str() {
+            Some(note) => {
+                ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+            }
+            None if groups.is_empty() => {
+                ui.label(egui::RichText::new(crate::i18n::tr("No metadata found")).color(t.text_dim));
+            }
+            None => {}
         }
         for (g, list) in &groups {
             ui.add_space(6.0);

@@ -48,6 +48,10 @@ pub struct PlaceNames {
     /// (cities file, its size, its modification time, the parsed names).
     cache: Option<(PathBuf, u64, Option<SystemTime>, Arc<GeoNames>)>,
     pub(crate) fill_job: Option<FillJob>,
+    /// The number of the last Fill view started: each has its own, so a save names the one it is for.
+    fill_seq: u64,
+    /// How the last Fill view ended, for whoever started it ([`pump_fill`] answers it once no job runs).
+    last_fill: Option<Value>,
     /// (folder, server) a download goes to instead of `<settings>/geonames` and GeoNames. Only
     /// tests set it: no command can, so a client never chooses where the files land (#2575).
     #[cfg(not(target_arch = "wasm32"))]
@@ -56,7 +60,13 @@ pub struct PlaceNames {
 
 /// A snapshot of the visible photos; apply against fresh metadata only when the whole lookup finishes.
 pub(crate) struct FillJob {
+    id: u64,
     epoch: u64,
+    /// The catalog revision up to which edits were seen ([`FillJob::observe`]).
+    seen: u64,
+    /// (photo, field) that was empty when the job started and has held a value since: the user typed it, so a
+    /// later clear is theirs and stays.
+    typed: std::collections::HashSet<(PhotoId, usize)>,
     todo: Vec<(PhotoId, LatLon)>,
     /// Each photo's City, State and Country when the job started: true where empty. Only those are filled, so a
     /// field the user clears while the lookup runs stays cleared (and one typed meanwhile stays as typed).
@@ -69,6 +79,10 @@ pub(crate) struct FillJob {
 
 fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "metadata.fillLocations";
+    // a cancelled (or outdated) job is over: drop it, so a new one can start without the pump having run
+    if s.place_names.fill_job.as_ref().is_some_and(|j| j.epoch != s.library_generation() || j.task.is_cancelled()) {
+        s.place_names.discard_fill(json!({"cancelled": true}));
+    }
     if s.place_names.fill_job.is_some() {
         return Err(bad(C, "location filling is already running"));
     }
@@ -103,37 +117,59 @@ fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let total = todo.len();
     let task = s.activity.start("geocode", "Filling locations", Cancel::Yes);
     task.progress(0, total as u64);
-    s.place_names.fill_job = Some(FillJob { epoch: s.library_generation(), todo, empty, cursor: 0, found: Vec::new(), names, task });
-    Ok(json!({"started":true,"total":total}))
+    s.place_names.fill_seq = s.place_names.fill_seq.wrapping_add(1);
+    let id = s.place_names.fill_seq;
+    s.place_names.last_fill = None;
+    let (epoch, seen) = (s.library_generation(), s.catalog.revision);
+    s.place_names.fill_job = Some(FillJob { id, epoch, seen, typed: Default::default(), todo, empty, cursor: 0, found: Vec::new(), names, task });
+    Ok(json!({"started":true,"total":total,"job":id}))
 }
 
 /// Run the next batch of lookups. Changes no photo: once every lookup is done the job waits, with its results,
 /// for `metadata.applyLocations`, so polling stays out of the command journal and only the save is in it.
 fn pump_fill(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(mut job) = s.place_names.fill_job.take() else {
-        return Ok(json!({"active":false}));
+        // no job: how the last one ended, if it did so without its starter asking (cancelled, or saved elsewhere)
+        return Ok(match &s.place_names.last_fill {
+            Some(last) => json!({"active":false,"last":last}),
+            None => json!({"active":false}),
+        });
     };
     if job.epoch != s.library_generation() || job.task.is_cancelled() {
+        s.place_names.last_fill = Some(json!({"job":job.id,"cancelled":true}));
         return Ok(json!({"active":false,"cancelled":true}));
     }
     let total = job.todo.len();
+    job.observe(&s.catalog);
     job.look_up(256);
-    let done = job.cursor;
+    let (done, id) = (job.cursor, job.id);
     s.place_names.fill_job = Some(job);
-    Ok(json!({"active":true,"ready":done == total,"done":done,"total":total}))
+    Ok(json!({"active":true,"ready":done == total,"done":done,"total":total,"job":id}))
 }
 
 /// Save a Fill view's places as one undo step, finishing any lookups still to do first (so a replayed
 /// `metadata.fillLocations` + `metadata.applyLocations` fills the same photos without the pump).
-fn apply_fill(s: &mut Session, _: &Value) -> Result<Value> {
+fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "metadata.applyLocations";
+    // `job` (from metadata.fillLocations) binds the save to that Fill view: another one started since is left alone
+    let wanted = p.get("job").and_then(Value::as_u64);
+    match (&s.place_names.fill_job, wanted) {
+        (None, _) => {
+            let ended = s.place_names.last_fill.as_ref().filter(|l| wanted.is_none_or(|w| l["job"] == w)).map(|l| format!(" (it ended: {l})"));
+            return Err(bad(C, format!("no location filling is running: start one with metadata.fillLocations{}", ended.unwrap_or_default())));
+        }
+        (Some(j), Some(w)) if j.id != w => return Err(bad(C, format!("location filling {w} is over: another one is running"))),
+        _ => {}
+    }
     let Some(mut job) = s.place_names.fill_job.take() else {
         return Err(bad(C, "no location filling is running: start one with metadata.fillLocations"));
     };
     if job.epoch != s.library_generation() || job.task.is_cancelled() {
+        s.place_names.last_fill = Some(json!({"job":job.id,"cancelled":true}));
         return Err(bad(C, "location filling was cancelled"));
     }
     let total = job.todo.len();
+    job.observe(&s.catalog);
     job.look_up(usize::MAX);
     let mut ops = Vec::new();
     for (id, at, place) in job.found {
@@ -144,11 +180,14 @@ fn apply_fill(s: &mut Session, _: &Value) -> Result<Value> {
         let mut meta = ph.meta.clone();
         fill(&mut meta, &place, false);
         // a field that had a value when the job started is the user's: left as it is now, even if cleared since
+        // (or one typed since and cleared again)
         let was_empty = job.empty.get(&id).copied().unwrap_or([true; 3]);
-        for (empty, (now, before)) in
-            was_empty.into_iter().zip([(&mut meta.city, &ph.meta.city), (&mut meta.state, &ph.meta.state), (&mut meta.country, &ph.meta.country)])
+        for (i, (empty, (now, before))) in was_empty
+            .into_iter()
+            .zip([(&mut meta.city, &ph.meta.city), (&mut meta.state, &ph.meta.state), (&mut meta.country, &ph.meta.country)])
+            .enumerate()
         {
-            if !empty {
+            if !empty || job.typed.contains(&(id, i)) {
                 now.clone_from(before);
             }
         }
@@ -157,13 +196,35 @@ fn apply_fill(s: &mut Session, _: &Value) -> Result<Value> {
         }
     }
     let changed = ops.len();
-    if changed > 0 {
-        s.commit("Fill locations in view", Op::Batch { ops })?;
+    let job_id = job.id;
+    if changed > 0
+        && let Err(e) = s.commit("Fill locations in view", Op::Batch { ops })
+    {
+        s.place_names.last_fill = Some(json!({"job":job_id,"saved":false,"error":e.to_string()}));
+        return Err(e);
     }
-    Ok(json!({"complete":true,"changed":changed,"total":total}))
+    s.place_names.last_fill = Some(json!({"job":job_id,"saved":true,"changed":changed,"total":total}));
+    Ok(json!({"complete":true,"changed":changed,"total":total,"job":job_id}))
 }
 
 impl FillJob {
+    /// Note the fields that were empty when the job started and hold a value now (the user typed them), from the
+    /// photos whose metadata changed since the last look. A field typed and cleared between two looks goes unseen.
+    fn observe(&mut self, catalog: &lightcraft_catalog::Catalog) {
+        let changed = catalog.photos_changed_since(self.seen, lightcraft_catalog::Aspects::META);
+        self.seen = catalog.revision;
+        let ids: Vec<PhotoId> = changed.unwrap_or_else(|| self.todo.iter().map(|(id, _)| *id).collect());
+        for id in ids {
+            let (Some(was), Some(ph)) = (self.empty.get(&id), catalog.photo(id)) else { continue };
+            let now = [&ph.meta.city, &ph.meta.state, &ph.meta.country];
+            for (i, (empty, value)) in was.iter().zip(now).enumerate() {
+                if *empty && !value.trim().is_empty() {
+                    self.typed.insert((id, i));
+                }
+            }
+        }
+    }
+
     /// Look up at most `n` more photos.
     fn look_up(&mut self, n: usize) {
         let total = self.todo.len();
@@ -179,6 +240,17 @@ impl FillJob {
 }
 
 impl PlaceNames {
+    /// End the running Fill view without saving it, noting how for its starter.
+    fn discard_fill(&mut self, how: Value) {
+        if let Some(job) = self.fill_job.take() {
+            let mut last = json!({"job": job.id});
+            if let (Some(l), Some(h)) = (last.as_object_mut(), how.as_object()) {
+                l.extend(h.clone());
+            }
+            self.last_fill = Some(last);
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, DownloadShared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -473,13 +545,13 @@ pub fn specs() -> Vec<CommandSpec> {
             start_fill
         ),
         cmd!(query "metadata.pumpLocations", "Advance Location Filling", [], None,
-            "{} → {active, ready?, done?, total?, cancelled?} — run the next bounded batch of offline lookups; changes no photo and is not journaled; `ready` when every lookup is done and metadata.applyLocations can save them", always, pump_fill),
+            "{} → {active, ready?, done?, total?, job?, cancelled?, last?} — run the next bounded batch of offline lookups; changes no photo and is not journaled; `ready` when every lookup is done and metadata.applyLocations can save them; with no job, `last` says how the previous one ended", always, pump_fill),
         cmd!(
             "metadata.applyLocations",
             "Save Filled Locations",
             [],
             None,
-            "{} → {complete, changed, total} — save a running Fill view's places (finishing any lookups still to do) as one undo step; fields edited or GPS changed since the start are kept; an error when no filling is running or it was cancelled",
+            "{job?} → {complete, changed, total, job} — save a running Fill view's places (`job`: the number metadata.fillLocations returned; another Fill view is left alone) (finishing any lookups still to do) as one undo step; fields edited or GPS changed since the start are kept; an error when no filling is running or it was cancelled",
             always,
             apply_fill
         ),
@@ -549,6 +621,51 @@ mod tests {
         photo.local = true;
         photo.meta.gps = gps;
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+
+    /// CodeRabbit on #3761: a field that was empty, typed during the job and then cleared stays cleared.
+    #[test]
+    fn a_field_typed_then_cleared_during_a_fill_stays_cleared() {
+        let dir = dataset("typed-cleared-fill");
+        let mut s = Session::new();
+        for id in 1..=300 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap();
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["done"], 256);
+        for city in ["Custom", ""] {
+            let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+            meta.city = city.into();
+            s.commit("test", Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+            s.execute("metadata.pumpLocations", &json!({})).unwrap();
+        }
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        let m = &s.catalog.photo(PhotoId(1)).unwrap().meta;
+        assert_eq!((m.city.as_str(), m.country.as_str()), ("", "France"), "the cleared city stays cleared; the untouched country is filled");
+    }
+
+    /// CodeRabbit on #3761: a cancelled job does not block the next start, and a save names the job it is for.
+    #[test]
+    fn a_cancelled_fill_does_not_block_a_start_and_a_save_is_bound_to_its_job() {
+        let dir = dataset("bound-fill");
+        let mut s = Session::new();
+        for id in 1..=3 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        let a = s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap()["job"].as_u64().unwrap();
+        let task = s.activity.list()[0].id;
+        s.activity.cancel(task).unwrap();
+        let b = s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap()["job"].as_u64().unwrap();
+        assert_ne!(a, b);
+        assert!(s.execute("metadata.applyLocations", &json!({"job": a})).is_err(), "A's save must not take B");
+        assert!(s.catalog.photos().all(|p| p.meta.city.is_empty()));
+        assert_eq!(s.execute("metadata.applyLocations", &json!({"job": b})).unwrap()["changed"], 3);
+        let r = s.execute("metadata.pumpLocations", &json!({})).unwrap();
+        assert_eq!((r["active"].clone(), r["last"]["job"].clone(), r["last"]["saved"].clone()), (json!(false), json!(b), json!(true)));
     }
 
     #[test]

@@ -8,7 +8,9 @@ use serde_json::json;
 /// Background work: `now` is the host's clock, not the frame's input.
 pub fn pump(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     let key = egui::Id::unique("location-fill-next-pump");
-    if ctx.data(|d| d.get_temp::<f64>(key)).is_some_and(|next| now < next) {
+    if let Some(next) = ctx.data(|d| d.get_temp::<f64>(key)).filter(|next| now < *next) {
+        // wake up at the deadline: a fill started by a command needs a frame to move on, with no input
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(next - now));
         return;
     }
     // the lookups are a query (not journaled); once they are done the save is its own command
@@ -17,7 +19,7 @@ pub fn pump(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     match result {
         Ok(v) if v["ready"] == true => {
             active = false;
-            match app.run("metadata.applyLocations", json!({})) {
+            match app.run("metadata.applyLocations", json!({"job": v["job"]})) {
                 Ok(v) => app.toast(ctx, format!("{}: {}", crate::i18n::tr("Locations saved to catalog"), v["changed"].as_u64().unwrap_or(0))),
                 Err(e) => app.toast_error(ctx, e),
             }
