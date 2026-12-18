@@ -118,6 +118,7 @@ impl LightcraftApp {
         self.prep_index_wake(ctx, now);
         panels::aidefringe::pump_background(self, ctx, now);
         panels::faces::pump_background(self, ctx, now);
+        panels::locations::pump(self, ctx, now);
         focus_scan::pump(self, ctx, now);
         // auto import: list the watched folder every few seconds (on a worker thread: it may be on
         // a network share), then import what's new like any import (also on a worker thread)
@@ -314,6 +315,8 @@ impl LightcraftApp {
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
+        // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
+        self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
     }
 
@@ -351,6 +354,8 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            // the aspect ratios picked per photo are of the other library's photos, which share ids with these
+            self.ui.crop_aspect_picked.clear();
             self.ui.second_follow = crate::state::SecondFollow::Normal;
         }
         self.shown_library = Some(generation);
@@ -411,6 +416,8 @@ impl LightcraftApp {
             gestures: self.completion_gestures(ctx, self.layout_epoch.wrapping_add(1), self.ui_passes.wrapping_add(1)),
             notice: panels::notices::capture_completion(self),
             library: panels::library_problem::capture_completion(self),
+            client_edits: false,
+            client_pastes: 0,
         }
     }
     pub(super) fn apply_ui_completion(&mut self, ctx: &egui::Context, body: Snapshot) {
@@ -421,6 +428,7 @@ impl LightcraftApp {
         self.loupe_timing.end_frame(body.ui_time);
         panels::notices::apply_completion(self, body.notice);
         panels::library_problem::apply_completion(self, body.library);
+        self.client_pastes_asked = self.client_pastes_asked.saturating_add(body.client_pastes);
         self.ui_passes = body.gestures.passes;
         self.layout_epoch = body.gestures.epoch;
         if body.gestures.pastes.is_none() {
@@ -510,8 +518,8 @@ impl LightcraftApp {
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
-            panels::dialogs::show_root(self, ui, notice_blocks);
             updates_ui::show(self, &ctx);
+            panels::dialogs::show_root(self, ui, notice_blocks);
             panels::library_problem::show(self, &ctx, notice_blocks);
             // (the prompt last, above every other modal of the pass)
             if notice_blocks {
@@ -521,6 +529,7 @@ impl LightcraftApp {
             if notice_blocks {
                 panels::notices::hide_background_pointer(&ctx);
             }
+            crate::library_open::show(self, &ctx);
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
             if notice_blocks {
@@ -540,8 +549,8 @@ impl LightcraftApp {
         super::shell::show(self, background);
         self.lights_out(&ctx);
         panels::second::show(self, &ctx);
-        panels::dialogs::show_root(self, ui, notice_blocks);
         updates_ui::show(self, &ctx);
+        panels::dialogs::show_root(self, ui, notice_blocks);
         panels::library_problem::show(self, &ctx, notice_blocks);
         // The prompt is shown after every other modal of the pass: the framework makes the last modal shown the one
         // that takes the window's hits, and the prompt stands above whatever dialog it covers.
@@ -564,12 +573,13 @@ impl LightcraftApp {
             panels::left::section_drag_feedback(self, &ctx);
             panels::keyword_list::drag_feedback(self, &ctx);
         }
+        crate::library_open::show(self, &ctx);
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
         // AppKit moves the window on a drag anywhere in the title-bar band unless the window isn't
         // movable: it stops being movable while the pointer is on a bar control or a panel over it
         #[cfg(target_os = "macos")]
-        craft_window::title_bar::sync_movable(&ctx, &mut self.window_movable);
+        crate::title_bar::sync_movable(&ctx, &mut self.window_movable);
         if notice_blocks {
             // Keep the real press/release state for the next pass: an ordinary click spans host
             // frames, and resetting it above must only hide it from this pass's dialogs.

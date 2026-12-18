@@ -140,8 +140,8 @@ fn targeted_adjustment_on_curve_and_mixer() {
     assert!(!o.is_empty() && o.keys().all(|k| k.starts_with("bw.")), "{r}");
     // ... the band of the sky's own colour, not of the grey the profile renders
     assert_eq!(top_band(o), sky_band, "{r}");
-    // the B&W mix comes after the colour mixer: a mixer hue shift moves the colour the B&W mix sees there, so the
-    // same drag shares itself out over the bands differently
+    // a B&W photo ignores a colour mixer left over from colour mode: the B&W mix sees the same colours, so the same
+    // drag shares itself out over the bands the same way
     let neutral = o.clone();
     let zero: serde_json::Map<String, serde_json::Value> = neutral.keys().map(|k| (k.clone(), json!(0))).collect();
     s.execute("develop.set", &json!({ "values": zero })).unwrap();
@@ -151,7 +151,7 @@ fn targeted_adjustment_on_curve_and_mixer() {
     let r = s.execute("develop.targeted", &json!({"target": "lum", "x": 0.5, "y": 0.1, "delta": 10})).unwrap();
     let shifted = r.as_object().unwrap();
     assert!(shifted.keys().all(|k| k.starts_with("bw.")), "{r}");
-    assert_ne!(shifted, &neutral, "the mixer's hue shift is part of what the B&W mix sees");
+    assert_eq!(shifted, &neutral, "a leftover colour mixer does not change what the B&W mix sees");
 }
 
 /// Issue #730: on a raw whose camera has measured colour matrices the white-balance commands write Kelvin, mark
