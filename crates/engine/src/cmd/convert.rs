@@ -478,11 +478,9 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     let mut warnings = Vec::new();
     let mut examined = 0;
     let name = opts.file_name_for(&ph, 1);
-    // (what every name Edit In gives ends with, whatever the original's name: `-Edit.tif`)
-    let suffix = format!("-Edit{ext}");
     let reuse = loop {
         // (`None` for a photo whose file is gone: there is nothing to read again)
-        let (stale, unreadable) = match prove_match(s, &r, &out, (&name, &suffix), &dir, id) {
+        let (stale, unreadable) = match prove_match(s, &r, &out, &name, &dir) {
             Proof::Nothing | Proof::NotReusable => break None,
             Proof::Copy(copy) => break Some(copy),
             Proof::Stale(stale, unreadable) => (stale, Some(unreadable)),
@@ -569,7 +567,15 @@ enum Proof {
 /// Prove the photo `r` (the import of the render `out`) matched: Edit In reuses (and restores from Recently Deleted)
 /// only a [`Proof::Copy`], and reloads only a [`Proof::Stale`] photo in the library. `name` is the render's file name
 /// and `dir` its folder.
-fn prove_match(s: &Session, r: &Value, out: &str, (name, suffix): (&str, &str), dir: &str, original: lightcraft_catalog::PhotoId) -> Proof {
+///
+/// Only the name proves which photo a copy was made from: in `dir` and named as Edit In names this photo's copy now
+/// (`<name>-Edit…`). Nothing else does. Same bytes don't; neither does a stack with the original (anyone can stack an
+/// unrelated photo with it by hand) nor a name shaped like an edit copy of some other photo (`holiday-Edit.tif`). A
+/// photo that isn't proved is never handed to the editor, which would save over it. So a copy made before the original
+/// was renamed is not reused while it holds exactly the render: Edit In fails with the "same content" error and
+/// changes nothing (that copy and its file are left as they were). Only a stored link from a copy to its original
+/// can prove the rename case (#6138).
+fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Proof {
     if r["imported"].get(0).is_some() {
         return Proof::Nothing;
     }
@@ -598,11 +604,8 @@ fn prove_match(s: &Session, r: &Value, out: &str, (name, suffix): (&str, &str), 
         Err(None) if !ph.deleted => return Proof::Gone(ph.id),
         Err(None) => !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path == out)),
     };
-    // only a copy this command could have made: next to the original and named `<name>-Edit…`, or, once the original was
-    // renamed, still stacked with it as Edit In left it and named as an edit copy of some photo (`<other>-Edit…`). Stack
-    // membership alone proves nothing: anyone can stack an unrelated photo with the original by hand.
-    let stacked = || s.catalog.stack_of(ph.id).is_some_and(|st| st.photos.contains(&original)) && has_edit_copy_shape(suffix, dir, path);
-    if copy && (is_edit_copy_name(name, dir, path) || stacked()) { Proof::Copy(ph.id) } else { Proof::NotReusable }
+    // only a copy this command could have made: next to the original and named `<name>-Edit…` (see above)
+    if copy && is_edit_copy_name(name, dir, path) { Proof::Copy(ph.id) } else { Proof::NotReusable }
 }
 
 /// Reuse `copy`, an edit copy of `original` that [`prove_match`] proved holds the render `out` → (its id, its path): it
@@ -670,22 +673,6 @@ fn is_edit_copy_name(export_name: &str, dir: &str, copy: &str) -> bool {
     let copy = Path::new(copy);
     copy.parent() == Some(Path::new(dir))
         && copy.file_name().and_then(|s| s.to_str()).is_some_and(|name| crate::export::matches_export_name(export_name, name))
-}
-
-/// Whether `copy` is in `dir` and named as Edit In names an edit copy of some photo (`<other>-Edit.tif`, or numbered,
-/// `<other>-Edit-2.tif`), `suffix` being the `-Edit.<ext>` every such name ends with.
-fn has_edit_copy_shape(suffix: &str, dir: &str, copy: &str) -> bool {
-    let copy = Path::new(copy);
-    let Some(file) = copy.file_name().and_then(|s| s.to_str()) else { return false };
-    // the name it would be before a number was added to it (itself when it has none)
-    let unnumbered = match file.rsplit_once('.').and_then(|(stem, ext)| Some((stem.rsplit_once('-')?, ext))) {
-        Some(((base, n), ext)) if n.parse::<usize>().is_ok() => format!("{base}.{ext}"),
-        _ => file.to_string(),
-    };
-    copy.parent() == Some(Path::new(dir))
-        && unnumbered.len() > suffix.len()
-        && unnumbered.ends_with(suffix)
-        && crate::export::matches_export_name(&unnumbered, file)
 }
 
 /// Stack an edit copy on top of its original, expanded so both show.

@@ -2275,10 +2275,15 @@ fn external_edit_recognizes_the_exported_name() {
     }
 }
 
-/// Issue #4252 review: the original was renamed after its first Edit In, so its copy no longer carries the
-/// name the next render would get. The copy is still stacked with it, and a second Edit In opens that copy.
+/// Issue #4252, review of #5593 (r10): the original was renamed after its first Edit In, so its unchanged copy no
+/// longer carries the name the next render gets, though it is still stacked with the original. Nothing the library
+/// stores proves that photo was made from this one (a stack or an `-Edit` name can be made by hand), so it is never
+/// handed to the editor: Edit In fails with the "same content" error and changes nothing, the copy's record and file
+/// left as they were, with no stray render and nothing to undo. Once the original's edits change, the new render is
+/// added as a copy of its own under the new name. Before, the copy was reused because it was stacked with the original;
+/// a stored link from a copy to its original (#6138) is what will bring that back.
 #[test]
-fn external_edit_again_after_renaming_the_original_reuses_its_stacked_copy() {
+fn external_edit_again_after_renaming_the_original_never_reuses_the_old_copy() {
     let dir = temp_dir("extedit-renamed");
     let src = dir.join("beach.png");
     write_png(&src, 9);
@@ -2286,13 +2291,29 @@ fn external_edit_again_after_renaming_the_original_reuses_its_stacked_copy() {
     s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     let orig = s.active().unwrap();
     let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+    let first_id = PhotoId(first["id"].as_u64().unwrap());
+    let first_path = first["path"].as_str().unwrap().to_string();
+    let first_bytes = std::fs::read(&first_path).unwrap();
     s.execute("photo.rename", &json!({"ids": [orig.0], "template": "shore"})).unwrap();
     assert_eq!(s.catalog.photo(orig).unwrap().file_name, "shore.png");
-    let before = std::fs::read_dir(&dir).unwrap().count();
-    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("a second Edit In works");
-    assert_eq!(again["id"], first["id"]);
-    assert_eq!(again["path"], first["path"]);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before, "no orphan render is left behind");
+    assert!(s.catalog.stack_of(first_id).is_some_and(|st| st.photos.contains(&orig)), "still stacked with the original");
+    let record = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
+    let undo_before = s.undo.len();
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    let before = files();
+    let e = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect_err("the old copy is not proved to be this photo's");
+    assert!(e.to_string().contains("same content") && e.to_string().contains(&first_path), "{e}");
+    assert_eq!(s.undo.len(), undo_before, "nothing to undo");
+    assert_eq!(files(), before, "no stray render");
+    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), record, "the old copy's record is left as it was");
+    assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes, "the old copy's file is left as it was");
+    // other edits, another render: added as a new copy named after the renamed original, the old copy untouched
+    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.8})).unwrap();
+    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("a changed render is added");
+    assert_ne!(again["id"], first["id"], "{again}");
+    assert!(again["path"].as_str().unwrap().ends_with("shore-Edit.tif"), "{again}");
+    assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes, "the old copy's file is left as it was");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2750,12 +2771,12 @@ fn external_edit_again_relinks_a_trashed_copy_whose_file_is_gone_to_the_unchange
 
 /// Review of #5593 (r9): an unrelated photo holding exactly the render's bytes was stacked with the original by hand.
 /// Stack membership alone doesn't make it an edit copy: Edit In never hands it to the editor (where a save would change
-/// that photo), and fails cleanly as for any unrelated photo with the same bytes. A copy whose name still has the shape of
-/// an edit copy, stacked with the original after the original was renamed, is still reused (see
-/// `external_edit_again_after_renaming_the_original_reuses_its_stacked_copy`).
+/// that photo), and fails cleanly as for any unrelated photo with the same bytes, its record and file left as they were.
+/// Neither does a name shaped like an edit copy of another photo (`holiday-Edit.tif`, review r10): such a photo was still
+/// taken as Edit In's copy and handed to the editor, which then saved over it.
 #[test]
 fn external_edit_never_hands_over_an_unrelated_photo_stacked_by_hand() {
-    for name in ["holiday.tif", "beach-Edit-backup.tif"] {
+    for name in ["holiday.tif", "beach-Edit-backup.tif", "holiday-Edit.tif", "holiday-Edit-2.tif"] {
         let dir = temp_dir("extedit-hand-stacked");
         let src = dir.join("beach.png");
         write_png(&src, 9);
@@ -2775,11 +2796,15 @@ fn external_edit_never_hands_over_an_unrelated_photo_stacked_by_hand() {
         let undo_before = s.undo.len();
         let files = || std::fs::read_dir(&dir).unwrap().count();
         let files_before = files();
+        let bytes = std::fs::read(&unrelated).unwrap();
+        let record = serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap();
         let r = s.execute("photo.editExternal", &json!({}));
         assert!(r.as_ref().map_or(true, |r| r["id"] != json!(other.0)), "{name}: never handed to the editor: {r:?}");
         assert!(r.is_err(), "{name}: fails as for any unrelated photo with the render's bytes: {r:?}");
         assert_eq!(s.undo.len(), undo_before, "{name}: nothing to undo");
         assert_eq!(files(), files_before, "{name}: no stray render");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), bytes, "{name}: its file is left as it was");
+        assert_eq!(serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap(), record, "{name}: its record is left as it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
