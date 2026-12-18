@@ -134,6 +134,7 @@ impl LightcraftApp {
             fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
+            side_button_presses: vec![],
             pointer_cleanup: false,
             drop_hover: vec![],
             drop_pending: vec![],

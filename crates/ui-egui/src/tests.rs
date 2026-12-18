@@ -99,6 +99,7 @@ mod merge_preview;
 mod missing_sweep;
 mod mixer_picker;
 mod mode_dropdowns;
+mod mouse_nav;
 mod move_folder;
 mod negative;
 mod offline;
