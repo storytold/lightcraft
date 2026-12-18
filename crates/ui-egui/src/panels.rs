@@ -134,6 +134,7 @@ fn toast_id() -> egui::Id {
 /// toast over a dialog is veiled by it, as the backdrop veils it.)
 pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let now = app.tick_now();
+    app.expire_toast_warning();
     let Some((text, until, label)) = app.ui.toast.clone() else { return };
     if now > until {
         app.ui.toast = None;

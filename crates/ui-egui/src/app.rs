@@ -432,7 +432,7 @@ impl LightcraftApp {
             };
             if let Some(message) = completed {
                 let until = self.tick_now() + TOAST_SECONDS;
-                self.set_toast_before_warning(message, until, true);
+                self.set_toast_before_warning(message, until);
             }
         }
         // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged
@@ -680,23 +680,38 @@ impl LightcraftApp {
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
         let until = self.tick_now() + secs;
-        self.set_toast_before_warning(text.into(), until, true);
+        self.set_toast_before_warning(text.into(), until);
     }
 
     /// Shows `text` until `until`, before the warning that a command's photo could not be read while it shows (a toast
-    /// set meanwhile doesn't replace it). The warning keeps the expiry it was given, so later toasts can't keep an old
-    /// read failure announced: with `end_with_warning` the combined toast ends when the warning does, if that is
-    /// sooner; an error the user has to read keeps its own time.
-    fn set_toast_before_warning(&mut self, mut text: String, mut until: f64, end_with_warning: bool) {
+    /// set meanwhile doesn't replace it). Each keeps its own reading time: the warning keeps the expiry it was given, so
+    /// later toasts can't keep an old read failure announced, and `text` keeps `until`. When `text` outlives the warning,
+    /// the toast drops the warning when it expires ([`Self::expire_toast_warning`]) and shows `text` alone after that.
+    fn set_toast_before_warning(&mut self, mut text: String, until: f64) {
         let t = self.tick_now();
+        self.ui.toast_own_text = None;
         if let Some((warning, w_until)) = self.ui.kept_wb_toast.as_ref().filter(|(_, u)| *u >= t) {
             let sep = if text.ends_with(['.', '!', '?']) { " " } else { ". " };
-            text = format!("{text}{sep}{warning}");
-            if end_with_warning {
-                until = until.min(*w_until);
+            let combined = format!("{text}{sep}{warning}");
+            if until > *w_until {
+                self.ui.toast_own_text = Some((combined.clone(), text));
             }
+            text = combined;
         }
         self.ui.toast = Some((text, until, None));
+    }
+
+    /// The warning a toast carries ([`Self::set_toast_before_warning`]) has expired: the toast, while it still is the one
+    /// that carried it, shows its own text alone for the rest of its time. Run before the toast is drawn.
+    pub(crate) fn expire_toast_warning(&mut self) {
+        let t = self.tick_now();
+        if self.ui.kept_wb_toast.as_ref().is_some_and(|(_, u)| *u >= t) {
+            return;
+        }
+        let Some((combined, own)) = self.ui.toast_own_text.take() else { return };
+        if let Some(toast) = self.ui.toast.as_mut().filter(|toast| toast.0 == combined) {
+            toast.0 = own;
+        }
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -831,7 +846,7 @@ impl LightcraftApp {
     /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
         let until = self.tick_now() + ERROR_TOAST_SECONDS;
-        self.set_toast_before_warning(text.into(), until, false);
+        self.set_toast_before_warning(text.into(), until);
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is

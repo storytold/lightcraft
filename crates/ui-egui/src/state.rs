@@ -707,6 +707,10 @@ pub struct UiState {
     /// is put before it, not over it.
     #[serde(skip)]
     pub kept_wb_toast: Option<(String, f64)>,
+    /// A toast that carries [`Self::kept_wb_toast`] and outlives it: (its text with the warning, its own text), shown
+    /// alone once the warning expires.
+    #[serde(skip)]
+    pub toast_own_text: Option<(String, String)>,
     /// The result of the last Find Missing Photos (it searches in the background).
     #[serde(skip)]
     pub last_find_missing: Option<serde_json::Value>,
@@ -1039,6 +1043,7 @@ impl Default for UiState {
             reference: None,
             toast: None,
             kept_wb_toast: None,
+            toast_own_text: None,
             last_find_missing: None,
             last_find_missing_result: None,
             #[cfg(test)]
