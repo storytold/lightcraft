@@ -19,6 +19,8 @@ craft = { git = "https://github.com/storytold/craft-libs", rev = "cbb530cb7ab92b
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "cbb530cb7ab92b65f4d9c684a4f9e82eeb1cd0f4", features = ["agents"] }
 # The challenge sign-in to the window's agent server (`craft_automation::security`; no egui without `ui`).
 craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "cbb530cb7ab92b65f4d9c684a4f9e82eeb1cd0f4" }
+# Shared craft-fonts build embedding and served-face metadata. At `craft`'s rev, so types match.
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "cbb530cb7ab92b65f4d9c684a4f9e82eeb1cd0f4" }
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
 # Canon CRW decoder shared with the other Craft apps
 craft-crw = { git = "https://github.com/storytold/craft-libs", rev = "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39" }
