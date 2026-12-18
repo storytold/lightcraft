@@ -538,7 +538,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "metadata.fillLocations",
             "Fill Locations in Current View",
-            ["Photo"],
+            ["Photo", "Metadata"],
             None,
             "{ids?, dataset?: folder} — fill missing City / State / Country for a snapshot of the current view (folder, subfolders and filters included); lookup advances with metadata.pumpLocations and is saved by metadata.applyLocations, cancellable, one undo step; saves in catalog and follows existing XMP preferences",
             always,
