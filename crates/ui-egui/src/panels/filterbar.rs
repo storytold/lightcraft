@@ -28,7 +28,7 @@ use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
 /// Bar width (points) below which the controls take two rows.
-const WIDE: f32 = 1240.0;
+const WIDE: f32 = 1340.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -145,7 +145,13 @@ fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checke
 /// A dropdown showing `current`; `items` are (label, filter patch, selected).
 fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, current: &str, active: bool, items: Vec<(String, Value, bool)>) {
     let user_names = matches!(id, "camera" | "lens" | "keyword");
-    let shown = if active && user_names { current.to_owned() } else { crate::i18n::tr(current).to_owned() };
+    let shown = if active && user_names {
+        current.to_owned()
+    } else if active && id == "missing" {
+        crate::i18n::tr_format!("Missing {field}", field = crate::i18n::tr(current))
+    } else {
+        crate::i18n::tr(current).to_owned()
+    };
     let face = dropdown_face(ui, &format!("filter-{id}"), &shown, active);
     let mut chosen = None;
     // A measuring or sizing run shows no layer: its rows would claim the menu's ids a second time in the pass.
@@ -453,6 +459,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let shown = if shown.chars().count() > 22 { format!("{}…", shown.chars().take(21).collect::<String>()) } else { shown };
         picker(app, ui, id, &shown, current.is_some(), items);
     }
+
+    // Missing values are independent of exact camera, lens and keyword filters.
+    let mut items = vec![("Any photo".into(), json!({"missing": Value::Null}), f.missing.is_none())];
+    items.extend(
+        lightcraft_catalog::rules::MISSING_FIELDS
+            .iter()
+            .map(|&(key, label)| (label.to_owned(), json!({"missing": key}), f.missing.as_deref() == Some(key))),
+    );
+    let selected = f.missing.as_deref().and_then(|field| lightcraft_catalog::rules::choice_label("missing", field));
+    picker(app, ui, "missing", selected.unwrap_or("Missing"), selected.is_some(), items);
 
     // save / clear
     ui.add_space(14.0);

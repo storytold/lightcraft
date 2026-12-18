@@ -169,7 +169,12 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             continue;
         }
         let params = with_answer(&p.params, p.key, p.kind, &paths);
-        match app.run(&p.command, params) {
+        // a library chosen in Open Library opens once the window says so (#2718)
+        let r = match crate::library_open::later(app, &p.command, &params) {
+            Some(r) => r,
+            None => app.run(&p.command, params),
+        };
+        match r {
             Ok(r) => {
                 if p.command == "photo.moveToFolder" {
                     // as when the dialog answers at once: the photos that left the view leave the selection

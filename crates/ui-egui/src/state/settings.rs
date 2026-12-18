@@ -141,6 +141,9 @@ pub struct AppSettings {
     pub import_dropped_directly: bool,
     /// GPU rendering allowed (`app.gpu`).
     pub gpu: bool,
+    /// The first start on an older AMD graphics card on macOS has turned GPU rendering off once
+    /// (it has frozen such Macs, #5813, #5951); from then on the `gpu` choice is the user's.
+    pub older_amd_checked: bool,
     /// Use Windows DirectComposition to prevent VRR flicker; applies at next launch.
     pub compose_window: bool,
     /// Largest long edge (pixels) the user lets the loupe render at; 0 = Automatic (the size it is
@@ -255,6 +258,7 @@ impl Default for AppSettings {
             close_dialogs_outside: false,
             import_dropped_directly: false,
             gpu: true,
+            older_amd_checked: false,
             compose_window: false,
             preview_limit: 0,
             external_editor: String::new(),

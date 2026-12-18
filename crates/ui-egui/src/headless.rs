@@ -168,6 +168,8 @@ impl HeadlessView {
                 }
             }
         }
+        // [`Headless::step`] has already moved `owed` into its input, before the app's hook; this
+        // is for a plain HeadlessView run
         raw.events.splice(0..0, std::mem::take(&mut self.owed));
         let mut out = self.ctx.run_ui(raw, run_ui);
         self.frames += 1;
@@ -401,6 +403,8 @@ impl Headless {
     pub fn step(&mut self) {
         (self.size, self.pixels_per_point) = bounded_viewport(self.size, self.pixels_per_point);
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
+        // what the pretend host owes the UI (a paste's text) arrives as a host's input does, before the app's hook
+        raw.events.splice(0..0, std::mem::take(&mut self.view.owed));
         raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.window_maximized);
         raw.max_texture_side = (self.reported_texture_side != Some(self.max_texture_side)).then_some(self.max_texture_side);
         self.reported_texture_side = Some(self.max_texture_side);
@@ -591,12 +595,14 @@ impl Headless {
 }
 
 /// For tests, a render offload: renders wait (stay queued) until `open` is set, then run; those
-/// whose slot `fails` picks come back failed, as an undecodable raw's would. Install it with
+/// whose slot `fails` picks come back failed, as an undecodable raw's would. Only the slots `holds` picks wait (all of
+/// them, unless built with [`RenderGate::holding`]). Install it with
 /// `h.app.renderer.set_offload(Box::new(RenderGate::new(open.clone())))`.
 #[cfg(test)]
 pub(crate) struct RenderGate {
     open: std::rc::Rc<std::cell::Cell<bool>>,
     fails: fn(crate::render::Slot) -> bool,
+    holds: fn(crate::render::Slot) -> bool,
     jobs: Vec<(crate::render::Slot, lightcraft_engine::media::RenderJob)>,
 }
 
@@ -606,14 +612,18 @@ impl RenderGate {
         Self::failing(open, |_| false)
     }
     pub(crate) fn failing(open: std::rc::Rc<std::cell::Cell<bool>>, fails: fn(crate::render::Slot) -> bool) -> Self {
-        Self { open, fails, jobs: Vec::new() }
+        Self { open, fails, holds: |_| true, jobs: Vec::new() }
+    }
+    /// A gate that holds back only the renders of the slots `holds` picks: the others run at once.
+    pub(crate) fn holding(open: std::rc::Rc<std::cell::Cell<bool>>, holds: fn(crate::render::Slot) -> bool) -> Self {
+        Self { holds, ..Self::new(open) }
     }
 }
 
 #[cfg(test)]
 impl crate::render::RenderOffload for RenderGate {
     fn try_start(&mut self, slot: crate::render::Slot, job: lightcraft_engine::media::RenderJob) -> Option<lightcraft_engine::media::RenderJob> {
-        if !self.open.get() {
+        if !self.open.get() && (self.holds)(slot) {
             return Some(job);
         }
         self.jobs.push((slot, job));

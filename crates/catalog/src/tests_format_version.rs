@@ -473,7 +473,7 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 
     let mut step = DevelopSettings::default();
     step.enhance.denoise_on = Some(true);
-    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step) } };
+    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false } };
     let m = MemStore::new();
     let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes();
     m.set(SNAPSHOT, old.clone());
@@ -660,7 +660,7 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
     }
 }
 
-/// A v20 reader would lose the raw alias on Add or refuse to replay a legacy DNG repair.
+/// A reader through v22 would lose the raw alias on Add or refuse to replay a legacy DNG repair.
 #[test]
 fn dng_origins_wait_for_the_snapshot_upgrade_and_replay_together() {
     let (base, _, _) = legacy_parts();
@@ -668,21 +668,23 @@ fn dng_origins_wait_for_the_snapshot_upgrade_and_replay_together() {
     let id = added.id;
     added.dng_origin = Some(Box::new(("raw".into(), "dng".into())));
     let change = Op::SetDngOrigin { id, origin: added.dng_origin.clone() };
-    let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(20, &base, ""));
-    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
-    let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
-    assert!(journal.append(&[Op::AddPhoto { photo: Box::new(added) }]).is_err());
-    assert!(journal.append(&[Op::Batch { ops: vec![change.clone()] }]).is_err());
-    journal.append(&[Op::SetRating { id, rating: 4 }]).unwrap();
-    drop(journal);
+    for version in [20, 21, 22] {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+        assert!(journal.append(&[Op::AddPhoto { photo: Box::new(added.clone()) }]).is_err());
+        assert!(journal.append(&[Op::Batch { ops: vec![change.clone()] }]).is_err());
+        journal.append(&[Op::SetRating { id, rating: 4 }]).unwrap();
+        drop(journal);
 
-    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
-    assert_eq!((report.upgraded_from, report.replayed), (Some(20), 1));
-    journal.append(&[change]).unwrap();
-    drop(journal);
-    let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
-    assert_eq!(catalog.photo(id).unwrap().dng_origin.as_deref(), Some(&("raw".into(), "dng".into())));
+        let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
+        journal.append(std::slice::from_ref(&change)).unwrap();
+        drop(journal);
+        let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(catalog.photo(id).unwrap().dng_origin.as_deref(), Some(&("raw".into(), "dng".into())));
+    }
 }
 
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
@@ -731,13 +733,15 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
             Op::SetLensChecked { .. } => 16,
             Op::SetSourceWb { .. } => 18,
-            Op::SetDngOrigin { .. } => 21,
+            Op::SetDngOrigin { .. } => 23,
         }
     }
-    /// v21: `Photo.dng_origin`; v20: `EmbeddedVignette.k` attenuation.
-    /// v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
+    /// v23: `Photo.dng_origin`.
+    /// v22: `HistoryStep.start`; v21 adds `Filter.missing` to saved smart albums;
+    /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
+    /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 21;
+    const NEWEST_FIELDS: u32 = 23;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -877,6 +881,38 @@ fn a_classifying_relink_is_saved_only_after_the_new_format_is_durable() {
 
 // ---- an upgrade keeps what it replaces
 
+/// Review of #4216: while a library is still in an older format, an edit that holds History's marked Import step is
+/// logged under a tag no older build knows, so a build from format 15 to 21 refuses the library instead of reading the
+/// step without its marker. This build reads it back with the marker.
+#[test]
+fn a_marked_history_step_is_logged_so_an_older_build_refuses_it() {
+    let files = MemStore::new();
+    let (base, _, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":19,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.as_bytes().to_vec());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let seq = journal.seq();
+    let id = catalog.photos().next().unwrap().id;
+    let step = HistoryStep { label: IMPORT_STEP.into(), settings: std::sync::Arc::new(DevelopSettings::default()), start: true };
+    let marked = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
+    catalog.apply(marked.clone()).unwrap();
+    journal.append(std::slice::from_ref(&marked)).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let line = log.lines().last().unwrap();
+    assert_eq!(journal::decode_record(line), Some((seq + 1, marked.clone())), "this build reads it");
+    // A build from format 15 to 21 reads the body as an Op, else as a pinned denoiser change.
+    let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+    let tag = serde_json::from_str::<serde_json::Value>(body).unwrap()["op"].clone();
+    assert!(serde_json::from_str::<Op>(body).is_err() && tag != "pinnedDenoise", "an older build can't read it: {tag}");
+
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, old_snap.into_bytes());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert!(reopened.photo(id).unwrap().history.last().is_some_and(|h| h.start), "the replayed step keeps its marker");
+}
+
 /// A store whose writes of some files fail.
 struct Refusing {
     files: MemStore,
@@ -1009,6 +1045,63 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     assert_eq!(names, [LOG, "catalog.log.v6-8.tmp", SNAPSHOT], "nothing but the library and the name that was taken");
     assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap.as_bytes());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A format 18 reader would accept these records but treat the smart album as unfiltered.
+#[test]
+fn missing_metadata_smart_albums_wait_for_a_current_snapshot() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let mut album = Album::new(c.alloc_album_id(), "No caption");
+    let id = album.id;
+    let rules = Box::new(Filter { missing: Some("caption".into()), ..Default::default() });
+    album.smart = Some(rules.clone());
+    let add = Op::AddAlbum { album };
+    let change = Op::Batch { ops: vec![Op::SetAlbumRules { id, rules }] };
+    let before = files.get(LOG);
+    assert!(journal.append(std::slice::from_ref(&add)).is_err());
+    assert!(journal.append(&[change]).is_err());
+    assert_eq!(files.get(LOG), before);
+    drop(journal);
+
+    let (mut journal, _, upgrade) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(upgrade.upgraded_from, Some(18));
+    journal.append(&[add]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.album(id).unwrap().smart.as_ref().unwrap().missing.as_deref(), Some("caption"));
+}
+
+#[test]
+fn nested_missing_rules_wait_for_the_upgrade_but_older_rules_still_append() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let grouped = |field: &str, value: &str| -> Box<Filter> {
+        serde_json::from_value(serde_json::json!({"ruleSet":{"rules":[
+            {"group":{"match":"none","rules":[{"field":field, "op":"is", "value":value}]}}
+        ]}}))
+        .unwrap()
+    };
+    let id = c.alloc_album_id();
+    let mut album = Album::new(id, "With caption");
+    album.smart = Some(grouped("missing", "caption"));
+    let before = files.get(LOG);
+    assert!(journal.append(&[Op::AddAlbum { album: album.clone() }]).is_err());
+    assert_eq!(files.get(LOG), before);
+    album.smart = Some(grouped("flag", "pick"));
+    journal.append(&[Op::AddAlbum { album }]).unwrap();
+    let before = files.get(LOG);
+    let edit = Op::SetAlbumRules { id, rules: grouped("missing", "caption") };
+    assert!(journal.append(&[Op::Batch { ops: vec![edit] }]).is_err());
+    assert_eq!(files.get(LOG), before);
 }
 
 /// Given an older library whose upgrade can't be written, when it is opened, then it opens as it
