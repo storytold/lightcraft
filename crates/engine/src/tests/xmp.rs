@@ -2748,6 +2748,42 @@ fn external_edit_again_relinks_a_trashed_copy_whose_file_is_gone_to_the_unchange
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Review of #5593 (r9): an unrelated photo holding exactly the render's bytes was stacked with the original by hand.
+/// Stack membership alone doesn't make it an edit copy: Edit In never hands it to the editor (where a save would change
+/// that photo), and fails cleanly as for any unrelated photo with the same bytes. A copy whose name still has the shape of
+/// an edit copy, stacked with the original after the original was renamed, is still reused (see
+/// `external_edit_again_after_renaming_the_original_reuses_its_stacked_copy`).
+#[test]
+fn external_edit_never_hands_over_an_unrelated_photo_stacked_by_hand() {
+    for name in ["holiday.tif", "beach-Edit-backup.tif"] {
+        let dir = temp_dir("extedit-hand-stacked");
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({})).unwrap();
+        let first_path = first["path"].as_str().unwrap().to_string();
+        let unrelated = dir.join(name);
+        std::fs::copy(&first_path, &unrelated).unwrap();
+        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+        let _ = std::fs::remove_file(&first_path);
+        let imported = s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
+        let other = PhotoId(imported["imported"][0].as_u64().expect("the unrelated photo is imported"));
+        s.execute("stack.group", &json!({"ids": [orig.0, other.0], "top": orig.0})).unwrap();
+        s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+        let undo_before = s.undo.len();
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let files_before = files();
+        let r = s.execute("photo.editExternal", &json!({}));
+        assert!(r.as_ref().map_or(true, |r| r["id"] != json!(other.0)), "{name}: never handed to the editor: {r:?}");
+        assert!(r.is_err(), "{name}: fails as for any unrelated photo with the render's bytes: {r:?}");
+        assert_eq!(s.undo.len(), undo_before, "{name}: nothing to undo");
+        assert_eq!(files(), files_before, "{name}: no stray render");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Review of #3628: the unchanged copy is still in the original's stack, but under it and collapsed. As for a new copy,
 /// the copy is put on top and the stack opened, so the editor's file shows in the grid.
 #[test]
