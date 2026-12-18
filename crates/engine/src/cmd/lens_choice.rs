@@ -9,6 +9,7 @@ use lightcraft_develop::LensSource;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
+use crate::lens_profiles::LensOrder;
 use crate::{Result, Session};
 
 /// The photo `id` asks about, else the active one.
@@ -23,13 +24,17 @@ fn photo_of(s: &Session, p: &Value, c: &str) -> Result<PhotoId> {
 /// `lens.profiles`: the profiles the photo's camera can choose from, and the one it has.
 fn profiles(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "lens.profiles";
+    let order = match p.get("order") {
+        None | Some(Value::Null) => LensOrder::Name,
+        Some(v) => v.as_str().and_then(LensOrder::parse).ok_or_else(|| bad(C, "`order` is \"name\" or \"maker\""))?,
+    };
     let id = photo_of(s, p, C)?;
     let ph = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?;
     let Some(db) = crate::lens_profiles::database() else {
         return Ok(json!({"profiles": [], "chosen": null, "database": false}));
     };
     let chosen = ph.embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Chosen).then(|| ph.meta.lens.clone());
-    Ok(json!({"profiles": crate::lens_profiles::choices(&db, &ph.meta.make, &ph.meta.camera), "chosen": chosen, "database": true}))
+    Ok(json!({"profiles": crate::lens_profiles::choices(&db, &ph.meta.make, &ph.meta.camera, order), "chosen": chosen, "database": true}))
 }
 
 /// The ops that give photo `id` (and its virtual copies) the profile `name` from `db`, for its file as `info` (a fresh
@@ -170,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Lens Profiles",
                 [],
                 None,
-                "{id?} → {profiles: the lens database's profiles the photo's camera can be given by hand (photo.chooseLensProfile), for its mount when the database knows it; chosen: the profile chosen for the photo, or null; database: false without a lens database}",
+                "{id?, order?: \"name\" (default) | \"maker\": by lens maker, then shortest focal length, then name} → {profiles: the lens database's profiles the photo's camera can be given by hand (photo.chooseLensProfile), for its mount when the database knows it; chosen: the profile chosen for the photo, or null; database: false without a lens database}",
                 has_active,
                 profiles
             )
