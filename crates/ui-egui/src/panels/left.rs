@@ -55,6 +55,9 @@ use sections::{SECTION_GAP, missing_count, pinned_header, section, section_drag,
 /// Draw the My Photos sidebar: title and open-library name, the scrollable sources, albums,
 /// folders and sections, with the section visibility menu on the title.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if !rows::measuring(ui) {
+        clear_focused_folder(ui.ctx());
+    }
     let t = Tokens::get(ui.ctx());
     // the drags of sections and albums are the framework's: the app's state follows them
     sections::adopt_drags(app, ui);
@@ -101,7 +104,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 _ => None,
             };
             let spec = SideSpec::new("sources", crate::i18n::tr("Library"), app.ui.show_counts).flat().selected(chosen);
-            for event in side_list(ui, spec, sources).events {
+            let out = side_list(ui, spec, sources);
+            if out.focused_key.is_some() {
+                set_focused_folder(ui.ctx(), FocusedFolder::Leaf);
+            }
+            for event in out.events {
                 if let SideEvent::Activate(kind) = event {
                     let _ = app.run("library.source", json!({"kind": kind}));
                 }
@@ -202,4 +209,189 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             sections::adopt_drags(app, ui);
         });
     });
+}
+
+/// The row that held keyboard focus in the Library sidebar on the last live pass.
+#[derive(Clone, Debug)]
+pub(super) enum FocusedFolder {
+    Library(String),
+    Local { place: String, path: String },
+    Branch { kind: &'static str, key: String, open_id: egui::Id },
+    Leaf,
+}
+
+fn focused_folder_id() -> egui::Id {
+    egui::Id::unique("left-focused-folder")
+}
+
+fn clear_focused_folder(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<FocusedFolder>(focused_folder_id()));
+}
+
+pub(super) fn set_focused_folder(ctx: &egui::Context, target: FocusedFolder) {
+    ctx.data_mut(|d| d.insert_temp(focused_folder_id(), target));
+}
+
+fn focused_folder(ctx: &egui::Context) -> Option<FocusedFolder> {
+    ctx.data(|d| d.get_temp::<FocusedFolder>(focused_folder_id()))
+}
+
+/// A parameter that is text when given: absent, `null` and `""` are not given, anything else is refused.
+fn text_param<'a>(p: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>, String> {
+    match p.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str()).filter(|s| !s.is_empty())),
+        Some(other) => Err(format!("`{key}` must be text, not {other}")),
+    }
+}
+
+/// The Folders row that stands for `path`, if there is one.
+fn library_target(app: &mut LightcraftApp, path: &str) -> Option<FocusedFolder> {
+    let tree = app.caches.folder_tree(&app.session.catalog);
+    folder_row_of(&tree, path).map(|node| FocusedFolder::Library(node.path.clone()))
+}
+
+/// The Local row that stands for `path`, in `place` or else in the most specific place holding it.
+fn local_target(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Option<&str>) -> Result<FocusedFolder, String> {
+    let (place, path) = local::row_for(app, ctx, path, place)?;
+    Ok(FocusedFolder::Local { place, path })
+}
+
+fn section_open(app: &LightcraftApp, s: SidebarSection) -> bool {
+    s.available() && !app.ui.sidebar.is_hidden(s) && !app.ui.sidebar.is_collapsed(s)
+}
+
+fn find_keyword<'a>(nodes: &'a [KeywordNode], key: &str) -> Option<&'a KeywordNode> {
+    for n in nodes {
+        if n.path == key {
+            return Some(n);
+        }
+        if let Some(found) = find_keyword(&n.children, key) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: FocusedFolder) -> Option<FocusedFolder> {
+    let valid = match focused {
+        FocusedFolder::Library(ref path) => section_open(app, SidebarSection::Folders) && library_target(app, path).is_some(),
+        FocusedFolder::Local { ref place, ref path } => {
+            if !section_open(app, SidebarSection::Local) {
+                return None;
+            }
+            return local_target(app, ctx, path, Some(place)).ok();
+        }
+        FocusedFolder::Branch { kind, ref key, .. } => match kind {
+            "albumFolder" => {
+                section_open(app, SidebarSection::Albums)
+                    && key.parse().ok().map(AlbumId).and_then(|id| app.session.catalog.album(id)).is_some_and(|a| a.folder)
+            }
+            "date" => {
+                section_open(app, SidebarSection::ByDate)
+                    && app.caches.date_groups(&app.session.catalog).iter().any(|g| g.year == *key || g.months.iter().any(|(m, _)| m == key))
+            }
+            "keyword" => {
+                if !section_open(app, SidebarSection::Keywords) {
+                    return None;
+                }
+                return match find_keyword(&app.caches.keyword_tree(&app.session.catalog), key) {
+                    Some(n) if !n.children.is_empty() => Some(focused),
+                    Some(_) => Some(FocusedFolder::Leaf),
+                    None => None,
+                };
+            }
+            _ => false,
+        },
+        FocusedFolder::Leaf => true,
+    };
+    valid.then_some(focused)
+}
+
+/// `folder.expandAll` / `folder.collapseAll {path?, kind?, place?}`: expand or collapse the
+/// focused sidebar branch (falling back to the active folder when focus is outside the sidebar)
+/// and all of its nested subfolders in the Library pane (#3629).
+///
+/// For Local folders, `place` selects which top-level place occurrence to change when a folder
+/// appears under overlapping places (for example, `Pictures` at top level vs. inside `Home`); when
+/// omitted, the most specific containing place is used. The chosen `place` is returned in the result.
+pub(crate) fn folder_branch_command(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    open: bool,
+    p: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if !p.is_object() && !p.is_null() {
+        return Err("parameters must be a JSON object".into());
+    }
+    let explicit_place = text_param(p, "place")?;
+    let kind = text_param(p, "kind")?;
+    let target = if let Some(path) = text_param(p, "path")? {
+        match kind {
+            Some("local") => local_target(app, ctx, path, explicit_place)?,
+            Some("libraryFolder") => {
+                if explicit_place.is_some() {
+                    return Err("`place` is only valid for local folders".into());
+                }
+                library_target(app, path).ok_or_else(|| format!("`{path}` is not a folder in Folders"))?
+            }
+            Some(other) => return Err(format!("unknown folder kind `{other}` (expected libraryFolder or local)")),
+            None if explicit_place.is_some() => local_target(app, ctx, path, explicit_place)?,
+            None => match library_target(app, path) {
+                Some(target) => target,
+                None => local_target(app, ctx, path, None).map_err(|e| {
+                    // (a listing still on its way is not a refusal: the caller can try again)
+                    if e.contains(local::LISTING_PENDING) { e } else { format!("`{path}` is not a folder in Folders or Local") }
+                })?,
+            },
+        }
+    } else if explicit_place.is_some() {
+        return Err("`place` requires `path`".into());
+    } else if kind.is_some() {
+        return Err("`kind` requires `path`".into());
+    } else if let Some(focused) = focused_folder(ctx)
+        // a panel that is not drawn keeps the row that was focused when it last was
+        .filter(|_| !app.ui.fullscreen && crate::docking::exposed(app, crate::docking::Panel::Library))
+        .and_then(|f| {
+            let valid = revalidate_focused(app, ctx, f);
+            if valid.is_none() {
+                clear_focused_folder(ctx);
+            }
+            valid
+        })
+    {
+        focused
+    } else if app.session.source == LibrarySource::LibraryFolder
+        && let Some(path) = app.session.library_folder.clone()
+    {
+        library_target(app, &path).ok_or_else(|| crate::i18n::tr("The selected folder is not listed in Folders").to_string())?
+    } else if app.session.source == LibrarySource::Folder
+        && let Some(path) = app.session.browse.as_ref().map(|b| b.path.clone())
+    {
+        local_target(app, ctx, &path, None).map_err(|e| {
+            // (a listing still on its way is not a refusal: the caller can try again)
+            if e.contains(local::LISTING_PENDING) { e } else { crate::i18n::tr("The selected folder is not listed in Local").to_string() }
+        })?
+    } else {
+        return Err(crate::i18n::tr("no folder selected").to_string());
+    };
+
+    match target {
+        FocusedFolder::Library(path) => {
+            rows::set_tree_open_at(ctx, folders::open_id_for(&path), open, true);
+            ctx.request_repaint();
+            Ok(json!({"kind": "libraryFolder", "path": path, "open": open}))
+        }
+        FocusedFolder::Local { place, path } => {
+            rows::set_tree_open_at(ctx, local::open_key(&place, &path), open, true);
+            ctx.request_repaint();
+            Ok(json!({"kind": "local", "place": place, "path": path, "open": open}))
+        }
+        FocusedFolder::Branch { kind, key, open_id } => {
+            rows::set_tree_open_at(ctx, open_id, open, true);
+            ctx.request_repaint();
+            Ok(json!({"kind": kind, "path": key, "open": open}))
+        }
+        FocusedFolder::Leaf => Err(crate::i18n::tr("focused item has no subfolders").to_string()),
+    }
 }

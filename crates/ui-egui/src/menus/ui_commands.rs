@@ -184,6 +184,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("local.addRoot", "Add Folder to Local", None, ""),
     ("local.hide", "Remove from Local", None, ""),
     ("local.restoreHidden", "Show Hidden Local Locations", None, ""),
+    ("folder.expandAll", "Expand All Subfolders", Some("Cmd+Right"), ""),
+    ("folder.collapseAll", "Collapse All Subfolders", Some("Cmd+Left"), ""),
     // {on?}: the Info panel's Target Photo / Selected Photos choice (on = Selected Photos)
     ("view.infoSelectedPhotos", "Show Metadata for Selected Photos", None, ""),
     ("view.fullScreenPreview", "Full Screen Preview", Some("F"), "View"),
