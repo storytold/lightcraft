@@ -199,6 +199,8 @@ pub struct Library {
     /// and why; refreshed by every persist and every frame ([`Session::persist_if_dirty`]). While
     /// set they count as unsaved ([`Session::unsaved`]), so quitting asks first.
     log_held: Option<(usize, String)>,
+    /// Latest log record carrying each root's exclusions since the last snapshot.
+    pub(crate) exclusion_writes: std::collections::HashMap<String, u64>,
     /// When the frame loop may retry a failed append ([`Session::persist_if_dirty`] backs off).
     retry_at: Option<web_time::Instant>,
     /// When a failed format-upgrade snapshot may be tried again: until then [`Session::persist`] keeps the ops
@@ -513,7 +515,11 @@ fn snapshot_for_upgrade(
 /// Finish a background compaction that is done (cheap otherwise). A failed one lost nothing (the
 /// log is kept whole) and is retried later; it is reported like other persistence errors.
 fn poll_compaction(lib: &mut Library) {
+    let before = lib.journal.snapshot_seq();
     let polled = lib.journal.poll();
+    if lib.journal.snapshot_seq() != before {
+        lib.exclusion_writes.retain(|_, seq| *seq > lib.journal.snapshot_seq());
+    }
     note_upgrade_kept(lib);
     if let Err(e) = polled {
         log::error!("library: compaction: {e}");
@@ -1057,6 +1063,7 @@ impl Session {
         self.captured_unconfirmed.clear();
         // nor do counts of edits to the last one's detector-made regions
         self.detector_region_edits.clear();
+        self.sync_exclusion_edits.clear();
         // a saved scan recorded its counts against those edits (and names the last library's
         // photos), so it can't be reused
         self.folder_changes = None;
@@ -1201,6 +1208,7 @@ impl Session {
             prefs_error: None,
             locations_error: None,
             log_held: None,
+            exclusion_writes: Default::default(),
             retry_at: None,
             snapshot_retry_at: None,
             forgot_local: None,
@@ -1323,9 +1331,9 @@ impl Session {
                 // the last snapshot failed a moment ago: the ops stay queued, the retry waits
                 return Err(EngineError::NotSaved(lib.unsaved_error.clone().unwrap_or_default()));
             }
+            let before = lib.journal.seq();
             let saved = if upgrade {
                 let unlogged = self.pending_log.len() as u64;
-                let before = lib.journal.seq();
                 let result = snapshot_for_upgrade(&mut lib.journal, &self.catalog, unlogged, self.interaction.as_ref());
                 match result {
                     Err(e) if lib.journal.seq() > before => {
@@ -1352,6 +1360,18 @@ impl Session {
             }
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
+            // A successful append can still be in the native writer's hands. Its
+            // held records are a suffix of the log, one per top-level operation.
+            if upgrade {
+                lib.exclusion_writes.clear();
+            } else {
+                for (offset, op) in self.pending_log.iter().enumerate() {
+                    for folder in crate::sync::exclusion_roots(op) {
+                        let key = lightcraft_catalog::query::sync_root_key(folder);
+                        lib.exclusion_writes.insert(key, before + offset as u64 + 1);
+                    }
+                }
+            }
             self.pending_log.clear();
             lib.last_error = None;
         }

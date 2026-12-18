@@ -551,8 +551,10 @@ Use `[]` to clear the list. A name matches a complete directory name with the li
 usual case rules. `**/EXPORTS/**` is also accepted. Other wildcard patterns are unsupported.
 `folder.syncExclusions` takes `{"path":"/photos"}` and returns the active names.
 After a write failure the new list is already in use. The result includes
-`pending: true` while the folder record still needs to be written. Setting
-the same names again retries the write.
+`pending: true` while this root's change awaits a retry, including when the
+background writer holds it. Setting the same names again retries the write.
+Changing this root's exclusions after confirming a desktop sync stops the
+remaining work, even if you immediately undo the edit. Review a new scan to resume.
 `folder.scanChanges` includes `excludedSubfolders` when the list is nonempty.
 Pass the returned `scanId` to `folder.synchronize` in the same session to confirm
 that preview. If another scan replaced it, review the new result first.

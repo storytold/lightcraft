@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
 use crate::sync::{SyncChoice, SyncMode, scan_mode, synchronize};
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 fn path(p: &Value, c: &str) -> Result<String> {
     str_param(p, "path").filter(|d| !d.trim().is_empty()).map(str::to_string).ok_or_else(|| bad(c, "missing `path`"))
@@ -93,6 +93,9 @@ fn set_exclusions(s: &mut Session, p: &Value) -> Result<Value> {
     } else if s.sync_exclusions_pending(&root) {
         // An identical retry adds no operation for run_command to track.
         s.persist()?;
+        if s.sync_exclusions_pending(&root) {
+            s.flush_log().map_err(|e| EngineError::NotSaved(e.to_string()))?;
+        }
     }
     Ok(json!({"path":root,"names":s.catalog.sync_exclusions(&root)}))
 }

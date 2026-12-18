@@ -703,26 +703,40 @@ fn not_there(path: &str) -> EngineError {
     invalid(format!("{path} is not there (moved, renamed, or on a disk that isn't connected)"))
 }
 
-impl Session {
-    /// A failed write of this folder's record leaves the active exclusions in memory for retry.
-    pub fn sync_exclusions_pending(&self, path: &str) -> bool {
-        if self.unsaved().is_none() {
-            return false;
-        }
-        let key = sync_root_key(path);
-        // A rename or move carries the folder records in the same batch as the relinks.
-        let mut batches = vec![self.pending_log.iter()];
-        while let Some(batch) = batches.last_mut() {
+/// Folder moves carry the affected roots alongside relinks, sometimes in nested batches.
+pub(crate) fn exclusion_roots(op: &Op) -> impl Iterator<Item = &str> {
+    let mut batch = std::slice::from_ref(op).iter();
+    let mut parents = Vec::new();
+    std::iter::from_fn(move || {
+        loop {
             match batch.next() {
-                Some(Op::SetSyncExclusions { folder, .. }) if sync_root_key(folder) == key => return true,
-                Some(Op::Batch { ops }) => batches.push(ops.iter()),
-                Some(_) => {}
-                None => {
-                    batches.pop();
+                Some(Op::SetSyncExclusions { folder, .. }) => return Some(folder.as_str()),
+                Some(Op::Batch { ops }) => {
+                    parents.push(std::mem::replace(&mut batch, ops.iter()));
                 }
+                Some(_) => {}
+                None => batch = parents.pop()?,
             }
         }
-        false
+    })
+}
+
+impl Session {
+    /// A failed write can be queued here or held for retry by the native log writer.
+    pub fn sync_exclusions_pending(&self, path: &str) -> bool {
+        let Some(lib) = self.library.as_ref() else { return false };
+        let key = sync_root_key(path);
+        if self.pending_log.iter().flat_map(exclusion_roots).any(|folder| sync_root_key(folder) == key) {
+            return true;
+        }
+        let journal = lib.journal();
+        lib.exclusion_writes.get(&key).is_some_and(|&seq| {
+            seq > journal.snapshot_seq() && journal.unwritten().is_some_and(|(held, _)| seq > journal.seq().saturating_sub(held as u64))
+        })
+    }
+
+    fn exclusion_revision(&self, path: &str) -> u64 {
+        self.sync_exclusion_edits.get(&sync_root_key(path)).copied().unwrap_or_default()
     }
 
     /// The last scan ([`Session::folder_changes`]) if it is of folder `path` and still current:
@@ -819,6 +833,7 @@ pub struct SyncCommit {
     /// the remaining steps, even if the old list is subsequently restored.
     root: String,
     excluded_subfolders: Vec<String>,
+    exclusion_revision: u64,
     exclusions_changed: bool,
     /// The library the run was readied for: steps never land in another one (File › Open
     /// Library while the work runs), whose photo ids name other photos.
@@ -888,6 +903,7 @@ impl SyncJob {
         let commit = SyncCommit {
             opts,
             now,
+            exclusion_revision: s.exclusion_revision(&changes.path),
             root: changes.path,
             excluded_subfolders: changes.excluded_subfolders,
             exclusions_changed: false,
@@ -985,7 +1001,7 @@ impl SyncCommit {
     pub fn stop_if_exclusions_changed(&mut self, s: &Session) -> bool {
         if !self.exclusions_changed
             && Arc::ptr_eq(&self.library, &s.library_identity)
-            && self.excluded_subfolders != s.catalog.sync_exclusions(&self.root)
+            && (self.exclusion_revision != s.exclusion_revision(&self.root) || self.excluded_subfolders != s.catalog.sync_exclusions(&self.root))
         {
             self.exclusions_changed = true;
             self.interleaved = true;

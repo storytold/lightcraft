@@ -157,6 +157,43 @@ fn frames_until(s: &mut Session, what: &str, mut done: impl FnMut(&Session) -> b
     }
 }
 
+#[test]
+fn an_exclusion_held_by_the_log_writer_still_needs_saving() {
+    let dir = temp_dir("exclusion");
+    let mut s = open(&dir);
+    let root = "/photos";
+    for path in [root, "/other"] {
+        s.commit("Set exclusions", s.catalog.sync_exclusions_op(path, vec!["Proofs".into()])).unwrap();
+    }
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    // Keep an unrelated slider open so a snapshot cannot save the edit instead.
+    s.execute("library.select", &json!({"ids":[ids(&s)[0].0]})).unwrap();
+    s.begin_interaction("Exposure").unwrap();
+    let fail = Arc::new(AtomicBool::new(true));
+    slow_drive(&dir, Duration::ZERO, fail.clone());
+    let clear = |s: &mut Session| s.execute("folder.setSyncExclusions", &json!({"path":root, "names":[]}));
+    clear(&mut s).unwrap();
+    assert!(s.pending_log.is_empty(), "the writer accepted the edit");
+    assert!(s.library.as_mut().unwrap().journal_mut().flush().is_err());
+    assert!(s.sync_exclusions_pending(root), "the failed write is still held even before the next frame");
+    assert!(!s.sync_exclusions_pending("/other"), "a saved list is unaffected");
+    let status = s.execute("folder.syncExclusions", &json!({"path":root})).unwrap();
+    assert_eq!(status["pending"], true);
+    assert_eq!(status["names"], json!([]));
+    let commits = s.commits();
+    assert!(matches!(clear(&mut s), Err(crate::EngineError::NotSaved(_))));
+    fail.store(false, Ordering::SeqCst);
+    clear(&mut s).unwrap();
+    assert!(!s.sync_exclusions_pending(root));
+    assert_eq!(s.commits(), commits, "retrying does not duplicate the edit");
+    s.end_interaction().unwrap();
+    fault::remove(&dir);
+    drop(s);
+    assert!(open(&dir).catalog.sync_exclusions(root).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// (c) A drive that fails: the flags handed over before the failure are held and retried, never
 /// dropped; the failure is reported (`unsaved`, the quit prompt's source) and later flags fail
 /// with `NotSaved` and stay queued; once the drive is back, all of it is written, in order, with

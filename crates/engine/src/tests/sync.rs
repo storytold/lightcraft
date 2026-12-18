@@ -1194,6 +1194,28 @@ fn queued_steps_are_dropped_if_the_reviewed_exclusions_change() {
     assert!(report.failed[0].1.contains("exclusions"), "{report:?}");
 }
 
+#[test]
+fn restoring_the_list_before_the_first_poll_cannot_revive_a_sync() {
+    let dir = Scratch::new("restored-exclusions");
+    let mut s = library(&dir);
+    write_png(&dir.path("trip/day1/new.png"), 3);
+    std::fs::remove_file(dir.path("trip/day1/b.png")).unwrap();
+    let choice = crate::sync::SyncChoice { remove_missing: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let before = holdings(&s);
+    let root = dir.path("trip");
+    s.execute("folder.setSyncExclusions", &json!({"path":root, "names":["day1"]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.sync_exclusions(&root).is_empty());
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!((report.imported, report.removed), (0, 0), "{report:?}");
+    assert_eq!(holdings(&s), before);
+    assert_eq!(report.failed.len(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn clearing_exclusions_after_a_move_keeps_the_portable_label() {

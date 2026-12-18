@@ -637,6 +637,9 @@ pub struct Session {
     /// Old clients confirm with just `scanned: true`. Keep the first unanswered
     /// command scan's identity even when another caller replaces or consumes it.
     pending_folder_review: Option<u64>,
+    /// A confirmed sync watches only its own root. Even an edit followed by Undo
+    /// between two polls must retire the confirmation.
+    sync_exclusion_edits: HashMap<String, u64>,
     /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
     /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
     /// detection is not one of them. A saved folder scan ignores a photo's detector-made regions only while its count
@@ -820,6 +823,7 @@ impl Session {
             import_probes: Default::default(),
             folder_changes: None,
             pending_folder_review: None,
+            sync_exclusion_edits: Default::default(),
             detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
@@ -1142,9 +1146,13 @@ impl Session {
         let mut replaced = Vec::new();
         // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
         let mut detector_regions_changed = Vec::new();
+        let mut exclusion_edits = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
+                Op::SetSyncExclusions { folder, names } if self.catalog.sync_exclusions(folder) != names => {
+                    exclusion_edits.push(lightcraft_catalog::query::sync_root_key(folder));
+                }
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
                     // the same bytes on record (Convert to DNG keeps the raw's hash, or that it has none, and records the
@@ -1205,6 +1213,9 @@ impl Session {
         }
         for id in detector_regions_changed {
             *self.detector_region_edits.entry(id).or_default() += 1;
+        }
+        for root in exclusion_edits {
+            *self.sync_exclusion_edits.entry(root).or_default() += 1;
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
