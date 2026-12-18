@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### The Before view no longer shows your edits while it renders
+- Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
+  longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
+  the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
+  rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
+  original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
+
+### Library files are never read or locked through a link
+- Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
+  (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
+  longer read, so a private file can't be copied into the library as a damaged settings file, and a link at
+  `catalog.lock` is no longer locked or, when dangling, created. Appending to `catalog.log` and cutting it back, which
+  already refused a link, now also refuse one put there while the file is being opened. A link, or anything else that
+  isn't a regular file, at a catalog file's name keeps the library from opening, with a message naming it, until it is
+  removed. At a settings file's name it is left alone: the defaults are used with a warning, and that file isn't
+  overwritten until the link is removed. At `catalog.lock` the library still opens, but without its lock, so a
+  second program could open it too until the entry is removed; a warning names the file and says to remove it. A hard
+  link is a regular file and is used as before.
+
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
 - A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
@@ -96,6 +115,11 @@
 - When the filter bar hides the photo in its folder, Show in Folders says so and asks you to clear or change the
   filter, instead of showing the folder without a word. In the Map view, when its Location Filter hides the photo,
   the message says so and asks you to set it to None.
+
+### A taller filmstrip
+- Drag the filmstrip's top edge up to make it taller, with bigger thumbnails and easier-to-read stars, as in
+  Lightroom; double-click the edge for the usual height. From the keyboard, Tab to the edge and use Up and Down,
+  Home for the usual height and End for the tallest. LightCraft remembers the height (issue #4110).
 
 ## 0.23.0 (2026-12-13)
 
