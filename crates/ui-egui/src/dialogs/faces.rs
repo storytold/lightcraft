@@ -643,7 +643,8 @@ pub struct Hint {
     pub candidates: Vec<(String, f32)>,
 }
 
-/// Suggestions for the unnamed faces of one photo, by region index.
+/// What recognition says about the faces of one photo, by region index: a suggestion for an unnamed one, and for every
+/// face the named people ranked by likeness (`faces.rank`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hints {
     pub by_index: std::collections::HashMap<usize, Hint>,
@@ -671,123 +672,23 @@ pub fn hints_for(app: &mut LightcraftApp, photo: u64) -> Option<std::sync::Arc<H
             Hint { suggestion: pair(&f["suggestion"]), candidates: f["candidates"].as_array().into_iter().flatten().filter_map(pair).collect() },
         );
     }
+    // who each face (named or not) looks like, every named person ranked: the name box lists and completes by it
+    let faces: Vec<usize> = app
+        .session
+        .catalog
+        .photo(lightcraft_catalog::PhotoId(photo))
+        .map(|p| p.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == lightcraft_meta::RegionKind::Face).map(|(i, _)| i).collect())
+        .unwrap_or_default();
+    for index in faces {
+        let Ok(ranked) = app.session.execute("faces.rank", &json!({"id": photo, "index": index})) else { continue };
+        let candidates: Vec<(String, f32)> = ranked["ranking"].as_array().into_iter().flatten().filter_map(pair).collect();
+        if !candidates.is_empty() {
+            hints.by_index.entry(index).or_default().candidates = candidates;
+        }
+    }
     let hints = std::sync::Arc::new(hints);
     app.caches.face_hints = Some((photo, rev, indexed, hints.clone()));
     Some(hints)
-}
-
-/// What the name box did this frame.
-pub enum Editor {
-    Open,
-    Submit(String),
-    Cancel,
-    /// The offer to set up recognition was pressed.
-    Setup,
-}
-
-/// The inline name box under a face: type a name (completed from the people already named), pick one of the
-/// suggestions, Enter to confirm, Escape to cancel. While recognition is not set up it offers the next step (`setup`).
-pub fn name_editor(
-    ctx: &egui::Context,
-    at: egui::Pos2,
-    edit: &mut crate::state::NameEdit,
-    candidates: &[(String, f32)],
-    people: &[String],
-    setup: Setup,
-) -> Editor {
-    let t = Tokens::get(ctx);
-    let mut outcome = Editor::Open;
-    // The field let go of the keyboard with no ending of its own (see below).
-    let mut let_go = false;
-    let opening = edit.fresh;
-    let shown = egui::Area::new(egui::Id::unique("face-name-editor")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.set_min_width(230.0);
-            // the app's own field: it reads how the edit ended (Return, Esc, or the focus going elsewhere)
-            let was_editing = crate::text_field::was_editing(ui.ctx(), "field:faceName");
-            let r = crate::text_field::TextField::singleline("field:faceName", &mut edit.text)
-                .hint(crate::i18n::tr("Name"))
-                .width(220.0)
-                .begin_edit(edit.fresh)
-                .show(ui);
-            if !measuring(ui) {
-                if edit.fresh && r.editing {
-                    edit.fresh = false;
-                }
-                match r.ending {
-                    Some(crate::text_field::Ending::Return) => outcome = Editor::Submit(edit.text.trim().to_string()),
-                    Some(crate::text_field::Ending::Escape) => outcome = Editor::Cancel,
-                    // Esc with nothing typed has no edit to cancel: the field just lets go of the keyboard
-                    // with no ending (a click or Tab away reports its own ending), so a box that was being
-                    // edited a pass ago and is not now has been dismissed.
-                    None if was_editing && !r.editing && !edit.fresh => let_go = true,
-                    _ => {}
-                }
-            }
-
-            let typed = edit.text.trim().to_lowercase();
-            let mut offered: Vec<(String, Option<f32>)> = candidates.iter().take(3).map(|(n, s)| (n.clone(), Some(*s))).collect();
-            if !typed.is_empty() {
-                for p in people.iter().filter(|p| p.to_lowercase().starts_with(&typed)) {
-                    if offered.len() >= 7 {
-                        break;
-                    }
-                    if !offered.iter().any(|(n, _)| n.eq_ignore_ascii_case(p)) {
-                        offered.push((p.clone(), None));
-                    }
-                }
-            }
-            for (name, score) in offered {
-                let label = match score {
-                    Some(s) => format!("{name}   {:.0}%", (s * 100.0).max(0.0)),
-                    None => name.clone(),
-                };
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 24.0), egui::Sense::hover());
-                let b = Button::new(label).id_salt(("face-name-pick", &name)).variant(craft::theme::Variant::GHOST).show_at(ui, rect);
-                control_response(ui, format!("faceName:pick:{name}"), &b.response);
-                if !measuring(ui) && b.clicked() {
-                    outcome = Editor::Submit(name);
-                }
-            }
-            if let Some(label) = setup.short() {
-                let b = Link::new(crate::i18n::tr(label).to_owned()).id_salt("face-name-setup").show(ui);
-                control_response(ui, "faces:setup", &b.response);
-                if !measuring(ui) && b.clicked() {
-                    outcome = Editor::Setup;
-                }
-            }
-            ui.label(RichText::new(crate::i18n::tr("Enter to confirm, Esc to cancel")).font(t.font(11.0)).color(t.text_dim));
-        });
-    });
-    // A press on the box's own buttons (the offer to set recognition up, a suggestion) takes the keyboard from the field
-    // first: that is not a dismissal, the button's release follows.
-    let pressed_inside = ctx.input(|i| i.pointer.primary_down() && i.pointer.interact_pos().is_some_and(|p| shown.response.rect.contains(p)));
-    if let_go && !pressed_inside && matches!(outcome, Editor::Open) {
-        outcome = Editor::Cancel;
-    }
-    // Esc closes the box wherever the keyboard is, as the native box did: also once a Return has ended the field's edit
-    // (the field then reports no ending of its own) and before the field has the keyboard.
-    // A frame's later passes (the framework reruns a pass it discards) see no events: the Esc holds for its frame.
-    let escaped_in = egui::Id::unique("face-name-editor-escaped");
-    let frame = ctx.cumulative_frame_nr();
-    // (the framework's key stage turns an Escape into a Cancel and takes the key event: `escape_mods` names that one)
-    if craft::ui::runtime::keys::escape_mods(ctx).is_some()
-        || ctx.input(|i| {
-            i.key_pressed(egui::Key::Escape)
-                || i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }))
-        })
-    {
-        ctx.data_mut(|d| d.insert_temp(escaped_in, frame));
-    }
-    if matches!(outcome, Editor::Open) && ctx.data(|d| d.get_temp::<u64>(escaped_in)) == Some(frame) {
-        outcome = Editor::Cancel;
-    }
-    // a click anywhere else closes it (not on the frame it opened, which is the click that opened it)
-    if !opening && ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !shown.response.rect.contains(p))
-    {
-        outcome = Editor::Cancel;
-    }
-    outcome
 }
 
 /// Called every frame: keeps the background face indexer going while recognition is on, and notes whether it is

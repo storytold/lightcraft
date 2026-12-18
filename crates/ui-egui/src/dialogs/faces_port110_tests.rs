@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::headless::HeadlessView;
-use crate::state::{Dialog, NameEdit};
+use crate::name_box::{NameBox, NameBoxState, Outcome};
+use crate::state::Dialog;
 use crate::widgets::take_registries;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Ui, vec2};
 use std::cell::RefCell;
@@ -158,38 +159,41 @@ fn cancelling_a_running_download_removes_only_its_watch() {
     assert!(app.ui.dialog.is_none());
 }
 
+fn draw_name_box(ui: &mut Ui, state: &mut NameBoxState, candidates: &[(String, f32)], setup: Setup, outcome: &mut Outcome) {
+    let spec = NameBox { id: "faceName", candidates, people: &[], current: None, setup };
+    let ended = crate::name_box::show(ui.ctx(), egui::pos2(20.0, 20.0), state, &spec);
+    // the box reports how it ended on one frame only
+    if ended != Outcome::Open {
+        *outcome = ended;
+    }
+}
+
 #[test]
 fn inline_name_typing_submits_trimmed_text_and_escape_cancels() {
     let mut frames = Frames::new();
-    let mut edit = NameEdit { fresh: true, ..Default::default() };
-    let mut outcome = Editor::Open;
-    frames.settle(|ui| outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &[], Setup::Running));
-    frames.frame(vec![Event::Text("  Ada  ".into())], |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &[], Setup::Running);
-    });
-    frames.frame(key(Key::Enter), |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &[], Setup::Running);
-    });
-    assert!(matches!(&outcome, Editor::Submit(name) if name == "Ada"));
-    frames.frame(key(Key::Escape), |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &[], Setup::Running);
-    });
-    assert!(matches!(outcome, Editor::Cancel));
+    let mut state = NameBoxState::open("", 0);
+    let mut outcome = Outcome::Open;
+    frames.settle(|ui| draw_name_box(ui, &mut state, &[], Setup::Running, &mut outcome));
+    frames.frame(vec![Event::Text("  Ada  ".into())], |ui| draw_name_box(ui, &mut state, &[], Setup::Running, &mut outcome));
+    frames.frame(key(Key::Enter), |ui| draw_name_box(ui, &mut state, &[], Setup::Running, &mut outcome));
+    assert_eq!(outcome, Outcome::Save("Ada".into()));
+    frames.frame(key(Key::Escape), |ui| draw_name_box(ui, &mut state, &[], Setup::Running, &mut outcome));
+    assert_eq!(outcome, Outcome::Cancel);
 }
 
 #[test]
 fn inline_suggestion_and_setup_link_keep_their_distinct_actions() {
     let mut frames = Frames::new();
-    let mut edit = NameEdit { fresh: true, ..Default::default() };
+    let mut state = NameBoxState::open("", 0);
     let candidates = vec![("Ada".into(), 0.95)];
-    let mut outcome = Editor::Open;
-    frames.settle(|ui| outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, &[], Setup::GetModel));
+    let mut outcome = Outcome::Open;
+    frames.settle(|ui| draw_name_box(ui, &mut state, &candidates, Setup::GetModel, &mut outcome));
     frames.click("faceName:pick:Ada", PointerButton::Primary, 0.0, |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, &[], Setup::GetModel);
+        draw_name_box(ui, &mut state, &candidates, Setup::GetModel, &mut outcome);
     });
-    assert!(matches!(&outcome, Editor::Submit(name) if name == "Ada"));
+    assert_eq!(outcome, Outcome::Save("Ada".into()));
     frames.click("faces:setup", PointerButton::Primary, 0.0, |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, &[], Setup::GetModel);
+        draw_name_box(ui, &mut state, &candidates, Setup::GetModel, &mut outcome);
     });
-    assert!(matches!(outcome, Editor::Setup));
+    assert_eq!(outcome, Outcome::Setup);
 }

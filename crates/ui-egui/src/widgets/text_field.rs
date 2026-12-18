@@ -34,6 +34,8 @@ pub struct TextFieldResponse {
     /// Set on the frame the focus left the field by Tab or Shift+Tab (its [`Ending::Away`]), as the
     /// field itself saw it, so the caller needn't read the key from the frame's input.
     pub left_by_tab: bool,
+    /// Which way it left: `Some(true)` by Tab, `Some(false)` by Shift+Tab.
+    pub tab_forward: Option<bool>,
 }
 
 impl TextFieldResponse {
@@ -312,7 +314,7 @@ impl<'a> TextField<'a> {
         if real {
             ui.data_mut(|d| d.insert_temp(id.with("memo"), Memo { editing, pass }));
         }
-        TextFieldResponse { response: shown.response, ending, editing, left_by_tab }
+        TextFieldResponse { response: shown.response, ending, editing, left_by_tab, tab_forward: shown.left_by_tab.filter(|_| real) }
     }
 }
 

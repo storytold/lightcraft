@@ -100,6 +100,7 @@ mod missing_sweep;
 mod mixer_picker;
 mod mode_dropdowns;
 mod move_folder;
+mod name_box;
 mod negative;
 mod offline;
 mod offline_mark;

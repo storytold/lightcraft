@@ -1106,6 +1106,7 @@ pub mod album_picker;
 pub mod button;
 pub mod date_picker;
 mod menu_field;
+pub mod name_box;
 pub(crate) use menu_field::{menu_field, menu_field_with_id};
 mod hit_area;
 mod icon_button;

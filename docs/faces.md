@@ -243,8 +243,22 @@ the background, what each face in your library looks like to the model, and uses
 suggest names for the ones you have not:
 
 - An unnamed face with a good match gets a dim label such as **Jane Doe?** in the loupe. Click it and the name box opens
-  with the guess filled in; Enter confirms. Any other unnamed face shows **Add name** when you point at it. Clicking a name
-  lets you change it, and clearing the box removes it. Typing completes from the people you have already named.
+  with the guess filled in and selected, so the first letter you type replaces it; Enter confirms it. Any other unnamed
+  face shows **Add name** when you point at it. Clicking a name opens the box on it the same way. Clearing the box of a
+  named face and pressing Enter removes the name.
+- **The name box** completes what you type from the people you have already named, in the box itself with the completed
+  part selected: Backspace removes it, so a new name that begins like an existing one can still be typed. A short list of
+  matching names (at most seven; names that begin with what you typed before names where a later word does) sits below.
+  Within each group the people the face looks most like come first, each with its similarity as a percentage, and the
+  box completes to the first one (`faces.rank` gives the ranking of every named person for a face; it uses only what the
+  background scan has already embedded and never embeds anything). A face the scan has not looked at, or recognition
+  being off, gets the matching names alphabetically, without percentages. Up and Down walk the list, a click picks one. Enter saves (the
+  listed name, else the text), Esc cancels and restores what was there, a click outside saves text you changed and
+  otherwise just closes the box. Tab and Shift-Tab save what you typed and move to the next or previous face of the
+  photo; they never confirm a suggestion you did not touch. A name that differs from an existing person only in
+  capitalization is stored with that person's spelling, unless the face already has that name (so you can still correct
+  a capitalization). The box is one component (`crates/ui-egui/src/widgets/name_box.rs`); its rules for the names
+  offered, the completion and the stored spelling are plain functions in `name_box/rules.rs`.
 - **Nothing is ever named for you.** A suggestion is only a label until you confirm it, and a suggestion appears only when
   the match is strong *and* clearly ahead of the next person: it is better to leave a face unnamed than to name it wrongly.
   Naming a face also makes it one of the faces the others are compared with, so the suggestions improve as you go.
@@ -381,7 +395,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.rank {id?, index}` (every named person ranked by how much they look like one face, named or not, from what is already embedded), `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Naming faces in the loupe by keyboard
+- The name box completes what you type, in the box itself, with the completed part selected: Backspace removes it.
+- Matching names are listed below, the people the face looks most like first. Up and Down walk the list.
+- Tab and Shift-Tab save what you typed and move to the next or previous face of the photo.
+- Esc is the only cancel. A click outside saves a name you changed.
+- A name that differs from an existing person only in capitalization gets that person's spelling.
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
