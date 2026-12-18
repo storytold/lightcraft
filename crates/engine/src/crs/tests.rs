@@ -493,6 +493,15 @@ fn element_form_bw_and_incremental_wb() {
 }
 
 #[test]
+fn incremental_temperature_minus_15_gives_5000k() {
+    // One incremental step is 100 K, so -15 from 6500 K is 5000 K.
+    let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:IncrementalTemperature="-15"/>"#;
+    let rendered = apply_partial(&DevelopSettings::default(), &to_partial(&props(x), Target::Rendered), 1.0);
+    assert!((rendered.wb.temp - 5000.0).abs() < 50.0, "{}", rendered.wb.temp);
+}
+
+#[test]
 fn named_wb_and_already_applied() {
     let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
              crs:WhiteBalance="Daylight" crs:Temperature="5500" crs:Tint="10" crs:AlreadyApplied="True"/>"#;

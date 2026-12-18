@@ -65,7 +65,7 @@ impl Fixture {
             photo.meta.title = format!("Title {index}");
             photo.meta.caption = format!("Caption {index}");
             photo.meta.keywords = vec![format!("keep-{index}")];
-            photo.history = vec![HistoryStep { label: format!("Old {index}"), settings: photo.develop.clone() }];
+            photo.history = vec![HistoryStep { label: format!("Old {index}"), settings: photo.develop.clone(), start: false }];
             photo.versions = vec![Version { name: format!("Saved {index}"), created: CLOCK.into(), settings: photo.develop.clone(), auto: false }];
             session.commit("Fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         }

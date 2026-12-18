@@ -235,7 +235,8 @@ fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engin
     }
 }
 
-/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
+/// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high,
+/// orientation?: "standard" | "redRight", space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
 /// turns the vectorscope on or off under the histogram (on, it comes to the front) and sets how it draws. With no
 /// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. `space` is the
 /// colour space the scopes measure in (the waveform and the pixel readout too: one setting shared by all). The
@@ -244,6 +245,11 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     const COMMAND: &str = "view.vectorscope";
     let mut set = app.ui.vectorscope;
     let mut changed = false;
+    if let Some(orientation) = p.get("orientation").filter(|v| !v.is_null()) {
+        set.orientation =
+            serde_json::from_value(orientation.clone()).map_err(|_| format!("{COMMAND}: `orientation` must be standard or redRight"))?;
+        changed = true;
+    }
     for (key, field) in [
         ("skinTones", &mut set.skin_tones),
         ("rings", &mut set.rings),
@@ -415,6 +421,12 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "develop.auto" {
         return Some(crate::auto_settings::command(app, p));
     }
+    if matches!(id, "develop.negative" | "develop.negativeRoll")
+        && let Some(r) = crate::negative_task::command(app, id, p)
+    {
+        // the frames are read in the background
+        return Some(r);
+    }
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
@@ -433,6 +445,17 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     // the app's own context: a toast's time comes from its clock (a fresh context's clock is at 0,
     // and a toast set by it was long over by the app's clock: it never showed)
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    if matches!(
+        id,
+        "develop.focusNextControl"
+            | "develop.focusPreviousControl"
+            | "develop.nudgeFocused"
+            | "develop.decreaseFocused"
+            | "develop.increaseFocusedLarge"
+            | "develop.decreaseFocusedLarge"
+    ) {
+        return Some(crate::panels::edit::slider_command(app, &ctx, id, p));
+    }
     const PARTS: [fn(&mut LightcraftApp, &egui::Context, &str, &Value) -> Option<Result<Value, String>>; 12] = [
         ui_commands_1,
         ui_commands_2,
@@ -525,10 +548,7 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 }
             }
         }
-        "view.secondWindow" => {
-            app.ui.second_window = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.second_window);
-            Ok(json!({"show": app.ui.second_window}))
-        }
+        "view.secondWindow" => bool_param(id, p, "show").and_then(|show| crate::panels::second::configure(app, p, show)),
         "view.photoCounts" => {
             app.ui.show_counts = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_counts);
             Ok(json!({"show": app.ui.show_counts}))
@@ -640,13 +660,16 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"show": app.ui.face_boxes}))
         }
         "view.people" => {
-            // Everyone; the page just left stays one click away (the chip next to the title)
+            // Everyone in the photos the view shows; the page just left stays one click away (the chip next to the title)
             if let Some(name) = app.ui.person_page.take() {
                 app.ui.last_person = Some(name);
             }
             app.ui.person_from = None;
             app.ui.view = ViewMode::People;
-            Ok(json!({"people": app.session.catalog.people().len()}))
+            // and the source they come from (null: the whole library)
+            let people = app.caches.people(&app.session).len();
+            let source = app.session.people_follow_source().then(|| crate::i18n::source_title(&app.session));
+            Ok(json!({"people": people, "source": source}))
         }
         "view.map" | "panel.map" => {
             app.ui.view = ViewMode::Map;
@@ -817,6 +840,14 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"reference": id}))
         }
         "compare.swap" => crate::panels::compare::swap(app),
+        "compare.topBottom" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.compare_top_bottom);
+            if app.ui.compare_top_bottom != on {
+                app.ui.compare_top_bottom = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Compare Top and Bottom" } else { "Compare Side by Side" }));
+            }
+            json!({"on": on})
+        }),
         "compare.set" => {
             let Some(id) = p.get("id").and_then(Value::as_u64) else { return Some(Err("compare.set needs `id`".into())) };
             crate::panels::compare::set_photo(app, lightcraft_catalog::PhotoId(id), p.get("side").and_then(Value::as_str))
@@ -922,7 +953,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             li.path = path;
             li.show = true;
             li.revision = li.revision.wrapping_add(1);
-            app.toast(ctx, "Layout Image On");
+            app.toast(ctx, crate::i18n::tr("Layout Image On"));
             Ok(json!({"layoutImage": app.ui.layout_image}))
         }
         "view.layoutImage" => {
@@ -932,7 +963,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 return run_ui_command(app, "view.chooseLayoutImage", &json!({}));
             }
             app.ui.layout_image.show = show;
-            app.toast(ctx, if show { "Layout Image On" } else { "Layout Image Off" });
+            app.toast(ctx, crate::i18n::tr(if show { "Layout Image On" } else { "Layout Image Off" }));
             Ok(json!({"layoutImage": app.ui.layout_image}))
         }
         "view.layoutImageOpacity" | "view.layoutImageMatte" => {
@@ -1190,6 +1221,14 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.show_clipping = !app.ui.show_clipping;
             Ok(Value::Null)
         }
+        "view.compositionGrid" => bool_param(id, p, "on").map(|on| {
+            let on = on.unwrap_or(!app.ui.composition_grid);
+            if on != app.ui.composition_grid {
+                app.ui.composition_grid = on;
+                app.toast(ctx, crate::i18n::tr(if on { "Composition Grid On" } else { "Composition Grid Off" }));
+            }
+            json!({"on": on})
+        }),
         "view.visualizeHdr" => {
             // {on?}; no params toggles. Shown on photos edited in HDR (see `develop.hdr`).
             app.ui.hdr_visualize = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.hdr_visualize);
@@ -1222,6 +1261,16 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
+        "view.maskEffects" => bool_param(id, p, "show").and_then(|show| {
+            let photo = app.mask_preview_photo().ok_or("view.maskEffects needs a photo with masks in the Masking panel")?;
+            let hidden = app.mask_effects_hidden();
+            let show = show.unwrap_or(hidden);
+            if show == hidden {
+                app.ui.masks_hidden = (!show).then(|| (photo.id, photo.develop.clone()));
+                app.toast(ctx, crate::i18n::tr(if show { "Mask adjustments shown" } else { "Mask adjustments hidden for preview" }));
+            }
+            Ok(json!({"show": show}))
+        }),
         "view.maskOverlay" => {
             // O shows or hides what is on screen now: an overlay that showed by itself (a mask
             // without settings yet) is hidden for that mask
@@ -1402,6 +1451,34 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
             json!({"soloSections": app.ui.single_panel})
         }),
+        "view.timeline" => {
+            use lightcraft_catalog::GroupBy;
+            let by = match p.get("by") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_str().and_then(GroupBy::parse) {
+                    Some(by @ (GroupBy::Year | GroupBy::Month | GroupBy::Day | GroupBy::Auto)) => Some(by),
+                    _ => return Some(Err("view.timeline: by must be auto, year, month or day".into())),
+                },
+            };
+            bool_param(id, p, "on").map(|on| {
+                let open = on.unwrap_or(by.is_some() || !app.ui.filter_bar || app.ui.timeline.is_none());
+                if open {
+                    if app.ui.fullscreen {
+                        crate::panels::slideshow::end(app);
+                    }
+                    app.ui.filter_bar = true;
+                    app.ui.timeline = Some(by.or(app.ui.timeline).unwrap_or(GroupBy::Auto));
+                    if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
+                        app.ui.view = ViewMode::PhotoGrid;
+                    }
+                } else {
+                    app.ui.timeline = None;
+                    app.caches.timeline = None;
+                }
+                json!({"on":open,"by":app.ui.timeline})
+            })
+        }
+        "view.syncMode" => crate::sync::set_mode(app, p),
         "view.filterBar" => {
             app.ui.filter_bar = !app.ui.filter_bar;
             if app.ui.filter_bar && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
@@ -1434,7 +1511,9 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "panel.redeye" => panel(app, ctx, RightPanel::RedEye, "Red Eye"),
         "panel.negative" => panel(app, ctx, RightPanel::Negative, "Convert Negative"),
         "photo.convertNegative" => {
-            let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
+            if app.session.active().is_none() {
+                return Some(Err("no photo selected".into()));
+            }
             // (a targeted-adjustment drag in progress is finished first: its release would never be
             // seen once its tool is put away, and the conversion's edits would join its undo step)
             if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
@@ -1443,10 +1522,20 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.end_drag();
             // switched on and shown (its section's eye is on), and measured when it has no
             // measurement yet (a pasted or old conversion)
-            let ready =
-                app.session.develop_of(id).is_some_and(|d| d.negative.enabled && d.section_enabled("negative") && d.negative.measured.is_some());
-            if !ready && let Err(e) = app.run("develop.negative", json!({})) {
-                return Some(Err(e));
+            let ready = |photo: lightcraft_catalog::PhotoId| {
+                app.session.develop_of(photo).is_some_and(|d| d.negative.enabled && d.section_enabled("negative") && d.negative.measured.is_some())
+            };
+            // (the selection is converted, each frame measured on its own scan: the ones that are ready are left as they are)
+            let selected = app.session.selected();
+            let todo: Vec<u64> = selected.iter().filter(|photo| !ready(**photo)).map(|photo| photo.0).collect();
+            // (a scan that can't be measured is converted without a measurement: the reason goes on to the result)
+            let mut not_measured = None;
+            // (the photos named are the ones converted: the selection can leave out the active photo)
+            if !todo.is_empty() {
+                match app.run("develop.negative", json!({"photos": todo})) {
+                    Ok(v) => not_measured = v.get("notMeasured").cloned(),
+                    Err(e) => return Some(Err(e)),
+                }
             }
             app.ui.right = RightPanel::Negative;
             app.ui.view = ViewMode::Detail;
@@ -1458,7 +1547,11 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
             }
-            Ok(json!({"converted": true}))
+            let mut out = json!({"converted": true});
+            if let Some(why) = not_measured {
+                out["notMeasured"] = why;
+            }
+            Ok(out)
         }
         "panel.info" => panel(app, ctx, RightPanel::Info, "Info"),
         "panel.keywords" => panel(app, ctx, RightPanel::Keywords, "Keywords"),
@@ -1822,8 +1915,8 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "app.print" => {
-            if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
+            if let Some(why) = crate::export_task::export_busy(app) {
+                return Some(Err(why.into()));
             }
             let mut params = p.clone();
             if p.get("path").is_none() {
@@ -1839,8 +1932,8 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             crate::export_task::start_print(app, &params)
         }
         "app.contactSheet" => {
-            if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
+            if let Some(why) = crate::export_task::export_busy(app) {
+                return Some(Err(why.into()));
             }
             let mut params = p.clone();
             if p.get("path").is_none() {
@@ -1965,6 +2058,7 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             Ok(json!({"text": crate::panels::dialogs::WHATS_NEW}))
         }
         "app.systemInfo" => app_system_info_command(app, p),
+        "app.reportBug" => crate::bug_report::command(app, p),
         "app.shortcuts" => {
             app.ui.dialog = Some(Dialog::Shortcuts);
             Ok(Value::Null)
@@ -2175,7 +2269,7 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "file.exportCurvePresets" => file_export_curve_presets_command(app, ctx, id, p),
         "app.export" => export_and_warn(app, ctx, p),
         "app.showInFinder" => show_in_finder(app, p),
-        "app.showInFolders" => show_in_folders(app, p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId)),
+        "app.showInFolders" => show_in_folders(app, ctx, p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
         "app.discord" | "app.website" | "app.github" | "app.artcraft" | "app.help" | "app.feedback" => {
             let url = crate::links::url_of(id).unwrap_or(crate::links::WEBSITE);
@@ -2442,44 +2536,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
 
 /// The `app.systemInfo` command.
 fn app_system_info_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    let info = app.session.execute("library.info", &json!({})).unwrap_or_default();
-    let gpu = (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten();
-    let mb = |b: u64| format!("{:.0} MB", b as f64 / (1u64 << 20) as f64);
-    let mut rows = vec![
-        ("Version".to_string(), crate::channel::display_version()),
-        ("System".to_string(), format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)),
-        ("CPU threads".to_string(), std::thread::available_parallelism().map(|n| n.get().to_string()).unwrap_or_else(|_| "?".into())),
-        (
-            "GPU".to_string(),
-            gpu.unwrap_or_else(|| match lightcraft_engine::gpu::unavailable_reason() {
-                Some(why) => crate::i18n::tr_format!("none (CPU rendering): {why}", why = why),
-                None => "none (CPU rendering)".into(),
-            }),
-        ),
-        ("GPU rendering".to_string(), if app.ui.settings.gpu { "on".into() } else { "off".into() }),
-        ("Memory budget".to_string(), mb(lightcraft_engine::memory::default_budget() as u64)),
-        (
-            "Preview size".to_string(),
-            match app.ui.settings.preview_limit {
-                0 => "automatic".to_string(),
-                n => format!("{n} px"),
-            },
-        ),
-        ("Photos".to_string(), info["photos"].to_string()),
-        ("Albums".to_string(), info["albums"].to_string()),
-    ];
-    if let Some(dir) = info["dir"].as_str().or(info["path"].as_str()) {
-        rows.push(("Library".into(), dir.to_string()));
-    }
-    rows.push(("Frame time".into(), format!("{:.1} ms ({:.0} fps)", app.perf.frame_ms, app.perf.fps)));
-    rows.push((
-        "Frame update".into(),
-        format!("{:.1} ms (logic {:.1} ms; slowest {:.0} ms)", app.perf.update_ms, app.perf.logic_ms, app.perf.max_update_ms),
-    ));
-    rows.push(("Last loupe render".into(), format!("{:.0} ms", app.renderer.last_main_ms)));
-    if let Some(f) = lightcraft_engine::gpu::last_fallback() {
-        rows.push(("Last GPU fallback".into(), f));
-    }
+    let rows = crate::bug_report::system_rows(app);
     let r = json!(rows.iter().map(|(k, v)| json!({"label": k, "value": v})).collect::<Vec<_>>());
     if p.get("open").and_then(Value::as_bool).unwrap_or(true) {
         app.ui.dialog = Some(Dialog::SystemInfo { rows });
@@ -2730,13 +2787,16 @@ struct ImportNews {
     problems: Vec<String>,
 }
 
+/// `name: reason` for one `[name, reason]` of a `failed` list.
+fn failed_line(f: &Value) -> String {
+    let name = f.get(0).and_then(Value::as_str).unwrap_or_default();
+    let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
+    format!("{name}: {reason}")
+}
+
 /// `name: reason` for each `[name, reason]` of a `failed` list.
 fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
-    v["failed"].as_array().into_iter().flatten().map(|f| {
-        let name = f.get(0).and_then(Value::as_str).unwrap_or_default();
-        let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
-        format!("{name}: {reason}")
-    })
+    v["failed"].as_array().into_iter().flatten().map(failed_line)
 }
 
 /// Import the `.cube` LUTs (and those inside zips / folders) as profiles; the answer to report back.
@@ -2816,7 +2876,20 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
             news.parts.push(crate::panels::mask_effects::import_toast(v));
         }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
-        news.parts.extend(presets_sentence(v, profile_news));
+        // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
+        let mut shown = v.clone();
+        if let Some(failed) = shown["failed"].as_array_mut() {
+            // (the profile half names a file by its stem, this half by its path)
+            failed.retain(|f| {
+                let path = f.get(0).and_then(Value::as_str).map(std::path::Path::new);
+                // only a zip is sent to both halves: another file of the same name is another file
+                let zip = path.and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+                let stem = path.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
+                let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
+                !(zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))))
+            });
+        }
+        news.parts.extend(presets_sentence(&shown, profile_news));
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
             app.ui.presets = true;
         }

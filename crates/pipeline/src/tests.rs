@@ -1123,7 +1123,7 @@ fn vignette_paint_style_differs_from_color() {
 }
 
 /// Paint is a process change: a photo saved on V19 or earlier keeps rendering it like Color, in both
-/// vignette directions; V20 renders it as its own flat paint.
+/// vignette directions; V23 renders it as its own flat paint.
 #[test]
 fn vignette_paint_style_follows_the_process() {
     use lightcraft_develop::{Process, VignetteStyle};
@@ -1139,22 +1139,22 @@ fn vignette_paint_style_follows_the_process() {
         render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(16, 16)).image.data
     };
     for amount in [-60.0, 60.0] {
-        for process in Process::ALL.into_iter().filter(|p| *p < Process::V20) {
+        for process in Process::ALL.into_iter().filter(|p| *p < Process::V23) {
             assert_eq!(
                 data(process, VignetteStyle::PaintOverlay, amount),
                 data(process, VignetteStyle::ColorPriority, amount),
-                "{process:?} amount {amount}: Paint renders like Color before V20"
+                "{process:?} amount {amount}: Paint renders like Color before V23"
             );
         }
         assert_ne!(
-            data(Process::V20, VignetteStyle::PaintOverlay, amount),
-            data(Process::V20, VignetteStyle::ColorPriority, amount),
-            "V20 amount {amount}: Paint differs from Color"
+            data(Process::V23, VignetteStyle::PaintOverlay, amount),
+            data(Process::V23, VignetteStyle::ColorPriority, amount),
+            "V23 amount {amount}: Paint differs from Color"
         );
         assert_ne!(
-            data(Process::V20, VignetteStyle::PaintOverlay, amount),
-            data(Process::V19, VignetteStyle::PaintOverlay, amount),
-            "amount {amount}: V20's Paint differs from V19's"
+            data(Process::V23, VignetteStyle::PaintOverlay, amount),
+            data(Process::V22, VignetteStyle::PaintOverlay, amount),
+            "amount {amount}: V23's Paint differs from V22's"
         );
     }
 }

@@ -267,6 +267,8 @@ pub struct Interaction {
     pub original: Arc<DevelopSettings>,
     /// The timestamp paired with the original settings, including an originally unedited photo.
     pub original_edited: Option<String>,
+    /// A committed edit to this photo needs XMP once its live preview is gone.
+    pub deferred_sidecar: bool,
     /// Whether an edit during the interaction changed the crop itself. If none did, the crop the
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
@@ -583,6 +585,9 @@ pub struct Session {
     /// The user's point-curve presets (`curve.*`; built-ins: [`cmd::curves::builtin_presets`]),
     /// persisted in prefs.json.
     pub curve_presets: Vec<cmd::curves::CurvePreset>,
+    /// The crop tool's saved and hidden aspect ratios (`crop.customAspect.save`…). App-wide, not the library's: the
+    /// host keeps them (the app in `ui.json`) and hands them to the session; opening a library leaves them as they are.
+    pub crop_aspects: cmd::crop_aspects::CropAspects,
     /// Imported camera profiles (`.dcp`).
     pub dcp_profiles: Vec<cmd::dcp_profiles::DcpEntry>,
     /// Mask effect presets (the Masking panel's Effect menu).
@@ -796,6 +801,7 @@ impl Session {
             metadata_presets: Vec::new(),
             filter_presets: Vec::new(),
             curve_presets: Vec::new(),
+            crop_aspects: Default::default(),
             dcp_profiles: Vec::new(),
             mask_effects: Vec::new(),
             mask_tool_effects: Default::default(),
@@ -996,7 +1002,7 @@ impl Session {
         }
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
-            if r.is_ok() && !skip && self.xmp.auto_write && self.interaction.is_none() && self.pending_log.len() > log_start {
+            if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
                 self.auto_write_sidecars_since(log_start);
             }
         }
@@ -1063,6 +1069,8 @@ impl Session {
     }
 
     fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb) -> Result<()> {
+        // a running Fill view sees each place field typed while it runs (cmd::geocode)
+        self.place_names.note_edit(&op);
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
         // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
         self.auto_wb_memo.clear();
@@ -1126,6 +1134,8 @@ impl Session {
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
         let mut denoise_changed = Vec::new();
+        // photos whose Convert Negative goes on or off (the eye, Undo, a paste)
+        let mut forget_measurements = Vec::new();
         let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
@@ -1136,16 +1146,28 @@ impl Session {
             match op {
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
-                    // the same bytes on record (Convert to DNG keeps the raw's hash and records the DNG's size): the faces
-                    // made from them stay, and the photo isn't searched again
-                    if content_hash.is_none() || self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
+                    // the same bytes on record (Convert to DNG keeps the raw's hash, or that it has none, and records the
+                    // DNG's size): the faces made from them stay, and the photo isn't searched again (issue #5680). A
+                    // Reload reads the file's hash, so other bytes still count as a change, hash on record or not
+                    if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);
                     }
                 }
-                Op::SetDevelop { id, settings, .. }
-                    if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
-                {
-                    denoise_changed.push(*id);
+                Op::SetDevelop { id, settings, .. } => {
+                    if let Some(p) = self.catalog.photo(*id) {
+                        if p.develop.enhance.denoise_model != settings.enhance.denoise_model {
+                            denoise_changed.push(*id);
+                        }
+                        // A batch can leave a failed measurement without a preview to
+                        // check against the next raw decode. Invalidate it on a change
+                        // of decode inputs as well as a real change of conversion state.
+                        let profile_changed = p.develop.profile.id != settings.profile.id
+                            && self.media.camera_profile_salt(&p.develop.profile.id) != self.media.camera_profile_salt(&settings.profile.id);
+                        let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
+                        if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
+                            forget_measurements.push(*id);
+                        }
+                    }
                 }
                 Op::Relink { id, kind, .. } => {
                     invalidated.push((*id, true));
@@ -1196,6 +1218,9 @@ impl Session {
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
+        }
+        for id in forget_measurements {
+            self.media.forget_unmeasurable(id);
         }
         for id in reads_only {
             self.reload_tickets.invalidate(id);
@@ -1620,9 +1645,17 @@ impl Session {
         let moves = self.file_moves(op);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let mut shares = self.stem_shares(fs, &moves);
-        rename::overlay_shares(&mut shares, &entry.stem_shares);
-        if let Err(mut e) = rename::move_all_shared(fs, &moves, &shares) {
+        let (mut shares, displaces) = self.stem_shares(fs, &moves);
+        // (a file recorded as owner of a stem it had no packet at yet stays the owner only while the library still ranks
+        // it first there: a file that ranks higher now owns the packet, and it is not this photo's to take)
+        let decided: rename::StemShares = entry
+            .stem_shares
+            .iter()
+            .filter(|((a, b), share)| !(**share == rename::StemShare::Owner && rename::share_of(&shares, a, b) == Some(rename::StemShare::Sibling)))
+            .map(|(k, s)| (k.clone(), *s))
+            .collect();
+        rename::overlay_shares(&mut shares, &decided);
+        if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
                 undo_folder();
@@ -1964,6 +1997,15 @@ impl Session {
             if o.contains_key("channel_mixer") {
                 o.insert("channel_mixer".into(), new_json["channel_mixer"].clone());
             }
+            // The crop rectangle is defined in the frame rotated by the straighten angle, so the two go
+            // over together: a rectangle alone would land in the wrong place on a photo whose angle
+            // differs, and Constrain Crop does not refit a carried rectangle. The aspect lock and the
+            // flips stay leaf-wise.
+            if let Some(c) = o.get_mut("crop").and_then(Value::as_object_mut)
+                && c.contains_key("geometry")
+            {
+                c.insert("geometry".into(), new_json["crop"]["geometry"].clone());
+            }
             // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
             // photo's whole measurement (null when it was cleared), never the leaves that changed.
             // Switching the conversion on sends it too, also through the section eye, where the
@@ -1973,14 +2015,16 @@ impl Session {
             let switched_on =
                 !lightcraft_pipeline::negative::enabled(old) && lightcraft_pipeline::negative::enabled(new) && new.negative.measured.is_some();
             let carries = switched_on
-                || o.get("negative").and_then(Value::as_object).is_some_and(|n| n.contains_key("measured") || n.contains_key("measure_neutral"));
+                || o.get("negative")
+                    .and_then(Value::as_object)
+                    .is_some_and(|n| n.contains_key("measured") || n.contains_key("measure_neutral") || n.contains_key("measure_border"));
             if carries {
                 let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
                 if let Some(n) = n.as_object_mut() {
                     // (no measurement before or after is no change to it: only the choice goes, and
                     // a target that has a measurement keeps its choice, see `auto_sync_ops`)
                     let unmeasured = old.negative.measured.is_none() && new.negative.measured.is_none();
-                    for k in ["measured", "measure_neutral"] {
+                    for k in ["measured", "measure_neutral", "measure_border"] {
                         if k == "measured" && unmeasured {
                             continue;
                         }
@@ -2023,6 +2067,7 @@ impl Session {
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
                     synced.negative.measure_neutral = d.negative.measure_neutral;
+                    synced.negative.measure_border = d.negative.measure_border;
                 }
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
@@ -2145,10 +2190,17 @@ impl Session {
             }
         }
         let settings = Arc::new(settings);
-        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone() };
-        Some(Op::Batch {
-            ops: vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }, Op::PushHistory { id, step }],
-        })
+        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), start: false };
+        let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
+        // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to (#4203)
+        if let Some(start) = before.filter(|_| self.catalog.photo(id).is_some_and(|p| p.history.is_empty())) {
+            ops.push(Op::PushHistory {
+                id,
+                step: lightcraft_catalog::HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: start, start: true },
+            });
+        }
+        ops.push(Op::PushHistory { id, step });
+        Some(Op::Batch { ops })
     }
 
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`
@@ -2202,6 +2254,7 @@ impl Session {
             auto_unresolved: false,
             original,
             original_edited,
+            deferred_sidecar: false,
             crop_edited: false,
             superseded: None,
         });
@@ -2257,13 +2310,26 @@ impl Session {
             if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) || *cur != *start {
                 self.apply_silent(Op::SetDevelop { id: i.photo, settings: start, label: i.label, edited: start_edited })?;
             }
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
             return Ok(());
         }
+        // Restoring the start may momentarily turn conversion off or revert
+        // its raw decode. Keep the final failure if the same preview survives.
+        let frame = media::NegativeFrame::from(&last);
+        let failed = self.media.unmeasurable_preview(i.photo, frame).map(Arc::downgrade);
         // Restore the start silently, then commit the final value as one step. A conversion that changed works its Auto
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
-        self.set_develop(i.photo, last, &i.label)
+        self.set_develop(i.photo, last, &i.label)?;
+        if let Some(image) = failed.and_then(|image| image.upgrade()) {
+            self.media.remember_unmeasurable(i.photo, &image, frame);
+        }
+        // Inside a command, its ordinary auto-write already covers this commit.
+        if self.depth == 0 {
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+        }
+        Ok(())
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
@@ -2275,6 +2341,7 @@ impl Session {
                 None => (i.original, i.original_edited),
             };
             self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
         }
         Ok(())
     }
@@ -2448,6 +2515,50 @@ impl Session {
             f.library_folder = Some(self.library_folder.clone().unwrap_or_else(|| ".".into()));
         }
         f
+    }
+
+    /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]),
+    /// stacks aside: a member of a collapsed stack that matches is shown once the stack opens. Nothing is changed.
+    pub fn view_matches(&self, id: PhotoId) -> bool {
+        self.filter_matches(id) && self.catalog.photo(id).is_some_and(|p| self.narrow.as_ref().is_none_or(|rules| rules.matches(p, &self.catalog)))
+    }
+
+    /// [`Session::view_matches`] without the view's narrowing: the source, folder and filter bar alone. Relative
+    /// rules ("in the last N days") are asked at the session's clock, as [`Session::visible`] asks them.
+    pub fn filter_matches(&self, id: PhotoId) -> bool {
+        lightcraft_catalog::rules::set_now(Some((self.clock)()));
+        let f = self.view_filter(self.source, &self.filter);
+        self.catalog.photo(id).is_some_and(|p| f.matches(p, &self.catalog))
+    }
+
+    /// The photos the People view lists people and unnamed faces from: the ones the view shows (its source over the
+    /// filter bar), the person filter aside. Where the People view lists everyone ([`Session::people_follow_source`]),
+    /// the filter bar alone.
+    pub fn people_filter(&self) -> Filter {
+        let f = if self.people_follow_source() { self.view_filter(self.source, &self.filter) } else { self.filter.clone() };
+        Filter { person: None, ..f }
+    }
+
+    /// Whether the People view's photos change with the clock: [`Session::people_filter`] has an "in the last…" rule,
+    /// its own or a smart album's it looks into. A cache of what the People view lists then keys on the clock's minute
+    /// too, so it moves on with the clock as the grid does. (Works out the filter: Recently Added looks through the
+    /// library for its start, so ask it when the source, filter or library changed, not every frame.)
+    pub fn people_depends_on_clock(&self) -> bool {
+        filter_depends_on_clock(&self.people_filter(), &self.catalog)
+    }
+
+    /// [`Catalog::people_in`] the People view's photos ([`Session::people_filter`]), "in the last…" rules counting
+    /// back from the session clock as the grid's do.
+    pub fn people_in_view(&self) -> Vec<lightcraft_catalog::Person> {
+        lightcraft_catalog::rules::set_now(Some((self.clock)()));
+        self.catalog.people_in(&self.people_filter())
+    }
+
+    /// Whether the People view lists only the people of the source shown (an album, a folder, Picks…). All Photos,
+    /// Missing Photos (no filter of its own) and Recently Deleted (photos out of the library, while a person's faces
+    /// are the library's) list everyone.
+    pub fn people_follow_source(&self) -> bool {
+        !matches!(self.source, LibrarySource::All | LibrarySource::Missing | LibrarySource::RecentlyDeleted)
     }
 
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).

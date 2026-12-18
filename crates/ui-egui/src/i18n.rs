@@ -500,12 +500,14 @@ pub fn source_label(source: lightcraft_engine::LibrarySource, catalog: &lightcra
     if matches!(source, lightcraft_engine::LibrarySource::Album(id) if catalog.album(id).is_some()) { label } else { tr(&label).to_string() }
 }
 
-/// What the grid is titled for the session's source: [`source_label`], or a library folder's last
-/// two names (`photos/travel`; the folder's name is the user's and stays verbatim).
+/// What the grid is titled for the session's source: [`source_label`], or a library or browsed
+/// folder's last two names (`photos/travel`; the folder's name is the user's and stays verbatim).
 pub fn source_title(session: &lightcraft_engine::Session) -> String {
-    match (session.source, session.library_folder.as_deref()) {
-        (lightcraft_engine::LibrarySource::LibraryFolder, Some(path)) => lightcraft_catalog::folders::folder_label(path),
-        (source, _) => source_label(source, &session.catalog),
+    use lightcraft_engine::LibrarySource;
+    match (session.source, session.library_folder.as_deref(), session.browse.as_ref()) {
+        (LibrarySource::LibraryFolder, Some(path), _) => lightcraft_catalog::folders::folder_label(path),
+        (LibrarySource::Folder, _, Some(b)) if !b.path.is_empty() => lightcraft_catalog::folders::folder_label(&b.path),
+        (source, _, _) => source_label(source, &session.catalog),
     }
 }
 
@@ -524,7 +526,9 @@ pub fn album_loop_note(catalog: &lightcraft_catalog::Catalog, id: lightcraft_cat
 }
 
 /// A date group heading (`2026-09-20`, `2026-09`, `2026`) in the UI language: the grid's full
-/// form, or the date sidebar's `short` one ("Sunday, 20" / "September" / "2026"). English keeps the
+/// form, or the date sidebar's `short` one ("Sunday, 20" / "September" / "2026"; a fold of days
+/// such as `2026-09-01/2026-09-18` reads "September 2026, 1–18" in English, with the month in the
+/// language's own words elsewhere). English keeps the
 /// catalog's own wording; every other language formats it with its `*-formats.json` date
 /// patterns and weekday names. The grouping keys themselves never change.
 pub fn date_group_label(key: &str, short: bool) -> String {
@@ -541,6 +545,15 @@ pub fn date_group_label(key: &str, short: bool) -> String {
         } else {
             label
         };
+    }
+    // a fold of sparse days of one month (`2026-09-01/2026-09-18`): the month in this language, then the days
+    if key.len() == 21
+        && label != key
+        && let (Some(month), Some(from), Some(to)) =
+            (key.get(..7), key.get(8..10).and_then(|d| d.parse::<u32>().ok()), key.get(19..21).and_then(|d| d.parse::<u32>().ok()))
+    {
+        let month = date_group_label(month, short);
+        return tr_format!("{month}, {from}–{to}", month = month, from = from, to = to);
     }
     let Some(year) = key.get(..4).and_then(|y| y.parse::<u32>().ok()) else { return tr(&label).to_string() };
     if key.len() == 4 {
