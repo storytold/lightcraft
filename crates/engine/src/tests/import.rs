@@ -3998,6 +3998,8 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
         edit_smart_header(f, |h| h["source_version"] = json!(0));
     }
     crate::smart::mark_look_checked(dir).unwrap();
+    std::fs::write(dir.join("source-version"), format!("{}\n", crate::smart::SOURCE_VERSION)).unwrap();
+    assert!(!crate::smart::source_checked(dir), "a pre-migration folder still needs the ORF layout check");
     std::fs::write(dir.join("source-version"), b"0\n").unwrap();
     assert!(crate::smart::look_checked(dir) && !crate::smart::source_checked(dir));
     for id in [arw, dng, png] {

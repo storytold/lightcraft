@@ -1021,6 +1021,7 @@ pub(super) fn orf_upgrade(
     id: lightcraft_catalog::PhotoId,
 ) -> Option<impl FnOnce(&crate::media::ProbeInfo) -> std::result::Result<(), String> + Send + use<>> {
     let dir = s.media.smart_dir.clone()?;
+    let custom = s.smart_previews_dir.is_some();
     let photo = s.catalog.photo(id)?.clone();
     if photo.preview_only.is_none() || !photo.format.eq_ignore_ascii_case("ORF") {
         return None;
@@ -1030,6 +1031,11 @@ pub(super) fn orf_upgrade(
     Some(move |info: &crate::media::ProbeInfo| {
         if info.preview_only.is_some() || !info.format.eq_ignore_ascii_case("ORF") || info.kind != lightcraft_catalog::MediaKind::Raw {
             return Ok(());
+        }
+        // A missing custom folder can be a disconnected drive, not proof
+        // that this user never built a Smart Preview.
+        if custom && std::fs::read_dir(&dir).is_err() {
+            return Err("Reconnect the Smart Previews folder and recheck the photo.".into());
         }
         let previous = crate::smart::PreviewPath::new(&dir, &photo);
         let mut sensor = (*photo).clone();
@@ -1059,7 +1065,13 @@ fn smart_jobs(
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let candidates = path.candidates();
         // Only migrate a usable old preview. A discard may have run since the probe.
-        if upgrade.is_some_and(|(old, _)| old.load().is_err()) {
+        if let Some((old, _)) = upgrade
+            && old.load().is_err()
+        {
+            if old.load_candidates().iter().any(|path| crate::read_file::open_regular(path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound))
+            {
+                n.fail(id, "Could not check the old Smart Preview. Reconnect its folder and try again.".into(), state);
+            }
             continue;
         }
         // A discard can finish between the opening scan and this writer taking SMART_WRITE.

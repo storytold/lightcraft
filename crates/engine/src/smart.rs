@@ -860,6 +860,9 @@ const LOOK_PENDING: &str = "look-scan-pending";
 
 /// The marker file in a smart previews folder: the [`SOURCE_VERSION`] its raws' proxies were last checked at.
 const SOURCE_MARKER: &str = "source-version";
+/// Folder scan only. New ORF names require another pass even when each
+/// individual proxy still carries the latest source encoding.
+const PROXY_LAYOUT: u64 = 1;
 
 /// The versions the marker `name` in `dir` records, in order: none when it is missing or unreadable, and the list
 /// stops at the first word that is not a number.
@@ -903,7 +906,9 @@ fn marker_is_current(versions: &[u64], lens_key: u64) -> bool {
 /// Whether the smart previews folder `dir` has been checked for raws' proxies from an older raw decode at this
 /// build's [`SOURCE_VERSION`] (or a newer one). A missing or unreadable marker counts as not.
 pub fn source_checked(dir: &Path) -> bool {
-    marker(dir, SOURCE_MARKER).first().is_some_and(|&v| v >= u64::from(SOURCE_VERSION))
+    let versions = marker(dir, SOURCE_MARKER);
+    let source = u64::from(SOURCE_VERSION);
+    versions.first().is_some_and(|&v| v > source || (v == source && versions.get(1).is_some_and(|&layout| layout >= PROXY_LAYOUT)))
 }
 
 /// Record that the proxies in `dir` were checked at this build's camera-look fit version and encode
@@ -939,7 +944,10 @@ pub(crate) fn invalidate_look_check_for_write(dir: &Path, lens_key: u64) -> Resu
 
 /// Record that the raws' proxies in `dir` were checked at this build's [`SOURCE_VERSION`] (a newer one recorded stays).
 pub fn mark_source_checked(dir: &Path) -> Result<(), String> {
-    mark(dir, SOURCE_MARKER, &[u64::from(SOURCE_VERSION)], None)
+    if source_checked(dir) {
+        return Ok(());
+    }
+    mark(dir, SOURCE_MARKER, &[u64::from(SOURCE_VERSION), PROXY_LAYOUT], None)
 }
 
 /// Load a size-bounded proxy. Bound the actual read too, since a file can grow after metadata.

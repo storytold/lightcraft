@@ -550,6 +550,17 @@ fn assert_deferred_orf_upgrades(x: &mut Lib, original: &[u8]) {
         assert!(x.photo().preview_only_stale() && x.status(), "the previous offline edit remains usable for a retry");
         result["deferred"][0][1].as_str().unwrap().to_owned()
     };
+    let dir = x.smart_dir();
+    let disconnected = x.dir.join("disconnected");
+    x.s.smart_previews_dir = Some(dir.clone());
+    std::fs::rename(&dir, &disconnected).unwrap();
+    let pending = x.s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
+    assert_eq!(pending["deferred"][0][0], x.id.0);
+    assert!(x.photo().preview_only_stale() && !dir.exists());
+    std::fs::rename(&disconnected, &dir).unwrap();
+    x.s.smart_previews_dir = None;
+    assert!(x.status());
+
     let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
     assert!(recheck(x).contains("sensor read interrupted"));
     x.s.media.file_loader = loader;
