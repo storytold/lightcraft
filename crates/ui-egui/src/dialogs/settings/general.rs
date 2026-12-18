@@ -240,6 +240,15 @@ fn lens_profiles(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if check(ui, "settings.lensDatabaseOffer", &mut offer, "Offer the lens database download when LightCraft starts") {
         app.ui.settings.lens_database = if offer { Offer::Ask } else { Offer::Declined };
     }
+    row(ui, t, crate::i18n::tr("Lens list order"), |ui| {
+        use lightcraft_engine::lens_profiles::LensOrder;
+        let mut order = app.ui.settings.lens_order;
+        if choices(ui, "settingsLensOrder", &[(LensOrder::Name, "By name"), (LensOrder::MakerFocal, "By make and focal length")], &mut order)
+            && library_launch_input(ui)
+        {
+            app.ui.settings.lens_order = order;
+        }
+    });
     hint(
         ui,
         t,

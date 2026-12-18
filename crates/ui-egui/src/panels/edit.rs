@@ -618,17 +618,21 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
         return;
     }
     let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen).then(|| p.meta.lens.trim());
-    // the list changes with the photo, its camera and the lens database in use, and is asked for only then
+    // the list changes with the photo, its camera, the lens database in use and its order, and is asked for only then
+    let order = match app.ui.settings.lens_order {
+        lightcraft_engine::lens_profiles::LensOrder::Name => "name",
+        lightcraft_engine::lens_profiles::LensOrder::MakerFocal => "maker",
+    };
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
-        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation()).hash(&mut h);
+        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation(), order).hash(&mut h);
         h.finish()
     };
     let picked = ui
         .vertical(|ui| {
             lens_profile_picker::show(ui, key, chosen, || {
-                app.run("lens.profiles", json!({"id": id.0}))
+                app.run("lens.profiles", json!({"id": id.0, "order": order}))
                     .ok()
                     .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
                     .unwrap_or_default()
