@@ -9,6 +9,7 @@ mod actions_external155_tests;
 mod sdk_tests;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timeline;
 
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
@@ -28,10 +29,10 @@ use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
 /// Bar width (points) below which the controls take two rows.
-const WIDE: f32 = 1340.0;
+const WIDE: f32 = 1380.0;
 /// The width (points) below which the bar takes two rows while it shows film pickers: what its controls need without
 /// them, plus [`FILM_PICKER`] for each (the one-row bar is wider than [`WIDE`] says once the pickers are on it).
-const WIDE_FILM: f32 = 1580.0;
+const WIDE_FILM: f32 = 1620.0;
 /// What each film picker adds to the width the one-row bar needs.
 const FILM_PICKER: f32 = 120.0;
 
@@ -253,6 +254,24 @@ fn filter_action(ui: &mut egui::Ui, widget: &str, label: &str, enabled: bool) ->
     enabled && shown.clicked()
 }
 
+/// A button that picks one of several choices: the chosen one stays enabled and exposes its
+/// selected state, so it is not read as unavailable. True when another choice was activated.
+fn filter_choice(ui: &mut egui::Ui, widget: &str, label: &str, chosen: bool) -> bool {
+    let enabled = ui.is_enabled();
+    let shown = Button::new(crate::i18n::tr(label).to_owned())
+        .id(egui::Id::unique(widget))
+        .size(craft::theme::ControlSize::Sm)
+        .variant(craft::theme::Variant::GHOST)
+        .selected(chosen)
+        .enabled(enabled)
+        .show(ui);
+    if measuring(ui) {
+        return false;
+    }
+    crate::widgets::register_response(widget, shown.response.rect, &shown.response);
+    enabled && !chosen && shown.clicked()
+}
+
 /// What the filter presets menu asked for.
 enum PresetAction {
     Apply(String),
@@ -341,6 +360,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut row2 = row(ui, 1.0);
     let ui = &mut row1;
 
+    if toggle(
+        ui,
+        "timeline",
+        app.ui.timeline.is_some(),
+        "Capture Date Timeline",
+        FilterGlyph::Icon { icon: Icon::Calendar, tint: Color32::TRANSPARENT },
+    ) {
+        let _ = app.run("view.timeline", json!({}));
+    }
     // rating: operator + stars
     caption(ui, "Rating");
     let op_label = match f.rating_op {

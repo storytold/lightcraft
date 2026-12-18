@@ -1451,6 +1451,33 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
             json!({"soloSections": app.ui.single_panel})
         }),
+        "view.timeline" => {
+            use lightcraft_catalog::GroupBy;
+            let by = match p.get("by") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_str().and_then(GroupBy::parse) {
+                    Some(by @ (GroupBy::Year | GroupBy::Month | GroupBy::Day | GroupBy::Auto)) => Some(by),
+                    _ => return Some(Err("view.timeline: by must be auto, year, month or day".into())),
+                },
+            };
+            bool_param(id, p, "on").map(|on| {
+                let open = on.unwrap_or(by.is_some() || !app.ui.filter_bar || app.ui.timeline.is_none());
+                if open {
+                    if app.ui.fullscreen {
+                        crate::panels::slideshow::end(app);
+                    }
+                    app.ui.filter_bar = true;
+                    app.ui.timeline = Some(by.or(app.ui.timeline).unwrap_or(GroupBy::Auto));
+                    if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
+                        app.ui.view = ViewMode::PhotoGrid;
+                    }
+                } else {
+                    app.ui.timeline = None;
+                    app.caches.timeline = None;
+                }
+                json!({"on":open,"by":app.ui.timeline})
+            })
+        }
         "view.syncMode" => crate::sync::set_mode(app, p),
         "view.filterBar" => {
             app.ui.filter_bar = !app.ui.filter_bar;
