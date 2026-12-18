@@ -87,6 +87,8 @@ full-screen preview (which covers the grid), while a text field or a dialog has 
 when you gave the same key to a command in Help → Keyboard Shortcuts, where they are listed under
 Fixed keys.
 
+In the Library sidebar (**Folders**, **Local**, **Albums**, **Keywords**, and **By Date**), `⌘→` (`Ctrl+Right` on Windows and Linux) expands the focused branch and all of its nested subfolders (`folder.expandAll`), and `⌘←` (`Ctrl+Left` on Windows and Linux) collapses the focused branch and all of its nested subfolders (`folder.collapseAll`). Unmodified `→` and `←` continue to expand or collapse one level at a time. Both commands are listed and rebindable in **Help → Keyboard Shortcuts** and yield to text fields, dialogs, popups, sliders, and full-screen mode.
+
 Grid actions apply to all selected photos and support Undo / Redo. In Compare and Survey, culling
 actions apply to the active photo. Auto Advance moves forward after an action; holding Shift with
 Auto Advance on still advances only once. The last photo stays selected. Text fields keep their
