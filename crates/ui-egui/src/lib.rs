@@ -715,7 +715,7 @@ pub struct Caches {
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
     /// The People view's cards, by library revision and what the view shows ([`Caches::people_scope`]).
-    people: Option<(u64, String, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
+    people: Option<(u64, String, state::PeopleSort, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
     /// Whether the People view's photos change with the clock, by library revision and scope ([`Caches::people_scope`]).
     people_clocked: Option<(u64, String, bool)>,
     suggestions: Option<(u64, std::sync::Arc<Vec<String>>)>,

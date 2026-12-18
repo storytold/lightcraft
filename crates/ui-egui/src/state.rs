@@ -183,6 +183,35 @@ impl Default for VectorscopeSettings {
     }
 }
 
+/// How the Named People cards are sorted (`people.sort`, the Sort menu in the People view's header).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PeopleSort {
+    /// The most photos first, then by name.
+    #[default]
+    Photos,
+    /// A to Z, ignoring capitals.
+    Name,
+}
+
+impl PeopleSort {
+    /// The `by` of `people.sort`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeopleSort::Photos => "photos",
+            PeopleSort::Name => "name",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "photos" => Some(PeopleSort::Photos),
+            "name" => Some(PeopleSort::Name),
+            _ => None,
+        }
+    }
+}
+
 /// Which values the waveform plots ([`WaveformSettings::channels`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -512,6 +541,8 @@ pub struct UiState {
     /// The last person page left: the People view offers a way back to it next to its title.
     #[serde(skip)]
     pub last_person: Option<String>,
+    /// How the Named People cards are sorted (`people.sort`). Saved.
+    pub people_sort: PeopleSort,
     /// Assisted Culling's burst settings last confirmed (gap in seconds, similarity), for this
     /// session; `None` until the dialog is first confirmed (then 10 s, 0.93).
     #[serde(skip)]
@@ -1011,6 +1042,7 @@ impl Default for UiState {
             person_page: None,
             person_from: None,
             last_person: None,
+            people_sort: PeopleSort::Photos,
             cull_burst: None,
             cull_stack: false,
             dismissed_faces: Default::default(),

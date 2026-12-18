@@ -109,6 +109,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.style5", "Map Style 5", None, ""),
     ("map.style6", "Map Style 6", None, ""),
     ("view.person", "Show Person", None, ""),
+    // the Sort menu in the People view's header
+    ("people.sort", "Sort People", None, ""),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Overlay"),
     ("view.focusPoint", "Focus Point", Some("Alt+F"), "View>Loupe Overlay"),
     ("view.zoomToFocus", "Zoom to Focus Point", None, "View>Loupe Overlay"),

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Sort people by name
+- The People view's header has a **Sort** menu: the Named People cards **Most photos first**, as before, or **By name**,
+  A to Z (#2496). The choice is kept. `people.sort` changes it through the control channel, and the new `faces.people` lists the cards in either order from the command line and MCP.
+
 ### Older Nikon raws open with their own white balance
 - A Nikon D70 raw could open nearly colourless with a green cast, because the white balance it records was not read
   (issue #6035). It is now read, so the photo opens close to the camera's JPEG; thumbnails and smart previews are

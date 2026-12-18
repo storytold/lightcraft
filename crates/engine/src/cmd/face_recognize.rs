@@ -254,6 +254,24 @@ fn rect_json(r: &lightcraft_geom::Rect) -> Value {
     json!({"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1})
 }
 
+/// `faces.people {sort?: "photos"}`: the Named People cards of the People view, as data: who is named in the photos the
+/// view shows, with how many of them each is in and their largest face there. `sort: "photos"` puts the most photos first,
+/// `sort: "name"` A to Z, ignoring capitals.
+fn people(s: &mut Session, p: &Value) -> Result<Value> {
+    let by_name = match p.get("sort") {
+        None | Some(Value::Null) => false,
+        Some(v) if v == "photos" => false,
+        Some(v) if v == "name" => true,
+        Some(v) => return Err(bad("faces.people", format!("`sort` must be \"photos\" or \"name\", not {v}"))),
+    };
+    let people: Vec<Value> = s
+        .people_in_view_sorted(by_name)
+        .iter()
+        .map(|c| json!({"name": c.name, "photos": c.count, "photo": c.photo.0, "face": rect_json(&c.face)}))
+        .collect();
+    Ok(json!({"people": people}))
+}
+
 /// Most confirmed faces `faces.person` lists.
 const MAX_CONFIRMED: usize = 5000;
 
@@ -1284,6 +1302,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{faces: [{photo, index}], name} → {named, photos} — name (or, with a null or empty name, clear) many face regions as one undoable step; the sidecar is not touched",
             super::always,
             name_faces
+        ),
+        cmd!(
+            query "faces.people",
+            "Named People",
+            [],
+            None,
+            "{sort?: \"photos\" | \"name\"} → {people: [{name, photos, photo, face: {x0, y0, x1, y1}}]} — the Named People cards of the People view: everyone named in the photos the view shows (its source and filter bar, the person filter aside; under All Photos, Missing Photos and Recently Deleted the library, by the filter bar), `photos` how many of them they are in, `photo` and `face` their largest face there. The most photos first, then by name; `sort: \"name\"`: A to Z, ignoring capitals",
+            super::always,
+            people
         ),
         cmd!(
             query "faces.person",

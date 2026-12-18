@@ -235,15 +235,16 @@ impl Caches {
         format!("{base}|{}", now.get(..16).unwrap_or(&now))
     }
     /// The people named on faces among the photos the view shows (its source and filter bar, the
-    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with photo counts.
-    pub fn people(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
+    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with photo counts, in the order `sort`
+    /// asks for.
+    pub fn people(&mut self, s: &lightcraft_engine::Session, sort: crate::state::PeopleSort) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
         let key = self.people_scope(s);
         match &self.people {
-            Some((r, k, t)) if *r == s.catalog.revision && *k == key => t.clone(),
+            Some((r, k, o, t)) if *r == s.catalog.revision && *k == key && *o == sort => t.clone(),
             _ => {
                 // (asked only when something changed: Recently Added looks through the library for its start)
-                let t = std::sync::Arc::new(s.people_in_view());
-                self.people = Some((s.catalog.revision, key, t.clone()));
+                let t = std::sync::Arc::new(s.people_in_view_sorted(sort == crate::state::PeopleSort::Name));
+                self.people = Some((s.catalog.revision, key, sort, t.clone()));
                 t
             }
         }

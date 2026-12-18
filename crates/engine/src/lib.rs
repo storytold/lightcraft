@@ -2531,6 +2531,16 @@ impl Session {
         self.catalog.people_in(&self.people_filter())
     }
 
+    /// [`Session::people_in_view`] in the People view's order: the most photos first, or with `by_name` A to Z, ignoring
+    /// capitals (the order of the sidebar's People).
+    pub fn people_in_view_sorted(&self, by_name: bool) -> Vec<lightcraft_catalog::Person> {
+        let mut people = self.people_in_view();
+        if by_name {
+            people.sort_by_cached_key(|p| (p.name.to_lowercase(), p.name.clone()));
+        }
+        people
+    }
+
     /// Whether the People view lists only the people of the source shown (an album, a folder, Picks…). All Photos,
     /// Missing Photos (no filter of its own) and Recently Deleted (photos out of the library, while a person's faces
     /// are the library's) list everyone.

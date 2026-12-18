@@ -798,6 +798,23 @@ fn rename_person_rewrites_every_spelling_and_undoes() {
     assert_eq!(face_names(&s, b)[0], Some("ann".into()));
 }
 
+/// `faces.people` lists the People view's cards with the most photos first, or A to Z whatever the capitals.
+#[test]
+fn faces_people_lists_the_cards_by_photos_or_by_name() {
+    let mut s = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    // zoe is in both photos, so she leads by photos; her small z checks that capitals are ignored by name
+    set_regions(&mut s, a, vec![region(0.1, Some("zoe")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("zoe")), region(0.5, Some("Bob"))]);
+    let names = |r: &Value| r["people"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let by_photos = s.execute("faces.people", &json!({})).unwrap();
+    assert_eq!(names(&by_photos).first().map(String::as_str), Some("zoe"), "{by_photos}");
+    assert_eq!(by_photos["people"][0]["photos"], 2);
+    let by_name = s.execute("faces.people", &json!({"sort": "name"})).unwrap();
+    assert_eq!(names(&by_name), ["Ann", "Bob", "zoe"], "{by_name}");
+    assert!(s.execute("faces.people", &json!({"sort": "age"})).is_err(), "an unknown sort is refused, not ignored");
+}
+
 /// Renaming onto someone else is refused until merge is asked for; then one undo step restores both people.
 #[test]
 fn rename_person_refuses_a_merge_until_it_is_asked_for() {

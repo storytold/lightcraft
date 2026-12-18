@@ -110,6 +110,7 @@ mod panel_keys;
 mod panel_restore;
 pub(super) mod panels;
 mod people_scope;
+mod people_sort;
 mod point_pick_keys;
 mod ported_fills;
 mod preset_favorites;

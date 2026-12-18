@@ -58,6 +58,34 @@ pub(super) fn fit(painter: &egui::Painter, text: &str, font: egui::FontId, max_w
     (1..chars.len()).rev().map(|n| chars[..n].iter().collect::<String>() + "…").find(|s| width(s) <= max_w).unwrap_or_else(|| "…".to_string())
 }
 
+/// How wide the Sort menu in the header is.
+const SORT_W: f32 = 150.0;
+
+/// The Sort menu in the header, at `rect`, with its label "Sort" to its left: the Named People cards by the most photos or
+/// by name (`people.sort`). Where the label starts.
+fn sort_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
+    use crate::state::PeopleSort;
+    use craft::ui::contract::{Bind, Entry};
+    use craft::ui::pickers::Select;
+    let current = app.ui.people_sort;
+    let entries = [
+        Entry::new(PeopleSort::Photos, crate::i18n::tr("Most photos first").to_string()),
+        Entry::new(PeopleSort::Name, crate::i18n::tr("By name").to_string()),
+    ];
+    let t = Tokens::get(ui.ctx());
+    // (the menu's name is its visible label)
+    let label = crate::i18n::tr("Sort");
+    let painted = ui.painter().text(pos2(rect.left() - 8.0, rect.center().y), Align2::RIGHT_CENTER, label, t.font(13.0), t.text_dim);
+    let shown = Select::new(label, Bind::given(current), &entries).id_salt("people:sort").show_at(ui, rect);
+    if super::detail::host::live(ui) {
+        crate::widgets::register_response("people:sort", shown.response.rect, &shown.response);
+        if let Some(by) = shown.events.committed().filter(|by| **by != current) {
+            let _ = app.run("people.sort", json!({"by": by.as_str()}));
+        }
+    }
+    painted.left()
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(name) = app.ui.person_page.clone() {
         return super::person::show(app, ui, &name);
@@ -65,14 +93,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
     let thumb = app.ui.thumb_size;
-    let people = app.caches.people(&app.session);
+    let people = app.caches.people(&app.session, app.ui.people_sort);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let title =
         ui.painter().text(pos2(head.left() + PAD, head.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Named People"), t.semibold(15.0), t.text);
+    // the Sort menu, left of the count (`people.sort`): what is left of the header before it is the source's and the chip's
+    let count = people.len().to_string();
+    let count_w = ui.painter().layout_no_wrap(count.clone(), t.font(13.0), Color32::WHITE).size().x;
+    let sort_rect = Rect::from_min_size(pos2(head.right() - PAD - count_w - 12.0 - SORT_W, head.center().y - 12.0), vec2(SORT_W, 24.0));
+    let sort_left = sort_menu(app, ui, sort_rect);
+    let last = app.ui.last_person.clone().filter(|n| people.iter().any(|p| &p.name == n));
+    // (the back chip keeps room for its arrow at least)
+    let chip_room = if last.is_some() { 44.0 + 14.0 } else { 0.0 };
     // the source they come from, when the view shows a part of the library (an album, a folder, Picks…)
     let narrowed = app.session.people_follow_source();
     let title = if narrowed {
-        let source = fit(ui.painter(), &crate::i18n::source_title(&app.session), t.font(13.0), 260.0);
+        let source_max = (sort_left - 12.0 - (title.right() + 8.0) - chip_room).clamp(0.0, 260.0);
+        let source = fit(ui.painter(), &crate::i18n::source_title(&app.session), t.font(13.0), source_max);
         let r = ui.painter().text(pos2(title.right() + 8.0, head.center().y), Align2::LEFT_CENTER, format!("· {source}"), t.font(13.0), t.text_dim);
         crate::widgets::register(ui, "people:source", r);
         ui.interact(r, egui::Id::unique("people-source"), Sense::hover())
@@ -82,8 +119,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         title
     };
     // the person page last left (a face opened from it, or its back button): one click returns to it
-    if let Some(last) = app.ui.last_person.clone().filter(|n| people.iter().any(|p| &p.name == n)) {
-        let label = fit(ui.painter(), &last, t.font(13.0), 224.0);
+    if let Some(last) = last {
+        let label_room = (sort_left - 12.0 - (title.right() + 14.0) - 44.0).clamp(0.0, 224.0);
+        let label = if label_room < 24.0 { String::new() } else { fit(ui.painter(), &last, t.font(13.0), label_room) };
         let width = ui.painter().layout_no_wrap(label.clone(), t.font(13.0), Color32::WHITE).size().x + 44.0;
         let r = Rect::from_min_size(pos2(title.right() + 14.0, head.center().y - 12.0), vec2(width, 24.0));
         let back = Button::new(label)
@@ -99,7 +137,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         }
     }
-    ui.painter().text(pos2(head.right() - PAD, head.center().y), Align2::RIGHT_CENTER, people.len().to_string(), t.font(13.0), t.text_dim);
+    ui.painter().text(pos2(head.right() - PAD, head.center().y), Align2::RIGHT_CENTER, count, t.font(13.0), t.text_dim);
     // until face recognition is set up: what it takes, and a button that does the next step
     super::faces::setup_banner(app, ui);
     // the filters narrowing the list (a date, a keyword…), removable here
