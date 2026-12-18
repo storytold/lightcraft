@@ -25,8 +25,9 @@ pub struct Pending {
 }
 
 /// Frames the message is drawn before the library opens: the frame of the click still draws the
-/// menu that was clicked, the next one only the message.
-const FRAMES_SHOWN: u8 = 2;
+/// menu that was clicked, which the menu framework closes over the next pass; the library opens
+/// once a frame has drawn only the message.
+const FRAMES_SHOWN: u8 = 3;
 
 /// `app.openLibrary {path}` from a menu item or a folder dialog's answer: wait to open it until the
 /// window says so → `Some(Ok(null))`. `None` for any other command (run it as usual).

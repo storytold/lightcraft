@@ -317,7 +317,9 @@ fn open_recent_library_says_it_is_opening_before_it_opens() {
         h.events.push(event);
         h.step();
     }
-    // the frame after the click: the menu is closed, the message is up, the library not opened yet
+    // the frames after the click: the menu closes (the framework's menu takes a pass to let go of
+    // its focus), the message is up, the library not opened yet
+    h.step();
     h.step();
     let open = |h: &crate::headless::Headless| h.app.session.library.as_ref().map(|l| l.dir.clone());
     assert_eq!(open(&h), Some(dir.join("first")), "the old library is still open");
@@ -434,6 +436,8 @@ fn shortcuts_wait_while_a_library_is_opening() {
     let second_photo = seed.visible_cloned()[0];
     let second_rating = seed.catalog.photo(second_photo).expect("the destination's photo").rating;
     seed.close_library().unwrap();
+    // (dropped: closing leaves its lock on the library until it goes, and the app must be able to open it)
+    drop(seed);
     let mut session = lightcraft_engine::Session::new().with_fs();
     // a library with photos to rate (as in the first test: created with them, reopened from disk)
     session.open_library(dir.join("first"), true).unwrap();
