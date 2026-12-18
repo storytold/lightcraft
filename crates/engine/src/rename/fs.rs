@@ -1,5 +1,6 @@
 use super::sidecar::PacketVersion;
 use super::{HashMap, HashSet, Path, PathBuf, SidecarNaming};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Every sidecar that may belong to `path` (both naming conventions, `.xmp` and `.XMP`).
 pub(super) fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, bool)> {
@@ -515,14 +516,26 @@ fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
 
 /// Changes `a` to `b` (one entry under two spellings) by way of a free temporary name beside it,
 /// so each step is a real rename. When the second step fails, the file is put back under `a`; if
-/// that fails too, the error names where the file is.
+/// that fails too, the error names where the file is. The temporary name is short and doesn't
+/// include `a`'s, so a name near the length limit still has room for the hop (#5847). Each name is numbered from
+/// one counter for the process, so two hops at once in this process never try the same one (a volume without an exclusive rename
+/// would let the second replace the first); a name something else takes between the look and the rename is passed
+/// over for the next one only where the no-replace rename reports the collision (`AlreadyExists`). On a volume
+/// whose no-replace rename falls back to a plain rename, a file created after the look can still be replaced.
 fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
-    let name = a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let temp = (0..1000u32)
-        .map(|k| a.with_file_name(format!(".{name}.lc-respell-{}-{k}", std::process::id())))
-        .find(|p| !fs.exists(p))
-        .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", a.display())))?;
-    fs.rename_no_replace(a, &temp)?;
+    static TEMP_NAMES: AtomicU64 = AtomicU64::new(0);
+    let numbered = |_| a.with_file_name(format!(".lc-respell-{}-{}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
+    let mut free = (0..1000u32).map(numbered).filter(|p| !fs.exists(p));
+    let temp = loop {
+        let Some(temp) = free.next() else {
+            return Err(std::io::Error::other(format!("no free temporary name beside {}", a.display())));
+        };
+        match fs.rename_no_replace(a, &temp) {
+            Ok(()) => break temp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
     match fs.rename_no_replace(&temp, b) {
         Ok(()) => Ok(()),
         Err(e) => match fs.rename_no_replace(&temp, a) {
@@ -546,6 +559,7 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 #[cfg(all(test, unix))]
 mod open_regular_tests {
     use super::{MoveFs, RealFs, open_regular, respell_through_temp, same_contents};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn packet_refuses_fifo_without_a_writer() -> std::io::Result<()> {
@@ -648,6 +662,85 @@ mod open_regular_tests {
         done?;
         assert_eq!(names, ["img_1.jpg"]);
         assert_eq!(kept?, b"photo");
+        Ok(())
+    }
+
+    /// A name of 240 characters, well inside the 255-byte limit, still changes case through the temporary name:
+    /// the hop's name no longer adds the source name's length (#5847).
+    #[test]
+    fn a_long_name_changes_case_through_the_temporary_name() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-long-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let stem = "a".repeat(236);
+        let (a, b) = (dir.join(format!("{stem}.JPG")), dir.join(format!("{stem}.jpg")));
+        std::fs::write(&a, b"photo")?;
+        let done = respell_through_temp(&RealFs, &a, &b);
+        let names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let kept = std::fs::read(&b);
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        assert_eq!(names, [format!("{stem}.jpg")]);
+        assert_eq!(kept?, b"photo");
+        Ok(())
+    }
+
+    /// [`RealFs`], except that the first temporary name asked about is taken by another file just after the look.
+    #[derive(Default)]
+    struct TakenAfterTheLook(std::cell::RefCell<Option<PathBuf>>);
+
+    impl MoveFs for TakenAfterTheLook {
+        fn exists(&self, p: &Path) -> bool {
+            let mut taken = self.0.borrow_mut();
+            if taken.is_none() && p.to_string_lossy().contains(".lc-respell-") && !RealFs.exists(p) {
+                let _ = std::fs::write(p, b"other");
+                *taken = Some(p.to_path_buf());
+                return false;
+            }
+            RealFs.exists(p)
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            RealFs.is_file(p)
+        }
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            RealFs.same_file(a, b)
+        }
+        fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.rename_no_replace(a, b)
+        }
+        fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.respell(a, b)
+        }
+        fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.copy_no_replace(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(p)
+        }
+        fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+            RealFs.stem_sibling(sidecar)
+        }
+    }
+
+    /// Given the first temporary name taken by another move between the look and the rename, when a name changes
+    /// case through a temporary one, then the next name is used: the change is made and the other file is untouched.
+    #[test]
+    fn a_temporary_name_taken_after_the_look_is_passed_over() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-taken-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("IMG_1.JPG"), dir.join("img_1.jpg"));
+        std::fs::write(&a, b"photo")?;
+        let fs = TakenAfterTheLook::default();
+        let done = respell_through_temp(&fs, &a, &b);
+        let mut names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        let taken = fs.0.borrow().clone();
+        let (kept, other) = (std::fs::read(&b), taken.as_ref().map(std::fs::read));
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        let taken_name = taken.as_ref().and_then(|t| t.file_name()).map(|n| n.to_string_lossy().to_string());
+        assert_eq!(names, [taken_name.unwrap_or_default(), "img_1.jpg".to_string()]);
+        assert_eq!(kept?, b"photo");
+        assert_eq!(other.transpose()?, Some(b"other".to_vec()));
         Ok(())
     }
 
