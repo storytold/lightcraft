@@ -290,7 +290,7 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Meta) {
         move_folder_item(app, ui, path);
     }
     reveal_item(app, ui, path);
-    find_missing_here_item(app, ui, path);
+    find_missing_here_item(app, ui, path, false);
     if let Some(held) = &held {
         synchronize_item(app, ui, &held.0, &held.1);
     }
