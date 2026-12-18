@@ -532,6 +532,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                                 | crate::state::Dialog::SaveEffect { .. }
                                 | crate::state::Dialog::CaptureTime { .. }
                                 | crate::state::Dialog::LensDatabase { .. }
+                                // a report that can't be written or opened keeps what was typed (#1128 review)
+                                | crate::state::Dialog::ReportBug { .. }
                                 | crate::state::Dialog::TextPrompt { .. }
                         )))
                     || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))

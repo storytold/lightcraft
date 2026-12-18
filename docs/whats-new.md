@@ -731,6 +731,14 @@
   grid's Photo Below and Photo Above, which selected a single photo, so the survey shrank to that one photo
   (issue #3640).
 
+### Report a Bug
+- Help ▸ Report a Bug… (issue #1015), next to Send Feedback…: describe what happened and LightCraft saves a report
+  file with the system info and the logs (up to the last 4 MB of each), shows it in Finder or Explorer, and opens a
+  new GitHub issue in your browser filled in with what happened, the system info and the end of this run's log, for
+  you to check, attach the file to and submit. Your home folder and photo file names are hidden unless you untick the
+  box, and the dialog previews the issue and lists the logs the file takes. LightCraft uploads nothing itself; the
+  issue's text reaches GitHub when its page opens.
+
 ### The web version no longer offers a Lightroom catalog import it can't do
 - In LightCraft in the browser, File ▸ Import Lightroom Catalog… did nothing when chosen: the browser build can't read a
   Lightroom catalog and has no dialog to pick one. The item is now greyed out there, as Import from Folder… already
