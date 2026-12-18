@@ -421,8 +421,6 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
 /// removed.
 pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<File> {
     let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(dst)?;
-    #[cfg(windows)]
-    lightcraft_catalog::safe_file::require_new_output_id(dst, &out)?;
     let r = (|| {
         let (mut inp, _) = open_input(src)?;
         if injected(Fault::FailWrite) {
@@ -452,6 +450,10 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
             None => Ok(()),
         }
     })();
+    #[cfg(windows)]
+    if lightcraft_catalog::safe_file::open_file_id(&out).is_none() {
+        return finish_unidentified_copy(dst, out, r);
+    }
     if !lightcraft_catalog::safe_file::names_handle(dst, &out) {
         return Err(io::Error::other("the destination changed during copy verification"));
     }
@@ -463,6 +465,28 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
             Err(e)
         }
     }
+}
+
+/// Some Windows shares return neither file ID. Check the bytes at the actual
+/// destination against the verified writer. This grants no right to delete by
+/// name: on failure discard only the writer, even if its name was reused.
+#[cfg(windows)]
+pub(crate) fn finish_unidentified_copy(dst: &Path, mut out: File, verified: io::Result<()>) -> io::Result<File> {
+    use lightcraft_catalog::safe_file::{discard_open_output, open_regular};
+    let checked = verified.and_then(|()| {
+        let mut current = open_regular(dst, OpenOptions::new().read(true))?
+            .ok_or_else(|| io::Error::other("the destination disappeared during copy verification"))?;
+        out.rewind()?;
+        if out.metadata()?.len() != current.metadata()?.len() || !same_open_bytes(&mut out, &mut current)? {
+            return Err(io::Error::other("the destination changed during copy verification"));
+        }
+        Ok(())
+    });
+    if let Err(e) = checked {
+        discard_open_output(&out).map_err(|cleanup| io::Error::other(format!("{e}; could not remove the failed copy ({cleanup})")))?;
+        return Err(e);
+    }
+    Ok(out)
 }
 
 /// Largest write of [`copy_in_chunks`] (a file's last write is what is left). `io::copy` from one
@@ -516,9 +540,13 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     if len_a != len_b {
         return Ok(false);
     }
+    same_open_bytes(&mut fa, &mut fb)
+}
+
+fn same_open_bytes(fa: &mut File, fb: &mut File) -> io::Result<bool> {
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
-        let (na, nb) = (fill(&mut fa, &mut ba)?, fill(&mut fb, &mut bb)?);
+        let (na, nb) = (fill(fa, &mut ba)?, fill(fb, &mut bb)?);
         if na != nb || ba.get(..na) != bb.get(..nb) {
             return Ok(false);
         }

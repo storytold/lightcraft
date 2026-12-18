@@ -159,6 +159,12 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         },
         How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
             Ok((p, file)) => {
+                // Copy as DNG may remove this raw after conversion. Ordinary transfers
+                // only need to establish that the copy holds the source bytes.
+                #[cfg(windows)]
+                if dng && let Err(e) = lightcraft_catalog::safe_file::require_new_output_id(Path::new(&p), &file) {
+                    return PreparedItem::Failed(path, e.to_string());
+                }
                 copy = Some(CopyOutput::new(file, info.content_hash.as_deref(), &p));
                 p
             }
