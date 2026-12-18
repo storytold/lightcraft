@@ -1515,6 +1515,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+    // Files more than one row names: only those rows can resolve to the same library photo (a library photo is found
+    // by its file's path, see `existing_id`), so only their photos are kept staged in `planned` for the next row.
+    let repeated_paths: HashSet<_> = {
+        let mut seen = HashSet::new();
+        data.photos.iter().map(|p| key(&p.path)).filter(|k| !seen.insert(k.clone())).collect()
+    };
     let mut default_denoiser = None;
     for src in photos {
         let master = number(&src.image, "masterImage");
@@ -1543,11 +1549,18 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // stays kept unless this row changes the profile)
         let from_file_step = kept_before_row(existing_id, &kept_own_profile, &files);
         let mut kept = from_file_step;
+        // (whether the library's record had edits before this import: an earlier row of it that edited the photo
+        // doesn't make this row keep that row's settings as the photo's own)
+        let mut stored_edited = false;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
                 in_trash.insert(id.id);
             }
-            (**id).clone()
+            stored_edited = id.edited.is_some();
+            // an earlier row of this import that resolved to the same photo staged it: this row starts from what that
+            // row gave it (profile, settings, metadata, keywords…), so the rows compose in order instead of this one
+            // putting the stored photo back over the earlier row's ops
+            planned.get(&id.id).cloned().unwrap_or_else(|| (**id).clone())
         } else if master != 0 {
             let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
             let mut p = planned
@@ -1644,7 +1657,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
-        let keep_develop = existing_id.is_some() && p.edited.is_some() && !update_existing;
+        let keep_develop = existing_id.is_some() && stored_edited && !update_existing;
         let previous_develop = (p.develop.clone(), p.edited.clone());
         if keep_develop {
             preserved += 1;
@@ -1737,16 +1750,21 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
             p.captured = None;
         }
-        // Only virtual-copy masters need a second owned photo while operations are staged.
-        // Keeping every photo here doubled the new-record working set on large catalogs.
-        if copy_masters.contains(&src.source_id) {
-            planned.insert(photo_id, p.clone());
-        }
+        // Only virtual-copy masters, and library photos more than one row resolves to, need a second owned photo while
+        // operations are staged. Keeping every photo here doubled the new-record working set on large catalogs.
+        // (an earlier row's staging of the photo, which this row started from: the batch holds it once this row's ops
+        // follow its)
+        let earlier = if copy_masters.contains(&src.source_id) || (existing_id.is_some() && repeated_paths.contains(&key(&src.path))) {
+            planned.insert(photo_id, p.clone())
+        } else {
+            None
+        };
         if let Some(old) = s.catalog.photo(p.id) {
-            if old.kind != p.kind {
+            // (the kind the batch gives the record before this row's ops: an earlier row's repair already did)
+            if earlier.as_ref().map_or(old.kind, |e| e.kind) != p.kind {
                 // Repair older imports with existing reversible operations. Removing just the
                 // record leaves album/stack membership intact; the enclosing batch is atomic.
-                let mut repaired = (**old).clone();
+                let mut repaired = earlier.unwrap_or_else(|| (**old).clone());
                 repaired.kind = p.kind;
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
             }

@@ -3350,6 +3350,43 @@ fn a_catalog_photo_keeping_its_own_profile_is_reported() {
     assert!(r.get("keptOwnProfile").is_none(), "another profile that fits: {r}");
 }
 
+/// Two catalogue rows that resolve to one library photo compose in order: the second row starts from what the first
+/// staged, not from the stored photo. Before, a second row naming no profile (and no keywords) started over from the
+/// library's record and its ops put back the stored profile and keywords over the first row's.
+#[test]
+fn a_repeated_catalog_row_starts_from_what_the_earlier_row_staged() {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.meta.camera = "Testmaker Synthetic X2".into();
+    });
+    let stored_profile = s.catalog.photo(id).unwrap().develop.profile.id.clone();
+    assert_ne!(stored_profile, "lc.vivid");
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    // the first row gives the photo a profile that fits it, and keywords
+    let mut vivid = Photo::new(PhotoId(0), Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lc.vivid".into();
+    vivid.develop = Arc::new(d);
+    data.photos[0].settings = String::new();
+    data.photos[0].xmp = crate::sidecar::sidecar_packet(&vivid, &s.catalog);
+    data.photos[0].keywords = vec!["first-row-keyword".into()];
+    // the second row of the same file names no profile, no settings and no keywords
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid, twin.xmp, twin.settings, twin.keywords) =
+        (9004, "a-twin-naming-nothing".into(), String::new(), String::new(), Vec::new());
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!((r["mapping"]["1"].as_u64(), r["mapping"]["9004"].as_u64()), (Some(id.0), Some(id.0)), "{r}");
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!(photo.develop.profile.id, "lc.vivid", "the first row's profile stays: {r}");
+    assert_eq!(photo.meta.keywords, vec!["first-row-keyword".to_string()], "the first row's keywords stay: {r}");
+    assert!(r.get("keptOwnProfile").is_none(), "{r}");
+}
+
 /// A catalogue photo the other app marks untouched keeps a file import's settings, and that meets the profile a photo
 /// keeps over one made for another camera: the untouched row's own profile is no edit and isn't carried, so it isn't
 /// counted as kept; a photo this import's file step made, which kept its own profile over its default preset's, is
