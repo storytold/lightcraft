@@ -660,7 +660,11 @@ pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Cont
         if let Some(sc) = shortcut_of(&app.ui.settings.keymap, id)
             && !app.native_shortcuts.contains(sc)
             && let Some((m, k)) = parse(sc)
-            && (m.command || m.mac_cmd || m.ctrl || m.alt)
+            && (m.command
+                || m.mac_cmd
+                || m.ctrl
+                || m.alt
+                || (m.shift && matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown)))
             && let Some(chord) = to_craft_chord(ctx, m, k)
         {
             craft::ui::runtime::keys::capture(ctx, folder_branch_owner(), chord);

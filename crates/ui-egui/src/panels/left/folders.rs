@@ -1,12 +1,20 @@
 use std::collections::HashMap;
 
+use super::FocusedFolder;
 use super::albums::pointer_over_row;
-use super::local::same_folder;
 use super::rows::{
     LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list,
     submenu, tree_inside, tree_open,
 };
 use super::{FolderNode, LibrarySource, LightcraftApp, Rect, Tokens, json, vec2};
+
+fn same_folder(a: &str, b: &str) -> bool {
+    a == b || lightcraft_catalog::query::folder_key(a) == lightcraft_catalog::query::folder_key(b)
+}
+
+pub(super) fn focused_target(node: &FolderNode) -> FocusedFolder {
+    if node.children.is_empty() { FocusedFolder::Leaf } else { FocusedFolder::Library(node.path.clone()) }
+}
 
 /// What a Folders row stands for, by the row's key.
 struct Meta<'a> {
@@ -80,7 +88,7 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
     if let Some(key) = out.focused_key.as_deref()
         && let Some(m) = meta.get(key)
     {
-        super::set_focused_folder(ui.ctx(), super::FocusedFolder::Library(m.node.path.clone()));
+        super::set_focused_folder(ui.ctx(), focused_target(m.node));
     }
     let mut request = None;
     for event in &out.events {

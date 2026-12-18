@@ -275,7 +275,13 @@ fn find_keyword<'a>(nodes: &'a [KeywordNode], key: &str) -> Option<&'a KeywordNo
 
 fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: FocusedFolder) -> Option<FocusedFolder> {
     let valid = match focused {
-        FocusedFolder::Library(ref path) => section_open(app, SidebarSection::Folders) && library_target(app, path).is_some(),
+        FocusedFolder::Library(ref path) => {
+            if !section_open(app, SidebarSection::Folders) {
+                return None;
+            }
+            let tree = app.caches.folder_tree(&app.session.catalog);
+            return folder_row_of(&tree, path).map(folders::focused_target);
+        }
         FocusedFolder::Local { ref place, ref path } => {
             if !section_open(app, SidebarSection::Local) {
                 return None;
@@ -383,9 +389,13 @@ pub(crate) fn folder_branch_command(
             Ok(json!({"kind": "libraryFolder", "path": path, "open": open}))
         }
         FocusedFolder::Local { place, path } => {
-            rows::set_tree_open_at(ctx, local::open_key(&place, &path), open, true);
+            local::set_branch_open(app, ctx, &place, &path, open);
             ctx.request_repaint();
-            Ok(json!({"kind": "local", "place": place, "path": path, "open": open}))
+            let mut result = json!({"kind": "local", "place": place, "path": path, "open": open});
+            if open {
+                result["descendantLimit"] = json!(local::MAX_LOCAL_EXPAND_DIRS);
+            }
+            Ok(result)
         }
         FocusedFolder::Branch { kind, key, open_id } => {
             rows::set_tree_open_at(ctx, open_id, open, true);

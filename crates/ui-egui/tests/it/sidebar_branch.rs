@@ -298,11 +298,11 @@ fn folder_branch_hotkeys_appear_in_keyboard_shortcuts_and_rebind() {
 
     // Rebinding works by recording a modified arrow key directly in the dialog.
     click(&mut h, "button:shortcut-folder.expandAll", false);
-    press_key(&mut h, "Right", &["alt"]);
+    press_key(&mut h, "Right", &["shift"]);
     assert_eq!(
         lightcraft_ui_egui::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "folder.expandAll"),
-        Some("Alt+Right"),
-        "recording Alt+Right updates folder.expandAll"
+        Some("Shift+Right"),
+        "recording Shift+Right updates folder.expandAll"
     );
 
     // Close the shortcuts dialog and verify the rebound shortcut expands all subfolders while the old one does not.
@@ -314,8 +314,14 @@ fn folder_branch_hotkeys_appear_in_keyboard_shortcuts_and_rebind() {
     assert!(!has(&h, deepest), "deepest subfolder starts collapsed");
     press_key(&mut h, "Right", &["cmd"]);
     assert!(!has(&h, deepest), "old default shortcut no longer fires after rebinding");
-    press_key(&mut h, "Right", &["alt"]);
-    assert!(has(&h, deepest), "rebound Alt+Right expands all subfolders");
+    press_key(&mut h, "Right", &["shift"]);
+    assert!(has(&h, deepest), "rebound Shift+Right expands all subfolders");
+    let r = h.request("engine.execute", json!({"command": "app.setShortcut", "params": {"id": "folder.collapseAll", "shortcut": "Shift+Left"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    press_key(&mut h, "Left", &["shift"]);
+    press_key(&mut h, "Right", &[]);
+    assert!(has(&h, "source:libfolder:/lc-keymap/a"), "plain Right still expands one level");
+    assert!(!has(&h, deepest), "rebound Shift+Left collapsed the descendants too");
 }
 
 /// When keyboard focus moves in the Library sidebar without changing the selected folder,
@@ -716,21 +722,84 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
     assert_eq!(r["ok"], true, "{r}");
     frames(&mut h);
 
-    let (mut refused, mut acted) = (0, 0);
-    for _ in 0..12 {
+    let stops = ["sidebarSection:byDate", "source:date:2025", "sidebarSection:keywords", "source:keyword:Alpha"];
+    let mut checked = std::collections::HashSet::new();
+    for _ in 0..20 {
         press_key(&mut h, "Tab", &[]);
-        let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
-        if r["ok"] == true {
-            acted += 1;
-            let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
-            assert_eq!(r["ok"], true, "{r}");
-            frames(&mut h);
-        } else {
-            refused += 1;
+        let Some(focus) = h.view.ctx.memory(|m| m.focused()).and_then(|id| h.view.ctx.read_response(id)) else { continue };
+        for stop in stops {
+            // Section headers and lists each own one focusable collection. Match its actual
+            // rectangle to the registered header or a row inside that collection.
+            if !h.app.widgets.iter().any(|(id, rect)| id == stop && focus.rect.contains(rect.center())) || !checked.insert(stop) {
+                continue;
+            }
+            let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
+            assert_eq!(r["ok"], false, "{stop} must refuse instead of using the selected folder: {r}");
+            assert!(has(&h, "source:libfolder:/2025/01/RAW"), "{stop} must leave /2025 expanded");
+        }
+        if checked.len() == stops.len() {
+            break;
         }
     }
-    // The By Date and Keywords headers, the By Date list (no date picked) and the Keywords list
-    // (entered on no row yet) are four stops of the cycle: each must refuse, where a fallback to the
-    // selected folder would have acted.
-    assert!(refused >= 4, "refused {refused}, acted {acted}");
+    assert_eq!(checked, stops.into_iter().collect(), "Tab should reach every named stop");
+}
+
+#[test]
+fn focused_folders_leaf_does_not_fall_back_to_selected_branch() {
+    let mut h = start(library(&[("/2025/01/one.jpg", &[], "2025-01-05T10:00:00")]));
+    click(&mut h, "source:libfolder:/2025", false);
+    press_key(&mut h, "Right", &["cmd"]);
+    press_key(&mut h, "Down", &[]);
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/2025"), "Down moves focus only");
+    let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
+    assert_eq!(r["ok"], false, "the focused childless /2025/01 must refuse: {r}");
+    assert!(has(&h, "source:libfolder:/2025/01"), "the selected parent stays expanded");
+}
+
+#[test]
+fn local_collapse_before_first_draw_is_not_undone_by_browse_reveal() {
+    let root = std::env::temp_dir().join(format!("lc-local-reveal-{}", std::process::id()));
+    let browsed = root.join("child").join("browsed");
+    std::fs::create_dir_all(&browsed).unwrap();
+
+    let mut h = start(Session::new());
+    h.app.run("local.addRoot", json!({"path": root})).unwrap();
+    click(&mut h, "sidebarSectionChevron:local", false);
+    let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": browsed}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = execute(&mut h, "folder.collapseAll", json!({"kind": "local", "path": root}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    click(&mut h, "sidebarSectionChevron:local", false);
+    assert!(h.settle(T));
+    let child = format!("source:local:{}", root.join("child").display());
+    assert!(!has(&h, &child), "the pending browse reveal must not reopen the collapsed place");
+    click(&mut h, &toggle("folder", root.display()), false);
+    assert!(h.step_until(T, |h| has(h, &child)), "the place opens one level");
+    assert!(h.settle(T));
+    assert!(!has(&h, &format!("source:local:{}", browsed.display())), "recursive collapse also leaves the child closed");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_branch_command_keeps_literal_backslashes_distinct_from_nested_folders() {
+    let root = std::env::temp_dir().join(format!("lc-local-backslash-{}", std::process::id()));
+    let literal = root.join(r"a");
+    let nested = root.join("a").join("b");
+    std::fs::create_dir_all(literal.join("literal-child")).unwrap();
+    std::fs::create_dir_all(nested.join("nested-child")).unwrap();
+
+    let mut h = start(Session::new());
+    h.app.run("local.addRoot", json!({"path": root})).unwrap();
+    let r = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": format!("{}/", literal.display())}));
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, &toggle("folder", root.display()), false);
+    let literal_child = format!("source:local:{}", literal.join("literal-child").display());
+    assert!(h.step_until(T, |h| has(h, &literal_child)), "the literal row was expanded");
+    click(&mut h, &toggle("folder", root.join("a").display()), false);
+    h.settle(T);
+    assert!(has(&h, &format!("source:local:{}", nested.display())), "the distinct nested row is visible");
+    assert!(!has(&h, &format!("source:local:{}", nested.join("nested-child").display())), "the nested row stayed closed");
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -53,6 +53,7 @@ pub(crate) fn disclosure_name(open: bool, name: &str) -> String {
 pub(crate) struct Said {
     open: bool,
     at: u64,
+    origin: egui::Id,
 }
 
 impl Said {
@@ -62,6 +63,10 @@ impl Said {
 
     pub(super) fn at(self) -> u64 {
         self.at
+    }
+
+    pub(super) fn origin(self) -> egui::Id {
+        self.origin
     }
 }
 
@@ -83,7 +88,7 @@ fn say_at(ctx: &egui::Context, key: egui::Id, open: bool, with_inside: bool) {
     ctx.data_mut(|d| {
         let now = d.get_temp_mut_or_default::<u64>(egui::Id::unique("tree-said"));
         *now += 1;
-        let said = Said { open, at: *now };
+        let said = Said { open, at: *now, origin: key };
         d.insert_temp(key, said);
         if with_inside {
             d.insert_temp(inside_key(key), said);
