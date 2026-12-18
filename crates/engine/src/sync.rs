@@ -116,6 +116,9 @@ pub struct SyncInput {
 /// What changed in a folder since it came into the library.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct FolderChanges {
+    /// Session-local identifier of this preview. A replacement scan needs its own confirmation.
+    #[serde(rename = "scanId")]
+    pub scan_id: u64,
     /// The folder, as asked for.
     pub path: String,
     pub mode: SyncMode,
@@ -242,19 +245,26 @@ pub fn scan_with(input: SyncInput, progress: &SyncProgress) -> FolderChanges {
     scan_with_mode(input, progress, SyncMode::Full)
 }
 
+/// A single name has no drive prefix. In particular, A: and a: are distinct on Unix.
+pub(crate) fn exclusion_key(name: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) { name.to_lowercase().into() } else { name.into() }
+}
+
 /// Like [`scan_with`], with an explicit choice of checks for known photos.
 pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode) -> FolderChanges {
+    static NEXT_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let scan_id = NEXT_SCAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let SyncInput { folder, scan, mut ids, naming, region_frame, labels, detector_edits } = input;
     let excluded_subfolders = labels.sync_exclusions(&folder).to_vec();
     let seen: Vec<Arc<Photo>> = ids.iter().filter_map(|id| labels.photo(*id)).map(Arc::clone).collect();
     if !cfg!(target_arch = "wasm32") && !Path::new(&folder).is_dir() {
         progress.listed.store(true, std::sync::atomic::Ordering::Release);
-        return FolderChanges { path: folder, mode, excluded_subfolders, seen, detector_edits, offline: true, ..Default::default() };
+        return FolderChanges { scan_id, path: folder, mode, excluded_subfolders, seen, detector_edits, offline: true, ..Default::default() };
     }
     // Exclusions apply to both sides of the comparison. Never stat, relink or mark missing an
     // original under a skipped directory. Keep the unfiltered snapshot for the stale-scan check.
-    let skipped: std::collections::HashSet<_> = excluded_subfolders.iter().map(|name| lightcraft_catalog::query::folder_key(name)).collect();
-    let skip = |name: &str| !skipped.is_empty() && skipped.contains(&lightcraft_catalog::query::folder_key(name));
+    let skipped: std::collections::HashSet<_> = excluded_subfolders.iter().map(|name| exclusion_key(name)).collect();
+    let skip = |name: &str| !skipped.is_empty() && skipped.contains(exclusion_key(name).as_ref());
     if !skipped.is_empty() {
         ids.retain(|id| {
             let Some(file) = labels.photo(*id).and_then(|p| p.library_file()) else { return true };
@@ -296,7 +306,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
     // ✕ during the listing: its result is not used, so nothing more is asked of the disk (the files' cached probes
     // would each be checked against the file, a round trip per file on a network share)
     if progress.files.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-        return FolderChanges { path: folder, mode, excluded_subfolders, seen, detector_edits, ..Default::default() };
+        return FolderChanges { scan_id, path: folder, mode, excluded_subfolders, seen, detector_edits, ..Default::default() };
     }
     let listing = &listing;
     // (no threads on the web: one after the other there)
@@ -316,7 +326,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         listing.folders.len(),
         listing.asked.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let mut changes = FolderChanges { path: folder, mode, excluded_subfolders, seen, detector_edits, ..Default::default() };
+    let mut changes = FolderChanges { scan_id, path: folder, mode, excluded_subfolders, seen, detector_edits, ..Default::default() };
     for ((p, _), (check, replaced)) in photos.iter().zip(checks) {
         let Some(file) = p.library_file() else { continue };
         let found = FolderPhoto { id: p.id.0, path: file.to_string() };
@@ -684,6 +694,15 @@ fn not_there(path: &str) -> EngineError {
 }
 
 impl Session {
+    /// A failed write of this folder's record leaves the active exclusions in memory for retry.
+    pub fn sync_exclusions_pending(&self, path: &str) -> bool {
+        if self.unsaved().is_none() {
+            return false;
+        }
+        let key = lightcraft_catalog::query::folder_key(path);
+        self.pending_log.iter().any(|op| matches!(op, Op::SetFolderRecord { folder, .. } if lightcraft_catalog::query::folder_key(folder) == key))
+    }
+
     /// The last scan ([`Session::folder_changes`]) if it is of folder `path` and still current:
     /// the folder holds the same photos, none of them changed. What the person was shown is what
     /// gets done. Used once. (Changes elsewhere in the library don't matter.) Regions the background

@@ -167,9 +167,13 @@ known photos. The result counts originals with listed sidecars in `sidecars`.
 Fast skips checks for replaced originals and changed sidecar contents. It still
 probes new files for duplicates and moves, and verifies uncertain paths when a
 directory listing is inconclusive. Use `mode: "full"` (default) to check sizes
-and sidecar contents. Pass `scanned: true` to `folder.synchronize` to act on
-the reviewed scan. A different explicit mode requires a new scan, and
-`readMetadata: true` requires Full.
+and sidecar contents. Pass the returned `scanId` to `folder.synchronize`
+in the same session to apply exactly that preview. A newer scan replaces it.
+If the preview is stale, review a fresh scan before confirming. The older
+`scanned: true` form without an ID works until an outstanding command
+preview is replaced. After that, use `scanId` for the rest of the session.
+A different explicit mode requires
+a new scan. Reading metadata with `readMetadata: true` requires Full.
 
 Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
 folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders

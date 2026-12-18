@@ -545,5 +545,12 @@ Scanning another root uses that root’s own list. Imports and browsing are unch
 `folder.setSyncExclusions` accepts `{"path":"/photos","names":["EXPORTS","Proofs"]}`.
 Use `[]` to clear the list. A name matches a complete directory name with the library’s
 usual case rules. `**/EXPORTS/**` is also accepted. Other wildcard patterns are unsupported.
-`folder.syncExclusions` takes `{"path":"/photos"}` and returns the saved names.
+`folder.syncExclusions` takes `{"path":"/photos"}` and returns the active names.
+After a write failure the new list is already in use. The result includes
+`pending: true` while the folder record still needs to be written. Setting
+the same names again retries the write.
 `folder.scanChanges` includes `excludedSubfolders` when the list is nonempty.
+Pass the returned `scanId` to `folder.synchronize` in the same session to confirm
+that preview. If another scan replaced it, review the new result first.
+If a command preview is replaced before confirmation, the older `scanned: true`
+form without an ID becomes ambiguous. Use `scanId` for the rest of that session.

@@ -634,6 +634,9 @@ pub struct Session {
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
+    /// Old clients confirm with just `scanned: true`. Keep the first unanswered
+    /// command scan's identity even when another caller replaces or consumes it.
+    pending_folder_review: Option<u64>,
     /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
     /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
     /// detection is not one of them. A saved folder scan ignores a photo's detector-made regions only while its count
@@ -816,6 +819,7 @@ impl Session {
             before: Default::default(),
             import_probes: Default::default(),
             folder_changes: None,
+            pending_folder_review: None,
             detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,

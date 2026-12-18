@@ -464,6 +464,9 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCounts {
+    /// The scan behind the displayed counts, even if a command has since scanned the same path.
+    #[serde(default)]
+    pub scan_id: u64,
     #[serde(default)]
     pub mode: lightcraft_engine::sync::SyncMode,
     #[serde(default)]

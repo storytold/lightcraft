@@ -381,8 +381,8 @@ pub struct LightcraftApp {
     pub review_listed: Option<lightcraft_engine::import::ListedFolders>,
     /// A Synchronize Folder scan in progress (feeds its dialog).
     pub sync: Option<sync::SyncTask>,
-    /// `session.folder_changes` came from the Synchronize Folder dialog (and goes with it).
-    pub sync_owns_changes: bool,
+    /// Only release the dialog's own scan on close. A command may have replaced it.
+    pub sync_preview: Option<u64>,
     /// A Synchronize Folder at work in the background.
     pub sync_run: Option<sync::SyncRun>,
     /// A Lightroom catalog inspect/import in progress.

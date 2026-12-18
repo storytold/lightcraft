@@ -21,11 +21,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Folder Sync Exclusions",
             [],
             None,
-            "{path} — subfolder names skipped at every depth when this root is synchronized → {path, names}.",
+            "{path} — active subfolder names skipped at every depth when this root is synchronized → {path, names, pending} (pending while the folder record awaits a write retry).",
             always,
             |s, p| {
                 let root = path(p, "folder.syncExclusions")?;
-                Ok(json!({"path":root,"names":s.catalog.sync_exclusions(&root)}))
+                Ok(json!({"path":root,"names":s.catalog.sync_exclusions(&root),"pending":s.sync_exclusions_pending(&root)}))
             }
         ),
         cmd!(
@@ -42,12 +42,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan Folder for Changes",
             [],
             None,
-            "{path, mode?: full (default, including size and sidecar checks) | fast (check known paths by name, still probe new files), disk?: bool (a whole disk or share, or a folder holding disks)} — compare a folder of the library (and the folders inside it) with the disk; changes nothing → {path, mode, sidecars: originals with a listed sidecar in fast mode (contents unchecked), new: [{path, name, format, …}] files the library doesn't have, duplicates: files whose content it already has, unreadable: [{path, error}], changed: [{id, path}] originals with a different byte length at the same path (photo.reload reads them again), missing: [{id, path}] photos whose file is gone, moved: [{id, from, to}] photos whose file is elsewhere in the folder (same content), metadata: [{id, path}] photos whose XMP sidecar was saved after they came in or were last edited here and says something the library doesn't}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders and this root's excluded subfolders (folder.syncExclusions).",
+            "{path, mode?: full (default, including size and sidecar checks) | fast (check known paths by name, still probe new files), disk?: bool (a whole disk or share, or a folder holding disks)} — compare a folder of the library (and the folders inside it) with the disk; changes nothing → {path, mode, scanId (pass to folder.synchronize to confirm this preview), sidecars: originals with a listed sidecar in fast mode (contents unchecked), new: [{path, name, format, …}] files the library doesn't have, duplicates: files whose content it already has, unreadable: [{path, error}], changed: [{id, path}] originals with a different byte length at the same path (photo.reload reads them again), missing: [{id, path}] photos whose file is gone, moved: [{id, from, to}] photos whose file is elsewhere in the folder (same content), metadata: [{id, path}] photos whose XMP sidecar was saved after they came in or were last edited here and says something the library doesn't}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders and this root's excluded subfolders (folder.syncExclusions).",
             always,
             |s, p| {
                 const C: &str = "folder.scanChanges";
                 let path = path(p, C)?;
                 let changes = scan_mode(s, &path, bool_or(p, "disk", false), mode(p, C)?.unwrap_or_default()).map_err(|e| bad(C, e.to_string()))?;
+                s.pending_folder_review.get_or_insert(changes.scan_id);
                 let v = serde_json::to_value(&changes).unwrap_or_default();
                 s.folder_changes = Some(changes);
                 Ok(v)
@@ -58,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Synchronize Folder",
             [],
             None,
-            "{path, mode?: full | fast, disk?: bool, scanned?: bool, importNew?: true, relinkMoved?: true, removeMissing?: false, readMetadata?: false} — bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); readMetadata requires full mode. Uses the last folder.scanChanges of the folder in the requested mode (default full, or the reviewed mode with scanned: true) while it is current (the folder's photos unchanged), else scans again — or, with `scanned: true`, refuses; one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]]}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders and this root's excluded subfolders (folder.syncExclusions).",
+            "{path, mode?: full | fast, disk?: bool, scanned?: bool, scanId?: number, importNew?: true, relinkMoved?: true, removeMissing?: false, readMetadata?: false} — bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); readMetadata requires full mode. Uses the last folder.scanChanges of the folder in the requested mode (default full, or the reviewed mode with scanned: true) while it is current (the folder's photos unchanged), else scans again. Pass the reviewed scanId to refuse if that preview is no longer current. After an unconfirmed command scan is replaced, reviewed syncs need scanId for the rest of the session; one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]]}. Changed originals are reported by folder.scanChanges; use photo.reload to update them. Folder scans skip the library's managed folders and this root's excluded subfolders (folder.syncExclusions).",
             always,
             sync
         ),
@@ -77,7 +78,7 @@ fn set_exclusions(s: &mut Session, p: &Value) -> Result<Value> {
         if matches!(name, "" | "." | "..") || name.contains(['/', '\\', '*', '?', '[', ']']) || name.chars().any(char::is_control) {
             return Err(bad(C, "use a subfolder name such as EXPORTS or **/EXPORTS/**"));
         }
-        if seen.insert(lightcraft_catalog::query::folder_key(name)) {
+        if seen.insert(crate::sync::exclusion_key(name)) {
             keep.push(name.to_string());
         }
     }
@@ -90,6 +91,9 @@ fn set_exclusions(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         s.commit("Set Folder Sync Exclusions", s.catalog.sync_exclusions_op(&root, keep))?;
+    } else if s.sync_exclusions_pending(&root) {
+        // An identical retry adds no operation for run_command to track.
+        s.persist()?;
     }
     Ok(json!({"path":root,"names":s.catalog.sync_exclusions(&root)}))
 }
@@ -104,8 +108,23 @@ fn sync(s: &mut Session, p: &Value) -> Result<Value> {
         remove_missing: bool_or(p, "removeMissing", d.remove_missing),
         read_metadata: bool_or(p, "readMetadata", d.read_metadata),
     };
-    let scanned = bool_or(p, "scanned", false);
+    let id = p.get("scanId").map(|v| v.as_u64().ok_or_else(|| bad(C, "scanId must be the number returned by folder.scanChanges"))).transpose()?;
+    let scanned = id.is_some() || bool_or(p, "scanned", false);
     let requested = mode(p, C)?.or_else(|| (!scanned).then_some(SyncMode::Full));
+    // Reject a stale caller without taking the replacement scan away from its reviewer.
+    if scanned && let Some(c) = &s.folder_changes {
+        if id.or(s.pending_folder_review) != Some(c.scan_id) {
+            return Err(bad(C, "the preview was replaced: pass the reviewed scanId from folder.scanChanges or scan again"));
+        }
+        if requested.is_some_and(|mode| mode != c.mode)
+            || lightcraft_catalog::query::folder_key(&c.path) != lightcraft_catalog::query::folder_key(&path)
+        {
+            return Err(bad(C, "the folder or scan mode differs from the preview: scan again"));
+        }
+        if s.pending_folder_review == Some(c.scan_id) {
+            s.pending_folder_review = None;
+        }
+    }
     let changes = match s.take_folder_changes(&path).filter(|c| requested.is_none_or(|m| m == c.mode)) {
         Some(c) => c,
         // the person agreed to what a scan showed: never act on something else

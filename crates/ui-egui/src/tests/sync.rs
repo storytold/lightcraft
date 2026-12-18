@@ -196,6 +196,85 @@ fn sync_exclusions_rescan_before_confirm_and_return_with_the_folder() {
 }
 
 #[test]
+fn a_scan_mode_change_keeps_the_unapplied_exclusion_draft() {
+    let dir = Scratch::new("draft");
+    let path = dir.path("trip");
+    let mut h = imported_folder(&dir, || write_png(&dir.path("trip/EXPORTS/proof.png"), 3));
+    open_and_scan(&mut h, &path);
+    if let Some(Dialog::SynchronizeFolder { exclusions, .. }) = &mut h.app.ui.dialog {
+        *exclusions = "EXPORTS\nPrints".into();
+    }
+    h.app.run("view.syncMode", json!({"mode":"fast"})).unwrap();
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { exclusions, .. }) if exclusions == "EXPORTS\nPrints"));
+    assert!(h.app.session.catalog.sync_exclusions(&path).is_empty());
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))));
+    let dlg = h.app.ui.dialog.clone().unwrap();
+    assert!(crate::sync::confirm(&mut h.app, &dlg).is_err());
+    assert!(h.app.sync_run.is_none());
+}
+
+#[test]
+fn a_failed_exclusion_write_refreshes_the_preview_and_allows_retry() {
+    use lightcraft_engine::library::LibraryStores;
+    use std::sync::atomic::Ordering;
+
+    let dir = Scratch::new("save-failed");
+    let path = dir.path("trip");
+    write_png(&dir.path("trip/a.png"), 1);
+    let store = super::quit_unsaved::Unplugged::default();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let stores = LibraryStores {
+        dir: "unplugged".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, false).unwrap();
+    session.execute("library.import", &json!({"paths":[path]})).unwrap();
+    write_png(&dir.path("trip/EXPORTS/proof.png"), 2);
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    crate::sync::open(&mut h.app, &path, "trip", false).unwrap();
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.new == 1)));
+    if let Some(Dialog::SynchronizeFolder { exclusions, .. }) = &mut h.app.ui.dialog {
+        *exclusions = "EXPORTS".into();
+    }
+    h.settle(SETTLE);
+    store.fail.store(true, Ordering::SeqCst);
+    let click = h.request("ui.clickWidget", json!({"id":"button:syncSaveExclusions"}), T);
+    assert_eq!(click["ok"], true, "{click}");
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some()));
+    assert_eq!(h.app.session.catalog.sync_exclusions(&path), ["EXPORTS"]);
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.up_to_date())));
+    h.step();
+    assert!(shown(&h, "button:syncSaveExclusions"));
+    store.fail.store(false, Ordering::SeqCst);
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none() && !shown(h, "button:syncSaveExclusions")));
+    assert!(counts(&h).up_to_date());
+}
+
+#[test]
+fn a_different_callers_scan_cannot_replace_the_dialogs_review() {
+    let dir = Scratch::new("other-review");
+    let path = dir.path("trip");
+    let mut h = imported_folder(&dir, || {});
+    open_and_scan(&mut h, &path);
+    assert!(counts(&h).up_to_date());
+    write_png(&dir.path("trip/extra.png"), 3);
+    h.app.session.execute("folder.scanChanges", &json!({"path":path})).unwrap();
+    let dlg = h.app.ui.dialog.clone().unwrap();
+    assert!(crate::sync::confirm(&mut h.app, &dlg).is_err());
+    assert!(h.app.sync_run.is_none());
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(c), .. }) if c.new == 1)));
+    write_png(&dir.path("trip/another.png"), 4);
+    h.app.session.execute("folder.scanChanges", &json!({"path":path})).unwrap();
+    let dlg = h.app.ui.dialog.clone().unwrap();
+    assert!(crate::sync::confirm(&mut h.app, &dlg).is_err());
+    assert!(h.app.sync_run.is_none());
+    assert_eq!(in_library(&h), ["a.png", "b.png"]);
+}
+
+#[test]
 fn the_dialog_keeps_its_changed_paths_when_automation_rescans_the_same_folder() {
     let dir = Scratch::new("changed-paths");
     let (a, b) = (dir.path("trip/a.png"), dir.path("trip/b.png"));

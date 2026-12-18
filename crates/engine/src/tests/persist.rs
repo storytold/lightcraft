@@ -68,6 +68,24 @@ fn open(store: &Flaky, seed: bool) -> Session {
 }
 
 #[test]
+fn retrying_the_same_sync_exclusions_reports_a_pending_write() {
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    let root = "/photos";
+    s.commit("Set exclusions", s.catalog.sync_exclusions_op(root, vec!["EXPORTS".into()])).unwrap();
+    s.persist().unwrap();
+    store.set_failing(true);
+    let clear = |s: &mut Session| s.execute("folder.setSyncExclusions", &json!({"path":root,"names":[]}));
+    assert!(matches!(clear(&mut s), Err(EngineError::NotSaved(_))));
+    assert!(s.catalog.sync_exclusions(root).is_empty());
+    assert!(!open(&store.crash_copy(), false).catalog.sync_exclusions(root).is_empty());
+    assert!(matches!(clear(&mut s), Err(EngineError::NotSaved(_))), "still waiting for the same write");
+    store.set_failing(false);
+    clear(&mut s).unwrap();
+    assert!(open(&store.crash_copy(), false).catalog.sync_exclusions(root).is_empty());
+}
+
+#[test]
 fn failed_append_fails_the_command_and_is_retried() {
     let store = Flaky::default();
     let mut s = open(&store, true);
