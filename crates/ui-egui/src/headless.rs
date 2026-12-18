@@ -93,6 +93,8 @@ pub struct HeadlessView {
     pub clipboard: String,
     /// Events the host owes the next frame (a paste request's paste, as a desktop host sends it).
     pub(crate) owed: Vec<egui::Event>,
+    #[cfg(test)]
+    pub(crate) cursor_image: Option<egui::CustomCursorImage>,
     /// The last frame's AccessKit tree, once a test has turned AccessKit on (`ctx.enable_accesskit()`).
     #[cfg(test)]
     pub(crate) accesskit: Option<egui::accesskit::TreeUpdate>,
@@ -124,6 +126,8 @@ impl HeadlessView {
             owed: vec![],
             #[cfg(test)]
             accesskit: None,
+            #[cfg(test)]
+            cursor_image: None,
         }
     }
 
@@ -173,6 +177,7 @@ impl HeadlessView {
         #[cfg(test)]
         {
             self.accesskit = out.platform_output.accesskit_update.take();
+            self.cursor_image = out.platform_output.cursor_image.take();
         }
         for c in &out.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = c {
@@ -289,6 +294,35 @@ pub struct Headless {
     /// create a prompt after the host input was already filtered for the previous frame.
     #[cfg(test)]
     after_raw_input_hook: Option<Box<dyn FnMut(&mut LightcraftApp)>>,
+}
+
+/// How much longer this crate's own tests wait for [`Headless::settle`] and
+/// [`Headless::step_until`] in a coverage run. Instrumentation makes the demo library's
+/// procedural pixels and the render pipeline several times slower, and CI runs four such tests
+/// per 4-CPU runner: settles that take seconds natively come near two minutes there. Native runs
+/// keep their timeouts exactly. Test builds only, so the timeout a caller passes to a real host
+/// (`ui.settle {timeoutMs}` in `lightcraft-cli snapshot`) is never stretched.
+#[cfg(test)]
+pub(crate) const COVERAGE_SLOWDOWN: u32 = 5;
+
+/// `timeout`, stretched by [`COVERAGE_SLOWDOWN`] in a coverage run.
+#[cfg(test)]
+pub(crate) fn coverage_timeout(timeout: Duration, coverage: bool) -> Duration {
+    if coverage { timeout.saturating_mul(COVERAGE_SLOWDOWN) } else { timeout }
+}
+
+/// `timeout` for a wait a test runs itself (a loop on `Instant::elapsed` around work the app does:
+/// renders, an import, a model), with the [`COVERAGE_SLOWDOWN`] allowance [`Headless::settle`] and
+/// [`Headless::step_until`] get. Not for a bound a test asserts on purpose ("answered at once").
+#[cfg(test)]
+pub(crate) fn test_wait(timeout: Duration) -> Duration {
+    coverage_timeout(timeout, coverage_run())
+}
+
+/// A coverage run: `cargo llvm-cov` sets `LLVM_PROFILE_FILE` for the tests it runs.
+#[cfg(test)]
+pub(crate) fn coverage_run() -> bool {
+    std::env::var_os("LLVM_PROFILE_FILE").is_some()
 }
 
 /// A headless run (`lightcraft-cli snapshot`, tests) is a one-shot process: however it ends, it
@@ -426,6 +460,8 @@ impl Headless {
             || self.app.import.is_some()
             || self.app.export.is_some()
             || self.app.session.denoise_busy()
+            // a watermark preview's render, on its own thread: not a render the renderer counts
+            || crate::dialogs::export::previews_rendering(&self.view.ctx)
             || self.app.survey_motion.moving(self.time)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
@@ -437,6 +473,8 @@ impl Headless {
     /// a row, or `timeout` passes. Returns whether it settled. While something is pending, frames
     /// are paced by [`Self::wait_for_work`].
     pub fn settle(&mut self, timeout: Duration) -> bool {
+        #[cfg(test)]
+        let timeout = coverage_timeout(timeout, coverage_run());
         let t0 = Instant::now();
         let mut quiet = 0;
         loop {
@@ -461,6 +499,8 @@ impl Headless {
     /// after a quiet spell, where [`Self::settle`] alone would stop too early). Returns `done`.
     /// While [`Self::busy`], frames are paced by [`Self::wait_for_work`].
     pub fn step_until(&mut self, timeout: Duration, done: impl Fn(&Self) -> bool) -> bool {
+        #[cfg(test)]
+        let timeout = coverage_timeout(timeout, coverage_run());
         let t0 = Instant::now();
         while !done(self) {
             if t0.elapsed() > timeout {
@@ -551,12 +591,14 @@ impl Headless {
 }
 
 /// For tests, a render offload: renders wait (stay queued) until `open` is set, then run; those
-/// whose slot `fails` picks come back failed, as an undecodable raw's would. Install it with
+/// whose slot `fails` picks come back failed, as an undecodable raw's would. Only the slots `holds` picks wait (all of
+/// them, unless built with [`RenderGate::holding`]). Install it with
 /// `h.app.renderer.set_offload(Box::new(RenderGate::new(open.clone())))`.
 #[cfg(test)]
 pub(crate) struct RenderGate {
     open: std::rc::Rc<std::cell::Cell<bool>>,
     fails: fn(crate::render::Slot) -> bool,
+    holds: fn(crate::render::Slot) -> bool,
     jobs: Vec<(crate::render::Slot, lightcraft_engine::media::RenderJob)>,
 }
 
@@ -566,14 +608,18 @@ impl RenderGate {
         Self::failing(open, |_| false)
     }
     pub(crate) fn failing(open: std::rc::Rc<std::cell::Cell<bool>>, fails: fn(crate::render::Slot) -> bool) -> Self {
-        Self { open, fails, jobs: Vec::new() }
+        Self { open, fails, holds: |_| true, jobs: Vec::new() }
+    }
+    /// A gate that holds back only the renders of the slots `holds` picks: the others run at once.
+    pub(crate) fn holding(open: std::rc::Rc<std::cell::Cell<bool>>, holds: fn(crate::render::Slot) -> bool) -> Self {
+        Self { holds, ..Self::new(open) }
     }
 }
 
 #[cfg(test)]
 impl crate::render::RenderOffload for RenderGate {
     fn try_start(&mut self, slot: crate::render::Slot, job: lightcraft_engine::media::RenderJob) -> Option<lightcraft_engine::media::RenderJob> {
-        if !self.open.get() {
+        if !self.open.get() && (self.holds)(slot) {
             return Some(job);
         }
         self.jobs.push((slot, job));

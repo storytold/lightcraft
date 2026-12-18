@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::menus::MenuEntry;
-use crate::state::{RightPanel, ViewMode};
+use crate::state::{Dialog, RightPanel, ViewMode};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -228,8 +228,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "@Tool Overlay",
             "@Crop Overlay",
             "---",
-            "compare.swap",
-            "compare.makeSelect",
+            "@Compare Options",
             "---",
             "view.fullScreenPreview",
             "view.lightsOut",
@@ -268,6 +267,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "---",
             "develop.auto",
             "develop.treatment",
+            "photo.convertNegative",
             "develop.reset",
             "develop.matchExposure",
             "develop.updateProcess",
@@ -372,7 +372,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "beforeAfter.resetBefore",
         ],
     ),
-    ("View", "Mask Overlay", &["view.maskOverlay", "view.maskOverlayAll", "view.maskPins", "---", "*"]),
+    ("View", "Mask Overlay", &["view.maskEffects", "---", "view.maskOverlay", "view.maskOverlayAll", "view.maskPins", "---", "*"]),
     (
         "Photo",
         "Metadata",
@@ -388,6 +388,8 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "---",
             "dialog.captureTime",
             "photo.tagFromTracklog",
+            "map.copyCoordinates",
+            "map.pasteCoordinates",
             "metadata.reverseGeocode",
             "metadata.downloadPlaceNames",
             "---",
@@ -533,6 +535,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.squareGrid" => Some(u.view == ViewMode::SquareGrid),
         "view.detail" => Some(u.view == ViewMode::Detail),
         "view.compare" => Some(u.view == ViewMode::Compare),
+        "compare.topBottom" => Some(u.compare_top_bottom),
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
         "view.map" | "panel.map" => Some(u.view == ViewMode::Map),
@@ -555,9 +558,11 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.pixelValues" => Some(u.pixel_values),
         c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
         "view.clipping" => Some(u.show_clipping),
+        "view.compositionGrid" => Some(u.composition_grid),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
         "view.maskOverlay" => Some(u.mask_overlay),
+        "view.maskEffects" => Some(!app.mask_effects_hidden()),
         "view.maskOverlayAll" => Some(u.mask_overlay_all),
         "view.maskPins" => Some(u.mask_pins),
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
@@ -579,6 +584,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "panel.remove" => panel(RightPanel::Remove),
         "panel.masking" => panel(RightPanel::Masking),
         "panel.redeye" => panel(RightPanel::RedEye),
+        "panel.negative" => panel(RightPanel::Negative),
         "panel.versions" => panel(RightPanel::Versions),
         "panel.activity" => panel(RightPanel::Activity),
         "panel.info" => panel(RightPanel::Info),
@@ -861,6 +867,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 ("Modified Date", EditDate, "editDate"),
                 ("File Name", FileName, "fileName"),
                 ("Rating", Rating, "rating"),
+                ("Flag", Flag, "flag"),
                 ("File Size", FileSize, "fileSize"),
                 ("Random", Random, "random"),
             ]
@@ -997,7 +1004,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 v.push(item("app.export", json!({"preset": p.name, "background": true}), p.name, None, sel, None));
             }
             v.push(MenuNode::Separator);
-            v.push(item("dialog.export", Value::Null, "Custom…", None, sel, None));
+            v.push(item("dialog.export", Value::Null, "Export Custom…", None, sel, None));
             v
         }
         "Add to Album" => {
@@ -1034,6 +1041,8 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         "album.removePhotos" => delete_key,
         "photo.deletePermanently" if crate::shortcuts::delete_key_deletes_permanently(app) => shortcut.or(delete_key),
         "photo.delete" if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) => None,
+        // a key the Map view uses for its own command (Cmd+1: a map style) isn't this item's there
+        _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
     item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
@@ -1180,6 +1189,16 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     }
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
         return Ok(Value::Null);
+    }
+    // Empty Recently Deleted always asks: the photos leave the library and their files stay on disk
+    if id == "library.emptyRecentlyDeleted" {
+        let (ids, paths) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
+        if !ids.is_empty() {
+            let ids = ids.into_iter().map(|p| p.0).collect();
+            let library = app.session.library_generation();
+            app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { ids, files: paths.len(), paths: paths.into(), copy_result: None, library });
+            return Ok(Value::Null);
+        }
     }
     // a Set Color Label item takes the label off the active photo's colour, as its key does (#3081)
     if id == "photo.label"

@@ -119,6 +119,24 @@ fn albums_and_folders() {
 }
 
 #[test]
+fn sorting_by_flag_groups_picks_and_rejects_and_follows_an_updated_flag() {
+    let mut c = Catalog::new();
+    let date = "2026-03-05T12:00:00";
+    let plain = photo(&mut c, "IMG_3.jpg", date);
+    let reject = photo(&mut c, "IMG_5.jpg", date);
+    let pick = photo(&mut c, "IMG_2.jpg", date);
+    let later = photo(&mut c, "IMG_10.jpg", date);
+    c.apply(Op::SetFlag { id: reject, flag: Flag::Reject }).unwrap();
+    c.apply(Op::SetFlag { id: pick, flag: Flag::Pick }).unwrap();
+    let mut sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    assert_eq!(c.query(&Filter::default(), &sort), [pick, later, plain, reject]);
+    sort.ascending = true;
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, later, pick]);
+    c.apply(Op::SetFlag { id: later, flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, pick, later]);
+}
+
+#[test]
 fn filter_search_sort() {
     let mut c = Catalog::new();
     let a = photo(&mut c, "beach.jpg", "2026-05-01T10:00:00");
@@ -154,6 +172,59 @@ fn filter_search_sort() {
     assert_eq!(c.keywords(), vec![("ocean".to_string(), 1), ("summer".to_string(), 1)]);
 }
 
+#[test]
+fn missing_metadata_matches_blank_fields_and_tracks_each_value_independently() {
+    let c = Catalog::new();
+    let mut empty = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo", "JPEG", 64, 48, "2026-01-01T10:00:00");
+    empty.meta.gps = Some((91.0, 0.0));
+    empty.meta.keywords = vec![" ".into(), "\t".into()];
+    for text in [
+        &mut empty.meta.camera,
+        &mut empty.meta.lens,
+        &mut empty.meta.title,
+        &mut empty.meta.caption,
+        &mut empty.meta.creator,
+        &mut empty.meta.copyright,
+    ] {
+        *text = " \n\t ".into();
+    }
+    for &(key, _) in rules::MISSING_FIELDS {
+        let mut filled = empty.clone();
+        match key {
+            "gps" => filled.meta.gps = Some((0.0, 0.0)),
+            "keywords" => filled.meta.keywords.push("Bird".into()),
+            "title" => filled.meta.title = "In flight".into(),
+            "caption" => filled.meta.caption = "A bird in flight".into(),
+            "camera" => filled.meta.camera = "Compact".into(),
+            "lens" => filled.meta.lens = "Prime".into(),
+            "creator" => filled.meta.creator = "Artist".into(),
+            "copyright" => filled.meta.copyright = "Studio".into(),
+            "rating" => filled.rating = 1,
+            "flag" => filled.flag = Flag::Reject,
+            "label" => filled.label = Some(ColorLabel::Blue),
+            _ => panic!("missing test value for {key}"),
+        }
+        let filter = Filter { missing: Some(key.into()), ..Default::default() };
+        let rule = |op: &str| Rule::Field { field: "missing".into(), op: op.into(), value: key.into() };
+        for (photo, missing) in [(&empty, true), (&filled, false)] {
+            assert_eq!(filter.matches(photo, &c), missing, "{key}");
+            assert_eq!(rule("is").matches(photo, &c), missing, "{key}");
+            assert_eq!(rule("isNot").matches(photo, &c), !missing, "{key}");
+        }
+    }
+}
+
+/// A stored filter (a preset, an album, a log record) with a `missing` value this build doesn't
+/// know still loads, and matches no photo: one value must not make the whole file unreadable.
+#[test]
+fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
+    let filter: Filter = serde_json::from_value(serde_json::json!({"missing": "altText"})).unwrap();
+    let photo = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo", "JPEG", 64, 48, "2026-01-01T10:00:00");
+    assert!(!filter.matches(&photo, &Catalog::new()));
+    assert_eq!(rules::missing_key(" Caption "), Some("caption"));
+    assert_eq!(rules::missing_key("altText"), None);
+}
+
 /// A search word with a colon whose left part is not a known field ("10:30", "Re:") is plain
 /// text, not a fielded token that matches nothing.
 /// `flags` (#2588) matches any of its flags; a filter saved before it, with the single `flag`, reads
@@ -179,6 +250,32 @@ fn filter_flags_any_of_and_the_old_single_flag() {
     let round: Filter =
         serde_json::from_value(serde_json::to_value(Filter { flags: vec![Flag::Pick, Flag::None], ..Default::default() }).unwrap()).unwrap();
     assert_eq!(round.flags, vec![Flag::Pick, Flag::None]);
+}
+
+#[test]
+fn excluded_keywords_match_a_whole_branch_including_the_parent() {
+    let mut c = Catalog::new();
+    let mut add = |name, tags: &[&str]| {
+        let id = photo(&mut c, name, "2026-01-01T10:00:00");
+        let mut m = c.photo(id).unwrap().meta.clone();
+        m.keywords = tags.iter().map(|k| k.to_string()).collect();
+        c.apply(Op::SetMeta { id, meta: Box::new(m) }).unwrap();
+        id
+    };
+    let parent = add("a.jpg", &["Fête 2026"]);
+    let child = add("b.jpg", &["Film", "Fête 2026|May|Dinner"]);
+    let sibling = add("c.jpg", &["Film", "Fête 2026 extra"]);
+    let bare = add("d.jpg", &[]);
+    let q = |text: &str| {
+        let mut ids = c.query(&Filter { text: text.into(), ..Default::default() }, &Sort::default());
+        ids.sort();
+        ids
+    };
+    assert_eq!(q("keyword:\"Fête 2026\""), [parent, child]);
+    assert_eq!(q("-keyword:\"FÊTE 2026\""), [sibling, bare]);
+    assert_eq!(q("kw:film -kw:\"fête 2026|May\""), [sibling]);
+    assert_eq!(q("-kw:film -keyword:\"Fête 2026\""), [bare]);
+    assert!(q("-keyword:").is_empty() && q("-kw:\" \"").is_empty(), "an incomplete exclusion must not select the whole library");
 }
 
 #[test]
@@ -1007,6 +1104,29 @@ proptest::proptest! {
     }
 }
 
+#[test]
+fn synonym_search_observes_phrases_and_keeps_unrelated_fields_and_tags_separate() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "One.jpg", "2026-01-29");
+    let other = photo(&mut c, "Two.jpg", "2026-01-29");
+    for (id, tag) in [(id, "Street|A7"), (other, "More|A7")] {
+        let mut meta = c.photo(id).unwrap().meta.clone();
+        meta.keywords = vec![tag.into()];
+        c.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let info = keywords::KeywordInfo { synonyms: vec!["Zebra Crossing".into(), "Île".into()], ..Default::default() };
+    c.apply(Op::SetKeyword { path: "Street|a7".into(), info: Some(info) }).unwrap();
+    let filter = |text: &str| Filter { text: text.into(), ..Default::default() };
+    for query in ["zEb", "île Zebra", "keyword:Zebra Crossing", r#"kw:"Zebra crossing""#, r#""Zebra Crossing" file:one"#] {
+        let f = filter(query);
+        assert_eq!(c.query(&f, &Sort::default()), [id], "{query}");
+        assert!(f.matches(c.photo(id).unwrap(), &c));
+    }
+    for query in ["camera:zebra", "file:zebra", r#"kw:"Zebra""#, r#""Crossing Île""#] {
+        assert!(c.query(&filter(query), &Sort::default()).is_empty(), "{query}");
+    }
+}
+
 /// Search Photos finds named people in free text, and a quoted value keeps a name of several words
 /// together: `person:"Jane Doe"` (issue #1449). Malformed quotes narrow the result or change nothing.
 #[test]
@@ -1097,7 +1217,7 @@ fn photos_changed_since_names_the_photos_whose_read_aspects_changed() {
     assert_eq!(c.touched_since(start), Some(vec![a, b]), "touched_since says every photo that was touched");
     // a photo that comes in, moves or goes
     let new = add(&mut c, "c.jpg");
-    c.apply(Op::Relink { id: a, file_name: "m.jpg".into(), source: Source::File { path: "/p/m.jpg".into() }, format: None }).unwrap();
+    c.apply(Op::Relink { id: a, file_name: "m.jpg".into(), source: Source::File { path: "/p/m.jpg".into() }, format: None, kind: None }).unwrap();
     c.apply(Op::RemovePhoto { id: b }).unwrap();
     assert_eq!(c.photos_changed_since(start, files), Some(vec![a, b, new]), "each once, in id order");
     // an op that changes no photo of its own is remembered, and is not in the answer (touched_since gives up on it)
@@ -1190,6 +1310,43 @@ fn history_handles_loaded_revisions_failed_batches_and_retention() {
     }
     assert_eq!(c.touched_since(long_ago), None);
     assert_eq!(c.touched_since(c.revision - 10), Some(vec![a]));
+}
+
+/// Metadata set without touching the keywords (a face region found by the scan, a title) keeps the
+/// keyword index and says only META; a change to the keywords, or its undo, forgets the index and says KEYWORDS
+/// (#5465).
+#[test]
+fn metadata_that_leaves_the_keywords_keeps_the_keyword_index() {
+    let mut c = Catalog::default();
+    let a = photo(&mut c, "a.jpg", "2026-01-01T10:00:00");
+    let tagged = Meta { keywords: vec!["travel|Rome".into()], ..Default::default() };
+    c.apply(Op::SetMeta { id: a, meta: Box::new(tagged.clone()) }).unwrap();
+    c.keyword_index();
+
+    let mut faced = tagged.clone();
+    faced.regions.push(lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+    });
+    faced.title = "Forum".into();
+    let before = c.revision;
+    c.apply(Op::SetMeta { id: a, meta: Box::new(faced.clone()) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && !x.any_of(Aspects::KEYWORDS)));
+    assert!(c.index.keywords_built(), "the keyword index is kept");
+
+    let before = c.revision;
+    let renamed = Meta { keywords: vec!["travel|Roma".into()], ..faced };
+    let undo = c.apply(Op::SetMeta { id: a, meta: Box::new(renamed) }).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::META) && x.any_of(Aspects::KEYWORDS)));
+    assert!(!c.index.keywords_built(), "the keyword index is forgotten");
+    assert!(c.keyword_index().photos_of("travel|roma").contains(&a), "the index is built anew");
+    let before = c.revision;
+    c.apply(undo).unwrap();
+    assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::KEYWORDS)), "the undo changes them back");
+    assert!(!c.index.keywords_built());
+    assert!(c.keyword_index().photos_of("travel|rome").contains(&a));
 }
 
 /// An op that fails leaves nothing behind in what the catalog remembers of its ops: no photo it never changed (one

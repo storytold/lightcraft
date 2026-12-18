@@ -255,6 +255,12 @@ pub struct CatalogPhoto {
     pub path: String,
     pub image: Row,
     pub settings: String,
+    /// Lightroom marks the settings as the photo's untouched defaults
+    /// (`Adobe_imageDevelopSettings.hasDevelopAdjustmentsEx` = -1): it imports with the settings
+    /// a file import gives it, and of `settings` only the crop applies (Lightroom doesn't count a crop as an
+    /// adjustment); the rest is archived.
+    #[serde(default)]
+    pub untouched: bool,
     pub xmp: String,
     pub keywords: Vec<String>,
     pub history: Vec<Row>,
@@ -613,7 +619,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let develops: HashMap<_, _> = optional_table("Adobe_imageDevelopSettings", &mut warnings)?
         .into_iter()
-        .map(|r| (number(&r, "image"), text(&r, "text").to_string()))
+        .map(|r| (number(&r, "image"), (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
         .collect();
     ensure_read_active(cancel)?;
     let (metadata_rows, metadata_warnings) = match reader.xmp_table() {
@@ -754,7 +760,8 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             uuid: text(&image, "id_global").into(),
             path: photo_path,
             image,
-            settings: develops.get(&id).cloned().unwrap_or_default(),
+            settings: develops.get(&id).map(|d| d.0.clone()).unwrap_or_default(),
+            untouched: develops.get(&id).is_some_and(|d| d.1),
             xmp: packet,
             keywords: keywords.remove(&id).unwrap_or_default(),
             history: history.remove(&id).unwrap_or_default(),
@@ -858,16 +865,21 @@ fn mapped_settings(
     let mut root = crate::preset_import::parse_lua(text)?;
     let deferred = strip_lua_sentinels(&mut root);
     let (mut props, mut values) = crate::preset_import::lua_settings_props(&root)?;
-    // Catalog Lua names the component inversion `Inverted` while XMP's is `MaskInverted`;
-    // rename it so an inverted mask keeps its inversion instead of importing as normal.
-    for v in values.values_mut() {
-        alias_catalog_inverted(v);
-    }
-    // A catalog's develop settings carry the crop edges and angle but no `HasCrop` (XMP has it):
-    // any crop field means the photo is cropped.
+    // A catalog's develop settings carry the crop edges and angle but no `HasCrop` (XMP has it): the
+    // catalog states the crop, so any crop field means the photo is cropped, and the full frame
+    // (an uncropped photo) clears an existing crop.
     const CROP: [&str; 5] = ["crs:CropLeft", "crs:CropTop", "crs:CropRight", "crs:CropBottom", "crs:CropAngle"];
     if !props.contains_key("crs:HasCrop") && CROP.iter().any(|k| props.contains_key(*k)) {
         props.insert("crs:HasCrop".into(), vec!["True".into()]);
+    }
+    // Catalog Lua names the component inversion `Inverted` while XMP's is `MaskInverted`;
+    // rename it so an inverted mask keeps its inversion instead of importing as normal.
+    // LR4 catalogs name a brush's settings `BrushRadius`/`BrushFeather`/`BrushFlow`/
+    // `BrushDensity`/`BrushDabs`; rename them to the modern `Mask/Paint` names so size,
+    // feather, flow and density do not fall back to defaults.
+    for v in values.values_mut() {
+        alias_catalog_inverted(v);
+        alias_legacy_brush(v);
     }
     // Mask edges are fractions of the stored image, like the crop's, so radii go to long-edge units
     // with its aspect: `aspect` is the photo's in LightCraft, which is the shown one for a photo
@@ -880,6 +892,41 @@ fn mapped_settings(
         unknown.push("Deferred Lightroom adjustments (-999999)".into());
     }
     Ok((partial, unknown))
+}
+
+/// The look a file import of `p` gives its settings, without what the file's XMP sidecar adds: its import look
+/// when a default preset gave it one, else its built-in defaults, in the photo's own process. What an untouched
+/// catalog photo gets instead of settings it already has (its master's edits, or those of an earlier import that
+/// `updateExisting` replaces). The photo keeps its own Rotate Left / Right and Flip: they are not Lightroom
+/// settings and no file import gives them.
+fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
+    let mut look = p.import_defaults();
+    look.orientation = p.develop.orientation;
+    look.crop.flip_h = p.develop.crop.flip_h;
+    look.crop.flip_v = p.develop.crop.flip_v;
+    Arc::new(look)
+}
+
+/// An untouched record made from the catalog's row alone (`wanted`) has no file to read: it still gets what a file
+/// import gives its kind (a raw's sharpening and colour noise reduction, the user's default preset). Only the develop
+/// settings and import look: the metadata defaults go to every record alike, not to these alone.
+fn offline_import_defaults(s: &crate::Session, p: &mut Photo, wanted: bool) {
+    if wanted {
+        crate::import::apply_import_look(s, p);
+    }
+}
+
+/// Lightroom doesn't count a crop as a develop adjustment, so an untouched photo still takes the crop of
+/// its mapped catalog settings (`partial`), and only that: it is edited when the crop changes its frame.
+/// The catalog's crop is in the frame Lightroom shows, so it turns with the photo's own Rotate Left / Right.
+fn untouched_crop(p: &mut Photo, partial: &Value, now: &str) {
+    let Some(crop) = partial.get("crop") else { return };
+    let mut cropped = lightcraft_develop::apply_partial(&p.develop, &json!({ "crop": crop }), 1.0);
+    if cropped.crop != p.develop.crop {
+        cropped.crop.geometry.rect = p.develop.orientation.map_norm_rect(cropped.crop.geometry.rect);
+        p.develop = Arc::new(cropped);
+        p.edited = Some(now.to_string());
+    }
 }
 
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
@@ -957,6 +1004,50 @@ fn alias_catalog_inverted(v: &mut lightcraft_meta::XmpValue) {
                 map.insert("crs:MaskInverted".into(), inverted);
             }
             map.values_mut().for_each(alias_catalog_inverted);
+        }
+        XmpValue::Text(_) => {}
+    }
+}
+
+/// Rename legacy LR4 brush fields to modern `Mask/Paint` names (see [`mapped_settings`]).
+/// Modern names already present win. `BrushFeather` is a feather fraction, while `CenterWeight`
+/// (which the mask reader turns into the feather) is the brush's hardness, so it is stored as
+/// `1 - feather`; a value that is not a number is dropped, leaving the default feather.
+fn alias_legacy_brush(v: &mut lightcraft_meta::XmpValue) {
+    use lightcraft_meta::XmpValue;
+    match v {
+        XmpValue::Array(items) => items.iter_mut().for_each(alias_legacy_brush),
+        XmpValue::Struct(map) => {
+            const ALIASES: [(&str, &str); 5] = [
+                ("crs:BrushRadius", "crs:Radius"),
+                ("crs:BrushFeather", "crs:CenterWeight"),
+                ("crs:BrushFlow", "crs:Flow"),
+                ("crs:BrushDensity", "crs:MaskValue"),
+                ("crs:BrushDabs", "crs:Dabs"),
+            ];
+            for (legacy, modern) in ALIASES {
+                // A modern field that exists but is empty is not usable, so the
+                // legacy value replaces it instead of being discarded.
+                let modern_usable = map.get(modern).is_some_and(|v| match v {
+                    XmpValue::Text(s) => !s.is_empty(),
+                    _ => true,
+                });
+                if let Some(value) = map.remove(legacy) {
+                    if modern_usable {
+                        // modern value is usable and wins; the legacy field is dropped
+                        continue;
+                    }
+                    map.remove(modern);
+                    if legacy == "crs:BrushFeather" {
+                        if let Some(f) = value.text().and_then(crate::crs::parse_num) {
+                            map.insert(modern.into(), XmpValue::Text((1.0 - f).to_string()));
+                        }
+                    } else {
+                        map.insert(modern.into(), value);
+                    }
+                }
+            }
+            map.values_mut().for_each(alias_legacy_brush);
         }
         XmpValue::Text(_) => {}
     }
@@ -1078,7 +1169,10 @@ fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> 
     let archive_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Interop"));
     let index_path = archive_dir.as_ref().map(|p| p.join("lightroom-index.json"));
     let mut index = load_index(index_path.as_deref())?;
-    let archive_path = archive_dir.as_ref().map(|dir| crate::lightroom_archive::store(dir, &data).map_err(|e| error(e.to_string()))).transpose()?;
+    let archive_path = archive_dir
+        .as_ref()
+        .map(|dir| crate::lightroom_archive::store(dir, &data).map(|stored| stored.path).map_err(|e| error(e.to_string())))
+        .transpose()?;
     let undo0 = s.undo.len();
     let existing: HashMap<_, _> =
         s.catalog.photos().filter(|p| p.copy_of.is_none()).filter_map(|p| source_path(p).map(|path| (key(path), p.id))).collect();
@@ -1321,11 +1415,16 @@ struct XmpShape {
     /// the record's size is the file's as stored, not the upright one: an offline record, or one kept from an earlier
     /// offline import
     offline: bool,
+    /// Lightroom marks the photo untouched: its packet states Lightroom's defaults, and only its metadata applies
+    untouched: bool,
 }
 
 fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFrame, shape: XmpShape, now: &str) -> Result<(), String> {
-    let XmpShape { orientation, stored_aspect, offline } = shape;
+    let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
+    if untouched {
+        sc.develop = None;
+    }
     // regions read as drawn on the stored photo turn by the orientation the catalog gives it, whatever the packet's
     // `tiff:Orientation` says: as on a file import, an orientation only the XMP states doesn't turn them (merge_into
     // turns them only with an orientation)
@@ -1369,6 +1468,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // Normal import counts probed originals; catalog import also adds offline records,
     // distinct originals with identical bytes, and virtual copies.
     let mut imported = files.imported.len();
+    // The originals this run just added, with their file's settings and XMP sidecar: `updateExisting` doesn't reset them.
+    let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = 0;
@@ -1419,6 +1520,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.copy_name = Some(text(&src.image, "copyName").to_string());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
+            if src.untouched {
+                // an untouched copy has its master's import look, not the edits the master was given
+                p.develop = file_import_look(&p);
+                p.edited = None;
+            }
             p
         } else if let Some((duplicate, file)) =
             duplicates.get(&key(&src.path)).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta)))
@@ -1464,7 +1570,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     focus: m.focus.clone(),
                     ..Default::default()
                 };
-                crate::import::FileFacts { meta, ..Default::default() }
+                crate::import::FileFacts { meta, proraw_local_tone: duplicate.proraw_local_tone, ..Default::default() }
             });
             // as a file import of it: its file's metadata and capture time, the import defaults
             // (as-shot white balance, embedded lens corrections, the default preset), its XMP
@@ -1493,12 +1599,19 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
             p.kind = lightcraft_catalog::MediaKind::Video;
         }
+        offline_import_defaults(s, &mut p, offline && src.untouched);
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
         let keep_develop = existing_id.is_some() && p.edited.is_some() && !update_existing;
         let previous_develop = (p.develop.clone(), p.edited.clone());
         if keep_develop {
             preserved += 1;
+        }
+        if existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched {
+            // the catalog's settings replace the photo's, and an untouched photo's are a file import's (one
+            // this run just added already has them, its XMP sidecar's settings included)
+            p.develop = file_import_look(&p);
+            p.edited = None;
         }
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
@@ -1510,7 +1623,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 || (orientation.swaps_axes()
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
-            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized };
+            let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
             if let Err(e) = merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &now) {
                 warnings.push(format!("image {} XMP: {e}", src.source_id));
             }
@@ -1540,6 +1653,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 stored_aspect,
                 p.develop.orientation,
             ) {
+                Ok((partial, _)) if src.untouched => untouched_crop(&mut p, &partial, &now),
                 Ok((partial, unknown)) => {
                     p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0));
                     p.edited = Some(now.clone());
@@ -1561,10 +1675,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let photo_id = p.id;
         // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
         // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
-        // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first.
-        if s.catalog.photo(p.id).is_some()
-            && let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none())
-        {
+        // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first. A new
+        // record can carry the same value from its file or from the master it was cloned from, and
+        // `AddPhoto` does not check it, so clear it there too.
+        if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
             warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
             p.captured = None;
         }
