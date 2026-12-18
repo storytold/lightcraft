@@ -256,6 +256,17 @@ Lightroom Classic's Map ▸ Tracklog does.
   window; the map fits the log when it lands. A file that isn't GPX, has no tracks or no timed points, is larger
   than 50 MB or has more than 2 million timed points (or 10,000 tracks) is refused with a message, and the log
   loaded before stays. The log is for the session only: it isn't saved with the library.
+- **From the folder.** Opening the Map view while the Library panel shows a folder (a folder on disk, with its
+  subfolders when they are shown too, or a library folder with the folders inside it) loads the GPX files in it
+  (`.gpx` in any case, at most 100; hidden files are passed over) as the track log, and so does picking another
+  folder while the map is open. They are read on a worker thread, with a "Loading tracklogs from <folder>" row
+  once GPX files were found; the map fits them, and a message (read by screen readers) says where they came from. Several files make one log: each file's tracks are listed in
+  the menu, named after the file (`ride.gpx: Morning`), and lines and tagging never join two files. A file that
+  can't be read is skipped and a message says how many were; when none could be, it says why and the log loaded
+  before stays. A folder without a GPX file changes nothing, and the same files (by name, size and time) aren't
+  read again. The log replaces one loaded from the menu. Tracklog ▸ Load Tracklogs from the Folder turns it off
+  (`map.trackLog.folderAuto {on?}`, saved in `ui.json`); turned on in the Map view, it looks in the folder at once.
+  Folder logs aren't listed in Recent Tracklogs.
 - **Recent Tracklogs.** The Tracklog menu lists the last 5 logs that loaded, newest first (kept with the window
   state in `ui.json`, not with a library; a refused file isn't listed). Picking one loads it again; a file that is
   gone is greyed. Clear Recent Tracklogs empties the list.
@@ -281,12 +292,17 @@ Lightroom Classic's Map ▸ Tracklog does.
 | `map.trackLog` | `{path?, gpx?, active?: index or "all", offset?: "+02:00" or hours or null, clear?: true (alone)}`; `{}` reports | Load (synchronously), pick the track, set the offset or clear → `{loaded, path, name, points, untimed, tracks: [{index, name, points, segments, start, end, duration}], active, activePoints, start, end, duration, offset, startLocal, endLocal, loadMs, generation}` |
 | `photo.autoTagTracklog` | `{loaded: true, ids?, offset?, maxGap?, replace?, dryRun?}` (or `{path}` / `{gpx}` as before) | Tag from the Map view's log |
 | `map.loadTrackLog` | `{path?}` (without it, a file dialog) | Read a log on a worker thread (app only) → `{loading: path}` |
+| `map.loadFolderTrackLogs` | `{path?, subfolders?}` (default: the folder the Library panel shows, with its own subfolders setting; without `path`, no subfolders) | Read a folder's GPX files on a worker thread (app only) → `{loadingFolder: path}` |
+| `map.trackLog.folderAuto` | `{on?}` (without it, toggles) | Opening the Map view on a folder loads its GPX files (app only) → `{on}` |
 | `map.trackLog.autoTag` / `.setOffset` / `.fit` | `{offset?}` / `{offset?}` / — | The menu's Auto-Tag, Set Time Zone Offset… and Fit Map to Tracklog (app only) |
 
-`map.state` → `trackLog` adds `loading` (the file being read), `drawn` (lines, points handed to the painter, the
+`map.trackLog {folder, subfolders?}` loads a folder's GPX files at once (for scripts) and adds `folder`, `files`,
+`skipped: [{path, error}]` and `unchanged` (no GPX file there, or the same files loaded already) to its answer.
+
+`map.state` → `trackLog` adds `loading` (the file being read), `loadingFolder` (the folder being read), `folderAuto`, `drawn` (lines, points handed to the painter, the
 level's points, zoom, `levelMs`, `clipMs`), `ticks` (the marks on screen) and `onTrack`. Widgets: `map:tracklog`,
 `map:tracklog:<load|info|offset|autoTag|fit|clear|name>`, `map:tracklog:track:<index|all>`, `map:tracklog:recent`,
-`map:tracklog:recent:<index>`, `map:tracklog:recentClear`.
+`map:tracklog:recent:<index>`, `map:tracklog:recentClear`, `map:tracklog:folderAuto`.
 
 The track maths, the loader and the menu are ported from PR #916 (Jason Baldwin); the GPX parser's track indexes,
 names and caps are in the shared craft-metadata library this repository already uses.

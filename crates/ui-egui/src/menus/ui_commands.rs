@@ -95,6 +95,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.location.select", "Select Photos in Saved Location", None, ""),
     ("map.location.new", "New Location…", None, ""),
     ("map.loadTrackLog", "Load Tracklog…", None, ""),
+    ("map.loadFolderTrackLogs", "Load Tracklogs in Folder", None, ""),
+    ("map.trackLog.folderAuto", "Load Tracklogs from the Folder", None, ""),
     ("map.trackLog.autoTag", "Auto-Tag Photos from Map Tracklog", None, ""),
     ("map.trackLog.setOffset", "Set Time Zone Offset…", None, ""),
     ("map.trackLog.fit", "Fit Map to Tracklog", None, ""),

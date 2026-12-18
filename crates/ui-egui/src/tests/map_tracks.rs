@@ -317,3 +317,90 @@ fn recent_tracklogs_follow_a_list_reordered_by_ui_set() {
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }
+
+/// Frames until a folder's GPX files being read on a worker thread have landed (or nothing changed).
+fn wait_folder(h: &mut Headless) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while state(h)["trackLog"]["loadingFolder"].is_string() {
+        assert!(std::time::Instant::now() < end, "the folder's track logs never landed");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.step();
+    }
+    frames(h, 2);
+}
+
+/// Opening the Map view on a folder shows the GPX files in it (and fits the map to them); a folder
+/// without one leaves the map's log alone; the Tracklog menu's Load Tracklogs from the Folder turns
+/// it off, and turning it back on in the Map view looks in the folder at once.
+#[test]
+fn opening_the_map_on_a_folder_loads_its_gpx_files() {
+    let mut h = demo();
+    let trip = temp_gpx("folder-trip", TWO_TRACKS);
+    let trip_dir = trip.parent().unwrap().to_string_lossy().to_string();
+    std::fs::write(trip.parent().unwrap().join("ride.GPX"), TWO_TRACKS.replace("2026-05-01", "2026-05-02")).unwrap();
+    let plain = std::env::temp_dir().join(format!("lc-ui-tracks-folder-none-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&plain);
+    std::fs::create_dir_all(&plain).unwrap();
+
+    // a folder without a GPX file: nothing is loaded, nothing is said
+    h.app.run("view.photoGrid", json!({})).unwrap();
+    h.app.run("library.browse", json!({"path": plain.to_string_lossy()})).unwrap();
+    h.app.run("view.map", json!({})).unwrap();
+    frames(&mut h, 2);
+    wait_folder(&mut h);
+    assert_eq!(state(&mut h)["trackLog"]["loaded"], false);
+
+    // the folder with two: one log of both, the map fitted to it
+    h.app.run("view.photoGrid", json!({})).unwrap();
+    h.app.run("library.browse", json!({"path": trip_dir})).unwrap();
+    let before = state(&mut h)["zoom"].as_f64();
+    h.app.run("view.map", json!({})).unwrap();
+    frames(&mut h, 2);
+    wait_folder(&mut h);
+    let s = state(&mut h);
+    let log = &s["trackLog"];
+    assert_eq!(log["files"].as_array().map(Vec::len), Some(2), "{log}");
+    assert_eq!(log["tracks"].as_array().map(Vec::len), Some(4));
+    assert_ne!(s["zoom"].as_f64(), before, "the map fits the folder's tracks");
+    let toast = h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default();
+    assert!(toast.contains("2 GPX files"), "a toast (a live region) says where the log came from: {toast}");
+    let generation = log["generation"].clone();
+
+    // back to the same folder: not read again; another without GPX files: the log stays
+    h.app.run("view.photoGrid", json!({})).unwrap();
+    frames(&mut h, 1);
+    h.app.run("view.map", json!({})).unwrap();
+    frames(&mut h, 2);
+    wait_folder(&mut h);
+    assert_eq!(state(&mut h)["trackLog"]["generation"], generation);
+    h.app.run("library.browse", json!({"path": plain.to_string_lossy()})).unwrap();
+    frames(&mut h, 2);
+    wait_folder(&mut h);
+    assert_eq!(state(&mut h)["trackLog"]["generation"], generation, "a folder without GPX files changes nothing");
+
+    // turned off: opening the map on the folder leaves the log alone; on again: it is read at once
+    h.app.run("map.trackLog", json!({"clear": true})).unwrap();
+    h.app.run("map.trackLog.folderAuto", json!({"on": false})).unwrap();
+    h.app.run("library.browse", json!({"path": trip_dir})).unwrap();
+    frames(&mut h, 2);
+    wait_folder(&mut h);
+    assert_eq!(state(&mut h)["trackLog"]["loaded"], false);
+    assert_eq!(state(&mut h)["trackLog"]["folderAuto"], false);
+    h.app.run("map.trackLog.folderAuto", json!({"on": true})).unwrap();
+    frames(&mut h, 2);
+    wait_folder(&mut h);
+    assert_eq!(state(&mut h)["trackLog"]["files"].as_array().map(Vec::len), Some(2));
+    let _ = std::fs::remove_dir_all(trip.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&plain);
+}
+
+/// The Tracklog menu shows Load Tracklogs from the Folder as a check box, and a click turns it off.
+#[test]
+fn the_tracklog_menu_turns_folder_loading_off() {
+    let mut h = demo();
+    click(&mut h, "map:tracklog");
+    assert!(widget(&h, "map:tracklog:folderAuto").is_some(), "in the menu with no log loaded");
+    click(&mut h, "map:tracklog:folderAuto");
+    assert_eq!(state(&mut h)["trackLog"]["folderAuto"], false);
+    assert!(!h.app.ui.map.folder_tracks);
+}

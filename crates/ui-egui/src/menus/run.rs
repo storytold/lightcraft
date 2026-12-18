@@ -694,6 +694,8 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         | "map.location.select"
         | "map.location.new"
         | "map.loadTrackLog"
+        | "map.loadFolderTrackLogs"
+        | "map.trackLog.folderAuto"
         // the session's command, then the map's part (fit a new track, drop a load it replaced)
         | "map.trackLog"
         | "map.trackLog.autoTag"
