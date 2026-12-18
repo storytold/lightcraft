@@ -219,6 +219,99 @@ pub fn dcim_in(root: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("DCIM")) && p.is_dir())
 }
 
+/// Collapse `.` and `..` components without touching the filesystem so lexical comparisons don't
+/// mistake `/media/SD/../local/a.jpg` for a file inside `/media/SD`.
+fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(c.as_os_str()),
+            },
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether `path` is equal to or inside `root` by path components (case-insensitive on Windows).
+fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
+    if root.as_os_str().is_empty() || path.as_os_str().is_empty() {
+        return false;
+    }
+    if cfg!(windows) {
+        let mut p = path.components();
+        for rc in root.components() {
+            let Some(pc) = p.next() else { return false };
+            if !pc.as_os_str().to_string_lossy().eq_ignore_ascii_case(&rc.as_os_str().to_string_lossy()) {
+                return false;
+            }
+        }
+        true
+    } else {
+        path.starts_with(root)
+    }
+}
+
+/// Whether `path` lies on (or is the mount point of) any camera or memory card in `devices`.
+///
+/// Resolves canonical paths when both `path` and a device root exist on disk (so symlinks and
+/// aliases like `/var` → `/private/var` match the real volume), falling back to lexical path
+/// normalization otherwise.
+pub fn path_on_device(path: &std::path::Path, devices: &[Device]) -> bool {
+    any_on_device([path], devices)
+}
+
+/// Whether any path in `paths` lies on (or is the mount point of) a camera or memory card in
+/// `devices`.
+pub fn any_on_device<I, P>(paths: I, devices: &[Device]) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let lex_roots: Vec<std::path::PathBuf> =
+        devices.iter().filter(|d| !d.root.is_empty()).map(|d| normalize_lexical(std::path::Path::new(&d.root))).collect();
+    if lex_roots.is_empty() {
+        return false;
+    }
+    let canon_roots: Vec<std::path::PathBuf> =
+        devices.iter().filter(|d| !d.root.is_empty()).filter_map(|d| std::fs::canonicalize(&d.root).ok()).collect();
+    // Canonicalize each parent folder at most once when many files come from the same directory.
+    let mut parent_cache: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> = std::collections::HashMap::new();
+    for item in paths {
+        let path = item.as_ref();
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        if !canon_roots.is_empty() {
+            let canon = match (path.parent(), path.file_name(), std::fs::symlink_metadata(path)) {
+                (Some(parent), Some(name), Ok(meta)) if !parent.as_os_str().is_empty() && !meta.file_type().is_symlink() => {
+                    let entry = parent_cache.entry(parent.to_path_buf()).or_insert_with(|| std::fs::canonicalize(parent).ok());
+                    entry.as_ref().map(|p| p.join(name))
+                }
+                _ => std::fs::canonicalize(path).ok(),
+            };
+            if let Some(canon) = canon {
+                if canon_roots.iter().any(|r| path_within(&canon, r)) {
+                    return true;
+                }
+                continue;
+            }
+        }
+        let lex = normalize_lexical(path);
+        if lex_roots.iter().any(|r| path_within(&lex, r)) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
