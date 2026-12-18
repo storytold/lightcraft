@@ -189,8 +189,17 @@ pub fn readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo) -> String {
         Some(LensSource::File) => crate::i18n::tr("Profile: from the file (the camera's own correction)").to_string(),
         Some(LensSource::Chosen) => crate::i18n::tr_format!("Profile: {} (chosen)", p.meta.lens.trim()),
         Some(LensSource::Database) => {
-            let name = database_name(&p.meta.camera, &p.meta.lens).unwrap_or_else(|| p.meta.lens.trim().to_string());
-            crate::i18n::tr_format!("Profile: {} (lens database)", name)
+            // a lens the file names only by specification has the profile a person chose for its camera and
+            // specification ([`lightcraft_engine::lens_memory`]); the database's own search would name another lens
+            let remembered =
+                lightcraft_engine::lens_memory::LensKey::spec(&p.meta.camera, &p.meta.lens).and_then(|k| lightcraft_engine::lens_memory::get(&k));
+            match remembered {
+                Some(name) => crate::i18n::tr_format!("Profile: {} (your earlier choice)", name),
+                None => {
+                    let name = database_name(&p.meta.camera, &p.meta.lens).unwrap_or_else(|| p.meta.lens.trim().to_string());
+                    crate::i18n::tr_format!("Profile: {} (lens database)", name)
+                }
+            }
         }
         None => {
             use lens_refresh::NoProfile;
@@ -231,6 +240,13 @@ mod tests {
         p.embedded_lens = None;
         p.kind = lightcraft_catalog::MediaKind::Raw;
         assert_eq!(super::readout(&app, &p), "No lens profile found for EF35mm f/1.4L II USM.");
+        // a profile the database gave a photo whose file names its lens only by specification is the one chosen for it
+        let mut by_spec = p.clone();
+        (by_spec.meta.camera, by_spec.meta.lens) = ("Readoutcam RC-1".into(), "24.0-70.0 mm f/2.8".into());
+        by_spec.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Database, ..Default::default() }));
+        let key = lightcraft_engine::lens_memory::LensKey::spec("Readoutcam RC-1", "24.0-70.0 mm f/2.8").unwrap();
+        lightcraft_engine::lens_memory::remember(key, "Readoutcam 24-70mm f/2.8E");
+        assert_eq!(super::readout(&app, &by_spec), "Profile: Readoutcam 24-70mm f/2.8E (your earlier choice)");
         // a JPEG or HEIF the camera made takes no profile: it doesn't say none was found for its lens
         (p.kind, p.format) = (lightcraft_catalog::MediaKind::Image, "JPG".into());
         assert_eq!(super::readout(&app, &p), lightcraft_engine::cmd::lens_refresh::NoProfile::RenderedImage.message());

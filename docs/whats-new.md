@@ -7,6 +7,12 @@
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
   (issue #5622). Spots already saved without a source look as they did.
 
+### A hand-chosen lens profile is remembered for the camera and lens
+- Nikon's DSLRs record only a lens's specification, such as 24-70mm f/2.8, which several lenses share, so LightCraft
+  can't pick the profile itself. When you choose the profile by hand for one photo, the other photos of that camera and
+  specification now get it too, including the ones already in your library, and so do the ones you import later.
+  Settings ▸ General ▸ Lens profiles ▸ Forget Remembered Lens Profiles takes the choices back.
+
 ### Saturated colours keep their depth with imported camera profiles (process 23)
 - A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour
   channel instead of to brightness alone, the way the profile was made to be applied. Saturated colours under a
