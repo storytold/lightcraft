@@ -340,6 +340,9 @@ pub enum Dialog {
         location: String,
         /// "Don't ask again (always merge into the open library)".
         dont_ask: bool,
+        /// Counts and original formats chosen in the file type picker.
+        #[serde(default)]
+        file_types: Box<crate::lightroom_destination::FileTypePicker>,
         /// `Session::library_generation` when the window opened.
         generation: u64,
         /// The other catalogs chosen with this one, imported after it into the same library once the window

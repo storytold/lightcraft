@@ -2,6 +2,8 @@
 //!
 //! Methods (JSON-lines over the host's transport):
 //! - `engine.execute {command, params}` / `ui.menu.invoke`: run any engine or UI command
+//! - `engine.executeWithFileTypes {command, params}`: `engine.execute` for a catalog import with
+//!   `fileTypes` or an inspection with `typesOnly` (an older app refuses it instead of ignoring them)
 //! - `engine.commands`: engine + UI commands with enablement
 //! - `ui.inspect`: UI state, panels, view, canvas/image rects, perf
 //! - `ui.widgets {filter?}`: every registered widget id → rect (sliders, buttons, thumbnails…)
@@ -353,6 +355,43 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
     top_modal == at_layer && !above_modal
 }
 
+/// Older hosts reject the file types method before dispatch, so they cannot
+/// silently ignore a selection and import every file instead.
+fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> {
+    let p = &req.params;
+    let id = p["command"].as_str().or_else(|| p["id"].as_str()).ok_or("missing `command`")?;
+    let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
+    if req.method == "engine.executeWithFileTypes" {
+        match id {
+            "library.importLightroom" | "file.importLightroom" if params.get("fileTypes").is_some() => {}
+            "library.inspectLightroom" if params.get("typesOnly").is_some() => {}
+            _ => return Err("expected a catalog import with fileTypes or an inspection with typesOnly"),
+        }
+    }
+    Ok((id, params))
+}
+
+/// Whether a dialog confirmed over the control channel stays open: the import review, the rule editor and the
+/// one-line prompts stay open on an error, as with their buttons.
+fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Result<T, String>) -> bool {
+    (r.is_err()
+        && (d.waits_for_path_copy()
+            || matches!(
+                d,
+                crate::state::Dialog::Import { .. }
+                    | crate::state::Dialog::SamModel { .. }
+                    | crate::state::Dialog::SmartRules { .. }
+                    | crate::state::Dialog::SaveEffect { .. }
+                    | crate::state::Dialog::CaptureTime { .. }
+                    | crate::state::Dialog::LensDatabase { .. }
+                    // a report that can't be written or opened keeps what was typed (#1128 review)
+                    | crate::state::Dialog::ReportBug { .. }
+                    | crate::state::Dialog::TextPrompt { .. }
+            )))
+        || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
+        || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -361,9 +400,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" | "command" => {
-            let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };
-            let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
+        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => {
+            let (id, params) = match command_request(req) {
+                Ok(command) => command,
+                Err(why) => return err(why),
+            };
             if id == "library.missing" {
                 // looks at every photo's file: on a worker thread, answered when it is done
                 let started = crate::missing_sweep::ask(app, req.reply.clone());
@@ -529,24 +570,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
                     _ => {}
                 }
-                // the import review, the rule editor and the one-line prompts stay open on an error, as with their buttons
-                if (r.is_err()
-                    && (d.waits_for_path_copy()
-                        || matches!(
-                            d,
-                            crate::state::Dialog::Import { .. }
-                                | crate::state::Dialog::SamModel { .. }
-                                | crate::state::Dialog::SmartRules { .. }
-                                | crate::state::Dialog::SaveEffect { .. }
-                                | crate::state::Dialog::CaptureTime { .. }
-                                | crate::state::Dialog::LensDatabase { .. }
-                                // a report that can't be written or opened keeps what was typed (#1128 review)
-                                | crate::state::Dialog::ReportBug { .. }
-                                | crate::state::Dialog::TextPrompt { .. }
-                        )))
-                    || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
-                    || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d))
-                {
+                if dialog_stays_open(app, &d, &r) {
                     app.ui.dialog = Some(d);
                 }
                 wrap(r)
