@@ -12,9 +12,10 @@ pub(super) struct Folder {
 
 impl Folder {
     pub(super) fn create(path: &Path) -> io::Result<Self> {
-        fs::create_dir(path)?;
-        let handle = open_directory(path)?;
-        Ok(Self { path: path.to_owned(), handle })
+        let handle = reserve(path)?;
+        let folder = Self { path: path.to_owned(), handle };
+        folder.check()?;
+        Ok(folder)
     }
 
     fn check(&self) -> io::Result<()> {
@@ -33,7 +34,9 @@ impl Folder {
             self.check()?;
             #[cfg(unix)]
             self.write_at(name, data)?;
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            self.write_named(&path, data)?;
+            #[cfg(not(any(unix, windows)))]
             lightcraft_catalog::safe_file::write_new(&path, data)?;
             self.check()
         };
@@ -46,7 +49,6 @@ impl Folder {
     #[cfg(unix)]
     fn write_at(&self, name: &str, data: &[u8]) -> io::Result<()> {
         use rustix::fs::{AtFlags, Mode, OFlags, fstat, linkat, openat, statat, unlinkat};
-        use std::io::{Read, Seek, Write};
 
         let dir = &self.handle;
         let temp = format!(".{name}.tmp");
@@ -55,18 +57,9 @@ impl Folder {
         let held = fstat(&file)?;
         let ours = || statat(dir, temp.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| (s.st_dev, s.st_ino) == (held.st_dev, held.st_ino));
         let mut publish = || -> io::Result<()> {
-            file.write_all(data)?;
-            file.sync_all()?;
-            file.rewind()?;
-            let mut buf = vec![0; data.len().clamp(1, 64 * 1024)];
-            for chunk in data.chunks(buf.len()) {
-                file.read_exact(&mut buf[..chunk.len()])?;
-                if &buf[..chunk.len()] != chunk {
-                    return Err(io::Error::other("gallery file failed read-back verification"));
-                }
-            }
+            write_verified(&mut file, data)?;
             self.check()?;
-            if !ours() || file.metadata()?.len() != data.len() as u64 {
+            if !ours() {
                 return Err(io::Error::other("gallery file changed during export"));
             }
             // Some removable volumes do not support hard links.
@@ -89,6 +82,85 @@ impl Folder {
         let _ = dir.sync_all();
         result
     }
+
+    /// An empty index would identify a partial gallery as finished. Publish the
+    /// verified file by a no-replace move even on Windows volumes without hard links.
+    #[cfg(any(windows, all(unix, test)))]
+    fn write_named(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.path)?;
+        write_verified(file.as_file_mut(), data)?;
+        self.check()?;
+        file.persist_noclobber(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn write_verified(file: &mut File, data: &[u8]) -> io::Result<()> {
+    use std::io::{Read, Seek, Write};
+    file.write_all(data)?;
+    file.sync_all()?;
+    file.rewind()?;
+    let mut buf = vec![0; data.len().clamp(1, 64 * 1024)];
+    for chunk in data.chunks(buf.len()) {
+        file.read_exact(&mut buf[..chunk.len()])?;
+        if &buf[..chunk.len()] != chunk {
+            return Err(io::Error::other("gallery file failed read-back verification"));
+        }
+    }
+    if file.metadata()?.len() != data.len() as u64 {
+        return Err(io::Error::other("gallery file changed during export"));
+    }
+    Ok(())
+}
+
+/// The no-replace move reserves the destination. Hold the directory *before*
+/// that move, so reopening the chosen name can never adopt a replacement.
+#[cfg(any(unix, windows))]
+fn reserve(path: &Path) -> io::Result<File> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    claim(stage(parent)?, path)
+}
+
+#[cfg(any(unix, windows))]
+fn stage(parent: &Path) -> io::Result<tempfile::NamedTempFile<File>> {
+    // Keep ownership of cleanup. A replacement at the staging name is not ours.
+    tempfile::Builder::new().prefix(".gallery-").rand_bytes(16).disable_cleanup(true).make_in(parent, staging_directory)
+}
+
+#[cfg(any(unix, windows))]
+fn claim(staging: tempfile::NamedTempFile<File>, path: &Path) -> io::Result<File> {
+    if !same_directory(staging.as_file(), staging.path())? || fs::read_dir(staging.path())?.next().is_some() {
+        return Err(io::Error::other("the staging folder changed during gallery export"));
+    }
+    let handle = staging.persist_noclobber(path).map_err(|e| {
+        // Never recursively clean up a directory a different writer could have populated.
+        if same_directory(e.file.as_file(), e.file.path()).unwrap_or(false) {
+            let _ = fs::remove_dir(e.file.path());
+        }
+        e.error
+    })?;
+    #[cfg(windows)]
+    let handle = {
+        // The staging handle allows our move. Deny further moves before dropping it.
+        let locked = open_directory(path)?;
+        if !same_windows_file(&handle, &locked)? {
+            return Err(io::Error::other("the destination folder changed during gallery export"));
+        }
+        locked
+    };
+    Ok(handle)
+}
+
+#[cfg(unix)]
+fn staging_directory(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    fs::DirBuilder::new().mode(0o700).create(path)?;
+    let handle = open_directory(path)?;
+    if handle.metadata()?.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::other("the staging folder changed owners"));
+    }
+    Ok(handle)
 }
 
 #[cfg(unix)]
@@ -106,25 +178,78 @@ fn same_directory(handle: &File, path: &Path) -> io::Result<bool> {
 }
 
 #[cfg(windows)]
+fn staging_directory(path: &Path) -> io::Result<File> {
+    fs::create_dir(path)?;
+    windows_directory(path, 0x0001 | 0x0002 | 0x0004)
+}
+
+#[cfg(windows)]
 fn open_directory(path: &Path) -> io::Result<File> {
+    // Share reads and writes but deny deletion/rename.
+    windows_directory(path, 0x0001 | 0x0002)
+}
+
+#[cfg(windows)]
+fn windows_directory(path: &Path, share: u32) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    // Share reads and writes but deny deletion/rename. Open a reparse point itself.
-    File::options().access_mode(0).share_mode(0x0001 | 0x0002).custom_flags(0x0020_0000 | 0x0200_0000).open(path)
+    // Open a reparse point itself, and allow opening directories.
+    File::options().read(true).share_mode(share).custom_flags(0x0020_0000 | 0x0200_0000).open(path)
 }
 
 #[cfg(windows)]
 fn same_directory(handle: &File, path: &Path) -> io::Result<bool> {
+    Ok(fs::symlink_metadata(path)?.is_dir() && same_windows_file(handle, &open_directory(path)?)?)
+}
+
+#[cfg(windows)]
+fn same_windows_file(first: &File, second: &File) -> io::Result<bool> {
     use winapi_util::file::information;
-    let (a, b) = (information(handle)?, information(&open_directory(path)?)?);
+    let (a, b) = (information(first)?, information(second)?);
     Ok(a.file_index() != 0 && (a.volume_serial_number(), a.file_index()) == (b.volume_serial_number(), b.file_index()))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_directory(_: &Path) -> io::Result<File> {
+fn reserve(_: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(not(any(unix, windows)))]
 fn same_directory(_: &File, _: &Path) -> io::Result<bool> {
     Ok(false)
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn swapping_the_staged_folder_cannot_publish_the_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let gallery = root.path().join("Proofs");
+        let earlier = root.path().join("Earlier");
+        let held = stage(root.path()).unwrap();
+        let name = held.path().to_owned();
+        fs::rename(&name, &earlier).unwrap();
+        fs::create_dir(&name).unwrap();
+        assert!(claim(held, &gallery).is_err());
+        assert!(!gallery.exists());
+        assert!(name.is_dir() && earlier.is_dir());
+    }
+
+    #[test]
+    fn the_index_never_needs_an_empty_final_name_on_a_volume_without_hard_links() {
+        use lightcraft_catalog::safe_file::{fallback_publishes_on_this_thread, without_hard_links};
+        let root = tempfile::tempdir().unwrap();
+        let folder = Folder::create(&fs::canonicalize(root.path()).unwrap().join("Proofs")).unwrap();
+        let index = folder.path.join("index.html");
+        let _no_links = without_hard_links();
+        let before = fallback_publishes_on_this_thread();
+        let page = b"<title>Proofs</title>";
+        folder.write_named(&index, page).unwrap();
+        assert_eq!(fallback_publishes_on_this_thread(), before, "the fallback reserves the index with a zero-length file");
+        assert!(folder.write_named(&index, b"later").is_err());
+        assert_eq!(fs::read(&index).unwrap(), page);
+        assert_eq!(fs::read_dir(&folder.path).unwrap().count(), 1);
+    }
 }

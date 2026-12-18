@@ -6,6 +6,9 @@ Adobe products. Add an entry in the same commit as the asset.
 in the repository is not matched by a path pattern in the first column (`*` = any characters except `/`; a trailing `/`
 covers a whole directory), or if a licence file referenced in the Licence column is missing.
 
+The native gallery exporter uses [tempfile](https://crates.io/crates/tempfile) unmodified,
+Copyright (c) 2015 Steven Allen, under [Apache-2.0](../LICENSE-APACHE). See `NOTICE`.
+
 | Path | Asset | Creator | Source | Licence | Added | Modifications |
 |---|---|---|---|---|---|---|
 | `epaint_default_fonts::EGUI_ICONS`, `epaint_default_fonts::EMOJI_ICON` (dependency font inputs) | egui icon subset and monochrome fallback | John Slegers | [egui 6d518fc](https://github.com/storytold/egui/tree/6d518fc799681571963842f95b55a6b68431b15a/crates/epaint_default_fonts/fonts), [emoji-icon-font](https://github.com/jslegers/emoji-icon-font) | MIT (Copyright (c) 2014 John Slegers; full upstream text in `NOTICE`) | 2026-10-24 (notice audit) | egui-icons.ttf is the five-glyph subset; emoji-icon-font.ttf is the full fallback. Registered by production default font definitions; dependency assets unmodified here, no font file copied into this repository. |
