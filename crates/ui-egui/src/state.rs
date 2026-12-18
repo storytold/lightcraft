@@ -781,6 +781,14 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
+    /// The photo the Masking panel's New Mask tiles were opened for (the New Mask button): they show although the
+    /// photo has masks, and only for that photo. Choosing a tile closes them. Not kept between sessions.
+    #[serde(skip)]
+    pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
+    /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
+    /// `maskEffectsGroup`, `maskDetail`); the others are folded. Only Light is open at first.
+    #[serde(deserialize_with = "lenient_ids")]
+    pub mask_open_groups: Vec<String>,
     /// The Keyword List's open levels (lower-case paths).
     pub keyword_list_open: Vec<String>,
     /// The keyword picked in the Keyword List (− deletes it, Edit edits it).
@@ -1151,6 +1159,8 @@ impl Default for UiState {
             keywording_view: KeywordingView::default(),
             keyword_chips_all: None,
             folded_sections: Vec::new(),
+            mask_create_open: None,
+            mask_open_groups: vec!["maskLight".into()],
             keyword_list_open: Vec::new(),
             keyword_list_selected: None,
             keyword_list_reveal: None,
@@ -1253,6 +1263,18 @@ impl UiState {
         }
     }
 
+    /// Whether a group of the Masking panel's sliders is open.
+    pub fn mask_group_open(&self, id: &str) -> bool {
+        self.mask_open_groups.iter().any(|s| s == id)
+    }
+    pub fn toggle_mask_group(&mut self, id: &str) {
+        if self.mask_group_open(id) {
+            self.mask_open_groups.retain(|s| s != id);
+        } else {
+            self.mask_open_groups.push(id.to_string());
+        }
+    }
+
     pub fn section_open(&self, id: &str) -> bool {
         self.open_sections.iter().any(|s| s == id)
     }
@@ -1329,6 +1351,14 @@ impl UiState {
         self.brush_size = self.brush_size.clamp(0.002, 0.5);
         // (a settings file from before Density has none: the default fills it in)
         self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
+        // (a hand-edited settings file may name a group the Masking panel doesn't have, or one twice)
+        let mut groups: Vec<String> = Vec::new();
+        for id in std::mem::take(&mut self.mask_open_groups) {
+            if crate::panels::masking::is_mask_group(&id) && !groups.contains(&id) {
+                groups.push(id);
+            }
+        }
+        self.mask_open_groups = groups;
         self.sidebar.adopt_collapsed(&std::mem::take(&mut self.collapsed_sidebar));
         self.sidebar.adopt_order_version(self.sidebar_order_version);
         self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);

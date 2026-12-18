@@ -115,7 +115,7 @@ fn mask_tools_stay_centred_across_panel_widths_with_one_accessible_heading() {
         let right = panel.right() - grid.right();
         assert!(left > 0.0 && right > 0.0 && (left - right).abs() <= 2.0, "panel {panel:?}, grid {grid:?}");
         let tree = h.view.accesskit.as_ref().unwrap();
-        let mut titles = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.label() == Some("Create New Mask"));
+        let mut titles = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.label() == Some("Masks"));
         let header = titles.next().expect("the panel title is announced");
         assert_eq!(header.role(), egui::accesskit::Role::Heading);
         assert!(header.bounds().is_some() && titles.next().is_none());
@@ -142,6 +142,8 @@ fn masking_contents_fit_the_right_panel_at_any_width() {
     let long = "The person standing beside the very long fence across the background";
     let r = h.request("engine.execute", json!({"command": "mask.rename", "params": {"id": 1, "name": long}}), T);
     assert_eq!(r["ok"], true, "{r}");
+    // the photo has masks: the tiles are shown once New Mask is open
+    h.app.ui.mask_create_open = h.app.session.active();
     for width in [RIGHT_WIDTH.min, RIGHT_WIDTH.default, 330.0, RIGHT_WIDTH.max] {
         // a long Describe prompt being typed: the field and its Select button stay in the panel
         h.app.ui.describe = Some(("new".into(), long.repeat(2)));
