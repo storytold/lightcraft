@@ -1113,7 +1113,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     f += (1.0 - f) * pf(F_VIG_HL) * sstep(0.4, 1.0, lum);
                 }
                 if (style == 2u) {
-                    d = d * (1.0 - (-amount) * t) + 0.0;
+                    f = 1.0 - (-amount) * t;
+                }
+                if (pu(F_VIG_KEEP) != 0u) {
+                    // the part up to SDR white darkens, the excess above it stays (an SDR-only profile in HDR)
+                    d = min(d, vec3<f32>(1.0)) * f + max(d - 1.0, vec3<f32>(0.0));
                 } else {
                     d = d * f;
                 }

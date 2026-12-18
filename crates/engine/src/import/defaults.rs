@@ -73,8 +73,10 @@ impl ImportDefaults {
 }
 
 /// Give a freshly imported photo its default settings: the camera defaults, then the matching
-/// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look.
-pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
+/// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look. Returns whether the photo
+/// kept its own profile because the preset's is made for another camera ([`crate::presets::apply_preset_to_photo`]),
+/// for the import's `keptOwnProfile`.
+pub fn apply_import_defaults(s: &Session, p: &mut Photo) -> bool {
     // metadata defaults fill gaps only: the file's own copyright / creator win
     let d = &s.import_defaults;
     if p.meta.copyright.trim().is_empty() && !d.copyright.trim().is_empty() {
@@ -86,25 +88,30 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
     if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
-    apply_import_look(s, p);
+    apply_import_look(s, p)
 }
 
 /// The develop part of [`apply_import_defaults`]: the camera defaults, then the matching default preset,
-/// remembered as the photo's import look. The photo's metadata is left as it is.
-pub fn apply_import_look(s: &Session, p: &mut Photo) {
+/// remembered as the photo's import look. The photo's metadata is left as it is. Returns whether the photo kept its
+/// own profile because the preset's is made for another camera, as [`apply_import_defaults`] does.
+pub fn apply_import_look(s: &Session, p: &mut Photo) -> bool {
     let base = p.camera_defaults();
     // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
     let raw = p.develops_raw();
     let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
     match preset {
         Some(pr) => {
-            let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p)));
+            let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
+            let (look, kept) = crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p), &fits);
+            let look = std::sync::Arc::new(look);
             p.develop = look.clone();
             p.import_look = (*look != base).then_some(look);
+            kept
         }
         None => {
             p.develop = std::sync::Arc::new(base);
             p.import_look = None;
+            false
         }
     }
 }

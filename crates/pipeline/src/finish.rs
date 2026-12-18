@@ -60,6 +60,9 @@ pub struct Vig {
     pub power: f32,
     pub highlights: f32,
     pub style: VignetteStyle,
+    /// Darken only up to SDR white and keep the excess above it as it is: an HDR render with a profile made for SDR
+    /// only ([`crate::imported::Registration::sdr_only`]), whose look's vignette must not take the headroom away.
+    pub keep_headroom: bool,
 }
 
 /// A vignette's falloff over the summed per-axis terms, with the band edges raised to the power once.
@@ -119,6 +122,7 @@ fn vignette(s: &DevelopSettings) -> Option<Vig> {
             power: if r >= 0.0 { 2.0 } else { 2.0 + (-r) * 6.0 },
             highlights: (v.highlights / 100.0) as f32,
             style: v.style,
+            keep_headroom: false,
         }
     })
 }
@@ -408,14 +412,24 @@ impl FinishParams {
             tone: base_tone(s, info, peak),
             rgb_tone: profile_rgb || crate::default_tone::for_source(s, info).is_some(),
             light: crate::light_v3::LightOps::new(s, info),
-            lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
+            // (from the job's snapshot of the imported profiles, never a later lookup)
+            lut: info.profiles.lut(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             mixer_stage: crate::mixer_stage::MixerStage::new(s),
             sample_at_curve_stage: false,
             curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
-            vig: if effects { vignette(s) } else { None },
+            vig: if effects {
+                // (a profile made for SDR only shapes the range up to SDR white: its photo's vignette leaves the HDR
+                // headroom above it, from the job's snapshot of the imported profiles; only while the profile is in
+                // the render: at an Amount that applies none of it, or when the photo's own point curve blocks all of
+                // it, the photo's own vignette is as without it)
+                let sdr_only = peak > 1.0 && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applied_to(s, s.profile.amount));
+                vignette(s).map(|v| Vig { keep_headroom: sdr_only, ..v })
+            } else {
+                None
+            },
             to_out: space.from_working(),
             out_luma: space.luma(),
             out_trc: space.trc(),
@@ -817,11 +831,13 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                         if v.style == VignetteStyle::HighlightPriority {
                             f += (1.0 - f) * v.highlights * smooth(0.4, 1.0, lum);
                         }
-                        if v.style == VignetteStyle::PaintOverlay {
-                            d = d.map(|c| c * (1.0 - (-v.amount) * t) + 0.0);
+                        let f = if v.style == VignetteStyle::PaintOverlay { 1.0 - (-v.amount) * t } else { f };
+                        d = if v.keep_headroom {
+                            // the part up to SDR white darkens, the excess above it stays
+                            d.map(|c| c.min(1.0) * f + (c - 1.0).max(0.0))
                         } else {
-                            d = d.map(|c| c * f);
-                        }
+                            d.map(|c| c * f)
+                        };
                     } else if hdr {
                         // lighten towards SDR white; never pull HDR highlights down to it
                         d = d.map(|c| c + (1.0 - c).max(0.0) * v.amount * t * 0.85);
@@ -1494,7 +1510,7 @@ mod tests {
         let vigs = [(2.0, 1.0, 0.25, 0.6), (2.0, 0.5, 0.3, 0.8), (5.0, 1.0, 0.3, 0.5), (5.0, 0.0, 0.4, 0.7)];
         for aspect in [1.5f32, 0.6] {
             for (power, aspect_mix, start, width) in vigs {
-                let v = Vig { amount: -0.5, start, width, aspect_mix, power, highlights: 0.0, style: VignetteStyle::default() };
+                let v = Vig { amount: -0.5, start, width, aspect_mix, power, highlights: 0.0, style: VignetteStyle::default(), keep_headroom: false };
                 let f = VigFalloff::new(&v, aspect);
                 for y in 0..vh as usize {
                     for x in 0..vw as usize {

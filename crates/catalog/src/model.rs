@@ -419,6 +419,13 @@ pub struct Photo {
     /// unedited, and Reset returns to them.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::shared::deserialize_optional")]
     pub import_look: Option<Arc<DevelopSettings>>,
+    /// The photo's profile id when another app's XMP sidecar (one without LightCraft's develop settings, `lc:settings`)
+    /// was last read into it: an import, Read Metadata from File, a re-read. LightCraft's read never applies that
+    /// sidecar's profile reference (`crs:Look`), so its first save beside it keeps the reference while the photo still
+    /// has this profile, and removes it once the profile changed (the engine's sidecar save). `None` when no such
+    /// sidecar was read, or a save has since written LightCraft's settings beside the reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_read_profile: Option<String>,
     /// Assisted culling scores (`None` until analysed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Analysis>,
@@ -559,6 +566,7 @@ impl Photo {
             copy_of: None,
             copy_name: None,
             import_look: None,
+            sidecar_read_profile: None,
             analysis: None,
             preview_only: None,
             preview_checked: String::new(),

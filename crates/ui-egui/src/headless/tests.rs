@@ -1503,6 +1503,7 @@ fn profile_browser_with_a_large_lut_pack_builds_only_visible_cells() {
             name: format!("Portra {i:03}"),
             group: PACK.into(),
             file: String::new(),
+            look: None,
         });
     }
     h.request("ui.set", json!({"view": "detail"}), t);
@@ -1544,6 +1545,7 @@ fn a_focused_profile_cell_stays_built_when_scrolled_out_of_view() {
             name: format!("Look {i:03}"),
             group: "Film Pack".into(),
             file: String::new(),
+            look: None,
         });
     }
     h.request("ui.set", json!({"view": "detail"}), t);

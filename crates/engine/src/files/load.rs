@@ -292,6 +292,8 @@ fn load_bytes_now(
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
                 native_size: None,
+                // (the render job's snapshot: `MediaCache::with_profiles`)
+                profiles: Default::default(),
             },
             used_reduced,
         ));

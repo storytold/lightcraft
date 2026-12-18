@@ -765,6 +765,10 @@ pub struct UiState {
     /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
     #[serde(skip)]
     pub kept_wb_toast: Option<(String, f64)>,
+    /// The error a Read Metadata from File left for photos it couldn't read, with its expiry. Drawn (and announced) on
+    /// its own line under the toast, so the same read's kept-profile notice in the toast stays beside it.
+    #[serde(skip)]
+    pub metadata_failed_toast: Option<(String, f64)>,
     /// The result of the last Find Missing Photos (it searches in the background).
     #[serde(skip)]
     pub last_find_missing: Option<serde_json::Value>,
@@ -1106,6 +1110,7 @@ impl Default for UiState {
             reference: None,
             toast: None,
             kept_wb_toast: None,
+            metadata_failed_toast: None,
             last_find_missing: None,
             last_find_missing_result: None,
             #[cfg(test)]
