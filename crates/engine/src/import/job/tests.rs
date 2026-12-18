@@ -28,6 +28,25 @@ fn restore_rechecks_a_known_name_replaced_by_a_symlink_between_chunks() {
     assert!(super::RestorePaths::for_batch(index).contains(&incoming.to_string_lossy()));
 }
 
+#[cfg(unix)]
+#[test]
+fn restore_tracks_a_changed_intermediate_link_in_another_directory() {
+    use std::os::unix::fs::symlink;
+    let dir = crate::tests::TestDir::new("restore-link-chain");
+    let folder = dir.join("catalog");
+    std::fs::create_dir(&folder).unwrap();
+    let (known, bridge, old, new) = (folder.join("known"), dir.join("bridge"), dir.join("old"), dir.join("new"));
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&new, b"new").unwrap();
+    symlink(&old, &bridge).unwrap();
+    symlink(&bridge, &known).unwrap();
+    let mut index = super::RestorePaths::default();
+    index.add(known.to_string_lossy().into_owned());
+    std::fs::remove_file(&bridge).unwrap();
+    symlink(&new, &bridge).unwrap();
+    assert!(super::RestorePaths::for_batch(Arc::new(index)).contains(&new.to_string_lossy()));
+}
+
 #[test]
 fn cancel_during_local_verification_keeps_only_the_completed_conversion() {
     use crate::import::{ImportJob, ImportMode, ImportOptions, commit_prepared, import_with};
@@ -46,7 +65,9 @@ fn cancel_during_local_verification_keeps_only_the_completed_conversion() {
         ..Default::default()
     };
     let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
-    let mut prepared = job.prepare(&[dng, raw.to_string_lossy().into()], &AtomicBool::new(false));
+    let twin = dir.join("twin.dng");
+    std::fs::copy(&dng, &twin).unwrap();
+    let mut prepared = job.prepare_files(vec![dng, twin.to_string_lossy().into(), raw.to_string_lossy().into()], &AtomicBool::new(false));
     // Replay the point between finishing the copy and checking the promotion.
     assert!(prepared.restore_checks.remove(&id).is_some());
     job.verify_promotion_owners(&mut prepared, &AtomicBool::new(true));
@@ -54,7 +75,9 @@ fn cancel_during_local_verification_keeps_only_the_completed_conversion() {
     let result = commit_prepared(&mut s, &opts, job.now(), prepared).unwrap();
     assert!(s.catalog.photo(id).unwrap().local);
     assert_eq!(result.imported.len(), 1);
-    assert!(result.duplicates.is_empty() && result.failed.is_empty());
+    assert!(result.failed.is_empty(), "{result:?}");
+    assert_eq!(result.duplicates.len(), 1);
+    assert_eq!(result.duplicates[0].existing, Some(result.imported[0]));
 }
 
 /// Synthetic raw, bounded decoder and camera JPEG, with reads counted independently of pixels.

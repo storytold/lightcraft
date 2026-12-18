@@ -361,7 +361,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 // A stale RAW hash rules out reusing faces, but Redo still
                 // has to check the destination against the verified DNG.
                 let input = plan.input_stamp.filter(|_| super::missing::stored_hash(previous).is_none_or(|h| h == plan.input_hash));
-                verified.insert(*id, (plan.original.clone(), input, output_stamp));
+                verified.insert(
+                    *id,
+                    crate::ConversionProof { raw: plan.original.clone(), before: input, after: output_stamp, hash: plan.output_hash.clone() },
+                );
             }
         }
         converted.push(json!({"id": plan.id.0, "path": plan.dng.path, "original": plan.original, "reused": plan.reused}));

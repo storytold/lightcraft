@@ -2169,6 +2169,22 @@ fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
 }
 
 #[test]
+fn redo_accepts_the_returned_verified_dng_after_refusing_a_replacement() {
+    let dir = super::TestDir::new("returned-dng");
+    let (mut s, id) = shot_nef_session(&dir);
+    let result = s.execute("photo.convertToDng", &json!({"ids":[id.0]})).unwrap();
+    let dng = result["converted"][0]["path"].as_str().unwrap();
+    let bytes = std::fs::read(dng).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::write(dng, vec![1; bytes.len()]).unwrap();
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+    std::fs::write(dng, bytes).unwrap();
+    let checked = std::thread::spawn(s.dng_redo_job().unwrap()).join().unwrap().unwrap();
+    checked.finish(&mut s).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().library_file(), Some(dng));
+}
+
+#[test]
 fn redo_checks_the_dng_even_when_the_raw_changed_before_conversion() {
     let dir = super::TestDir::new("stale-conversion-history");
     let (mut s, id) = shot_nef_session(&dir);
