@@ -2500,6 +2500,165 @@ fn external_edit_proves_a_trashed_copy_changed_behind_a_stale_hash() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A valid 20x10 TIFF: what another editor saves over a copy after cropping it.
+fn cropped_tiff() -> Vec<u8> {
+    let (w, h) = (20usize, 10usize);
+    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 11) as u8, (i / w * 13) as u8, 200, 255]).collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    lightcraft_codecs::encode_tiff(
+        &lightcraft_codecs::EncodeImage::rgba8(&img),
+        lightcraft_codecs::TiffCompression::default(),
+        &lightcraft_codecs::EncodeMeta::default(),
+    )
+    .unwrap()
+}
+
+/// A library photo `id` with an edit copy rendered and then moved to Recently Deleted → (session, original, the trashed
+/// copy, its path, the folder).
+fn trashed_edit_copy(tag: &str) -> (Session, PhotoId, PhotoId, String, PathBuf) {
+    let dir = temp_dir(tag);
+    let src = dir.join("beach.png");
+    write_png(&src, 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+    let first_path = first["path"].as_str().unwrap().to_string();
+    let first_id = PhotoId(first["id"].as_u64().unwrap());
+    s.execute("photo.delete", &json!({"ids": [first_id.0]})).unwrap();
+    assert!(s.catalog.photo(first_id).unwrap().deleted);
+    (s, orig, first_id, first_path, dir)
+}
+
+/// Review of #5593 (r8): the trashed copy was overwritten with a valid TIFF of other dimensions. Edit In proves it is
+/// no copy of the render and adds the render, but never reloads the trashed record: it stays in Recently Deleted
+/// exactly as it was (record and file), and a warning names it. Before, the stale-match loop ran Reload from Disk on it,
+/// which reads deleted photos too, so the trashed record took the new file's size, dimensions and hash.
+#[test]
+fn external_edit_never_reloads_a_trashed_copy_changed_into_a_readable_file() {
+    let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-trashed-readable");
+    let cropped = cropped_tiff();
+    std::fs::write(&first_path, &cropped).unwrap();
+    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
+    let undo_before = s.undo.len();
+    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("Edit In adds the render");
+    assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
+    assert_ne!(again["id"], json!(first_id.0), "{again}");
+    assert_ne!(again["path"], json!(first_path), "{again}");
+    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "the trashed record is left as it was");
+    assert_eq!(std::fs::read(&first_path).unwrap(), cropped, "and its file");
+    let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("a warning: {again}"));
+    assert_eq!(warnings.len(), 1, "{again}");
+    assert_eq!(warnings[0]["id"], json!(first_id.0));
+    assert_eq!(warnings[0]["path"], json!(first_path));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Review of #5593 (r8): the trashed copy's path still exists but can't be read (here a folder stands where its file
+/// was). An existing file that can't be read proves nothing: Edit In leaves the trashed record in Recently Deleted as
+/// it was, warns about it and adds the render. Before, the read error counted as "same bytes", so the record was restored,
+/// then rejected by the reuse check, and Edit In failed with the photo out of Recently Deleted.
+#[test]
+fn external_edit_leaves_a_trashed_copy_it_cannot_read_deleted() {
+    let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-trashed-unreadable");
+    std::fs::remove_file(&first_path).unwrap();
+    std::fs::create_dir(&first_path).unwrap();
+    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
+    let undo_before = s.undo.len();
+    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("Edit In adds the render");
+    assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
+    assert_ne!(again["id"], json!(first_id.0), "{again}");
+    let path = again["path"].as_str().unwrap();
+    assert!(std::path::Path::new(path).is_file(), "{again}");
+    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "left deleted, as it was");
+    let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("a warning: {again}"));
+    assert_eq!(warnings.len(), 1, "{again}");
+    assert_eq!(warnings[0]["id"], json!(first_id.0));
+    assert_eq!(warnings[0]["path"], json!(first_path));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Review of #5593 (r8): more photos hold the render's stale content hash than Edit In examines (`MAX_STALE_MATCHES`),
+/// and the one import meets after the last retry is a changed copy in Recently Deleted. Edit In gives up with an error,
+/// and that copy, which it never proved, stays in Recently Deleted as it was. Before, the step after the loop restored
+/// whatever trashed photo the last import met without checking it; the reuse check then rejected it, so Edit In failed
+/// with that photo back in the library. With exactly `MAX_STALE_MATCHES` changed photos the last retry adds the render.
+#[test]
+fn external_edit_never_restores_a_trashed_match_it_did_not_examine() {
+    for changed in [crate::cmd::convert::MAX_STALE_MATCHES, crate::cmd::convert::MAX_STALE_MATCHES + 1] {
+        let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy(&format!("extedit-trashed-cap-{changed}"));
+        // more copies of the same render, each added with the content hash the trashed copy holds
+        let mut held = vec![first_id.0];
+        for n in 2..=changed {
+            let path = dir.join(format!("beach-Edit-{n}.tif")).to_string_lossy().to_string();
+            std::fs::copy(&first_path, &path).unwrap();
+            let added = s.execute("library.import", &json!({"paths": [path], "staleContent": held})).unwrap();
+            held.push(added["imported"][0].as_u64().expect("a photo of its own"));
+            std::fs::write(&path, format!("edited in another app {n}")).unwrap();
+        }
+        let hash = s.catalog.photo(first_id).unwrap().content_hash.clone();
+        assert!(held.iter().all(|id| s.catalog.photo(PhotoId(*id)).unwrap().content_hash == hash), "all hold the render's hash");
+        std::fs::write(&first_path, b"edited in another app").unwrap();
+        let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
+        let undo_before = s.undo.len();
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let files_before = files();
+        let r = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
+        if changed > crate::cmd::convert::MAX_STALE_MATCHES {
+            assert!(r.is_err(), "too many changed copies: {r:?}");
+            assert_eq!(s.undo.len(), undo_before, "nothing to undo");
+            assert_eq!(files(), files_before, "no stray render");
+        } else {
+            let again = r.unwrap_or_else(|e| panic!("the last retry adds the render: {e}"));
+            assert!(!held.contains(&again["id"].as_u64().unwrap()), "{again}");
+            assert_eq!(again["warnings"].as_array().map(Vec::len), Some(changed), "one warning per changed copy: {again}");
+            assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
+        }
+        let at = format!("{changed} changed copies");
+        assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "{at}: still in Recently Deleted, as it was");
+        assert_eq!(std::fs::read(&first_path).unwrap(), b"edited in another app");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Review of #5593 (r8): an unrelated photo in Recently Deleted holds exactly the render's bytes. Same bytes don't make
+/// it this photo's edit copy, so Edit In fails cleanly as it does for such a photo in the library: nothing restored,
+/// nothing on the undo stack, no stray render. (Adding the render as a new photo instead would replace that trashed photo,
+/// as import does for a new file with a trashed photo's content.) Before, it was restored before the edit-copy check
+/// rejected it, so Edit In failed with the unrelated photo back in the library and the restore on the undo stack.
+#[test]
+fn external_edit_never_restores_an_unrelated_trashed_photo_with_the_same_bytes() {
+    for name in ["holiday.tif", "beach-Edit-backup.tif"] {
+        let dir = temp_dir("extedit-unrelated-trashed");
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({})).unwrap();
+        let first_path = first["path"].as_str().unwrap().to_string();
+        let unrelated = dir.join(name);
+        std::fs::copy(&first_path, &unrelated).unwrap();
+        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+        let _ = std::fs::remove_file(&first_path);
+        let imported = s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
+        let other = PhotoId(imported["imported"][0].as_u64().expect("the unrelated photo is imported"));
+        s.execute("photo.delete", &json!({"ids": [other.0]})).unwrap();
+        let before = serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap();
+        assert!(s.catalog.photo(other).unwrap().deleted);
+        s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+        let undo_before = s.undo.len();
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let files_before = files();
+        let r = s.execute("photo.editExternal", &json!({}));
+        assert!(r.is_err(), "{name}: not reused: {r:?}");
+        assert_eq!(serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap(), before, "{name}: still in Recently Deleted");
+        assert_eq!(s.undo.len(), undo_before, "{name}: nothing to undo");
+        assert_eq!(files(), files_before, "{name}: no stray render");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Issue #3617, review of #3628: the unchanged copy was moved to Recently Deleted and its file is gone. Import then
 /// restores that photo by pointing it at the file just rendered, so that file must be kept.
 #[test]
