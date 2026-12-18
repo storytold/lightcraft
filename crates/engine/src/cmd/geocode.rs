@@ -130,7 +130,15 @@ fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
 fn pump_fill(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(mut job) = s.place_names.fill_job.take() else {
         // no job: how the last one ended, if it did so without its starter asking (cancelled, or saved elsewhere)
+        // (a saved job says whether its save reached the library as of now: a write that failed after the
+        // command answered, or a retry that worked since, shows here)
+        let unsaved = s.unsaved().is_some();
         return Ok(match &s.place_names.last_fill {
+            Some(last) if last.get("changed").is_some() => {
+                let mut last = last.clone();
+                last["saved"] = json!(!unsaved);
+                json!({"active":false,"last":last})
+            }
             Some(last) => json!({"active":false,"last":last}),
             None => json!({"active":false}),
         });
@@ -152,7 +160,10 @@ fn pump_fill(s: &mut Session, _: &Value) -> Result<Value> {
 fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "metadata.applyLocations";
     // `job` (from metadata.fillLocations) binds the save to that Fill view: another one started since is left alone
-    let wanted = p.get("job").and_then(Value::as_u64);
+    let wanted = match p.get("job") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, format!("`job` is a Fill view's number from metadata.fillLocations, not {v}")))?),
+    };
     match (&s.place_names.fill_job, wanted) {
         (None, _) => {
             let ended = s.place_names.last_fill.as_ref().filter(|l| wanted.is_none_or(|w| l["job"] == w)).map(|l| format!(" (it ended: {l})"));
@@ -203,13 +214,44 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
         s.place_names.last_fill = Some(json!({"job":job_id,"saved":false,"error":e.to_string()}));
         return Err(e);
     }
-    s.place_names.last_fill = Some(json!({"job":job_id,"saved":true,"changed":changed,"total":total}));
+    // (whether it reached the library is known only once the command's write is done: metadata.pumpLocations says)
+    s.place_names.last_fill = Some(json!({"job":job_id,"changed":changed,"total":total}));
     Ok(json!({"complete":true,"changed":changed,"total":total,"job":job_id}))
 }
 
+impl PlaceNames {
+    /// A change about to be committed: note each field the running Fill view found empty that it gives a value,
+    /// so a clear after it stays cleared even when no pump looked in between (CodeRabbit on #3761).
+    pub(crate) fn note_edit(&mut self, op: &Op) {
+        if let Some(job) = self.fill_job.as_mut() {
+            job.note(op);
+        }
+    }
+}
+
 impl FillJob {
+    /// [`PlaceNames::note_edit`] for one op.
+    fn note(&mut self, op: &Op) {
+        match op {
+            Op::SetMeta { id, meta } => {
+                let Some(was) = self.empty.get(id) else { return };
+                for (i, (empty, value)) in was.iter().zip([&meta.city, &meta.state, &meta.country]).enumerate() {
+                    if *empty && !value.trim().is_empty() {
+                        self.typed.insert((*id, i));
+                    }
+                }
+            }
+            Op::Batch { ops } => {
+                for op in ops {
+                    self.note(op);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Note the fields that were empty when the job started and hold a value now (the user typed them), from the
-    /// photos whose metadata changed since the last look. A field typed and cleared between two looks goes unseen.
+    /// photos whose metadata changed since the last look ([`FillJob::note`] sees each edit as it is made).
     fn observe(&mut self, catalog: &lightcraft_catalog::Catalog) {
         let changed = catalog.photos_changed_since(self.seen, lightcraft_catalog::Aspects::META);
         self.seen = catalog.revision;
@@ -644,6 +686,43 @@ mod tests {
         s.execute("metadata.applyLocations", &json!({})).unwrap();
         let m = &s.catalog.photo(PhotoId(1)).unwrap().meta;
         assert_eq!((m.city.as_str(), m.country.as_str()), ("", "France"), "the cleared city stays cleared; the untouched country is filled");
+    }
+
+    /// CodeRabbit on #3761: the same with no pump between the typing and the clear.
+    #[test]
+    fn a_field_typed_then_cleared_between_two_pumps_stays_cleared() {
+        let dir = dataset("typed-cleared-unpumped-fill");
+        let mut s = Session::new();
+        for id in 1..=3 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap();
+        for city in ["Custom", ""] {
+            let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+            meta.city = city.into();
+            s.commit("test", Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+        }
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        let m = &s.catalog.photo(PhotoId(1)).unwrap().meta;
+        assert_eq!((m.city.as_str(), m.country.as_str()), ("", "France"), "the cleared city stays cleared; the untouched country is filled");
+        assert!(!s.catalog.photo(PhotoId(2)).unwrap().meta.city.is_empty(), "an untouched photo is filled");
+    }
+
+    /// CodeRabbit on #3761: a `job` that is not a Fill view's number is refused, not read as "any".
+    #[test]
+    fn a_malformed_job_is_refused() {
+        let dir = dataset("malformed-job-fill");
+        let mut s = Session::new();
+        view_photo(&mut s, 1, "/photos/1.jpg", Some((48.86, 2.34)));
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap();
+        for job in [json!("1"), json!(-1), json!(1.5)] {
+            assert!(s.execute("metadata.applyLocations", &json!({"job": job})).is_err(), "{job}");
+        }
+        assert!(s.catalog.photo(PhotoId(1)).unwrap().meta.city.is_empty(), "nothing saved");
     }
 
     /// CodeRabbit on #3761: a cancelled job does not block the next start, and a save names the job it is for.

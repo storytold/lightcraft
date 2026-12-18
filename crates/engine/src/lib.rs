@@ -1065,6 +1065,8 @@ impl Session {
     }
 
     fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb) -> Result<()> {
+        // a running Fill view sees each place field typed while it runs (cmd::geocode)
+        self.place_names.note_edit(&op);
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
         // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
         self.auto_wb_memo.clear();

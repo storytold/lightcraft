@@ -27,6 +27,7 @@ batch of lookups, changes no photo and is not journaled; it answers `ready` once
 `metadata.applyLocations` saves the places as one undo step (finishing any lookups still to do) and is
 the step recorded in the command journal. `metadata.fillLocations` answers a `job` number: pass it to
 `metadata.applyLocations` so the save cannot take a later Fill view, and read `last` from
-`metadata.pumpLocations` to learn how a job ended when the desktop saved or dropped it first. A field that was
-empty at the start, typed and then cleared stays cleared. The desktop pumps the job automatically and saves
+`metadata.pumpLocations` to learn how a job ended when the desktop saved or dropped it first; for a saved job its
+`saved` says whether the library has the save as of that call. A `job` that is not such a number is refused. A
+field that was empty at the start, typed and then cleared stays cleared, whether or not a pump ran in between. The desktop pumps the job automatically and saves
 it when it is ready; it is listed/cancellable through the existing `activity.list` / `activity.cancel` commands.
