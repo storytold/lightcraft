@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### The Before view no longer shows your edits while it renders
+- Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
+  longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
+  the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
+  rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
+  original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
