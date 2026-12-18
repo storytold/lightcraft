@@ -124,9 +124,8 @@ fn preview_count(h: &Headless) -> u64 {
         .expect("visible matching photo count")
 }
 
-#[test]
-fn smart_album_preview_and_confirmation_keep_the_saved_jpeg_filter_until_removed() {
-    use lightcraft_catalog::{AlbumId, MediaKind, Op, Photo, PhotoId, Source};
+fn jpeg_and_raw() -> lightcraft_engine::Session {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
     let mut s = lightcraft_engine::Session::new();
     for (id, format, kind) in [(1, "JPEG", MediaKind::Image), (2, "RAW", MediaKind::Raw)] {
         let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, format, format, 64, 64, "2026-01-01T00:00:00");
@@ -134,6 +133,40 @@ fn smart_album_preview_and_confirmation_keep_the_saved_jpeg_filter_until_removed
         photo.rating = 5;
         s.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
     }
+    s
+}
+
+#[test]
+fn editing_a_jpeg_view_of_a_raw_album_does_not_widen_the_empty_intersection() {
+    let mut s = jpeg_and_raw();
+    let raw = s.execute("album.createSmart", &json!({"name":"Raw","rules":{"kind":"raw"}})).unwrap();
+    s.execute("library.source", &json!({"kind":"album","id":raw["id"]})).unwrap();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let saved = s.execute("album.createSmart", &json!({"name":"JPEG in Raw"})).unwrap();
+    assert_eq!(saved["count"], 0);
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    for clear_kind in [false, true] {
+        h.app.run("dialog.smartAlbum", json!({"id":saved["id"]})).unwrap();
+        set_rules(&mut h, vec![rule(5)]);
+        assert_eq!(preview_count(&h), 0);
+        if clear_kind {
+            let toggle = widget(&h, "field:smartKind").center();
+            pointer(&mut h, toggle, Some(true));
+            h.step();
+            release(&mut h, toggle);
+            assert_eq!(preview_count(&h), 1, "clearing Raw admits the JPEG only");
+        }
+        let expected = preview_count(&h);
+        let dlg = h.app.ui.dialog.take().unwrap();
+        assert_eq!(crate::dialogs::confirm_dialog(&mut h.app, &dlg).unwrap()["count"], expected);
+    }
+}
+
+#[test]
+fn smart_album_preview_and_confirmation_keep_the_saved_jpeg_filter_until_removed() {
+    use lightcraft_catalog::AlbumId;
+    let mut s = jpeg_and_raw();
     s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
     let id = s.execute("album.createSmart", &json!({"name":"JPEG only"})).unwrap()["id"].as_u64().unwrap();
     s.execute("library.clearFilter", &json!({})).unwrap();

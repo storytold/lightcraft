@@ -12,6 +12,14 @@ fn new_smart_rules_instance() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Saved conditions explicitly cleared in the smart album editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
+pub struct ClearedAlbumFilters {
+    pub missing: bool,
+    pub jpeg: bool,
+    pub kind: bool,
+}
+
 impl Dialog {
     pub(crate) fn waits_for_path_copy(&self) -> bool {
         matches!(self, Dialog::EmptyRecentlyDeleted { copy_result: Some(_), .. })
@@ -30,8 +38,7 @@ impl Dialog {
             rules,
             parent,
             allow_matching: false,
-            remove_missing: false,
-            remove_jpeg: false,
+            cleared: ClearedAlbumFilters::default(),
             instance: new_smart_rules_instance(),
         }
     }
@@ -252,12 +259,9 @@ pub enum Dialog {
         /// For an explicit no-match album, allow its original saved criteria to match again.
         #[serde(skip)]
         allow_matching: bool,
-        /// A missing-field filter is separate from the rule group. Keep it until explicitly cleared.
+        /// These conditions are independent of the editable rule group.
         #[serde(skip)]
-        remove_missing: bool,
-        /// A JPEG-only view stays restricted until the user clears that choice.
-        #[serde(skip)]
-        remove_jpeg: bool,
+        cleared: ClearedAlbumFilters,
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,

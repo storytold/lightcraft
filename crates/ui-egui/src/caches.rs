@@ -332,21 +332,12 @@ impl Caches {
         cat: &lightcraft_catalog::Catalog,
         rules: &lightcraft_catalog::RuleSet,
         editing: Option<u64>,
-        remove_missing: bool,
-        remove_jpeg: bool,
+        cleared: crate::state::ClearedAlbumFilters,
         now: &str,
     ) -> std::sync::Arc<RulesView> {
         let relative = rules.depends_on_now();
         let minute = if relative { now.get(..16).unwrap_or(now) } else { "" };
-        let k = key_of((
-            cat.revision,
-            serde_json::to_string(rules).unwrap_or_default(),
-            editing,
-            remove_missing,
-            remove_jpeg,
-            minute,
-            i18n::language().code(),
-        ));
+        let k = key_of((cat.revision, serde_json::to_string(rules).unwrap_or_default(), editing, cleared, minute, i18n::language().code()));
         if let Some((key, v)) = &self.rules_view
             && *key == k
         {
@@ -357,14 +348,17 @@ impl Caches {
         }
         let problems = rules.check_for(cat, editing.map(lightcraft_catalog::AlbumId));
         let saved = editing.and_then(|id| cat.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
-        let filter = lightcraft_catalog::Filter {
-            rule_set: Some(rules.clone()),
-            library_folder: saved.and_then(|f| f.library_folder.clone()),
-            album: saved.and_then(|f| f.album),
-            missing: saved.filter(|_| !remove_missing).and_then(|f| f.missing.clone()),
-            jpeg_only: !remove_jpeg && saved.is_some_and(|f| f.jpeg_only),
-            ..Default::default()
-        };
+        let mut filter = saved.map(|f| f.album_rule_scope()).unwrap_or_default();
+        filter.rule_set = Some(rules.clone());
+        if cleared.missing {
+            filter.missing = None;
+        }
+        if cleared.jpeg {
+            filter.jpeg_only = false;
+        }
+        if cleared.kind {
+            filter.kind = None;
+        }
         let count = if problems.is_empty() { cat.query(&filter, &Default::default()).len() } else { 0 };
         let v = std::sync::Arc::new(RulesView { problems, count, albums: panels::dialogs::album_entries(cat, editing) });
         self.rules_view_scans += 1;
@@ -643,16 +637,16 @@ mod cache_tests {
         let rules =
             |v: u64| -> RuleSet { serde_json::from_value(serde_json::json!({"rules": [{"field": "rating", "op": "gte", "value": v}]})).unwrap() };
         let now = "2026-09-30T12:00:00";
-        let view = c.rules_view(&cat, &rules(3), None, false, false, now);
+        let view = c.rules_view(&cat, &rules(3), None, Default::default(), now);
         assert_eq!((view.count, view.problems.len()), (1, 0));
         for _ in 0..10 {
-            c.rules_view(&cat, &rules(3), None, false, false, now);
+            c.rules_view(&cat, &rules(3), None, Default::default(), now);
         }
         assert_eq!(c.rules_view_scans, 1, "unchanged frames reuse it");
-        assert_eq!(c.rules_view(&cat, &rules(1), None, false, false, now).count, 3, "a rule change");
-        assert_eq!(c.rules_view(&cat, &rules(9), None, false, false, now).problems.len(), 1);
+        assert_eq!(c.rules_view(&cat, &rules(1), None, Default::default(), now).count, 3, "a rule change");
+        assert_eq!(c.rules_view(&cat, &rules(9), None, Default::default(), now).problems.len(), 1);
         cat.apply(Op::SetRating { id: PhotoId(2), rating: 4 }).unwrap();
-        assert_eq!(c.rules_view(&cat, &rules(3), None, false, false, now).count, 2, "a catalog change");
+        assert_eq!(c.rules_view(&cat, &rules(3), None, Default::default(), now).count, 2, "a catalog change");
         assert_eq!(c.rules_view_scans, 4);
         // the sidebar's problems
         cat.apply(Op::AddAlbum { album: lightcraft_catalog::Album::new(AlbumId(20), "Trip") }).unwrap();

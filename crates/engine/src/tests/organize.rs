@@ -154,6 +154,30 @@ fn editing_a_jpeg_album_keeps_its_file_type_unless_explicitly_cleared() {
 }
 
 #[test]
+fn replacing_rules_keeps_both_types_of_a_jpeg_view_until_one_is_cleared() {
+    use lightcraft_catalog::{AlbumId, MediaKind};
+    let mut s = Session::new();
+    let raw = s.execute("album.createSmart", &json!({"name":"Raw", "rules":{"kind":"raw"}})).unwrap();
+    s.execute("library.source", &json!({"kind":"album","id":raw["id"]})).unwrap();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let id = s.execute("album.createSmart", &json!({"name":"JPEG in Raw"})).unwrap()["id"].as_u64().unwrap();
+    let types = |s: &Session| {
+        let f = s.catalog.album(AlbumId(id)).unwrap().smart.as_ref().unwrap();
+        (f.kind, f.jpeg_only)
+    };
+    assert_eq!(types(&s), (Some(MediaKind::Raw), true));
+    for (rules, expected) in [
+        (json!({"rating":4}), (Some(MediaKind::Raw), true)),
+        (json!({"jpegOnly":false}), (Some(MediaKind::Raw), false)),
+        (json!({"kind":null}), (None, true)),
+    ] {
+        s.execute("album.setRules", &json!({"id":id,"replace":true,"rules":rules})).unwrap();
+        assert_eq!(types(&s), expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
 fn a_jpeg_filter_on_photos_has_one_removable_type_chip() {
     let mut s = Session::new();
     s.execute("library.filter", &json!({"kind":"image","jpegOnly":true,"rating":3})).unwrap();
