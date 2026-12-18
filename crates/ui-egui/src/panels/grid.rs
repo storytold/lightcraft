@@ -330,6 +330,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::chips::show(app, ui, &chips);
     if app.ui.filter_bar {
         super::filterbar::show(app, ui);
+        if let Some(by) = app.ui.timeline {
+            super::filterbar::timeline::show(app, ui, by);
+        }
     }
     let pages = ui.ctx().data_mut(|d| d.remove_temp::<Vec<f32>>(egui::Id::unique("grid-page-scroll"))).unwrap_or_default();
     app.canvas_rect = Some(ui.max_rect());

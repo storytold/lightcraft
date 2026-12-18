@@ -508,6 +508,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(serde_json::to_value(s.catalog.date_runs(&vis, key, by)).unwrap_or_default())
             }
         ),
+        cmd!(
+            query "library.dateHistogram",
+            "Capture Date Timeline",
+            [],
+            None,
+            "{by?: year (default) | month | day} → {by, counts: {ISO date prefix: photos}, undated} in the current view, regardless of sort",
+            always,
+            |s, p| {
+                let by = match p.get("by") {
+                    None | Some(serde_json::Value::Null) => GroupBy::Year,
+                    Some(v) => v.as_str().and_then(GroupBy::parse)
+                        .filter(|by| matches!(by, GroupBy::Year | GroupBy::Month | GroupBy::Day))
+                        .ok_or_else(|| bad("library.dateHistogram", "by must be year, month or day"))?,
+                };
+                let ids = s.visible_shared().1;
+                Ok(json!(s.catalog.date_histogram(&ids, by)))
+            }
+        ),
         // ---- selection
         cmd!(
             "library.select",
