@@ -268,9 +268,11 @@ impl LensDb {
 
     /// Compact cameras with a built-in lens: lensfun names the lens after the camera and gives it the camera's own
     /// mount, while EXIF reports only a focal / aperture range ("6.0-72.0 mm f/2.7-3.5"). Match by mount, then by
-    /// how much of the calibrated focal range lies inside the EXIF focal range.
+    /// how much of the calibrated focal range lies inside the EXIF focal range. `None` for a body whose lens can be
+    /// changed (a mount name that starts with a capital, see [`find_built_in_lens`](Self::find_built_in_lens)): a lens
+    /// the database does not know by name is not one of the mount's few profiles named without a focal length (#6058).
     fn find_fixed_lens(&self, exif: &[String], cam: &Camera) -> Option<&Profile> {
-        if cam.mount.is_empty() {
+        if !cam.mount.starts_with(char::is_lowercase) {
             return None;
         }
         let eligible = |l: &Profile| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)) && !l.named_by_focal_length();
