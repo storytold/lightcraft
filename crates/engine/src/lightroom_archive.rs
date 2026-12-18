@@ -844,9 +844,24 @@ mod tests {
         let path = tempdir();
         let mut input = rich_data();
         input.photos[0].caption.clear();
-        let older = store(&path, &input).unwrap().path;
+        // the copy an earlier build wrote: this archive's JSON without the caption field it did not know, recompressed
+        let written = store(&path, &rich_data()).unwrap().path;
+        let json = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&fs::read(&written).unwrap()[HEADER.len()..], MAX_ARCHIVE_BYTES as usize)
+            .unwrap();
+        let json = String::from_utf8(json).unwrap().replace(r#","caption":"Only in IPTC""#, "");
+        assert!(!json.contains("caption"), "the earlier format has no caption field");
+        fs::remove_file(&written).unwrap();
+        let older = path.join("lightroom-import-0.lca");
+        let mut bytes = Vec::new();
+        {
+            let mut sink = BoundedWriter { inner: &mut bytes, total: 0 };
+            sink.write_all(HEADER).unwrap();
+            let mut compressor = ZlibWriter::new(&mut sink);
+            compressor.write_all(json.as_bytes()).unwrap();
+            compressor.finish().unwrap();
+        }
+        fs::write(&older, bytes).unwrap();
         let decoded = crate::lightroom_fixture::read_archive(&older);
-        assert!(decoded["photos"][0].get("caption").is_none(), "an empty caption is left out, as before captions were archived");
         let photo: CatalogPhoto = serde_json::from_value(decoded["photos"][0].clone()).unwrap();
         assert_eq!(photo.caption, "", "an archive without captions reads as captionless");
         assert_eq!(photo.uuid, "uuid-7");
