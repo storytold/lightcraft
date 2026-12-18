@@ -332,7 +332,8 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         copyright: text(&m.copyright),
         copyright_marked: m.copyright_status.marked(),
         usage_terms: text(&m.usage_terms),
-        copyright_url: text(&m.copyright_url),
+        // Defense in depth: skip any invalid stored URL from libraries created before #5198.
+        copyright_url: crate::cmd::metadata::valid_non_empty_url(&m.copyright_url).map(str::to_string),
         artist: text(&m.creator),
         software: Some("LightCraft".into()),
         ..Default::default()
