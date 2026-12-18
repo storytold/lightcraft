@@ -312,6 +312,27 @@ fn copy_is_verified_against_the_probe_hash() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[cfg(windows)]
+#[test]
+fn copies_without_file_ids_check_the_path_and_clean_up_only_the_writer() {
+    use crate::import_move::finish_unidentified_copy;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    let dir = temp_dir("unidentified-copy");
+    let dst = dir.join("dest");
+    let moved = dir.join("moved");
+    let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(&dst).unwrap();
+    out.write_all(b"photo").unwrap();
+    let out = finish_unidentified_copy(&dst, out, Ok(())).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"photo");
+    fs::rename(&dst, &moved).unwrap();
+    fs::write(&dst, b"other").unwrap();
+    assert!(finish_unidentified_copy(&dst, out, Ok(())).is_err());
+    assert_eq!(fs::read(&dst).unwrap(), b"other");
+    assert!(!moved.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A file replaced after Review Import probed it is not imported on the strength of the old probe:
 /// its copy no longer matches the probe's hash, so it's reported as failed and nothing is left.
 #[test]
