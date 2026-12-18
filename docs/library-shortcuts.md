@@ -45,8 +45,8 @@ cleared"). The toast names the photo that changed, not the one Shift or Auto Adv
 Survey (which act on the active photo only) it names that one. When the change reaches several photos it adds how
 many: "Rated ★★★ · 12 photos". The count is the photos the key acted on, including any that already had the value.
 A `[` / `]` or backtick step on a mixed selection that leaves the photos different says "Rating changed · 12 photos"
-or "Flag changed · 12 photos". A key that is refused (no photo to act on) shows no toast, only the reason in the
-status line.
+or "Flag changed · 12 photos". A key that is refused (no photo to act on) shows no toast and changes nothing
+(showing the reason on screen is left to #777).
 Labelled thumbnails have a translucent matching colour on the square-grid surround, photo-grid
 footer (translucent, over the bottom of the photo) and Detail filmstrip surround. The white active-photo outline remains clear.
 The label confirmation uses a pale matching background with dark text; ratings and errors retain
