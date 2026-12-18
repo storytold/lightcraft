@@ -660,13 +660,16 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"show": app.ui.face_boxes}))
         }
         "view.people" => {
-            // Everyone; the page just left stays one click away (the chip next to the title)
+            // Everyone in the photos the view shows; the page just left stays one click away (the chip next to the title)
             if let Some(name) = app.ui.person_page.take() {
                 app.ui.last_person = Some(name);
             }
             app.ui.person_from = None;
             app.ui.view = ViewMode::People;
-            Ok(json!({"people": app.session.catalog.people().len()}))
+            // and the source they come from (null: the whole library)
+            let people = app.caches.people(&app.session).len();
+            let source = app.session.people_follow_source().then(|| crate::i18n::source_title(&app.session));
+            Ok(json!({"people": people, "source": source}))
         }
         "view.map" | "panel.map" => {
             app.ui.view = ViewMode::Map;
@@ -950,7 +953,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             li.path = path;
             li.show = true;
             li.revision = li.revision.wrapping_add(1);
-            app.toast(ctx, "Layout Image On");
+            app.toast(ctx, crate::i18n::tr("Layout Image On"));
             Ok(json!({"layoutImage": app.ui.layout_image}))
         }
         "view.layoutImage" => {
@@ -960,7 +963,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 return run_ui_command(app, "view.chooseLayoutImage", &json!({}));
             }
             app.ui.layout_image.show = show;
-            app.toast(ctx, if show { "Layout Image On" } else { "Layout Image Off" });
+            app.toast(ctx, crate::i18n::tr(if show { "Layout Image On" } else { "Layout Image Off" }));
             Ok(json!({"layoutImage": app.ui.layout_image}))
         }
         "view.layoutImageOpacity" | "view.layoutImageMatte" => {
@@ -2793,13 +2796,16 @@ struct ImportNews {
     problems: Vec<String>,
 }
 
+/// `name: reason` for one `[name, reason]` of a `failed` list.
+fn failed_line(f: &Value) -> String {
+    let name = f.get(0).and_then(Value::as_str).unwrap_or_default();
+    let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
+    format!("{name}: {reason}")
+}
+
 /// `name: reason` for each `[name, reason]` of a `failed` list.
 fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
-    v["failed"].as_array().into_iter().flatten().map(|f| {
-        let name = f.get(0).and_then(Value::as_str).unwrap_or_default();
-        let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
-        format!("{name}: {reason}")
-    })
+    v["failed"].as_array().into_iter().flatten().map(failed_line)
 }
 
 /// Import the `.cube` LUTs (and those inside zips / folders) as profiles; the answer to report back.
@@ -2879,7 +2885,20 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
             news.parts.push(crate::panels::mask_effects::import_toast(v));
         }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
-        news.parts.extend(presets_sentence(v, profile_news));
+        // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
+        let mut shown = v.clone();
+        if let Some(failed) = shown["failed"].as_array_mut() {
+            // (the profile half names a file by its stem, this half by its path)
+            failed.retain(|f| {
+                let path = f.get(0).and_then(Value::as_str).map(std::path::Path::new);
+                // only a zip is sent to both halves: another file of the same name is another file
+                let zip = path.and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+                let stem = path.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
+                let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
+                !(zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))))
+            });
+        }
+        news.parts.extend(presets_sentence(&shown, profile_news));
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
             app.ui.presets = true;
         }

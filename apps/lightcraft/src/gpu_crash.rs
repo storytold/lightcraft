@@ -50,7 +50,7 @@ pub(crate) fn gpu_crash_check_at(marker: Option<std::path::PathBuf>, in_memory: 
 
 pub(crate) fn gpu_crash_notice(what: &str) -> String {
     format!(
-        "LightCraft closed unexpectedly while starting the GPU last time ({what}), so GPU rendering is now off and photos render on the CPU. \
+        "LightCraft closed unexpectedly while using the GPU last time ({what}), so GPU rendering is now off and photos render on the CPU. \
          To try the GPU again, turn on Settings → Performance → Use the GPU for rendering; to try another graphics backend, start LightCraft with \
          LIGHTCRAFT_GPU_BACKEND=dx12, vulkan or off (see docs/gpu-pipeline.md → Troubleshooting)."
     )
@@ -107,11 +107,81 @@ pub(crate) fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: boo
         log::warn!("could not remove {}: {e}", m.display());
     }
     Some(format!(
-        "LightCraft stopped last time after the graphics driver reset the GPU ({}) while photos rendered on it, so GPU rendering \
+        "The graphics driver reset the GPU or returned a broken image last time ({}) while photos rendered on it, so GPU rendering \
          is now off and photos render on the CPU. To try the GPU again, turn on Settings → Performance → Use the GPU for rendering; \
          an up-to-date graphics driver may help.",
         reason.trim()
     ))
+}
+
+/// Record, for the next launch, that a GPU render came back incomplete in this session
+/// ([`lightcraft_engine::gpu::incomplete_image_reason`]): the driver dropped work, as after a reset,
+/// and the GPU is off for the rest of the session. Only that one: other fatal failures (a readback
+/// timeout, #1948) must not switch the saved preference off. Nothing for a `--memory` session.
+/// `true`: written.
+pub(crate) fn record_incomplete_image(reason: Option<&str>, marker: Option<&std::path::Path>, in_memory: bool) -> bool {
+    let Some(reason) = reason else { return false };
+    !in_memory && record_gpu_lost(marker, reason)
+}
+
+/// How long after a failed write [`remember_incomplete_image`] tries again.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`record_incomplete_image`] for the running process, until it is written once; cheap enough for
+/// every frame. A failed write is tried again after [`RETRY_AFTER`], or at once with `now` (quitting).
+pub(crate) fn remember_incomplete_image(in_memory: bool, now: bool) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static FAILED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    use std::sync::atomic::Ordering::Relaxed;
+    if DONE.load(Relaxed) {
+        return;
+    }
+    let Some(reason) = lightcraft_engine::gpu::incomplete_image_reason() else { return };
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if !now && failed.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+        return;
+    }
+    if in_memory || record_incomplete_image(Some(&reason), gpu_lost_marker_path().as_deref(), in_memory) {
+        DONE.store(true, Relaxed);
+    } else {
+        *failed = Some(std::time::Instant::now());
+    }
+}
+
+/// What the first start on an older AMD card does ([`older_amd_start`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OlderAmdStart {
+    /// What to tell the user: only when the GPU preference was on.
+    pub notice: Option<String>,
+}
+
+/// The start on a Mac whose graphics card is an older AMD one (`backend::older_amd_card`): GPU
+/// rendering has frozen such Macs (#5813, #5951), so the first start (`checked` unset) turns the
+/// preference off, once; after that the user's checkbox rules. `None`: nothing to do — the
+/// environment decides (`env_off`, `env_on`), the start was made already, or the card is not one.
+/// `card` is asked last: it looks the card up.
+pub(crate) fn older_amd_start(
+    env_off: bool,
+    env_on: bool,
+    checked: bool,
+    gpu_preference: bool,
+    card: impl FnOnce() -> Option<&'static str>,
+) -> Option<OlderAmdStart> {
+    if env_off || env_on || checked {
+        return None;
+    }
+    let card = card()?;
+    let notice = gpu_preference.then(|| older_amd_notice(card));
+    Some(OlderAmdStart { notice })
+}
+
+fn older_amd_notice(card: &str) -> String {
+    use lightcraft_ui_egui::i18n::tr;
+    format!(
+        "{} ({card}). {}",
+        tr("Photos render on the CPU because GPU rendering can freeze Macs with this graphics card"),
+        tr("You can turn the GPU on in Settings → Performance → Use the GPU for rendering."),
+    )
 }
 
 /// Why the window's renderer panicked, when it was on a lost GPU device (issue #1337): wgpu-core
