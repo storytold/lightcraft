@@ -157,7 +157,7 @@
   in the Info panel's new Film group, also for several selected photos at once, with the values already in the library
   a click away. They are kept in the XMP sidecar, copied with the other metadata, and found by the filter bar, text
   search and smart album rules.
-- The catalog format is now version 22 (`Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens`, and the same three in
+- The catalog format is now version 23 (`Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens`, and the same three in
   a smart album's filter). Once this version has opened a library, older versions refuse it, as with every format
   change.
 
