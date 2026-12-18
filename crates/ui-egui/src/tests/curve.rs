@@ -759,7 +759,8 @@ fn an_over_budget_brush_mask_leaves_the_input_histogram_unavailable() {
         size: 0.05,
         ..Default::default()
     };
-    let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
+    let component =
+        MaskComponent { from_stroke: false, name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
     let mut edit = (*h.app.session.develop_of(PhotoId(1)).unwrap()).clone();
     edit.masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
     h.app.session.set_develop(PhotoId(1), edit, "brush").unwrap();

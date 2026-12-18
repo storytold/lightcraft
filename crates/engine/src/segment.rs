@@ -949,7 +949,7 @@ mod tests {
         let mut d = (*s.develop_of(id).unwrap()).clone();
         d.masks.push(Mask {
             id: 3,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: waiting() }],
+            components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: waiting() }],
             ..Default::default()
         });
         s.set_develop(id, d, "test").unwrap();
@@ -987,7 +987,7 @@ mod tests {
         let brush = MaskShape::Brush { strokes: vec![] };
         d.masks.push(Mask {
             id: 3,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: brush }],
+            components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: brush }],
             ..Default::default()
         });
         s.set_develop(id, d, "test").unwrap();

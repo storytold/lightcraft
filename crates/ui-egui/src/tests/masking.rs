@@ -2963,7 +2963,7 @@ fn a_mask_hidden_with_o_stays_hidden_after_o_shows_another() {
 fn the_all_masks_overlay_waits_for_an_ai_selection() {
     use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
     use lightcraft_geom::Point;
-    let component = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let component = |shape| MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape };
     let linear = component(MaskShape::Linear { start: Point::new(0.5, 0.2), end: Point::new(0.5, 0.7) });
     let mut d = lightcraft_develop::DevelopSettings::default();
     d.masks.push(Mask { id: 1, components: vec![linear], visible: true, ..Default::default() });

@@ -394,7 +394,7 @@ fn inverted_prefixes_match_cpu_with_brush_and_ranges() {
     }
     let src = scene(0, 160, 96);
     let req = RenderRequest::fit(160, 96);
-    let component = |shape, op, invert| MaskComponent { name: None, op, invert, shape };
+    let component = |shape, op, invert| MaskComponent { from_stroke: false, name: None, op, invert, shape };
     for op in [MaskOp::Add, MaskOp::Subtract, MaskOp::Intersect] {
         for invert in [false, true] {
             let mut s = DevelopSettings::default();
@@ -466,6 +466,7 @@ fn banded_full_size_render_matches() {
     s.vignette.amount = -30.0;
     s.masks = vec![Mask {
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -624,6 +625,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
         ("local sharpness", |s| {
             s.masks = vec![Mask {
                 components: vec![MaskComponent {
+                    from_stroke: false,
                     name: None,
                     op: MaskOp::Add,
                     invert: false,
@@ -665,6 +667,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.masks = vec![
                 Mask {
                     components: vec![MaskComponent {
+                        from_stroke: false,
                         name: None,
                         op: MaskOp::Add,
                         invert: false,
@@ -676,12 +679,14 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 Mask {
                     components: vec![
                         MaskComponent {
+                            from_stroke: false,
                             name: None,
                             op: MaskOp::Add,
                             invert: false,
                             shape: MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.25, ry: 0.15, angle: 20.0, feather: 60.0, invert: false },
                         },
                         MaskComponent {
+                            from_stroke: false,
                             name: None,
                             op: MaskOp::Intersect,
                             invert: true,
@@ -710,7 +715,13 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             };
             s.masks = vec![Mask {
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                components: vec![MaskComponent {
+                    from_stroke: false,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
                 ..Default::default()
             }];
@@ -727,6 +738,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
             };
             s.masks = vec![Mask {
                 components: vec![MaskComponent {
+                    from_stroke: false,
                     name: None,
                     op: MaskOp::Add,
                     invert: false,
@@ -747,7 +759,13 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             };
             s.masks = vec![Mask {
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                components: vec![MaskComponent {
+                    from_stroke: false,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
                 ..Default::default()
             }];
@@ -762,7 +780,13 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             };
             s.masks = vec![Mask {
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                components: vec![MaskComponent {
+                    from_stroke: false,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
                 ..Default::default()
             }];
@@ -776,7 +800,13 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             };
             s.masks = vec![Mask {
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                components: vec![MaskComponent {
+                    from_stroke: false,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() },
                 ..Default::default()
             }];
@@ -792,6 +822,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.masks = vec![
                 Mask {
                     components: vec![MaskComponent {
+                        from_stroke: false,
                         name: None,
                         op: MaskOp::Add,
                         invert: false,
@@ -802,6 +833,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 },
                 Mask {
                     components: vec![MaskComponent {
+                        from_stroke: false,
                         name: None,
                         op: MaskOp::Add,
                         invert: false,
@@ -812,6 +844,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 },
                 Mask {
                     components: vec![MaskComponent {
+                        from_stroke: false,
                         name: None,
                         op: MaskOp::Add,
                         invert: false,
@@ -827,8 +860,9 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.masks = vec![
                 Mask {
                     components: vec![
-                        MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky },
+                        MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky },
                         MaskComponent {
+                            from_stroke: false,
                             name: None,
                             op: MaskOp::Subtract,
                             invert: false,
@@ -839,12 +873,18 @@ fn cases() -> Vec<(&'static str, Edit)> {
                     ..Default::default()
                 },
                 Mask {
-                    components: vec![MaskComponent { name: None, op: MaskOp::Intersect, invert: false, shape: MaskShape::Subject }],
+                    components: vec![MaskComponent {
+                        from_stroke: false,
+                        name: None,
+                        op: MaskOp::Intersect,
+                        invert: false,
+                        shape: MaskShape::Subject,
+                    }],
                     adjust: lightcraft_develop::LocalAdjustments { exposure: 0.5, ..Default::default() },
                     ..Default::default()
                 },
                 Mask {
-                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: true, shape: MaskShape::Background }],
+                    components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: true, shape: MaskShape::Background }],
                     adjust: lightcraft_develop::LocalAdjustments { saturation: -60.0, ..Default::default() },
                     invert: true,
                     ..Default::default()
@@ -855,7 +895,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
             let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
             let linear = MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.7) };
             let m = |shape, adjust| Mask {
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+                components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }],
                 adjust,
                 ..Default::default()
             };
@@ -881,7 +921,13 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 st(&[(0.5, 0.58)], true, true),
             ];
             s.masks = vec![Mask {
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }],
+                components: vec![MaskComponent {
+                    from_stroke: false,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes },
+                }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: 1.0, saturation: -50.0, ..Default::default() },
                 ..Default::default()
             }];
@@ -1131,6 +1177,7 @@ fn display_exposure_shoulder_matches() {
     let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
     s.masks.push(Mask {
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -1149,6 +1196,7 @@ fn display_exposure_shoulder_matches() {
     (s.wb.mode, s.wb.temp) = (WbMode::Custom, 12000.0);
     s.masks.push(Mask {
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -1399,6 +1447,7 @@ fn highlights_shadows_base_matches_on_every_process() {
             check(&format!("{p:?} typical {w}"), &src, &raw, &s, &req);
             s.masks = vec![Mask {
                 components: vec![MaskComponent {
+                    from_stroke: false,
                     name: None,
                     op: MaskOp::Add,
                     invert: false,
@@ -1476,6 +1525,7 @@ fn overlays_match() {
         Mask {
             id: 1,
             components: vec![MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
@@ -1485,13 +1535,20 @@ fn overlays_match() {
         },
         Mask {
             id: 2,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+            components: vec![MaskComponent {
+                from_stroke: false,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Brush { strokes: vec![stroke] },
+            }],
             ..Default::default()
         },
         Mask {
             id: 3,
             visible: false,
             components: vec![MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
@@ -1951,6 +2008,7 @@ fn refine_edges_match() {
         s.masks = vec![
             Mask {
                 components: vec![MaskComponent {
+                    from_stroke: false,
                     name: None,
                     op: MaskOp::Add,
                     invert: false,
@@ -1962,6 +2020,7 @@ fn refine_edges_match() {
             },
             Mask {
                 components: vec![MaskComponent {
+                    from_stroke: false,
                     name: None,
                     op: MaskOp::Add,
                     invert: false,
@@ -2172,7 +2231,8 @@ fn lens_blur_follows_mask_order_in_a_cached_window() {
         max_masks(&p.frame, p.w, p.h)
     };
     let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 0.0, invert: false };
-    let plain = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() };
+    let plain =
+        Mask { components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() };
     s.masks = (1..=limit as u32).map(|id| Mask { id, ..plain.clone() }).collect();
     let cache = StageCache::default();
     let draw = |s: &DevelopSettings| {

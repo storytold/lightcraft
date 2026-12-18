@@ -260,14 +260,20 @@ on an inverted gradient selects the painted area together with the inverted grad
 complements that combined selection. `mask.brushStroke` paints into the last brush after the latest such
 inversion, or adds a new brush past it when there is none. Right after `mask.invert` (or `mask.duplicate` with
 `{"invert": true}`, which leads to the same path on the copy) every existing brush is under the inversion, so the
-next stroke starts a new brush past it, and later strokes go into that brush. A painting stroke starts an Add brush,
-which grows the visible selection. An erase stroke takes from the visible selection: it starts a Subtract brush
-painted with the stroke, so the erased area becomes unselected and nothing else changes. Either way the Invert toggle
-shows off once that stroke is painted: the inversion has become a boundary between the components. A stroke takes
-that brush's operation and inversion: a painting stroke into an uninverted Add brush grows the visible selection,
-and into an uninverted Subtract brush that is not the mask's first component takes from it (the first component's
-coverage is used as is, whatever its operation, so a stroke there grows the selection); an erase stroke, or a brush
-that is itself inverted, reverses that effect. The Masking panel's
+next stroke starts a new brush past it. A painting stroke starts an Add brush, which grows the visible selection. An
+erase stroke takes from the visible selection: it starts a Subtract brush painted with the stroke, so the erased
+area becomes unselected and nothing else changes. Either way the Invert toggle shows off once that stroke is
+painted: the inversion has become a boundary between the components. Such a brush, started by a stroke rather than
+made by you, takes only strokes that mean what it was started for, and only while it is the mask's last component:
+later paint strokes go into an Add one and later erase strokes into a Subtract one (stored there as paint). Any
+other stroke starts another brush, so painting after an erase never takes from the visible selection, and erasing
+after painting never adds to it: painting over an erased spot selects it again. Picking such a brush's operation
+or inverting it (`mask.component`) makes it yours. A brush you made (a brush mask, or Add, Subtract or Intersect →
+Brush with `mask.addComponent`) is painted as it always was: a stroke takes that brush's operation and inversion. A
+painting stroke into an uninverted Add brush grows the visible selection, and into an uninverted Subtract brush
+that is not the mask's first component takes from it (the first component's coverage is used as is, whatever its
+operation, so a stroke there grows the selection); an erase stroke, or a brush that is itself inverted, reverses
+that effect. The Masking panel's
 component list shows "Inverted above" where an inversion sits between components.
 
 ### When the library can't be saved

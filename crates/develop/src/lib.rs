@@ -352,6 +352,7 @@ mod tests {
         s.masks.push(Mask {
             id: 1,
             components: vec![MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
@@ -490,7 +491,13 @@ mod tests {
         let mut s = DevelopSettings::default();
         s.masks.push(Mask {
             id: 1,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::ColorRange { samples, refine: 50.0 } }],
+            components: vec![MaskComponent {
+                from_stroke: false,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::ColorRange { samples, refine: 50.0 },
+            }],
             ..Default::default()
         });
         s
@@ -711,6 +718,20 @@ mod tests {
         assert_eq!(cleared.enhance, original.enhance);
         picked.reset_section(Section::Detail);
         assert!(picked.enhance.denoise_model.is_none());
+    }
+
+    /// A brush a stroke started keeps saying so through a save (#5582); every other component, and every file from
+    /// before, reads and writes as it did: no `from_stroke` key.
+    #[test]
+    fn a_brush_a_stroke_started_is_saved_as_such() {
+        let brush =
+            |from_stroke| MaskComponent { from_stroke, name: None, op: MaskOp::Subtract, invert: false, shape: MaskShape::Brush { strokes: vec![] } };
+        let plain = serde_json::to_value(brush(false)).unwrap();
+        assert!(plain.get("from_stroke").is_none(), "{plain}");
+        assert!(!serde_json::from_value::<MaskComponent>(plain).unwrap().from_stroke);
+        let marked = serde_json::to_value(brush(true)).unwrap();
+        assert_eq!(marked["from_stroke"], json!(true));
+        assert!(serde_json::from_value::<MaskComponent>(marked).unwrap().from_stroke);
     }
 
     #[test]

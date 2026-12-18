@@ -709,6 +709,7 @@ fn masked_sky(hue: f64, saturation: f64, color_sat: f64, exposure: f64) -> Sessi
     let mut d = active_dev(&s);
     let mut mask = Mask::default();
     mask.components.push(MaskComponent {
+        from_stroke: false,
         name: None,
         op: MaskOp::Add,
         invert: false,

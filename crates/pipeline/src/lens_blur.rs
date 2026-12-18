@@ -762,6 +762,7 @@ mod tests {
     fn centre_mask(id: u32, r: f64) -> Mask {
         let mut m = Mask { id, ..Mask::default() };
         m.components.push(MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -1088,7 +1089,7 @@ mod tests {
         let mut s = on(100.0);
         let mut m = Mask { id: 9, ..Mask::default() };
         let pending = MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
-        m.components.push(MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: pending });
+        m.components.push(MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: pending });
         assert!(awaiting_ai(&m));
         s.masks.push(m);
         s.lens_blur.focus_mask = Some(9);
@@ -1146,6 +1147,7 @@ mod tests {
         // the left half (a linear gradient with a short ramp in the middle)
         let mut m = Mask { id: 2, ..Mask::default() };
         m.components.push(MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -1188,6 +1190,7 @@ mod tests {
         // the left third selected
         let mut m = Mask { id: 2, ..Mask::default() };
         m.components.push(MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,

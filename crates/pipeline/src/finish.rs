@@ -1320,6 +1320,7 @@ mod tests {
         let plain = crate::render(&src, &SourceInfo::default(), &s, &req).image;
         s.masks.push(Mask {
             components: vec![MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
@@ -1343,6 +1344,7 @@ mod tests {
         (s.wb.mode, s.wb.temp) = (WbMode::Custom, 12000.0);
         s.masks.push(Mask {
             components: vec![MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
@@ -1405,6 +1407,7 @@ mod tests {
             let mut s = DevelopSettings { process: p.version(), ..Default::default() };
             s.masks.push(Mask {
                 components: vec![MaskComponent {
+                    from_stroke: false,
                     name: None,
                     op: MaskOp::Add,
                     invert: false,
