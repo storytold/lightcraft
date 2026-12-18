@@ -180,7 +180,7 @@ fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
     let hover = |h: &mut Headless, p: egui::Pos2| {
         h.events.push(egui::Event::PointerMoved(p));
         play(h);
-        craft_window::title_bar::window_movable(&h.view.ctx)
+        crate::title_bar::window_movable(&h.view.ctx)
     };
     assert!(hover(&mut h, empty), "the empty bar moves the window");
     let help = widget(&h, "icon:help").center();
@@ -190,6 +190,47 @@ fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
     assert_eq!(r["ok"], true, "{r}");
     play(&mut h);
     assert!(!hover(&mut h, empty), "the floating panel covers the empty bar there");
+    let r = h.request("ui.click", json!({"x": empty.x, "y": empty.y, "count": 2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    play(&mut h);
+    assert!(h.window_commands.is_empty(), "double-clicking the panel must leave the window alone");
+}
+
+#[test]
+fn shrinking_the_window_moves_the_floating_panel_hit_area_with_it() {
+    let mut h = integrated();
+    let p = empty_spot(&h);
+    let params = json!({"operation": "float", "panel": "tools", "rect": [380.0, 4.0, 780.0, 500.0]});
+    let r = h.request("engine.execute", json!({"command": "ui.dock", "params": params}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    play(&mut h);
+    assert!(!crate::docking::floating_window_at(&h.view.ctx, p));
+    let resize = |h: &mut Headless, width| {
+        let r = h.request("ui.resize", json!({"width": width, "height": 800}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        play(h);
+    };
+    resize(&mut h, 780);
+    let tools = widget(&h, "panel:right_panel");
+    let covered = egui::pos2(tools.left() + 12.0, p.y);
+    assert!(tools.left() > p.x && covered.x < 380.0, "Tools should have moved left after resizing: {tools:?}");
+    for x in [p.x, tools.left() - 12.0, covered.x, tools.center().x] {
+        let point = egui::pos2(x, p.y);
+        assert_eq!(crate::docking::floating_window_at(&h.view.ctx, point), tools.x_range().contains(x), "{point:?} vs {tools:?}");
+    }
+    let r = h.request("ui.click", json!({"x": covered.x, "y": covered.y, "count": 2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    play(&mut h);
+    let r = h.request("ui.drag", json!({"x": covered.x, "y": covered.y, "toX": covered.x + 120.0, "toY": covered.y + 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    play(&mut h);
+    assert!(h.window_commands.is_empty(), "{:?}", h.window_commands);
+    let r = h.request("ui.drag", json!({"x": p.x, "y": p.y, "toX": p.x + 120.0, "toY": p.y + 40.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    play(&mut h);
+    assert_eq!(h.window_commands, vec![ViewportCommand::StartDrag]);
+    resize(&mut h, 1200);
+    assert!(!crate::docking::floating_window_at(&h.view.ctx, covered));
 }
 
 // A dialog on the integrated title bar behaves like a macOS sheet: the backdrop leaves the bar
@@ -323,7 +364,7 @@ fn a_dialog_inside_the_bar_keeps_the_window_from_moving() {
     let hover = |h: &mut Headless, p: egui::Pos2| {
         h.events.push(egui::Event::PointerMoved(p));
         play(h);
-        craft_window::title_bar::window_movable(&h.view.ctx)
+        crate::title_bar::window_movable(&h.view.ctx)
     };
     let spot = empty_spot(&h);
     assert!(hover(&mut h, spot), "the bar beside the dialog moves the window");
@@ -370,7 +411,7 @@ fn the_search_box_edges_keep_the_window_from_moving() {
     let hover = |h: &mut Headless, p: egui::Pos2| {
         h.events.push(egui::Event::PointerMoved(p));
         play(h);
-        craft_window::title_bar::window_movable(&h.view.ctx)
+        crate::title_bar::window_movable(&h.view.ctx)
     };
     // The SDK search editor's hit target includes the painted padding, not just the text.
     let left_edge = egui::pos2(r.left() + 2.0, r.center().y);

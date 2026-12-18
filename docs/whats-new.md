@@ -2,14 +2,15 @@
 
 ## Unreleased
 
-### Keep unwanted faces out of People
-- Select one or several faces in Unnamed faces and choose **Ignore selected faces**. A person's page also offers
-  selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
-  across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
-  restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 23, retaining History Import markers, smart albums, measured lens
-  shading, negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser
-  settings and manually arranged culling bursts. Older builds cannot open an upgraded library.
+### Older Nikon raws open with their own white balance
+- A Nikon D70 raw could open nearly colourless with a green cast, because the white balance it records was not read
+  (issue #6035). It is now read, so the photo opens close to the camera's JPEG; thumbnails and smart previews are
+  redrawn.
+
+### Colour edits and floating-point DNGs
+- A black-and-white photo no longer changes with Color Mixer settings left over from when it was in colour.
+- A floating-point DNG that LightCraft writes stores its white level as a whole number, as the DNG format requires,
+  so strict readers accept it.
 
 ### Captions from a Lightroom catalog
 - A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
@@ -45,6 +46,15 @@
 - A photo's first edit in History now also lists an **Import** step at the bottom: the photo's settings before that
   edit. Click it to go back to them; the later steps stay listed until the next edit, as with any History step. Photos
   that already have History keep their list as it is (issue #4203).
+
+### Keep unwanted faces out of People
+- Select one or several faces in Unnamed faces and choose **Ignore selected faces**. A person's page also offers
+  selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
+  across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
+  restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
+  Existing libraries upgrade to catalog format 23, retaining History Import markers, smart albums, measured lens
+  shading, negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser
+  settings and manually arranged culling bursts. Older builds cannot open an upgraded library.
 
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
@@ -155,6 +165,25 @@
 - Drag the filmstrip's top edge up to make it taller, with bigger thumbnails and easier-to-read stars, as in
   Lightroom; double-click the edge for the usual height. From the keyboard, Tab to the edge and use Up and Down,
   Home for the usual height and End for the tallest. LightCraft remembers the height (issue #4110).
+
+### Exports wait their turn
+- Starting an export while another is still running no longer fails with "an export is already running": the new
+  one waits as a "Waiting to export" row in the activity stack and starts as soon as the one before it ends.
+  One that adds to Apple Photos also waits while another import holds Photos. ✕ on a waiting export drops it. Each
+  export uses the photos as they were when you asked for it (issue #2965).
+
+### Report a Bug
+- Help ▸ Report a Bug… (issue #1015), next to Send Feedback…: describe what happened and LightCraft saves a report
+  file with the system info and the logs (up to the last 4 MB of each), shows it in Finder or Explorer, and opens a
+  new GitHub issue in your browser filled in with what happened, the system info and the end of this run's log, for
+  you to check, attach the file to and submit. Your home folder and photo file names are hidden unless you untick the
+  box, and the dialog previews the issue and lists the logs the file takes. LightCraft uploads nothing itself; the
+  issue's text reaches GitHub when its page opens.
+
+### Opening a library says so
+- Choosing a library in File ▸ Open Recent Library, or in the Open Library dialog, now closes the menu and says
+  which library is opening until it is open (issue #2718). A large library used to open with the menu still on
+  screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
 
 ## 0.23.0 (2026-12-13)
 
@@ -756,14 +785,6 @@
   grid's Photo Below and Photo Above, which selected a single photo, so the survey shrank to that one photo
   (issue #3640).
 
-### Report a Bug
-- Help ▸ Report a Bug… (issue #1015), next to Send Feedback…: describe what happened and LightCraft saves a report
-  file with the system info and the logs (up to the last 4 MB of each), shows it in Finder or Explorer, and opens a
-  new GitHub issue in your browser filled in with what happened, the system info and the end of this run's log, for
-  you to check, attach the file to and submit. Your home folder and photo file names are hidden unless you untick the
-  box, and the dialog previews the issue and lists the logs the file takes. LightCraft uploads nothing itself; the
-  issue's text reaches GitHub when its page opens.
-
 ### The web version no longer offers a Lightroom catalog import it can't do
 - In LightCraft in the browser, File ▸ Import Lightroom Catalog… did nothing when chosen: the browser build can't read a
   Lightroom catalog and has no dialog to pick one. The item is now greyed out there, as Import from Folder… already
@@ -1302,11 +1323,6 @@
   their photos again.
 - A library that already holds such a loop opens as before; only what the albums on it show changes.
 ## 2026-10-23
-
-### Opening a library says so
-- Choosing a library in File ▸ Open Recent Library, or in the Open Library dialog, now closes the menu and says
-  which library is opening until it is open (issue #2718). A large library used to open with the menu still on
-  screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
 
 ### AI Denoise works out of the box
 - Turning on AI Denoise no longer asks for an ONNX model and a `denoise-model.json`: LightCraft's own built-in
