@@ -1125,6 +1125,30 @@ fn an_edit_while_planning_plans_the_photos_again_but_a_rating_does_not() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// An edit to a photo the plan has not reached yet leaves the plan going (it plans the photo as it is when its turn
+/// comes); a steady stream of edits to such photos no longer starts the plan from the first photo each time.
+#[test]
+fn an_edit_to_a_photo_not_yet_planned_does_not_restart_the_plan() {
+    let (mut s, root, ids) = library("prep-plan-edit-ahead", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    start_planning(&mut s, &ids, mode);
+    assert_eq!(s.prep.planned, 2, "the first slice");
+    let ahead = s.visible_cloned()[6];
+    s.selection = crate::Selection::single(ahead);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert_eq!(s.prep.planned, 4, "the plan went on with the next slice, not from the first photo");
+    let b = finish_planning(&mut s, &ids, mode);
+    drop(hold);
+    assert!(wait_finished(&b), "the build ends");
+    assert_eq!((b.total, b.failed.load(Ordering::Relaxed)), (7, 0));
+    assert!(all_built(&mut s, &ids), "the edited photo is built as it is now");
+    assert_eq!(s.prep.planned, 7, "each photo planned once");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A view's prepared marker goes over every photo of the view in one frame: it is worked out only when a view
 /// prepared at this size is remembered, and once per view, so an edit while the photos are planned (a slider dragged
 /// edits on every frame) begins the plan again without going over the view again. The marker the build records is

@@ -16,10 +16,23 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
 }
 
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
-fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
+pub(super) fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
+    edit_naming_wb(s, c, label, false, f)
+}
+
+/// [`edit`] for a command that may name a white balance (`names_wb`): during a drag the preview then records it as
+/// the requested one even when it equals the white balance shown, which an edit that doesn't name it carries along.
+pub(super) fn edit_naming_wb(
+    s: &mut Session,
+    c: &str,
+    label: &str,
+    names_wb: bool,
+    f: impl FnOnce(&mut DevelopSettings) -> Result<()>,
+) -> Result<Value> {
     let id = active(s, c)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d)?;
+    s.names_wb = names_wb;
     s.set_develop(id, d, label)?;
     ok()
 }
@@ -32,8 +45,53 @@ fn section_param(p: &Value, c: &str) -> Result<Section> {
 fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     match p.get("groups") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| bad(c, format!("invalid `groups`: {e}"))),
+        // (the old single Convert Negative group names both of the groups that replaced it)
+        Some(v) => serde_json::from_value::<Vec<SettingsGroup>>(v.clone())
+            .map(|g| Some(SettingsGroup::expanded(&g)))
+            .map_err(|e| bad(c, format!("invalid `groups`: {e}"))),
     }
+}
+
+/// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
+/// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
+/// the photos that could not be measured are returned with the reason.
+fn paste_ops(s: &mut Session, ids: &[PhotoId], partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
+    let mut items: Vec<(PhotoId, DevelopSettings)> =
+        ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, lightcraft_develop::apply_partial(&d, partial, 1.0)))).collect();
+    let failed = super::negative::measure_unmeasured(s, &mut items, partial);
+    let keep = crate::LensBlurKeep::of_partial(partial);
+    let ops = items.into_iter().filter_map(|(id, d)| s.develop_op_with_lens_blur(id, d, label, keep)).collect();
+    (ops, failed)
+}
+
+/// For a Convert Negative group the preset holds (`conversion`: the film, tone and sliders, `measurement`: the
+/// scan's levels) that `current` has no keys for, because the photo had nothing to state there (its conversion is off,
+/// or it has no measurement): the preset's own values, so a later update from a photo that has them can still bring
+/// them back.
+fn keep_own_negative(current: &mut Value, own_settings: &Value, conversion: bool, measurement: bool) {
+    let is_measurement = |k: &str| lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k);
+    let own = own_settings.get("negative").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (is_m, held) in [(false, conversion), (true, measurement)] {
+        let stated = current.get("negative").and_then(Value::as_object).is_some_and(|n| n.keys().any(|k| is_measurement(k) == is_m));
+        if !held || stated {
+            continue;
+        }
+        if let Some(o) = current.as_object_mut() {
+            let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
+            if let Some(n) = n.as_object_mut() {
+                n.extend(own.iter().filter(|(k, _)| is_measurement(k) == is_m).map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+    }
+}
+
+/// `{changed}` with the photos that could not be measured, when there are some.
+fn pasted(changed: usize, failed: &[(PhotoId, String)]) -> Value {
+    let mut out = json!({"changed": changed});
+    if !failed.is_empty() {
+        out["notMeasured"] = super::negative::not_measured_json(failed);
+    }
+    out
 }
 
 /// The leaves of `a` that differ from `b` (same shape), as a partial JSON object: `None` when they
@@ -62,6 +120,8 @@ fn full_json(s: &DevelopSettings) -> Value {
     let mut v = s.to_json_for_merge();
     if let Some(obj) = v.as_object_mut() {
         obj.entry("hdr").or_insert_with(|| serde_json::to_value(s.hdr).unwrap_or(Value::Null));
+        // (as HDR, Convert Negative is left out of stored JSON at its defaults)
+        obj.entry("negative").or_insert_with(|| serde_json::to_value(&s.negative).unwrap_or(Value::Null));
     }
     v
 }
@@ -107,15 +167,16 @@ fn refit_crop_angle(touched: bool, before: CropGeometry, d: &mut DevelopSettings
 
 const CROP_ANGLE: &str = "crop.angle";
 
-/// The mean colour of the 5×5 neighbourhood at normalized `(x, y)` of the oriented source: how the
-/// pickers (white balance, Channel Mixer Neutral) sample a point.
-fn sample_point(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64) -> [f32; 3] {
+/// The mean colour of the 5×5 neighbourhood at normalized `(x, y)` of the oriented source, with
+/// `convert` applied to each pixel before the mean (a negative's positive): how the pickers (white
+/// balance, Channel Mixer Neutral) sample a point.
+fn sample_point_with(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, x: f64, y: f64, convert: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
     let o = src.oriented(d.orientation);
     let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
     let mut acc = [0.0f32; 3];
     for dy in -2..=2 {
         for dx in -2..=2 {
-            let c = o.get_clamped(cx + dx, cy + dy);
+            let c = convert(o.get_clamped(cx + dx, cy + dy));
             for i in 0..3 {
                 acc[i] += c[i] / 25.0;
             }
@@ -170,6 +231,12 @@ pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value,
     Some(d)
 }
 
+/// Whether `partial`'s white balance holds a field of [`lightcraft_develop::WhiteBalance`]: an empty or null `wb`
+/// changes nothing, so it names no white balance.
+fn wb_partial_names_a_field(partial: &Value) -> bool {
+    partial.get("wb").and_then(Value::as_object).is_some_and(|wb| ["mode", "temp", "tint", "scale"].iter().any(|k| wb.contains_key(*k)))
+}
+
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
 /// [`prepare_photo_for_wb_partial`] prepares the photo for.
 pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
@@ -209,7 +276,7 @@ fn numbers(v: Option<&Value>) -> Option<Vec<f64>> {
 
 /// A width × height lock stored as hundredths. Rejects non-finite, non-positive and
 /// extreme (beyond 20:1) shapes, which would give an empty or unusable crop.
-fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
+pub(crate) fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
     let ratio = x / y;
     if !(x.is_finite()
         && y.is_finite()
@@ -224,6 +291,10 @@ fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
     let (a, b) = (to(x), to(y));
     if a < 1.0 || b < 1.0 || a > f64::from(u32::MAX) || b > f64::from(u32::MAX) {
         return Err(bad(c, "aspect numbers are out of range"));
+    }
+    // what is stored is the rounded pair: `[0.0149, 0.297]` is 1:19.9 as given, but 1:30 once it is `(1, 30)`
+    if !(1.0 / lightcraft_geom::MAX_RATIO..=lightcraft_geom::MAX_RATIO).contains(&(a / b)) {
+        return Err(bad(c, "aspect needs two positive numbers with a ratio between 1:20 and 20:1"));
     }
     Ok((a as u32, b as u32))
 }
@@ -270,7 +341,7 @@ fn has_outdated_process(s: &Session) -> std::result::Result<(), String> {
 /// The photos a call names (`ids`, or `id`), each of which must be in the library; `None` when it
 /// names none (the selection applies).
 fn named_photos(s: &Session, p: &Value, c: &str) -> Result<Option<Vec<PhotoId>>> {
-    if !super::names_photos(p) {
+    if !["ids", "id"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
         return Ok(None);
     }
     let given = match p.get("ids").filter(|v| !v.is_null()) {
@@ -313,6 +384,49 @@ fn edit_version(s: &mut Session, p: &Value, c: &str, label: &str, f: impl FnOnce
     ok()
 }
 
+/// Parameterized edits and fixed-mode shortcuts share analysis, feedback and one undo record.
+fn correct_perspective(s: &mut Session, command: &str, mode: Upright) -> Result<Value> {
+    let id = active(s, command)?;
+    let d = s.develop_of(id).unwrap_or_default();
+    let (transform, note, family, instead) = match mode {
+        Upright::Off | Upright::Guided => (None, None, "", None),
+        m => {
+            let src = s.source_now(id, SourceLevel::Preview).map_err(|e| bad(command, e))?;
+            let info = s.source_info(id);
+            let a = lightcraft_pipeline::upright::analyze_source(&src, &info, &d);
+            let family = lightcraft_pipeline::upright::guided_hint(m, &a);
+            let instead = lightcraft_pipeline::upright::fallback(m, &a);
+            (Some(lightcraft_pipeline::upright::solve(m, &a)), lightcraft_pipeline::upright::shortfall(m, &a), family, instead)
+        }
+    };
+    edit(s, command, "Perspective Correction", |d| {
+        d.geometry.upright = mode;
+        d.geometry.upright_transform = transform;
+        Ok(())
+    })?;
+    // say why when the mode can't do what it says, instead of nothing happening
+    let note = note.map(|why| {
+        let what = match mode {
+            Upright::Level => "No level correction",
+            Upright::Vertical => "No vertical correction",
+            Upright::Full => "No full correction",
+            _ => "No perspective correction",
+        };
+        // (and what it did instead, when it fell back to a lesser correction: "nothing" is only said of none)
+        let instead = instead.map(|i| format!(" {i}.")).unwrap_or_default();
+        format!("{what}: {why}.{instead} Try Guided: draw {family}.")
+    });
+    Ok(json!({"mode": mode, "transform": transform, "note": note}))
+}
+
+macro_rules! perspective_mode {
+    ($id:literal, $label:literal, $mode:ident) => {
+        cmd!($id, $label, [], None, "{} — apply this perspective correction to the active photo → {mode, transform, note}", has_active, |s, _| {
+            correct_perspective(s, $id, Upright::$mode)
+        })
+    };
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -320,7 +434,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Develop Values",
             [],
             None,
-            "{control?: controlId, value?: number, values?: {controlId: number}, ids?: [photo]} — see develop.controls; `crop.angle` turns the crop as crop.straighten does (kept if it still fits, else the largest of its aspect inside the photo)",
+            "{control?: controlId, value?: number, values?: {controlId: number}, ids?: [photo], interaction?: number} — see develop.controls; `crop.angle` turns the crop as crop.straighten does (kept if it still fits, else the largest of its aspect inside the photo)",
             has_active,
             |s, p| {
                 let mut vals: Vec<(String, f64)> = Vec::new();
@@ -376,19 +490,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = active(s, "develop.set")?;
                 let info = s.source_info(id);
                 let dims = crop_dims(s, id);
-                edit(s, "develop.set", &label, |d| {
+                let names_wb = vals.iter().any(|(k, _)| k.starts_with("wb."));
+                edit_naming_wb(s, "develop.set", &label, names_wb, |d| {
                     apply(d, &info, dims);
                     Ok(())
                 })
             }
         ),
-        cmd!("develop.adjust", "Nudge Develop Value", [], None, "{control, delta}", has_active, |s, p| {
+        cmd!("develop.adjust", "Nudge Develop Value", [], None, "{control, delta, interaction?: number}", has_active, |s, p| {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.adjust", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.adjust", "unknown control"))?;
             let delta = f64_req(p, "delta", "develop.adjust")?;
             let id = active(s, "develop.adjust")?;
             let (info, dims) = (s.source_info(id), crop_dims(s, id));
-            edit(s, "develop.adjust", spec.label, |d| {
+            edit_naming_wb(s, "develop.adjust", spec.label, c.starts_with("wb."), |d| {
                 let before = d.crop.geometry;
                 if c == "wb.temp" || c == "wb.tint" {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
@@ -406,13 +521,17 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("develop.merge", "Apply Settings JSON", [], None, "{settings: partial DevelopSettings JSON, label?}", has_active, |s, p| {
             let partial = p.get("settings").cloned().ok_or_else(|| bad("develop.merge", "missing settings"))?;
-            let label = str_param(p, "label").unwrap_or("Edit").to_string();
+            let label = edit_label(p, "develop.merge")?.to_string();
             let id = active(s, "develop.merge")?;
             let info = s.source_info(id);
-            edit(s, "develop.merge", &label, |d| {
-                *d = merge_settings_for_photo(d, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
-                Ok(())
-            })
+            let before = s.develop_of(id).unwrap_or_default();
+            let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+            // (a changed balance choice without a measurement of its own measures the scan again)
+            super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
+            // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
+            s.names_wb = wb_partial_names_a_field(&partial);
+            s.set_develop(id, d, &label)?;
+            ok()
         }),
         cmd!("develop.reset", "Reset Edits", ["Photo"], Some("Cmd+Shift+R"), "{ids?}", has_selection, |s, p| {
             let ids = s.targets(p)?;
@@ -486,21 +605,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Section",
             [],
             None,
-            "{section: profile|light|curve|color|mixer|grading|effects|vignette|grain|detail|optics|geometry}",
+            "{section: profile|light|curve|color|mixer|grading|effects|vignette|grain|detail|optics|geometry, interaction?: number}",
             has_active,
             |s, p| {
                 let sec = section_param(p, "develop.resetSection")?;
-                edit(s, "develop.resetSection", &format!("Reset {}", sec.label()), |d| {
+                edit_naming_wb(s, "develop.resetSection", &format!("Reset {}", sec.label()), sec == Section::Color, |d| {
                     d.reset_section(sec);
                     Ok(())
                 })
             }
         ),
-        cmd!("develop.resetControl", "Reset Control", [], None, "{control}", has_active, |s, p| {
+        cmd!("develop.resetControl", "Reset Control", [], None, "{control, interaction?: number}", has_active, |s, p| {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
-            edit(s, "develop.resetControl", spec.label, |d| {
+            edit_naming_wb(s, "develop.resetControl", spec.label, c.starts_with("wb."), |d| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
@@ -512,7 +631,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Lens Blur Brush Stroke",
             [],
             None,
-            "{mode: \"focus\"|\"blur\", points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?: 0..100, flow?: 1..100, amount?: 1..100 (how far the stroke refines), erase?: bool, autoMask?: bool, pressure?: [p,…] 0..1 per point} — Lens Blur Brush Refinement: Focus strokes stay sharp, Blur strokes are blurred",
+            "{mode: \"focus\"|\"blur\", points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?: 0..100, flow?: 1..100, amount?: 1..100 (how far the stroke refines), erase?: bool, autoMask?: bool, pressure?: [p,…] 0..1 per point, interaction?: number} — Lens Blur Brush Refinement: Focus strokes stay sharp, Blur strokes are blurred",
             has_active,
             |s, p| {
                 const C: &str = "lensBlur.brushStroke";
@@ -630,7 +749,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Lens Blur Brush",
             [],
             None,
-            "{mode?: \"focus\"|\"blur\"} — removes that brush's strokes (both brushes without `mode`)",
+            "{mode?: \"focus\"|\"blur\", interaction?: number} — removes that brush's strokes (both brushes without `mode`)",
             has_active,
             |s, p| {
                 const C: &str = "lensBlur.brushReset";
@@ -651,7 +770,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool}", has_active, |s, p| {
+        cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool, interaction?: number}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
             let on = bool_or(p, "enabled", true);
             edit(s, "develop.sectionEnabled", "Toggle Section", |d| {
@@ -671,7 +790,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.autoBwMix", e))?;
                 let info = s.source_info(id);
                 let d = s.develop_of(id).unwrap_or_default();
-                let m = lightcraft_pipeline::auto::auto_bw_mix(&src, &info, &d);
+                let m = lightcraft_pipeline::auto::auto_bw_mix(&lightcraft_pipeline::negative::positive(&src, &d), &info, &d);
                 edit(s, "develop.autoBwMix", "Auto B&W Mix", |d| {
                     d.treatment = Treatment::Bw;
                     let b = &mut d.bw_mix;
@@ -707,7 +826,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     };
                     let info = s.source_info(id);
                     let d = s.develop_of(id).unwrap_or_default();
-                    let a = lightcraft_pipeline::auto::auto_tone(&src, &info, &d);
+                    let a = lightcraft_pipeline::auto::auto_tone(&lightcraft_pipeline::negative::positive(&src, &d), &info, &d);
                     if first.is_none() {
                         first = Some(serde_json::to_value(a).unwrap_or_default());
                     }
@@ -738,7 +857,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "White Balance",
             [],
             None,
-            "{mode: asShot|auto|daylight|cloudy|shade|tungsten|fluorescent|flash|custom, temp?, tint?}",
+            "{mode: asShot|auto|daylight|cloudy|shade|tungsten|fluorescent|flash|custom, temp?, tint?, interaction?: number}",
             has_active,
             |s, p| {
                 let mode: WbMode =
@@ -749,7 +868,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     WbMode::AsShot => (info.as_shot_temp, info.as_shot_tint),
                     WbMode::Auto => {
                         let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?;
-                        lightcraft_pipeline::auto::auto_wb(&src, &info)
+                        let d = s.develop_of(id).unwrap_or_default();
+                        lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&src, &d), &info)
                     }
                     m => m
                         .preset()
@@ -763,7 +883,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 tint = f64_or(p, "tint", tint);
                 // The resolved temperature/tint is stored, so rendering never depends on the mode; the
                 // mode is kept for the UI's WB dropdown.
-                edit(s, "develop.wb", "White Balance", |d| {
+                edit_naming_wb(s, "develop.wb", "White Balance", true, |d| {
                     lightcraft_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = mode;
                     d.wb.temp = t.clamp(2000.0, 50000.0);
@@ -779,9 +899,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wbPick", e))?;
             let info = s.source_info(id);
             let d = s.develop_of(id).unwrap_or_default();
-            let patch = lightcraft_raster::Rgb32f::filled(4, 4, sample_point(&src, &d, x, y));
+            let positive = lightcraft_pipeline::negative::pixel_converter(&d);
+            let patch = lightcraft_raster::Rgb32f::filled(4, 4, sample_point_with(&src, &d, x, y, positive));
             let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
-            edit(s, "develop.wbPick", "White Balance", |d| {
+            edit_naming_wb(s, "develop.wbPick", "White Balance", true, |d| {
                 lightcraft_pipeline::local::normalize_wb(d, &info);
                 d.wb.mode = WbMode::Custom;
                 d.wb.temp = t;
@@ -814,7 +935,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 // modelled here: the pick neutralizes for the photo as a whole, not per masked
                 // region. The channel mixer itself keeps its own eye (below): `effective()` never
                 // resets it.
-                let sample = sample_point(&src, &d, x, y);
+                // a converted negative is picked on its positive, as the render shows it
+                let sample = sample_point_with(&src, &d, x, y, lightcraft_pipeline::negative::pixel_converter(&d));
                 let c = lightcraft_pipeline::local::wb_matrix_for(&info, &d.effective()).map_or(sample, |m| {
                     [
                         m[0][0] * sample[0] + m[0][1] * sample[1] + m[0][2] * sample[2],
@@ -883,38 +1005,54 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"mixer": d.channel_mixer}))
             }
         ),
-        cmd!("develop.treatment", "Black & White", ["Photo"], Some("V"), "{bw?: bool} (toggles when omitted)", has_active, |s, p| {
-            edit(s, "develop.treatment", "Treatment", |d| {
-                let bw = p.get("bw").and_then(Value::as_bool).unwrap_or(d.treatment != Treatment::Bw);
-                d.treatment = if bw { Treatment::Bw } else { Treatment::Color };
-                Ok(())
-            })
-        }),
-        cmd!("develop.profile", "Set Profile", [], None, "{id: profile id (see profiles.list), amount?: 0..200}", has_active, |s, p| {
-            let id = str_param(p, "id").ok_or_else(|| bad("develop.profile", "missing id"))?.to_string();
-            if !crate::presets::PROFILES.iter().any(|x| x.id == id)
-                && !s.lut_profiles.iter().any(|x| x.id == id)
-                && !s.dcp_profiles.iter().any(|x| x.id == id)
-            {
-                return Err(bad("develop.profile", format!("unknown profile `{id}`")));
+        cmd!(
+            "develop.treatment",
+            "Black & White",
+            ["Photo"],
+            Some("V"),
+            "{bw?: bool, interaction?: number} (toggles when omitted)",
+            has_active,
+            |s, p| {
+                edit(s, "develop.treatment", "Treatment", |d| {
+                    let bw = p.get("bw").and_then(Value::as_bool).unwrap_or(d.treatment != Treatment::Bw);
+                    d.treatment = if bw { Treatment::Bw } else { Treatment::Color };
+                    Ok(())
+                })
             }
-            // an imported camera profile whose file is missing or damaged: choosing it would develop with the
-            // file's own colour without saying so
-            if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
-                return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
+        ),
+        cmd!(
+            "develop.profile",
+            "Set Profile",
+            [],
+            None,
+            "{id: profile id (see profiles.list), amount?: 0..200, interaction?: number}",
+            has_active,
+            |s, p| {
+                let id = str_param(p, "id").ok_or_else(|| bad("develop.profile", "missing id"))?.to_string();
+                if !crate::presets::PROFILES.iter().any(|x| x.id == id)
+                    && !s.lut_profiles.iter().any(|x| x.id == id)
+                    && !s.dcp_profiles.iter().any(|x| x.id == id)
+                {
+                    return Err(bad("develop.profile", format!("unknown profile `{id}`")));
+                }
+                // an imported camera profile whose file is missing or damaged: choosing it would develop with the
+                // file's own colour without saying so
+                if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
+                    return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
+                }
+                // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
+                if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
+                    return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
+                }
+                edit(s, "develop.profile", "Profile", |d| {
+                    d.profile.id = id.clone();
+                    d.profile.amount = f64_or(p, "amount", d.profile.amount).clamp(0.0, 200.0);
+                    Ok(())
+                })?;
+                s.note_profile_used(&id);
+                ok()
             }
-            // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
-            if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
-                return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
-            }
-            edit(s, "develop.profile", "Profile", |d| {
-                d.profile.id = id.clone();
-                d.profile.amount = f64_or(p, "amount", d.profile.amount).clamp(0.0, 200.0);
-                Ok(())
-            })?;
-            s.note_profile_used(&id);
-            ok()
-        }),
+        ),
         cmd!("profile.favorite", "Favorite Profile", [], None, "{id, favorite?: bool} (toggles when omitted)", always, |s, p| {
             let id = str_param(p, "id").ok_or_else(|| bad("profile.favorite", "missing id"))?.to_string();
             if crate::presets::profile(&id).is_none() && !s.lut_profiles.iter().any(|x| x.id == id) && !s.dcp_profiles.iter().any(|x| x.id == id) {
@@ -929,72 +1067,89 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"favorite": want}))
         }),
-        cmd!("develop.curve", "Set Point Curve", [], None, "{channel: master|red|green|blue, points: [[x,y],...] in 0..1}", has_active, |s, p| {
-            let ch = str_param(p, "channel").unwrap_or("master").to_string();
-            let mut pts: Vec<Point> = p
-                .get("points")
-                .and_then(Value::as_array)
-                .ok_or_else(|| bad("develop.curve", "missing points"))?
-                .iter()
-                .filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?.clamp(0.0, 1.0), q.get(1)?.as_f64()?.clamp(0.0, 1.0))))
-                .collect();
-            // stored in the order the curve runs, as the editor draws and drags them
-            pts.sort_by(|a, b| a.x.total_cmp(&b.x));
-            edit(s, "develop.curve", "Tone Curve", |d| {
-                match ch.as_str() {
-                    "master" | "rgb" => d.curve.master = pts,
-                    "red" => d.curve.red = pts,
-                    "green" => d.curve.green = pts,
-                    "blue" => d.curve.blue = pts,
-                    other => return Err(bad("develop.curve", format!("unknown channel `{other}`"))),
-                }
-                Ok(())
-            })
-        }),
-        // ---- crop & rotate
-        cmd!("crop.set", "Set Crop", [], None, "{rect?: [x0,y0,x1,y1] normalized in the straightened frame, angle?: degrees}", has_active, |s, p| {
-            let id = active(s, "crop.set")?;
-            let (w, h) = crop_dims(s, id);
-            // the smallest crop a drag of the crop tool can make: below it an export comes out 1×1 (#1952)
-            let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
-            let too_small = |r: Rect| {
-                (r.width() * w < min_side || r.height() * h < min_side)
-                    .then(|| bad("crop.set", format!("rect is smaller than the smallest crop ({} % of the shorter side)", MIN_CROP_FRACTION * 100.0)))
-            };
-            edit(s, "crop.set", "Crop", |d| {
-                let explicit = p.get("rect").and_then(Value::as_array);
-                if let Some(a) = explicit {
-                    let v: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
-                    if v.len() != 4 {
-                        return Err(bad("crop.set", "rect needs 4 numbers"));
+        cmd!(
+            "develop.curve",
+            "Set Point Curve",
+            [],
+            None,
+            "{channel: master|red|green|blue, points: [[x,y],...] in 0..1, interaction?: number}",
+            has_active,
+            |s, p| {
+                let ch = str_param(p, "channel").unwrap_or("master").to_string();
+                let mut pts: Vec<Point> = p
+                    .get("points")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| bad("develop.curve", "missing points"))?
+                    .iter()
+                    .filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?.clamp(0.0, 1.0), q.get(1)?.as_f64()?.clamp(0.0, 1.0))))
+                    .collect();
+                // stored in the order the curve runs, as the editor draws and drags them
+                pts.sort_by(|a, b| a.x.total_cmp(&b.x));
+                edit(s, "develop.curve", "Tone Curve", |d| {
+                    match ch.as_str() {
+                        "master" | "rgb" => d.curve.master = pts,
+                        "red" => d.curve.red = pts,
+                        "green" => d.curve.green = pts,
+                        "blue" => d.curve.blue = pts,
+                        other => return Err(bad("develop.curve", format!("unknown channel `{other}`"))),
                     }
-                    let r = Rect::new(v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3]));
-                    if let Some(e) = too_small(r) {
+                    Ok(())
+                })
+            }
+        ),
+        // ---- crop & rotate
+        cmd!(
+            "crop.set",
+            "Set Crop",
+            [],
+            None,
+            "{rect?: [x0,y0,x1,y1] normalized in the straightened frame, angle?: degrees, interaction?: number}",
+            has_active,
+            |s, p| {
+                let id = active(s, "crop.set")?;
+                let (w, h) = crop_dims(s, id);
+                // the smallest crop a drag of the crop tool can make: below it an export comes out 1×1 (#1952)
+                let min_side = MIN_CROP_FRACTION * w.min(h) * (1.0 - 1e-9);
+                let too_small = |r: Rect| {
+                    (r.width() * w < min_side || r.height() * h < min_side).then(|| {
+                        bad("crop.set", format!("rect is smaller than the smallest crop ({} % of the shorter side)", MIN_CROP_FRACTION * 100.0))
+                    })
+                };
+                edit(s, "crop.set", "Crop", |d| {
+                    let explicit = p.get("rect").and_then(Value::as_array);
+                    if let Some(a) = explicit {
+                        let v: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
+                        if v.len() != 4 {
+                            return Err(bad("crop.set", "rect needs 4 numbers"));
+                        }
+                        let r = Rect::new(v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3]));
+                        if let Some(e) = too_small(r) {
+                            return Err(e);
+                        }
+                        d.crop.geometry.rect = r;
+                    }
+                    let angle = p.get("angle").and_then(Value::as_f64).map(|a| a.clamp(-45.0, 45.0));
+                    d.crop.geometry = match (p.get("rect"), angle) {
+                        // a new angle alone turns the crop as Straighten does (issue #742)
+                        (None, Some(a)) => d.crop.geometry.with_angle(a, w, h),
+                        (_, a) => CropGeometry { angle: a.unwrap_or(d.crop.geometry.angle), ..d.crop.geometry }.constrained(w, h),
+                    };
+                    // a rect far larger than the photo is shrunk to fit it, and can come out a sliver
+                    if explicit.is_some()
+                        && let Some(e) = too_small(d.crop.geometry.rect)
+                    {
                         return Err(e);
                     }
-                    d.crop.geometry.rect = r;
-                }
-                let angle = p.get("angle").and_then(Value::as_f64).map(|a| a.clamp(-45.0, 45.0));
-                d.crop.geometry = match (p.get("rect"), angle) {
-                    // a new angle alone turns the crop as Straighten does (issue #742)
-                    (None, Some(a)) => d.crop.geometry.with_angle(a, w, h),
-                    (_, a) => CropGeometry { angle: a.unwrap_or(d.crop.geometry.angle), ..d.crop.geometry }.constrained(w, h),
-                };
-                // a rect far larger than the photo is shrunk to fit it, and can come out a sliver
-                if explicit.is_some()
-                    && let Some(e) = too_small(d.crop.geometry.rect)
-                {
-                    return Err(e);
-                }
-                Ok(())
-            })
-        }),
+                    Ok(())
+                })
+            }
+        ),
         cmd!(
             "crop.drag",
             "Drag Crop Handle",
             [],
             None,
-            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)} — drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
+            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false), interaction?: number} — drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.drag")?;
@@ -1036,7 +1191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Draw Crop Box",
             [],
             None,
-            "{from: [x,y], to: [x,y] (normalized, straightened frame), keepRatio?: bool (default false)} — draws a new crop box from the press point (its corner stays put) to the pointer, honouring the aspect lock; stops at the image edge and never goes below the minimum frame; an error (crop unchanged) when no such frame fits at `from`, e.g. off the turned photo",
+            "{from: [x,y], to: [x,y] (normalized, straightened frame), keepRatio?: bool (default false), interaction?: number} — draws a new crop box from the press point (its corner stays put) to the pointer, honouring the aspect lock; stops at the image edge and never goes below the minimum frame; an error (crop unchanged) when no such frame fits at `from`, e.g. off the turned photo",
             has_active,
             |s, p| {
                 let id = active(s, "crop.box")?;
@@ -1066,7 +1221,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Straighten",
             [],
             None,
-            "{angle: degrees -45..45, from?: {rect: [x0,y0,x1,y1] normalized in the straightened frame, angle: degrees}} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest). `from` is the crop a drag began with, measured instead of the current one; a malformed `from` is an error, a `from.rect` below the smallest crop is not used (the crop as it stands is turned instead); a turn that would fit a crop of at least the smallest size to less than it is an error",
+            "{angle: degrees -45..45, from?: {rect: [x0,y0,x1,y1] normalized in the straightened frame, angle: degrees}, interaction?: number} — keeps the crop if it still fits, else shrinks it about its centre (the largest crop of its aspect stays the largest). `from` is the crop a drag began with, measured instead of the current one; a malformed `from` is an error, a `from.rect` below the smallest crop is not used (the crop as it stands is turned instead); a turn that would fit a crop of at least the smallest size to less than it is an error",
             has_active,
             |s, p| {
                 let id = active(s, "crop.straighten")?;
@@ -1135,7 +1290,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Aspect",
             [],
             None,
-            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\"} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either",
+            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\", interaction?: number} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either",
             has_active,
             |s, p| {
                 let id = active(s, "crop.aspect")?;
@@ -1188,7 +1343,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{}", has_active, |s, _| {
+        cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{interaction?: number}", has_active, |s, _| {
             let id = active(s, "crop.rotateAspect")?;
             let (w, h) = crop_dims(s, id);
             edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
@@ -1201,7 +1356,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
-        cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{}", has_active, |s, _| {
+        cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{interaction?: number}", has_active, |s, _| {
             edit(s, "crop.reset", "Reset Crop", |d| {
                 d.crop = Default::default();
                 Ok(())
@@ -1213,7 +1368,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "HDR",
             [],
             None,
-            "{enabled?: bool (default: toggle), maxEv?: number 0..5 (headroom limit, stops above SDR white)} — HDR editing: highlights above SDR white for HDR exports and displays; every SDR render uses the SDR rendition (the hdr.sdr* controls)",
+            "{enabled?: bool (default: toggle), maxEv?: number 0..5 (headroom limit, stops above SDR white), interaction?: number} — HDR editing: highlights above SDR white for HDR exports and displays; every SDR render uses the SDR rendition (the hdr.sdr* controls)",
             has_active,
             |s, p| {
                 let id = active(s, "develop.hdr")?;
@@ -1245,39 +1400,16 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let mode: Upright =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("auto"))).map_err(|e| bad("geometry.upright", e.to_string()))?;
-                let id = active(s, "geometry.upright")?;
-                let d = s.develop_of(id).unwrap_or_default();
-                let (transform, note, family, instead) = match mode {
-                    Upright::Off | Upright::Guided => (None, None, "", None),
-                    m => {
-                        let src = s.source_now(id, SourceLevel::Preview).map_err(|e| bad("geometry.upright", e))?;
-                        let info = s.source_info(id);
-                        let a = lightcraft_pipeline::upright::analyze_source(&src, &info, &d);
-                        let family = lightcraft_pipeline::upright::guided_hint(m, &a);
-                        let instead = lightcraft_pipeline::upright::fallback(m, &a);
-                        (Some(lightcraft_pipeline::upright::solve(m, &a)), lightcraft_pipeline::upright::shortfall(m, &a), family, instead)
-                    }
-                };
-                edit(s, "geometry.upright", "Perspective Correction", |d| {
-                    d.geometry.upright = mode;
-                    d.geometry.upright_transform = transform;
-                    Ok(())
-                })?;
-                // say why when the mode can't do what it says, instead of nothing happening
-                let note = note.map(|why| {
-                    let what = match mode {
-                        Upright::Level => "No level correction",
-                        Upright::Vertical => "No vertical correction",
-                        Upright::Full => "No full correction",
-                        _ => "No perspective correction",
-                    };
-                    // (and what it did instead, when it fell back to a lesser correction: "nothing" is only said of none)
-                    let instead = instead.map(|i| format!(" {i}.")).unwrap_or_default();
-                    format!("{what}: {why}.{instead} Try Guided: draw {family}.")
-                });
-                Ok(json!({"mode": mode, "transform": transform, "note": note}))
+                correct_perspective(s, "geometry.upright", mode)
             }
         ),
+        // A keymap entry carries only a command id. Guided already has tool.guidedUpright,
+        // which also opens the drawing tool.
+        perspective_mode!("geometry.upright.off", "Perspective Correction — Off", Off),
+        perspective_mode!("geometry.upright.auto", "Perspective Correction — Auto", Auto),
+        perspective_mode!("geometry.upright.level", "Perspective Correction — Level", Level),
+        perspective_mode!("geometry.upright.vertical", "Perspective Correction — Vertical", Vertical),
+        perspective_mode!("geometry.upright.full", "Perspective Correction — Full", Full),
         cmd!(
             "geometry.guides",
             "Perspective Guides",
@@ -1333,7 +1465,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} — from the photo that was active before this one",
+            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, notMeasured?: [{id, reason}]} (as develop.paste) — from the photo that was active before this one",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
@@ -1342,17 +1474,16 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let ops = ids
-                    .iter()
-                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous"))
-                    .collect::<Vec<_>>();
+                let (ops, failed) = paste_ops(s, &ids, &partial, "Paste from Previous");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
                     s.commit("Paste from Previous", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n, "from": prev.0}))
+                failed.remember(s);
+                let mut out = pasted(n, &failed.listed);
+                out["from"] = json!(prev.0);
+                Ok(out)
             }
         ),
         cmd!(
@@ -1360,7 +1491,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)}",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}]} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed)",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1372,17 +1503,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                let ops = ids
-                    .iter()
-                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings"))
-                    .collect::<Vec<_>>();
+                let (ops, failed) = paste_ops(s, &ids, &clip, "Paste Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
                     s.commit("Paste Settings", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n}))
+                failed.remember(s);
+                Ok(pasted(n, &failed.listed))
             }
         ),
         cmd!(
@@ -1390,7 +1518,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sync Settings",
             [],
             None,
-            "{groups?} — copy the active photo's settings to all selected photos",
+            "{groups?} — copy the active photo's settings to all selected photos → {changed, notMeasured?: [{id, reason}]} (as develop.paste)",
             has_selection,
             |s, p| {
                 let c = "develop.sync";
@@ -1398,21 +1526,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
-                let ops = s
-                    .selection
-                    .ids
-                    .clone()
-                    .into_iter()
-                    .filter(|x| *x != id)
-                    .filter_map(|x| s.develop_of(x).map(|d| (x, d)))
-                    .filter_map(|(x, dd)| s.develop_op(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings"))
-                    .collect::<Vec<_>>();
+                let ids: Vec<PhotoId> = s.selection.ids.clone().into_iter().filter(|x| *x != id).collect();
+                let (ops, failed) = paste_ops(s, &ids, &partial, "Sync Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
                     s.commit("Sync Settings", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n}))
+                failed.remember(s);
+                Ok(pasted(n, &failed.listed))
             }
         ),
         cmd!(
@@ -1516,16 +1638,32 @@ pub fn specs() -> Vec<CommandSpec> {
             let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
             // `id` names the preset here: the photos are `ids`, else the selection
             let ids = s.targets(&json!({"ids": p.get("ids")}))?;
-            let ops = ids
-                .iter()
-                .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                .filter_map(|(id, _)| {
-                    // the same composition, white balance preparation and final scale as previews and import
-                    // (`Session::preset_applied`, issues #2159 and #2910)
-                    let next = s.preset_applied(id, &preset, amount)?;
-                    s.develop_op(id, next, &format!("Preset: {}", preset.name))
-                })
-                .collect::<Vec<_>>();
+            let mut ops = Vec::new();
+            let (mut kept, mut masks_skipped) = (0usize, 0usize);
+            for id in ids {
+                let Some(before) = s.develop_of(id) else { continue };
+                // the same composition, white balance preparation and final scale as previews and import
+                // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
+                let Some((mut next, fallbacks)) = s.preset_composed_reporting(id, &preset, amount) else { continue };
+                kept += usize::from(fallbacks.merge_failed);
+                masks_skipped += fallbacks.masks_skipped;
+                // (a preset that names only the balance choice measures the scan again)
+                // (a photo whose scan can't be measured keeps its own settings, as its preview shows, and doesn't stop the others)
+                if let Err(e) = super::negative::measure_for_preset_choice(s, id, &before, &mut next, &preset.settings, "preset.apply") {
+                    log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
+                    continue;
+                }
+                let keep = crate::LensBlurKeep::of_partial(&preset.settings);
+                ops.extend(s.develop_op_with_lens_blur(id, next, &format!("Preset: {}", preset.name), keep));
+            }
+            // Reported here, once per apply, never by the previews (the panel composes every visible
+            // row on every frame): fixed categories and counts only, no preset values, names or paths.
+            if kept > 0 {
+                log::debug!("preset.apply: settings did not merge; {kept} photo(s) kept their current settings");
+            }
+            if masks_skipped > 0 {
+                log::debug!("preset.apply: {masks_skipped} preset mask(s) did not parse and were skipped");
+            }
             s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
             ok()
         }),
@@ -1585,6 +1723,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Err(bad("preset.delete", "built-in presets can't be deleted"));
             }
             s.presets.remove(i);
+            s.presets.prune_favorite_groups();
             ok()
         }),
         cmd!("preset.favorite", "Favorite Preset", [], None, "{id, favorite?: bool}", always, |s, p| {
@@ -1601,8 +1740,13 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("preset.move", "Move Preset to Group", [], None, "{id, group}", always, |s, p| {
             let c = "preset.move";
-            let group = str_param(p, "group").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing group"))?.to_string();
+            // a group picked from the list, as written: its name can have spaces around it
+            let group = match str_param(p, "group") {
+                Some(g) if super::preset_groups::group_exists(s, g) => g.to_string(),
+                g => g.map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing group"))?.to_string(),
+            };
             user_preset(s, p, c)?.group = group;
+            s.presets.prune_favorite_groups();
             ok()
         }),
         cmd!(
@@ -1610,7 +1754,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Preset with Current Settings",
             [],
             None,
-            "{id, groups?: [settingsGroup] (default: the groups the preset already sets)} — from the active photo",
+            "{id, groups?: [settingsGroup] (default: the groups the preset already sets)} — from the active photo; a Convert Negative group the photo has nothing to state (conversion off, no measurement) keeps the preset's own values",
             has_active,
             |s, p| {
                 let c = "preset.update";
@@ -1621,17 +1765,33 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?;
                 let pr = user_preset(s, p, c)?;
                 pr.settings = match groups {
-                    Some(g) => lightcraft_develop::preset_settings(&d, &g),
+                    Some(g) => {
+                        let mut current = lightcraft_develop::preset_settings(&d, &g);
+                        let g = lightcraft_develop::SettingsGroup::expanded(&g);
+                        let has = |x| g.contains(&x);
+                        keep_own_negative(
+                            &mut current,
+                            &pr.settings,
+                            has(lightcraft_develop::SettingsGroup::ConvertNegative),
+                            has(lightcraft_develop::SettingsGroup::NegativeMeasurement),
+                        );
+                        current
+                    }
                     // the same keys as before, with the current values
                     None => {
                         let mut current = d.to_json_for_merge();
-                        // as `preset_settings`: a conversion that is off is not the preset's to apply
-                        if !d.negative.enabled
-                            && let Some(o) = current.as_object_mut()
-                        {
-                            o.remove("negative");
-                        }
+                        // as `preset_settings`: a conversion that is off, or a measurement the photo has none of, is not the preset's to apply
+                        lightcraft_develop::presets::drop_unstated_negative(&mut current, &d);
                         let keys: Vec<String> = pr.settings.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+                        // (`negative` holds two groups: the preset keeps the one or both it had, not the whole object)
+                        let had: Vec<&String> =
+                            pr.settings.get("negative").and_then(Value::as_object).map(|n| n.keys().collect()).unwrap_or_default();
+                        let is_measurement = |k: &str| lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k);
+                        let (conversion, measurement) = (had.iter().any(|k| !is_measurement(k)), had.iter().any(|k| is_measurement(k)));
+                        if let Some(n) = current.get_mut("negative").and_then(Value::as_object_mut) {
+                            n.retain(|k, _| if is_measurement(k) { measurement } else { conversion });
+                        }
+                        keep_own_negative(&mut current, &pr.settings, conversion, measurement);
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }
                 };
@@ -1652,7 +1812,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = active(s, "version.restore")?;
             let i = index_req(p, "index", "version.restore")?;
             let v = s.catalog.photo(id).and_then(|ph| ph.versions.get(i).cloned()).ok_or_else(|| bad("version.restore", "no such version"))?;
-            s.set_develop(id, (*v.settings).clone(), &format!("Restore {}", v.name))?;
+            s.set_develop_keeping_wb(id, (*v.settings).clone(), &format!("Restore {}", v.name))?;
             ok()
         }),
         cmd!("version.delete", "Delete Version", [], None, "{index}", has_active, |s, p| {
@@ -1677,7 +1837,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("history.clear", "Clear History", [], None, "{} — keeps the current settings as the only step", has_active, |s, _| {
             let id = active(s, "history.clear")?;
             let d = s.develop_of(id).unwrap_or_default();
-            let history = vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d }];
+            // the settings it keeps are where History starts again, kept below the edits after it as the Import step is (#4203)
+            let history = vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d, start: true }];
             s.commit("Clear History", Op::Batch { ops: vec![Op::SetHistory { id, history }, Op::SetHistoryCursor { id, cursor: None }] })?;
             ok()
         }),
@@ -1718,15 +1879,15 @@ pub fn specs() -> Vec<CommandSpec> {
             go_to_history_step(s, c, id, i)
         }),
         // ---- interactions (slider drags, brush strokes)
-        cmd!("develop.beginInteraction", "Begin Interaction", [], None, "{label}", has_active, |s, p| {
-            s.begin_interaction(str_param(p, "label").unwrap_or("Edit"))?;
-            ok()
+        cmd!("develop.beginInteraction", "Begin Interaction", [], None, "{label} -> {interaction}", has_active, |s, p| {
+            s.begin_interaction(edit_label(p, "develop.beginInteraction")?)?;
+            Ok(json!({"interaction": s.interaction_serial()}))
         }),
-        cmd!("develop.endInteraction", "End Interaction", [], None, "{}", always, |s, _| {
+        cmd!("develop.endInteraction", "End Interaction", [], None, "{interaction?: number}", always, |s, _| {
             s.end_interaction()?;
             ok()
         }),
-        cmd!("develop.cancelInteraction", "Cancel Interaction", [], None, "{}", always, |s, _| {
+        cmd!("develop.cancelInteraction", "Cancel Interaction", [], None, "{interaction?: number}", always, |s, _| {
             s.cancel_interaction()?;
             ok()
         }),
@@ -1741,11 +1902,21 @@ fn go_to_history_step(s: &mut Session, c: &str, id: PhotoId, i: usize) -> Result
     let cursor = (i.saturating_add(1) < ph.history.len()).then_some(i);
     let label = format!("History: {}", st.label);
     let edited = Some((s.clock)());
-    s.commit(
+    s.commit_keeping_wb(
         &label,
         Op::Batch { ops: vec![Op::SetDevelop { id, settings: st.settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] },
     )?;
     ok()
+}
+
+/// The History label call `c` gives its edit: `label`, else `Edit`. `Import` is refused: History keeps it for the step
+/// a photo's first edit adds below it (#4203), which it adds only once and keeps past the History limit.
+fn edit_label<'a>(p: &'a Value, c: &str) -> Result<&'a str> {
+    let label = str_param(p, "label").unwrap_or("Edit");
+    if label == lightcraft_catalog::IMPORT_STEP {
+        return Err(bad(c, format!("`label` \"{label}\" names a photo's starting point in History: use another label")));
+    }
+    Ok(label)
 }
 
 fn has_history_before(s: &Session) -> std::result::Result<(), String> {

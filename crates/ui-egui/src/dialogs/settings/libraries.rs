@@ -43,7 +43,7 @@ pub fn open_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
                     None => return Ok(Value::Null),
                 },
                 crate::pick::Picked::Later => return Ok(Value::Null),
-                crate::pick::Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+                crate::pick::Picked::Unavailable | crate::pick::Picked::Failed(_) => return Err("no folder dialog on this platform".into()),
             }
         }
     };
@@ -109,6 +109,10 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.external_failed.clear();
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
+    // a pin's Create Album… draft holds photo IDs of the library being left
+    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::NewAlbum { ids: Some(_), .. })) {
+        app.ui.dialog = None;
+    }
     // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
     // left (ids are per library)
     app.ui.map.library_changed();
@@ -120,6 +124,11 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
         remember_library(&mut app.ui.settings.recent_libraries, &prev);
     }
     remember_library(&mut app.ui.settings.recent_libraries, &path);
+    // this open is newer than one a menu or the Open Library dialog left waiting for its message
+    // (#2718): that one must not replace it a frame later (a failed open above leaves it waiting)
+    if !app.opening_library.as_ref().is_some_and(|p| p.opened) {
+        app.opening_library = None;
+    }
     Ok(json!({"path": path, "name": library_name(&dir), "photos": app.session.catalog.len()}))
 }
 
@@ -174,7 +183,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
                     None => return Ok(Value::Null),
                 },
                 crate::pick::Picked::Later => return Ok(Value::Null),
-                crate::pick::Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+                crate::pick::Picked::Unavailable | crate::pick::Picked::Failed(_) => return Err("no folder dialog on this platform".into()),
             }
         }
     };

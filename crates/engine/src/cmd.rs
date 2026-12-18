@@ -10,6 +10,7 @@ mod before;
 pub(crate) mod browse;
 mod color;
 pub(crate) mod convert;
+pub mod crop_aspects;
 mod cull;
 pub mod curves;
 pub mod dcp_profiles;
@@ -37,9 +38,12 @@ mod masks;
 mod merge;
 pub mod metadata;
 pub mod missing;
+pub mod negative;
+pub(crate) use negative::{choice_needs_measuring, converts_alike, remeasure_for_choice};
 mod organize;
 mod prefs;
 mod preset_files;
+mod preset_groups;
 pub mod previews;
 mod print;
 mod query;
@@ -71,8 +75,8 @@ pub struct CommandSpec {
     pub run: Run,
     /// Record in the journal (false for queries).
     pub journal: bool,
-    /// `enabled` judges the selection (menus, shortcuts); a call that names its photos (`ids` /
-    /// `id`, see [`names_photos`]) skips it, and the command validates those photos itself.
+    /// `enabled` judges the selection (menus, shortcuts); a call that names its photos (`ids`,
+    /// `id` or `photos`, see [`names_photos`]) skips it, and the command validates those photos itself.
     /// Off unless a command opts in (`CommandSpec { explicit_targets: true, ..cmd!(…) }`).
     pub explicit_targets: bool,
     /// The command itself makes no edit to the catalog, settings, files, or clipboard and does not
@@ -88,7 +92,7 @@ pub struct CommandInfo {
     pub label: &'static str,
     pub menu: Vec<&'static str>,
     pub shortcut: Option<&'static str>,
-    pub params: &'static str,
+    pub params: std::borrow::Cow<'static, str>,
     pub enabled: bool,
     /// See [`CommandSpec::read_only`].
     pub read_only: bool,
@@ -99,12 +103,18 @@ pub struct CommandInfo {
 impl CommandSpec {
     pub fn info(&self, s: &Session) -> CommandInfo {
         let e = (self.enabled)(s);
+        // `Session::dispatch` checks an `interaction` serial on every command but the one that begins an interaction
+        let params = if self.id == "develop.beginInteraction" || self.params.contains("interaction?") {
+            std::borrow::Cow::Borrowed(self.params)
+        } else {
+            std::borrow::Cow::Owned(format!("{} (also `interaction?: number`, the serial develop.beginInteraction returned)", self.params))
+        };
         CommandInfo {
             id: self.id,
             label: self.label,
             menu: self.menu.to_vec(),
             shortcut: self.shortcut,
-            params: self.params,
+            params,
             enabled: e.is_ok(),
             read_only: self.read_only,
             disabled_reason: e.err(),
@@ -162,8 +172,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(edit::specs());
         v.extend(library::specs());
         v.extend(develop::specs());
+        v.extend(negative::specs());
         v.extend(color::specs());
         v.extend(curves::specs());
+        v.extend(crop_aspects::specs());
         v.extend(masks::specs());
         v.extend(organize::specs());
         v.extend(keywords::specs());
@@ -179,6 +191,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(query::specs());
         v.extend(xmp::specs());
         v.extend(preset_files::specs());
+        v.extend(preset_groups::specs());
         v.extend(prefs::specs());
         v.extend(slideshow::specs());
         v.extend(export::specs());
@@ -211,9 +224,9 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 
 // ---------- param helpers
 
-/// The call names its target photos (`ids` or `id`, not null) instead of using the selection.
+/// The call names its target photos (`ids`, `id` or `photos`, not null) instead of using the selection.
 pub(crate) fn names_photos(p: &Value) -> bool {
-    ["ids", "id"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
+    ["ids", "id", "photos"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
 }
 
 /// The call names its target photos in `ids`, whatever else it carries in `id` (`album.addPhotos`'s `id` is the album).

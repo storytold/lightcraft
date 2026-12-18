@@ -728,6 +728,43 @@ fn naming_a_face_in_the_loupe() {
     assert!(h.app.ui.name_edit.is_none());
 }
 
+/// A face box too small to hold its × still has one, beside it, and it removes the box; of two overlapping boxes,
+/// the one the pointer is on (the smaller) is the one its controls act on.
+#[test]
+fn a_small_or_covered_face_box_can_be_removed() {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let id = h.app.session.active().unwrap();
+    let face = |x0, y0, x1, y1, name: &str| lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0, y0, x1, y1 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: Some(name.into()),
+        description: None,
+    };
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    // a big box, a tiny one inside it, and a tiny one on its own
+    meta.regions = vec![face(0.2, 0.2, 0.6, 0.7, "Big"), face(0.40, 0.40, 0.41, 0.41, "Inside"), face(0.80, 0.30, 0.81, 0.31, "Small")];
+    h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    h.app.ui.face_boxes = true;
+    h.settle(SETTLE);
+    let names =
+        |h: &Headless| -> Vec<String> { h.app.session.catalog.photo(id).unwrap().meta.regions.iter().filter_map(|r| r.name.clone()).collect() };
+    for (x, y, gone) in [(0.805, 0.305, "Small"), (0.405, 0.405, "Inside")] {
+        h.request("ui.pointer", json!({"events": [{"kind": "move", "x": x, "y": y}]}), t);
+        h.step();
+        h.step();
+        let index = names(&h).iter().position(|n| n == gone).unwrap();
+        let r = h.request("ui.clickWidget", json!({"id": format!("regionRemove:{index}")}), t);
+        assert_eq!(r["ok"], true, "{gone}: {r}");
+        h.step();
+        h.step();
+        assert!(!names(&h).iter().any(|n| n == gone), "{gone} is still there: {:?}", names(&h));
+    }
+    assert_eq!(names(&h), ["Big"]);
+}
+
 /// Adding a face model: the dialog shows the file's terms, the model is installed only once they are
 /// accepted, and a file LightCraft cannot use only says why.
 #[test]
@@ -1080,7 +1117,7 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     let page = crate::panels::person::PersonPage {
         name: "Jane Doe".into(),
         total: 1,
-        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }],
+        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }].into(),
         more: ids[1..6]
             .iter()
             .zip([0.95, 0.80, 0.80, 0.80, 0.60])
@@ -1088,9 +1125,11 @@ fn person_more_confirms_all_above_with_one_undo_step() {
             .collect(),
         ready: true,
         pending: 0,
+        ..Default::default()
     };
     let set_page = |h: &mut Headless| {
-        h.app.caches.person_page = Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.caches.faces_indexed, 0.0, Arc::new(page.clone())));
+        h.app.caches.person_page =
+            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page.clone())));
         h.step();
     };
     h.app.ui.dismissed_faces.insert((ids[4].0, 0));
@@ -1423,10 +1462,11 @@ fn profile_browser_previews_on_hover_and_applies_on_click() {
     h.request("ui.move", json!({"x": 5, "y": 500}), t);
     h.step();
     assert!(h.app.hover_preview.is_none());
-    // click applies (one history step); the star toggles the favourite
+    // click applies (the photo had no History: its step goes over an Import step); the star toggles the favourite
+    assert!(before.history.is_empty());
     h.request("ui.clickWidget", json!({"id": "profileCell:lc.vivid"}), t);
     assert_eq!(photo(&h).develop.profile.id, "lc.vivid");
-    assert_eq!(photo(&h).history.len(), before.history.len() + 1);
+    assert_eq!(photo(&h).history.len(), 2);
     h.request("ui.clickWidget", json!({"id": "profileStar:lc.portrait"}), t);
     assert_eq!(h.app.session.profile_favorites, ["lc.portrait"]);
     assert_eq!(photo(&h).develop.profile.id, "lc.vivid", "the star doesn't apply");
@@ -1448,6 +1488,107 @@ fn hovering_the_applied_profile_drops_the_last_hover() {
     h.request("ui.hoverWidget", json!({"id": "profileCell:lc.vivid"}), t);
     h.step();
     assert!(h.app.hover_preview.is_none(), "the applied profile is shown, not the last hovered one");
+}
+
+/// A film pack of hundreds of imported LUTs: the browser builds only the cells in view (and
+/// raises the variant-texture budget for them), not a tile for every profile every frame.
+#[test]
+fn profile_browser_with_a_large_lut_pack_builds_only_visible_cells() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    const PACK: &str = "VSCO Film";
+    for i in 0..200 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:vsco-{i:03}"),
+            name: format!("Portra {i:03}"),
+            group: PACK.into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    let r = h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    assert_eq!(r["result"]["open"], true, "{r}");
+    h.settle(SETTLE);
+    h.step();
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    let first = cells(&h);
+    // built-in groups plus a window of rows, never the whole 200
+    assert!(!first.is_empty(), "the browser builds cells");
+    assert!(first.len() < 80, "{} cells built (not the whole pack)", first.len());
+    assert!(h.app.renderer.variant_textures() < 80, "{} thumbnails", h.app.renderer.variant_textures());
+    // scrolling brings the pack (and later pack rows) into view
+    let r = h.request("ui.hoverWidget", json!({"id": first.first().cloned().unwrap_or_default()}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..40 {
+        h.request("ui.scroll", json!({"dy": -600}), t);
+        h.step();
+    }
+    h.step();
+    let later = cells(&h);
+    assert!(later.iter().any(|w| w.starts_with("profileCell:lut:vsco-")), "the pack is listed after scrolling: {later:?}");
+    let deep = later.iter().filter_map(|w| w.strip_prefix("profileCell:lut:vsco-")).filter_map(|n| n.parse::<usize>().ok()).max();
+    assert!(deep.is_some_and(|n| n > 50), "scrolled pack rows: {deep:?}");
+    assert!(later.len() < 80, "{} cells still built after scrolling", later.len());
+    h.settle(SETTLE);
+}
+
+/// A focused profile cell stays built after it is scrolled far out of view, so keyboard focus
+/// and its accessibility node are not dropped (the Keyword List's pattern).
+#[test]
+fn a_focused_profile_cell_stays_built_when_scrolled_out_of_view() {
+    let mut h = demo([1400.0, 700.0]);
+    let t = Duration::from_secs(10);
+    for i in 0..60 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:pack-{i:03}"),
+            name: format!("Look {i:03}"),
+            group: "Film Pack".into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    let target = "profileCell:lc.color".to_string();
+    let before = cells(&h);
+    assert!(before.contains(&target), "built-in cell is in view: {before:?}");
+    assert!(!before.iter().any(|w| w.starts_with("profileCell:lut:")), "the pack is still below the fold: {before:?}");
+    crate::panels::profiles::Held::hold_for_test(&h.view.ctx, "", "lc.color");
+    h.step();
+    assert!(cells(&h).contains(&target), "still built while in view after hold: {:?}", cells(&h));
+    // ui.scroll is a wheel at the pointer: hover the browser so the right panel takes it
+    let r = h.request("ui.hoverWidget", json!({"id": target.clone()}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let mut after = Vec::new();
+    for _ in 0..50 {
+        h.request("ui.scroll", json!({"dy": -800}), t);
+        h.step();
+        after = cells(&h);
+        // pack cells only appear once the wheel has actually moved the band
+        if after.iter().any(|w| w.starts_with("profileCell:lut:")) {
+            break;
+        }
+    }
+    assert!(after.iter().any(|w| w.starts_with("profileCell:lut:")), "the scroll reached the pack (the wheel hit the browser): {after:?}");
+    // "Still built" only proves `Held` retention if the target is *outside* the expanded band
+    // (`clip_rect` expanded by the 48 pt overscan in `visible`). The panel body is the scroll
+    // viewport stand-in: keep scrolling until the registered rect clears it by that overscan.
+    let rect = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == &target).map(|(_, r)| *r);
+    let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
+    for _ in 0..50 {
+        let Some(tr) = rect(&h) else { break };
+        if tr.bottom() <= panel.top() - 48.0 {
+            break;
+        }
+        h.request("ui.scroll", json!({"dy": -800}), t);
+        h.step();
+        after = cells(&h);
+    }
+    let tr = rect(&h).expect("the focused cell is still registered (Held)");
+    assert!(tr.bottom() <= panel.top() - 48.0, "the target row is outside the expanded band (48 pt overscan): {tr:?} panel {panel:?}");
+    assert!(after.contains(&target), "the focused cell is still built after scrolling out of view: {target}; cells: {after:?}");
 }
 
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
@@ -1749,6 +1890,46 @@ fn grid_groups_by_capture_date() {
     h.settle(SETTLE);
 }
 
+/// With Automatic grouping, neighbouring sparse days of a month share one header (the demo
+/// library has one or two photos on each of its days): clicking it selects exactly its photos,
+/// which sit together in the grid; asking for days gives a single day's header back.
+#[test]
+fn grid_folds_sparse_days_under_one_header() {
+    use crate::state::ViewMode;
+    let t = Duration::from_secs(10);
+    for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
+        let mut h = demo([1300.0, 800.0]);
+        h.app.ui.view = view;
+        h.settle(SETTLE);
+        let vis = h.app.session.visible_cloned();
+        let first = h.app.session.execute("library.groups", &json!({})).unwrap()[0].clone();
+        let (start, count) = (first["start"].as_u64().unwrap() as usize, first["count"].as_u64().unwrap() as usize);
+        let key = first["key"].as_str().unwrap().to_string();
+        assert!(count > 2, "{view:?}: a header over several sparse days: {first}");
+        assert!(key.len() < 10, "{view:?}: more than one day: {first}");
+        let r = h.request("ui.clickWidget", json!({"id": format!("group:{key}")}), t);
+        assert_eq!(r["ok"], true, "{view:?}: {r}");
+        let mut selected: Vec<u64> = h.app.session.selection.ids.iter().map(|id| id.0).collect();
+        let mut under: Vec<u64> = vis[start..start + count].iter().map(|id| id.0).collect();
+        selected.sort_unstable();
+        under.sort_unstable();
+        assert_eq!(selected, under, "{view:?}");
+        // its photos run on in one row, not one row per day
+        let top = |h: &Headless, id: u64| h.app.widgets.iter().find(|(w, _)| *w == format!("thumb:{id}")).map(|(_, r)| r.top());
+        let (a, b) = (top(&h, vis[start].0), top(&h, vis[start + 1].0));
+        assert!(a.is_some() && a == b, "{view:?}: the first two photos share a row: {a:?} {b:?}");
+        // days: the first header is one day
+        h.request("engine.execute", json!({"command": "library.sort", "params": {"group": "day"}}), t);
+        h.settle(SETTLE);
+        let day = h.app.session.execute("library.groups", &json!({})).unwrap()[0].clone();
+        let day_key = day["key"].as_str().unwrap().to_string();
+        assert_eq!(day_key.len(), 10, "{view:?}: {day}");
+        let r = h.request("ui.clickWidget", json!({"id": format!("group:{day_key}")}), t);
+        assert_eq!(r["ok"], true, "{view:?}: {r}");
+        assert_eq!(h.app.session.selection.ids.len() as u64, day["count"].as_u64().unwrap(), "{view:?}");
+    }
+}
+
 /// Keywords: the left-panel tree filters (children included), opens levels, the rename dialog
 /// renames library-wide, and the Keywords panel adds a suggestion.
 #[test]
@@ -1863,7 +2044,7 @@ fn return_confirms_the_one_field_dialogs() {
         }
         assert_eq!(h.app.ui.dialog, None, "Return confirmed the dialog ({typed})");
     };
-    confirm(&mut h, Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true }, "Weddings");
+    confirm(&mut h, Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None }, "Weddings");
     assert!(album(&h, "Weddings").is_some(), "New Album");
     confirm(&mut h, Dialog::RenameAlbum { id: garden, name: "Garden".into() }, "Flowers");
     assert_eq!(album(&h, "Flowers"), Some(garden), "Rename Album");
@@ -1964,6 +2145,96 @@ fn rename_dialog_renames_the_selection() {
     h.settle(SETTLE);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_previous_keeps_the_open_dialog_and_its_draft_in_the_headless_host() {
+    use crate::state::Dialog;
+
+    let base = tempfile::tempdir().unwrap();
+    let mut h = demo([1400.0, 900.0]);
+    h.app.session.last_export = Some(json!({"dir": base.path().join("missing"), "format": "png"}));
+    h.app.run("dialog.export", json!({})).unwrap();
+    let Some(Dialog::Export { dir, .. }) = &mut h.app.ui.dialog else { panic!("expected Export") };
+    *dir = "unsaved folder".into();
+    let err = h.app.run("app.exportPrevious", json!({})).unwrap_err();
+    assert!(err.contains("Close the open dialog"), "{err}");
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::Export { dir, .. }) if dir == "unsaved folder"));
+    h.app.ui.dialog = None;
+    assert_eq!(h.app.run("app.exportPrevious", json!({})).unwrap()["dialog"], "export");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_previous_without_a_photo_does_not_open_a_folder_prompt() {
+    let base = tempfile::tempdir().unwrap();
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.app.session.last_export = Some(json!({"dir": base.path().join("missing"), "format": "png"}));
+    assert_eq!(h.app.run("app.exportPrevious", json!({})).unwrap_err(), "no photo selected");
+    assert!(h.app.ui.dialog.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_renamed_export_folder_prompts_for_a_replacement() {
+    use crate::state::Dialog;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let base = tempfile::tempdir().unwrap();
+    let previous = base.path().join("exports");
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::rename(&previous, base.path().join("renamed")).unwrap();
+
+    let wrote = Arc::new(AtomicBool::new(false));
+    let writer = wrote.clone();
+    let services = crate::Services {
+        write: Some(Box::new(move |_, _| {
+            writer.store(true, Ordering::Relaxed);
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.session.last_export = Some(json!({"dir": previous.to_str().unwrap(), "format": "png", "width": 32}));
+    let visible = app.session.visible_cloned();
+    let first = visible[0];
+    app.run("library.select", json!({"ids": [first.0]})).unwrap();
+
+    let started = app.run("app.exportPrevious", json!({})).unwrap();
+    assert_eq!(started["background"], true);
+    app.run("library.select", json!({"ids": [visible[1].0]})).unwrap();
+    let busy = app.run("app.exportPrevious", json!({})).unwrap_err();
+    assert!(busy.contains("already being checked"), "{busy}");
+    let rows = app.session.activity.list();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].kind, rows[0].label.as_str(), rows[0].total), ("export", "Checking previous export folder", 0));
+    assert!(!rows[0].cancellable);
+
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.ui.dialog.is_none() && Instant::now() < deadline {
+        crate::tasks::poll(&mut app, &ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!wrote.load(Ordering::Relaxed), "no files go to the old folder");
+    assert!(app.session.activity.list().is_empty());
+    assert!(matches!(&app.ui.dialog, Some(Dialog::Export { opts, dir, photos: Some((library, ids)), .. })
+            if dir.is_empty() && opts.format == lightcraft_engine::export::ExportFormat::Png
+                && *library == app.session.library_generation() && ids.as_slice() == [first]));
+    let mut draft = app.ui.dialog.take().unwrap();
+    let replacement = base.path().join("renamed");
+    let Dialog::Export { dir, .. } = &mut draft else { panic!("expected the replacement Export dialog") };
+    *dir = replacement.to_string_lossy().into_owned();
+    let original = std::path::Path::new(&app.session.catalog.photo(first).unwrap().file_name).file_stem().unwrap().to_string_lossy().into_owned();
+    let result = crate::dialogs::confirm_dialog(&mut app, &draft).unwrap();
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0]["path"].as_str().is_some_and(|path| path.ends_with(&format!("{original}.png"))), "{files:?}");
+    assert!(wrote.load(Ordering::Relaxed));
+    app.run("dialog.export", json!({})).unwrap();
+    assert!(matches!(&app.ui.dialog, Some(Dialog::Export { dir, photos: None, .. }) if std::path::Path::new(dir) == replacement));
+}
+
 /// The Export dialog hands its batch to a worker thread: the UI keeps drawing frames, shows
 /// progress, and reports the result when the files are written.
 #[test]
@@ -2058,7 +2329,9 @@ fn an_automation_rights_override_does_not_prefill_the_export_dialog() {
         sink.lock().map_err(|e| e.to_string())?.push(b.to_vec());
         Ok(())
     }));
-    let p = json!({"dir": "/lc-rights-out", "longEdge": 48, "quality": 77, "rights": {"creator": "Studio X"}});
+    // Export with Previous only repeats an export whose folder still exists; the writer is a fake, so nothing goes in it.
+    let out = tempfile::tempdir().unwrap();
+    let p = json!({"dir": out.path().to_str().unwrap(), "longEdge": 48, "quality": 77, "rights": {"creator": "Studio X"}});
     let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
     assert_eq!(r["ok"], true, "{r}");
     let creator = |bytes: &[u8]| lightcraft_meta::extract(bytes).artist;
@@ -2201,6 +2474,361 @@ fn export_dialog_runs_in_the_background() {
     let last = after["export"]["last"].clone();
     assert_eq!(last["files"].as_array().map(Vec::len), Some(3), "{last}");
     assert!(last["files"][0]["width"].as_u64().is_some_and(|w| w <= 64));
+}
+
+/// Issue #2965: an export asked for while another runs waits its turn instead of being refused ("an export is
+/// already running"); it shows as a waiting row in the activity stack and runs when the first ends, and ✕ on a
+/// waiting export drops it.
+#[test]
+fn a_second_export_waits_for_the_first() {
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let (written, gate) = gated_writer(&mut h, "/lc-queue-a/");
+    // where Photos is, every export also adds to it: the running one holds the Photos import, and the waiting
+    // ones must still be queued, reserving Photos only when they start
+    let photos = cfg!(target_os = "macos");
+    h.app.session.apple_photos = Some(Arc::new(|_: &[String], _| {
+        Ok(lightcraft_engine::apple_photos::Output { status: Some(0), stdout: String::new(), stderr: String::new() })
+    }));
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let export = |h: &mut Headless, ids: &[u64], dir: &str| {
+        h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 64, "addToPhotos": photos}))
+    };
+    export(&mut h, &ids[..2], "/lc-queue-a").unwrap();
+    assert!(h.app.export.is_some(), "the first runs in the background");
+    let second = export(&mut h, &ids[2..], "/lc-queue-b").unwrap();
+    assert_eq!((second["queued"].clone(), second["total"].clone()), (json!(1), json!(1)), "{second}");
+    let third = export(&mut h, &ids[..1], "/lc-queue-c").unwrap();
+    assert_eq!(third["queued"], 2, "{third}");
+    let seen = h.request("ui.inspect", json!({}), t)["result"].clone();
+    assert_eq!(seen["export"]["queued"], 2, "{}", seen["export"]);
+    let rows = seen["activity"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 3, "the running export and the two waiting: {rows:?}");
+    // ✕ on the last waiting one drops it
+    let last = rows.iter().rev().find(|r| r["label"].as_str().is_some_and(|l| l.starts_with("Waiting to export"))).expect("a waiting row");
+    h.app.run("activity.cancel", json!({"id": last["id"]})).unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.step_until(Duration::from_secs(90), |h| !h.exporting());
+    assert!(!h.exporting(), "all done");
+    let w = written.lock().unwrap().clone();
+    let (a, b, c) = (
+        w.iter().filter(|p| p.starts_with("/lc-queue-a/")).count(),
+        w.iter().filter(|p| p.starts_with("/lc-queue-b/")).count(),
+        w.iter().filter(|p| p.starts_with("/lc-queue-c/")).count(),
+    );
+    assert_eq!((a, b, c), (2, 1, 0), "the first, then the waiting one; the dropped one never ran: {w:?}");
+    let first_b = w.iter().position(|p| p.starts_with("/lc-queue-b/")).unwrap();
+    assert!(w[..first_b].iter().filter(|p| p.starts_with("/lc-queue-a/")).count() == 2, "in turn: {w:?}");
+    assert_eq!(h.request("ui.inspect", json!({}), t)["result"]["activity"], json!([]), "no rows left");
+}
+
+/// The first export of a queue test held at a gate: its files wait until the test opens it, so it is surely still
+/// running while the others are asked for. Returns the paths written and the gate.
+fn gated_writer(h: &mut Headless, held: &str) -> (Arc<std::sync::Mutex<Vec<String>>>, Arc<std::sync::atomic::AtomicBool>) {
+    let written = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (w, g, held) = (written.clone(), gate.clone(), held.to_string());
+    h.app.services.write_shared = Some(Arc::new(move |p: &str, _: &[u8]| {
+        let t0 = Instant::now();
+        while p.starts_with(&held) && !g.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        w.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    (written, gate)
+}
+
+/// Issue #2965: an export that would wait its turn but could never add to Apple Photos (no Photos in this session)
+/// is refused when it is asked for, as it is when nothing runs, instead of being queued and failing later in a
+/// toast.
+#[test]
+fn a_waiting_export_that_cannot_reach_apple_photos_is_refused_when_asked_for() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused for the platform elsewhere, queue or not
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let (written, gate) = gated_writer(&mut h, "/lc-refuse-a/");
+    h.app.session.apple_photos = None;
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-refuse-a", "background": true, "longEdge": 64})).unwrap();
+    assert!(h.app.export.is_some(), "the first runs in the background");
+    let refused = h.app.run("app.export", json!({"ids": [ids[1]], "dir": "/lc-refuse-b", "background": true, "longEdge": 64, "addToPhotos": true}));
+    let why = refused.expect_err("refused when asked for");
+    assert!(why.contains(lightcraft_engine::apple_photos::unavailable()), "{why}");
+    assert!(h.app.export_queue.is_empty(), "nothing waits");
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|p| p.starts_with("/lc-refuse-a/")) && !w.iter().any(|p| p.starts_with("/lc-refuse-b/")), "{w:?}");
+}
+
+/// Issue #2965: `queued` counts the exports still waiting. One whose ✕ was pressed no longer counts, even before
+/// a frame has gone by to take it out of the queue.
+#[test]
+fn a_dropped_waiting_export_is_not_counted_as_queued() {
+    let mut h = demo([1200.0, 900.0]);
+    let (_, gate) = gated_writer(&mut h, "/lc-count-a/");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let export = |h: &mut Headless, dir: &str| h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 64}));
+    export(&mut h, "/lc-count-a").unwrap();
+    assert_eq!(export(&mut h, "/lc-count-b").unwrap()["queued"], 1);
+    let rows = h.app.session.activity.list();
+    // the newer export row (oldest first: the running one comes before it); none of its photos started yet
+    let waiting = rows.iter().filter(|r| r.kind == "export").nth(1).expect("a waiting row");
+    assert!(waiting.done < waiting.total, "{waiting:?}");
+    h.app.run("activity.cancel", json!({"id": waiting.id})).unwrap();
+    assert_eq!(crate::export_task::waiting(&h.app), 0, "the dropped export doesn't wait");
+    // and ui.inspect says so before a frame has taken it out of the queue
+    let inspect = crate::control::inspect(&h.app, &egui::Context::default());
+    assert_eq!(inspect["export"]["queued"], 0, "{}", inspect["export"]);
+    assert_eq!(export(&mut h, "/lc-count-c").unwrap()["queued"], 1, "only this one waits");
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+}
+
+/// Issue #2965: a waiting export that adds to Apple Photos waits while another import holds Photos (its row
+/// says so) instead of being dropped, and starts when Photos is free.
+#[test]
+fn a_waiting_export_waits_for_apple_photos() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused before anything is queued elsewhere
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let (written, gate) = gated_writer(&mut h, "/lc-photos-a/");
+    let runner: lightcraft_engine::apple_photos::Runner =
+        Arc::new(|_: &[String], _| Ok(lightcraft_engine::apple_photos::Output { status: Some(0), stdout: String::new(), stderr: String::new() }));
+    h.app.session.apple_photos = Some(runner.clone());
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-photos-a", "background": true, "longEdge": 64})).unwrap();
+    let queued =
+        h.app.run("app.export", json!({"ids": [ids[1]], "dir": "/lc-photos-b", "background": true, "longEdge": 64, "addToPhotos": true})).unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    // another import takes Photos while the first export runs
+    let held = h.app.session.apple_photos_imports.reserve(runner, "").unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
+        h.step();
+    }
+    for _ in 0..10 {
+        h.step();
+    }
+    assert!(h.app.export.is_none(), "the first export ended");
+    assert_eq!(h.app.export_queue.len(), 1, "the Photos export still waits, it was not dropped");
+    let rows = h.request("ui.inspect", json!({}), t)["result"]["activity"].clone();
+    assert!(rows.to_string().contains("waiting for Apple Photos"), "{rows}");
+    // a later export, asked for while nothing runs and the Photos export waits, queues behind it:
+    // an ordinary one, and another to Photos, which takes no reservation of its own meanwhile
+    let later = h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-photos-c", "background": true, "longEdge": 64})).unwrap();
+    assert_eq!(later["queued"], 2, "{later}");
+    let photos_later =
+        h.app.run("app.export", json!({"ids": [ids[0]], "dir": "/lc-photos-d", "background": true, "longEdge": 64, "addToPhotos": true}));
+    assert_eq!(photos_later.as_ref().map(|r| r["queued"].clone()).ok(), Some(json!(3)), "{photos_later:?}");
+    for _ in 0..10 {
+        h.step();
+    }
+    assert!(h.app.export.is_none(), "nothing jumps the waiting Photos export");
+    assert!(!written.lock().unwrap().iter().any(|p| p.starts_with("/lc-photos-c/") || p.starts_with("/lc-photos-d/")), "nothing written yet");
+    // Photos free again: they start and run, in the order asked for
+    drop(held);
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+    assert!(!h.exporting());
+    let w = written.lock().unwrap().clone();
+    assert_eq!(w.iter().filter(|p| p.starts_with("/lc-photos-b/")).count(), 1, "{w:?}");
+    let at = |dir: &str| w.iter().position(|p| p.starts_with(dir)).unwrap_or_else(|| panic!("{dir} written: {w:?}"));
+    assert!(at("/lc-photos-b/") < at("/lc-photos-c/") && at("/lc-photos-c/") < at("/lc-photos-d/"), "in the order asked for: {w:?}");
+}
+
+/// The first export of a queue test ends while Apple Photos is held by another import, so the export queued behind
+/// it, which adds to Photos, is left waiting with nothing running. Returns the reservation that holds Photos and the
+/// paths written; the waiting export writes to `/lc-<name>-b/`.
+fn an_export_left_waiting_for_apple_photos(
+    h: &mut Headless,
+    name: &str,
+) -> (lightcraft_engine::apple_photos::Reservation, Arc<std::sync::Mutex<Vec<String>>>, Vec<u64>) {
+    let (written, gate) = gated_writer(h, &format!("/lc-{name}-a/"));
+    let runner: lightcraft_engine::apple_photos::Runner =
+        Arc::new(|_: &[String], _| Ok(lightcraft_engine::apple_photos::Output { status: Some(0), stdout: String::new(), stderr: String::new() }));
+    h.app.session.apple_photos = Some(runner.clone());
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    h.app.run("app.export", json!({"ids": [ids[0]], "dir": format!("/lc-{name}-a"), "background": true, "longEdge": 64})).unwrap();
+    let queued = h
+        .app
+        .run("app.export", json!({"ids": [ids[1]], "dir": format!("/lc-{name}-b"), "background": true, "longEdge": 64, "addToPhotos": true}))
+        .unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    let held = h.app.session.apple_photos_imports.reserve(runner, "").unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()), "the first export ended");
+    assert_eq!(h.app.export_queue.len(), 1, "the Photos export waits");
+    (held, written, ids)
+}
+
+/// Issue #2965: an export waiting for Apple Photos with nothing running is still work in progress. `settle` (what
+/// snapshot scripts wait on) doesn't call the run idle, which would end it and drop an export it already answered
+/// `queued` for.
+#[test]
+fn settle_waits_for_an_export_waiting_for_apple_photos() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused before anything is queued elsewhere
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let (held, written, _) = an_export_left_waiting_for_apple_photos(&mut h, "settle");
+    assert!(h.busy() && h.exporting(), "an export still waits");
+    assert!(!h.settle(Duration::from_millis(300)), "not settled while the export waits");
+    drop(held);
+    assert!(h.settle(Duration::from_secs(60)), "settles once the waiting export has run");
+    assert!(!h.exporting());
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|p| p.starts_with("/lc-settle-b/")), "the waiting export wrote its file: {w:?}");
+}
+
+/// Issue #2965: Print to PDF and Contact Sheet don't start ahead of an export waiting for Apple Photos (they are
+/// refused, as while an export runs, and their menu items are off); once it has run they start again.
+#[test]
+fn print_and_contact_sheet_do_not_jump_an_export_waiting_for_apple_photos() {
+    if !cfg!(target_os = "macos") {
+        return; // Add to Apple Photos is refused before anything is queued elsewhere
+    }
+    let mut h = demo([1200.0, 900.0]);
+    let (held, _, ids) = an_export_left_waiting_for_apple_photos(&mut h, "pdf");
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]]}}), Duration::from_secs(10));
+    assert!(h.app.session.active().is_some());
+    for cmd in ["app.print", "app.contactSheet"] {
+        assert!(!crate::menus::ui_enabled(&h.app, cmd), "{cmd} is off while an export waits");
+        let r = h.app.run(cmd, json!({"ids": [ids[0]], "path": "/lc-pdf-c/out.pdf"}));
+        assert!(r.as_ref().is_err_and(|e| e.contains("waiting")), "{cmd} says an export waits, not that one runs: {r:?}");
+        assert!(h.app.export.is_none(), "{cmd} did not start");
+    }
+    drop(held);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "the waiting export ran");
+    assert!(crate::menus::ui_enabled(&h.app, "app.print"));
+    h.app.run("app.print", json!({"ids": [ids[0]], "path": "/lc-pdf-c/out.pdf"})).expect("print starts now");
+    assert!(h.app.export.is_some(), "the print runs");
+    assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
+}
+
+/// Issue #2965: a file catalogued while an export waits is protected when it starts. A waiting export aimed, with
+/// Overwrite, at a file that became an original meanwhile writes nothing over it and says why.
+#[test]
+fn a_waiting_export_does_not_overwrite_a_file_catalogued_while_it_waited() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-export-queue-grow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 13) as u8, 80, 255]);
+    let bytes = lightcraft_engine::export::encode_image(&img, &Default::default()).unwrap();
+    let (first, later) = (dir.join("trip/a.jpg"), dir.join("trip/b.jpg"));
+    std::fs::write(&first, &bytes).unwrap();
+    // other pixels: an import skips a duplicate of a photo already in the library
+    let other = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(y * 11) as u8, 40, (x * 7) as u8, 255]);
+    let theirs = lightcraft_engine::export::encode_image(&other, &Default::default()).unwrap();
+    std::fs::write(&later, &theirs).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [first.to_string_lossy()]})).unwrap();
+    let id = session.catalog.photos().next().unwrap().id.0;
+    let mut h = Headless::new(LightcraftApp::new(session, crate::Services { png: None, ..Default::default() }), [1200.0, 900.0], 1.0);
+    let (written, gate) = gated_writer(&mut h, "/lc-grow-a/");
+    h.app.run("app.export", json!({"ids": [id], "dir": "/lc-grow-a", "background": true, "longEdge": 16})).unwrap();
+    let target = later.to_string_lossy().to_string();
+    let queued = h.app.run("app.export", json!({"ids": [id], "path": target, "conflict": "overwrite", "background": true, "longEdge": 16})).unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    // b.jpg becomes an original while the export waits
+    h.app.session.execute("library.import", &json!({"paths": [target]})).unwrap();
+    assert_eq!(h.app.session.catalog.photos().count(), 2);
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "both ended");
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().any(|p| p.starts_with("/lc-grow-a/")), "the first export wrote: {w:?}");
+    assert!(!w.contains(&target), "nothing was written over the new original: {w:?}");
+    let last = h.app.last_export_result.clone().unwrap_or_default();
+    assert!(last.to_string().contains("original"), "the waiting export says why it wrote nothing: {last}");
+    assert_eq!(std::fs::read(&later).unwrap(), theirs, "the new original is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2965: another library opened while an export waits doesn't take away the protection of
+/// the originals of the library it was asked for in. A waiting export aimed at its own photo's original, with
+/// Overwrite, is refused when it starts in the other library, as it would have been in its own.
+#[test]
+fn a_waiting_export_keeps_its_library_s_originals_after_a_library_switch() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-export-queue-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("trip")).unwrap();
+    let original = dir.join("trip/a.jpg");
+    let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 13) as u8, 80, 255]);
+    let bytes = lightcraft_engine::export::encode_image(&img, &Default::default()).unwrap();
+    std::fs::write(&original, &bytes).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = session.catalog.photos().next().unwrap().id.0;
+    let mut h = Headless::new(LightcraftApp::new(session, crate::Services { png: None, ..Default::default() }), [1200.0, 900.0], 1.0);
+    let (written, gate) = gated_writer(&mut h, "/lc-switch-a/");
+    h.app.run("app.export", json!({"ids": [id], "dir": "/lc-switch-a", "background": true, "longEdge": 16})).unwrap();
+    let queued = h
+        .app
+        .run("app.export", json!({"ids": [id], "path": original.to_string_lossy(), "conflict": "overwrite", "background": true, "longEdge": 16}))
+        .unwrap();
+    assert_eq!(queued["queued"], 1, "{queued}");
+    h.app.run("app.openLibrary", json!({"path": dir.join("other").to_string_lossy()})).unwrap();
+    assert_eq!(h.app.export_queue.len(), 1, "the waiting export outlives the switch");
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.step_until(Duration::from_secs(60), |h| !h.exporting());
+    assert!(!h.exporting(), "both ended");
+    let w = written.lock().unwrap().clone();
+    let target = original.to_string_lossy().to_string();
+    assert!(w.iter().any(|p| p.starts_with("/lc-switch-a/")), "the first export wrote: {w:?}");
+    assert!(!w.contains(&target), "nothing was written over the original: {w:?}");
+    let last = h.app.last_export_result.clone().unwrap_or_default();
+    assert!(last.to_string().contains("original"), "the waiting export says why it wrote nothing: {last}");
+    assert_eq!(std::fs::read(&original).unwrap(), bytes, "the original is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2965: waiting exports that can't start when their turn comes say so where automation looks. It was told
+/// `queued` for each, so `export.last` carries the error, and one toast stays on screen for all that failed together.
+#[test]
+fn waiting_exports_that_cannot_start_say_why_in_export_last() {
+    let mut h = demo([1200.0, 900.0]);
+    let (written, gate) = gated_writer(&mut h, "/lc-nostart-a/");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let export = |h: &mut Headless, dir: &str| h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 64}));
+    export(&mut h, "/lc-nostart-a").unwrap();
+    assert_eq!(export(&mut h, "/lc-nostart-b").unwrap()["queued"], 1);
+    assert_eq!(export(&mut h, "/lc-nostart-c").unwrap()["queued"], 2);
+    // the writer goes away while they wait (the running export keeps its own): neither can start
+    h.app.services.write_shared = None;
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "the first ended and the queue emptied");
+    let w = written.lock().unwrap().clone();
+    assert!(w.iter().all(|p| p.starts_with("/lc-nostart-a/")), "only the first wrote: {w:?}");
+    let inspect = crate::control::inspect(&h.app, &egui::Context::default());
+    let last = &inspect["export"]["last"];
+    assert!(last["error"].as_str().is_some_and(|e| !e.is_empty()), "export.last says the waiting export failed: {last}");
+    assert_eq!(last["files"], json!([]), "{last}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains('2'), "one toast counts both failures: {toast}");
+}
+
+/// Issue #2965: waiting exports each hold their prepared photos, so no more of them wait than the activity line
+/// takes; one more is refused and says why.
+#[test]
+fn no_more_exports_wait_than_the_activity_line_takes() {
+    let mut h = demo([1200.0, 900.0]);
+    let (_, gate) = gated_writer(&mut h, "/lc-cap-a/");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
+    let export = |h: &mut Headless, dir: &str| h.app.run("app.export", json!({"ids": ids, "dir": dir, "background": true, "longEdge": 16}));
+    export(&mut h, "/lc-cap-a").unwrap();
+    for n in 1..=lightcraft_engine::activity::MAX_WAITING {
+        assert_eq!(export(&mut h, "/lc-cap-b").unwrap()["queued"], n);
+    }
+    let refused = export(&mut h, "/lc-cap-c");
+    assert!(refused.as_ref().is_err_and(|e| e.contains("waiting")), "{refused:?}");
+    assert_eq!(crate::export_task::waiting(&h.app), lightcraft_engine::activity::MAX_WAITING, "the refused one doesn't wait");
+    h.app.run("activity.cancel", json!({"all": true})).unwrap();
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()));
 }
 
 /// Issue #236: the Export dialog's Add to Apple Photos is there on macOS only; there the
@@ -2681,6 +3309,40 @@ fn click_field_in_view(h: &mut Headless, key: &str, timeout: Duration) {
     assert!(panel.contains(rect.center()), "the field must be scrolled into view before clicking: {rect:?} in {panel:?}");
     let r = h.request("ui.clickWidget", json!({"id": id}), timeout);
     assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
+fn info_groups_labels_with_their_own_fields_and_keeps_rating_and_named_colours_together() {
+    let mut h = demo([1300.0, 1100.0]);
+    h.view.ctx.enable_accesskit();
+    h.request("ui.set", json!({"view":"detail", "right":"info", "rightWidth": crate::state::RIGHT_WIDTH.min}), SETTLE);
+    h.settle(SETTLE);
+    let rect = |name: &str| h.app.widgets.iter().find(|(id, _)| id == name).unwrap_or_else(|| panic!("missing {name}")).1;
+    let title = rect("field:title");
+    let caption = rect("field:caption");
+    let label = h
+        .view
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Caption" && t.pos.y > title.bottom() && t.pos.y < caption.top() => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("visible Caption label");
+    assert!(label.top() - title.bottom() > caption.top() - label.bottom(), "the label belongs with the caption field");
+    assert!(caption.height() > title.height() && rect("field:extendedDescription").height() > caption.height());
+    let stars = rect("star:info:5");
+    assert!(stars.top() > rect("info:camera").bottom());
+    let tree = h.view.accesskit.as_ref().unwrap();
+    for colour in lightcraft_catalog::ColorLabel::ALL {
+        let name = format!("{colour:?}");
+        let swatch = rect(&format!("label:{}", name.to_lowercase()));
+        assert!(stars.y_range().contains(swatch.center().y) && swatch.left() >= stars.right(), "{name} {swatch:?} vs {stars:?}");
+        assert!(rect("panel:right_panel").contains_rect(swatch));
+        assert!(tree.nodes.iter().any(|(_, node)| node.label().is_some_and(|s| s.starts_with(name.as_str()))), "{name}");
+    }
 }
 
 /// Info panel: typing into a field survives frames and is saved when it loses focus; the new
@@ -3412,6 +4074,77 @@ fn shift_up_over_a_slider_value_is_five_nudges_in_one_undo_step() {
     assert_eq!(h.app.session.undo.len(), undo0 + 1);
 }
 
+#[test]
+fn focusing_the_previous_slider_from_the_photo_reveals_the_last_open_control() {
+    let mut h = demo([1280.0, 620.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids":[photo]})).unwrap();
+    assert_eq!(h.request("ui.set", json!({"view":"detail","right":"edit"}), t)["ok"], true);
+    h.settle(SETTLE);
+    let response = h.app.run("develop.focusPreviousControl", json!({})).unwrap();
+    let name = format!("slider:{}", response["control"].as_str().unwrap());
+    let hit = |h: &Headless| h.app.widget_hits.iter().find(|(id, _)| id == &name).unwrap().1;
+    let before = hit(&h);
+    assert!(!before.interact_rect.is_positive(), "{name} starts below the visible panel");
+    h.settle(SETTLE);
+    let now = hit(&h);
+    assert!(now.interact_rect.is_positive(), "{name} should scroll into view");
+    let focused = craft::ui::runtime::focus::focused_rec(&h.view.ctx).expect("a real focus stop");
+    assert_eq!(focused.stop.id, now.id);
+    assert_eq!(h.app.session.active(), Some(photo));
+}
+
+#[test]
+fn focused_slider_keys_follow_real_focus_instead_of_the_hovered_value() {
+    use egui::{Key, Modifiers};
+    let press = |h: &mut Headless, key, modifiers| {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+        h.step();
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers });
+        h.step();
+    };
+    let focused = |h: &Headless, name: &str| {
+        let rec = craft::ui::runtime::focus::focused_rec(&h.view.ctx).expect("focused control");
+        assert!(!rec.stop.text);
+        assert!(h.app.widget_hits.iter().any(|(id, hit)| id == name && hit.id == rec.stop.id), "{name}");
+    };
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let photo = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
+    let light = |h: &Headless| h.app.session.develop_of(photo).unwrap().light;
+    let before = light(&h);
+    let undo = h.app.session.undo.len();
+    press(&mut h, Key::Period, Modifiers::NONE);
+    focused(&h, "slider:light.contrast");
+    press(&mut h, Key::Plus, Modifiers::NONE);
+    let small = light(&h).contrast - before.contrast;
+    assert!(small > 0.0);
+    press(&mut h, Key::Minus, Modifiers::SHIFT);
+    assert!(light(&h).contrast < before.contrast);
+    assert_eq!(light(&h).exposure, before.exposure);
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(light(&h).contrast, before.contrast + small);
+    press(&mut h, Key::Comma, Modifiers::NONE);
+    focused(&h, "slider:light.exposure");
+    assert!(h.app.run("develop.nudgeFocused", json!({"delta": 0.5})).is_err());
+    let r = h.request("engine.execute", json!({"command": "develop.nudgeFocused", "params": {"delta": -2}}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(light(&h).exposure < before.exposure);
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "develop.focusNextControl", Some("Shift+K")).unwrap();
+    press(&mut h, Key::Period, Modifiers::NONE);
+    focused(&h, "slider:light.exposure");
+    press(&mut h, Key::K, Modifiers::SHIFT);
+    focused(&h, "slider:light.contrast");
+}
+
 /// With no value hovered, a selected slider keeps Left/Right: it changes and the photo does not.
 #[test]
 fn a_focused_slider_keeps_left_right_when_no_value_is_hovered() {
@@ -3796,12 +4529,11 @@ fn browsing_the_same_folder_again_does_not_restart() {
     }));
     let browse = |h: &mut Headless| h.request("engine.execute", json!({"command": "library.browse", "params": {"path": dir.to_string_lossy()}}), t);
     assert_eq!(browse(&mut h)["result"]["scanning"], true);
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(h.step_until(t, |_| started.load(std::sync::atomic::Ordering::Relaxed) > 0), "the first read did not start");
     assert_eq!(browse(&mut h)["result"]["scanning"], true);
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1, "the second click must not start another read");
     gate.store(true, std::sync::atomic::Ordering::Relaxed);
-    h.settle(SETTLE);
+    assert!(h.settle(SETTLE));
+    assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), 1, "the second click must not start another read");
     assert_eq!(h.app.session.visible_cloned().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5034,6 +5766,7 @@ fn settings_dialog_by_keyboard_and_clicks() {
     for _ in 0..4 {
         h.step();
     }
+    h.app.ui.settings.film_names = true; // not the default: the click turns it off
     h.request("ui.clickWidget", json!({"id": "check:settings.filmNames"}), t);
     assert!(!h.app.ui.settings.film_names);
     h.request("ui.clickWidget", json!({"id": "button:settingsGridBadges-1"}), t);
@@ -5064,7 +5797,8 @@ fn settings_dialog_by_keyboard_and_clicks() {
         assert_eq!(budget(), 1024 << 20, "applied through app.memoryBudget");
         h.request("ui.clickWidget", json!({"id": "button:settingsMemory-0"}), t);
         h.step();
-        let automatic = (default_budget() >> 20) << 20;
+        // automatic sends `mb: 0`: the engine's own default, not rounded to a whole MB (#3072)
+        let automatic = default_budget();
         assert_eq!(h.app.session.media.budget(), cache_share(automatic), "back to automatic");
         assert_eq!(budget(), automatic, "back to automatic");
     }
@@ -5090,6 +5824,66 @@ fn settings_dialog_by_keyboard_and_clicks() {
     assert_eq!(back.settings, h.app.ui.settings);
     assert_eq!(back.view, crate::state::ViewMode::Detail, "startup view applied on load");
     h.settle(SETTLE);
+}
+
+#[test]
+fn composition_grid_tracks_the_photo_without_editing_it_or_replacing_crop_guides() {
+    // Inspect the lines themselves. A guide at one third of the *visible* area would slip
+    // across the photo when panning. A second stroke may outline a guide for contrast.
+    fn thirds(h: &Headless) -> bool {
+        let r = h.app.image_rect.unwrap();
+        let close = |a: f32, b: f32| (a - b).abs() < 2.0;
+        [1.0 / 3.0, 2.0 / 3.0].into_iter().all(|f| {
+            let q = r.min + r.size() * f;
+            let mut vertical = false;
+            let mut horizontal = false;
+            for shape in &h.view.shapes {
+                if let egui::Shape::LineSegment { points: [a, b], .. } = &shape.shape {
+                    vertical |= close(a.x, q.x) && close(b.x, q.x) && close(a.y, r.top()) && close(b.y, r.bottom());
+                    horizontal |= close(a.y, q.y) && close(b.y, q.y) && close(a.x, r.left()) && close(b.x, r.right());
+                }
+            }
+            vertical && horizontal
+        })
+    }
+
+    let mut h = demo([1100.0, 740.0]);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    h.app.run("view.detail", json!({})).unwrap();
+    h.settle(SETTLE);
+    let id = h.app.session.active().unwrap();
+    let before = h.app.session.catalog.photo(id).unwrap().clone();
+    let undo = h.app.session.undo.len();
+    let cmd = "view.compositionGrid";
+    assert!(!thirds(&h));
+    let reply = h.request("engine.execute", json!({"command": cmd}), SETTLE);
+    assert_eq!(reply["result"]["on"], true, "{reply}");
+    h.step();
+    assert!(thirds(&h));
+    assert_eq!(crate::menus::menubar::checked(&h.app, cmd), Some(true));
+    assert!(h.app.run(cmd, json!({"on": "yes"})).is_err());
+    let fit = h.app.image_rect.unwrap();
+    h.app.run("view.navigate", json!({"zoom": {"percent": 125}, "pan": [0.42, 0.6]})).unwrap();
+    h.settle(SETTLE);
+    assert_ne!(h.app.image_rect, Some(fit));
+    assert!(thirds(&h), "the guides follow the zoomed and panned photo");
+
+    h.app.ui.crop_overlay = crate::state::CropOverlay::None;
+    h.app.run("panel.crop", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(!thirds(&h), "Crop has its own guides");
+    h.app.run("panel.crop", json!({})).unwrap();
+    h.app.run("view.survey", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(thirds(&h), "Survey draws guides on the photo inside its tile");
+    h.app.run(cmd, json!({"on": false})).unwrap();
+    h.step();
+    assert!(!thirds(&h));
+    let after = h.app.session.catalog.photo(id).unwrap();
+    assert_eq!(after.develop, before.develop);
+    assert_eq!(after.history.len(), before.history.len());
+    assert_eq!(h.app.session.undo.len(), undo);
 }
 
 /// F: full-screen preview (arrows step, I cycles the info overlay, Esc exits); ⌘I cycles the
@@ -5331,6 +6125,8 @@ fn trackpad_navigation_keeps_the_image_cursor_between_events() {
         ("mixerPicker", egui::CursorIcon::Crosshair),
         ("colorRange", egui::CursorIcon::Crosshair),
         ("pointColor", egui::CursorIcon::Crosshair),
+        ("negBase", egui::CursorIcon::Crosshair),
+        ("negGray", egui::CursorIcon::Crosshair),
         ("tat:curve", egui::CursorIcon::ResizeVertical),
     ] {
         h.app.ui.tool = tool.into();

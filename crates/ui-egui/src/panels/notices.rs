@@ -1,25 +1,77 @@
-//! Things the user must not miss (issue #103): settings files that were damaged or unreadable when
-//! the library opened (and host warnings such as a damaged `ui.json`), and quitting while changes
-//! are only in memory or while tasks that would be cut short are running (issue #345). Also, once
-//! per session, that the drive holding the preview cache is running low ([`disk_space_notice`]).
+//! Things the user must not miss (issue #103): what the library says when it opens (a library that
+//! was upgraded, a lock that couldn't be taken, settings files that were damaged or unreadable, a
+//! saved map source that can't be used) and host warnings such as a damaged `ui.json` or a graphics
+//! problem, each under a heading that says what it is about ([`Notice`], issue #5658); and quitting
+//! while changes are only in memory or while tasks that would be cut short are running (issue #345).
+//! Also, once per session, that the drive holding the preview cache is running low
+//! ([`disk_space_notice`]).
 
 use egui::RichText;
+use lightcraft_engine::library::{LibraryWarning, LibraryWarningKind};
 
 use crate::theme::Tokens;
 use crate::widgets::WidgetHit;
 use crate::{LightcraftApp, QuitPrompt};
 
-/// Collect the library's settings-file warnings (each is shown once), the no-GPU notice once the GPU device has
+/// Heading of a notice about a damaged, unreadable or partly unusable settings file.
+pub const SETTINGS_FILE_PROBLEM: &str = "Settings file problem";
+/// Heading of a notice that settings could not be written.
+pub const SETTINGS_NOT_SAVED: &str = "Settings not saved";
+/// Heading of a notice that opening the library upgraded it.
+pub const LIBRARY_UPGRADED: &str = "Library upgraded";
+/// Heading of a notice that the library's lock couldn't be taken.
+pub const LIBRARY_NOT_LOCKED: &str = "Library not locked";
+/// Heading of a notice that a library asked for at launch was not opened.
+pub const LIBRARY_NOT_OPENED: &str = "Library not opened";
+/// Heading of a notice that a file or folder asked for at launch was not imported.
+pub const NOT_IMPORTED: &str = "Not imported";
+/// Heading of the low-disk notice.
+pub const DRIVE_ALMOST_FULL: &str = "Drive almost full";
+/// Heading of a notice about the graphics processor or the window's graphics.
+pub const GRAPHICS_PROBLEM: &str = "Graphics problem";
+/// Heading of the notice that the last session ended without a clean exit.
+pub const CLOSED_UNEXPECTEDLY: &str = "LightCraft closed unexpectedly";
+/// Heading of the notice that the session's exit could not be recorded.
+pub const CRASH_REPORTING_UNAVAILABLE: &str = "Crash reporting unavailable";
+/// Heading of a notice that the library's saved map source can't be used, so the map shows OpenStreetMap.
+pub const MAP_SOURCE_UNAVAILABLE: &str = "Map source unavailable";
+
+/// A notice the user must not miss: its heading (an English translation key) and text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub heading: &'static str,
+    pub text: String,
+}
+
+impl Notice {
+    pub fn new(heading: &'static str, text: impl Into<String>) -> Self {
+        Self { heading, text: text.into() }
+    }
+
+    /// A library warning under the heading for what it is about.
+    pub fn from_library(warning: LibraryWarning) -> Self {
+        let heading = match warning.kind {
+            LibraryWarningKind::Upgraded => LIBRARY_UPGRADED,
+            LibraryWarningKind::Unlocked => LIBRARY_NOT_LOCKED,
+            LibraryWarningKind::Settings => SETTINGS_FILE_PROBLEM,
+            LibraryWarningKind::MapSource => MAP_SOURCE_UNAVAILABLE,
+            LibraryWarningKind::Sidecars => return Self::new("XMP sidecars not written", crate::i18n::tr(&warning.text)),
+        };
+        Self::new(heading, warning.text)
+    }
+}
+
+/// Collect the library's warnings (each is shown once), the no-GPU notice once the GPU device has
 /// been tried, and the low-disk notice (once per session).
 pub fn logic(app: &mut LightcraftApp, ctx: &egui::Context) {
-    let new = app.session.take_library_warnings();
-    app.notices.extend(new);
+    let new = app.session.take_library_notices();
+    app.notices.extend(new.into_iter().map(Notice::from_library));
     // a low-disk notice still queued from the library that was open before is not this one's
     if let Some((generation, text)) = app.disk_notice.as_ref()
         && *generation != app.session.library_generation()
     {
         let text = text.clone();
-        app.notices.retain(|n| *n != text);
+        app.notices.retain(|n| n.text != text);
         app.disk_notice = None;
     }
     if app.disk_space_notice {
@@ -35,14 +87,14 @@ pub fn logic(app: &mut LightcraftApp, ctx: &egui::Context) {
         if let Some(alert) = app.session.take_disk_space_alert() {
             let text = disk_space_notice(&alert);
             app.disk_notice = Some((app.session.library_generation(), text.clone()));
-            app.notices.push(text);
+            app.notices.push(Notice::new(DRIVE_ALMOST_FULL, text));
         }
     }
     use lightcraft_engine::gpu;
     if app.gpu_notice && app.gpu_applied == Some(true) && gpu::ready() {
         app.gpu_notice = false;
         if !gpu::available() {
-            app.notices.extend(gpu_notice(gpu::unavailable_reason().as_deref(), app.ui.settings.gpu));
+            app.notices.extend(gpu_notice(gpu::unavailable_reason().as_deref(), app.ui.settings.gpu).map(|text| Notice::new(GRAPHICS_PROBLEM, text)));
         }
     }
 }
@@ -231,7 +283,7 @@ struct PromptKey {
 fn prompt_key(app: &LightcraftApp) -> Option<PromptKey> {
     let (layer, text, queue_len) = match (&app.quit_prompt, app.notices.first()) {
         (Some(prompt), _) => (prompt_layer(app)?, prompt.text().to_string(), 0),
-        (None, Some(text)) => (prompt_layer(app)?, text.clone(), app.notices.len()),
+        (None, Some(notice)) => (prompt_layer(app)?, notice.text.clone(), app.notices.len()),
         (None, None) => return None,
     };
     Some(PromptKey { layer, text, queue_len })
@@ -551,8 +603,9 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
     }
     // The prompt is the top of the dialog stack (`STACK_PROMPT`), above a dialog or library window under it, however
     // the layers appeared.
-    craft::ui::runtime::overlay::stack_place(ctx, crate::dialogs::STACK_PROMPT, egui::Id::unique(id), || {
-        crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+    let dialog = egui::Id::unique(id);
+    crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+        craft::ui::runtime::overlay::stack_place(ui, crate::dialogs::STACK_PROMPT, dialog, dialog, |ui| {
             let output = Dialog::new(crate::i18n::tr(title).to_owned())
                 .id(egui::Id::unique(id))
                 .opened(Bind::given(true))
@@ -615,6 +668,17 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
     chosen
 }
 
+/// The notice the window shows now, if any: none while a quit prompt is up (it is drawn instead), nor a
+/// low-disk notice of the library open before, which [`show`] leaves undrawn until [`logic`] drops it.
+pub(crate) fn shown_notice(app: &LightcraftApp) -> Option<&Notice> {
+    if app.quit_prompt.is_some() {
+        return None;
+    }
+    let notice = app.notices.first()?;
+    let stale = app.disk_notice.as_ref().is_some_and(|(generation, text)| *text == notice.text && *generation != app.session.library_generation());
+    (!stale).then_some(notice)
+}
+
 /// Draw the prompt owning input, if any, and act on its answer: quit-while-tasks cancels jobs
 /// and re-checks for unsaved changes; quit-with-unsaved retries, quits or cancels; a settings
 /// notice is removed when acknowledged. Returns without drawing when no prompt is up.
@@ -671,7 +735,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         return;
     }
-    if let Some(text) = app.notices.first().cloned() {
+    if let Some(Notice { heading, text }) = app.notices.first().cloned() {
         let disk = app.disk_notice.as_ref().filter(|(_, t)| *t == text).map(|(generation, _)| *generation);
         if let Some(generation) = disk {
             // another library opened since `logic` ran this frame: the notice is the previous library's,
@@ -680,7 +744,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 return;
             }
             let buttons = [("noticeSettings", "Open Performance Settings", Choice::Settings), ("noticeOk", "OK", Choice::Ok)];
-            let Some(i) = window(ctx, "settings-notice", "Drive almost full", &text, &buttons, &mut app.notice_input) else { return };
+            let Some(i) = window(ctx, "settings-notice", heading, &text, &buttons, &mut app.notice_input) else { return };
             app.notices.remove(0);
             app.disk_notice = None;
             if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::Settings) {
@@ -689,7 +753,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             return;
         }
         let buttons = [("noticeOk", "OK", Choice::Ok)];
-        if window(ctx, "settings-notice", "Settings file problem", &text, &buttons, &mut app.notice_input).is_some() {
+        if window(ctx, "settings-notice", heading, &text, &buttons, &mut app.notice_input).is_some() {
             app.notices.remove(0);
         }
     }
@@ -697,7 +761,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{PromptKey, gpu_notice, prepare_ui_pass, prompt_allows_event, prompt_key};
+    use super::{DRIVE_ALMOST_FULL, Notice, PromptKey, gpu_notice, prepare_ui_pass, prompt_allows_event, prompt_key};
 
     /// A library switch between `logic` and drawing leaves the previous library's low-disk notice queued for
     /// that frame: it is not drawn, nor answered (CodeRabbit on #3577).
@@ -708,7 +772,7 @@ mod tests {
         // the prompt is a framework dialog
         app.install_framework(&ctx);
         let text = "Drive almost full".to_string();
-        app.notices.push(text.clone());
+        app.notices.push(Notice::new(DRIVE_ALMOST_FULL, text.clone()));
         app.disk_notice = Some((app.session.library_generation().wrapping_add(1), text));
         // the prompt's first button pressed, as Enter would
         app.notice_input.activate = Some(0);
@@ -716,8 +780,11 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(app.notices.len(), 1, "not answered");
         assert!(app.ui.dialog.is_none(), "Settings didn't open");
+        // nor reported as the notice on screen (`ui.inspect`'s `noticeHeading`, CodeRabbit on #5706)
+        assert!(super::shown_notice(&app).is_none(), "not on screen");
         // the current library's: drawn and answered
         app.disk_notice = app.disk_notice.take().map(|(_, t)| (app.session.library_generation(), t));
+        assert!(super::shown_notice(&app).is_some(), "on screen");
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::show(&mut app, ui.ctx()));
         out.textures_delta.clear();
         assert!(app.notices.is_empty(), "answered");
@@ -848,7 +915,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
         app.install_framework(&ctx);
-        app.notices.push("own prompt".into());
+        app.notices.push(Notice::new(super::SETTINGS_FILE_PROBLEM, "own prompt"));
         ctx.run_ui(egui::RawInput::default(), |ui| {
             super::begin_draw(&mut app);
             super::prepare_ui_pass(&mut app, ui.ctx());
@@ -860,7 +927,7 @@ mod tests {
         app.drain_ui_completions(&ctx);
         assert!(app.notice_input.laid_out);
         let old = super::capture_completion(&app);
-        app.notices.push("next".into());
+        app.notices.push(Notice::new(super::SETTINGS_FILE_PROBLEM, "next"));
         super::prepare_ui_pass(&mut app, &ctx);
         super::apply_completion(&mut app, old);
         assert!(!app.notice_input.laid_out, "new notice must retain its shield");

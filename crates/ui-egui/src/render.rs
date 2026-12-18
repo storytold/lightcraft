@@ -441,6 +441,9 @@ pub struct Renderer {
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64)>,
     pool: JobPool<Slot, Finished>,
+    /// The context the pool's workers wake (see [`Self::wake_pool_for`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    woken: Option<egui::Context>,
     /// Jobs run elsewhere (see [`RenderOffload`]); `queue` holds the ones not started yet.
     offload: Option<Box<dyn RenderOffload>>,
     queue: Vec<Queued>,
@@ -558,6 +561,14 @@ pub const AHEAD_SLOTS: u8 = 6;
 #[cfg(not(target_arch = "wasm32"))]
 const IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How soon a finished render asks for a frame. Not zero: egui draws two frames for an immediate
+/// request and one for a delayed one, and renders that finish together share a frame.
+#[cfg(not(target_arch = "wasm32"))]
+const RESULT_WAKE: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// While renders are pending, the longest the window sleeps without a wake. A safety net only.
+const PENDING_FALLBACK: std::time::Duration = std::time::Duration::from_millis(250);
+
 impl Slot {
     /// Only native photo-view renders expose original pixels. Thumbnails and stand-ins stay
     /// linear even when a small original fits their cache entry without losing any pixels.
@@ -635,6 +646,8 @@ impl Renderer {
             epoch: 0,
             preview_generation: None,
             pool: JobPool::new(threads),
+            #[cfg(not(target_arch = "wasm32"))]
+            woken: None,
             thumb_inputs: HashMap::new(),
             embedded_thumbs: HashMap::new(),
             offload: None,
@@ -1394,6 +1407,12 @@ impl Renderer {
         self.pending.contains_key(&slot)
     }
 
+    /// Whether a stand-in was asked for in `slot` and not forgotten since: made, on its way, or
+    /// failed ([`Self::request_quick`] asks once per key; [`Self::forget`] lets it ask again).
+    pub fn quick_asked(&self, slot: Slot) -> bool {
+        self.quick_tried.contains_key(&slot)
+    }
+
     /// The app is closing: drop the jobs that have not started and wait up to `timeout` for the
     /// ones running on the worker threads. Returns whether all of them have ended. Nothing is
     /// rendered afterwards.
@@ -1421,6 +1440,18 @@ impl Renderer {
     /// The texture to show for a grid/filmstrip thumbnail: the rendered one, else its stand-in.
     pub fn thumb(&self, id: PhotoId) -> Option<&Tex> {
         self.textures.get(&Slot::Thumb(id)).or_else(|| self.textures.get(&Slot::ThumbQuick(id)))
+    }
+
+    /// The rendered thumbnail of `photo` only when its pixels are a render of the photo as it is now: the last
+    /// thumbnail job remembered for this photo was built from this very `Photo` (an edit, undo or reload moves it to
+    /// a new allocation, see [`Self::thumb_current`]) and the texture is that job's result. Never a quick or
+    /// embedded stand-in, nor a thumbnail kept from an older state of the photo.
+    pub fn thumb_of_current(&self, photo: &Arc<lightcraft_catalog::Photo>) -> Option<&Tex> {
+        let (old, _, key, _, _) = self.thumb_inputs.get(&photo.id)?;
+        if old.as_ptr() != Arc::as_ptr(photo) {
+            return None;
+        }
+        self.textures.get(&Slot::Thumb(photo.id)).filter(|t| t.key == *key && t.quick.is_none())
     }
 
     pub fn queued(&self) -> usize {
@@ -1659,6 +1690,9 @@ impl Renderer {
         self.follow_catalog(&session.catalog, &session.media.availability);
         self.frame += 1;
         self.trim_stages();
+        // before the results are collected: one that comes later wakes the window
+        #[cfg(not(target_arch = "wasm32"))]
+        self.wake_pool_for(ctx);
         // wasm: run one job per frame on this thread, timed with the host clock
         #[cfg(target_arch = "wasm32")]
         let inline_ms = {
@@ -1673,9 +1707,24 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         self.trim_when_idle(ctx);
         if !self.pending.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            // (inline jobs run one per frame, and an offload isn't required to wake the window)
+            let frame = cfg!(target_arch = "wasm32") || self.offload.is_some();
+            ctx.request_repaint_after(if frame { std::time::Duration::from_millis(16) } else { PENDING_FALLBACK });
         }
         changed
+    }
+
+    /// Make the pool's workers wake `ctx` when a result is ready, so the window sleeps meanwhile.
+    /// The root viewport is named: a plain request from another thread would go to whichever
+    /// viewport is being drawn.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wake_pool_for(&mut self, ctx: &egui::Context) {
+        if self.woken.as_ref() == Some(ctx) {
+            return;
+        }
+        let wake = ctx.clone();
+        self.pool.set_wake(Arc::new(move || wake.request_repaint_after_for(RESULT_WAKE, egui::ViewportId::ROOT)));
+        self.woken = Some(ctx.clone());
     }
 
     /// In a slider drag, give the loupe's draft (just requested) until `budget` to finish, so that it

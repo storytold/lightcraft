@@ -92,10 +92,11 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
+            // an entry that can't be unpacked fails the zip: reported, never passed over as empty
             let entries = match crate::preset_import::read_zip(&b) {
-                Ok(entries) => entries,
+                Ok(e) => e,
                 Err(e) => {
-                    failed.push(json!([stem(path), format!("can't read the zip: {e}")]));
+                    failed.push(json!([stem(path), e]));
                     continue;
                 }
             };

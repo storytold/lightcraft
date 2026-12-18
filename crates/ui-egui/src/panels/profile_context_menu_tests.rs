@@ -28,7 +28,7 @@ fn harness() -> (Harness<'static, LightcraftApp>, String) {
             crate::widgets::take_registries(ui.ctx());
             app.hover_preview = None;
             let id = app.session.active().unwrap();
-            egui::ScrollArea::vertical().show(ui, |ui| show_with_thumbnail(app, ui, id, |_, _, _, _, _| {}));
+            egui::ScrollArea::vertical().show(ui, |ui| show_with_thumbnail(app, ui, id, |_, _, _, _, _, _| {}));
             (app.widgets, app.widget_hits) = crate::widgets::take_registries(ui.ctx());
         },
         app,
@@ -207,4 +207,32 @@ fn a_move_the_group_refuses_is_shown_to_the_user() {
     h.run_steps(3);
     assert!(h.state().ui.toast.is_some(), "the refusal is told");
     assert_ne!(h.state().session.profile_info(&id).map(|(_, g)| g.to_string()).as_deref(), Some("Other"));
+}
+
+#[test]
+fn a_group_rename_asked_in_another_library_renames_nothing() {
+    let (mut h, id) = harness();
+    h.run_steps(3);
+    right_click(&mut h, "profileGroup:lut:Imported");
+    h.get_by_label("Rename Group…").click();
+    h.run_steps(3);
+    let Some(crate::state::Dialog::TextPrompt { title, hint, command, params, key, .. }) = h.state().ui.dialog.clone() else { panic!("the prompt") };
+    let asked = |library: u64, params: &serde_json::Value| {
+        let mut params = params.clone();
+        params["library"] = json!(library);
+        crate::state::Dialog::TextPrompt {
+            title: title.clone(),
+            hint: hint.clone(),
+            value: "Renamed".into(),
+            command: command.clone(),
+            params,
+            key: key.clone(),
+        }
+    };
+    let library = params["library"].as_u64().expect("the prompt records its library");
+    let group_of = |h: &Harness<'_, LightcraftApp>| h.state().session.profile_info(&id).map(|(_, g)| g.to_string());
+    assert!(crate::dialogs::confirm_dialog(h.state_mut(), &asked(library + 1, &params)).is_err());
+    assert_eq!(group_of(&h).as_deref(), Some("Imported"), "another library: nothing renamed");
+    crate::dialogs::confirm_dialog(h.state_mut(), &asked(library, &params)).unwrap();
+    assert_eq!(group_of(&h).as_deref(), Some("Renamed"), "the same library: renamed");
 }

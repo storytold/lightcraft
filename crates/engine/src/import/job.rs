@@ -543,7 +543,7 @@ impl ImportJob {
             let external_sidecar = if skip_sidecar {
                 None
             } else {
-                found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|x| {
+                found_sidecar.and_then(|f| crate::sidecar::read_import_sidecar(f.as_ref())).and_then(|x| {
                     match crate::sidecar::parse_sidecar_with(&x, target, frame) {
                         Ok(sc) => Some(sc),
                         Err(e) => {
@@ -750,6 +750,7 @@ impl Session {
             ai_defringe: None,
             curve_input: None,
             cache_only: None,
+            source_edge: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -767,6 +768,7 @@ impl Session {
             minimum_embedded_edge,
             small: Some(Box::new(small)),
             cache_only: None,
+            tone_reference: None,
         })
     }
 
