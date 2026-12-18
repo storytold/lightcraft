@@ -214,6 +214,17 @@ fn missing_metadata_matches_blank_fields_and_tracks_each_value_independently() {
     }
 }
 
+/// A stored filter (a preset, an album, a log record) with a `missing` value this build doesn't
+/// know still loads, and matches no photo: one value must not make the whole file unreadable.
+#[test]
+fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
+    let filter: Filter = serde_json::from_value(serde_json::json!({"missing": "altText"})).unwrap();
+    let photo = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo", "JPEG", 64, 48, "2026-01-01T10:00:00");
+    assert!(!filter.matches(&photo, &Catalog::new()));
+    assert_eq!(rules::missing_key(" Caption "), Some("caption"));
+    assert_eq!(rules::missing_key("altText"), None);
+}
+
 #[test]
 fn jpeg_filter_uses_photo_format_and_does_not_match_raw_or_jpeg_xl() {
     let c = Catalog::new();
