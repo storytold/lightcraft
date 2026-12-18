@@ -1461,3 +1461,41 @@ mod tests_resync {
         assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
     }
 }
+
+#[cfg(test)]
+mod tests_format_table {
+    use super::*;
+
+    /// Two branches that each add a format change bump `VERSION` the same way; a merge must not keep
+    /// two changes on one number, or an older build opens the library and rejects the other's records.
+    #[test]
+    fn format_version_constants_are_distinct_and_end_at_version() {
+        let versions = [
+            DENOISER_FORMAT_VERSION,
+            SOURCE_FACTS_FORMAT_VERSION,
+            ATTENUATION_FORMAT_VERSION,
+            MISSING_FORMAT_VERSION,
+            START_STEP_FORMAT_VERSION,
+        ];
+        let mut sorted = versions.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), versions.len(), "two format changes share a number: {versions:?}");
+        assert_eq!(sorted.last().copied(), Some(VERSION), "the newest format change is not VERSION");
+    }
+
+    /// The numbered rows of the format table in the module docs strictly increase and end at `VERSION`.
+    #[test]
+    fn format_table_rows_strictly_increase_and_end_at_version() {
+        let source = include_str!("journal.rs");
+        let rows: Vec<u32> = source
+            .lines()
+            .filter_map(|line| line.strip_prefix("//! | "))
+            .filter_map(|rest| rest.split(" |").next())
+            .filter_map(|cell| cell.trim().parse::<u32>().ok())
+            .collect();
+        assert!(!rows.is_empty(), "no format table rows found");
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "format table rows do not strictly increase: {rows:?}");
+        assert_eq!(rows.last().copied(), Some(VERSION), "the last format table row is not VERSION");
+    }
+}
