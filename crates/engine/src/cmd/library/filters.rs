@@ -1,18 +1,5 @@
 use super::{AlbumId, LibrarySource, PhotoId, Result, Session, Value, bad};
 
-/// `base` with a partial Filter (JSON) merged on top.
-/// `patch` merged onto `base`, its rules brought up to date (`RuleSet::upgrade`), unchecked (see
-/// [`merge_rules`]).
-fn merge_filter(base: &lightcraft_catalog::Filter, patch: &Value, c: &str) -> Result<lightcraft_catalog::Filter> {
-    let mut v = serde_json::to_value(base).unwrap_or_default();
-    lightcraft_develop::presets::deep_merge(&mut v, patch);
-    let mut f = crate::cmd::filters::command_filter(c, v)?;
-    if let Some(rules) = f.rule_set.as_mut() {
-        rules.upgrade();
-    }
-    Ok(f)
-}
-
 /// `patch` merged onto `base`, refused when the rule set it sets has problems (`RuleSet::check_for`;
 /// `owner` is the smart album the rules are for, so testing an album that leads back to it is a
 /// problem too).
@@ -23,7 +10,7 @@ pub(super) fn merge_rules(
     cat: &lightcraft_catalog::Catalog,
     owner: Option<AlbumId>,
 ) -> Result<lightcraft_catalog::Filter> {
-    let f = merge_filter(base, patch, c)?;
+    let f = crate::cmd::filters::command_filter(c, patch, Some(base))?;
     // only rules this change sets are checked: one that stopped checking since (its album was
     // deleted) doesn't block editing the album's other settings
     let sets_rules = patch.get("ruleSet").is_some_and(|r| !r.is_null());
@@ -84,8 +71,29 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             }
             // the view as it is: a rule that no longer checks (its album was deleted) just matches
             // nothing there, and mustn't cost the filter bar's settings
-            let mut saved = merge_filter(&base, &Value::Object(patch), "").unwrap_or(base);
+            let album_missing = base.missing.clone();
+            // Both filters are stored state. Either can contain a missing field
+            // that a new command in this version wouldn't accept.
+            let value = crate::cmd::filters::merged_filter_value(&base, &Value::Object(patch));
+            let mut saved: Filter = serde_json::from_value(value).unwrap_or(base);
+            if let Some(rules) = saved.rule_set.as_mut() {
+                rules.upgrade();
+            }
             saved.only_none |= no_match;
+            // `missing` holds one value: when the bar chose another, the album's own condition
+            // stays as a Missing Value rule that must match too, as it does in the view
+            if let Some(own) = album_missing
+                && saved.missing.as_deref() != Some(own.as_str())
+                && saved.missing.is_some()
+            {
+                use lightcraft_catalog::rules::{Match, Rule, RuleSet};
+                let mut rules = Vec::new();
+                if let Some(existing) = saved.rule_set.take() {
+                    rules.push(Rule::Group { group: existing });
+                }
+                rules.push(Rule::Field { field: "missing".into(), op: "is".into(), value: Value::String(own) });
+                saved.rule_set = Some(RuleSet { mode: Match::All, rules });
+            }
             saved
         }
         None => {
