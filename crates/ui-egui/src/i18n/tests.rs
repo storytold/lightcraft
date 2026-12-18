@@ -664,7 +664,7 @@ fn source_strings_use_paintable_symbols() {
     // What's New as the dialog shows it
     for line in crate::panels::dialogs::WHATS_NEW.lines().map(str::trim) {
         let line = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("- ")).unwrap_or(line);
-        texts.push(("docs/whats-new.md".into(), crate::panels::dialogs::whats_new_line(line)));
+        texts.push(("docs/whats-new.md".into(), crate::panels::dialogs::whats_new_glyphs(crate::i18n::tr(line))));
     }
     let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
     let mut missing: Vec<String> = Vec::new();
@@ -1010,6 +1010,7 @@ fn german_ukrainian_italian_and_finnish_buttons_fit_the_bottom_bar_and_export_di
                 bounds.push((shape.galley.job.text.clone(), egui::Rect::from_min_size(shape.pos, shape.galley.size())))
             }
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, bounds)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| collect(&clipped.shape, bounds)),
             _ => {}
         }
     }
@@ -1076,6 +1077,7 @@ fn painted_text(ctx: &egui::Context, app: &mut crate::LightcraftApp, language: L
                 text.push('\n');
             }
             egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, text)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().for_each(|clipped| collect(&clipped.shape, text)),
             _ => {}
         }
     }
@@ -1244,6 +1246,7 @@ fn date_headings_in_every_language() {
     assert_eq!(date_group_label("2026-09-20", false), "Sunday, 20 September 2026");
     assert_eq!(date_group_label("2026-09-20", true), "Sunday, 20");
     assert_eq!(date_group_label("2026-09", true), "September");
+    assert_eq!(date_group_label("2026-09-01/2026-09-18", false), "September 2026, 1–18");
     assert_eq!(display_time("2026-09-20T16:04:05"), lightcraft_catalog::dates::display_time("2026-09-20T16:04:05"));
     for language in Locale::ALL {
         set_language(*language);
@@ -1253,9 +1256,11 @@ fn date_headings_in_every_language() {
             assert!(date_group_label("2026-09-20", true).contains("20"), "{language:?}");
             assert!(date_group_label("2026-09", false).contains("2026"), "{language:?}");
             assert!(date_group_label("2026", false).contains("2026"), "{language:?}");
+            let fold = date_group_label("2026-09-01/2026-09-18", false);
+            assert!(fold.contains("18") && fold.contains("2026"), "{language:?}: {fold}");
             assert_eq!(display_time("2026-09-20T16:04:05"), format!("{day} 16:04:05"), "{language:?}");
         }
-        for key in ["", "abcd", "2026-xx", "2026-13", "2026-09-xx", "２０２６-09"] {
+        for key in ["", "abcd", "2026-xx", "2026-13", "2026-09-xx", "２０２６-09", "2026-13-01/2026-13-18", "2026-09-0é/2026-09-1"] {
             assert!(!date_group_label(key, false).contains('{'), "{language:?}: {key:?}");
             assert!(!date_group_label(key, true).contains('{'), "{language:?}: {key:?}");
         }
@@ -1404,6 +1409,7 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
     labels.extend([rules::bool_label(true), rules::bool_label(false)]);
     labels.extend(lightcraft_engine::rename::TOKENS.iter().map(|token| token.meaning));
     labels.extend(lightcraft_engine::rename::TEMPLATE_NOTES);
+    labels.extend(lightcraft_engine::export::SUBFOLDER_ALBUM_WARNINGS);
     labels.extend(crate::date_picker::WEEKDAY_SHORT);
     labels.extend(["Pick a date", "Year", "Month", "Day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
     // the album pickers
@@ -1421,6 +1427,22 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
         "Imported Photos",
     ]);
     labels.extend(crate::panels::keyword_list::VARIABLE_LABELS);
+    // the notice headings reach `tr` through a variable
+    labels.extend([
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        crate::panels::notices::SETTINGS_NOT_SAVED,
+        crate::panels::notices::LIBRARY_UPGRADED,
+        crate::panels::notices::LIBRARY_NOT_LOCKED,
+        crate::panels::notices::LIBRARY_NOT_OPENED,
+        crate::panels::notices::NOT_IMPORTED,
+        crate::panels::notices::DRIVE_ALMOST_FULL,
+        crate::panels::notices::GRAPHICS_PROBLEM,
+        crate::panels::notices::CLOSED_UNEXPECTEDLY,
+        crate::panels::notices::CRASH_REPORTING_UNAVAILABLE,
+        crate::panels::notices::MAP_SOURCE_UNAVAILABLE,
+    ]);
+    // the activity rows of background jobs reach `tr` through the row's label
+    labels.extend([crate::negative_task::CONVERT_LABEL, crate::negative_task::ROLL_LABEL]);
     let contextual = format!("{BOOL_CONTEXT}|");
     Locale::ALL
         .iter()

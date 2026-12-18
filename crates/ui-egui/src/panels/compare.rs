@@ -1,4 +1,4 @@
-//! Culling views: **Compare** (the "select" and a "candidate" side by side, with synced zoom and
+//! Culling views: **Compare** (the "select" and a "candidate" side by side or stacked, with synced zoom and
 //! pan) and **Survey** (the selected photos tiled). Rating, flag and label keys act on the active
 //! photo only here, and with Auto Advance on they move to the next candidate / photo.
 
@@ -43,7 +43,7 @@ pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
             return Some((a, b));
         }
     }
-    let vis = app.session.visible_cloned();
+    let vis = app.session.visible_shared().1;
     let sel = app.session.active().or(vis.first().copied())?;
     let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel).or_else(|| {
         let i = vis.iter().position(|x| *x == sel)?;
@@ -194,13 +194,12 @@ pub fn target_active(app: &LightcraftApp, params: &mut Value) {
 }
 
 fn area_and_filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui) -> Rect {
-    let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
-    let film_h = if app.ui.filmstrip { t.film_h } else { 0.0 };
+    let film_h = if app.ui.filmstrip { crate::state::film_height(app.ui.film_height, full.height()) } else { 0.0 };
     let canvas = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
     app.canvas_rect = Some(canvas);
     if app.ui.filmstrip {
-        super::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max));
+        super::detail::filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
     }
     canvas
 }
@@ -215,10 +214,36 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 }
 
 /// Ask for the thumbnail a tile shows until its render is there.
-fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+pub(crate) fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+    let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let bucket = lightcraft_engine::media::thumb_bucket(256);
+    // (a thumbnail already failed at this size is not asked again: asking would replace the filmstrip's failure with the same one)
+    if app.renderer.thumb_failed_as_is(&photo, bucket) {
+        return;
+    }
+    // A thumbnail already shown, or one on its way at another size (the filmstrip's, 512 px on a 2x
+    // display), is a stand-in good enough for the tile until its render is there. Asking for 256 px
+    // regardless replaced the filmstrip's request, which asked again once the 256 px one arrived,
+    // so both sizes were rendered every frame.
+    let shown = app.renderer.thumb(id).is_some();
+    if app.renderer.thumb_current(&photo, bucket, 30) || app.renderer.thumb_pending_other_bucket(&photo, bucket, if shown { 0 } else { 30 }) {
+        return;
+    }
     if let Some(job) = app.session.thumb_job(id, 256) {
+        // recorded as the grid records its own, so a failure here is held for this size like the grid's
+        app.renderer.remember_thumb(&photo, bucket, job.key, false, 30);
         app.renderer.request(Slot::Thumb(id), job, 30);
     }
+}
+
+/// Survey always fits; interactive panes use the mode after this frame's zoom gesture.
+fn tile_texture_zoom(app: &mut LightcraftApp, slot: Slot, zoom: Zoom) -> Zoom {
+    let zoom = if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) { app.ui.zoom } else { zoom };
+    app.renderer.set_texture_zoom(slot, zoom);
+    if let Slot::Compare(i) = slot {
+        app.renderer.set_texture_zoom(Slot::CompareRegion(i), zoom);
+    }
+    zoom
 }
 
 /// The photo's frame as shown: cropped, rotated and lens-corrected.
@@ -271,6 +296,7 @@ fn photo_tile(
             super::detail::pan_image(app, img_area, img, resp.drag_delta());
         }
     }
+    let zoom = tile_texture_zoom(app, slot, zoom);
     let texture_side = super::detail::texture_side(ui.ctx());
     let want =
         (img.width().max(img.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp).min(2560.0_f32.min(texture_side as f32)) as usize;
@@ -330,6 +356,8 @@ fn photo_tile(
     if photo.flag == Flag::Reject {
         p.rect_filled(display, 0.0, Color32::from_black_alpha(110));
     }
+    let grid = app.ui.view == ViewMode::Survey && app.ui.composition_grid;
+    super::detail::composition_grid(&p, &t, grid.then_some(display));
     if app.ui.settings.focus_point {
         super::detail::draw_focus_point(&p, display, &photo, &format!("compare:focusPoint:{}", id.0));
     }
@@ -556,11 +584,22 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     };
     let area = canvas.shrink(18.0);
-    let half = (area.width() - 16.0) / 2.0;
-    let panes = [
-        (sel, Rect::from_min_size(area.min, vec2(half, area.height())), "Select", 0u8),
-        (cand, Rect::from_min_size(pos2(area.right() - half, area.top()), vec2(half, area.height())), "Candidate", 1u8),
-    ];
+    let (first, second, divider) = if app.ui.compare_top_bottom {
+        let gap = vec2(0.0, 8.0);
+        (
+            Rect::from_min_max(area.min, area.right_center() - gap),
+            Rect::from_min_max(area.left_center() + gap, area.max),
+            [area.left_center(), area.right_center()],
+        )
+    } else {
+        let gap = vec2(8.0, 0.0);
+        (
+            Rect::from_min_max(area.min, area.center_bottom() - gap),
+            Rect::from_min_max(area.center_top() + gap, area.max),
+            [area.center_top(), area.center_bottom()],
+        )
+    };
+    let panes = [(sel, first, "Select", 0u8), (cand, second, "Candidate", 1u8)];
     let zoom = app.ui.zoom;
     for (id, r, label, i) in panes {
         let (img, _, resp) = photo_tile(app, ui, id, Slot::Compare(i), r, label, zoom);
@@ -580,12 +619,15 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             if compare_action(ui, "compare:makeSelect", "Make Candidate the Select") {
                 let _ = make_select(app);
             }
+            let label = if app.ui.compare_top_bottom { "Compare Side by Side" } else { "Compare Top and Bottom" };
+            if compare_action(ui, "compare:topBottom", label) {
+                let _ = app.run("compare.topBottom", json!({}));
+            }
             craft::ui::display::Divider::horizontal().show(ui);
             super::grid::context_menu(app, ui, id);
         });
     }
-    let mid = area.center().x;
-    ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    ui.painter().line_segment(divider, Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
 }
 
 pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {

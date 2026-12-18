@@ -19,6 +19,8 @@ heif = ["lightcraft-codecs/heif"]
 
 [dependencies]
 craft-nightly = { workspace = true }
+# Agents in the open window: the launcher's switch and the agent link (`agents` in main.rs).
+craft = { workspace = true, features = ["automation-agents"] }
 lightcraft-engine = { workspace = true, features = ["sam"] }
 lightcraft-sysmem = { workspace = true }
 lightcraft-ui-egui = { workspace = true }

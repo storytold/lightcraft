@@ -187,19 +187,32 @@ pub fn readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo) -> String {
     use lightcraft_develop::LensSource;
     match p.embedded_lens.as_deref().map(|l| l.source) {
         Some(LensSource::File) => crate::i18n::tr("Profile: from the file (the camera's own correction)").to_string(),
+        Some(LensSource::Chosen) => crate::i18n::tr_format!("Profile: {} (chosen)", p.meta.lens.trim()),
         Some(LensSource::Database) => {
             let name = database_name(&p.meta.camera, &p.meta.lens).unwrap_or_else(|| p.meta.lens.trim().to_string());
             crate::i18n::tr_format!("Profile: {} (lens database)", name)
         }
-        None if app.session.lensfun.running() => crate::i18n::tr("Downloading the lens database…").to_string(),
-        None if matches!(app.session.lensfun.state(), lensfun_download::State::Failed(_)) && lens_profiles::database().is_none() => {
-            crate::i18n::tr("The lens database could not be downloaded. LightCraft tries again the next time it starts.").to_string()
+        None => {
+            use lens_refresh::NoProfile;
+            let reason = lens_refresh::no_profile_reason(p);
+            match reason {
+                // (no download changes these: they come first, so the panel says the same in every state)
+                Some(NoProfile::RenderedImage) => {
+                    crate::i18n::tr("Lens profiles apply to raw files only. Any correction the camera made is already in this image.").to_string()
+                }
+                Some(NoProfile::PreviewOnly) => {
+                    crate::i18n::tr("Lens profiles apply to raws LightCraft develops. This one is shown from its embedded preview.").to_string()
+                }
+                Some(NoProfile::Video) => crate::i18n::tr("Lens profiles apply to photos only.").to_string(),
+                _ if app.session.lensfun.running() => crate::i18n::tr("Downloading the lens database…").to_string(),
+                _ if matches!(app.session.lensfun.state(), lensfun_download::State::Failed(_)) && lens_profiles::database().is_none() => {
+                    crate::i18n::tr("The lens database could not be downloaded. LightCraft tries again the next time it starts.").to_string()
+                }
+                Some(NoProfile::NoLens) => crate::i18n::tr("This file names no lens.").to_string(),
+                Some(NoProfile::NotFound(lens)) => crate::i18n::tr_format!("No lens profile found for {}.", lens),
+                None => String::new(),
+            }
         }
-        None => match lens_refresh::no_profile_reason(p) {
-            Some(r) if p.meta.lens.trim().is_empty() => crate::i18n::tr(&r).to_string(),
-            Some(_) => crate::i18n::tr_format!("No lens profile found for {}.", p.meta.lens.trim()),
-            None => String::new(),
-        },
     }
 }
 
@@ -216,7 +229,12 @@ mod tests {
         let mut p = (**app.session.catalog.photo(id).expect("the photo")).clone();
         p.meta.lens = "EF35mm f/1.4L II USM".into();
         p.embedded_lens = None;
+        p.kind = lightcraft_catalog::MediaKind::Raw;
         assert_eq!(super::readout(&app, &p), "No lens profile found for EF35mm f/1.4L II USM.");
+        // a JPEG or HEIF the camera made takes no profile: it doesn't say none was found for its lens
+        (p.kind, p.format) = (lightcraft_catalog::MediaKind::Image, "JPG".into());
+        assert_eq!(super::readout(&app, &p), lightcraft_engine::cmd::lens_refresh::NoProfile::RenderedImage.message());
+        (p.kind, p.format) = (lightcraft_catalog::MediaKind::Raw, "CR3".into());
         p.meta.lens.clear();
         assert_eq!(super::readout(&app, &p), "This file names no lens.");
         p.embedded_lens = Some(Box::default());
@@ -228,6 +246,17 @@ mod tests {
         assert!(r.starts_with("Profile: ") && r.contains("70-200mm f/2.8L IS II USM") && r.ends_with(" (lens database)"), "{r}");
     }
 
+    /// A profile chosen by hand (issue #1049) is named as chosen, by the name the photo's Lens field now carries.
+    #[test]
+    fn the_optics_readout_names_a_chosen_profile() {
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        let id = app.session.active().expect("a photo");
+        let mut p = (**app.session.catalog.photo(id).expect("the photo")).clone();
+        p.meta.lens = "Canon EF-S 18-55mm f/3.5-5.6".into();
+        p.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() }));
+        assert_eq!(super::readout(&app, &p), "Profile: Canon EF-S 18-55mm f/3.5-5.6 (chosen)");
+    }
+
     /// A first-run download that failed says so, instead of "no profile" for every lens.
     #[test]
     fn a_failed_download_is_named_in_the_optics_readout() {
@@ -236,6 +265,8 @@ mod tests {
         let mut p = (**app.session.catalog.photo(id).expect("the photo")).clone();
         p.meta.lens = "EF35mm f/1.4L II USM".into();
         p.embedded_lens = None;
+        // a raw: a rendered image's reason doesn't depend on the database, so it says the same either way
+        (p.kind, p.format) = (lightcraft_catalog::MediaKind::Raw, "CR3".into());
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let root = std::env::temp_dir().join(format!("lc-lens-db-failed-{}-{unique}", std::process::id()));
         // (the download stages its files beside the database folder: both live in this test's own folder)

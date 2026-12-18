@@ -1,4 +1,4 @@
-use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button};
+use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button, text_button_quiet};
 
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
@@ -17,6 +17,22 @@ fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> 
     let response = ui.ctx().read_response(shown.response.id).unwrap_or_else(|| shown.response.clone());
     crate::widgets::register_response(id, response.rect, &response);
     shown.value().is_some() && *value != before
+}
+
+/// `crop.straighten` to `angle`. With `from`, the crop a drag began with, every step of the drag is
+/// measured against it rather than against the previous step's shrunken crop (issue #1794).
+fn straighten(app: &mut LightcraftApp, angle: f64, from: Option<lightcraft_geom::CropGeometry>) -> Result<serde_json::Value, String> {
+    let r = match from {
+        Some(c) => {
+            app.run("crop.straighten", json!({"angle": angle, "from": {"rect": [c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1], "angle": c.angle}}))
+        }
+        None => app.run("crop.straighten", json!({"angle": angle})),
+    };
+    // a turn the crop cannot make (it would shrink below the smallest crop) is refused: say so
+    if let Err(e) = &r {
+        app.ui.status.clone_from(e);
+    }
+    r
 }
 
 /// The aspect presets of the Crop panel: (menu label, `crop.aspect` value).
@@ -214,7 +230,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.label(crate::i18n::tr("Aspect Ratio"));
             aspect_picker(app, ui, id, original);
             let locked = app.crop_tool_aspect().is_some();
-            if text_button(ui, "cropLock", if locked { "Locked" } else { "Lock" }, locked).clicked() {
+            if text_button_quiet(ui, "cropLock", if locked { "Locked" } else { "Lock" }, locked).clicked() {
                 let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
             }
         });
@@ -246,7 +262,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if text_button(ui, "cropSwapAspect", crate::i18n::tr("Swap Aspect (X)"), false).clicked() {
                 let _ = app.run("crop.rotateAspect", json!({}));
             }
-            if text_button(ui, "cropReset", crate::i18n::tr("Reset"), false).clicked() {
+            if text_button_quiet(ui, "cropReset", crate::i18n::tr("Reset"), false).clicked() {
                 let _ = app.run("crop.reset", json!({}));
             }
         });
@@ -254,7 +270,20 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let ang = lightcraft_develop::controls::find("crop.angle").copied();
     if let Some(spec) = ang {
         let out = slider(ui, &spec, d.crop.geometry.angle, true, Some("Straighten"));
-        crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| app.run("crop.straighten", json!({"angle": v})));
+        // A slider drag re-enters `crop.straighten` on every step. Without the crop the drag began
+        // with, each step measures against the previous step's shrunken crop and it never grows
+        // back (issue #1794, the same gap the rotate handle closes with `Gesture::CropRotate`). A
+        // step that is not part of a drag (a key, a typed value, a reset) begins and stops in one
+        // go, so it measures against the crop as it stands, which is what it would do without one.
+        if out.drag_started {
+            app.ui.crop_angle_from = Some(d.crop.geometry);
+        }
+        let from = app.ui.crop_angle_from;
+        let (stopped, cancelled) = (out.drag_stopped, out.cancelled);
+        crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| straighten(app, v, from));
+        if stopped || cancelled {
+            app.ui.crop_angle_from = None;
+        }
         // an exact angle, typed (issue #534): a framework number field of its own, besides the slider's value
         padded(ui, |ui| {
             ui.horizontal(|ui| {
@@ -296,20 +325,27 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                             EditEvent::Begin { .. } if held => {
                                 if app.run("develop.beginInteraction", json!({"label": "Straighten"})).is_ok() {
                                     app.ui.dragging_control = Some(OWNER.into());
+                                    // as the slider: measure the whole scrub against the drawn crop (issue #1794)
+                                    app.ui.crop_angle_from = Some(d.crop.geometry);
                                 }
                             }
                             EditEvent::Update { value: Some(v), .. } if v.is_finite() && owned => {
-                                let _ = app.run("crop.straighten", json!({"angle": angle(*v)}));
+                                let from = app.ui.crop_angle_from;
+                                let _ = straighten(app, angle(*v), from);
                             }
                             EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
                                 if let Some(v) = after.filter(|v| v.is_finite())
                                     && (owned || angle(v) != d.crop.geometry.angle)
                                 {
-                                    let _ = app.run("crop.straighten", json!({"angle": angle(v)}));
+                                    // a scrub's last step is still a scrub's; a typed value is one shot, measured
+                                    // against the crop as it stands
+                                    let from = if owned { app.ui.crop_angle_from } else { None };
+                                    let _ = straighten(app, angle(v), from);
                                 }
                                 if owned {
                                     let _ = app.run("develop.endInteraction", json!({}));
                                     app.ui.dragging_control = None;
+                                    app.ui.crop_angle_from = None;
                                 }
                             }
                             // Esc keeps the old angle and gives the field up, as the old one did, doing nothing else: the
@@ -318,6 +354,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                                 if owned {
                                     let _ = app.run("develop.cancelInteraction", json!({}));
                                     app.ui.dragging_control = None;
+                                    app.ui.crop_angle_from = None;
                                 }
                                 crate::widgets::take_escape(ui.ctx());
                                 if let Some(rec) = craft::ui::runtime::focus::focused_rec(ui.ctx()).filter(|rec| rec.stop.id == shown.response.id) {
@@ -379,6 +416,16 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("view.cropOverlayOrientation", json!({}));
         }
     });
+    padded(ui, |ui| {
+        ui.label(crate::i18n::tr("Style"));
+        // Lightroom: the frame stays put and the image pans / rotates under it; Photoshop: the box
+        // moves over a still image
+        let items: [(&str, &str); 2] = [("Rotate photo", "lightroom"), ("Rotate frame", "photoshop")];
+        let active = if app.ui.settings.crop_lightroom() { Some(0) } else { Some(1) };
+        if let Some(i) = crate::widgets::segmented(ui, "cropStyle", &items, active, items.len()) {
+            app.ui.settings.crop_interaction_style = items[i].1.to_string();
+        }
+    });
     divider(ui);
     header(ui, "Geometry");
     padded(ui, |ui| {
@@ -412,7 +459,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 if text_button(ui, "uprightDraw", crate::i18n::tr("Draw Guides"), drawing).clicked() {
                     app.ui.tool = if drawing { String::new() } else { "guidedUpright".into() };
                 }
-                if !d.geometry.guides.is_empty() && text_button(ui, "uprightClear", crate::i18n::tr("Clear Guides"), false).clicked() {
+                if !d.geometry.guides.is_empty() && text_button_quiet(ui, "uprightClear", crate::i18n::tr("Clear Guides"), false).clicked() {
                     let _ = app.run("geometry.guides", json!({"guides": []}));
                 }
             }
@@ -911,7 +958,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 }
 
 /// Upright that found nothing to correct says why, as a note over the photo.
-fn upright_note(app: &mut LightcraftApp, ctx: &egui::Context, result: Option<&serde_json::Value>) {
+pub(crate) fn upright_note(app: &mut LightcraftApp, ctx: &egui::Context, result: Option<&serde_json::Value>) {
     if let Some(note) = result.and_then(|r| r.get("note")).and_then(serde_json::Value::as_str) {
         app.toast_for(ctx, note.to_string(), 8.0);
     }

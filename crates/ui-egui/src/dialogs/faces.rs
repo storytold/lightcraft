@@ -47,7 +47,16 @@ impl FaceButton {
 
 /// SDK activation stays intact through tooltip chains; the app retains its automation ids.
 fn face_button(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -> FaceButton {
-    let shown = Button::new(crate::i18n::tr(label).to_owned()).id_salt(("faces", id)).enabled(enabled).show(ui);
+    show_face_button(ui, id, enabled, Button::new(crate::i18n::tr(label).to_owned()))
+}
+
+/// [`face_button`] with no fill or border until hovered, for the setup banner.
+fn quiet_face_button(ui: &mut egui::Ui, id: &str, label: &str) -> FaceButton {
+    show_face_button(ui, id, true, Button::new(crate::i18n::tr(label).to_owned()).variant(craft::theme::Variant::GHOST))
+}
+
+fn show_face_button(ui: &mut egui::Ui, id: &str, enabled: bool, button: Button<'_>) -> FaceButton {
+    let shown = button.id_salt(("faces", id)).enabled(enabled).show(ui);
     control_response(ui, id, &shown.response);
     FaceButton { activated: !measuring(ui) && shown.clicked(), response: shown.response }
 }
@@ -198,7 +207,7 @@ pub fn setup_banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(crate::i18n::tr(message)).font(t.font(12.5)).color(t.text_dim));
-            let r = face_button(ui, "faces:setup", button, true);
+            let r = quiet_face_button(ui, "faces:setup", button);
             if r.clicked() {
                 take_step(app, ui.ctx(), step);
             }
@@ -817,6 +826,13 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     app.caches.faces_active = v["active"] == true;
     app.caches.faces_indexed = v["indexedFaces"].as_u64().unwrap_or(0);
     app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
+    let save_error = v["saveError"].as_str().map(str::to_string);
+    if save_error != app.caches.faces_save_error {
+        if let Some(msg) = &save_error {
+            app.toast(ctx, crate::i18n::tr_format!("Could not save face embeddings: {}", msg));
+        }
+        app.caches.faces_save_error = save_error;
+    }
     // the progress bar's whole: the most photos that were left at once since the scan last finished (the engine keeps
     // it, so Settings and the activity stack agree)
     app.caches.faces_peak = v["peak"].as_u64().unwrap_or(0);
