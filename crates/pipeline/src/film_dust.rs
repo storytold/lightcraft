@@ -66,6 +66,9 @@ pub struct Found {
     pub skipped: Skipped,
     /// Findings left out because of the cap.
     pub capped: usize,
+    /// Defects that are not in `findings`, either because `accept` refused them or because the cap
+    /// left them out: the sources of the spots still keep clear of them ([`pieces`]).
+    pub avoid: Vec<Finding>,
 }
 
 /// Settings of [`detect`].
@@ -926,8 +929,21 @@ fn analyze(scan: &Scan<'_>, comp: &[Cand], th: &Thresholds) -> Result<Finding, R
 }
 
 /// Dust, hairs and scratches on `src`, a film scan (linear values, dark = dense). `cancel` is
-/// checked between tiles, `progress(done, total)` counts tiles.
+/// checked between tiles, while the candidates are grouped and before each is analyzed;
+/// `progress(done, total)` counts tiles.
 pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + Sync)) -> Found {
+    detect_where(src, opts, cancel, progress, &|_| true)
+}
+
+/// [`detect`] returning only the findings `accept` takes. It is applied before the cap, so findings
+/// the caller would drop afterwards do not use up `opts.max_findings`.
+pub fn detect_where(
+    src: &Rgb32f,
+    opts: &Options,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    accept: &dyn Fn(&Finding) -> bool,
+) -> Found {
     let (w, h) = (src.width, src.height);
     if w < 32 || h < 32 || src.data.len() < w * h {
         return Found::default();
@@ -975,6 +991,9 @@ pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn
     let index: HashMap<(i32, i32), u32> = cands.iter().enumerate().map(|(i, c)| ((c.x, c.y), i as u32)).collect();
     let mut dsu = Dsu((0..cands.len() as u32).collect());
     for (i, c) in cands.iter().enumerate() {
+        if i % 8192 == 0 && cancel.load(Ordering::Relaxed) {
+            return Found::default();
+        }
         for dy in 0..=2 {
             for dx in -2..=2 {
                 if dy == 0 && dx <= 0 {
@@ -988,6 +1007,9 @@ pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn
     }
     let mut groups: HashMap<u32, Vec<Cand>> = HashMap::new();
     for i in 0..cands.len() {
+        if i % 8192 == 0 && cancel.load(Ordering::Relaxed) {
+            return Found::default();
+        }
         let r = dsu.find(i as u32);
         groups.entry(r).or_default().push(cands[i]);
     }
@@ -1003,7 +1025,12 @@ pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn
             ok
         })
         .collect();
-    let results: Vec<Result<Finding, Reject>> = comps.par_iter().map(|c| analyze(&scan, c, &th)).collect();
+    // (a cancelled run returns right after, so the verdict of a skipped component does not matter)
+    let results: Vec<Result<Finding, Reject>> =
+        comps.par_iter().map(|c| if cancel.load(Ordering::Relaxed) { Err(Reject::Weak) } else { analyze(&scan, c, &th) }).collect();
+    if cancel.load(Ordering::Relaxed) {
+        return Found::default();
+    }
     let mut findings = Vec::new();
     for r in results {
         match r {
@@ -1020,9 +1047,10 @@ pub fn detect(src: &Rgb32f, opts: &Options, cancel: &AtomicBool, progress: &(dyn
     findings.sort_by(|a, b| b.strength.total_cmp(&a.strength));
     findings.truncate(20_000);
     drop_parallel_families(&mut findings, &mut skipped);
+    let (mut findings, mut avoid): (Vec<Finding>, Vec<Finding>) = findings.into_iter().partition(|f| accept(f));
     let capped = findings.len().saturating_sub(opts.max_findings);
-    findings.truncate(opts.max_findings);
-    Found { findings, skipped, capped }
+    avoid.extend(findings.split_off(findings.len().min(opts.max_findings)));
+    Found { findings, skipped, capped, avoid }
 }
 
 /// Strokes with four or more neighbors of nearly the same direction close by (railings, lines of
@@ -1098,48 +1126,69 @@ pub struct Piece {
     pub offset: Option<(f32, f32)>,
 }
 
-/// Spots for `findings`: a dot per speck, strokes of at most 16 radii per fiber or scratch (a spot
-/// costs its box times its points). Radii are the defect's plus a margin so that it lies inside the
-/// part of the spot that replaces fully (feather 30: 0.76 of the radius), held to `min_r..=max_r`.
-/// `keep` can drop a piece before its source is chosen. At most `max_spots` come back (a finding
-/// is never cut), strongest first; the second value counts the pieces dropped by the cap.
-pub fn pieces(src: &Rgb32f, findings: &[Finding], min_r: f32, max_r: f32, max_spots: usize, keep: &dyn Fn(&Piece) -> bool) -> (Vec<Piece>, usize) {
+/// The spots that cover `f`: a dot for a speck, strokes of at most 16 radii for a fiber or scratch
+/// (a spot costs its box times its points). Radii are the defect's plus a margin so that it lies
+/// inside the part of the spot that replaces fully (feather 30: 0.76 of the radius), held to
+/// `min_r..=max_r`.
+fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
+    let r = ((f.radius + 1.5) / 0.76).clamp(min_r.max(0.5), max_r.max(min_r).max(0.5));
+    let mut mine: Vec<Piece> = Vec::new();
+    if f.kind == Kind::Speck || f.points.len() < 2 {
+        mine.push(Piece { points: vec![f.points[0]], radius: r, offset: None });
+    } else {
+        let dense = resample(&f.points, (r / 3.0).max(1.0));
+        let per = ((16.0 * r) / (r / 3.0).max(1.0)).ceil() as usize;
+        for chunk in dense.chunks(per.max(2)) {
+            // neighbors share an end point so the strokes meet
+            mine.push(Piece { points: chunk.to_vec(), radius: r, offset: None });
+        }
+        for k in 1..mine.len() {
+            let first = mine[k].points[0];
+            mine[k - 1].points.push(first);
+        }
+    }
+    mine
+}
+
+/// Spots for `findings` (see [`footprint`]). `keep` takes each piece and returns the parts of it to
+/// keep (none drops it, a clip returns a part), before its source is chosen. At most `max_spots`
+/// come back (a finding is never cut), strongest first; the second value counts the pieces dropped
+/// by the cap. The sources keep clear of every piece of `findings` and of `avoid`, whether or not
+/// `keep` and the cap let it through, so a source never lands on a defect that is left unhealed.
+pub fn pieces(
+    src: &Rgb32f,
+    findings: &[Finding],
+    avoid: &[Finding],
+    min_r: f32,
+    max_r: f32,
+    max_spots: usize,
+    keep: &dyn Fn(Piece) -> Vec<Piece>,
+) -> (Vec<Piece>, usize) {
+    let cell = 64.0f32;
+    let mut grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>> = HashMap::new();
+    let mut rmax = 1.0f32;
+    let mut mark = |p: &Piece| {
+        rmax = rmax.max(p.radius);
+        for q in &p.points {
+            grid.entry(((q.0 / cell) as i32, (q.1 / cell) as i32)).or_default().push((q.0, q.1, p.radius));
+        }
+    };
     let mut all: Vec<Piece> = Vec::new();
     let mut capped = 0;
     for f in findings {
-        let r = ((f.radius + 1.5) / 0.76).clamp(min_r.max(0.5), max_r.max(min_r).max(0.5));
-        let mut mine: Vec<Piece> = Vec::new();
-        if f.kind == Kind::Speck || f.points.len() < 2 {
-            mine.push(Piece { points: vec![f.points[0]], radius: r, offset: None });
-        } else {
-            let dense = resample(&f.points, (r / 3.0).max(1.0));
-            let per = ((16.0 * r) / (r / 3.0).max(1.0)).ceil() as usize;
-            for chunk in dense.chunks(per.max(2)) {
-                // neighbors share an end point so the strokes meet
-                mine.push(Piece { points: chunk.to_vec(), radius: r, offset: None });
-            }
-            for k in 1..mine.len() {
-                let first = mine[k].points[0];
-                mine[k - 1].points.push(first);
-            }
-        }
-        mine.retain(|p| keep(p));
+        let whole = footprint(f, min_r, max_r);
+        whole.iter().for_each(&mut mark);
+        let mine: Vec<Piece> = whole.into_iter().flat_map(keep).collect();
         if all.len() + mine.len() > max_spots {
             capped += mine.len();
             continue;
         }
         all.extend(mine);
     }
-    let scan = Scan::measure(src);
-    let cell = 64.0f32;
-    let mut grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>> = HashMap::new();
-    let mut rmax = 1.0f32;
-    for p in &all {
-        rmax = rmax.max(p.radius);
-        for q in &p.points {
-            grid.entry(((q.0 / cell) as i32, (q.1 / cell) as i32)).or_default().push((q.0, q.1, p.radius));
-        }
+    for f in avoid {
+        footprint(f, min_r, max_r).iter().for_each(&mut mark);
     }
+    let scan = Scan::measure(src);
     let reach = ((2.0 * rmax + 2.0) / cell).ceil() as i32;
     let (w, h) = (src.width as f32, src.height as f32);
     for p in all.iter_mut() {
@@ -1386,7 +1435,7 @@ mod tests {
         let found = run(&img, 50.0);
         assert_eq!(found.findings.len(), 1, "{found:?}");
         assert_eq!(found.findings[0].kind, Kind::Scratch);
-        let (pieces, capped) = pieces(&img, &found.findings, 4.0, 60.0, 400, &|_| true);
+        let (pieces, capped) = pieces(&img, &found.findings, &found.avoid, 4.0, 60.0, 400, &|p| vec![p]);
         assert_eq!(capped, 0);
         assert!(pieces.len() > 1, "a long scratch is cut into several spots");
         for p in &pieces {
@@ -1465,6 +1514,31 @@ mod tests {
         assert_eq!(capped.findings.len(), 2);
         assert_eq!(capped.capped, all.findings.len() - 2);
         assert!(capped.findings.iter().all(|f| f.strength >= all.findings[2].strength));
+    }
+
+    /// A source keeps clear of a defect the spot limit or the filter left unhealed. On a flat scan the
+    /// first source tried is the one straight to the right, so a second defect placed there is hit
+    /// unless it is in the avoided set.
+    #[test]
+    fn a_source_keeps_clear_of_defects_that_get_no_spot() {
+        let img = Rgb32f::filled(W, H, [0.4; 3]);
+        let speck = |x: f32| Finding { kind: Kind::Speck, points: vec![(x, 120.5)], radius: 3.0, strength: 2.0 };
+        let r = (3.0 + 1.5) / 0.76;
+        let (a, b) = (speck(100.5), speck(100.5 + 2.4 * r));
+        let clear = |p: &Piece| {
+            let (dx, dy) = p.offset.expect("a source was found");
+            (a.points[0].0 + dx - b.points[0].0).hypot(a.points[0].1 + dy - b.points[0].1) >= 2.0 * r + 2.0
+        };
+        // the limit leaves the second defect without a spot
+        let (kept, capped) = pieces(&img, &[a.clone(), b.clone()], &[], 4.0, 60.0, 1, &|p| vec![p]);
+        assert_eq!((kept.len(), capped), (1, 1));
+        assert!(clear(&kept[0]), "{:?}", kept[0]);
+        // the filter drops the second one's piece
+        let (kept, _) = pieces(&img, &[a.clone(), b.clone()], &[], 4.0, 60.0, 400, &|p| if p.points[0].0 > 105.0 { Vec::new() } else { vec![p] });
+        assert!(kept.len() == 1 && clear(&kept[0]), "{kept:?}");
+        // a defect the caller refused is avoided too
+        let (kept, _) = pieces(&img, std::slice::from_ref(&a), std::slice::from_ref(&b), 4.0, 60.0, 400, &|p| vec![p]);
+        assert!(kept.len() == 1 && clear(&kept[0]), "{kept:?}");
     }
 
     /// Hostile scans give no findings and no panic.
