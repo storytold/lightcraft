@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### People: longer lists
+- Unnamed faces lists up to 3,000 faces, where it stopped at 600, and **More** on a person's page lists up to 1,000
+  look-alikes, where it stopped at 120.
+
 ### Naming faces no longer makes the window wait
 - In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
   others stay where they are until the new order is ready. Only the faces the name can matter to are compared again.

@@ -820,6 +820,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-18 | minor | LRC-LIB-PEOPLE: Unnamed faces lists up to 3,000 faces (was 600) and More on a person's page up to 1,000 look-alikes (was 120), the most `faces.unnamed` and `faces.person` give; status unchanged |
 | 2026-12-17 | minor | LRC-LIB-PEOPLE: the unnamed faces are put in order and compared with the named ones on a background thread (`crates/engine/src/faces_arrange.rs`), comparing again only what changed; `faces.unnamed` takes `wait: false` (the last finished order at once, `ordering` when a newer one is on its way); during a scan the list is refreshed at most every ten seconds; status unchanged (🟡) |
 | 2026-12-16 | minor | LR-VIEW-PHOTOGRID: with Automatic grouping at day size, neighbouring days of one or two photos in the same month fold into one header (`library.groups` keys can be a month or an interval like `2026-09-01/2026-09-18`) (#5670); status unchanged (✅) |
 | 2026-12-14 | patch | LR-IMP-FORMATS, LRC-LIB-MISSING: Reload and Relink (`photo.relink`) update the catalog's file kind, format, lens data and As Shot white balance from a verified probe, with an exact Undo (catalog format 18); statuses unchanged |
