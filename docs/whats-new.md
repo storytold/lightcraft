@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Naming unnamed faces on their own tiles
+- Every unnamed face in People has a name strip under it: the suggested name, or a question mark. A click opens the
+  name box there, with the suggestion filled in. Tab and Shift-Tab move to the next or previous face.
+- With several faces selected, a name typed in the box of one of them names them all. Enter without changing the text
+  gives each its own suggested name, as one undo step.
+- The tick next to a suggested name accepts it in one click, as a click on the name did before.
+
 ### Naming faces in the loupe by keyboard
 - The name box completes what you type, in the box itself, with the completed part selected: Backspace removes it.
 - Matching names are listed below, the people the face looks most like first. Up and Down walk the list.

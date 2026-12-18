@@ -108,6 +108,11 @@ impl NameBoxState {
         self.drawn.saturating_add(1) < pass
     }
 
+    /// The face the box is for is being scrolled into view in egui pass `pass`: it is not stale before it is drawn there.
+    pub fn keep(&mut self, pass: u64) {
+        self.drawn = pass;
+    }
+
     /// The text that drives the list: nothing before the first edit, so the list shows the closest people.
     fn query(&self) -> &str {
         if self.edited { &self.typed } else { "" }

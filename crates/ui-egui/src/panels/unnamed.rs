@@ -1,7 +1,8 @@
 //! The unnamed faces in the People view: every face nobody has named, as cropped pictures, with look-alikes next to each
 //! other (once recognition has looked at them). Click faces to select them (Shift-click selects a range), type a name in
 //! the bar above, press Enter: they are all named at once, in one undo step. A face the named ones recognise carries the
-//! name they suggest; clicking that name accepts it for that face alone.
+//! name they suggest. Under every face is its name strip: the suggested name, or a question mark. A click on it opens the
+//! name box on the tile; the tick next to a suggested name accepts it for that face alone.
 //!
 //! The engine does the looking (`faces.unnamed`) and the naming (`faces.nameFaces`); this draws and selects.
 
@@ -98,6 +99,96 @@ fn click(app: &mut LightcraftApp, list: &Unnamed, i: usize, shift: bool) {
     }
     // typing goes to the name box at once
     app.ui.unnamed_focus = !app.ui.unnamed_selected.is_empty();
+}
+
+/// The name strip under a tile's picture (points).
+pub const STRIP_H: f32 = 22.0;
+
+/// The strip's text: the suggested name and a question mark, or a lone question mark.
+fn strip_label(suggestion: Option<&str>) -> String {
+    suggestion.map_or_else(|| "?".to_string(), |s| format!("{s}?"))
+}
+
+/// Open the name box on face `f`: its suggested name filled in and selected, or empty.
+fn open(app: &mut LightcraftApp, ctx: &egui::Context, f: &UnnamedFace) {
+    let input = crate::name_box::NameBoxState::open(f.suggestion.clone().unwrap_or_default(), ctx.cumulative_pass_nr());
+    app.ui.name_edit = Some(crate::state::NameEdit { photo: f.photo, index: f.index, input });
+}
+
+/// The faces the name box on `face` names: every selected face, in the order shown, when `face` is one of them; else `face`
+/// alone.
+fn targets(selected: &std::collections::HashSet<(u64, usize)>, list: &Unnamed, face: (u64, usize)) -> Vec<(u64, usize)> {
+    if selected.contains(&face) { list.faces.iter().map(|f| (f.photo, f.index)).filter(|k| selected.contains(k)).collect() } else { vec![face] }
+}
+
+/// Name `targets` as one undo step: all `name` when given, else each the name suggested for it (a face without one is left
+/// alone). A naming that fails says why.
+fn name_targets(app: &mut LightcraftApp, ctx: &egui::Context, list: &Unnamed, targets: &[(u64, usize)], name: Option<&str>) {
+    let faces: Vec<Value> = targets
+        .iter()
+        .filter_map(|k| {
+            let own = || list.faces.iter().find(|f| (f.photo, f.index) == *k).and_then(|f| f.suggestion.clone());
+            let name = name.map(str::to_string).or_else(own).filter(|n| !n.trim().is_empty())?;
+            Some(json!({"photo": k.0, "index": k.1, "name": name}))
+        })
+        .collect();
+    if !faces.is_empty()
+        && let Err(error) = app.run("faces.nameFaces", json!({"faces": faces}))
+    {
+        app.toast_error(ctx, error);
+    }
+}
+
+/// The tile Tab (or Shift-Tab) leads to from tile `at`, going round, past the faces in `skip` (they are being named).
+fn neighbour(list: &Unnamed, at: usize, step: crate::name_box::Step, skip: &[(u64, usize)]) -> Option<usize> {
+    let n = list.faces.len();
+    (1..n)
+        .map(|d| if step == crate::name_box::Step::Next { (at + d) % n } else { (at + n - d) % n })
+        .find(|i| list.faces.get(*i).is_some_and(|f| !skip.contains(&(f.photo, f.index))))
+}
+
+/// Draws the name box open on tile `at` of `list`, at `pos`, and applies how it ended. Returns the face a Tab moved to.
+fn name_box(app: &mut LightcraftApp, ctx: &egui::Context, list: &Unnamed, at: usize, pos: egui::Pos2) -> Option<(u64, usize)> {
+    use crate::name_box::Outcome;
+    let f = list.faces.get(at)?;
+    let key = (f.photo, f.index);
+    let hints = super::faces::hints_for(app, f.photo);
+    let candidates = hints.as_deref().and_then(|h| h.by_index.get(&f.index)).map(|h| h.candidates.clone()).unwrap_or_default();
+    let people = app.caches.person_names(&app.session.catalog);
+    let setup = super::faces::setup(app, ctx);
+    let edit = app.ui.name_edit.as_mut().filter(|e| (e.photo, e.index) == key)?;
+    let spec = crate::name_box::NameBox { id: "tileName", candidates: &candidates, people: &people, current: None, setup };
+    let outcome = crate::name_box::show(ctx, pos, &mut edit.input, &spec);
+    let touched = edit.input.touched();
+    let targets = targets(&app.ui.unnamed_selected, list, key);
+    match outcome {
+        Outcome::Open => None,
+        Outcome::Cancel | Outcome::Untouched => {
+            app.ui.name_edit = None;
+            None
+        }
+        Outcome::Setup => {
+            app.ui.name_edit = None;
+            super::faces::take_step(app, ctx, setup);
+            None
+        }
+        // Enter on the text as it opened: each face gets the name suggested for it
+        Outcome::Save(name) => {
+            app.ui.name_edit = None;
+            name_targets(app, ctx, list, &targets, touched.then_some(name.as_str()));
+            None
+        }
+        Outcome::Move { step, save } => {
+            app.ui.name_edit = None;
+            if let Some(name) = save.as_deref() {
+                name_targets(app, ctx, list, &targets, Some(name));
+            }
+            let skip: &[(u64, usize)] = if save.is_some() { &targets } else { &[] };
+            let next = list.faces.get(neighbour(list, at, step, skip)?)?;
+            open(app, ctx, next);
+            Some((next.photo, next.index))
+        }
+    }
 }
 
 /// Name `faces` (photo, region) `name`, as one undo step.
@@ -241,10 +332,13 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     }
 }
 
-/// One face tile, number `i` of `list`.
-pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize, r: Rect, f: &UnnamedFace, ppp: f32) {
+/// One face tile, number `i` of `list`, in `r`: the picture, and under it the name strip. Returns the face a Tab in the
+/// name box moved to, so the caller can scroll to it.
+pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize, r: Rect, f: &UnnamedFace, ppp: f32) -> Option<(u64, usize)> {
     let t = Tokens::get(ui.ctx());
     let key = (f.photo, f.index);
+    let strip = Rect::from_min_max(pos2(r.left(), r.bottom() - STRIP_H), r.max);
+    let r = Rect::from_min_max(r.min, strip.right_top());
     let selected = app.ui.unnamed_selected.contains(&key);
     let host = super::detail::host::target(
         ui,
@@ -256,20 +350,30 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     if real {
         crate::widgets::register_response(format!("unnamed-face:{}:{}", f.photo, f.index), r, &host);
     }
-    // a suggested name along the bottom: a click accepts it for this face (added after the tile, so it wins there)
-    let strip = Rect::from_min_max(pos2(r.left(), r.bottom() - 20.0), r.right_bottom());
+    // the strip under the picture: the suggested name or a question mark (a click opens the name box here), and next to
+    // a suggested name a tick that accepts it for this face
+    let tick = Rect::from_min_max(pos2(strip.right() - STRIP_H, strip.top()), strip.max);
+    let name_rect = if f.suggestion.is_some() { Rect::from_min_max(strip.min, tick.left_bottom()) } else { strip };
+    let label = strip_label(f.suggestion.as_deref());
+    let does = crate::i18n::tr("Name this face");
+    // (a lone question mark says nothing when read aloud: that strip is named by what it does)
+    let said = if f.suggestion.is_some() { format!("{label}, {does}") } else { does.to_string() };
+    let naming = super::detail::host::target(ui, ("unnamed-name", f.photo, f.index), name_rect, super::detail::host::Target::new(said).tooltip(does));
     let accept = f.suggestion.as_ref().map(|who| {
         super::detail::host::target(
             ui,
             ("unnamed-accept", f.photo, f.index),
-            strip,
+            tick,
             super::detail::host::Target::new(format!("Name this face {who}")).tooltip(format!("Name this face {who}")),
         )
     });
-    if real && let Some(a) = &accept {
-        crate::widgets::register_response(format!("unnamed-accept:{}:{}", f.photo, f.index), strip, a);
+    if real {
+        crate::widgets::register_response(format!("unnamed-name:{}:{}", f.photo, f.index), name_rect, &naming);
     }
-    let hovered = host.hovered() || accept.as_ref().is_some_and(|a| a.hovered());
+    if real && let Some(a) = &accept {
+        crate::widgets::register_response(format!("unnamed-accept:{}:{}", f.photo, f.index), tick, a);
+    }
+    let hovered = host.hovered();
     let p = ui.painter();
     p.rect_filled(r, 3.0, t.canvas);
     if let Some(job) = app.session.face_job(lightcraft_catalog::PhotoId(f.photo), f.view, (r.width() * ppp).ceil() as usize)
@@ -288,16 +392,23 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     } else if hovered {
         p.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
     }
-    if let Some(name) = &f.suggestion {
-        p.rect_filled(strip, 0.0, Color32::from_black_alpha(165));
-        let label = super::people::fit(p, name, t.font(11.5), r.width() - 18.0);
-        p.text(pos2(r.left() + 5.0, strip.center().y), Align2::LEFT_CENTER, format!("{label}?"), t.font(11.5), Color32::from_gray(225));
+    let lit = |on: bool| if on { t.text } else { t.text_dim };
+    let shown = super::people::fit(p, &label, t.font(12.0), name_rect.width() - 6.0);
+    p.text(pos2(name_rect.left() + 3.0, strip.center().y), Align2::LEFT_CENTER, shown, t.font(12.0), lit(naming.hovered() || naming.has_focus()));
+    if let Some(a) = &accept {
+        let (c, pen) = (tick.center(), Stroke::new(1.6, lit(a.hovered() || a.has_focus())));
+        p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.5, c.y + 3.5)], pen);
+        p.line_segment([pos2(c.x - 1.5, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], pen);
     }
     if let (Some(a), Some(who)) = (&accept, &f.suggestion)
         && a.clicked()
     {
         name(app, &[key], who);
-        return;
+        return None;
+    }
+    let editing = |app: &LightcraftApp| app.ui.name_edit.as_ref().is_some_and(|e| (e.photo, e.index) == key);
+    if real && naming.clicked() && !editing(app) {
+        open(app, ui.ctx(), f);
     }
     // a double click opens the photo, as in the grid; its second click must not undo the first one's selection
     if host.double_clicked() {
@@ -309,6 +420,8 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         let shift = ui.input(|i| i.modifiers.shift);
         click(app, list, i, shift);
     }
+    // the box lies over the strip, so the name is typed where it will show
+    if editing(app) { name_box(app, ui.ctx(), list, i, strip.left_top()) } else { None }
 }
 
 #[cfg(test)]

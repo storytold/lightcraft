@@ -514,6 +514,9 @@ pub struct UiState {
     pub unnamed_anchor: Option<usize>,
     #[serde(skip)]
     pub unnamed_focus: bool,
+    /// The unnamed face the People view should scroll to (Tab moved the name box to its tile).
+    #[serde(skip)]
+    pub unnamed_scroll: Option<(u64, usize)>,
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
@@ -998,6 +1001,7 @@ impl Default for UiState {
             unnamed_name: String::new(),
             unnamed_anchor: None,
             unnamed_focus: false,
+            unnamed_scroll: None,
             hidden_locations: Vec::new(),
             dragging_control: None,
             dragging_interaction: None,
