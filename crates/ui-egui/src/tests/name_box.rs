@@ -126,7 +126,7 @@ fn the_box_opens_with_the_name_selected_and_typing_replaces_it() {
 fn typing_the_start_of_a_name_completes_it_and_backspace_removes_the_completed_part() {
     let (mut h, id) = loupe([None, None, None]);
     open(&mut h, 0);
-    type_text(&mut h, "bo");
+    type_text(&mut h, "Bo");
     assert_eq!(shown(&h), "Bob Ray", "completed in the box");
     key(&mut h, "backspace");
     assert_eq!(shown(&h), "Bo", "only the completed part went");
@@ -144,12 +144,12 @@ fn typing_over_a_selected_name_completes_too() {
     let (mut h, id) = loupe([Some("Zed"), None, None]);
     suggest(&mut h, id, &[(1, Some("Bob Ray"), &[])]);
     open(&mut h, 0);
-    type_text(&mut h, "an");
+    type_text(&mut h, "An");
     assert_eq!(shown(&h), "Ann Lee", "the typed letters replaced the selected name, and completed");
     key(&mut h, "escape");
     open(&mut h, 1);
-    type_text(&mut h, "j");
-    assert_eq!(shown(&h), "Joanna Ann", "a later word is not completed, a name that begins with j is");
+    type_text(&mut h, "J");
+    assert_eq!(shown(&h), "Joanna Ann", "a later word is not completed, a name that begins with J is");
 }
 
 #[test]
@@ -307,7 +307,7 @@ fn the_name_that_looks_most_like_the_face_is_completed_and_listed_first() {
     // Anna Fox, though two other people look more like the face and Anders comes first alphabetically
     suggest(&mut h, id, &[(0, None, &[("Bob Ray", 0.9), ("Anna Fox", 0.8), ("Joanna Ann", 0.7), ("Ann Lee", 0.5), ("Anders Bo", 0.31)])]);
     open(&mut h, 0);
-    type_text(&mut h, "an");
+    type_text(&mut h, "An");
     assert_eq!(shown(&h), "Anna Fox");
     assert_eq!(listed(&mut h), ["Anna Fox", "Ann Lee", "Anders Bo", "Joanna Ann"]);
     key(&mut h, "enter");
@@ -320,7 +320,7 @@ fn a_face_with_no_ranking_gets_matching_names_alphabetically() {
     more_people(&mut h, id);
     suggest(&mut h, id, &[]);
     open(&mut h, 0);
-    type_text(&mut h, "an");
+    type_text(&mut h, "An");
     assert_eq!(shown(&h), "Anders Bo");
     assert_eq!(listed(&mut h), ["Anders Bo", "Ann Lee", "Anna Fox", "Joanna Ann"]);
 }
@@ -335,4 +335,60 @@ fn opening_the_box_starts_no_embedding() {
     assert!(h.app.ui.name_edit.is_some());
     assert!(h.app.session.activity.list().is_empty(), "no task for the box: {:?}", h.app.session.activity.list());
     let _ = id;
+}
+
+#[test]
+fn typed_letters_keep_their_capitalization_and_saving_gives_the_persons_spelling() {
+    let (mut h, id) = loupe([None, Some("Ann Lee"), None]);
+    open(&mut h, 0);
+    type_text(&mut h, "bo");
+    assert_eq!(shown(&h), "bob Ray", "the typed part stays as typed, the rest of the name is added");
+    key(&mut h, "enter");
+    assert_eq!(names(&h, id)[0], n("Bob Ray"));
+    // a face that has the name already: its capitalization can be changed by typing it, letter by letter
+    open(&mut h, 1);
+    for letter in "ann lee".chars() {
+        type_text(&mut h, &letter.to_string());
+    }
+    key(&mut h, "enter");
+    assert_eq!(names(&h, id)[1], n("ann lee"));
+}
+
+#[test]
+fn a_name_chosen_with_the_arrows_stays_chosen_when_the_list_changes_order() {
+    let (mut h, id) = loupe([None, None, None]);
+    more_people(&mut h, id);
+    suggest(&mut h, id, &[(0, None, &[("Anna Fox", 0.8), ("Ann Lee", 0.5)])]);
+    open(&mut h, 0);
+    type_text(&mut h, "An");
+    key(&mut h, "down");
+    assert_eq!(listed(&mut h)[0], "Anna Fox");
+    // the scan learns more faces and ranks the two the other way round
+    suggest(&mut h, id, &[(0, None, &[("Ann Lee", 0.9), ("Anna Fox", 0.6)])]);
+    assert_eq!(listed(&mut h)[0], "Ann Lee");
+    key(&mut h, "enter");
+    assert_eq!(names(&h, id)[0], n("Anna Fox"), "the name the arrows were on, not the one now in its place");
+}
+
+#[test]
+fn tab_on_a_photos_only_face_saves_and_closes_the_box() {
+    let (mut h, id) = loupe([Some("Zed"), None, None]);
+    set_regions(&mut h, id, vec![region(0.1, Some("Zed"))]);
+    step(&mut h);
+    open(&mut h, 0);
+    type_text(&mut h, "Bea");
+    key(&mut h, "tab");
+    assert_eq!(names(&h, id), [n("Bea")]);
+    assert!(h.app.ui.name_edit.is_none(), "there is no other face to move to");
+}
+
+#[test]
+fn a_screenshot_drawn_off_screen_leaves_the_open_box_alone() {
+    let (mut h, _) = loupe([None, None, None]);
+    open(&mut h, 0);
+    type_text(&mut h, "Cy");
+    let r = h.request("ui.screenshot", json!({"headless": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    step(&mut h);
+    assert_eq!(shown(&h), "Cy", "the box is still open on what was typed");
 }

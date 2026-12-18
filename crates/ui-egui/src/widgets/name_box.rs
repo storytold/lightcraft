@@ -76,8 +76,9 @@ pub struct NameBoxState {
     typed: String,
     /// The text has been changed by the user.
     edited: bool,
-    /// The listed name chosen with the arrow keys.
-    picked: Option<usize>,
+    /// The listed name chosen with the arrow keys. Kept by name, not by its place: the list can change order under it
+    /// while the scan learns more faces.
+    picked: Option<String>,
     /// Frames drawn, to tell the opening one.
     age: u32,
     /// The egui pass the box was last drawn in: a box not drawn for a while has lost its face (see [`Self::is_stale`]).
@@ -175,11 +176,13 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
         i.consume_key(Modifiers::NONE, Key::ArrowUp);
     });
     let listed = rules::offered(state.query(), spec.candidates, spec.people);
+    let place = |picked: Option<&str>| picked.and_then(|name| listed.iter().position(|o| o.name == name));
     if down && !listed.is_empty() {
-        state.picked = Some(state.picked.map_or(0, |i| (i + 1).min(listed.len() - 1)));
+        let to = place(state.picked.as_deref()).map_or(0, |i| (i + 1).min(listed.len() - 1));
+        state.picked = listed.get(to).map(|o| o.name.clone());
     }
     if up {
-        state.picked = state.picked.and_then(|i| i.checked_sub(1));
+        state.picked = place(state.picked.as_deref()).and_then(|i| i.checked_sub(1)).and_then(|i| listed.get(i)).map(|o| o.name.clone());
     }
 
     let mut clicked: Option<Outcome> = None;
@@ -205,9 +208,9 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
                 let changed = state.text != was;
                 track(ui.ctx(), state, spec, &field, before, changed);
                 let listed = rules::offered(state.query(), spec.candidates, spec.people);
-                for (i, offer) in listed.iter().enumerate() {
+                for offer in &listed {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 24.0), egui::Sense::hover());
-                    let chosen = state.picked == Some(i);
+                    let chosen = state.picked.as_deref() == Some(offer.name.as_str());
                     if chosen {
                         // the name the arrows are on (the button's own selected look is too faint to find it by)
                         ui.painter().rect_filled(rect, 4.0, t.hover);
@@ -223,7 +226,7 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
                     }
                     if real && b.clicked() {
                         // a click chooses the name as the arrow keys do, so the box is touched
-                        state.picked = Some(i);
+                        state.picked = Some(offer.name.clone());
                         clicked = Some(Outcome::Save(rules::stored_spelling(&offer.name, spec.people, spec.current)));
                     }
                 }
@@ -276,8 +279,7 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
 
 /// What saving the box now stores: the listed name chosen with the arrow keys, else the text, in the stored spelling.
 fn chosen(state: &NameBoxState, spec: &NameBox) -> String {
-    let picked = state.picked.and_then(|i| rules::offered(state.query(), spec.candidates, spec.people).into_iter().nth(i));
-    rules::stored_spelling(picked.as_ref().map_or(state.text.as_str(), |o| o.name.as_str()), spec.people, spec.current)
+    rules::stored_spelling(state.picked.as_deref().unwrap_or(state.text.as_str()), spec.people, spec.current)
 }
 
 /// After the field was drawn: follow the typed part, and complete it when the text grew with the caret at its end.
@@ -295,9 +297,11 @@ fn track(ctx: &egui::Context, state: &mut NameBoxState, spec: &NameBox, field: &
         if grew && at_end {
             let offers = rules::offered(&state.typed, spec.candidates, spec.people);
             if let Some(full) = rules::completion(&state.typed, &offers) {
-                let (from, full) = (len, full.to_string());
-                let to = full.chars().count();
-                state.text = full;
+                // what was typed stays as typed, and only the rest of the name is added: saving gives the person's
+                // spelling, and a face that has the name already can have its capitalization changed by typing
+                let rest: String = full.chars().skip(len).collect();
+                let (from, to) = (len, len + rest.chars().count());
+                state.text.push_str(&rest);
                 let mut s = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
                 let at = egui::text::CCursor::new;
                 s.cursor.set_char_range(Some(egui::text::CCursorRange::two(at(from), at(to))));

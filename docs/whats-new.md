@@ -4,9 +4,10 @@
 
 ### Naming faces in the loupe by keyboard
 - The name box completes what you type, in the box itself, with the completed part selected: Backspace removes it.
-- Matching names are listed below, the people the face looks most like first. Up and Down walk the list.
+- Matching names are listed below, the people the face looks most like first. Up and Down walk the list; Enter, Tab or
+  a click outside then saves the name they are on, not the text in the box.
 - Tab and Shift-Tab save what you typed and move to the next or previous face of the photo.
-- Esc is the only cancel. A click outside saves a name you changed.
+- Esc cancels. A click outside saves a name you changed. Going to another photo or view closes the box without saving.
 - A name that differs from an existing person only in capitalization gets that person's spelling.
 
 ### Library files are never read or locked through a link
