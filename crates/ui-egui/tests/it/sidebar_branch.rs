@@ -730,10 +730,12 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
         for stop in stops {
             // Section headers and lists each own one focusable collection. Match its actual
             // rectangle to the registered header or a row inside that collection.
-            if !h.app.widgets.iter().any(|(id, rect)| {
-                id == stop && focus.rect.contains(egui::pos2(focus.rect.center().x, rect.center().y)) && focus.rect.intersects(*rect)
-            }) || !checked.insert(stop)
-            {
+            let owns_stop = h.app.widgets.iter().any(|(id, rect)| {
+                // Sample the label side: the Keywords header also has a separate add button.
+                let label_side = egui::pos2(rect.left() + rect.width() * 0.25, rect.center().y);
+                id == stop && focus.rect.contains(label_side)
+            });
+            if !owns_stop || !checked.insert(stop) {
                 continue;
             }
             let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
