@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::{ExportFormat, ExportOptions, PreparedExport, prepare_batch};
 use crate::Session;
 
+mod folder;
 mod pages;
 
 pub const DEFAULT_PRESET: &str = "Web / Portfolio";
@@ -193,14 +194,6 @@ pub fn prepare(s: &mut Session, params: &Value) -> Result<Prepared, String> {
     Ok(Prepared { folder, labels: request.labels, title, description, download: request.download, extension: opts.format.extension(), items })
 }
 
-fn write(folder: &Path, name: &str, data: &[u8]) -> Result<(), String> {
-    if fs::canonicalize(folder).as_deref().ok() != Some(folder) {
-        return Err("the destination folder changed during gallery export".into());
-    }
-    let path = folder.join(name);
-    lightcraft_catalog::safe_file::write_new(&path, data).map_err(|e| format!("{}: {e}", path.display()))
-}
-
 impl Prepared {
     pub fn count(&self) -> usize {
         self.items.len()
@@ -208,52 +201,45 @@ impl Prepared {
 
     /// Reserve a fresh directory, then write the entry page last. Never replace an existing
     /// gallery or remove a folder someone else could have put files in.
-    pub fn run(self, mut progress: impl FnMut(usize, &str) -> bool) -> Result<Value, String> {
+    pub fn run(mut self, mut progress: impl FnMut(usize, &str) -> bool) -> Result<Value, String> {
         if !progress(0, "") {
             return Err("Gallery export cancelled".into());
         }
-        // All photos share the preset. Fail before reserving a destination
-        // if its graphic is already missing, and check later pages again.
-        if let Some((job, _)) = self.items.first() {
-            job.check_gallery_watermark()?;
+        let mut logo = None;
+        for (job, _) in &mut self.items {
+            job.pin_gallery_watermark(&mut logo)?;
         }
-        let folder = self.folder.clone();
-        fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        self.write_pages(&mut progress).map_err(|e| format!("{e}. Incomplete gallery in {}", folder.display()))
+        let folder = folder::Folder::create(&self.folder).map_err(|e| format!("{}: {e}", self.folder.display()))?;
+        self.write_pages(&folder, &mut progress).map_err(|e| format!("{e}. Incomplete gallery in {}", folder.path.display()))
     }
 
-    fn write_pages(self, progress: &mut impl FnMut(usize, &str) -> bool) -> Result<Value, String> {
+    fn write_pages(self, folder: &folder::Folder, progress: &mut impl FnMut(usize, &str) -> bool) -> Result<Value, String> {
         let total = self.count();
         let mut index = pages::index(&self.labels, &self.title, &self.description);
         let mut warnings = BTreeSet::new();
-        write(&self.folder, "gallery.css", pages::STYLE.as_bytes())?;
+        folder.write("gallery.css", pages::STYLE.as_bytes())?;
         for (i, (job, text)) in self.items.into_iter().enumerate() {
             let n = i + 1;
             let name = format!("photo-{n}.{}", self.extension);
             if !progress(i, &name) {
                 return Err("Gallery export cancelled".into());
             }
-            let picture = crate::guard::catch("exporting a gallery photo", || {
-                if i > 0 {
-                    job.check_gallery_watermark()?;
-                }
-                job.gallery_picture()
-            })??;
+            let picture = crate::guard::catch("exporting a gallery photo", || job.gallery_picture())??;
             if !progress(i, &name) {
                 return Err("Gallery export cancelled".into());
             }
             warnings.extend(picture.warnings);
-            write(&self.folder, &name, &picture.image)?;
-            write(&self.folder, &format!("thumb-{n}.jpg"), &picture.thumb)?;
+            folder.write(&name, &picture.image)?;
+            folder.write(&format!("thumb-{n}.jpg"), &picture.thumb)?;
             let page = pages::photo(&self.labels, &self.title, &text, &name, n, total, self.download);
-            write(&self.folder, &format!("photo-{n}.html"), page.as_bytes())?;
+            folder.write(&format!("photo-{n}.html"), page.as_bytes())?;
             index.push_str(&pages::tile(n, &text.title));
         }
         if !progress(total, "index.html") {
             return Err("Gallery export cancelled".into());
         }
         index.push_str("</ol></main></body></html>\n");
-        write(&self.folder, "index.html", index.as_bytes())?;
+        folder.write("index.html", index.as_bytes())?;
         Ok(json!({"path": self.folder, "index": self.folder.join("index.html"), "photos": total, "warnings": warnings}))
     }
 }

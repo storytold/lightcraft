@@ -379,14 +379,17 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
-    /// A client gallery must not silently omit a requested watermark. Check
-    /// on the export worker, where reading a large logo won't stall the UI.
-    pub(super) fn check_gallery_watermark(&self) -> Result<(), String> {
-        let Work::Render(work) = &self.work else { return Err("a gallery needs rendered photos".into()) };
-        if let Some(mark) = &work.opts.watermark {
+    /// All the photos in a gallery use the same preset. Resolve the graphic once on
+    /// the worker so the encoder never needs to reopen it between photos or sizes.
+    pub(super) fn pin_gallery_watermark(&mut self, logo: &mut Option<std::sync::Arc<super::Rgba8>>) -> Result<(), String> {
+        let Work::Render(work) = &mut self.work else { return Err("a gallery needs rendered photos".into()) };
+        if let Some(mark) = &mut work.opts.watermark {
             let path = mark.image.trim();
-            if !path.is_empty() && super::watermark_logo(path).is_none() {
-                return Err(format!("cannot load the gallery watermark image: {path}"));
+            if !path.is_empty() {
+                if logo.is_none() {
+                    *logo = Some(super::watermark_logo(path).ok_or_else(|| format!("cannot load the gallery watermark image: {path}"))?);
+                }
+                mark.resolved_image = logo.clone();
             }
         }
         Ok(())

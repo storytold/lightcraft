@@ -61,6 +61,76 @@ fn gallery_escapes_supplied_labels_and_refuses_an_invalid_language_before_writin
 }
 
 #[test]
+fn gallery_keeps_the_same_watermark_when_the_graphic_goes_away() {
+    let dir = temp_dir("gallery-graphic");
+    let logo = dir.join("logo.jpg");
+    std::fs::write(&logo, jpeg_with_xmp(&Default::default())).unwrap();
+    let mut s = Session::with_demo();
+    s.execute("export.savePreset", &json!({"name":"Proof", "params":{"format":"png","longEdge":160,"metadata":"none"}})).unwrap();
+    let ids = s.visible_cloned();
+    let request = |name| json!({"path":dir.join(name),"ids":&ids[..2],"preset":"Proof","watermark":{"image":logo,"opacity":1.0}});
+    s.execute("gallery.export", &request("Before")).unwrap();
+    let job = crate::export::gallery::prepare(&mut s, &request("After")).unwrap();
+    let mut removed = false;
+    job.run(|_, name| {
+        if !name.is_empty() && !removed {
+            std::fs::remove_file(&logo).unwrap();
+            removed = true;
+        }
+        true
+    })
+    .unwrap();
+    assert!(removed);
+    for file in ["photo-1.png", "thumb-1.jpg", "photo-2.png", "thumb-2.jpg"] {
+        let read = |folder: &str| std::fs::read(dir.join(folder).join(file)).unwrap();
+        assert!(read("Before") == read("After"), "{file} lost its watermark");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gallery_does_not_replace_an_index_added_during_export() {
+    let dir = temp_dir("gallery-competing-index");
+    let path = dir.join("Proofs");
+    let index = path.join("index.html");
+    let mut s = Session::with_demo();
+    s.execute("export.savePreset", &json!({"name":"Small", "params":{"longEdge":120}})).unwrap();
+    let task = crate::export::gallery::prepare(&mut s, &json!({"path":path,"preset":"Small"})).unwrap();
+    let result = task.run(|_, name| {
+        if name == "index.html" {
+            std::fs::write(&index, "Earlier page").unwrap();
+        }
+        true
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(index).unwrap(), "Earlier page");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn gallery_refuses_a_replacement_folder_before_publishing_the_index() {
+    let dir = temp_dir("gallery-moved");
+    let path = dir.join("Proofs");
+    let moved = dir.join("Earlier");
+    let mut s = Session::with_demo();
+    s.execute("export.savePreset", &json!({"name":"Small", "params":{"longEdge":120}})).unwrap();
+    let task = crate::export::gallery::prepare(&mut s, &json!({"path":path,"preset":"Small"})).unwrap();
+    let result = task.run(|_, name| {
+        if name == "index.html" {
+            std::fs::rename(&path, &moved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        true
+    });
+    assert!(moved.join("photo-1.html").is_file());
+    assert!(result.is_err(), "a detached index would link to missing photos");
+    assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+    assert!(!moved.join("index.html").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gallery_preflights_every_photo_and_only_links_completed_exports() {
     let dir = temp_dir("gallery-preflight");
     let path = dir.join("Small");
