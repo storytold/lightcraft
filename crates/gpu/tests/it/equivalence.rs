@@ -451,6 +451,34 @@ fn an_inverted_mask_with_no_components_applies_everywhere() {
     assert!(mean > 10.0, "the mask's +1 EV shows everywhere on the GPU: mean {mean:.2} LSB");
 }
 
+/// Review of #5582 (round 10): Clarity on an inverted mask with no components renders on the GPU as on a mask covering
+/// the whole photo, and as on the CPU. Before, the GPU evaluated the mask but sized its planes without it: the Clarity
+/// plane was never built and the slider changed nothing.
+#[test]
+fn clarity_on_an_inverted_empty_mask_matches_a_full_cover() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 160, 96);
+    let req = RenderRequest::fit(160, 96);
+    let mut adjust = lightcraft_develop::LocalAdjustments::default();
+    adjust.clarity = 100.0;
+    let everywhere = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 10.0, ry: 10.0, angle: 0.0, feather: 0.0, invert: false };
+    let settings = |m: Mask| DevelopSettings { masks: vec![Mask { id: 1, adjust, ..m }], ..Default::default() };
+    let inverted = settings(Mask { invert: true, ..Default::default() });
+    let full = settings(Mask {
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: everywhere }],
+        ..Default::default()
+    });
+    check("clarity, inverted empty mask", &src, &SourceInfo::default(), &inverted, &req);
+    let on_gpu = |s: &DevelopSettings| lightcraft_gpu::try_render(&src, &SourceInfo::default(), s, &req, None).expect("GPU render").image;
+    let (got, want, plain) = (on_gpu(&inverted), on_gpu(&full), on_gpu(&DevelopSettings::default()));
+    let (applied, _, _) = diff(&want, &plain);
+    assert!(applied > 1.0, "Clarity on a full cover shows: mean {applied:.2} LSB");
+    let (mean, max, _) = diff(&got, &want);
+    assert!(mean < MEAN_LSB && max <= MAX_LSB, "inverted empty vs full cover on the GPU: mean {mean:.4} LSB, max {max} (applied {applied:.2})");
+}
+
 /// Issue #960: a preview's noise reduction works in the original's pixels (a smaller radius, a
 /// smaller `eps`, faded below one pixel). The GPU takes the same parameters (`local::nr_params`).
 #[test]

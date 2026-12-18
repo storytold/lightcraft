@@ -1212,3 +1212,31 @@ fn with_the_inversion_off_again_a_stroke_follows_the_users_subtract_brush() {
         assert!(rendered(&s, k)[10 * 20 + 10] < 0.01, "duplicate {duplicate}: painting into the Subtract brush subtracts");
     }
 }
+
+/// Review of #5582 (round 10): Clarity on an inverted mask with no components renders the same, through the session's
+/// normal render, before and after a paint stroke on it (which adds a brush that selects nothing more), and it applies:
+/// the photo differs from the same render without the mask. Before, the render evaluated the mask but sized the planes
+/// without it, so Clarity changed nothing until the stroke's brush made the mask count, then applied everywhere at once.
+#[test]
+fn clarity_on_an_inverted_empty_mask_renders_the_same_before_and_after_paint() {
+    let mut s = Session::with_demo();
+    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"clarity": 100.0}})).unwrap();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.masks[0].components.clear();
+    s.set_develop(id, d.clone(), "Empty").unwrap();
+    s.execute("mask.invert", &json!({})).unwrap();
+    let before = s.render_now(id, 160, 160).unwrap().image;
+    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0})).unwrap();
+    assert!(!active_dev(&s).masks[0].components.is_empty(), "the stroke is stored");
+    let after = s.render_now(id, 160, 160).unwrap().image;
+    let mean = |a: &lightcraft_raster::Rgba8, b: &lightcraft_raster::Rgba8| {
+        a.data.iter().zip(&b.data).map(|(p, q)| (f32::from(p[1]) - f32::from(q[1])).abs()).sum::<f32>() / a.data.len() as f32
+    };
+    assert!(mean(&before, &after) < 0.05, "paint changed the render: mean {:.2} LSB", mean(&before, &after));
+    d.masks.clear();
+    s.set_develop(id, d, "No mask").unwrap();
+    let none = s.render_now(id, 160, 160).unwrap().image;
+    assert!(mean(&before, &none) > 0.5, "Clarity applies on the inverted empty mask: mean {:.2} LSB", mean(&before, &none));
+}
