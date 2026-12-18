@@ -232,6 +232,8 @@ stands still; fades (toasts, the slideshow) stay.
 file, on a background job (activity kind `focus`); `wait: true` returns the run's counts when done. The app calls
 `focus.pump {pace}` every frame to drive it.
 
+`view.tooltips {on?}` (no params toggles; replies `{on}`) is Settings ▸ Interface ▸ Show tooltips: off, hovering a control shows no tooltip anywhere in the app.
+
 With several photos selected, the Info panel's Show Metadata For is `view.infoSelectedPhotos {on?}` (no `on`, or
 `on: null`, toggles; any other value that is not true or false is refused; replies `{on}`;
 `settings.infoSelectedPhotos`): off (Target Photo) shows the active photo's values and saves edits to it alone, on (Selected Photos, the default)
