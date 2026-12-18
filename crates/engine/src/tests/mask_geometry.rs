@@ -1185,3 +1185,30 @@ fn an_inverted_mask_with_no_shapes_renders_everything_before_and_after_paint() {
     let after = rendered(&s, 0);
     assert!(after[10 * 20 + 10] > 0.99 && after[18 * 20 + 18] > 0.99, "the erase takes only its spot");
 }
+
+/// Review of #5582 (round 9): with the whole-mask inversion turned off again (a second Invert, or Duplicate and Invert
+/// of an inverted mask), nothing is pending: a paint stroke goes into the Subtract brush the user made and subtracts.
+#[test]
+fn with_the_inversion_off_again_a_stroke_follows_the_users_subtract_brush() {
+    for duplicate in [false, true] {
+        let mut s = big_radial(duplicate);
+        let id = s.active().unwrap();
+        let mut d = active_dev(&s);
+        let brush = MaskShape::Brush { strokes: Vec::new() };
+        d.masks[0].components.push(MaskComponent { from_stroke: false, name: None, op: MaskOp::Subtract, invert: false, shape: brush });
+        s.set_develop(id, d, "Subtract brush").unwrap();
+        let k = if duplicate {
+            s.execute("mask.duplicate", &json!({"invert": true})).unwrap();
+            1
+        } else {
+            s.execute("mask.invert", &json!({})).unwrap();
+            s.execute("mask.invert", &json!({})).unwrap();
+            0
+        };
+        assert!(rendered(&s, k)[10 * 20 + 10] > 0.99, "duplicate {duplicate}: the centre is selected");
+        s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0})).unwrap();
+        let mask = active_dev(&s).masks.remove(k);
+        assert_eq!(mask.components.len(), 2, "duplicate {duplicate}: the stroke went into the user's brush: {mask:?}");
+        assert!(rendered(&s, k)[10 * 20 + 10] < 0.01, "duplicate {duplicate}: painting into the Subtract brush subtracts");
+    }
+}

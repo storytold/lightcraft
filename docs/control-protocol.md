@@ -258,9 +258,12 @@ After `mask.invert` or `mask.duplicate` with `{"invert": true}`, Add, Subtract a
 visible selection. The inversion stays with the components that existed at the time. For example, an Add brush
 on an inverted gradient selects the painted area together with the inverted gradient. Inverting again
 complements that combined selection. `mask.brushStroke` paints into the last brush after the latest such
-inversion, or adds a new brush past it when there is none. Right after `mask.invert` (or `mask.duplicate` with
-`{"invert": true}`, which leads to the same path on the copy) every existing brush is under the inversion, so the
-next stroke starts a new brush past it. A painting stroke starts an Add brush, which grows the visible selection. An
+inversion, or adds a new brush past it when there is none. While a whole-mask inversion is pending (right after
+`mask.invert` turns the Invert toggle on, or `mask.duplicate` with `{"invert": true}` of a mask that was not inverted,
+before any stroke) every existing brush is under the inversion, so the next stroke starts a new brush past it. When
+the toggle is off again (a second `mask.invert`, or `mask.duplicate` with `{"invert": true}` of a mask already
+inverted) nothing is pending: the stroke goes into the last brush after the latest boundary as before, so a Subtract
+brush you made there takes the stroke and it subtracts. A painting stroke starts an Add brush, which grows the visible selection. An
 erase stroke takes from the visible selection: it starts a Subtract brush painted with the stroke, so the erased
 area becomes unselected and nothing else changes. Either way the Invert toggle shows off once that stroke is
 painted: the inversion has become a boundary between the components. Such a brush, started by a stroke rather than
