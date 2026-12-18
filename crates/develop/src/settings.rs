@@ -1566,6 +1566,14 @@ impl Mask {
         self.inverted_prefixes.range(..=self.components.len()).next_back().copied().unwrap_or(0)
     }
 
+    /// Whether the mask selects anything the renderer must evaluate: it has components, or it is an
+    /// inverted mask with none, which selects everything (the complement of nothing). An uninverted
+    /// mask with no components selects nothing and is skipped. Rendering, the overlays and stroke
+    /// routing ([`Mask::new_stroke_brush`]) all read an inverted empty mask this way.
+    pub fn selects(&self) -> bool {
+        self.invert || !self.components.is_empty()
+    }
+
     /// The index of the last Brush component at or after [`Mask::visible_group_start`]: the brush a
     /// change to the visible selection may extend. `None` right after a whole-mask invert, whose
     /// brushes are all under it.

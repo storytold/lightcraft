@@ -236,10 +236,10 @@ impl Overlay {
         )
     }
 
-    /// The mask an [`Overlay::Mask`] shows (if it exists in `s` and has components).
+    /// The mask an [`Overlay::Mask`] shows (if it exists in `s` and selects something: [`lightcraft_develop::Mask::selects`]).
     pub fn mask(self, s: &DevelopSettings) -> Option<&lightcraft_develop::Mask> {
         match self {
-            Overlay::Mask { id, .. } => s.masks.iter().find(|m| m.id == id as u32 && !m.components.is_empty()),
+            Overlay::Mask { id, .. } => s.masks.iter().find(|m| m.id == id as u32 && m.selects()),
             _ => None,
         }
     }

@@ -854,13 +854,30 @@ fn inverted_then_erased(duplicate: bool) -> (Session, usize) {
     (s, k)
 }
 
-/// Mask `k` of the active photo rendered at 20 × 20 (pixel (x, y) at `y * 20 + x`).
+/// Mask `k` of the active photo as the normal render applies it, at 20 × 20 (pixel (x, y) at `y * 20 + x`): a flat
+/// grey rendered through the pipeline with only that mask, carrying +2 EV, read per pixel as the share of that
+/// adjustment it got (0: as without the mask, 1: all of it). A mask the renderer skips reads 0 everywhere (#5582).
 fn rendered(s: &Session, k: usize) -> Vec<f32> {
-    use lightcraft_pipeline::{geometry::Frame, masks::evaluate_one};
-    use lightcraft_raster::{Plane, Rgb32f};
-    let frame = Frame::new(20, 20, &Default::default(), true);
-    let mask = active_dev(s).masks.remove(k);
-    evaluate_one(&mask, &frame, 20, 20, &Rgb32f::new(20, 20), &Plane::new(20, 20), 0.0, None).data
+    use lightcraft_develop::LocalAdjustments;
+    use lightcraft_pipeline::{RenderRequest, SourceInfo, render};
+    use lightcraft_raster::Rgb32f;
+    let adjust = LocalAdjustments { exposure: 2.0, ..Default::default() };
+    let mask = Mask { adjust, ..active_dev(s).masks.remove(k) };
+    let everywhere = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 10.0, ry: 10.0, angle: 0.0, feather: 0.0, invert: false };
+    let all = Mask {
+        id: mask.id,
+        adjust,
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: everywhere }],
+        ..Default::default()
+    };
+    let src = Rgb32f::from_fn(20, 20, |_, _| [0.18; 3]);
+    let green = |masks: Vec<Mask>| -> Vec<f32> {
+        let d = DevelopSettings { masks, ..Default::default() };
+        render(&src, &SourceInfo::default(), &d, &RenderRequest::fit(20, 20)).image.data.iter().map(|p| f32::from(p[1])).collect()
+    };
+    let (none, full, got) = (green(Vec::new()), green(vec![all]), green(vec![mask]));
+    assert!(none.iter().zip(&full).all(|(n, f)| *f > *n + 50.0), "+2 EV shows");
+    got.iter().zip(none.iter().zip(&full)).map(|(g, (n, f))| (g - n) / (f - n)).collect()
 }
 
 /// Paint `points` (no erase) into the selected mask; assert no pixel of mask `k` loses selection.
@@ -1146,4 +1163,25 @@ fn painting_an_inverted_mask_with_no_shapes_unselects_nothing() {
     assert_eq!(mask.components.len(), 1, "one brush for the stroke: {mask:?}");
     assert!(mask.invert && mask.inverted_prefixes.is_empty(), "the inversion stays on the whole mask: {mask:?}");
     stroke_keeps_the_invariant(&mut s, json!([[0.5, 0.5]]), true, json!({}), "erase after it");
+}
+
+/// Review of #5582 (round 9): an inverted mask with no components selects everything as the normal render applies it,
+/// before and after a paint stroke, and an erase then unselects only its spot. Before, the render skipped the mask
+/// (its adjustment applied nowhere), and the paint stroke's brush, which covers nothing, made it count: the whole
+/// inverted mask then applied everywhere.
+#[test]
+fn an_inverted_mask_with_no_shapes_renders_everything_before_and_after_paint() {
+    let mut s = Session::with_demo();
+    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0})).unwrap();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.masks[0].components.clear();
+    s.set_develop(id, d, "Empty").unwrap();
+    s.execute("mask.invert", &json!({})).unwrap();
+    assert!(rendered(&s, 0).iter().all(|a| *a > 0.99), "an inverted mask with nothing in it applies everywhere");
+    stroke_keeps_the_invariant(&mut s, json!([[0.5, 0.5]]), false, json!({}), "paint on it");
+    assert!(rendered(&s, 0).iter().all(|a| *a > 0.99), "paint leaves everything selected");
+    stroke_keeps_the_invariant(&mut s, json!([[0.2, 0.2]]), true, json!({}), "erase after it");
+    let after = rendered(&s, 0);
+    assert!(after[10 * 20 + 10] > 0.99 && after[18 * 20 + 18] > 0.99, "the erase takes only its spot");
 }

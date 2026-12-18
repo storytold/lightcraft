@@ -1097,7 +1097,7 @@ fn brush_tool(
     // selected mask's when none has anything in it (a stroke goes into the selected mask, or a new one)
     let mask = active.and_then(|id| d.masks.iter().find(|m| m.id == id));
     let visible = mask.is_none_or(|m| m.visible);
-    let all = app.ui.mask_overlay_all && (visible || d.masks.iter().any(|m| m.visible && !m.components.is_empty()));
+    let all = app.ui.mask_overlay_all && (visible || d.masks.iter().any(|m| m.visible && m.selects()));
     let red = if all { visible } else { mask.is_none_or(|m| overlay_shown(app, m)) } && !(colored && app.ui.mask_overlay_opacity <= 0.0);
     if !red {
         live_stroke(app, ui);

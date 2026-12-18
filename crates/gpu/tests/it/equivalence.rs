@@ -431,6 +431,26 @@ fn inverted_prefixes_match_cpu_with_brush_and_ranges() {
     }
 }
 
+/// Review of #5582 (round 9): an inverted mask with no components selects everything on the GPU as on the CPU: its
+/// adjustment applies to the whole photo, the same as the global slider. Before, both renderers skipped it.
+#[test]
+fn an_inverted_mask_with_no_components_applies_everywhere() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 160, 96);
+    let req = RenderRequest::fit(160, 96);
+    let mut s = DevelopSettings::default();
+    let mut m = Mask { id: 1, invert: true, ..Default::default() };
+    m.adjust.exposure = 1.0;
+    s.masks.push(m);
+    check("inverted empty mask", &src, &SourceInfo::default(), &s, &req);
+    let gpu = lightcraft_gpu::render(&src, &SourceInfo::default(), &s, &req, None).expect("gpu render").image;
+    let plain = render(&src, &SourceInfo::default(), &DevelopSettings::default(), &req).image;
+    let (mean, _, _) = diff(&gpu, &plain);
+    assert!(mean > 10.0, "the mask's +1 EV shows everywhere on the GPU: mean {mean:.2} LSB");
+}
+
 /// Issue #960: a preview's noise reduction works in the original's pixels (a smaller radius, a
 /// smaller `eps`, faded below one pixel). The GPU takes the same parameters (`local::nr_params`).
 #[test]

@@ -270,8 +270,11 @@ other stroke starts another brush, so painting after an erase never takes from t
 after painting never adds to it: painting over an erased spot selects it again. The same holds for every brush a
 stroke starts on a mask that already has components, inverted or not: on a radial, an erase starts a Subtract
 brush, a paint stroke after it an Add brush, and an erase after that another Subtract brush, so each stroke takes
-effect where it lands. On an inverted mask with no components (everything selected) the inversion stays on the
-whole mask over the stroke's brush: an erase unselects its spot and a paint stroke changes nothing. Picking
+effect where it lands. An inverted mask with no components selects everything, and renders that way: its
+adjustment applies to the whole photo. A stroke on it keeps the inversion on the whole mask over the stroke's brush:
+an erase unselects its spot, and a paint stroke (stored as an erase stroke in that brush, so it can be undone and
+continued) leaves the whole photo selected, so the rendered result does not change. An uninverted mask with no
+components selects nothing. Picking
 such a brush's operation (even the one it has) or inverting it (`mask.component`) makes it yours. A brush you made (a brush mask, or Add, Subtract or Intersect →
 Brush with `mask.addComponent`) is painted as it always was: a stroke takes that brush's operation and inversion. A
 painting stroke into an uninverted Add brush grows the visible selection, and into an uninverted Subtract brush

@@ -133,3 +133,20 @@ fn local_defringe_desaturates_purple_edges_only() {
     let flat = |img: &Rgba8| sat(at(img, 70));
     assert!((flat(&on) - flat(&plain)).abs() <= 2.0, "flat purple kept: {} vs {}", flat(&on), flat(&plain));
 }
+
+/// Review of #5582 (round 9): an inverted mask with no components selects everything, so the render applies its
+/// adjustment to every pixel (as a brush stroke on it assumes); an uninverted one selects nothing. Before, the render
+/// skipped both.
+#[test]
+fn an_inverted_mask_with_no_components_applies_everywhere() {
+    let src = Rgb32f::from_fn(W, H, |x, y| [0.05 + 0.3 * (x + y) as f32 / (W + H) as f32; 3]);
+    let plain = shot(&src, &DevelopSettings::default());
+    for invert in [false, true] {
+        let mut s = DevelopSettings::default();
+        s.masks.push(Mask { id: 1, invert, adjust: LocalAdjustments { exposure: 1.0, ..Default::default() }, ..Default::default() });
+        let img = shot(&src, &s);
+        let brighter = img.data.iter().zip(&plain.data).filter(|(a, b)| a[1] > b[1] + 10).count();
+        let want = if invert { img.data.len() } else { 0 };
+        assert_eq!(brighter, want, "invert {invert}: {brighter} of {} pixels brighter", img.data.len());
+    }
+}
