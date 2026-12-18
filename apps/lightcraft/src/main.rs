@@ -745,9 +745,7 @@ fn main() -> eframe::Result {
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 #[cfg(target_os = "macos")]
-                app.notices.extend(
-                    appkit_defaults::still_on_notice(&appkit_rows_on).map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)),
-                );
+                app.notices.extend(appkit_defaults::still_on_notice(&appkit_rows_on).map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)));
                 app.gpu_notice = true;
                 app.disk_space_notice = true;
                 if session_broken {
