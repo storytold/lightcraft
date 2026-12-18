@@ -1,6 +1,6 @@
-//! Issue #3689: the update prompt's What's New link (and its Download button) open through
-//! `egui::Context::open_url`, which the desktop build's eframe can't act on (no egui link opener
-//! compiled in). The app hands those links to the host's `open_url`, as it does its own.
+//! Issue #3689: the update prompt's What's New link opens through the framework's request queue, and
+//! its Download button through `egui::Context::open_url`, which the desktop build's eframe can't act
+//! on (no egui link opener compiled in). The app hands both to the host's `open_url`, as it does its own.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
