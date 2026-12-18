@@ -18,9 +18,11 @@ type Row = BTreeMap<String, Value>;
 const COMMAND: &str = "library.importLightroom";
 /// Largest catalog database or WAL read into memory (4 GiB). The whole file is held in RAM, so the cap stays finite.
 const MAX_FILE: u64 = 1 << 32;
-/// The longest XMP packet kept for one image (what a compressed one may expand to). The bound is per
-/// image, never a running total, so the size of a catalog alone cannot drop a packet.
+/// The longest XMP packet kept for one image (what a compressed one may expand to).
 const MAX_XMP_PACKET: usize = 16 << 20;
+/// Most decoded XMP bytes kept across all rows of `Adobe_AdditionalMetadata` (2 GiB). Real catalogs fit
+/// comfortably; past this total, remaining packets are left out without being inflated and reported once.
+const MAX_XMP_TOTAL: usize = 2 << 30;
 /// What the row maps of one table may hold, all together: each entry counts its column name (every row owns a copy)
 /// and [`ROW_ENTRY_OVERHEAD`]. Without it a table with a huge column name, or thousands of columns, would turn
 /// compact records into gigabytes of maps.
@@ -177,14 +179,15 @@ impl Reader {
         }
     }
 
-    fn xmp_table(&self) -> Result<(Vec<Row>, Vec<String>), String> {
-        self.xmp_table_within(MAX_XMP_PACKET)
+    fn xmp_table(&self, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), String> {
+        self.xmp_table_within(MAX_XMP_PACKET, MAX_XMP_TOTAL, cancel)
     }
 
     /// The `Adobe_AdditionalMetadata` rows. A packet past `max_packet` decoded bytes is left off
-    /// its row and named in the warnings; the bound is per image, so the size of the catalog alone
-    /// never drops a packet.
-    fn xmp_table_within(&self, max_packet: usize) -> Result<(Vec<Row>, Vec<String>), String> {
+    /// its row and named in the warnings. Decoded XMP across the whole table is bounded by
+    /// `max_total` bytes: each packet is charged before it is inflated, and packets past the
+    /// budget are left out without being inflated and reported in one summary warning.
+    fn xmp_table_within(&self, max_packet: usize, max_total: usize, cancel: &AtomicBool) -> Result<(Vec<Row>, Vec<String>), String> {
         let Some(t) = self.tables.iter().find(|t| t.name == "Adobe_AdditionalMetadata") else { return Ok((Vec::new(), Vec::new())) };
         let columns = t.column_names.as_ref().ok_or_else(|| "cannot read Adobe_AdditionalMetadata columns".to_string())?;
         let rows = self.db.read_table(t.rootpage, columns.len()).map_err(|e| format!("Adobe_AdditionalMetadata: {e:?}"))?;
@@ -192,9 +195,12 @@ impl Reader {
             return Err("Adobe_AdditionalMetadata: more than one million records".into());
         }
         let mut warnings = Vec::new();
+        let mut left = max_total;
+        let mut over_budget = 0usize;
         let mut row_bytes = 0usize;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            ensure_read_active(cancel)?;
             let image = row
                 .values
                 .iter()
@@ -213,25 +219,40 @@ impl Reader {
                     SqlValue::Null => None,
                     SqlValue::Integer(n) => Some(json!(n)),
                     SqlValue::Real(n) => Some(json!(n)),
-                    SqlValue::Text(s) if column == "xmp" && s.len() > max_packet => {
-                        warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
-                        None
+                    SqlValue::Text(s) if column == "xmp" => {
+                        if s.len() > max_packet {
+                            warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
+                            None
+                        } else if s.len() > left {
+                            over_budget += 1;
+                            None
+                        } else {
+                            left -= s.len();
+                            Some(json!(s))
+                        }
                     }
                     SqlValue::Text(s) => Some(json!(s)),
                     SqlValue::Blob(bytes) if column == "xmp" => {
-                        // the declared size (the decode checks it) against what is left, before inflating
+                        // check the declared size against both per-packet and catalog-wide budgets before inflating
                         let declared = bytes.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, |s| u32::from_be_bytes(s) as usize);
-                        let over = |n: usize| n > max_packet;
-                        let decoded = if over(declared) { Ok(None) } else { decode_compressed(&bytes, "XMP").map(Some) };
-                        match decoded {
-                            Ok(Some(packet)) if !over(packet.len()) => Some(Value::String(packet)),
-                            Ok(_) => {
-                                warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
-                                None
-                            }
-                            Err(error) => {
-                                warnings.push(format!("image {image}: {error}"));
-                                None
+                        if declared > max_packet {
+                            warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
+                            None
+                        } else if declared > left {
+                            over_budget += 1;
+                            None
+                        } else {
+                            left -= declared;
+                            match decode_compressed(&bytes, "XMP") {
+                                Ok(packet) if packet.len() <= max_packet => Some(Value::String(packet)),
+                                Ok(_) => {
+                                    warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
+                                    None
+                                }
+                                Err(error) => {
+                                    warnings.push(format!("image {image}: {error}"));
+                                    None
+                                }
                             }
                         }
                     }
@@ -243,6 +264,10 @@ impl Reader {
                 }
             }
             out.push(mapped);
+        }
+        if over_budget > 0 {
+            let what = if over_budget == 1 { "XMP packet" } else { "XMP packets" };
+            warnings.push(format!("{over_budget} {what} left out: more than {} MiB of XMP metadata in Adobe_AdditionalMetadata", max_total >> 20));
         }
         Ok((out, warnings))
     }
@@ -635,8 +660,9 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         .map(|r| (number(&r, "image"), (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
         .collect();
     ensure_read_active(cancel)?;
-    let (metadata_rows, metadata_warnings) = match reader.xmp_table() {
+    let (metadata_rows, metadata_warnings) = match reader.xmp_table(cancel) {
         Ok(result) => result,
+        Err(error) if cancel.load(Ordering::Relaxed) => return Err(error),
         Err(error) => {
             warnings.push(format!("skipping optional Lightroom table Adobe_AdditionalMetadata: {error}"));
             (Vec::new(), Vec::new())
