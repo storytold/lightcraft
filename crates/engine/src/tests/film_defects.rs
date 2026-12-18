@@ -395,3 +395,23 @@ fn the_crop_area_follows_the_straighten_angle() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+/// A run is refused while an interaction is open on the photo: its spots would be a preview that
+/// Cancel drops and End commits under the interaction's label.
+#[test]
+fn find_film_defects_is_refused_during_an_interaction() {
+    let (mut s, id, dir) = session("interaction");
+    s.begin_interaction("Exposure").unwrap();
+    let (serial, before, steps) = (s.interaction_serial(), s.develop_of(id).unwrap(), s.undo.len());
+    let e = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).expect_err("refused");
+    assert!(e.to_string().contains("being adjusted"), "{e}");
+    assert!(s.interaction_serial() == serial && serial.is_some(), "the interaction is still open");
+    assert_eq!((*s.develop_of(id).unwrap()).clone(), (*before).clone());
+    assert!(s.develop_of(id).unwrap().spots.is_empty());
+    assert_eq!(s.undo.len(), steps);
+    // a report that adds nothing is not refused, and the run goes through once the interaction ends
+    assert!(s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false})).is_ok());
+    s.end_interaction().unwrap();
+    assert!(s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap()["added"].as_u64().unwrap() >= 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

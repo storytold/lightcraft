@@ -56,7 +56,9 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
   whole scan.
 - A stroke that crosses the edge of the area is cut there: only its points inside the area become
   spots (a run of one point is a dot), so nothing is healed outside the area.
-- `add: false` only reports.
+- `add: false` only reports. A run that adds spots is refused with an error while a develop interaction
+  (a slider drag) is open on the photo, because its spots would be a preview with no undo step of their
+  own; run it again after the interaction.
 - At most 400 spots per run. Findings outside the area or inside an existing spot are refused before
   the detector caps its findings, so they do not use up the cap, and a second run adds only what the
   cap left out of the first. A stroke longer than 16 radii is cut into several spots.
