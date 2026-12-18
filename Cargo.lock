@@ -6212,6 +6212,7 @@ name = "lightcraft-sysmem"
 version = "0.23.0"
 dependencies = [
  "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

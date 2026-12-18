@@ -6,14 +6,18 @@
 //! everything ever decoded. `malloc_zone_pressure_relief` (libSystem) returns those pages now.
 //! Elsewhere (glibc, Windows) blocks this large are unmapped when freed: nothing to do.
 //!
-//! This is LightCraft's only crate allowed `unsafe` (one FFI call, in `macos`). Its API is safe,
-//! and on failure or on other platforms it simply releases nothing.
+//! The platform modules isolate the unsafe calls behind safe APIs. These include the
+//! directory operations needed to reserve an export without replacing an existing folder.
 //!
 //! It also says how much memory the process may use ([`limits`], safe std-only code): physical RAM
 //! held to the process's cgroup limit on Linux, for the engine's memory budget and `cargo xtask ci`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod limits;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod windows;
 
 pub use limits::{available, effective_total};
 
@@ -23,18 +27,17 @@ pub use limits::{available, effective_total};
 #[allow(unsafe_code)]
 pub mod freebsd {
     use std::ffi::CString;
-    use std::fs::File;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, BorrowedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    /// Move a child of an open directory only if its destination is still free.
-    pub fn rename_noreplace(parent: &File, from: &Path, to: &Path) -> std::io::Result<()> {
+    /// Move an entry between directories only if its destination is still free.
+    pub fn rename_noreplace(src: BorrowedFd<'_>, from: &Path, dst: BorrowedFd<'_>, to: &Path) -> std::io::Result<()> {
         let from = CString::new(from.as_os_str().as_bytes())?;
         let to = CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: The borrowed directory and both NUL-terminated paths stay alive
-        // through the call. AT_FDCWD is valid for the destination. No pointers escape.
-        let result = unsafe { libc::renameat2(parent.as_raw_fd(), from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+        // SAFETY: Both borrowed descriptors and NUL-terminated paths stay alive
+        // through the call. No pointers escape.
+        let result = unsafe { libc::renameat2(src.as_raw_fd(), from.as_ptr(), dst.as_raw_fd(), to.as_ptr(), libc::RENAME_NOREPLACE) };
         if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
 }

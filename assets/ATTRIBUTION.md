@@ -8,6 +8,8 @@ covers a whole directory), or if a licence file referenced in the Licence column
 
 The native gallery exporter uses [tempfile](https://crates.io/crates/tempfile) unmodified,
 Copyright (c) 2015 Steven Allen, under [Apache-2.0](../LICENSE-APACHE). See `NOTICE`.
+On Windows it also uses [windows-sys](https://crates.io/crates/windows-sys) unmodified,
+Copyright (c) Microsoft Corporation, under [Apache-2.0](../LICENSE-APACHE). See `NOTICE`.
 
 | Path | Asset | Creator | Source | Licence | Added | Modifications |
 |---|---|---|---|---|---|---|

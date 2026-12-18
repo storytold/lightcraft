@@ -16,6 +16,10 @@ The native gallery exporter uses tempfile, Copyright (c) 2015 Steven Allen,
 under the Apache License, Version 2.0 (LICENSE-APACHE).
 https://crates.io/crates/tempfile
 
+The Windows directory reservation uses windows-sys, Copyright (c) Microsoft Corporation,
+under the Apache License, Version 2.0 (LICENSE-APACHE).
+https://crates.io/crates/windows-sys
+
 Inter (assets/fonts/Inter-*.ttf) — SIL Open Font License 1.1. The licence text is
 assets/fonts/OFL-Inter.txt in the source tree; release packages ship it beside NOTICE as
 OFL-Inter.txt (Windows installers include it in FONT-LICENCES.txt).
