@@ -280,3 +280,43 @@ fn an_sdr_only_look_the_photos_own_curve_blocks_leaves_the_photos_vignette_alone
     assert!((at_full - at_zero).abs() < 1e-4, "the look applies nothing: {at_full} vs {at_zero}");
     assert!(corner(100.0, false) > 0.4, "the look's curve applies: the headroom stays");
 }
+
+/// A profile made for SDR only whose look is only a master point curve, on a photo whose own master curve is that very
+/// curve (as the look gives it at 100 %): the photo's curve stays and the look applies nothing, so the photo's own
+/// darkening vignette darkens the whole HDR value at 100 % as at 0 %. Before, the resolved curve equalling the look's
+/// counted as the look having applied, and at 100 % the vignette kept the headroom. A look curve that does apply (the
+/// photo has no curve of its own) still keeps it.
+#[test]
+fn an_sdr_only_look_whose_curve_the_photo_already_has_leaves_the_photos_vignette_alone() {
+    let (w, h) = (96, 64);
+    let mut src = Rgb32f::new(w, h);
+    src.data.fill([6.0, 6.0, 6.0]);
+    let curve = vec![lightcraft_geom::Point::new(0.0, 0.1), lightcraft_geom::Point::new(1.0, 1.0)];
+    let mut look = DevelopSettings::default();
+    look.curve.master = curve.clone();
+    let render_at = |amount: f64, own_curve: bool| {
+        let mut info = raw();
+        let reg = crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), sdr_only: true, ..Default::default() };
+        info.profiles.set("test:sdr-only-same-curve", reg);
+        let mut s = hdr_on(3.0);
+        s.vignette.amount = -100.0;
+        s.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+        if own_curve {
+            s.curve.master = curve.clone();
+        }
+        s.profile.id = "test:sdr-only-same-curve".into();
+        s.profile.amount = amount;
+        let applied = info.profiles.get(&s.profile.id).unwrap().applied_to(&crate::profiles::effective(&s, &info), amount);
+        let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+        let out = render(&src, &info, &s, &req);
+        let Some(DeepSamples::F32(v)) = out.deep.map(|d| d.samples) else { panic!("float samples") };
+        (v[0], applied)
+    };
+    let ((at_zero, applied_at_zero), (at_full, applied_at_full)) = (render_at(0.0, true), render_at(100.0, true));
+    assert!(!applied_at_zero && !applied_at_full, "the photo's own curve stays: the look applied nothing");
+    assert!(at_zero < 0.05, "the photo's own vignette darkens the whole value: {at_zero}");
+    assert!((at_full - at_zero).abs() < 1e-4, "the vignette is the same at 100 % as at 0 %: {at_full} vs {at_zero}");
+    let (applying, applied) = render_at(100.0, false);
+    assert!(applied, "a look curve that applies counts");
+    assert!(applying > 0.4, "the look's curve applies: the headroom stays ({applying})");
+}

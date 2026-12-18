@@ -81,17 +81,14 @@ impl Look {
 
     /// Whether the look changed `effective` (the settings [`effective`] gave, the look applied) at profile Amount
     /// `amount`: it [`applies_at`](Self::applies_at) that Amount and something of it is in them. A look whose only
-    /// part is a point curve the photo has one of its own of (which stays: [`Self::apply`]) applied nothing.
+    /// part is a point curve the photo has one of its own of (which stays: [`Self::apply`]) applied nothing. That is
+    /// what the resolution step recorded ([`DevelopSettings::profile_look_applied`]), not what the resolved curve
+    /// looks like: the photo's own curve can equal the look's, and the look then still changed nothing.
     pub fn applied_to(&self, effective: &DevelopSettings, amount: f64) -> bool {
         if !self.applies_at(amount) {
             return false;
         }
-        if !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() {
-            return true;
-        }
-        let k = self.strength(amount);
-        let c = &effective.curve;
-        self.curves.iter().zip([&c.master, &c.red, &c.green, &c.blue]).any(|(theirs, mine)| theirs.as_ref().is_some_and(|t| scaled(t, k) == *mine))
+        !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() || effective.profile_look_applied
     }
 
     /// The Amount `amount` (0–200 %) as the fraction the look applies at: 1 for a look without an Amount.
@@ -108,7 +105,7 @@ impl Look {
     /// carries (compare with them to find what it leaves out).
     pub fn at_full(&self) -> DevelopSettings {
         let mut d = DevelopSettings::default();
-        self.apply(&mut d, 1.0);
+        let _ = self.apply(&mut d, 1.0);
         d
     }
 
@@ -138,8 +135,10 @@ impl Look {
         h.finish()
     }
 
-    /// `s` with this look applied at `k` (the Amount as a fraction, 0–2).
-    fn apply(&self, s: &mut DevelopSettings, k: f64) {
+    /// `s` with this look applied at `k` (the Amount as a fraction, 0–2). Returns whether it put anything in them: a
+    /// slider, black and white, a vignette style, or a point curve where the photo had none of its own.
+    fn apply(&self, s: &mut DevelopSettings, k: f64) -> bool {
+        let mut applied = !self.deltas.is_empty() || self.bw || self.vignette_style.is_some();
         for (id, d) in &self.deltas {
             if let Some(v) = controls::get(s, id) {
                 controls::set(s, id, v + d * k);
@@ -158,8 +157,10 @@ impl Look {
                 && identity(mine)
             {
                 *mine = scaled(c, k);
+                applied = true;
             }
         }
+        applied
     }
 }
 
@@ -188,7 +189,8 @@ pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a
         return out;
     }
     let mut out = out.into_owned();
-    look.apply(&mut out, k);
+    // (what the look put in, recorded where it is applied: see `Look::applied_to`)
+    out.profile_look_applied = look.apply(&mut out, k);
     Cow::Owned(out)
 }
 
