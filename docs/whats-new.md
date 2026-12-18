@@ -85,6 +85,27 @@
   of rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to Current
   Process. See [The colour mixer](mixer-stage.md).
 
+### The mouse's Back and Forward buttons go to the previous and next photo
+- The side buttons of a mouse now run Previous Photo and Next Photo, the commands ← and → run by default: Back shows
+  the previous photo and Forward the next one, in Loupe and Develop as in the grids, slideshows and the map. Before,
+  LightCraft ignored them. They keep these commands when the arrow keys are reassigned. Like the arrow keys, they do
+  nothing while a dialog or a text field has the keyboard, and they also do nothing while a menu is open or a drag is
+  under way. Pressed over a slider or another control, they only change the photo: the control under the pointer is
+  left as it was.
+
+### The update prompt's What's new link opens the release notes
+- In the window that offers a new version, the What's new link (and Download, where the update can't install itself)
+  did nothing on the desktop app: they asked egui to open the page, which this build of the app can't do on its own.
+  They now open in your browser, as LightCraft's other links do (issue #3689).
+
+### The People view follows the folder or album you are in
+- People lists the named people and unnamed faces of the photos the view shows: the folder, album, Picks or Recently
+  Added chosen in the sidebar, narrowed by the filter bar (issue #2516). The source's name follows the Named People
+  title. Before, the cards only followed the filter bar and Unnamed faces listed the whole library, so naming the faces
+  of one shoot meant scrolling past everyone else, and Show photos for someone from another shoot gave an empty grid.
+  All Photos, Missing Photos and Recently Deleted list everyone in the library, narrowed by the filter bar, which now
+  narrows Unnamed faces too.
+
 ### Convert Negative
 - Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
@@ -138,14 +159,6 @@
 - The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
   menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
   (issue #2652).
-
-### The mouse's Back and Forward buttons go to the previous and next photo
-- The side buttons of a mouse now run Previous Photo and Next Photo, the commands ← and → run by default: Back shows
-  the previous photo and Forward the next one, in Loupe and Develop as in the grids, slideshows and the map. Before,
-  LightCraft ignored them. They keep these commands when the arrow keys are reassigned. Like the arrow keys, they do
-  nothing while a dialog or a text field has the keyboard, and they also do nothing while a menu is open or a drag is
-  under way. Pressed over a slider or another control, they only change the photo: the control under the pointer is
-  left as it was.
 
 ### Untouched raws keep their camera's preview
 - A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
@@ -203,11 +216,6 @@
   vertical and makes a radial one a circle, and ⌥ (Alt) draws a linear one out both ways or a radial one from a
   corner. Esc puts the tool down, and one Undo removes the drawn gradient. By keyboard, and with L and R, a gradient
   is still placed at once.
-
-### The update prompt's What's new link opens the release notes
-- In the window that offers a new version, the What's new link (and Download, where the update can't install itself)
-  did nothing on the desktop app: they asked egui to open the page, which this build of the app can't do on its own.
-  They now open in your browser, as LightCraft's other links do (issue #3689).
 
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
@@ -1472,14 +1480,6 @@
 
 
 ## 2026-10-22
-
-### The People view follows the folder or album you are in
-- People lists the named people and unnamed faces of the photos the view shows: the folder, album, Picks or Recently
-  Added chosen in the sidebar, narrowed by the filter bar (issue #2516). The source's name follows the Named People
-  title. Before, the cards only followed the filter bar and Unnamed faces listed the whole library, so naming the faces
-  of one shoot meant scrolling past everyone else, and Show photos for someone from another shoot gave an empty grid.
-  All Photos, Missing Photos and Recently Deleted list everyone in the library, narrowed by the filter bar, which now
-  narrows Unnamed faces too.
 
 ### The crash log moved to the settings folder
 - The desktop app keeps `lightcraft-panics.log` in its settings folder now, next to `logs/`, instead of the system
