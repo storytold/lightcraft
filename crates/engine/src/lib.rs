@@ -1134,6 +1134,8 @@ impl Session {
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
         let mut denoise_changed = Vec::new();
+        // photos whose Convert Negative goes on or off (the eye, Undo, a paste)
+        let mut forget_measurements = Vec::new();
         let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
@@ -1151,10 +1153,21 @@ impl Session {
                         replaced.push(*id);
                     }
                 }
-                Op::SetDevelop { id, settings, .. }
-                    if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
-                {
-                    denoise_changed.push(*id);
+                Op::SetDevelop { id, settings, .. } => {
+                    if let Some(p) = self.catalog.photo(*id) {
+                        if p.develop.enhance.denoise_model != settings.enhance.denoise_model {
+                            denoise_changed.push(*id);
+                        }
+                        // A batch can leave a failed measurement without a preview to
+                        // check against the next raw decode. Invalidate it on a change
+                        // of decode inputs as well as a real change of conversion state.
+                        let profile_changed = p.develop.profile.id != settings.profile.id
+                            && self.media.camera_profile_salt(&p.develop.profile.id) != self.media.camera_profile_salt(&settings.profile.id);
+                        let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
+                        if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
+                            forget_measurements.push(*id);
+                        }
+                    }
                 }
                 Op::Relink { id, kind, .. } => {
                     invalidated.push((*id, true));
@@ -1205,6 +1218,9 @@ impl Session {
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
+        }
+        for id in forget_measurements {
+            self.media.forget_unmeasurable(id);
         }
         for id in reads_only {
             self.reload_tickets.invalidate(id);
@@ -2297,11 +2313,18 @@ impl Session {
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
             return Ok(());
         }
+        // Restoring the start may momentarily turn conversion off or revert
+        // its raw decode. Keep the final failure if the same preview survives.
+        let frame = media::NegativeFrame::from(&last);
+        let failed = self.media.unmeasurable_preview(i.photo, frame).map(Arc::downgrade);
         // Restore the start silently, then commit the final value as one step. A conversion that changed works its Auto
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
         self.set_develop(i.photo, last, &i.label)?;
+        if let Some(image) = failed.and_then(|image| image.upgrade()) {
+            self.media.remember_unmeasurable(i.photo, &image, frame);
+        }
         // Inside a command, its ordinary auto-write already covers this commit.
         if self.depth == 0 {
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);

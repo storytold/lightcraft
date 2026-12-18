@@ -66,7 +66,7 @@ fn start(app: &mut LightcraftApp, id: &'static str, p: &Value, roll: bool) -> Op
         // (a list that names one photo twice: the engine answers it at once)
         return None;
     }
-    let (photos, frames) = (plan.photos(), plan.frames());
+    let (photos, frames) = (plan.photos(), plan.reads());
     let work = move |task: lightcraft_engine::activity::TaskHandle| plan.run(&flag, &|done, total| task.progress(done, total));
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<lightcraft_engine::cmd::negative::ConvertRun>| match run {
         Some(run) if !is_set(&stopped) => finish(app, ctx, id, &params, |s| run.apply(s)),
