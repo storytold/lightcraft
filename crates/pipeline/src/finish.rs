@@ -636,16 +636,31 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         fp.for_display(d, proof);
     }
     let trc = fp.out_trc;
-    let data = finish_with(p, &fp, false, Stop::Output, |x, y, e| {
-        let d = bayer_dither_offset(x, y);
-        match trc {
-            OutputTrc::Srgb => [enc(e[0], d), enc(e[1], d), enc(e[2], d), 255],
-            t => {
-                let c = e.map(|v| enc(t.encode(lightcraft_color::transfer::srgb_to_linear(v.clamp(0.0, 1.0))), d));
-                [c[0], c[1], c[2], 255]
+    let data = if trc == OutputTrc::Srgb
+        && fp.peak == 1.0
+        && fp.curves.is_none()
+        && fp.grain.is_none()
+        && fp.lut.is_none()
+        && fp.proof.is_none()
+        && p.masks.is_empty()
+        && fp.light.is_none()
+        && fp.ops.is_identity()
+        && fp.vig.is_none()
+        && fp.proraw.is_none()
+    {
+        finish_sdr_rows(p, &fp)
+    } else {
+        finish_with(p, &fp, false, Stop::Output, |x, y, e| {
+            let d = bayer_dither_offset(x, y);
+            match trc {
+                OutputTrc::Srgb => [enc(e[0], d), enc(e[1], d), enc(e[2], d), 255],
+                t => {
+                    let c = e.map(|v| enc(t.encode(lightcraft_color::transfer::srgb_to_linear(v.clamp(0.0, 1.0))), d));
+                    [c[0], c[1], c[2], 255]
+                }
             }
-        }
-    });
+        })
+    };
     Rgba8 { width: w, height: h, data }
 }
 
@@ -717,6 +732,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     // the vignette belongs to the whole output frame, not to the window being drawn
     let aspect = vw / vh;
 
+    let neutral_chroma = fp.tone.chroma_lut().iter().all(|&v| v == 1.0);
     let srgb = srgb_lut();
     let preview_light = if exact { None } else { light.as_ref().and_then(|lo| crate::light_v3::PreviewOps::new(lo, &|v| encode_srgb(srgb, v))) };
     let peak = fp.peak;
@@ -737,29 +753,12 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             let local = pixel_local_terms(p, &terms, i);
             let l_sat = local.values[11];
             let l_hue = local.values[12];
-            let l_pre = p.log_l.data[i];
-            let l0 = l_pre + fp.ev;
-            let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, &local);
-
-            // --- local tone in log luminance
-            let shift = l1 - l0;
-            let base = p.base.data[i] + fp.ev + shift;
-            let delta = local_tone_delta(p, fp, i, base, l1, &local, fp.hs_range.as_ref());
-            if delta != 0.0 {
-                let g = delta.exp2();
-                c = c.map(|v| v * g);
-            }
-
-            // --- calibration (scene linear, before the tone map)
-            if fp.calib.is_some() || fp.shadow_tint != 0.0 {
-                c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
-            }
-
+            let (c, base) = scene_for_tone(p, fp, i, raw, &local, fp.hs_range.as_ref());
             // --- tone map: on luminance with highlight desaturation, or Apple ProRAW's in
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None => luminance_tone(&fp.tone, c, peak, fp.rgb_tone),
+                None => luminance_tone(&fp.tone, c, peak, fp.rgb_tone, neutral_chroma),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
@@ -850,7 +849,6 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 warn = Some(crate::output::PROOF_DISPLAY_WARNING);
             }
             r = mapped;
-
             // --- encode, curves, grain
             let mut e = if hdr {
                 // HDR: the (unbounded) sRGB curve, so values above SDR white encode above 1
@@ -920,6 +918,157 @@ fn apply_light(
         if exact { lo.apply(color, &linear_to_srgb) } else { lo.apply(color, &|v| encode_srgb(srgb, v)) }
     } else {
         color
+    }
+}
+
+#[inline]
+fn scene_for_tone(
+    p: &Prepared,
+    fp: &FinishParams,
+    i: usize,
+    raw: [f32; 3],
+    local: &PixelLocalTerms,
+    range: Option<&crate::hs_range::FrameRange>,
+) -> ([f32; 3], f32) {
+    let l_pre = p.log_l.data[i];
+    let l0 = l_pre + fp.ev;
+    let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, local);
+
+    // --- local tone in log luminance
+    let shift = l1 - l0;
+    let base = p.base.data[i] + fp.ev + shift;
+    let delta = local_tone_delta(p, fp, i, base, l1, local, range);
+    if delta != 0.0 {
+        let g = delta.exp2();
+        c = c.map(|v| v * g);
+    }
+
+    // --- calibration (scene linear, before the tone map)
+    if fp.calib.is_some() || fp.shadow_tint != 0.0 {
+        c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
+    }
+
+    (c, base)
+}
+
+/// Stage global SDR pixels together. This keeps the matrix and
+/// transfer loops independent of the scene and tone lookup dependencies.
+fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
+    let w = p.img.width;
+    let mut out = vec![[0; 4]; p.img.len()];
+    let neutral = fp.tone.chroma_lut().iter().all(|&v| v == 1.0);
+    let range = fp.hs_range.as_ref();
+    let local = PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None };
+    let lut = srgb_lut();
+    let [vx, vy, _, _] = fp.view;
+    let (vx, vy) = (vx.round() as usize, vy.round() as usize);
+    for_rows(&mut out, w, |y, row| {
+        let phase = &BAYER_F32[(vy + y) & 7];
+        for (block, dst) in row.chunks_mut(32).enumerate() {
+            let x0 = block * 32;
+            let start = y * w + x0;
+            let mut lanes = [[0.0; 3]; 32];
+            let lanes = &mut lanes[..dst.len()];
+            let mut luma = [0.0; 32];
+            let mut delta = [0.0; 32];
+            for (j, (c, l1)) in lanes.iter_mut().zip(&mut luma).enumerate() {
+                (*c, *l1) = adjust_scene_pixel(p, fp, start + j, p.img.data[start + j], &local);
+            }
+            let mut bases = [0.0; 32];
+            for (j, base) in bases[..lanes.len()].iter_mut().enumerate() {
+                let i = start + j;
+                let l0 = p.log_l.data[i] + fp.ev;
+                *base = p.base.data[i] + fp.ev + (luma[j] - l0);
+            }
+            global_tone_deltas(p, fp, start, &bases[..lanes.len()], &mut delta[..lanes.len()], range);
+            for (c, d) in lanes.iter_mut().zip(delta) {
+                if d != 0.0 {
+                    let gain = d.exp2();
+                    *c = c.map(|v| v * gain);
+                }
+            }
+            if fp.calib.is_some() || fp.shadow_tint != 0.0 {
+                for c in &mut *lanes {
+                    *c = crate::colorops::calibrate(*c, fp.calib.as_ref(), fp.shadow_tint);
+                }
+            }
+            for c in &mut *lanes {
+                *c = luminance_tone(&fp.tone, *c, 1.0, fp.rgb_tone, neutral);
+            }
+            if let Some(stage) = &fp.mixer_stage {
+                for c in &mut *lanes {
+                    *c = stage.apply(*c);
+                }
+            }
+            if let Some(stage) = &fp.curve_stage {
+                for c in &mut *lanes {
+                    *c = stage.apply_preview(*c);
+                }
+            }
+            for c in &mut *lanes {
+                *c = gamut_map_to(mul3(&fp.to_out, *c), fp.out_luma, 1.0).0;
+            }
+            for (j, (o, c)) in dst.iter_mut().zip(lanes).enumerate() {
+                let d = phase[(vx + j) & 7];
+                let [r, g, b] = c.map(|v| enc(encode_srgb(lut, v), d));
+                *o = [r, g, b, 255];
+            }
+        }
+    });
+    out
+}
+
+/// Apply each enabled global adjustment to a pixel block in scalar pipeline order.
+fn global_tone_deltas(p: &Prepared, fp: &FinishParams, start: usize, bases: &[f32], deltas: &mut [f32], range: Option<&crate::hs_range::FrameRange>) {
+    let highlights = fp.hl;
+    let shadows = fp.sh;
+
+    if highlights != 0.0 || shadows != 0.0 {
+        for (d, &base) in deltas.iter_mut().zip(bases) {
+            *d += shadow_delta(shadows, base);
+        }
+        if let Some(curve) = range {
+            for (d, &base) in deltas.iter_mut().zip(bases) {
+                *d += curve.highlights(highlights, base);
+            }
+        } else {
+            for (d, &base) in deltas.iter_mut().zip(bases) {
+                *d += highlight_delta(highlights, base);
+            }
+        }
+    }
+    let log = &p.log_l.data[start..start + deltas.len()];
+    let clarity = fp.clar;
+    if clarity != 0.0
+        && let Some(blur) = &p.clarity_blur
+    {
+        for (j, d) in deltas.iter_mut().enumerate() {
+            *d += clarity_delta(clarity, log[j] - blur.data[start + j], bases[j]);
+        }
+    }
+    let texture = fp.tex;
+    if texture != 0.0
+        && let Some(blur) = &p.texture_blur
+    {
+        for (j, d) in deltas.iter_mut().enumerate() {
+            let detail = log[j] - blur.data[start + j];
+            *d += texture_delta(texture, detail);
+        }
+    }
+    let sharpen = fp.sharpen;
+    if sharpen != 0.0 {
+        if fp.pixel_sharpen {
+            if let Some(blur) = &p.sharpen_blur {
+                for (j, d) in deltas.iter_mut().enumerate() {
+                    *d += sharpen * fp.sharpen_gain * sharpen_term(log[j] - blur.data[start + j], fp.sharpen_limit, fp.sharpen_mask);
+                }
+            }
+        } else if let Some(blur) = &p.texture_blur {
+            for (j, d) in deltas.iter_mut().enumerate() {
+                let detail = log[j] - blur.data[start + j];
+                *d += legacy_sharpen_delta(sharpen, fp.sharpen_mask, detail);
+            }
+        }
     }
 }
 
@@ -1014,24 +1163,29 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 }
 
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
-fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, rgb: bool) -> [f32; 3] {
+#[inline]
+fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, rgb: bool, neutral_chroma: bool) -> [f32; 3] {
     let yl = luminance_2020(c);
-    let o = tone.apply(yl);
+    let mut mapped = None;
+    let mut output_luma = || *mapped.get_or_insert_with(|| tone.apply(yl));
     // from process V18 the fitted default curve applies hue preserving on linear ProPhoto channels
     // ([`FinishParams::rgb_tone`]) instead of scaling by the luminance change
     let mut d = if rgb {
         crate::default_tone::rgb_tone(c, |v| tone.apply(v))
     } else if yl > 1e-9 {
+        let o = output_luma();
         c.map(|v| v * o / yl)
     } else {
         [0.0; 3]
     };
-    let k = tone.chroma_scale(o);
+    let k = if neutral_chroma { 1.0 } else { tone.chroma_scale(output_luma()) };
     if k != 1.0 {
+        let o = output_luma();
         d = d.map(|v| o + (v - o) * k);
     }
     let mx = d[0].max(d[1]).max(d[2]);
     if mx > peak {
+        let o = output_luma();
         let t = ((mx - peak) / (mx - o).max(1e-6)).clamp(0.0, 1.0);
         d = d.map(|v| v + (o - v) * t);
     }
@@ -1073,12 +1227,10 @@ fn local_tone_delta(
     let mut delta = 0.0;
     let (highlights, shadows) = (fp.hl + l_hl, fp.sh + l_sh);
     if highlights != 0.0 || shadows != 0.0 {
-        let shadow_weight = 1.0 - smooth(-4.8, 0.3, base);
-        let highlight_weight = smooth(-1.0, 2.8, base);
-        delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt();
+        delta += shadow_delta(shadows, base);
         delta += match range {
             Some(r) => r.highlights(highlights, base),
-            None => highlights * 1.7 * highlight_weight,
+            None => highlight_delta(highlights, base),
         };
     }
     if l_wh != 0.0 {
@@ -1094,17 +1246,14 @@ fn local_tone_delta(
     if clarity != 0.0
         && let Some(blur) = &p.clarity_blur
     {
-        let detail = (p.log_l.data[index] - blur.data[index]).clamp(-2.5, 2.5);
-        let midtone = (-(base / 3.2).powi(2)).exp();
-        delta += clarity * 0.85 * detail * (0.35 + 0.65 * midtone);
+        delta += clarity_delta(clarity, p.log_l.data[index] - blur.data[index], base);
     }
     let texture = fp.tex + l_tex;
     if texture != 0.0
         && let Some(blur) = &p.texture_blur
     {
         let detail = p.log_l.data[index] - blur.data[index];
-        let tame = 1.0 - 0.6 * smooth(0.4, 1.6, detail.abs());
-        delta += texture * 1.1 * detail.clamp(-1.0, 1.0) * tame;
+        delta += texture_delta(texture, detail);
     }
     let sharpen = l_sharp * 0.6 + fp.sharpen;
     if fp.pixel_sharpen {
@@ -1117,8 +1266,7 @@ fn local_tone_delta(
         && let Some(blur) = &p.texture_blur
     {
         let detail = p.log_l.data[index] - blur.data[index];
-        let mask = sharpen_mask_weight(fp.sharpen_mask, detail);
-        delta += sharpen * 1.3 * detail.clamp(-0.8, 0.8) * mask;
+        delta += legacy_sharpen_delta(sharpen, fp.sharpen_mask, detail);
     }
     if l_noise != 0.0
         && let Some(blur) = &p.texture_blur
@@ -1127,6 +1275,30 @@ fn local_tone_delta(
         delta -= l_noise.clamp(-1.0, 1.0) * 0.9 * detail * (1.0 - smooth(0.1, 0.5, detail.abs()));
     }
     delta
+}
+
+#[inline]
+fn shadow_delta(shadows: f32, base: f32) -> f32 {
+    let weight = 1.0 - smooth(-4.8, 0.3, base);
+    shadows * 1.7 * weight * weight.sqrt()
+}
+#[inline]
+fn highlight_delta(highlights: f32, base: f32) -> f32 {
+    highlights * 1.7 * smooth(-1.0, 2.8, base)
+}
+#[inline]
+fn clarity_delta(clarity: f32, detail: f32, base: f32) -> f32 {
+    let midtone = (-(base / 3.2).powi(2)).exp();
+    clarity * 0.85 * detail.clamp(-2.5, 2.5) * (0.35 + 0.65 * midtone)
+}
+#[inline]
+fn texture_delta(texture: f32, detail: f32) -> f32 {
+    let tame = 1.0 - 0.6 * smooth(0.4, 1.6, detail.abs());
+    texture * 1.1 * detail.clamp(-1.0, 1.0) * tame
+}
+#[inline]
+fn legacy_sharpen_delta(sharpen: f32, mask: f32, detail: f32) -> f32 {
+    sharpen * 1.3 * detail.clamp(-0.8, 0.8) * sharpen_mask_weight(mask, detail)
 }
 
 /// For the gamut warnings: `r` needed desaturating by `t` to fit, and isn't simply a neutral
@@ -1212,11 +1384,20 @@ const BAYER_8X8: [u8; 64] = [
     63, 31, 55, 23, 61, 29, 53, 21,
 ];
 
+const BAYER_F32: [[f32; 8]; 8] = {
+    let mut phases = [[0.0; 8]; 8];
+    let mut i = 0;
+    while i < 64 {
+        phases[i / 8][i % 8] = (BAYER_8X8[i] as f32 + 0.5) / 64.0;
+        i += 1;
+    }
+    phases
+};
+
 /// Returns the ordered Bayer 8×8 dither threshold offset in `0..1` for pixel `(x, y)`.
 #[inline]
 pub(crate) fn bayer_dither_offset(x: usize, y: usize) -> f32 {
-    let idx = (y & 7) * 8 + (x & 7);
-    (BAYER_8X8[idx] as f32 + 0.5) / 64.0
+    BAYER_F32[y & 7][x & 7]
 }
 
 /// Quantizes display-curve-encoded value `v` (0..1) to 8-bit integer with 8×8 ordered Bayer dithering.
@@ -1235,6 +1416,30 @@ pub(crate) fn enc(v: f32, dither: f32) -> u8 {
 mod tests {
     use super::*;
     use lightcraft_develop::Process;
+
+    #[test]
+    fn global_sdr_chunks_keep_the_window_dither_phase() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskShape};
+        let src = lightcraft_raster::Rgb32f::from_fn(61, 29, |x, y| [x as f32 / 77.0, y as f32 / 39.0, (x + y) as f32 / 101.0]);
+        let mut settings = DevelopSettings::default();
+        settings.light.highlights = -27.0;
+        settings.light.exposure = 0.3;
+        settings.light.shadows = 19.0;
+        settings.effects.texture = -22.0;
+        settings.effects.clarity = 31.0;
+        settings.effects.dehaze = 14.0;
+        settings.detail.sharpen_amount = 65.0;
+        let mut masked = settings.clone();
+        let shape = MaskShape::Linear { start: Point::new(0.1, 0.5), end: Point::new(0.9, 0.5) };
+        masked
+            .masks
+            .push(Mask { components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape }], ..Default::default() });
+        for w in [1, 7, 8, 9, 23, 31, 32, 33, 55] {
+            let req = crate::RenderRequest { window: Some(crate::PixelWindow { x: 3, y: 5, w, h: 13 }), ..crate::RenderRequest::fit(61, 29) };
+            let render = |s| crate::render(&src, &SourceInfo::default(), s, &req).image;
+            assert_eq!(render(&settings), render(&masked), "width {w}");
+        }
+    }
 
     /// Raising Exposure never darkens a pixel: below white, at white and above it (a channel a warm white balance
     /// lifted past 1), at every gain.
