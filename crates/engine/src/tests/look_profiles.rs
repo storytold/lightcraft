@@ -2010,6 +2010,47 @@ fn a_sidecar_naming_another_cameras_profile_is_no_news_once_read() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A sidecar naming a `.cube` profile of this library (our own settings) beside a `crs:Look` of another app's own
+/// profile (one of its basic profiles, or one that has no equivalent here) keeps the `.cube` profile: LightCraft writes
+/// a reference only for a profile read from XMP, so that one was not written by it and says nothing about the id.
+/// Read Metadata from File keeps the profile, and the sync scan reports no news. Before, the profile was swapped for an
+/// id no profile has, and the scan listed the photo at every synchronize.
+#[test]
+fn a_sidecar_keeps_a_cube_profile_beside_another_apps_own_profile_reference() {
+    let src = temp_dir("cubebeside");
+    let lib = temp_dir("cubebeside-lib");
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let cube = write(&src, "warm.cube", "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n");
+    let r = s.execute("profile.import", &json!({"paths": [cube]})).unwrap();
+    let id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    let folder = src.join("trip");
+    let file = png_at(&folder.join("a.png"));
+    s.execute("library.import", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": id, "amount": 70})).unwrap();
+    let own = s.catalog.photo(photo).unwrap().develop.profile.clone();
+    assert_eq!(own.id, id, "the photo has the profile");
+    let scan =
+        |s: &mut Session| s.execute("folder.scanChanges", &json!({"path": folder.to_string_lossy()})).unwrap()["metadata"].as_array().unwrap().len();
+    for theirs in ["Adobe Landscape", "Adobe Standard"] {
+        let look = json!({"name": theirs, "group": "Profiles", "amount": 100.0});
+        let packet = crate::sidecar::with_look(s.sidecar_packet_of(s.catalog.photo(photo).unwrap()), Some(&look));
+        let xmp = Path::new(&file).with_extension("xmp");
+        std::fs::write(&xmp, packet).unwrap();
+        // saved after the photo's last edit
+        let f = std::fs::File::options().write(true).open(&xmp).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(scan(&mut s), 0, "{theirs}: nothing the library doesn't have");
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+        assert_eq!(s.catalog.photo(photo).unwrap().develop.profile, own, "{theirs}: the profile is kept");
+        assert_eq!(scan(&mut s), 0, "{theirs}: no news once read");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Every edit that writes a photo's settings keeps the camera rule: Sync, Paste, Paste from Previous, Auto Sync,
 /// presets (at full and part Amount), Read Metadata from File, imports (the default preset, the sidecar, an import
 /// preset), a single-photo request (refused) and any edit committed through the session's commit of settings. After

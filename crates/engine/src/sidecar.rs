@@ -445,10 +445,19 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
     if let (Some(look), Some(DevelopPatch::Full(s))) = (&sc.look, &sc.develop)
         && s.profile.id.starts_with("lut:")
     {
+        // a `.cube` profile of this library never has a reference of ours (only a profile read from XMP is written with
+        // one), so a reference beside it is another app's: the settings stand
+        if luts.iter().any(|p| p.id == s.profile.id && p.look.is_none()) {
+            return std::borrow::Cow::Borrowed(&sc.develop);
+        }
         let id = match crate::profile_refs::resolve(look, luts) {
             crate::profile_refs::Resolved::Imported(id) => id,
+            // (a reference to one of the other app's own profiles is not one of ours either: the settings stand)
+            crate::profile_refs::Resolved::BuiltIn(_) | crate::profile_refs::Resolved::OtherAppBuiltIn => {
+                return std::borrow::Cow::Borrowed(&sc.develop);
+            }
             // (whether or not a profile here has the id now: one imported later could be given it)
-            _ => unresolved_id(look),
+            crate::profile_refs::Resolved::NotImported => unresolved_id(look),
         };
         // (a profile without an Amount applies fully, as a preset naming it does, whether or not its id here is the
         // one the settings name)
