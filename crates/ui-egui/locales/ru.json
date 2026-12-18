@@ -1,4 +1,6 @@
 {
+  "Queued AI mask paste": "Вставка масок ИИ в очереди",
+  "Recomputing AI masks": "Пересчёт масок ИИ",
   "+ Group": "+ Группа",
   "+ Rule": "+ Условие",
   "0: nothing is rejected.": "0: ничего не отклоняется.",
@@ -2709,6 +2711,9 @@
   "Welcome": "Добро пожаловать",
   "Next": "Далее",
   "Get Started": "Начать",
+  "Copy Mask": "Копировать маску",
+  "Paste Mask": "Вставить маску",
+  "Mask copied": "Маска скопирована",
   "Keywords and presets apply to new files only, not to photos already in Local": "Ключевые слова и пресеты применяются только к новым файлам, а не к фото, которые уже есть в «Локальных»",
   "This album is in a loop, so it shows nothing": "Этот альбом попал в цикл, поэтому ничего не показывает",
   "It tests itself: change its rules (Edit Smart Album…)": "Он проверяет сам себя: измените его условия (Изменить смарт-альбом…)",

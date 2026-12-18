@@ -14,6 +14,7 @@ mod completion;
 mod control;
 mod frame;
 mod input;
+mod paste;
 mod prefs;
 mod screenshot;
 mod shell;
@@ -547,6 +548,17 @@ impl LightcraftApp {
                 }
             }
             Ok(_) => {}
+        }
+        self.after_paste_command(id, r);
+    }
+
+    /// Shared feedback for paste commands and the mask-copied confirmation.
+    fn after_paste_command(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if matches!(id, "develop.paste" | "develop.pastePrevious" | "mask.paste") {
+            self.paste_feedback(r);
+        }
+        if id == "mask.copy" && r.is_ok() {
+            self.ui.toast = Some((i18n::tr("Mask copied").to_string(), self.tick_now() + TOAST_SECONDS, None));
         }
     }
 

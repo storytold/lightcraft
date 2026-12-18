@@ -1461,7 +1461,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, notMeasured?: [{id, reason}]} (as develop.paste) — from the photo that was active before this one",
+            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, notMeasured?: [{id, reason}]} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
@@ -1470,13 +1470,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let (ops, failed) = paste_ops(s, &ids, &partial, "Paste from Previous");
-                let n = ops.len();
-                // nothing to change: no empty undo step, which would clear the redo history
-                if n > 0 {
-                    s.commit("Paste from Previous", Op::Batch { ops })?;
-                }
-                let mut out = pasted(n, &failed);
+                let mut out = s.paste_settings(&ids, &partial, "Paste from Previous")?;
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1486,7 +1480,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}]} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed)",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}]} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required), and successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1498,13 +1492,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                let (ops, failed) = paste_ops(s, &ids, &clip, "Paste Settings");
-                let n = ops.len();
-                // nothing to change: no empty undo step, which would clear the redo history
-                if n > 0 {
-                    s.commit("Paste Settings", Op::Batch { ops })?;
-                }
-                Ok(pasted(n, &failed))
+                s.paste_settings(&ids, &clip, "Paste Settings")
             }
         ),
         cmd!(

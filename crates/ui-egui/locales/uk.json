@@ -1,4 +1,6 @@
 {
+  "Queued AI mask paste": "Вставлення масок ШІ в черзі",
+  "Recomputing AI masks": "Повторне обчислення масок ШІ",
   "% of all commits": "% усіх комітів",
   "A pen's pressure sets the size and flow of the brush": "Натиск пера задає розмір і потік пензля",
   "150 dpi · sRGB · current edits · fit without cropping": "150 dpi · sRGB · поточні правки · вписано без обрізання",
@@ -2499,6 +2501,9 @@
   "Welcome": "Ласкаво просимо",
   "Next": "Далі",
   "Get Started": "Почати",
+  "Copy Mask": "Копіювати маску",
+  "Paste Mask": "Вставити маску",
+  "Mask copied": "Маску скопійовано",
   "Keywords and presets apply to new files only, not to photos already in Local": "Ключові слова та пресети застосовуються лише до нових файлів, а не до фото, що вже є в «Локальних»",
   "This album is in a loop, so it shows nothing": "Цей альбом потрапив у цикл, тому нічого не показує",
   "It tests itself: change its rules (Edit Smart Album…)": "Він перевіряє сам себе: змініть його правила (Редагувати смарт-альбом…)",

@@ -1,4 +1,6 @@
 {
+  "Queued AI mask paste": "Inklistring av AI-masker i kö",
+  "Recomputing AI masks": "Beräknar AI-masker på nytt",
   "  (library default)": "  (bibliotekets standard)",
   " (inverted)": " (inverterad)",
   " · best of its burst": " · bäst i sin bildserie",
@@ -3878,6 +3880,9 @@
   "Folder name": "Mappnamn",
   "Its templates move to User Templates.": "Dess mallar flyttas till Användarmallar.",
   "Stopped at the scan limit: there may be more photos": "Stoppade vid skanningsgränsen: det kan finnas fler foton",
+  "Copy Mask": "Kopiera mask",
+  "Paste Mask": "Klistra in mask",
+  "Mask copied": "Masken kopierades",
   "Keywords and presets apply to new files only, not to photos already in Local": "Nyckelord och förinställningar gäller bara nya filer, inte foton som redan finns i Lokalt",
   "This album is in a loop, so it shows nothing": "Det här albumet ingår i en loop och visar därför ingenting",
   "It tests itself: change its rules (Edit Smart Album…)": "Det testar sig självt: ändra dess regler (Redigera smart album…)",

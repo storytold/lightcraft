@@ -1,4 +1,6 @@
 {
+  "Queued AI mask paste": "Incollaggio maschere IA in coda",
+  "Recomputing AI masks": "Ricalcolo maschere IA",
   "  (library default)": "  (predefinito della libreria)",
   " (inverted)": " (invertita)",
   " · best of its burst": " · la migliore della sua raffica",
@@ -2664,6 +2666,9 @@
   "Next": "Avanti",
   "Get Started": "Inizia",
   "Stopped at the scan limit: there may be more photos": "Fermati al limite di scansione: potrebbero esserci altre foto",
+  "Copy Mask": "Copia maschera",
+  "Paste Mask": "Incolla maschera",
+  "Mask copied": "Maschera copiata",
   "Keywords and presets apply to new files only, not to photos already in Local": "Parole chiave e preset si applicano solo ai file nuovi, non alle foto già in Locale",
   "This album is in a loop, so it shows nothing": "Questo album è in un ciclo, quindi non mostra nulla",
   "It tests itself: change its rules (Edit Smart Album…)": "Verifica se stesso: modifica le sue regole (Modifica album smart…)",

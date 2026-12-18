@@ -869,6 +869,7 @@ fn menu_run(ui: &mut egui::Ui, scope: impl std::hash::Hash + std::fmt::Debug, ke
 
 /// The right-click menu of a mask in the Masks list.
 fn mask_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: u32, name: &str, visible: bool, index: usize, count: usize) {
+    let can_paste = app.session.mask_clipboard.is_some();
     use craft::ui::display::Divider;
     let mut run = |ui: &mut egui::Ui, key: &str, label: &str, enabled: bool, cmd: &str, p: serde_json::Value| {
         if menu_run(ui, id, key, label, enabled) {
@@ -877,6 +878,9 @@ fn mask_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: u32, name: &str, vi
     };
     run(ui, "duplicate", "Duplicate Mask", true, "mask.duplicate", json!({"id": id}));
     run(ui, "duplicateInvert", "Duplicate and Invert Mask", true, "mask.duplicate", json!({"id": id, "invert": true}));
+    // to other photos: Paste Mask adds it to the selected photos (their AI selections recomputed)
+    run(ui, "copy", "Copy Mask", true, "mask.copy", json!({"id": id}));
+    run(ui, "paste", "Paste Mask", can_paste, "mask.paste", json!({}));
     run(ui, "invert", "Invert Mask", true, "mask.invert", json!({"id": id}));
     run(ui, "visible", if visible { "Hide Mask" } else { "Show Mask" }, true, "mask.visible", json!({"id": id}));
     Divider::horizontal().show(ui);
