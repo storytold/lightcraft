@@ -744,6 +744,12 @@ pub struct Caches {
     pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
     /// The unnamed faces: (catalog revision, faces indexed, when it was asked for, the list).
     pub unnamed: Option<(panels::unnamed::Asked, std::sync::Arc<panels::unnamed::Unnamed>)>,
+    /// What of the unnamed faces and of the open person's More faces lies on the screen, so that a list sorted again
+    /// keeps those tiles in their places ([`panels::keep_places`]).
+    pub unnamed_seen: panels::keep_places::Seen,
+    pub more_seen: panels::keep_places::Seen,
+    /// How the People view lay in the window when it was last drawn.
+    pub people_layout: Option<panels::people::Layout>,
     /// The most photos the face scan has had left at once since it last finished (the progress bar's whole).
     pub faces_peak: u64,
     person_names: Option<(u64, std::sync::Arc<Vec<String>>)>,

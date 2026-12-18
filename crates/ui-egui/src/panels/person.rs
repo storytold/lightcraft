@@ -87,6 +87,20 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     let retained = previous.map(|(_, _, i, _, page)| (*i, page.clone()));
     let v = app.session.execute("faces.person", &json!({"name": name, "budgetMs": 4, "moreOnly": retained.is_some()})).unwrap_or(Value::Null);
     let mut page = parse(&v);
+    // More on the screen keeps its tiles in their places: each confirmation changes how alike every face is, and the
+    // engine's order with it (the faces hidden with × are no tiles)
+    if let Some((n, _, _, _, old)) = &app.caches.person_page
+        && n == name
+        && !old.more.is_empty()
+        && let Some(shown) = app.caches.more_seen.shown
+    {
+        let hidden = &app.ui.dismissed_faces;
+        let is_tile = |f: &Face| !hidden.contains(&(f.photo, f.index));
+        let on_screen: Vec<Face> = old.more.iter().filter(|f| is_tile(f)).cloned().collect();
+        let (tiles, rest): (Vec<Face>, Vec<Face>) = std::mem::take(&mut page.more).into_iter().partition(is_tile);
+        page.more = super::keep_places::keep_places(&on_screen, tiles, |f| (f.photo, f.rect), shown, &mut app.caches.more_seen.left);
+        page.more.extend(rest);
+    }
     let confirmed_indexed = if let Some((i, previous)) = retained {
         page.name = previous.name.clone();
         page.total = previous.total;
@@ -166,6 +180,7 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
+    app.caches.more_seen.visit(&name.trim().to_lowercase(), ui.ctx().cumulative_pass_nr());
     let page = page_for(app, name, now);
     if page.updating {
         ui.ctx().request_repaint();
@@ -229,6 +244,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     }
     let dismissed = &app.ui.dismissed_faces;
     let more: Vec<&Face> = page.more.iter().filter(|f| !dismissed.contains(&(f.photo, f.index))).collect();
+    if more.is_empty() {
+        app.caches.more_seen.shown = None;
+    }
     // what the "More" section says when it has no faces to show
     let recognising = app.caches.faces_active || page.ready;
     // with a model installed the button switches recognition on; without one it opens Settings ▸ Faces
@@ -301,7 +319,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             }
         }
         let grid_top = more_top + SECTION_H;
-        for row in visible(grid_top, more_rows) {
+        let rows_in_view = visible(grid_top, more_rows);
+        if super::detail::host::live(ui) {
+            app.caches.more_seen.see(rows_in_view.start * cols, rows_in_view.end * cols, more.len());
+        }
+        for row in rows_in_view {
             for col in 0..cols {
                 let Some(f) = more.get(row * cols + col) else { break };
                 shown += 1;

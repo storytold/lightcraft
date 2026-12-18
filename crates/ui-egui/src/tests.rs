@@ -66,6 +66,7 @@ mod import_tooltip;
 mod import_warnings;
 mod info_dialogs;
 mod info_reveal;
+mod keep_places;
 mod keymap;
 mod keyword_files;
 pub(crate) mod keyword_list;

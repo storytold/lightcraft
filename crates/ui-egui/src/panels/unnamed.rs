@@ -21,6 +21,9 @@ use crate::theme::Tokens;
 pub struct UnnamedFace {
     pub photo: u64,
     pub index: usize,
+    /// The face's own box: what tells it apart when the list is sorted again (the box it is shown by changes when the
+    /// scan looks at it).
+    pub rect: lightcraft_geom::Rect,
     pub view: lightcraft_geom::Rect,
     pub suggestion: Option<String>,
 }
@@ -54,6 +57,7 @@ fn face_of(v: &Value) -> Option<UnnamedFace> {
     Some(UnnamedFace {
         photo: v["photo"].as_u64()?,
         index: usize::try_from(v["index"].as_u64()?).ok()?,
+        rect: rect_of(&v["rect"]).or_else(|| rect_of(&v["view"]))?,
         view: rect_of(&v["view"]).or_else(|| rect_of(&v["rect"]))?,
         suggestion: v["suggestion"]["name"].as_str().map(str::to_string),
     })
@@ -117,7 +121,8 @@ impl Asked {
 }
 
 /// The unnamed faces, asked for again only when something changed ([`Asked::is_out_of_date`]). The question never waits for
-/// the faces to be put in order: the last finished order is shown until the next one comes in.
+/// the faces to be put in order: the last finished order is shown until the next one comes in. A list that takes the
+/// place of one on the screen keeps the tiles in view where they are ([`super::keep_places`]).
 pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
     let asked = Asked::now(app, now);
     if let Some((then, list)) = &app.caches.unnamed
@@ -126,7 +131,16 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
         return list.clone();
     }
     let v = app.session.execute("faces.unnamed", &json!({"wait": false})).unwrap_or(Value::Null);
-    let list = Arc::new(parse(&v));
+    let mut list = parse(&v);
+    let on_screen = app.caches.unnamed.as_ref().map(|(_, old)| old).filter(|old| !old.is_waiting() && !old.faces.is_empty());
+    match on_screen.zip(app.caches.unnamed_seen.shown) {
+        Some((old, shown)) => {
+            let at = |f: &UnnamedFace| (f.photo, f.rect);
+            list.faces = super::keep_places::keep_places(&old.faces, std::mem::take(&mut list.faces), at, shown, &mut app.caches.unnamed_seen.left);
+        }
+        None => app.caches.unnamed_seen.left.clear(),
+    }
+    let list = Arc::new(list);
     if list.ordering {
         // look for the result from the next frame on, not when the scan would next look for work
         app.caches.faces_ordering = true;
@@ -389,7 +403,13 @@ mod tests {
 
     #[test]
     fn the_list_is_asked_for_again_at_once_after_an_edit_and_now_and_then_while_the_scan_finds_faces() {
-        let face = UnnamedFace { photo: 1, index: 0, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 }, suggestion: None };
+        let face = UnnamedFace {
+            photo: 1,
+            index: 0,
+            rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 },
+            view: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 },
+            suggestion: None,
+        };
         let list = Unnamed { total: 1, faces: vec![face], ordered: true, ready: true, ordering: true };
         let then = Asked { revision: 5, edits: 5, indexed: 10, scanning: true, orders_done: 1, at: 100.0 };
         let soon = Asked { at: 100.1, ..then };

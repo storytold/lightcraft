@@ -48,6 +48,22 @@ pub(super) fn columns(width: f32, edge: f32) -> usize {
 
 pub(super) const TILE_GAP: f32 = GAP;
 
+/// How the People view lay in the window when it was last drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    cols: usize,
+    row_h: f32,
+    /// The height of the person cards.
+    cards: f32,
+    /// How far the view was scrolled.
+    top: f32,
+}
+
+/// The height `count` person cards take, `cols` a row.
+fn cards_height(count: usize, cols: usize, row_h: f32) -> f32 {
+    if count == 0 { 40.0 } else { PAD + count.div_ceil(cols.max(1)) as f32 * row_h }
+}
+
 /// `text` shortened with "…" until it is no wider than `max_w` in `font` (measured, not guessed).
 pub(super) fn fit(painter: &egui::Painter, text: &str, font: egui::FontId, max_w: f32) -> String {
     let width = |s: &str| painter.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
@@ -95,6 +111,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::chips::show(app, ui, &chips);
     // what is selected below, and the box to name it with
     super::unnamed::naming_bar(app, ui);
+    app.caches.unnamed_seen.visit("", ui.ctx().cumulative_pass_nr());
     let unnamed = super::unnamed::faces(app, now);
     if app.caches.faces_ordering {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
@@ -112,12 +129,25 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let ppp = ui.ctx().pixels_per_point();
     let active = app.session.filter.person.clone();
     let (edge, tile) = (card_edge(thumb), tile_edge(thumb));
-    egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+    let row_h = edge + NAME_H + GAP;
+    let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
+    // a row of person cards that came or went above the faces (someone new was named, or the last face of someone) moves
+    // the view by its height while unnamed faces are in view, so that they stay where they are on the screen
+    let faces_in_view = app.caches.unnamed_seen.shown.is_some_and(|shown| shown.on_screen > 0);
+    if let Some(was) = app.caches.people_layout.filter(|was| faces_in_view && was.row_h == row_h) {
+        let moved = cards_height(people.len(), was.cols, row_h) - was.cards;
+        if moved != 0.0 {
+            scroll = scroll.vertical_scroll_offset((was.top + moved).max(0.0));
+        }
+    }
+    scroll.show_viewport(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = columns(width, edge);
-        let row_h = edge + NAME_H + GAP;
         let rows = people.len().div_ceil(cols);
-        let named_h = if people.is_empty() { 40.0 } else { PAD + rows as f32 * row_h };
+        let named_h = cards_height(people.len(), cols, row_h);
+        if super::detail::host::live(ui) {
+            app.caches.people_layout = Some(Layout { cols, row_h, cards: named_h, top: viewport.top() });
+        }
         let (tile_cols, tile_row) = (columns(width, tile), tile + GAP);
         let tile_rows = tiles.len().div_ceil(tile_cols);
         let section_top = named_h + 6.0;
@@ -151,7 +181,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.painter().line_segment([pos2(area.left() + PAD, top), pos2(area.right() - PAD, top)], Stroke::new(1.0, t.button_border));
         super::unnamed::section_header(app, ui, &unnamed, pos2(area.left() + PAD, top + 14.0), area.right() - PAD);
         let grid_top = section_top + SECTION_H;
-        for row in visible(grid_top, tile_rows, tile_row) {
+        let rows_in_view = visible(grid_top, tile_rows, tile_row);
+        if super::detail::host::live(ui) {
+            // where the list lies on the screen: what a list sorted again keeps in place
+            app.caches.unnamed_seen.see(rows_in_view.start * tile_cols, rows_in_view.end * tile_cols, tiles.len());
+        }
+        for row in rows_in_view {
             for col in 0..tile_cols {
                 let i = row * tile_cols + col;
                 let Some(face) = tiles.get(i) else { break };

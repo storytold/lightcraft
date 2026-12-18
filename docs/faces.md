@@ -316,6 +316,15 @@ says "Putting the faces in order…" until the first one is ready. A run compare
 after a naming, the unnamed faces are compared with that person again and with nobody else. While the scan runs, the list
 takes in what the scan found at most every ten seconds, and at once when the scan is done.
 
+**Faces on screen keep their places.** Naming a face changes what is suggested for the others, and the order with it. A
+click is aimed at a place on the screen, so when a new order comes in, the faces at least partly in view stay where they
+are, and everything out of sight is in the new order. When a face leaves the list (named, or its box removed), the face
+after it moves into its place, from below the window too, so you can keep clicking in one spot. Undo puts the face back
+where it was. When naming adds or removes a row of person cards above, the view scrolls by that row so the faces stay at
+the same height. Opening People again shows the list in the engine's order. **More** on a person's page works the same
+way while faces are confirmed. A face is followed by its photo and its own box, not its number among the photo's boxes,
+which changes when a box is removed (`crates/ui-egui/src/panels/keep_places.rs`).
+
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and
 every matching face is stored with the exact new spelling, so a change of capitalization alone updates them all. The

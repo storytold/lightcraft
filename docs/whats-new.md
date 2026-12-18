@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### People: faces stay where they are while you name them
+- In Unnamed faces and under More on a person's page, the faces on screen keep their places when the list is sorted
+  again. The face after one you named moves into its place, so you can keep clicking in one spot, and Undo puts a face
+  back where it was.
+
 ### Naming faces no longer makes the window wait
 - In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
   others stay where they are until the new order is ready. Only the faces the name can matter to are compared again.
