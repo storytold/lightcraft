@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### The face scan starts with the photos you are looking at
+- The background face scan takes the photos of the current folder, album or filter first, then the rest of the
+  library. Choose another folder, album or filter and its photos go first, so photos you just added can be named
+  without waiting for the whole library.
+
 ### Library files are never read or locked through a link
 - Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
   (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no

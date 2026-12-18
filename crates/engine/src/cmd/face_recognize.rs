@@ -286,6 +286,7 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
+    use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -472,22 +473,28 @@ mod imp {
     }
 
     /// Photos with a face that needs embedding (and, with `search`, photos to look for faces in): those the caller asked
-    /// for first, then those with named faces (they are the gallery everything else is compared with), then the rest, and
-    /// last the photos that only need searching.
-    fn pending(s: &Session, first: &[PhotoId], search: bool) -> Vec<PhotoId> {
+    /// for first, then the photos of `view`, then the others. Within the view, and again within the others: those with
+    /// named faces (they are the gallery everything else is compared with), then the rest, and last the photos that only
+    /// need searching.
+    fn pending(s: &Session, first: &[PhotoId], view: &HashSet<PhotoId>, search: bool) -> Vec<PhotoId> {
         let mut out: Vec<(u8, PhotoId)> = Vec::new();
         for p in s.catalog.photos().filter(|p| p.in_library()) {
             let faces: Vec<_> = p.meta.regions.iter().filter(|r| r.kind == RegionKind::Face).collect();
             let embed = faces.iter().any(|r| s.faces.index.needs(p.id.0, &r.rect));
             if embed || (search && needs_search(s, p)) {
-                let rank = if first.contains(&p.id) {
-                    0
-                } else if faces.iter().any(|r| r.name.is_some()) {
+                let by_work = if faces.iter().any(|r| r.name.is_some()) {
                     1
                 } else if embed {
                     2
                 } else {
                     3
+                };
+                let rank = if first.contains(&p.id) {
+                    0
+                } else if view.contains(&p.id) {
+                    by_work
+                } else {
+                    by_work + 3
                 };
                 out.push((rank, p.id));
             }
@@ -496,13 +503,47 @@ mod imp {
         out.into_iter().map(|(_, id)| id).collect()
     }
 
+    /// The photos the grid shows for its source and filters, with every photo of a stack it shows (a collapsed stack is
+    /// in the grid as its top photo alone).
+    fn view_photos(s: &mut Session) -> HashSet<PhotoId> {
+        let (_, shown) = s.visible_base_shared();
+        let mut view: HashSet<PhotoId> = shown.iter().copied().collect();
+        for id in shown.iter() {
+            if let Some(stack) = s.catalog.stack_of(*id) {
+                view.extend(stack.photos.iter().copied());
+            }
+        }
+        view
+    }
+
+    /// Make the scan's queue: when it ran dry with the catalog changed since, and, while photos are waiting in it, when
+    /// the grid's source or filters changed since it was made. The grid's photos that need work come first, then the
+    /// rest of the library ([`pending`]). The photos a worker is busy with are not queued twice.
+    fn fill_queue(s: &mut Session) {
+        // what the grid asks for: it changes with the source or a filter, not when an edit changes which photos match
+        let asked = format!("{:?}|{:?}|{:?}|{:?}", s.source, s.filter, s.browse, s.library_folder);
+        let view_changed = !s.faces.queue.is_empty() && s.faces.queue_view.as_ref() != Some(&asked);
+        let ran_dry = s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision);
+        if !view_changed && !ran_dry {
+            return;
+        }
+        let view = view_photos(s);
+        let mut queue = pending(s, &[], &view, true);
+        queue.retain(|id| !s.faces.in_flight.contains(id));
+        // the queue is taken from the end, so it is made last first
+        queue.reverse();
+        s.faces.queue = queue;
+        s.faces.queue_stamp = Some(s.catalog.revision);
+        s.faces.queue_view = Some(asked);
+    }
+
     pub fn index(s: &mut Session, p: &Value) -> Result<Value> {
         const C: &str = "faces.index";
         let embedder = current(s, C)?;
         collect(s);
         let budget = Duration::from_millis(p.get("budgetMs").and_then(Value::as_u64).unwrap_or(200).min(600_000));
         let first: Vec<PhotoId> = super::super::photo_ids(p, C)?.unwrap_or_default();
-        let todo = pending(s, &first, false);
+        let todo = pending(s, &first, &HashSet::new(), false);
         let started = Instant::now();
         let (mut embedded, mut failed, mut done) = (0, 0, 0);
         for id in &todo {
@@ -574,7 +615,7 @@ mod imp {
         // `scope: "visible"` looks only at the photos the current filter shows (say one year, or one album)
         let scope: Option<std::collections::HashSet<PhotoId>> = (str_scope(p) == Some("visible")).then(|| s.visible_cloned().into_iter().collect());
         let in_scope = |id: PhotoId| scope.as_ref().is_none_or(|v| v.contains(&id));
-        let todo: Vec<PhotoId> = pending(s, &[], false).into_iter().filter(|id| in_scope(*id)).collect();
+        let todo: Vec<PhotoId> = pending(s, &[], &HashSet::new(), false).into_iter().filter(|id| in_scope(*id)).collect();
         let mut done = 0;
         for id in &todo {
             if started.elapsed() >= budget {
@@ -699,13 +740,7 @@ mod imp {
             }
             s.faces.saved_at = Some(Instant::now());
         }
-        if s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision) {
-            // the queue is taken from the end, so it is made last first
-            let mut queue = pending(s, &[], true);
-            queue.reverse();
-            s.faces.queue = queue;
-            s.faces.queue_stamp = Some(s.catalog.revision);
-        }
+        fill_queue(s);
         if target > 0 && s.faces.worker.is_none() && !s.faces.queue.is_empty() {
             s.faces.worker = Worker::start(max_workers());
         }
@@ -910,7 +945,7 @@ mod imp {
         // the photos asked about are embedded first, then the named faces they are compared with, within the budget
         let budget = Duration::from_millis(p.get("budgetMs").and_then(Value::as_u64).unwrap_or(1500).min(600_000));
         let started = Instant::now();
-        let todo = pending(s, &targets, false);
+        let todo = pending(s, &targets, &HashSet::new(), false);
         let mut done = 0;
         for id in &todo {
             // a budget of zero only looks at what is already embedded
@@ -1020,7 +1055,7 @@ mod imp {
             ingest(&mut s, done);
             assert!(!s.faces.scanned.contains(a.0), "not remembered as searched: the file may come back");
             assert!(!needs_search(&s, s.catalog.photo(a).unwrap()), "but not retried on every pass");
-            assert!(!pending(&s, &[], true).contains(&a));
+            assert!(!pending(&s, &[], &HashSet::new(), true).contains(&a));
             let _ = std::fs::remove_dir_all(&d);
         }
 
@@ -1036,7 +1071,7 @@ mod imp {
             s.catalog.apply(Op::AddPhoto { photo: Box::new(clip) }).unwrap();
             assert!(needs_search(&s, s.catalog.photo(a).unwrap()), "a photo is searched");
             assert!(!needs_search(&s, s.catalog.photo(id).unwrap()));
-            assert!(!pending(&s, &[], true).contains(&id));
+            assert!(!pending(&s, &[], &HashSet::new(), true).contains(&id));
             let _ = std::fs::remove_dir_all(&d);
         }
 
@@ -1048,8 +1083,8 @@ mod imp {
             let (a, b) = two_photos(&s);
             set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.5, None)]);
             // `faces.index` embeds what is boxed; only the scan (search = true) also searches the rest, last
-            assert_eq!(pending(&s, &[], false), vec![b]);
-            let scan = pending(&s, &[], true);
+            assert_eq!(pending(&s, &[], &HashSet::new(), false), vec![b]);
+            let scan = pending(&s, &[], &HashSet::new(), true);
             assert_eq!(scan.first(), Some(&b), "named faces first");
             assert!(scan.contains(&a) && scan.len() > 2, "the unsearched photos follow");
             assert!(prepare(&mut s, a, false).is_none(), "nothing to embed in a photo without boxes");
@@ -1061,7 +1096,92 @@ mod imp {
             assert!(prepare(&mut s, b, true).is_some_and(|p| !p.detect && p.todo.len() == 2), "a photo with boxes is not searched");
             // once searched, a photo is not searched again
             s.faces.scanned.insert(a.0);
-            assert!(!pending(&s, &[], true).contains(&a));
+            assert!(!pending(&s, &[], &HashSet::new(), true).contains(&a));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Four photos with faces to embed (`p0` unnamed, `p1` Ann, `p2` unnamed, `p3` Bob) and `p4` that only needs searching.
+        fn five_photos(s: &mut Session) -> Vec<PhotoId> {
+            let mut ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+            ids.sort();
+            set_regions(s, ids[0], vec![region(0.1, None)]);
+            set_regions(s, ids[1], vec![region(0.1, Some("Ann"))]);
+            set_regions(s, ids[2], vec![region(0.1, None)]);
+            set_regions(s, ids[3], vec![region(0.1, Some("Bob"))]);
+            ids.truncate(5);
+            ids
+        }
+
+        fn album_of(s: &mut Session, name: &str, photos: &[PhotoId]) -> crate::LibrarySource {
+            let id = s.execute("album.create", &json!({"name": name})).unwrap()["id"].as_u64().unwrap();
+            let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
+            s.execute("album.addPhotos", &json!({"id": id, "ids": ids})).unwrap();
+            crate::LibrarySource::Album(lightcraft_catalog::AlbumId(id))
+        }
+
+        /// The queue in the order the scan takes it.
+        fn next_up(s: &Session) -> Vec<PhotoId> {
+            s.faces.queue.iter().rev().copied().collect()
+        }
+
+        #[test]
+        fn the_scan_does_the_photos_of_the_view_first_those_with_named_faces_first_among_them() {
+            let (mut s, d) = loaded("scan-view");
+            let p = five_photos(&mut s);
+            // the whole library in the grid: named faces first, then the rest, then the photos that only need searching
+            fill_queue(&mut s);
+            assert_eq!(&next_up(&s)[..4], &[p[1], p[3], p[0], p[2]]);
+            // an album of the unnamed p2, Bob's p3 and the search-only p4: they come first, p3 before p2 before p4,
+            // then everything else as before
+            s.source = album_of(&mut s, "Set", &[p[2], p[3], p[4]]);
+            fill_queue(&mut s);
+            let queue = next_up(&s);
+            assert_eq!(&queue[..5], &[p[3], p[2], p[4], p[1], p[0]], "{queue:?}");
+            assert!(queue.len() > 5, "the other photos that need searching follow");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn the_queue_follows_the_grid_to_another_source_or_filter_and_is_otherwise_left_alone() {
+            let (mut s, d) = loaded("scan-view-change");
+            let p = five_photos(&mut s);
+            let first = album_of(&mut s, "First", &[p[2]]);
+            let second = album_of(&mut s, "Second", &[p[0]]);
+            s.source = first;
+            fill_queue(&mut s);
+            assert_eq!(next_up(&s).first(), Some(&p[2]));
+            // photos are waiting and the grid asks the same: the queue is left alone
+            let before = next_up(&s).len();
+            s.faces.queue.pop();
+            fill_queue(&mut s);
+            assert_eq!(next_up(&s).len(), before - 1);
+            // the grid asks for something else: the queue is made again at once
+            s.source = second;
+            fill_queue(&mut s);
+            assert_eq!(next_up(&s).first(), Some(&p[0]));
+            // so does a filter: only Ann's photo is shown now
+            s.source = crate::LibrarySource::All;
+            s.filter.person = Some("Ann".into());
+            fill_queue(&mut s);
+            assert_eq!(next_up(&s).first(), Some(&p[1]));
+            // a photo a worker is busy with is not queued again
+            s.faces.in_flight.insert(p[1]);
+            s.filter.person = Some("Bob".into());
+            fill_queue(&mut s);
+            assert!(next_up(&s).first() == Some(&p[3]) && !next_up(&s).contains(&p[1]));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_collapsed_stack_in_the_grid_brings_all_its_photos_forward() {
+            let (mut s, d) = loaded("scan-view-stack");
+            let p = five_photos(&mut s);
+            s.execute("stack.group", &json!({"ids": [p[4].0, p[2].0], "top": p[4].0})).unwrap();
+            assert!(s.catalog.stack_of(p[2]).is_some_and(|stack| stack.collapsed && stack.photos.first() == Some(&p[4])), "p2 is under p4");
+            s.source = album_of(&mut s, "Set", &[p[4], p[2]]);
+            assert!(!s.visible_cloned().contains(&p[2]), "the grid shows the top of the stack alone");
+            fill_queue(&mut s);
+            assert_eq!(&next_up(&s)[..2], &[p[2], p[4]], "both are first: the one with a face to embed, then the one to search");
             let _ = std::fs::remove_dir_all(&d);
         }
 
