@@ -30,6 +30,11 @@ use crate::widgets::register;
 pub const HEIGHT: f32 = 40.0;
 /// Bar width (points) below which the controls take two rows.
 const WIDE: f32 = 1380.0;
+/// The width (points) below which the bar takes two rows while it shows film pickers: what its controls need without
+/// them, plus [`FILM_PICKER`] for each (the one-row bar is wider than [`WIDE`] says once the pickers are on it).
+const WIDE_FILM: f32 = 1620.0;
+/// What each film picker adds to the width the one-row bar needs.
+const FILM_PICKER: f32 = 120.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -40,7 +45,7 @@ fn filter(app: &mut LightcraftApp, patch: Value) {
 
 /// Whether this pass draws nothing the user can reach: a sizing or measuring run publishes no
 /// automation names and runs no command.
-fn measuring(ui: &egui::Ui) -> bool {
+pub(crate) fn measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
 }
 
@@ -91,7 +96,7 @@ fn toggle(ui: &mut egui::Ui, id: &str, on: bool, tip: &str, glyph: FilterGlyph) 
 /// A dropdown face: the framework push button showing `text` and the menu chevron, lit while its
 /// filter `active`, published as `dropdown:<id>`. The caller hangs a framework menu from the
 /// returned response.
-fn dropdown_face(ui: &mut egui::Ui, id: &str, text: &str, active: bool) -> egui::Response {
+pub(crate) fn dropdown_face(ui: &mut egui::Ui, id: &str, text: &str, active: bool) -> egui::Response {
     let shown = Button::new(text.to_owned())
         .id(egui::Id::unique(("filter-dropdown", id)))
         .size(craft::theme::ControlSize::Sm)
@@ -136,7 +141,7 @@ fn menu_closed(ui: &egui::Ui, opener: &egui::Response, closed: bool) {
 
 /// One row of a value menu: radio-marked while `checked`, the lead when the menu opens. `caption` is
 /// shown as it is (it may be a user's keyword or camera name). True when the row ran.
-fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checked: bool) -> bool {
+pub(crate) fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checked: bool) -> bool {
     let row = MenuItem::new(caption.replace('&', "&&")).id_salt(salt).entry_checked(checked);
     let row = if checked { row.default_stop() } else { row };
     let out = row.show(ui);
@@ -145,7 +150,7 @@ fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checke
 
 /// A dropdown showing `current`; `items` are (label, filter patch, selected).
 fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, current: &str, active: bool, items: Vec<(String, Value, bool)>) {
-    let user_names = matches!(id, "camera" | "lens" | "keyword");
+    let user_names = matches!(id, "camera" | "lens" | "keyword" | "filmStock" | "filmCamera" | "filmLens");
     let shown = if active && user_names {
         current.to_owned()
     } else if active && id == "missing" {
@@ -324,10 +329,22 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
     }
 }
 
+/// How many film pickers the bar shows: those whose field the library holds a value of, or the filter is set on.
+fn film_pickers_shown(app: &mut LightcraftApp) -> usize {
+    let values = app.caches.filter_values(&app.session.catalog);
+    let f = &app.session.filter;
+    [(&values.film_stocks, &f.film_stock), (&values.film_cameras, &f.film_camera), (&values.film_lenses, &f.film_lens)]
+        .into_iter()
+        .filter(|(values, current)| !values.is_empty() || current.is_some())
+        .count()
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // one row when there is room, else the metadata pickers and actions go to a second row
-    let two_rows = ui.available_width() < WIDE;
+    let film_pickers = film_pickers_shown(app);
+    let one_row_from = if film_pickers == 0 { WIDE } else { WIDE_FILM + film_pickers as f32 * FILM_PICKER };
+    let two_rows = ui.available_width() < one_row_from;
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), if two_rows { 2.0 * HEIGHT - 8.0 } else { HEIGHT }), Sense::hover());
     ui.painter().rect_filled(bar, 0.0, t.chrome);
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.divider));
@@ -475,12 +492,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // metadata pickers
     let ui: &mut egui::Ui = if two_rows { &mut row2 } else { &mut row1 };
     let values = app.caches.filter_values(&app.session.catalog);
-    let (cameras, lenses, keywords) = (values.cameras.clone(), values.lenses.clone(), values.keywords.clone());
     for (id, key, all_label, current, values) in [
-        ("camera", "camera", "Camera", f.camera.clone(), cameras),
-        ("lens", "lens", "Lens", f.lens.clone(), lenses),
-        ("keyword", "keyword", "Keyword", f.keyword.clone(), keywords),
+        ("camera", "camera", "Camera", f.camera.clone(), values.cameras.clone()),
+        ("lens", "lens", "Lens", f.lens.clone(), values.lenses.clone()),
+        ("keyword", "keyword", "Keyword", f.keyword.clone(), values.keywords.clone()),
+        ("filmStock", "filmStock", "Film stock", f.film_stock.clone(), values.film_stocks.clone()),
+        ("filmCamera", "filmCamera", "Film camera", f.film_camera.clone(), values.film_cameras.clone()),
+        ("filmLens", "filmLens", "Film lens", f.film_lens.clone(), values.film_lenses.clone()),
     ] {
+        // the film pickers appear once the library holds a film note to pick
+        if values.is_empty() && current.is_none() && id.starts_with("film") {
+            continue;
+        }
         let mut items = vec![(format!("Any {}", all_label.to_lowercase()), json!({key: Value::Null}), current.is_none())];
         items.extend(values.into_iter().map(|v| (v.clone(), json!({key: v.clone()}), current.as_deref() == Some(v.as_str()))));
         let shown = current.clone().unwrap_or_else(|| all_label.to_string());
