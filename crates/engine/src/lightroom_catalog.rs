@@ -265,6 +265,10 @@ pub struct CatalogPhoto {
     pub keywords: Vec<String>,
     pub history: Vec<Row>,
     pub snapshots: Vec<Row>,
+    /// The caption Lightroom shows, from its `AgLibraryIPTC` table: it can be missing from the cached XMP packet
+    /// ([`CatalogPhoto::xmp`]) Lightroom keeps for the image (issue #4043). Empty when the table has none.
+    #[serde(default)]
+    pub caption: String,
     /// Whether `path` may be looked at (derived when the catalog is read; not archived).
     #[serde(skip)]
     pub original: Original,
@@ -559,8 +563,9 @@ pub fn read_source(
     total: &AtomicUsize,
     done: &AtomicUsize,
 ) -> Result<CatalogImport, String> {
-    // 13 catalog tables plus one validation stage; ImportJob adds one unit per original path.
-    total.store(14, Ordering::Relaxed);
+    // 13 catalog tables, the optional IPTC table (captions, #4043) and one validation stage; ImportJob adds one unit
+    // per original path.
+    total.store(15, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
     ensure_read_active(cancel)?;
     if crate::lightroom_backup::is_backup(path) {
@@ -617,6 +622,14 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let roots: HashMap<_, _> = table("AgLibraryRootFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let folders: HashMap<_, _> = table("AgLibraryFolder", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let files: HashMap<_, _> = table("AgLibraryFile", true, &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
+    // the caption each image has in Lightroom's own IPTC table (the cached XMP below may not restate it)
+    let mut captions: HashMap<_, _> = optional_table("AgLibraryIPTC", &mut warnings)?
+        .into_iter()
+        .filter_map(|r| {
+            let caption = text(&r, "caption");
+            (!caption.trim().is_empty()).then(|| (number(&r, "image"), caption.to_string()))
+        })
+        .collect();
     let develops: HashMap<_, _> = optional_table("Adobe_imageDevelopSettings", &mut warnings)?
         .into_iter()
         .map(|r| (number(&r, "image"), (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
@@ -766,6 +779,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             keywords: keywords.remove(&id).unwrap_or_default(),
             history: history.remove(&id).unwrap_or_default(),
             snapshots: snapshots.remove(&id).unwrap_or_default(),
+            caption: captions.remove(&id).unwrap_or_default(),
             original,
         });
     }
@@ -874,8 +888,12 @@ fn mapped_settings(
     }
     // Catalog Lua names the component inversion `Inverted` while XMP's is `MaskInverted`;
     // rename it so an inverted mask keeps its inversion instead of importing as normal.
+    // LR4 catalogs name a brush's settings `BrushRadius`/`BrushFeather`/`BrushFlow`/
+    // `BrushDensity`/`BrushDabs`; rename them to the modern `Mask/Paint` names so size,
+    // feather, flow and density do not fall back to defaults.
     for v in values.values_mut() {
         alias_catalog_inverted(v);
+        alias_legacy_brush(v);
     }
     // Mask edges are fractions of the stored image, like the crop's, so radii go to long-edge units
     // with its aspect: `aspect` is the photo's in LightCraft, which is the shown one for a photo
@@ -1000,6 +1018,50 @@ fn alias_catalog_inverted(v: &mut lightcraft_meta::XmpValue) {
                 map.insert("crs:MaskInverted".into(), inverted);
             }
             map.values_mut().for_each(alias_catalog_inverted);
+        }
+        XmpValue::Text(_) => {}
+    }
+}
+
+/// Rename legacy LR4 brush fields to modern `Mask/Paint` names (see [`mapped_settings`]).
+/// Modern names already present win. `BrushFeather` is a feather fraction, while `CenterWeight`
+/// (which the mask reader turns into the feather) is the brush's hardness, so it is stored as
+/// `1 - feather`; a value that is not a number is dropped, leaving the default feather.
+fn alias_legacy_brush(v: &mut lightcraft_meta::XmpValue) {
+    use lightcraft_meta::XmpValue;
+    match v {
+        XmpValue::Array(items) => items.iter_mut().for_each(alias_legacy_brush),
+        XmpValue::Struct(map) => {
+            const ALIASES: [(&str, &str); 5] = [
+                ("crs:BrushRadius", "crs:Radius"),
+                ("crs:BrushFeather", "crs:CenterWeight"),
+                ("crs:BrushFlow", "crs:Flow"),
+                ("crs:BrushDensity", "crs:MaskValue"),
+                ("crs:BrushDabs", "crs:Dabs"),
+            ];
+            for (legacy, modern) in ALIASES {
+                // A modern field that exists but is empty is not usable, so the
+                // legacy value replaces it instead of being discarded.
+                let modern_usable = map.get(modern).is_some_and(|v| match v {
+                    XmpValue::Text(s) => !s.is_empty(),
+                    _ => true,
+                });
+                if let Some(value) = map.remove(legacy) {
+                    if modern_usable {
+                        // modern value is usable and wins; the legacy field is dropped
+                        continue;
+                    }
+                    map.remove(modern);
+                    if legacy == "crs:BrushFeather" {
+                        if let Some(f) = value.text().and_then(crate::crs::parse_num) {
+                            map.insert(modern.into(), XmpValue::Text((1.0 - f).to_string()));
+                        }
+                    } else {
+                        map.insert(modern.into(), value);
+                    }
+                }
+            }
+            map.values_mut().for_each(alias_legacy_brush);
         }
         XmpValue::Text(_) => {}
     }
@@ -1401,6 +1463,13 @@ fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFra
     Ok(())
 }
 
+/// Lightroom's own caption, over the cached packet's (which can lack it or be older, #4043).
+fn apply_caption(p: &mut Photo, src: &CatalogPhoto) {
+    if !src.caption.is_empty() {
+        p.meta.caption = src.caption.clone();
+    }
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1522,7 +1591,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     focus: m.focus.clone(),
                     ..Default::default()
                 };
-                crate::import::FileFacts { meta, ..Default::default() }
+                crate::import::FileFacts { meta, proraw_local_tone: duplicate.proraw_local_tone, ..Default::default() }
             });
             // as a file import of it: its file's metadata and capture time, the import defaults
             // (as-shot white balance, embedded lens corrections, the default preset), its XMP
@@ -1580,6 +1649,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 warnings.push(format!("image {} XMP: {e}", src.source_id));
             }
         }
+        // Lightroom's own caption, over the cached packet's (which can lack it or be older)
+        apply_caption(&mut p, src);
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
         p.flag = match number(&src.image, "pick") {
             1 => Flag::Pick,
@@ -1627,10 +1698,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let photo_id = p.id;
         // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
         // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
-        // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first.
-        if s.catalog.photo(p.id).is_some()
-            && let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none())
-        {
+        // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first. A new
+        // record can carry the same value from its file or from the master it was cloned from, and
+        // `AddPhoto` does not check it, so clear it there too.
+        if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
             warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
             p.captured = None;
         }

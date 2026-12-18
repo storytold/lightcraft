@@ -300,8 +300,10 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
 /// The framework's own window keys LightCraft's keymap gives to its commands: Classic's F6 hides the filmstrip, so
 /// the framework's pane move (F6 / Shift+F6) and menu-bar key (F10) are unbound wherever a LightCraft binding or
 /// alias uses the same key. Without this the key stage takes the press for the pane move and the app never sees it.
+/// Its Quit key is always unbound: LightCraft's own Quit asks about unfinished work, and the framework's would close the
+/// window when the app takes the frame's output (`LightcraftApp::open_requested_links`).
 pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::commands::CommandInput {
-    use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand};
+    use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
     let uses = |sc: &str| {
         let chord = parse(sc);
         chord.is_some()
@@ -312,6 +314,7 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
         .into_iter()
         .filter(|(_, sc)| uses(sc))
         .map(|(command, _)| command.id())
+        .chain([QuitCommand::Quit.id()])
         .collect();
     // One `Arc` per unbound set: the runtime rebuilds its keymap only when the `Arc` changes.
     static LAST: std::sync::Mutex<Option<(Vec<&'static str>, std::sync::Arc<craft::keymap::Overrides>)>> = std::sync::Mutex::new(None);
@@ -616,7 +619,7 @@ pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
 }
 
 /// Dispatch the global shortcut pass. It yields while a dialog, prompt, blocking library window,
-/// text field, name edit or shortcut recording owns input, then fires saved command bindings,
+/// library waiting to open, text field, name edit or shortcut recording owns input, then fires saved command bindings,
 /// aliases and fixed photo keys, respecting native menu ownership and open popups.
 pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // Left/Right the value-hover pass took from the input: taken now, so they are consumed even when this pass
@@ -649,8 +652,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // pointer, so without this a rating or navigation shortcut would still act behind it. The
     // blocking library window (error or launch list) owns all app shortcuts for every settled
     // frame, not only its shield pass; its own list keys are consumed earlier by
-    // `library_problem::logic`, and its buttons remain reachable through the control channel.
-    if app.ui.dialog.is_some() || crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
+    // `library_problem::logic`, and its buttons remain reachable through the control channel. A
+    // library waiting to open (its message covers the window) owns them too (#2718).
+    if app.ui.dialog.is_some()
+        || crate::panels::notices::blocks_input(app)
+        || crate::panels::library_problem::blocks_dialog_input(app)
+        || crate::library_open::blocks_input(app)
+    {
         return;
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
@@ -720,7 +728,8 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut input = ctx.input(|i| i.clone());
     input.events = held;
     let popup_open = popup_open(app, ctx);
-    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false);
+    let side_buttons_ignored = side_buttons_ignored(app, ctx);
+    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false, side_buttons_ignored);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
         let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
@@ -775,22 +784,32 @@ fn pressed_commands(
         }
         !window_edits.is_empty()
     });
-    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent))
+    let side_buttons_ignored = side_buttons_ignored(app, ctx);
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent, side_buttons_ignored))
 }
 
 /// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's
 /// command (Back, which also closes dialogs) waits until nothing is.
 fn popup_open(app: &LightcraftApp, ctx: &egui::Context) -> bool {
-    // an open popup (a menu, a date picker's calendar) closes on Esc itself
-    // (the in-window menu bar's menus are the framework's, not egui popups)
-    let popup_open = egui::Popup::is_any_open(ctx)
-        || craft::ui::menu::bar::is_open(ctx)
-        || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
     // Esc that just took a text field's focus away (it gives back the field's text) does nothing else
-    let popup_open = popup_open || app.text_focus;
+    let popup_open = menu_open(ctx) || app.text_focus;
     // a drag in progress: Esc gives it up (`LightcraftApp::end_drags`) and does nothing else, even when no
     // button is down any more (a hidden pass can take the release before `end_drags` sees it)
     popup_open || app.ui.drag_active()
+}
+
+/// Whether a popup (a menu, a date picker's calendar) is open: it closes on Esc itself
+/// (the in-window menu bar's menus are the framework's, not egui popups).
+fn menu_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx)
+        || craft::ui::menu::bar::is_open(ctx)
+        || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+}
+
+/// Whether the mouse's Back / Forward buttons are ignored: while a menu is open (its actions are for the photo
+/// it was opened on) and while photos, an album or a keyword are carried.
+fn side_buttons_ignored(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    menu_open(ctx) || app.ui.drag_active()
 }
 
 /// The keys of `i` as commands: the commands to fire, the aliases to run and whether an unmodified H was pressed
@@ -804,6 +823,7 @@ fn pressed_in(
     window_escape: bool,
     popup_open: bool,
     escape_spent: bool,
+    side_buttons_ignored: bool,
 ) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
     let mut fire: Vec<String> = Vec::new();
     // shortcuts the native menu bar handles (it consumes those key presses itself)
@@ -860,6 +880,14 @@ fn pressed_in(
             }
         }
         fixed_photo_keys(i, &native, &taken, grid_navigation, &mut fire);
+        // the mouse's Back / Forward buttons always run Previous / Next Photo, one step per press in the
+        // order pressed (issue #3303); not while a button is down (a slider, handle or pan drag would go
+        // on with the next photo) or `side_buttons_ignored`
+        if !side_buttons_ignored && !i.pointer.any_down() {
+            for button in &app.side_button_presses {
+                fire.push(if *button == egui::PointerButton::Extra1 { "library.previous" } else { "library.next" }.to_string());
+            }
+        }
         h_press = matches(i, Modifiers::NONE, Key::H) && !native("H") && !taken.contains(&(Modifiers::NONE, Key::H));
     }
     (fire, aliased, h_press)

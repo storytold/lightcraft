@@ -159,7 +159,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "unsaved": app.session.unsaved().map(|(n, e)| json!({"ops": n, "error": e})),
         "libraryProblem": app.library_problem.as_ref().map(crate::panels::library_problem::LibraryProblem::to_json),
         "scan": app.scan.as_ref().map(crate::import::ScanTask::status),
-        "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "last": app.last_export_result},
+        "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "queued": crate::export_task::waiting(app), "last": app.last_export_result},
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
         "tasks": app.tasks.labels(),
         // every long-running task in flight and every task waiting in line (`activity.list`); the stack draws the running ones
@@ -379,6 +379,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(id, "library.inspectLightroom" | "library.importLightroom") && params.get("wait").and_then(Value::as_bool) == Some(true) {
+                // the task runs on a worker: answered when it is done, not by holding this thread
+                let started = crate::lightroom_import::ask(app, id, &params, req.reply.clone());
+                ctx.request_repaint();
+                return started;
+            }
             if id == "library.findSimilar" {
                 // reads every photo: on a worker thread, answered when it is done
                 let started = crate::find_similar::ask(app, &params, req.reply.clone());
@@ -445,6 +452,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             lightcraft_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
+                    // the programs Edit In starts are the user's to choose, never a client's (#2551)
+                    let (now, asked) = (&app.ui.settings, &u.settings);
+                    if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
+                        return err(
+                            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings → External Editing, not by a client",
+                        );
+                    }
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
                     }
@@ -471,6 +485,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
                     u.second_follow = app.ui.second_follow;
+                    u.masks_hidden = app.ui.masks_hidden.clone();
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;
@@ -487,11 +502,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_photo = app.ui.crop_pan_photo;
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
+                    u.keep_picked_aspect(&app.ui);
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    app.end_stale_mask_preview();
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn
                         app.ui.note_right();
@@ -523,6 +540,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                                 | crate::state::Dialog::SaveEffect { .. }
                                 | crate::state::Dialog::CaptureTime { .. }
                                 | crate::state::Dialog::LensDatabase { .. }
+                                // a report that can't be written or opened keeps what was typed (#1128 review)
+                                | crate::state::Dialog::ReportBug { .. }
                                 | crate::state::Dialog::TextPrompt { .. }
                         )))
                     || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
@@ -680,9 +699,16 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         return Err(NO_EXPORT_FOLDER.into());
     }
     let to = Destination { dir: dir.clone(), exact };
-    // Add to Apple Photos: refused here, before anything is written, when it can't be done
-    let after = app.session.after_export(&opts)?;
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
+    // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
+    // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965), and
+    // is refused now only for what it could never do.
+    let after = if background && crate::export_task::exports_waiting_or_running(app) {
+        app.session.check_after_export(&opts)?;
+        None
+    } else {
+        Some(app.session.after_export(&opts)?)
+    };
     // `{album}` in the subfolder that comes out empty: in the result, and in what the background export says when
     // it ends (the Export dialog, Export with Previous, Export with Preset)
     let warning = lightcraft_engine::export::subfolder_album_warning_for(&app.session, &opts, &to, &ids);
@@ -690,6 +716,10 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
         crate::export_task::start(app, items, opts, to, after, warning.clone())?
     } else {
+        let after = match after {
+            Some(after) => after,
+            None => app.session.after_export(&opts)?,
+        };
         let w = app.services.write.as_mut().ok_or("no writer")?;
         let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), lightcraft_engine::export::Disk::native())?;
         let mut out = json!({"files": files});
@@ -745,6 +775,9 @@ pub(crate) fn check_gesture_numbers(method: &str, p: &Value) -> Result<(), Strin
 pub(crate) struct ClipboardFacts {
     barrier: Option<&'static str>,
     focused: bool,
+    /// The focus is on a field naming a program Edit In starts: no paste from the system
+    /// clipboard goes there, since the host's answer would pass for the user's own (#2551).
+    program: bool,
 }
 impl ClipboardFacts {
     pub(crate) fn capture(app: &LightcraftApp, ctx: &egui::Context) -> Self {
@@ -755,7 +788,7 @@ impl ClipboardFacts {
         } else {
             None
         };
-        Self { barrier, focused: ctx.text_edit_focused() }
+        Self { barrier, focused: ctx.text_edit_focused(), program: crate::dialogs::settings::program_field_focused(ctx) }
     }
     fn check(self) -> Result<(), String> {
         if let Some(barrier) = self.barrier {
@@ -781,7 +814,7 @@ impl ClipboardFacts {
         if !eligible {
             return false;
         }
-        if self.check().is_err() {
+        if self.check().is_err() || self.program {
             return false;
         }
         let Some(viewport) = output.viewport_output.get_mut(&owner) else { return false };
@@ -955,11 +988,22 @@ pub(crate) fn gesture_events_at(
                 Some("copy") => app.synthetic.push(egui::Event::Copy),
                 Some("paste") => match s("text") {
                     Some(text) => app.synthetic.push(egui::Event::Paste(text.to_string())),
-                    None => match paste {
-                        PasteDispatch::Context => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-                        PasteDispatch::OwnOutput(true) => {}
-                        PasteDispatch::OwnOutput(false) => return Err("ui.clipboard: its own paste output is unavailable".into()),
-                    },
+                    // the host's answer would pass for the user's own paste: never into the
+                    // programs Edit In starts (#2551)
+                    None if clipboard.program => {
+                        return Err(
+                            "ui.clipboard: no paste from the system clipboard into the programs Edit In starts: the user chooses those in Settings → External Editing".into(),
+                        );
+                    }
+                    None => {
+                        match paste {
+                            PasteDispatch::Context => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                            PasteDispatch::OwnOutput(true) => {}
+                            PasteDispatch::OwnOutput(false) => return Err("ui.clipboard: its own paste output is unavailable".into()),
+                        }
+                        // the user's click may move the focus into one of those before the host's answer comes
+                        app.client_pastes_asked = app.client_pastes_asked.saturating_add(1);
+                    }
                 },
                 _ => return Err("ui.clipboard: `action` is cut, copy or paste".into()),
             }
@@ -1078,7 +1122,7 @@ mod completion_clipboard_tests {
     fn captured_clipboard_eligibility_and_exact_witness_do_not_revalidate_or_reemit() {
         let ctx = egui::Context::default();
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
-        let own = super::ClipboardFacts { barrier: None, focused: true };
+        let own = super::ClipboardFacts { barrier: None, focused: true, program: false };
         app.notices.push(crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "newer prompt"));
         let params = serde_json::json!({"action": "paste"});
         assert!(super::gesture_events(&mut app, &ctx, "ui.clipboard", &params).is_err(), "legacy caller uses current barrier");
