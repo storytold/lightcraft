@@ -89,7 +89,12 @@ impl LightcraftApp {
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }
+        self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+        if self.ui.right != crate::state::RightPanel::Edit || self.ui.fullscreen || self.ui.scopes.is_empty() {
+            self.ui.scope_region.selecting = false;
+        }
         self.renderer.measure_scope = self.ui.scopes.front();
+        self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -357,6 +362,9 @@ impl LightcraftApp {
             crate::find_similar::library_changed(self);
             // the aspect ratios picked per photo are of the other library's photos, which share ids with these
             self.ui.crop_aspect_picked.clear();
+            // The control queue may have already set an area on the new library.
+            self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+            self.renderer.scope_region = self.ui.scope_region;
             self.ui.second_follow = crate::state::SecondFollow::Normal;
         }
         self.shown_library = Some(generation);

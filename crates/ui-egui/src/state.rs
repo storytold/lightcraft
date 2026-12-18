@@ -128,6 +128,63 @@ pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
     [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::Rec2020]
 };
 
+/// The scopes share a rectangle on one photo. Never carry it to another photo or save it in preferences.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopeRegion {
+    /// Two libraries can assign the same photo id.
+    pub library: u64,
+    pub photo: Option<lightcraft_catalog::PhotoId>,
+    pub area: Option<lightcraft_engine::scope::ScopeArea>,
+    pub selecting: bool,
+    /// A key of the photo's frame (crop, rotation, flips, orientation) the area is measured in; 0 until seen.
+    pub frame: u64,
+}
+
+impl ScopeRegion {
+    /// Validate the selection between commands as well as between frames. Ordinary
+    /// adjustments keep the same bounds, but a change of crop or perspective does not.
+    pub(crate) fn for_session(self, session: &lightcraft_engine::Session) -> Self {
+        if self.library != session.library_generation() || self.photo != session.active() {
+            return Self::default();
+        }
+        if self.area.is_some()
+            && let Some(settings) = self.photo.and_then(|id| session.develop_of(id))
+        {
+            return self.in_frame(Self::frame_key(&settings));
+        }
+        self
+    }
+
+    pub fn for_photo(self, photo: Option<lightcraft_catalog::PhotoId>) -> Self {
+        if self.photo == photo { self } else { Self::default() }
+    }
+
+    /// A key of what shapes the frame of the photo with these settings (never 0).
+    pub fn frame_key(settings: &lightcraft_develop::DevelopSettings) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        // Disabled geometry renders as the identity regardless of its stored sliders.
+        let neutral = Default::default();
+        let geometry = if settings.section_enabled("geometry") { &settings.geometry } else { &neutral };
+        // The aspect lock constrains the next crop edit. Only the resulting
+        // rectangle, rotation and flips change the pixels under the selection.
+        let crop = &settings.crop;
+        let shape = serde_json::to_string(&(geometry, &crop.geometry, crop.flip_h, crop.flip_v, &settings.orientation)).unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        shape.hash(&mut hasher);
+        hasher.finish() | 1
+    }
+
+    /// The area is fractions of the cropped, rotated frame: when that frame (`key`) changes it covers other
+    /// pixels, so it is cleared (the controls stay as they are).
+    pub fn in_frame(mut self, key: u64) -> Self {
+        if self.frame != 0 && self.frame != key {
+            self.area = None;
+        }
+        self.frame = key;
+        self
+    }
+}
+
 /// The orientation of the vectorscope's chroma axes. The underlying measurement stays the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -407,6 +464,8 @@ pub struct UiState {
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
     /// Waveform); with two or more on they are tabs.
     pub scopes: ScopeStack,
+    #[serde(skip)]
+    pub scope_region: ScopeRegion,
     /// Legacy: the one scope an older settings file saved. Only read: [`UiState::sanitized`] turns it on and in
     /// front in `scopes` when it loads, and it is never written.
     #[serde(rename = "scope", skip_serializing)]
@@ -983,6 +1042,7 @@ impl Default for UiState {
             vectorscope: VectorscopeSettings::default(),
             waveform: WaveformSettings::default(),
             scope_space: lightcraft_engine::pipeline::OutputSpace::Srgb,
+            scope_region: ScopeRegion::default(),
             pixel_values: true,
             pixel_format: PixelFormat::default(),
             soft_proof: false,
@@ -1443,6 +1503,31 @@ mod tests {
 #[cfg(test)]
 mod scope_stack_tests {
     use super::{Scope, ScopeStack};
+
+    #[test]
+    fn unlocking_the_crop_keeps_the_scope_area_until_the_frame_changes() {
+        use super::ScopeRegion;
+        use serde_json::json;
+
+        let mut session = lightcraft_engine::Session::with_demo();
+        let photo = session.active().unwrap();
+        session.execute("crop.aspect", &json!({"aspect": [1, 1]})).unwrap();
+        let settings = session.develop_of(photo).unwrap();
+        let region = ScopeRegion {
+            library: session.library_generation(),
+            photo: Some(photo),
+            area: lightcraft_engine::scope::ScopeArea::new([0.1, 0.2, 0.5, 0.9]),
+            frame: ScopeRegion::frame_key(&settings),
+            selecting: false,
+        };
+        session.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+        let unlocked = session.develop_of(photo).unwrap();
+        assert!(unlocked.crop.aspect.is_none());
+        assert_eq!(unlocked.crop.geometry, settings.crop.geometry);
+        assert!(region.for_session(&session).area.is_some());
+        session.execute("crop.aspect", &json!({"aspect": [3, 2]})).unwrap();
+        assert!(region.for_session(&session).area.is_none());
+    }
 
     /// Hiding the front scope brings the next one in order forward, else the previous; hiding another leaves it.
     #[test]
