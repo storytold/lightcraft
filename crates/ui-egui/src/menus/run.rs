@@ -221,6 +221,50 @@ fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, Strin
     }
 }
 
+/// Refuse `selectArea: true` where the controls would not stay open: they close at once unless the Edit panel is
+/// open, the view is not full screen and a scope (`scope` once `show` is applied, or another one) is on.
+fn scope_selectable(app: &LightcraftApp, command: &str, p: &Value, scope: crate::state::Scope, show: bool) -> Result<(), String> {
+    if p.get("selectArea") != Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    if app.ui.right != crate::state::RightPanel::Edit {
+        return Err(format!("{command}: `selectArea` needs the Edit panel open"));
+    }
+    if app.ui.fullscreen {
+        return Err(format!("{command}: `selectArea` is not available in full screen"));
+    }
+    if !show && !app.ui.scopes.on().iter().any(|s| *s != scope) {
+        return Err(format!("{command}: `selectArea` needs a scope that is on"));
+    }
+    Ok(())
+}
+
+/// Validate the whole change before replacing the current region or switching a scope on.
+fn scope_region_param(app: &LightcraftApp, command: &str, p: &Value) -> Result<Option<crate::state::ScopeRegion>, String> {
+    let selecting = bool_param(command, p, "selectArea")?;
+    if p.get("area").is_none() && selecting.is_none() {
+        return Ok(None);
+    }
+    let photo = app.session.active();
+    let mut region = app.ui.scope_region.for_session(&app.session);
+    region.library = app.session.library_generation();
+    region.photo = photo;
+    if let Some(value) = p.get("area") {
+        region.area = lightcraft_engine::scope::ScopeArea::parse(value).map_err(|why| format!("{command}: {why}"))?;
+        // an area given now is of the frame as it is now
+        if let Some(settings) = photo.and_then(|id| app.session.develop_of(id)) {
+            region.frame = crate::state::ScopeRegion::frame_key(&settings);
+        }
+    }
+    if let Some(select) = selecting {
+        region.selecting = select;
+    }
+    if photo.is_none() && (region.area.is_some() || region.selecting) {
+        return Err(format!("{command}: select a photo first"));
+    }
+    Ok(Some(region))
+}
+
 /// An optional `space` parameter, the colour space the scopes measure in: absent or null is `None`, one of
 /// `srgb`, `displayP3`, `adobeRgb` or `rec2020` is that space, anything else is refused.
 fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engine::pipeline::OutputSpace>, String> {
@@ -236,11 +280,14 @@ fn scope_space_param(command: &str, p: &Value) -> Result<Option<lightcraft_engin
 }
 
 /// `view.vectorscope {show?, skinTones?, rings?, targets?, zoom?: 1 | 2 | 4, color?, extents?, brightness?: low | normal | high,
-/// orientation?: "standard" | "redRight", space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`:
+/// orientation?: "standard" | "redRight", space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020",
+/// area?: [left, top, right, bottom] | null, selectArea?: bool}`:
 /// turns the vectorscope on or off under the histogram (on, it comes to the front) and sets how it draws. With no
 /// params it toggles; a setting alone leaves it on or off as it is. A bad value changes nothing. `space` is the
-/// colour space the scopes measure in (the waveform and the pixel readout too: one setting shared by all). The
-/// result says `show` (on), `front` (in front) and `space`.
+/// colour space the scopes measure in (the waveform and the pixel readout too: one setting shared by all). `area`
+/// (fractions 0 to 1 of the cropped photo, increasing; null for the whole photo) limits both scopes to a rectangle
+/// of the active photo, and `selectArea` opens or closes the controls that edit it. The result says `show` (on),
+/// `front` (in front), `space`, `area` (null for the whole photo) and `selectArea`.
 fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.vectorscope";
     let mut set = app.ui.vectorscope;
@@ -275,18 +322,22 @@ fn vectorscope_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         changed = true;
     }
     let space = scope_space_param(COMMAND, p)?;
-    changed |= space.is_some();
+    let region = scope_region_param(app, COMMAND, p)?;
+    changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Vectorscope, changed)?;
+    scope_selectable(app, COMMAND, p, crate::state::Scope::Vectorscope, show)?;
+    app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.vectorscope = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
     scope_set(app, crate::state::Scope::Vectorscope, show);
     Ok(scope_result(app, crate::state::Scope::Vectorscope, set))
 }
 
-/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020"}`: shows or hides the waveform
+/// `view.waveform {show?, channels?: "luma" | "rgb" | "red" | "green" | "blue", color?, graticule?, clipping?, gain?: 0.25 | 0.5 | 1 | 2 | 4, space?: "srgb" | "displayP3" | "adobeRgb" | "rec2020", area?: [left, top, right, bottom] | null, selectArea?: bool}`: shows or hides the waveform
 /// under the histogram and sets how it draws, as `view.vectorscope` does: with no params it toggles, a setting alone
 /// leaves it on or off as it is, and a bad value changes nothing. `space` is the one colour space all the scopes
-/// measure in, as for `view.vectorscope`. It and the vectorscope can be on together.
+/// measure in, and `area` and `selectArea` are the one rectangle both scopes share, as for `view.vectorscope`. It
+/// and the vectorscope can be on together.
 fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     const COMMAND: &str = "view.waveform";
     let mut set = app.ui.waveform;
@@ -310,8 +361,11 @@ fn waveform_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
         changed = true;
     }
     let space = scope_space_param(COMMAND, p)?;
-    changed |= space.is_some();
+    let region = scope_region_param(app, COMMAND, p)?;
+    changed |= space.is_some() || region.is_some();
     let show = scope_shown_after(app, COMMAND, p, crate::state::Scope::Waveform, changed)?;
+    scope_selectable(app, COMMAND, p, crate::state::Scope::Waveform, show)?;
+    app.ui.scope_region = region.unwrap_or(app.ui.scope_region);
     app.ui.waveform = set;
     app.ui.scope_space = space.unwrap_or(app.ui.scope_space);
     scope_set(app, crate::state::Scope::Waveform, show);
@@ -334,14 +388,18 @@ fn scope_set(app: &mut LightcraftApp, scope: crate::state::Scope, show: bool) {
     }
 }
 
-/// A scope command's result: its settings, whether it is on (`show`), whether it is in front (`front`) and the
-/// colour space the scopes measure in (`space`).
+/// A scope command's result: its settings, whether it is on (`show`), whether it is in front (`front`), the
+/// colour space the scopes measure in (`space`), and the shared rectangle (`area`, null for the whole photo) and
+/// whether its controls are open (`selectArea`).
 fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde::Serialize) -> Value {
     let mut out = serde_json::to_value(set).unwrap_or_default();
     if let Some(o) = out.as_object_mut() {
         o.insert("show".into(), json!(app.ui.scopes.is_on(scope)));
         o.insert("front".into(), json!(app.ui.scopes.front() == Some(scope)));
         o.insert("space".into(), json!(app.ui.scope_space.id()));
+        let region = app.ui.scope_region.for_session(&app.session);
+        o.insert("area".into(), json!(region.area));
+        o.insert("selectArea".into(), json!(region.selecting));
     }
     out
 }
