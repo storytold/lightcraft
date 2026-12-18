@@ -98,7 +98,13 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             }
             if !required.is_empty() {
                 if let Some(existing) = saved.rule_set.take() {
-                    required.insert(0, Rule::Group { group: existing });
+                    if existing.rules.is_empty() {
+                        // Empty sets are valid only at the top level. All and None
+                        // match everything there, while Any matches nothing.
+                        saved.only_none |= existing.mode == Match::Any;
+                    } else {
+                        required.insert(0, Rule::Group { group: existing });
+                    }
                 }
                 saved.rule_set = Some(RuleSet { mode: Match::All, rules: required });
             }
