@@ -671,8 +671,9 @@ pub struct Session {
     pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
-    /// A cleanup worker must keep its copy if catalog file ownership has changed.
-    cleanup_identity: Arc<std::sync::Mutex<bool>>,
+    /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
+    cleanup_identity: Arc<std::sync::Mutex<()>>,
+    cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
@@ -858,6 +859,7 @@ impl Session {
             before: Default::default(),
             import_probes: Default::default(),
             cleanup_identity: Arc::default(),
+            cleanup_changes: Vec::new(),
             folder_changes: None,
             detector_region_edits: Default::default(),
             activity: Default::default(),
@@ -1107,19 +1109,6 @@ impl Session {
         }
     }
 
-    // A worker holding this guard has claimed a duplicate. Never wait for its
-    // file system on the command thread, or publish a new reference during removal.
-    fn invalidate_import_cleanup(&mut self) -> Result<()> {
-        if Arc::weak_count(&self.cleanup_identity) != 0 {
-            *self
-                .cleanup_identity
-                .try_lock()
-                .map_err(|_| EngineError::Other("Duplicate cleanup is in progress. Try again when it finishes.".into()))? = true;
-            self.cleanup_identity = Arc::default();
-        }
-        Ok(())
-    }
-
     /// Convert verified equivalent sensor samples without discarding face results or the scan record.
     pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op, verified: ConversionHashes) -> Result<()> {
         self.commit_op(label, op, true, AutoWb::Refresh, Some(Arc::new(verified)))
@@ -1204,6 +1193,10 @@ impl Session {
         // Retain only the affected IDs while the catalog consumes the operation. Cloning an
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
+        let mut ownership = Vec::new();
+        if !self.cleanup_changes.is_empty() && Arc::weak_count(&self.cleanup_identity) == 0 {
+            self.cleanup_changes.clear();
+        }
         let mut denoise_changed = Vec::new();
         let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
@@ -1212,6 +1205,18 @@ impl Session {
         let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
+            if !self.cleanup_changes.is_empty() {
+                match op {
+                    Op::SetContent { id, .. }
+                    | Op::Relink { id, .. }
+                    | Op::SetFile { id, .. }
+                    | Op::RemovePhoto { id }
+                    | Op::SetLocal { id, .. }
+                    | Op::SetDeleted { id, .. } => ownership.push(*id),
+                    Op::AddPhoto { photo } => ownership.push(photo.id),
+                    _ => {}
+                }
+            }
             match op {
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
@@ -1264,9 +1269,17 @@ impl Session {
                 _ => {}
             }
         }
-        if !invalidated.is_empty() {
-            self.invalidate_import_cleanup()?;
-        }
+        // Never block the command thread on a worker doing file I/O. Only publish
+        // new references after the operation has actually changed the catalog.
+        let claim = if ownership.is_empty() {
+            None
+        } else {
+            Some(
+                self.cleanup_identity
+                    .try_lock()
+                    .map_err(|_| EngineError::Other("Duplicate cleanup is in progress. Try again when it finishes.".into()))?,
+            )
+        };
         let applied = {
             // Hold the discard lock through the catalog change and its retention updates.
             #[cfg(not(target_arch = "wasm32"))]
@@ -1286,6 +1299,14 @@ impl Session {
             }
             applied
         };
+        for id in ownership {
+            let path = self.catalog.photo(id).and_then(|p| match &p.source {
+                lightcraft_catalog::Source::File { path } => Some(path.to_owned()),
+                _ => None,
+            });
+            self.cleanup_changes.retain(|tx| tx.send((id, path.clone())).is_ok());
+        }
+        drop(claim);
         for id in detector_regions_changed {
             *self.detector_region_edits.entry(id).or_default() += 1;
         }
