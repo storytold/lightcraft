@@ -491,6 +491,11 @@ or initializes that name, edited through `field:importAlbumName`. Choosing an ex
 the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
 
+## Crop mask opacity
+
+While cropping, the photo's Crop Mask menu sets the darkness outside the crop. The same preference is
+available as `view.cropMaskOpacity {opacity: 0|20|50|60|80|100}`. It defaults to 60%.
+
 ## Panel docking
 
 Library, Tools, and Presets panels can be regrouped, split, floated within the app window, closed, and reopened. Tools keeps the current Edit/Crop/Masking mode; the photo view and filmstrip stay together. The document/session view is protected. Layouts, active tabs, panel visibility, and floating rectangles are saved with the app's existing UI preferences under `docking`. The framework records `version`, `layout`, `hidden` and optional `floated` return locations. LightCraft also preserves the optional `saved` layout and the `locked` flag. A workspace without its own `version` reads as version 1. Preferences that predate the app's separate `dockingVersion` start with the default panel arrangement. These operations do not edit document contents.
