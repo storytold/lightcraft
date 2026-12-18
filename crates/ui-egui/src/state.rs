@@ -1290,9 +1290,14 @@ impl UiState {
 
     /// Checks the `scopes` of `ui.set`'s params `p` before they are merged: unlike a settings file, which is read
     /// skipping a scope name it does not know ([`ScopeStack`]), a scope name there that is unknown is an error, and so
-    /// are `tabs` and `frontTab`, which only the settings file holds. An error changes nothing.
+    /// are `tabs` and `frontTab`, which only the settings file holds, and a `scopes` that is not an object. An error
+    /// changes nothing.
     pub(crate) fn check_scopes_patch(p: &serde_json::Value) -> Result<(), String> {
         let Some(scopes) = p.get("scopes") else { return Ok(()) };
+        // anything but an object would take the object's place in the merge and be read by position
+        if !scopes.is_object() {
+            return Err("ui.set: `scopes` must be an object with `on` and `front`".to_string());
+        }
         if let Some(key) = ["tabs", "frontTab"].into_iter().find(|k| scopes.get(k).is_some()) {
             return Err(format!("ui.set: `scopes.{key}` is only in the settings file; give `scopes.on` and `scopes.front`"));
         }

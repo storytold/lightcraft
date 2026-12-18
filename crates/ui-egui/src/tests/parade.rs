@@ -137,7 +137,7 @@ fn the_parade_settings_round_trip_and_garbage_changes_nothing() {
 
 /// `ui.set` reads `scopes` strictly, as before the parade, while a settings file skips a scope name it does not know: an
 /// unknown name in `on` or `front` is an error and changes nothing, and `tabs` and `frontTab`, which only the settings
-/// file holds, are refused rather than taking the place of `on` and `front`.
+/// file holds, are refused rather than taking the place of `on` and `front`; so is a `scopes` that is not an object.
 #[test]
 fn ui_set_refuses_an_unknown_scope_and_the_file_only_fields() {
     let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
@@ -152,6 +152,12 @@ fn ui_set_refuses_an_unknown_scope_and_the_file_only_fields() {
         json!({"scopes": {"on": ["vectorscope"], "front": "vectorscope", "tabs": ["waveform"], "frontTab": "waveform"}}),
         json!({"scopes": {"frontTab": "waveform"}}),
         json!({"histogram": !before.histogram, "scopes": {"on": ["parada"]}}),
+        // `scopes` that is not an object would replace the object and be read by position
+        json!({"histogram": !before.histogram, "scopes": []}),
+        json!({"histogram": !before.histogram, "scopes": ["parada"]}),
+        json!({"scopes": ["waveform", "parade"]}),
+        json!({"scopes": "waveform"}),
+        json!({"scopes": null}),
     ] {
         let r = h.request("ui.set", patch.clone(), T);
         assert_eq!(r["ok"], false, "{patch} is refused: {r}");
