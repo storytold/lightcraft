@@ -214,6 +214,9 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
                     if chosen {
                         // the name the arrows are on (the button's own selected look is too faint to find it by)
                         ui.painter().rect_filled(rect, 4.0, t.hover);
+                        if real {
+                            say_chosen(ui.ctx(), spec.id, rules::label(offer), rect);
+                        }
                     }
                     let b = Button::new(rules::label(offer))
                         .id_salt((spec.id, "pick", &offer.name))
@@ -275,6 +278,22 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
         (true, false) => Outcome::Untouched,
         _ => Outcome::Open,
     }
+}
+
+/// The name the arrows are on, for a screen reader: the keyboard focus stays in the text field, so the name is a live
+/// region, read out when the arrows move to another name. It takes no input and no focus.
+fn say_chosen(ctx: &egui::Context, id: &str, name: String, rect: egui::Rect) {
+    ctx.accesskit_node_builder(egui::Id::unique(("name-box-chosen", id)), |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_value(name);
+        node.set_live(egui::accesskit::Live::Polite);
+        node.set_bounds(egui::accesskit::Rect {
+            x0: f64::from(rect.min.x),
+            y0: f64::from(rect.min.y),
+            x1: f64::from(rect.max.x),
+            y1: f64::from(rect.max.y),
+        });
+    });
 }
 
 /// What saving the box now stores: the listed name chosen with the arrow keys, else the text, in the stored spelling.
