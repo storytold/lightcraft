@@ -19,6 +19,11 @@ fn scan(defects: bool) -> Vec<u8> {
 
 /// [`scan`] with the given specks, and the scratch when `scratch`.
 fn scan_of(specks: &[(f32, f32)], scratch: bool) -> Vec<u8> {
+    scan_depths(&specks.iter().map(|&(x, y)| (x, y, 1.0)).collect::<Vec<_>>(), scratch)
+}
+
+/// [`scan_of`] with a depth for each speck (1: fully dark).
+fn scan_depths(specks: &[(f32, f32, f32)], scratch: bool) -> Vec<u8> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut next = move || {
         state ^= state << 13;
@@ -35,8 +40,8 @@ fn scan_of(specks: &[(f32, f32)], scratch: bool) -> Vec<u8> {
     for i in 0..W * H {
         let (x, y) = ((i % W) as f32 + 0.5, (i / W) as f32 + 0.5);
         let mut dark = 0.0f32;
-        for (cx, cy) in specks.iter().copied() {
-            dark = dark.max((5.0 - (x - cx).hypot(y - cy)).clamp(0.0, 1.0));
+        for (cx, cy, depth) in specks.iter().copied() {
+            dark = dark.max((5.0 - (x - cx).hypot(y - cy)).clamp(0.0, 1.0) * depth);
         }
         if scratch {
             dark = dark.max((2.5 - dist(x, y)).clamp(0.0, 1.0));
@@ -280,4 +285,113 @@ fn a_smart_preview_is_not_searched() {
     let e = super::super::cmd::film_defects::run(&plan, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}).err().expect("refused");
     assert!(e.contains("reconnect"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An existing spot over the point `(x, y)` of the scan.
+fn spot_at(x: f32, y: f32) -> lightcraft_develop::Spot {
+    lightcraft_develop::Spot {
+        mode: lightcraft_develop::SpotMode::Heal,
+        points: vec![lightcraft_geom::Point::new(f64::from(x) / W as f64, f64::from(y) / H as f64)],
+        size: 0.02,
+        feather: 30.0,
+        opacity: 100.0,
+        source_offset: None,
+    }
+}
+
+/// Findings outside the area are refused before the detector's cap: with a limit of four spots, sixteen
+/// stronger specks just outside the area do not use up the findings, and the weaker one inside is added.
+#[test]
+fn findings_outside_the_area_do_not_use_up_the_cap() {
+    // (8 pixels outside the edge of the area, apart from each other)
+    let mut specks: Vec<(f32, f32, f32)> =
+        (0..5).flat_map(|k| [(190.0 + 70.0 * k as f32, 112.0, 1.0), (190.0 + 70.0 * k as f32, 368.0, 1.0)]).collect();
+    specks.extend((0..3).flat_map(|k| [(152.0, 180.0 + 60.0 * k as f32, 1.0), (488.0, 180.0 + 60.0 * k as f32, 1.0)]));
+    specks.push((320.0, 240.0, 0.5));
+    let (mut s, _id, dir) = session_with("cap-area", scan_depths(&specks, false));
+    let area = json!({"pxPerMm": 250, "area": {"x0": 0.25, "y0": 0.25, "x1": 0.75, "y1": 0.75}});
+    let plan = super::super::cmd::film_defects::plan(&mut s, &area, "spot.findFilmDefects").unwrap();
+    let found = super::super::cmd::film_defects::run_capped(&plan, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}, 4).unwrap();
+    assert_eq!(found.spots.len(), 1, "the speck inside the area");
+    let p = found.spots[0].points[0];
+    assert!((p.x - 0.5).abs() < 0.01 && (p.y - 0.5).abs() < 0.01, "{p:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Findings under an existing spot are refused before the detector's cap: when the strongest ones
+/// all have spots already, a weaker one without is still found.
+#[test]
+fn findings_under_existing_spots_do_not_use_up_the_cap() {
+    let strong: Vec<(f32, f32)> = (0..8).map(|k| (80.0 + 70.0 * (k % 4) as f32, 90.0 + 90.0 * (k / 4) as f32)).collect();
+    let mut specks: Vec<(f32, f32, f32)> = strong.iter().map(|&(x, y)| (x, y, 1.0)).collect();
+    specks.push((500.0, 400.0, 0.5));
+    let (mut s, id, dir) = session_with("cap-covered", scan_depths(&specks, false));
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.spots.extend(strong.iter().map(|&(x, y)| spot_at(x, y)));
+    s.set_develop(id, d, "spots").unwrap();
+    let plan = super::super::cmd::film_defects::plan(&mut s, &json!({"pxPerMm": 250}), "spot.findFilmDefects").unwrap();
+    let found = super::super::cmd::film_defects::run_capped(&plan, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}, 2).unwrap();
+    assert_eq!((found.spots.len(), found.duplicates, found.capped), (1, 8, 0), "the uncovered speck");
+    let p = found.spots[0].points[0];
+    assert!((p.x - 500.0 / W as f64).abs() < 0.01 && (p.y - 400.0 / H as f64).abs() < 0.01, "{p:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A scratch that crosses the edge of the area is healed only inside it.
+#[test]
+fn a_stroke_is_clipped_to_the_area() {
+    let (mut s, id, dir) = session_with("clip", scan_of(&[], true));
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "area": {"x0": 0.5, "y0": 0.0, "x1": 1.0, "y1": 1.0}})).unwrap();
+    assert!(r["added"].as_u64().unwrap() >= 1, "{r}");
+    let points: Vec<_> = s.develop_of(id).unwrap().spots.iter().flat_map(|sp| sp.points.clone()).collect();
+    assert!(points.iter().all(|p| p.x >= 0.5), "every point is inside the area: {points:?}");
+    // (the scratch ends at x = 400 of 640)
+    assert!(points.iter().any(|p| p.x > 0.6), "the part inside is healed: {points:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `area: "crop"` searches the crop as it is shown, which lies in the frame rotated by the straighten
+/// angle, and not the same rectangle of the unrotated photo.
+#[test]
+fn the_crop_area_follows_the_straighten_angle() {
+    let (angle, rect) = (30.0f64, [0.7, 0.4, 0.9, 0.6]);
+    // the crop's corners in the photo: the rotated frame turned back about the center
+    let back = lightcraft_geom::Affine::rotate_about(-angle.to_radians(), lightcraft_geom::Point::new(W as f64 / 2.0, H as f64 / 2.0));
+    let at = |x: f64, y: f64| back.apply(lightcraft_geom::Point::new(x * W as f64, y * H as f64));
+    let quad = [at(rect[0], rect[1]), at(rect[2], rect[1]), at(rect[2], rect[3]), at(rect[0], rect[3])];
+    let in_quad = |x: f64, y: f64| {
+        let side = |a: lightcraft_geom::Point, b: lightcraft_geom::Point| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        let signs: Vec<bool> = (0..4).map(|i| side(quad[i], quad[(i + 1) % 4]) > 0.0).collect();
+        signs.iter().all(|v| *v == signs[0])
+    };
+    let in_rect = |x: f64, y: f64| x >= rect[0] * W as f64 && x <= rect[2] * W as f64 && y >= rect[1] * H as f64 && y <= rect[3] * H as f64;
+    // a speck in the crop and outside the same rectangle of the photo, and one the other way round
+    let a = at((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
+    let b = (0.5 * (rect[0] + rect[2]) * W as f64, 0.5 * (rect[1] + rect[3]) * H as f64);
+    assert!(in_quad(a.x, a.y) && !in_rect(a.x, a.y) && in_rect(b.0, b.1) && !in_quad(b.0, b.1), "{a:?} {b:?}");
+    let specks = [(a.x as f32, a.y as f32), (b.0 as f32, b.1 as f32)];
+    let (mut s, id, dir) = session_with("crop-area", scan_of(&specks, false));
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.crop.geometry.rect = lightcraft_geom::Rect::new(rect[0], rect[1], rect[2], rect[3]);
+    d.crop.geometry.angle = angle;
+    s.set_develop(id, d, "crop").unwrap();
+    let found = |s: &mut Session, area: serde_json::Value, x: f64, y: f64| {
+        let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false, "area": area})).unwrap();
+        r["spots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| (v["x"].as_f64().unwrap() - x / W as f64).abs() < 0.01 && (v["y"].as_f64().unwrap() - y / H as f64).abs() < 0.01)
+    };
+    assert!(found(&mut s, json!("crop"), a.x, a.y), "the speck in the crop");
+    assert!(!found(&mut s, json!("crop"), b.0, b.1), "the speck outside the crop");
+    // the rectangle of the unrotated photo is the other way round
+    assert!(!found(&mut s, json!(rect), a.x, a.y) && found(&mut s, json!(rect), b.0, b.1));
+    // without a crop the whole scan is searched
+    let (mut whole, _id, dir2) = session_with("crop-whole", scan_of(&specks, false));
+    let n = |s: &mut Session, p: serde_json::Value| s.execute("spot.findFilmDefects", &p).unwrap()["spots"].as_array().unwrap().len();
+    assert_eq!(n(&mut whole, json!({"pxPerMm": 250, "add": false, "area": "crop"})), 2);
+    assert!(s.execute("spot.findFilmDefects", &json!({"area": "frame"})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
 }

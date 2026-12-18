@@ -50,13 +50,20 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
 `spot.findFilmDefects {sensitivity?, add?, area?, pxPerMm?}`
 
 - `area`: `{x0, y0, x1, y1}` (or an array of four) in the coordinates spots use (the oriented, uncropped
-  photo, 0 to 1). Only that rectangle is searched.
+  photo, 0 to 1), or `"crop"`. Only that region is searched. The crop is stored in the frame rotated by
+  the straighten angle, so `"crop"` maps its four corners into the spots' frame and searches that
+  quadrilateral, not the same rectangle of the unrotated photo. A photo without a crop searches the
+  whole scan.
+- A stroke that crosses the edge of the area is cut there: only its points inside the area become
+  spots (a run of one point is a dot), so nothing is healed outside the area.
 - `add: false` only reports.
-- At most 400 spots per run. Findings inside an existing spot are left out, so a second run adds
-  only what the cap left out of the first. A stroke longer than 16 radii is cut into several spots.
-- Each spot has its source chosen on the scan, beside the defect and clear of every other finding.
+- At most 400 spots per run. Findings outside the area or inside an existing spot are refused before
+  the detector caps its findings, so they do not use up the cap, and a second run adds only what the
+  cap left out of the first. A stroke longer than 16 radii is cut into several spots.
+- Each spot has its source chosen on the scan, beside the defect and clear of every other finding,
+  including the ones that get no spot (outside the area, covered, or left out by the cap).
 - Result: `{spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow,
-  soft, parallel, duplicate}, capped}`.
+  soft, line, parallel, duplicate}, capped}`.
 
 ## Limits
 
