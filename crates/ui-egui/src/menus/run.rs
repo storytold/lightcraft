@@ -2492,7 +2492,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
                 })
                 .unwrap_or_default(),
             None,
-            Some(a),
+            Some((app.session.library_generation(), a)),
         ),
         None => Dialog::smart_rules(
             None,

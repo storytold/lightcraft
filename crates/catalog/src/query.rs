@@ -327,9 +327,8 @@ fn has_person(p: &Photo, name: &str) -> bool {
 }
 
 impl Filter {
-    /// Constraints outside the rule group retained by both a smart album preview and
-    /// `album.setRules` with `replace`. Kind and JPEG are independent constraints.
-    /// Clearing one must keep the other across later edits.
+    /// Constraints outside the editable rule group. The editor sends the retained
+    /// kind explicitly, including on the next save after the JPEG condition is cleared.
     pub fn album_rule_scope(&self) -> Self {
         Self {
             library_folder: self.library_folder.clone(),
