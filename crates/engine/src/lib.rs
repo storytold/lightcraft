@@ -1194,8 +1194,10 @@ impl Session {
                         // A batch can leave a failed measurement without a preview to
                         // check against the next raw decode. Invalidate it on a change
                         // of decode inputs as well as a real change of conversion state.
-                        let profile_changed = p.develop.profile.id != settings.profile.id
-                            && self.media.camera_profile_salt(p, &p.develop.profile.id) != self.media.camera_profile_salt(p, &settings.profile.id);
+                        // (only an imported camera profile is a decode input: a creative profile is applied after decoding)
+                        let camera_salt = |id: &str| if cmd::dcp_profiles::is_dcp_id(id) { self.media.camera_profile_salt(p, id) } else { 0 };
+                        let profile_changed =
+                            p.develop.profile.id != settings.profile.id && camera_salt(&p.develop.profile.id) != camera_salt(&settings.profile.id);
                         let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
                         if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
                             forget_measurements.push(*id);

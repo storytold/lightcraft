@@ -422,6 +422,11 @@ impl LightcraftApp {
                     count = list.len()
                 ),
             };
+            // (the kept-profile notice of the same command stays with it, joined, not replaced)
+            let message = match r.as_ref().ok().and_then(|v| kept_own_profile_text(kept_own_profile_count(v))) {
+                Some(kept) => format!("{message} {kept}"),
+                None => message,
+            };
             let until = self.tick_now() + 6.0;
             self.ui.toast = Some((message, until, None));
         }
