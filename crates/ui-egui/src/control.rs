@@ -441,6 +441,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Ok(s) => s,
                 Err(e) => return err(e),
             };
+            if let Err(e) = crate::UiState::check_scopes_patch(p) {
+                return err(e);
+            }
             let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
             lightcraft_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {

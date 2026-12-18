@@ -134,3 +134,31 @@ fn the_parade_settings_round_trip_and_garbage_changes_nothing() {
     assert!(["Guides", "Graticule", "Clipping", "Gain"].iter().all(|w| text.iter().any(|t| t == w)), "the menu is open: {text:?}");
     assert!(!text.iter().any(|t| t == "Channels"), "no Channels: {text:?}");
 }
+
+/// `ui.set` reads `scopes` strictly, as before the parade, while a settings file skips a scope name it does not know: an
+/// unknown name in `on` or `front` is an error and changes nothing, and `tabs` and `frontTab`, which only the settings
+/// file holds, are refused rather than taking the place of `on` and `front`.
+#[test]
+fn ui_set_refuses_an_unknown_scope_and_the_file_only_fields() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+    let mut h = Headless::new(app, [480.0, 320.0], 1.0);
+    let r = h.request("ui.set", json!({"scopes": {"on": ["waveform", "parade"], "front": "parade"}}), T);
+    assert_eq!(r["ok"], true, "the parade is a scope ui.set knows: {r}");
+    let before = h.app.ui.clone();
+    for patch in [
+        json!({"scopes": {"on": ["waveform", "parada"]}}),
+        json!({"scopes": {"front": "parada"}}),
+        json!({"scopes": {"front": 3}}),
+        json!({"scopes": {"on": ["vectorscope"], "front": "vectorscope", "tabs": ["waveform"], "frontTab": "waveform"}}),
+        json!({"scopes": {"frontTab": "waveform"}}),
+        json!({"histogram": !before.histogram, "scopes": {"on": ["parada"]}}),
+    ] {
+        let r = h.request("ui.set", patch.clone(), T);
+        assert_eq!(r["ok"], false, "{patch} is refused: {r}");
+        assert_eq!(h.app.ui.scopes, before.scopes, "{patch} changes no scope");
+        assert_eq!(h.app.ui.histogram, before.histogram, "{patch} changes nothing else");
+    }
+    let r = h.request("ui.set", json!({"scopes": {"on": ["vectorscope", "parade"], "front": "vectorscope"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!((h.app.ui.scopes.on(), h.app.ui.scopes.front()), (&[Scope::Vectorscope, Scope::Parade][..], Some(Scope::Vectorscope)));
+}

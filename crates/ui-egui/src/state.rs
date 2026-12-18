@@ -1287,6 +1287,25 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+
+    /// Checks the `scopes` of `ui.set`'s params `p` before they are merged: unlike a settings file, which is read
+    /// skipping a scope name it does not know ([`ScopeStack`]), a scope name there that is unknown is an error, and so
+    /// are `tabs` and `frontTab`, which only the settings file holds. An error changes nothing.
+    pub(crate) fn check_scopes_patch(p: &serde_json::Value) -> Result<(), String> {
+        let Some(scopes) = p.get("scopes") else { return Ok(()) };
+        if let Some(key) = ["tabs", "frontTab"].into_iter().find(|k| scopes.get(k).is_some()) {
+            return Err(format!("ui.set: `scopes.{key}` is only in the settings file; give `scopes.on` and `scopes.front`"));
+        }
+        let bad = |key: &str, e: serde_json::Error| format!("ui.set: `scopes.{key}`: {e}");
+        if let Some(on) = scopes.get("on") {
+            Vec::<Scope>::deserialize(on).map_err(|e| bad("on", e))?;
+        }
+        if let Some(front) = scopes.get("front") {
+            Option::<Scope>::deserialize(front).map_err(|e| bad("front", e))?;
+        }
+        Ok(())
+    }
+
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
     /// names is the only one on and in front, `null` turns every scope off. Giving it with `scopes` is an error.
     pub(crate) fn fold_legacy_scope_key(&mut self, p: &serde_json::Value) -> Result<(), String> {
