@@ -708,8 +708,24 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     stop: Stop,
     store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
 ) -> Vec<T> {
+    if p.masks.is_empty() && fp.grain.is_none() && fp.light.is_none() && fp.ops.is_identity() {
+        finish_pixels::<true, _>(p, fp, exact, stop, store)
+    } else {
+        finish_pixels::<false, _>(p, fp, exact, stop, store)
+    }
+}
+
+// Resolve the common global-only case once. The same arithmetic runs for every
+// enabled adjustment, with zero local terms visible to the optimizer.
+fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
+    p: &Prepared,
+    fp: &FinishParams,
+    exact: bool,
+    stop: Stop,
+    store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
+) -> Vec<T> {
     let (w, h) = (p.img.width, p.img.height);
-    let p_lut = fp.lut.clone();
+    let p_lut = fp.lut.as_ref();
     let FinishParams { light, curves, vig, to_out, out_luma, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
     let [vx, vy, vw, vh] = fp.view;
@@ -717,6 +733,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     // the vignette belongs to the whole output frame, not to the window being drawn
     let aspect = vw / vh;
 
+    let highlight_curve = fp.hs_range.map(|range| range.highlight_curve());
     let srgb = srgb_lut();
     let preview_light = if exact { None } else { light.as_ref().and_then(|lo| crate::light_v3::PreviewOps::new(lo, &|v| encode_srgb(srgb, v))) };
     let peak = fp.peak;
@@ -730,11 +747,11 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     for_rows(&mut out, w, |y, row| {
         let vig_row = vig_fall.as_ref().map_or(0.0, |f| f.axis((vy + y as f32 + 0.5) / vh * 2.0 - 1.0, false));
         // the crystal grain of the whole row at once when its pixels are axis-aligned
-        let crystal_row = crystal_row(fp, y, row.len());
+        let crystal_row = if GLOBAL_ONLY { Vec::new() } else { crystal_row(fp, y, row.len()) };
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let raw = p.img.data[i];
-            let local = pixel_local_terms(p, &terms, i);
+            let local = if GLOBAL_ONLY { PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None } } else { pixel_local_terms(p, &terms, i) };
             let l_sat = local.values[11];
             let l_hue = local.values[12];
             let l_pre = p.log_l.data[i];
@@ -744,7 +761,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // --- local tone in log luminance
             let shift = l1 - l0;
             let base = p.base.data[i] + fp.ev + shift;
-            let delta = local_tone_delta(p, fp, i, base, l1, &local, fp.hs_range.as_ref());
+            let delta = local_tone_delta(p, fp, i, base, l1, &local, highlight_curve.as_ref());
             if delta != 0.0 {
                 let g = delta.exp2();
                 c = c.map(|v| v * g);
@@ -763,7 +780,9 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
-            d = apply_light(d, light.as_ref(), preview_light.as_ref(), exact, srgb);
+            if !GLOBAL_ONLY {
+                d = apply_light(d, light.as_ref(), preview_light.as_ref(), exact, srgb);
+            }
 
             // --- the colour mixer's own input, ahead of V18's mixer stage and curves (a picker's sample)
             if stop == Stop::Color(crate::colorops::ColorInput::Mixer) {
@@ -794,7 +813,9 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 *px = store(vx_u + x, vy_u + y, value);
                 continue;
             }
-            d = fp.ops.apply(d, l_sat, l_hue);
+            if !GLOBAL_ONLY {
+                d = fp.ops.apply(d, l_sat, l_hue);
+            }
             if let Some((dir, amt)) = local.tint {
                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
                 d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + dir[0] * 0.08 * amt, lab[2] + dir[1] * 0.08 * amt]);
@@ -803,25 +824,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // --- vignette (display linear, post-crop)
             if let (Some(v), Some(f)) = (vig, &vig_fall) {
                 let t = f.falloff(vig_cols.get(x).copied().unwrap_or(0.0) + vig_row);
-                if t > 0.0 {
-                    let lum = luminance_2020(d).clamp(0.0, 1.0);
-                    if v.amount < 0.0 {
-                        let mut f = 1.0 + v.amount * t;
-                        if v.style == VignetteStyle::HighlightPriority {
-                            f += (1.0 - f) * v.highlights * smooth(0.4, 1.0, lum);
-                        }
-                        if v.style == VignetteStyle::PaintOverlay {
-                            d = d.map(|c| c * (1.0 - (-v.amount) * t) + 0.0);
-                        } else {
-                            d = d.map(|c| c * f);
-                        }
-                    } else if hdr {
-                        // lighten towards SDR white; never pull HDR highlights down to it
-                        d = d.map(|c| c + (1.0 - c).max(0.0) * v.amount * t * 0.85);
-                    } else {
-                        d = d.map(|c| c + (1.0 - c) * v.amount * t * 0.85);
-                    }
-                }
+                d = apply_vignette(d, v, t, hdr);
             }
 
             // --- gamut map to the output space (desaturate towards luminance until in range);
@@ -886,8 +889,10 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 *px = store(vx_u + x, vy_u + y, e);
                 continue;
             }
-            e = add_grain(fp, &crystal_row, x, y, e, hdr);
-            let e = match &p_lut {
+            if !GLOBAL_ONLY {
+                e = add_grain(fp, &crystal_row, x, y, e, hdr);
+            }
+            let e = match p_lut {
                 Some((l, k)) if hdr => {
                     // the LUT sees SDR values; the part above SDR white is carried over
                     let c = e.map(|v| v.clamp(0.0, 1.0));
@@ -904,6 +909,30 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
         }
     });
     out
+}
+
+#[inline]
+fn apply_vignette(mut d: [f32; 3], v: &Vig, t: f32, hdr: bool) -> [f32; 3] {
+    if t > 0.0 {
+        let lum = luminance_2020(d).clamp(0.0, 1.0);
+        if v.amount < 0.0 {
+            let mut f = 1.0 + v.amount * t;
+            if v.style == VignetteStyle::HighlightPriority {
+                f += (1.0 - f) * v.highlights * smooth(0.4, 1.0, lum);
+            }
+            if v.style == VignetteStyle::PaintOverlay {
+                d = d.map(|c| c * (1.0 - (-v.amount) * t) + 0.0);
+            } else {
+                d = d.map(|c| c * f);
+            }
+        } else if hdr {
+            // lighten towards SDR white; never pull HDR highlights down to it
+            d = d.map(|c| c + (1.0 - c).max(0.0) * v.amount * t * 0.85);
+        } else {
+            d = d.map(|c| c + (1.0 - c) * v.amount * t * 0.85);
+        }
+    }
+    d
 }
 
 #[inline]
@@ -946,6 +975,7 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
     PixelLocalTerms { values, tint }
 }
 
+#[inline(always)]
 fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 3], local: &PixelLocalTerms) -> ([f32; 3], f32) {
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe] = local.values;
     // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
@@ -1060,6 +1090,7 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
     map.apply_hdr(c, map.apply_contrast_rgb(d))
 }
 
+#[inline(always)]
 fn local_tone_delta(
     p: &Prepared,
     fp: &FinishParams,
@@ -1067,7 +1098,7 @@ fn local_tone_delta(
     base: f32,
     l1: f32,
     local: &PixelLocalTerms,
-    range: Option<&crate::hs_range::FrameRange>,
+    range: Option<&crate::hs_range::HighlightCurve>,
 ) -> f32 {
     let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _] = local.values;
     let mut delta = 0.0;
@@ -1077,7 +1108,7 @@ fn local_tone_delta(
         let highlight_weight = smooth(-1.0, 2.8, base);
         delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt();
         delta += match range {
-            Some(r) => r.highlights(highlights, base),
+            Some(r) => r.apply(highlights, base),
             None => highlights * 1.7 * highlight_weight,
         };
     }
@@ -1235,6 +1266,29 @@ pub(crate) fn enc(v: f32, dither: f32) -> u8 {
 mod tests {
     use super::*;
     use lightcraft_develop::Process;
+
+    #[test]
+    fn neutral_mask_keeps_global_render_float_bits() {
+        let src = lightcraft_raster::Rgb32f::from_fn(83, 17, |x, y| [x as f32 / 69.0, y as f32 / 13.0, (x + y) as f32 / 97.0]);
+        let mut settings = DevelopSettings::default();
+        settings.light.highlights = -30.0;
+        settings.light.exposure = 0.3;
+        settings.effects.clarity = 15.0;
+        let req = crate::RenderRequest { depth: crate::OutputDepth::F32Linear, ..crate::RenderRequest::fit(83, 17) };
+        let plain = crate::render(&src, &SourceInfo::default(), &settings, &req);
+        use lightcraft_develop::{Mask, MaskComponent, MaskShape};
+        let shape = MaskShape::Linear { start: lightcraft_geom::Point::new(0.1, 0.5), end: lightcraft_geom::Point::new(0.9, 0.5) };
+        settings
+            .masks
+            .push(Mask { components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape }], ..Default::default() });
+        let masked = crate::render(&src, &SourceInfo::default(), &settings, &req);
+        assert_eq!(plain.image, masked.image);
+        let bits = |deep: Option<crate::DeepImage>| match deep.map(|image| image.samples) {
+            Some(crate::DeepSamples::F32(values)) => values.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            _ => panic!("expected linear float samples"),
+        };
+        assert_eq!(bits(plain.deep), bits(masked.deep));
+    }
 
     /// Raising Exposure never darkens a pixel: below white, at white and above it (a channel a warm white balance
     /// lifted past 1), at every gain.
