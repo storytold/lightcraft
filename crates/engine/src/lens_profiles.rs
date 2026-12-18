@@ -388,13 +388,14 @@ fn names_a_zoom(model: &str) -> bool {
     /// The number `s` ends with (spaces after it aside) and what comes before it.
     fn number_before(s: &str) -> Option<(f64, &str)> {
         let s = s.trim_end();
-        let start = s.rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |i| i + 1);
+        // (just past the last character that is no part of the number, which may be more than one byte long)
+        let start = s.char_indices().rev().find(|(_, c)| !(c.is_ascii_digit() || *c == '.')).map_or(0, |(i, c)| i + c.len_utf8());
         s[start..].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[..start]))
     }
     let lower = model.to_ascii_lowercase();
     lower.match_indices("mm").any(|(at, _)| {
         number_before(&lower[..at])
-            .is_some_and(|(long, rest)| rest.trim_end().strip_suffix('-').and_then(number_before).is_some_and(|(short, _)| short < long))
+            .is_some_and(|(long, rest)| rest.trim_end().strip_suffix(['-', '–']).and_then(number_before).is_some_and(|(short, _)| short < long))
     })
 }
 
@@ -469,6 +470,16 @@ mod tests {
           <vignetting model="pa" focal="18" aperture="3.5" distance="1000" k1="-0.4" k2="0" k3="0" />
         </calibration>
       </lens></lensdatabase>"#;
+
+    /// A lens named with a dash that is more than one byte ("24–70mm") is read as a zoom, not a panic on a
+    /// character boundary, and so is a number right after any other multi-byte character.
+    #[test]
+    fn a_lens_name_with_a_multibyte_character_before_its_number_is_read_without_panicking() {
+        assert!(names_a_zoom("Testcam EF 24–70mm f/2.8"), "an en dash is a range");
+        assert!(names_a_zoom("Testcam 18-55mm"));
+        assert!(!names_a_zoom("Testcam ×50mm"), "one focal length behind a multiplication sign");
+        assert!(!names_a_zoom("Testcam Ω50mm f/1.4"));
+    }
 
     #[test]
     fn public_cache_key_hashes_the_configured_database() {

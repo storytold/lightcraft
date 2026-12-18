@@ -708,11 +708,12 @@ fn op_variants_are_versioned() {
             Op::SetSourceWb { .. } => 18,
         }
     }
-    /// v22: the `Negative` toning controls.
+    /// v23: the `Negative` toning controls.
+    /// v21 adds `Filter.missing` to saved smart albums.
     /// v20: `EmbeddedVignette.k` attenuation.
     /// v19: `Negative.measure_border`; v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 22;
+    const NEWEST_FIELDS: u32 = 23;
     let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -763,11 +764,11 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
 }
 
 #[test]
-fn format_20_toning_controls_survive_the_upgrade() {
+fn format_21_toning_controls_survive_the_upgrade() {
     let (catalog, _, _) = legacy_parts();
     let id = catalog.photos().next().unwrap().id;
     let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(20, &catalog, ""));
+    files.set(SNAPSHOT, snap_at(21, &catalog, ""));
     let mut settings = (*catalog.photo(id).unwrap().develop).clone();
     let n = &mut settings.negative;
     (n.separation, n.highlight_hue, n.highlight_amount, n.highlight_reach) = (0.3, 40.0, 0.5, 20.0);
@@ -779,7 +780,7 @@ fn format_20_toning_controls_survive_the_upgrade() {
 
     let (journal, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
 
-    assert_eq!(report.upgraded_from, Some(20));
+    assert_eq!(report.upgraded_from, Some(21));
     assert_eq!(reopened.photo(id).unwrap().develop.negative, expected);
     assert_eq!(snapshot_version(&files), u64::from(VERSION));
     drop(journal);
@@ -1009,6 +1010,63 @@ fn a_library_on_disk_that_cannot_be_kept_leaves_nothing_lying_about() {
     assert_eq!(names, [LOG, "catalog.log.v6-8.tmp", SNAPSHOT], "nothing but the library and the name that was taken");
     assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), snap.as_bytes());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A format 18 reader would accept these records but treat the smart album as unfiltered.
+#[test]
+fn missing_metadata_smart_albums_wait_for_a_current_snapshot() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let mut album = Album::new(c.alloc_album_id(), "No caption");
+    let id = album.id;
+    let rules = Box::new(Filter { missing: Some("caption".into()), ..Default::default() });
+    album.smart = Some(rules.clone());
+    let add = Op::AddAlbum { album };
+    let change = Op::Batch { ops: vec![Op::SetAlbumRules { id, rules }] };
+    let before = files.get(LOG);
+    assert!(journal.append(std::slice::from_ref(&add)).is_err());
+    assert!(journal.append(&[change]).is_err());
+    assert_eq!(files.get(LOG), before);
+    drop(journal);
+
+    let (mut journal, _, upgrade) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(upgrade.upgraded_from, Some(18));
+    journal.append(&[add]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.album(id).unwrap().smart.as_ref().unwrap().missing.as_deref(), Some("caption"));
+}
+
+#[test]
+fn nested_missing_rules_wait_for_the_upgrade_but_older_rules_still_append() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(18, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let grouped = |field: &str, value: &str| -> Box<Filter> {
+        serde_json::from_value(serde_json::json!({"ruleSet":{"rules":[
+            {"group":{"match":"none","rules":[{"field":field, "op":"is", "value":value}]}}
+        ]}}))
+        .unwrap()
+    };
+    let id = c.alloc_album_id();
+    let mut album = Album::new(id, "With caption");
+    album.smart = Some(grouped("missing", "caption"));
+    let before = files.get(LOG);
+    assert!(journal.append(&[Op::AddAlbum { album: album.clone() }]).is_err());
+    assert_eq!(files.get(LOG), before);
+    album.smart = Some(grouped("flag", "pick"));
+    journal.append(&[Op::AddAlbum { album }]).unwrap();
+    let before = files.get(LOG);
+    let edit = Op::SetAlbumRules { id, rules: grouped("missing", "caption") };
+    assert!(journal.append(&[Op::Batch { ops: vec![edit] }]).is_err());
+    assert_eq!(files.get(LOG), before);
 }
 
 /// Given an older library whose upgrade can't be written, when it is opened, then it opens as it
