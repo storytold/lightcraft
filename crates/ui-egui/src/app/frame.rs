@@ -358,6 +358,7 @@ impl LightcraftApp {
             self.ui.crop_aspect_picked.clear();
             self.ui.second_follow = crate::state::SecondFollow::Normal;
             self.ui.second_compare = None;
+            self.cancel_stale_second_photo(generation);
         }
         self.shown_library = Some(generation);
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {

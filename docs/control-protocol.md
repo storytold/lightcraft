@@ -242,9 +242,14 @@ and shows Mixed as the Copyright Status when the statuses differ.
 Choose an independent view on a second display with `view.secondWindow {view?, mode?, id?, show?}`.
 The views are `loupe`, `grid`, `compare` and `survey`. Choosing a view or mode opens the window
 unless `show` is false. With no arguments the window toggles. The two windows share the selection,
-filters and sort order. Activate `secondPhoto:<id>` to select a grid photo or make a compared or
-surveyed photo active. The second comparison keeps its left and right photos as you switch between
-them. When the main window is in Compare, activating a tile puts that photo on screen.
+filters and sort order. In an embedded second window, including headless mode, activate
+`secondPhoto:<id>` to select a grid photo or make a compared or surveyed photo active.
+A queued tile click is canceled if another library opens before activation, even when it reuses
+the photo id. A separate native window handles its own pointer input. Its tiles are absent
+from `ui.widgets`. Use `library.select` to change the shared selection.
+
+The second comparison keeps its left and right photos as you switch between them.
+When the main window is in Compare, activating a tile puts that photo on screen.
 Compare and Survey keep the other photos selected (`compare.set` with `keepSelection: true`).
 Grid replaces the selection with the new pair, like the main filmstrip.
 Tab and Shift+Tab scroll through the second grid without changing the selection.

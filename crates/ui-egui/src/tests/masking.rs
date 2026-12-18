@@ -2611,6 +2611,64 @@ fn second_window_survey_and_compare_keep_the_selection_when_activating_a_main_co
 }
 
 #[test]
+fn a_second_window_grid_click_cannot_select_a_photo_in_another_library() {
+    let first = SyntheticLibrary::with_photos("second-click-first", 2);
+    let next = SyntheticLibrary::with_photos("second-click-next", 2);
+    let open = |session: &mut lightcraft_engine::Session, dir: &std::path::Path, paths: &[std::path::PathBuf]| {
+        session.open_library(dir, false).unwrap();
+        session.execute("library.import", &json!({"paths": paths})).unwrap();
+        session.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+        let ids = session.visible_cloned();
+        session.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+        ids
+    };
+    for release_in_flight in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        let ids = open(&mut session, &root.path().join("first"), first.paths());
+        let (active, target) = (ids[0], ids[1]);
+        let mut h = detail_with_app(LightcraftApp::new(session, Services::default()), "panel.edit");
+        exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+        assert!(h.settle(SETTLE));
+        let click = json!({"id": format!("secondPhoto:{}", target.0)});
+        h.app.ui.focus_search = true;
+        h.step();
+        assert!(h.view.ctx.text_edit_focused());
+        let (hover_tx, hover_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.admit_gesture(&h.view.ctx, "ui.hoverWidget".into(), click.clone(), hover_tx).unwrap();
+        h.app.admit_gesture(&h.view.ctx, "ui.clickWidget".into(), click.clone(), tx).unwrap();
+        // A host paste request has no synthetic input of its own.
+        let (paste_tx, paste_rx) = std::sync::mpsc::channel();
+        h.app.admit_gesture(&h.view.ctx, "ui.clipboard".into(), json!({"action":"paste"}), paste_tx).unwrap();
+        h.step(); // resolve the queue
+        h.step(); // finish the hover, whose reply waits for the queue to drain
+        h.step(); // deliver the click's pointer move
+        let dir = root.path().join("next");
+        let paths = next.paths().to_vec();
+        let switch = move |app: &mut LightcraftApp| {
+            assert_eq!(open(&mut app.session, &dir, &paths), ids, "the library reuses the same photo ids");
+        };
+        if release_in_flight {
+            h.step(); // deliver the press, then switch after the host accepts the release
+            h.set_after_raw_input_hook(switch);
+        } else {
+            switch(&mut h.app);
+        }
+        assert!(h.settle(SETTLE));
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(h.app.session.active(), Some(active), "{reply}");
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(hover_rx.try_recv().unwrap()["ok"], true);
+        let paste = paste_rx.try_recv().unwrap();
+        assert_eq!(paste["ok"], true, "{paste}");
+        assert!(!h.view.ctx.input(|i| i.pointer.any_down()));
+        assert_eq!(h.request("ui.clickWidget", click, T)["ok"], true);
+        assert_eq!(h.app.session.active(), Some(target));
+    }
+}
+
+#[test]
 fn second_window_grid_keeps_the_main_compare_target_on_screen() {
     let library = SyntheticLibrary::with_photos("second-main-compare", 4);
     let mut h = detail_with_app(library.app(), "panel.edit");

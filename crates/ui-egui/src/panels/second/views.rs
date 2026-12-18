@@ -104,8 +104,14 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slo
         let status = paint_tile(app, ui, &photo, cell, slot);
         (photo, status)
     });
-    let hit = host::target(ui, ("second-photo", id.0), cell, host::Target::new(spoken).selected(app.session.selection.contains(id)));
-    register_response(format!("secondPhoto:{}", id.0), cell, &hit);
+    // A release can already be in this frame's input when the library changes.
+    let key = ("second-photo", app.session.library_generation(), id.0);
+    let hit = host::target(ui, key, cell, host::Target::new(spoken).selected(app.session.selection.contains(id)));
+    // Synthetic pointer input goes to the main viewport. A separate native
+    // window has its own coordinates and still handles its own physical input.
+    if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+        register_response(format!("{}{}", super::PHOTO_WIDGET_PREFIX, id.0), cell, &hit);
+    }
     // after the tile's own target, so the failure's hover text is on top of it
     if let Some((photo, status)) = painted {
         paint_status(app, ui, &photo, status);

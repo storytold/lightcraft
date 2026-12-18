@@ -11,6 +11,8 @@ use crate::state::{SecondFollow, SecondView};
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
+pub(crate) const PHOTO_WIDGET_PREFIX: &str = "secondPhoto:";
+
 fn parse_view(p: &Value) -> Result<Option<SecondView>, String> {
     p.get("view")
         .filter(|v| !v.is_null())
@@ -230,4 +232,25 @@ fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, sl
         r
     });
     (drawn, requested)
+}
+
+#[test]
+fn a_second_window_in_another_viewport_cannot_queue_a_click_in_the_main_window() {
+    let photos = crate::tests_fixtures::SyntheticLibrary::new("second-native-click");
+    let mut app = photos.app();
+    let photo = app.session.active().unwrap();
+    app.ui.second_window = true;
+    app.ui.second_view = SecondView::Grid;
+    let ctx = egui::Context::default();
+    app.install_framework(&ctx);
+    let child = egui::ViewportId::from_hash_of("second");
+    let mut input = crate::headless::HeadlessView::raw_input(vec2(800.0, 600.0), 1.0, 0.0, Vec::new());
+    input.viewport_id = child;
+    input.viewports.entry(child).or_default().parent = Some(egui::ViewportId::ROOT);
+    ctx.run_ui(input, |ui| body(&mut app, ui)).drop_without_applying_deltas();
+    (app.widgets, app.widget_hits) = crate::widgets::take_registries(&ctx);
+    assert!(app.renderer.second_grid.contains(&photo));
+    let click = json!({"id": format!("secondPhoto:{}", photo.0)});
+    assert!(crate::control::gesture_events(&mut app, &ctx, "ui.clickWidget", &click).is_err());
+    assert!(app.synthetic.is_empty());
 }
