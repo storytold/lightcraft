@@ -114,8 +114,7 @@ fn write_verified(file: &mut File, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// The no-replace move reserves the destination. Hold the directory *before*
-/// that move, so reopening the chosen name can never adopt a replacement.
+/// Hold the new directory before the no-replace move reserves the destination.
 #[cfg(any(unix, windows))]
 fn reserve(path: &Path) -> io::Result<File> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -133,32 +132,71 @@ fn claim(staging: tempfile::NamedTempFile<File>, path: &Path) -> io::Result<File
     if !same_directory(staging.as_file(), staging.path())? || fs::read_dir(staging.path())?.next().is_some() {
         return Err(io::Error::other("the staging folder changed during gallery export"));
     }
-    // On FreeBSD tempfile falls back to a hard link, which cannot publish a
-    // directory. Keep the staging handle across the kernel's no-replace move.
-    #[cfg(target_os = "freebsd")]
-    let moved = match lightcraft_sysmem::freebsd::rename_noreplace(staging.path(), path) {
-        Ok(()) => Ok(staging.into_file()),
-        Err(error) => Err(tempfile::PersistError { error, file: staging }),
-    };
-    #[cfg(not(target_os = "freebsd"))]
-    let moved = staging.persist_noclobber(path);
-    let handle = moved.map_err(|e| {
+    publish_checked(staging, path)
+}
+
+#[cfg(unix)]
+fn publish_checked(staging: tempfile::NamedTempFile<File>, path: &Path) -> io::Result<File> {
+    // The public staging name can be moved even after validation. Never use
+    // that name as a rename source. Hold its private directory and publish
+    // a child through that descriptor, even if an ancestor moves.
+    let result = publish_child(staging.as_file(), path);
+    if same_directory(staging.as_file(), staging.path()).unwrap_or(false) {
+        let _ = fs::remove_dir(staging.path());
+    }
+    result
+}
+
+#[cfg(unix)]
+fn publish_child(parent: &File, path: &Path) -> io::Result<File> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fstat, mkdirat, openat, statat, unlinkat};
+
+    const ENTRY: &str = "gallery";
+    mkdirat(parent, ENTRY, Mode::RWXU)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let handle = File::from(openat(parent, ENTRY, flags, Mode::empty())?);
+    let held = fstat(&handle)?;
+    let moved = move_child(parent, ENTRY, path);
+    if let Err(error) = moved {
+        if statat(parent, ENTRY, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| (s.st_dev, s.st_ino) == (held.st_dev, held.st_ino)) {
+            let _ = unlinkat(parent, ENTRY, AtFlags::REMOVEDIR);
+        }
+        return Err(error);
+    }
+    Ok(handle)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn move_child(parent: &File, entry: &str, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(parent, entry, CWD, path, RenameFlags::NOREPLACE)?)
+}
+
+#[cfg(target_os = "freebsd")]
+fn move_child(parent: &File, entry: &str, path: &Path) -> io::Result<()> {
+    lightcraft_sysmem::freebsd::rename_noreplace(parent, Path::new(entry), path)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd"))))]
+fn move_child(_: &File, _: &str, _: &Path) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "this platform has no supported exclusive gallery directory move"))
+}
+
+#[cfg(windows)]
+fn publish_checked(staging: tempfile::NamedTempFile<File>, path: &Path) -> io::Result<File> {
+    let handle = staging.persist_noclobber(path).map_err(|e| {
         // Never recursively clean up a directory a different writer could have populated.
         if same_directory(e.file.as_file(), e.file.path()).unwrap_or(false) {
             let _ = fs::remove_dir(e.file.path());
         }
         e.error
     })?;
-    #[cfg(windows)]
-    let handle = {
-        // The staging handle allows our move. Deny further moves before dropping it.
-        let locked = open_directory(path)?;
-        if !same_windows_file(&handle, &locked)? {
-            return Err(io::Error::other("the destination folder changed during gallery export"));
-        }
-        locked
-    };
-    Ok(handle)
+    // The staging handle allows our move. Deny further moves before dropping it.
+    let locked = open_directory(path)?;
+    if !same_windows_file(&handle, &locked)? {
+        return Err(io::Error::other("the destination folder changed during gallery export"));
+    }
+    Ok(locked)
 }
 
 #[cfg(unix)]
@@ -255,6 +293,25 @@ mod tests {
         assert!(claim(held, &gallery).is_err());
         assert!(!gallery.exists());
         assert!(name.is_dir() && earlier.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_swap_after_validation_cannot_move_a_different_folder_into_the_gallery() {
+        let root = tempfile::tempdir().unwrap();
+        let gallery = root.path().join("Proofs");
+        let held = stage(root.path()).unwrap();
+        let name = held.path().to_owned();
+        assert!(same_directory(held.as_file(), &name).unwrap());
+        assert!(fs::read_dir(&name).unwrap().next().is_none());
+        // A concurrent organizer moves the checked staging directory before the move.
+        fs::rename(&name, root.path().join("Earlier")).unwrap();
+        fs::create_dir(&name).unwrap();
+        fs::write(name.join("other.txt"), b"unrelated").unwrap();
+        let handle = publish_checked(held, &gallery).unwrap();
+        assert!(name.join("other.txt").is_file(), "the replacement must stay where it was");
+        assert!(fs::read_dir(&gallery).unwrap().next().is_none());
+        assert!(same_directory(&handle, &gallery).unwrap());
     }
 
     #[test]

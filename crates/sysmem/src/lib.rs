@@ -23,16 +23,18 @@ pub use limits::{available, effective_total};
 #[allow(unsafe_code)]
 pub mod freebsd {
     use std::ffi::CString;
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    /// Move a path only if its destination is still free, in one system call.
-    pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    /// Move a child of an open directory only if its destination is still free.
+    pub fn rename_noreplace(parent: &File, from: &Path, to: &Path) -> std::io::Result<()> {
         let from = CString::new(from.as_os_str().as_bytes())?;
         let to = CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: Both NUL-terminated paths stay alive for the call. AT_FDCWD
-        // is valid for both directory arguments. The kernel retains no pointers.
-        let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+        // SAFETY: The borrowed directory and both NUL-terminated paths stay alive
+        // through the call. AT_FDCWD is valid for the destination. No pointers escape.
+        let result = unsafe { libc::renameat2(parent.as_raw_fd(), from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
         if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
 }
