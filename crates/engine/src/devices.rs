@@ -563,6 +563,71 @@ mod tests {
             symlink(&local_file, &link_to_local).unwrap();
             assert!(path_on_device(&link_to_card, &mounted), "symlink pointing onto a card");
             assert!(!path_on_device(&link_to_local, &mounted), "symlink on a card pointing off it");
+
+            // Directory symlinks with and without a trailing separator must both resolve to their
+            // real target rather than using the symlink's lexical parent.
+            let link_dir_to_card = base.join("dir_to_card");
+            let link_dir_to_local = card_root.join("dir_to_local");
+            symlink(card_root.join("DCIM"), &link_dir_to_card).unwrap();
+            symlink(base.join("local"), &link_dir_to_local).unwrap();
+            let link_dir_to_card_slash = std::path::PathBuf::from(format!("{}/", link_dir_to_card.display()));
+            let link_dir_to_local_slash = std::path::PathBuf::from(format!("{}/", link_dir_to_local.display()));
+            assert!(path_on_device(&link_dir_to_card, &mounted), "directory symlink onto a card");
+            assert!(path_on_device(&link_dir_to_card_slash, &mounted), "directory symlink onto a card with trailing /");
+            assert!(!path_on_device(&link_dir_to_local, &mounted), "directory symlink off a card");
+            assert!(!path_on_device(&link_dir_to_local_slash, &mounted), "directory symlink off a card with trailing /");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn targeted_device_check_matches_only_referenced_card_volumes() {
+        let base = std::env::temp_dir().join(format!("lc-device-targeted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let media = base.join("media");
+        let user_media = media.join("alice");
+        let card_root = user_media.join("EOS_DIGITAL");
+        let card_file = card_root.join("DCIM/100CANON/IMG_0001.jpg");
+        let card_extra = card_root.join("PRIVATE/CLIP.jpg");
+        let backup_file = user_media.join("Backup/Photos/IMG_0002.jpg");
+        let local_dir = base.join("local");
+        let local_file = local_dir.join("LOCAL_0001.jpg");
+        for f in [&card_file, &card_extra, &backup_file, &local_file] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        // Overlapping mount parents like Linux `/media/$USER` and `/media`.
+        let parents = vec![user_media.clone(), media.clone()];
+
+        assert!(any_path_on_mounted_device_in([&card_file], &parents, false), "file in DCIM on card");
+        assert!(any_path_on_mounted_device_in([&card_extra], &parents, false), "non-DCIM file on card");
+        assert!(any_path_on_mounted_device_in([&card_root], &parents, false), "card mount root");
+        assert!(!any_path_on_mounted_device_in([&backup_file], &parents, false), "mounted drive without DCIM");
+        assert!(!any_path_on_mounted_device_in([&local_file], &parents, false), "local file outside mount parents");
+        assert!(!any_path_on_mounted_device_in([&user_media], &parents, false), "mount parent itself is not a card");
+        assert!(!any_path_on_mounted_device_in(std::iter::empty::<&std::path::Path>(), &parents, false));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_to_card = base.join("card_dir_link");
+            let link_to_local = card_root.join("local_dir_link");
+            symlink(card_root.join("DCIM"), &link_to_card).unwrap();
+            symlink(&local_dir, &link_to_local).unwrap();
+            let link_to_card_slash = std::path::PathBuf::from(format!("{}/", link_to_card.display()));
+            let link_to_local_slash = std::path::PathBuf::from(format!("{}/", link_to_local.display()));
+            assert!(any_path_on_mounted_device_in([&link_to_card], &parents, false));
+            assert!(any_path_on_mounted_device_in([&link_to_card_slash], &parents, false));
+            assert!(!any_path_on_mounted_device_in([&link_to_local], &parents, false));
+            assert!(!any_path_on_mounted_device_in([&link_to_local_slash], &parents, false));
+
+            // A symlinked volume under a mount parent (like `/Volumes/Macintosh HD -> /`) is skipped.
+            let fake_local_with_dcim = base.join("disk_with_dcim");
+            std::fs::create_dir_all(fake_local_with_dcim.join("DCIM")).unwrap();
+            let vol_symlink = user_media.join("StartupDisk");
+            symlink(&fake_local_with_dcim, &vol_symlink).unwrap();
+            assert!(!any_path_on_mounted_device_in([&vol_symlink], &parents, false));
         }
 
         let _ = std::fs::remove_dir_all(&base);
