@@ -1119,6 +1119,7 @@ impl LightcraftApp {
         }
         self.sync_theme(&ctx);
         crate::shortcuts::hold_alt_digits(self, &ctx);
+        crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
