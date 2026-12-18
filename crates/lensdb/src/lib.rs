@@ -514,30 +514,37 @@ fn by_focal<T: Copy>(points: &[(f64, T)], focal: f64, eval: impl Fn(&T) -> f64) 
 /// The warp `planes` (R, G, B, DNG `WarpRectilinear` with radius 1 at the half diagonal of the `w × h` image) zoomed
 /// in so the corrected picture fills the frame, as the camera's own corrections do: without it, a distortion that
 /// stretches the frame (pincushion, or a wave that turns outward toward the corners) reads past the image's edges
-/// and leaves an empty border (issue #3547). The zoom is the one [`lightcraft_geom::fill_zoom_in`] finds for the green
-/// plane, the one without TCA; every plane becomes `f(r / z) / z`, so red and blue keep their scale to green, and
+/// and leaves an empty border (issue #3547). The zoom is the largest one [`lightcraft_geom::fill_zoom_in`] finds for
+/// any of the three planes, so a plane whose TCA scale reaches past green's edge stays inside the image too; every
+/// plane becomes `f(r / z) / z`, so red and blue keep their scale to green, and
 /// the vignetting, which is evaluated at the source position, is unchanged. Only a zoom in is applied: a
-/// distortion whose border already reads inside the image (barrel) is left as converted, and so is one no zoom up to
-/// 2 can fill.
+/// distortion whose border already reads inside the image (barrel) is left as converted, and so is one for which any
+/// plane has no zoom up to 2 that fills the frame.
 fn fill_frame(planes: [[f64; 6]; 3], w: f64, h: f64) -> [[f64; 6]; 3] {
-    let [k0, k1, k2, k3, ..] = planes[1];
-    let source = |r: f64| {
-        let r2 = r * r;
-        r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
-    };
     let d = w.hypot(h);
-    match lightcraft_geom::fill_zoom_in(&source, w / d, h / d) {
-        Some(z) if z > 1.0 => planes.map(|p| {
-            let mut s = 1.0 / z;
-            let mut out = p;
-            for k in out.iter_mut().take(4) {
-                *k *= s;
-                s /= z * z;
-            }
-            out
-        }),
-        _ => planes,
+    let mut zoom = 1.0_f64;
+    for &[k0, k1, k2, k3, ..] in &planes {
+        let source = |r: f64| {
+            let r2 = r * r;
+            r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)))
+        };
+        match lightcraft_geom::fill_zoom_in(&source, w / d, h / d) {
+            Some(z) => zoom = zoom.max(z),
+            None => return planes,
+        }
     }
+    if zoom <= 1.0 {
+        return planes;
+    }
+    planes.map(|p| {
+        let mut s = 1.0 / zoom;
+        let mut out = p;
+        for k in out.iter_mut().take(4) {
+            *k *= s;
+            s /= zoom * zoom;
+        }
+        out
+    })
 }
 
 /// A lens name built from a lens specification (min / max focal length, f-number at each), for files that name

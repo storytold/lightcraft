@@ -122,15 +122,17 @@ fn finds_lenses_by_exif_model_with_or_without_the_maker() {
     assert!(db.find_lens(None, "", cam).is_none());
 }
 
-/// The zoom (at least 1) that makes the model of `lens` at `focal` fill the `w × h` frame, `n` px to one lensfun
-/// radius: the smallest for which no border point of the zoomed frame reads past the image's edge, by bisection.
-fn model_fill_zoom(lens: &Profile, focal: f64, w: f64, h: f64, n: f64) -> f64 {
+/// The zoom (at least 1) that makes colour plane `ch` of the model of `lens` at `focal` (distortion, and TCA for red
+/// and blue) fill the `w × h` frame, `n` px to one lensfun radius: the smallest for which no border point of the
+/// zoomed frame reads past the image's edge, by bisection.
+fn model_fill_zoom(lens: &Profile, focal: f64, w: f64, h: f64, n: f64, ch: usize) -> f64 {
     let reads_past = |z: f64| {
         (0..=400).any(|i| {
             let t = i as f64 / 400.0;
             [(t * w / 2.0, h / 2.0), (w / 2.0, t * h / 2.0)].iter().any(|&(x, y)| {
                 let r = x.hypot(y) / n / z;
-                let k = lens.distortion_ratio(focal, r) / z;
+                let d = lens.distortion_ratio(focal, r);
+                let k = d * lens.tca_ratio(focal, ch, r * d) / z;
                 x * k > w / 2.0 + 1e-9 || y * k > h / 2.0 + 1e-9
             })
         })
@@ -151,13 +153,14 @@ fn distortion_matches_the_model_within_half_a_pixel_on_a_grid() {
     let db = db();
     let lens = &db.lenses[0];
     let (w, h) = (6000.0, 4000.0);
-    // 24 and 40 mm read inside the frame (left as they are), 70 mm stretches the corners (zoomed in to fill the frame)
-    for (focal, zoomed) in [(24.0, false), (40.0, false), (70.0, true)] {
+    // 70 mm stretches the corners, and at 24 and 40 mm the red plane's TCA reads a hair (0.03 to 0.04 %) past the
+    // corner: all are zoomed in to fill the frame, by the plane that needs the most
+    for focal in [24.0, 40.0, 70.0] {
         let wp = lens.correction(&shot(focal)).unwrap().warp.unwrap();
         // lensfun normalisation: r = 1 at half the shorter side (full frame, 3:2)
         let n = h / 2.0;
-        let z = model_fill_zoom(lens, focal, w, h, n);
-        assert_eq!(z > 1.0, zoomed, "{focal} mm: zoom {z}");
+        let z = (0..3).map(|ch| model_fill_zoom(lens, focal, w, h, n, ch)).fold(1.0, f64::max);
+        assert!(z > 1.0, "{focal} mm: zoom {z}");
         let mut worst: f64 = 0.0;
         for gy in 0..=20 {
             for gx in 0..=30 {
@@ -203,8 +206,9 @@ fn a_stretching_profile_is_zoomed_in_to_fill_the_frame() {
     }
 }
 
-/// The fill zoom keeps each colour plane's TCA: red and blue read where the model puts them for the zoomed frame
-/// (made-up linear TCA on the [`STRETCH`] distortion), not where green reads.
+/// The fill zoom is the largest any plane needs and keeps each colour plane's TCA: red and blue read where the model
+/// puts them for the zoomed frame (made-up linear TCA on the [`STRETCH`] distortion), not where green reads, and no
+/// plane reads past the image's edge.
 #[test]
 fn the_fill_zoom_keeps_red_and_blue_on_their_tca() {
     let xml = STRETCH.replace("</calibration>", r#"<tca model="linear" focal="70" kr="1.001" kb="0.999"/></calibration>"#);
@@ -215,8 +219,22 @@ fn the_fill_zoom_keeps_red_and_blue_on_their_tca() {
     let wp = lens.correction(&shot).unwrap().warp.unwrap();
     // the calibration's own crop factor and aspect: r = 1 at half the shorter side
     let n = h / 2.0;
-    let z = model_fill_zoom(lens, 70.0, w, h, n);
+    let zooms: Vec<f64> = (0..3).map(|ch| model_fill_zoom(lens, 70.0, w, h, n, ch)).collect();
+    let z = zooms.iter().copied().fold(1.0, f64::max);
     assert!(z > 1.01, "zoom {z}");
+    assert!(z > zooms[1] + 1e-4, "red or blue should need more zoom than green: {zooms:?}");
+    // how far past the image's edge (px; negative: inside) the border of any plane reads, at most
+    let mut past = f64::NEG_INFINITY;
+    for i in 0..=400 {
+        let t = i as f64 / 400.0;
+        for (x, y) in [(t * w, 0.0), (t * w, h), (0.0, t * h), (w, t * h)] {
+            for ch in 0..3 {
+                let (sx, sy) = dng_source(&wp, ch, x, y, w, h);
+                past = past.max((-sx).max(sx - w).max(-sy).max(sy - h));
+            }
+        }
+    }
+    assert!(past <= 0.01, "a plane reads {past} px past the image's edge");
     for ch in 0..3 {
         let mut worst: f64 = 0.0;
         for gy in 0..=20 {
@@ -245,6 +263,8 @@ fn straight_lines_stay_straight_after_correction() {
     let (w, h) = (6000.0, 4000.0);
     let wp = lens.correction(&shot(24.0)).unwrap().warp.unwrap();
     let n = h / 2.0;
+    // the red plane's TCA zooms the whole warp in a hair (0.04 %) to keep every plane inside the frame
+    let z = (0..3).map(|ch| model_fill_zoom(lens, 24.0, w, h, n, ch)).fold(1.0, f64::max);
     let y_line = 300.0; // a horizontal line near the top edge
     let mut dev: f64 = 0.0;
     for i in 0..=60 {
@@ -264,7 +284,7 @@ fn straight_lines_stay_straight_after_correction() {
         }
         let s = if rd > 0.0 { lo / rd } else { 1.0 };
         let uy = h / 2.0 + dy * s * n;
-        dev = dev.max((uy - y_line).abs());
+        dev = dev.max((uy - (h / 2.0 + (y_line - h / 2.0) / z)).abs());
     }
     assert!(dev < 0.5, "line bent by {dev} px");
 }
