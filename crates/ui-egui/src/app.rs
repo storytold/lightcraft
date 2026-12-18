@@ -24,6 +24,9 @@ pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
 
+/// How long the Sky fallback notice stays up, in seconds.
+const LEGACY_SKY_NOTICE_SECONDS: f64 = 6.0;
+
 /// Installs the framework runtime for a context without a native menu service, such as a headless view.
 pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
     install_runtime_for_host(ctx, ShellInfo::default(), false)
@@ -500,6 +503,7 @@ impl LightcraftApp {
                 self.ui.tool.clear();
             }
         }
+        self.legacy_mask_notice(id, r);
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
         if r.is_ok() && !self.ui.mask_overlay_hidden.is_empty() {
@@ -785,6 +789,44 @@ impl LightcraftApp {
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
         self.toast_for(ctx, text, TOAST_SECONDS);
+    }
+
+    /// Says once per session when a mask selection fell back to legacy detection.
+    fn legacy_mask_notice(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if !matches!(id, "mask.add" | "mask.addComponent") {
+            return;
+        }
+        let legacy = |key: &str| r.as_ref().is_ok_and(|v| v.get(key) == Some(&Value::Bool(true)));
+        if legacy("legacySky") {
+            self.legacy_sky_notice();
+        }
+        if legacy("legacySubject") {
+            self.legacy_subject_notice();
+        }
+    }
+
+    /// Say once per session that Sky ran without SAM 3: nothing else tells a legacy selection from
+    /// a SAM one. Not in a build that can't use the model, or while it is already downloading.
+    fn legacy_sky_notice(&mut self) {
+        use lightcraft_engine::segment::Segmenter;
+        if self.ui.legacy_sky_noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
+            return;
+        }
+        self.ui.legacy_sky_noticed = true;
+        // long enough to read: a sentence with something to do, unlike a one-word confirmation
+        let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+        self.ui.toast = Some((i18n::tr("Sky used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+    }
+
+    /// As [`Self::legacy_sky_notice`], for Subject and Background (once per session).
+    fn legacy_subject_notice(&mut self) {
+        use lightcraft_engine::segment::Segmenter;
+        if self.ui.legacy_subject_noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
+            return;
+        }
+        self.ui.legacy_subject_noticed = true;
+        let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+        self.ui.toast = Some((i18n::tr("Subject used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
     }
 
     /// Auto straighten (the crop panel's Auto, a double-click with the Straighten tool), saying so
