@@ -402,6 +402,9 @@ pub struct LightcraftApp {
     /// Scans stopped without waiting for their workers: each channel is kept until its worker ends, so
     /// the probes it took from the session come back.
     pub(crate) scans_stopping: import::StoppingScans,
+    /// Tests: mounted camera/card devices used by `import::open` instead of scanning the host's volumes.
+    #[cfg(test)]
+    pub(crate) test_devices: Option<Vec<lightcraft_engine::devices::Device>>,
     /// Files that waited for a library and wait for the running import or Synchronize Folder too.
     pub waiting_import: panels::library_problem::WaitingImport,
     /// The folders the scan of the review on screen listed, for the import that review starts (and no other).
