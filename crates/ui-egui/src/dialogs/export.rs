@@ -3,6 +3,54 @@ use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 
 mod core;
 
+/// How many watermark previews for `ctx` are still rendering on their worker threads. The headless
+/// harness waits for them ([`crate::headless::Headless::busy`]): a render that lands after a test has
+/// scrolled to a field moves every row under the preview, and the field is no longer where the test clicks.
+/// Counted per context, so one harness's preview does not hold up another harness running in the same process.
+pub(crate) fn previews_rendering(ctx: &egui::Context) -> bool {
+    previews_counter(ctx).load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// The counter behind [`previews_rendering`], kept in `ctx`'s temporary data.
+fn previews_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<std::sync::Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique("watermark-previews-rendering")).clone()
+    })
+}
+
+/// One preview render on its worker, counted from the start of the render until the worker
+/// ends. A thread that fails to start drops the closure unrun, which ends the count too.
+struct PreviewRender(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl PreviewRender {
+    fn start(ctx: &egui::Context) -> Self {
+        let counter = previews_counter(ctx);
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for PreviewRender {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod preview_rendering_tests {
+    use super::{PreviewRender, previews_rendering};
+
+    #[test]
+    fn a_preview_rendering_in_one_context_is_not_pending_work_in_another() {
+        let (rendering_ctx, other_ctx) = (egui::Context::default(), egui::Context::default());
+        let rendering = PreviewRender::start(&rendering_ctx);
+        assert!(previews_rendering(&rendering_ctx), "the preview's own context sees its render");
+        assert!(!previews_rendering(&other_ctx), "another context's harness is not held up by it");
+        drop(rendering);
+        assert!(!previews_rendering(&rendering_ctx), "the render is no longer pending once it ends");
+    }
+}
+
 /// SDK export settings over the existing dialog draft. Measuring never mutates the live draft.
 pub(super) fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tokens: &Tokens, dialog: &mut super::Dialog) {
     // The host already supplies the SDK theme mode in app::shell::prepare. This legacy
@@ -33,16 +81,38 @@ pub(super) fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tokens: &T
 pub(super) fn watermark_preview(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
-    wm: &lightcraft_engine::export::Watermark,
+    opts: &lightcraft_engine::export::ExportOptions,
     resize: Option<lightcraft_engine::export::Resize>,
+    id: lightcraft_catalog::PhotoId,
 ) {
     use std::hash::{Hash, Hasher};
     // (pictures received so far: 1 the thumbnail, 2 the sharp render; the latest, or why none came)
     type Base = std::sync::Arc<std::sync::Mutex<(u8, Option<Result<lightcraft_raster::Rgba8, String>>)>>;
     type Shown = (u64, u8, lightcraft_engine::export::Watermark, usize, egui::TextureHandle);
     let t = Tokens::get(ui.ctx());
-    let Some(&id) = app.session.selected().first() else { return };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let (base_id, shown_id) = (egui::Id::unique("export-wm-preview-base"), egui::Id::unique("export-wm-preview-shown"));
+    // The measuring pass starts no render and draws nothing, but takes the room the real pass will: the picture
+    // last shown, at this width, or a line of text while none has come. Without it the rows under the preview
+    // ran past the end of the dialog's scroll (#5663).
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        let width = ui.available_width();
+        let height = match ui.ctx().data(|d| d.get_temp::<Shown>(shown_id)) {
+            Some((.., tex)) => tex.size_vec2().y * width / tex.size_vec2().x.max(1.0),
+            None => ui.text_style_height(&egui::TextStyle::Body),
+        };
+        ui.allocate_space(egui::vec2(width, height));
+        return;
+    }
+    let Some(mut wm) = opts.watermark.clone() else { return };
+    wm.expand_text(&photo, opts.rights.as_deref());
+    let label = if !wm.image.trim().is_empty() {
+        crate::i18n::tr("Watermark preview with graphic").to_owned()
+    } else if wm.text.trim().is_empty() {
+        crate::i18n::tr("Watermark preview without text for this photo").to_owned()
+    } else {
+        crate::i18n::tr_format!("Watermark preview with “{}”", wm.text.trim())
+    };
     let (out_w, out_h) = lightcraft_engine::export::output_size(&photo, &lightcraft_engine::export::ExportOptions { resize, ..Default::default() });
     let export_short = out_w.min(out_h);
     // pixels across the dialog, in steps so a scroll bar or a point of layout doesn't re-render
@@ -52,7 +122,6 @@ pub(super) fn watermark_preview(
     (id, app.session.catalog.revision, px).hash(&mut h);
     let key = h.finish();
     let ctx = ui.ctx().clone();
-    let (base_id, shown_id) = (egui::Id::unique("export-wm-preview-base"), egui::Id::unique("export-wm-preview-shown"));
     let base = match ctx.data(|d| d.get_temp::<(u64, Base)>(base_id)) {
         Some((k, base)) if k == key => base,
         _ => {
@@ -66,7 +135,10 @@ pub(super) fn watermark_preview(
                 *base.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (1, Some(Err("no such photo".into())));
             } else {
                 let (out, repaint) = (base.clone(), ctx.clone());
+                let rendering = PreviewRender::start(&ctx);
                 let work = move || {
+                    // (counted until the last picture is stored, or the thread never starts)
+                    let _rendering = rendering;
                     for job in jobs {
                         // (a panic in the render is its failure: `RenderJob::run`)
                         let r = job.run().rendered.map(|r| r.image);
@@ -92,7 +164,7 @@ pub(super) fn watermark_preview(
     let shown = ctx.data(|d| d.get_temp::<Shown>(shown_id));
     let stage = base.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0;
     let tex = match shown {
-        Some((k, g, w, s, tex)) if k == key && g == stage && &w == wm && s == export_short => tex,
+        Some((k, g, w, s, tex)) if k == key && g == stage && w == wm && s == export_short => tex,
         _ => {
             let photo_px = match &base.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 {
                 Some(Ok(img)) => Ok(img.clone()),
@@ -117,7 +189,7 @@ pub(super) fn watermark_preview(
                     return;
                 }
             };
-            lightcraft_engine::export::draw_watermark_preview(&mut img, wm, export_short);
+            lightcraft_engine::export::draw_watermark_preview(&mut img, &wm, export_short);
             // shown through the monitor profile like every other preview
             if let Some(d) = app.renderer.display()
                 && let Err(e) = d.profile.from_srgb(&mut img)
@@ -132,13 +204,14 @@ pub(super) fn watermark_preview(
                 }
                 None => ctx.load_texture("export-wm-preview", color, egui::TextureOptions::LINEAR),
             };
-            ctx.data_mut(|d| d.insert_temp(shown_id, (key, stage, wm.clone(), export_short, tex.clone())));
+            ctx.data_mut(|d| d.insert_temp(shown_id, (key, stage, wm, export_short, tex.clone())));
             tex
         }
     };
     let size = tex.size_vec2();
     let scale = ui.available_width() / size.x.max(1.0);
     let r = ui.vertical_centered(|ui| ui.add(egui::Image::new((tex.id(), size * scale)))).inner;
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
     crate::widgets::register(ui, "image:exportWatermarkPreview", r.rect);
 }
 
@@ -172,13 +245,16 @@ pub(super) fn export_dialog_params(
     resize: &lightcraft_engine::export::Resize,
     limit_kb: u32,
 ) -> serde_json::Value {
-    // Metadata None on a rendered format embeds nothing: a preset's rights (not shown in the dialog)
-    // have nothing to apply to there, and `app.export` would refuse them. Original and DNG keep them.
-    let rights_apply = !(opts.format.is_rendered() && opts.metadata == lightcraft_engine::export::MetadataPolicy::None);
+    // With no embedded metadata, a preset can still supply the visible attribution.
+    let rights = if opts.format.is_rendered() && opts.metadata == lightcraft_engine::export::MetadataPolicy::None {
+        opts.watermark_rights()
+    } else {
+        opts.rights.clone()
+    };
     let o = lightcraft_engine::export::ExportOptions {
         resize: (!full_size).then_some(*resize),
         limit_kb: (limit_kb > 0).then_some(limit_kb),
-        rights: opts.rights.clone().filter(|_| rights_apply),
+        rights,
         ..opts.clone()
     };
     o.to_json()

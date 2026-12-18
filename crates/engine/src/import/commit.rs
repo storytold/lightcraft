@@ -296,7 +296,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Promote(id, fresh) => {
                 // the file was replaced since it was browsed: the record takes what it is now before it joins the library
                 if let Some(info) = &fresh {
-                    crate::cmd::convert::reload_ops(&s.catalog, id, info, &mut ops, &mut Vec::new());
+                    let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
+                    crate::cmd::convert::reload_ops(&s.catalog, id, info, &mut ops, &mut Vec::new(), targets, |target| target == id);
                 }
                 if s.catalog.photo(id).is_some_and(|p| p.local) {
                     ops.push(Op::SetLocal { id, local: false });
@@ -419,7 +420,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     let label = format!("Preset: {}", preset.name);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());
-                    p.history.push(lightcraft_catalog::HistoryStep { label, settings: d });
+                    p.history.push(lightcraft_catalog::HistoryStep { label, settings: d, start: false });
                 }
                 // the batch-edit recipe goes on top of everything above (sidecar, camera default,
                 // preset): only the controls it names change, through the same specs the sliders use
@@ -432,7 +433,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     let d = std::sync::Arc::new(d);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());
-                    p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d });
+                    p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d, start: false });
                 }
                 report.imported.push(id.0);
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
@@ -536,7 +537,7 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             }
         }
     }
-    if s.pending_log.len() < before && s.interaction.is_none() && !auto.is_empty() {
+    if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);
     }
 }

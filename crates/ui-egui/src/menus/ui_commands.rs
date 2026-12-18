@@ -75,6 +75,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.toggleMapFilter", "Toggle Map Filter Bar", None, "View"),
     ("map.lockMarkers", "Lock Markers", None, "View"),
     ("photo.showInMap", "Show in Map", None, "Photo"),
+    ("map.copyCoordinates", "Copy Coordinates", None, "Photo>Metadata"),
+    ("map.pasteCoordinates", "Paste Coordinates", None, "Photo>Metadata"),
     ("panel.map", "Map View", None, "Window>Map"),
     ("map.navigator", "Map Navigator", None, "Window>Map"),
     ("map.filterBar", "Location Filter Bar", None, "Window>Map"),
@@ -85,6 +87,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.locationFilter", "Location Filter", None, ""),
     ("map.showPins", "Map Pins", None, ""),
     ("map.showLocations", "Saved Locations List", None, ""),
+    ("map.showAlbums", "Map Albums", None, ""),
+    ("map.hoverCard", "Map Hover Card", None, ""),
+    ("map.toolbar", "Map Toolbar Items", None, ""),
     ("map.settings", "Map Tiles…", None, ""),
     ("map.location.show", "Go to Saved Location", None, ""),
     ("map.location.select", "Select Photos in Saved Location", None, ""),
@@ -96,6 +101,13 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.setView", "Set Map View", None, ""),
     ("map.zoomIn", "Zoom In on Map", None, ""),
     ("map.zoomOut", "Zoom Out on Map", None, ""),
+    ("map.find", "Find on Map", None, ""),
+    ("map.style1", "Map Style 1", None, ""),
+    ("map.style2", "Map Style 2", None, ""),
+    ("map.style3", "Map Style 3", None, ""),
+    ("map.style4", "Map Style 4", None, ""),
+    ("map.style5", "Map Style 5", None, ""),
+    ("map.style6", "Map Style 6", None, ""),
     ("view.person", "Show Person", None, ""),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Overlay"),
     ("view.focusPoint", "Focus Point", Some("Alt+F"), "View>Loupe Overlay"),
@@ -103,9 +115,10 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.reduceMotion", "Reduce Motion", None, ""),
     ("view.reference", "Reference View", Some("Shift+R"), "View"),
     ("photo.setReference", "Set as Reference Photo", None, ""),
-    ("compare.swap", "Swap Compare Photos", None, "View"),
+    ("compare.swap", "Swap Compare Photos", None, "View>Compare Options"),
+    ("compare.topBottom", "Compare Top and Bottom", None, "View>Compare Options"),
     ("compare.set", "Show in Compare", None, ""),
-    ("compare.makeSelect", "Make Candidate the Select", None, "View"),
+    ("compare.makeSelect", "Make Candidate the Select", None, "View>Compare Options"),
     ("view.autoAdvance", "Auto Advance", None, "Photo"),
     ("view.filmstrip", "Filmstrip", Some("/"), "Window"),
     ("view.leftPanel", "My Photos Panel", Some("Cmd+Shift+L"), "Window"),
@@ -128,7 +141,14 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.thumbSizeUp", "Increase Grid Thumbnail Size", Some("="), "View"),
     ("view.importThumbSize", "Import Thumbnail Size", None, ""),
     ("view.thumbSizeDown", "Decrease Grid Thumbnail Size", Some("-"), "View"),
+    ("develop.focusNextControl", "Focus Next Edit Slider", Some("."), ""),
+    ("develop.focusPreviousControl", "Focus Previous Edit Slider", Some(","), ""),
+    ("develop.nudgeFocused", "Increase Focused Slider", None, ""),
+    ("develop.decreaseFocused", "Decrease Focused Slider", None, ""),
+    ("develop.increaseFocusedLarge", "Increase Focused Slider by Five Steps", Some("Shift+="), ""),
+    ("develop.decreaseFocusedLarge", "Decrease Focused Slider by Five Steps", Some("Shift+-"), ""),
     ("view.clipping", "Clipping", Some("J"), "View"),
+    ("view.compositionGrid", "3×3 Composition Grid", None, "View>Loupe Overlay"),
     ("view.visualizeHdr", "Visualize HDR", None, "View"),
     // in grids S expands/collapses stacks (the engine command it shadows)
     ("view.softProof", "Soft Proofing", Some("S"), "View"),
@@ -139,6 +159,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // {scope: vectorscope | waveform}: the scope in front of the tabs under the histogram (one that is on)
     ("view.scopeFront", "Bring Scope to Front", None, ""),
     ("view.maskOverlay", "Mask Overlay", Some("O"), "View>Mask Overlay"),
+    ("view.maskEffects", "Mask Adjustments", None, "View>Mask Overlay"),
     // Ctrl+Shift+O / Cmd+Shift+O: every mask's region at once, not just the selected one
     ("view.maskOverlayAll", "All Mask Overlays", Some("Cmd+Shift+O"), "View>Mask Overlay"),
     // Shift+O in the Masking panel (elsewhere it cycles the crop overlay)
@@ -157,7 +178,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.cropOverlayOrientation", "Cycle Crop Overlay Orientation", None, "View>Crop Overlay"),
     ("view.back", "Back to Grid", Some("Escape"), ""),
     ("tool.done", "Done", Some("Enter"), ""),
+    ("view.syncMode", "Folder Scan Mode", None, ""),
     ("view.filterBar", "Filter Bar", Some("Shift+F"), "View"),
+    ("view.timeline", "Capture Date Timeline", None, "View>Grid Info"),
     ("local.addRoot", "Add Folder to Local", None, ""),
     ("local.hide", "Remove from Local", None, ""),
     ("local.restoreHidden", "Show Hidden Local Locations", None, ""),
@@ -179,6 +202,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("panel.remove", "Remove", Some("H"), "Window"),
     ("panel.masking", "Masking", Some("M"), "Window"),
     ("panel.redeye", "Red Eye", None, "Window"),
+    ("panel.negative", "Convert Negative", None, ""),
     ("panel.presets", "Presets", Some("Shift+P"), "Window"),
     ("panel.info", "Info", Some("I"), "Window"),
     ("panel.keywords", "Keywords", Some("K"), "Window"),
@@ -210,6 +234,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.wbPicker", "White Balance Selector", Some("W"), "Window>Tools"),
     // the Channel Mixer's eyedropper (its button is in the section itself)
     ("tool.mixerPicker", "Channel Mixer Neutral", None, "Window>Tools"),
+    ("tool.negBase", "Film Base Selector", None, ""),
+    ("tool.negGray", "Gray Point Selector", None, ""),
     ("tool.none", "No Tool", None, ""),
     // brush size / feather of the active brush (Masking brush, Remove tool and its selected spot)
     ("brush.smaller", "Decrease Brush Size", Some("["), "Window>Tools"),
@@ -257,7 +283,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("photo.editInPhotoCraft", "Edit in PhotoCraft", Some("Cmd+Shift+E"), "Photo>Edit In"),
     ("photo.editInExternal", "Edit in Other Editor", Some("Cmd+Alt+E"), "Photo>Edit In"),
     // {ids?, app?}: the original files themselves (a raw stays a raw: no render, no copy), opened
-    // in the other editor, e.g. a raw developer
+    // in the other editor, e.g. a raw developer; `app` may only name that editor again, or PhotoCraft
     ("photo.openOriginalInExternal", "Open Original in Other Editor (RAW, no copy)", None, "Photo>Edit In"),
     ("dialog.mergeHdr", "HDR…", Some("Ctrl+H"), "Photo>Photo Merge"),
     ("dialog.mergePanorama", "Panorama…", Some("Ctrl+M"), "Photo>Photo Merge"),
@@ -300,6 +326,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.about", "About LightCraft", None, "Help"),
     ("app.checkForUpdates", "Check for Updates…", None, "Help"),
     ("app.systemInfo", "System Info…", None, "Help"),
+    ("app.reportBug", "Report a Bug…", None, "Help"),
     ("app.openLogFolder", "Open Log Folder", None, "Help"),
     // the frame-rate display (`frame_rate`): a debugging aid, never saved
     ("view.frameRate", "Frame Rate", None, "Help>Debug"),
@@ -322,5 +349,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.labelNames", "Edit Color Label Names…", None, ""),
     ("dialog.captureTime", "Edit Capture Time…", None, "Photo>Metadata"),
     ("photo.tagFromTracklog", "Auto-Tag from Tracklog…", None, "Photo>Metadata"),
+    // the active photo is a film negative: switch the conversion on and open its panel
+    ("photo.convertNegative", "Convert Negative", None, "Photo"),
     ("app.exportPrevious", "Export with Previous", Some("Cmd+Alt+Shift+E"), "File"),
 ];

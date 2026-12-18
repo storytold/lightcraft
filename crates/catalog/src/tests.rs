@@ -12,6 +12,66 @@ fn photo(c: &mut Catalog, name: &str, date: &str) -> PhotoId {
     id
 }
 
+#[test]
+fn capture_histogram_skips_bad_dates_and_keeps_leap_days_in_the_cameras_month() {
+    let mut c = Catalog::new();
+    let last = photo(&mut c, "last.jpg", "2023-12-31T23:59:59");
+    let first = photo(&mut c, "first.jpg", "2024-01-01T00:00:00");
+    let leap = photo(&mut c, "leap.jpg", "2024-02-29T23:59:59-05:00");
+    let morning = photo(&mut c, "morning.jpg", "2024-02-29T00:00:00.250");
+    let invalid = photo(&mut c, "invalid.jpg", "2023-02-29T12:00:00");
+    let short = photo(&mut c, "short.jpg", "2024-02-日");
+    let bad_time = photo(&mut c, "bad-time.jpg", "2024-01-01T33:00:00");
+    let unknown = c.alloc_photo_id();
+    let p = Photo::new(unknown, Source::Demo { scene: 1 }, "unknown.jpg", "JPEG", 80, 60, "2024-03-01T00:00:00");
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ids = [leap, last, first, unknown, invalid, morning, short, bad_time];
+    let years = c.date_histogram(&ids, GroupBy::Year);
+    assert_eq!(years.undated, 4);
+    assert_eq!(years.counts["2023"], 1);
+    assert_eq!(years.counts["2024"], 3);
+    let mut months = c.date_histogram(&ids[..3], GroupBy::Month);
+    months.extend(&c, &ids[3..]);
+    assert_eq!(months.counts["2024-02"], 2);
+    assert_eq!(months.counts.len(), 3);
+    assert_eq!(c.date_histogram(&[morning, leap], GroupBy::Day).counts["2024-02-29"], 2);
+}
+
+#[test]
+fn capture_histogram_distinguishes_the_first_iso_year_from_an_unknown_date() {
+    let mut c = Catalog::new();
+    let leap = photo(&mut c, "leap.jpg", "0000-02-29T23:59:59-05:00");
+    let unknown = photo(&mut c, "unknown.jpg", "0000-00-00T00:00:00");
+    for by in [GroupBy::Year, GroupBy::Month, GroupBy::Day] {
+        let group = c.date_group(leap, SortKey::CaptureDate, by);
+        assert!(!group.is_empty());
+        let histogram = c.date_histogram(&[unknown, leap], by);
+        assert_eq!(histogram.counts.get(&group), Some(&1));
+        assert_eq!(histogram.undated, 1);
+    }
+}
+
+#[test]
+fn capture_histogram_counts_every_time_shape_the_catalog_stores_and_refuses_signed_years() {
+    let mut c = Catalog::new();
+    let stored = [
+        "2024-02-29T12:00",
+        "2024-02-29 12:00:00",
+        "2024-02-29T12:00:00+0200",
+        "2024-02-29T12:00+02:00",
+        "2024-02-29T12:00:00+02",
+        "2024-02-29t12:00:00Z",
+        "2024-02-29T12:00:00z",
+    ]
+    .map(|date| photo(&mut c, "stored.jpg", date));
+    let signed = photo(&mut c, "signed.jpg", "+024-02-29T12:00:00");
+    let ids = [&stored[..], &[signed]].concat();
+    let days = c.date_histogram(&ids, GroupBy::Day);
+    assert_eq!(days.counts["2024-02-29"], stored.len());
+    assert_eq!(days.counts.len(), 1);
+    assert_eq!(days.undated, 1);
+}
+
 /// ORF probes record both supported and preview-only outcomes, without changing other formats.
 #[test]
 fn orf_support_checks_keep_a_stamp_even_when_sensor_data_decodes() {
@@ -119,6 +179,24 @@ fn albums_and_folders() {
 }
 
 #[test]
+fn sorting_by_flag_groups_picks_and_rejects_and_follows_an_updated_flag() {
+    let mut c = Catalog::new();
+    let date = "2026-03-05T12:00:00";
+    let plain = photo(&mut c, "IMG_3.jpg", date);
+    let reject = photo(&mut c, "IMG_5.jpg", date);
+    let pick = photo(&mut c, "IMG_2.jpg", date);
+    let later = photo(&mut c, "IMG_10.jpg", date);
+    c.apply(Op::SetFlag { id: reject, flag: Flag::Reject }).unwrap();
+    c.apply(Op::SetFlag { id: pick, flag: Flag::Pick }).unwrap();
+    let mut sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    assert_eq!(c.query(&Filter::default(), &sort), [pick, later, plain, reject]);
+    sort.ascending = true;
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, later, pick]);
+    c.apply(Op::SetFlag { id: later, flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&Filter::default(), &sort), [reject, plain, pick, later]);
+}
+
+#[test]
 fn filter_search_sort() {
     let mut c = Catalog::new();
     let a = photo(&mut c, "beach.jpg", "2026-05-01T10:00:00");
@@ -154,6 +232,59 @@ fn filter_search_sort() {
     assert_eq!(c.keywords(), vec![("ocean".to_string(), 1), ("summer".to_string(), 1)]);
 }
 
+#[test]
+fn missing_metadata_matches_blank_fields_and_tracks_each_value_independently() {
+    let c = Catalog::new();
+    let mut empty = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo", "JPEG", 64, 48, "2026-01-01T10:00:00");
+    empty.meta.gps = Some((91.0, 0.0));
+    empty.meta.keywords = vec![" ".into(), "\t".into()];
+    for text in [
+        &mut empty.meta.camera,
+        &mut empty.meta.lens,
+        &mut empty.meta.title,
+        &mut empty.meta.caption,
+        &mut empty.meta.creator,
+        &mut empty.meta.copyright,
+    ] {
+        *text = " \n\t ".into();
+    }
+    for &(key, _) in rules::MISSING_FIELDS {
+        let mut filled = empty.clone();
+        match key {
+            "gps" => filled.meta.gps = Some((0.0, 0.0)),
+            "keywords" => filled.meta.keywords.push("Bird".into()),
+            "title" => filled.meta.title = "In flight".into(),
+            "caption" => filled.meta.caption = "A bird in flight".into(),
+            "camera" => filled.meta.camera = "Compact".into(),
+            "lens" => filled.meta.lens = "Prime".into(),
+            "creator" => filled.meta.creator = "Artist".into(),
+            "copyright" => filled.meta.copyright = "Studio".into(),
+            "rating" => filled.rating = 1,
+            "flag" => filled.flag = Flag::Reject,
+            "label" => filled.label = Some(ColorLabel::Blue),
+            _ => panic!("missing test value for {key}"),
+        }
+        let filter = Filter { missing: Some(key.into()), ..Default::default() };
+        let rule = |op: &str| Rule::Field { field: "missing".into(), op: op.into(), value: key.into() };
+        for (photo, missing) in [(&empty, true), (&filled, false)] {
+            assert_eq!(filter.matches(photo, &c), missing, "{key}");
+            assert_eq!(rule("is").matches(photo, &c), missing, "{key}");
+            assert_eq!(rule("isNot").matches(photo, &c), !missing, "{key}");
+        }
+    }
+}
+
+/// A stored filter (a preset, an album, a log record) with a `missing` value this build doesn't
+/// know still loads, and matches no photo: one value must not make the whole file unreadable.
+#[test]
+fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
+    let filter: Filter = serde_json::from_value(serde_json::json!({"missing": "altText"})).unwrap();
+    let photo = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo", "JPEG", 64, 48, "2026-01-01T10:00:00");
+    assert!(!filter.matches(&photo, &Catalog::new()));
+    assert_eq!(rules::missing_key(" Caption "), Some("caption"));
+    assert_eq!(rules::missing_key("altText"), None);
+}
+
 /// A search word with a colon whose left part is not a known field ("10:30", "Re:") is plain
 /// text, not a fielded token that matches nothing.
 /// `flags` (#2588) matches any of its flags; a filter saved before it, with the single `flag`, reads
@@ -179,6 +310,32 @@ fn filter_flags_any_of_and_the_old_single_flag() {
     let round: Filter =
         serde_json::from_value(serde_json::to_value(Filter { flags: vec![Flag::Pick, Flag::None], ..Default::default() }).unwrap()).unwrap();
     assert_eq!(round.flags, vec![Flag::Pick, Flag::None]);
+}
+
+#[test]
+fn excluded_keywords_match_a_whole_branch_including_the_parent() {
+    let mut c = Catalog::new();
+    let mut add = |name, tags: &[&str]| {
+        let id = photo(&mut c, name, "2026-01-01T10:00:00");
+        let mut m = c.photo(id).unwrap().meta.clone();
+        m.keywords = tags.iter().map(|k| k.to_string()).collect();
+        c.apply(Op::SetMeta { id, meta: Box::new(m) }).unwrap();
+        id
+    };
+    let parent = add("a.jpg", &["Fête 2026"]);
+    let child = add("b.jpg", &["Film", "Fête 2026|May|Dinner"]);
+    let sibling = add("c.jpg", &["Film", "Fête 2026 extra"]);
+    let bare = add("d.jpg", &[]);
+    let q = |text: &str| {
+        let mut ids = c.query(&Filter { text: text.into(), ..Default::default() }, &Sort::default());
+        ids.sort();
+        ids
+    };
+    assert_eq!(q("keyword:\"Fête 2026\""), [parent, child]);
+    assert_eq!(q("-keyword:\"FÊTE 2026\""), [sibling, bare]);
+    assert_eq!(q("kw:film -kw:\"fête 2026|May\""), [sibling]);
+    assert_eq!(q("-kw:film -keyword:\"Fête 2026\""), [bare]);
+    assert!(q("-keyword:").is_empty() && q("-kw:\" \"").is_empty(), "an incomplete exclusion must not select the whole library");
 }
 
 #[test]
@@ -537,6 +694,23 @@ fn people_from_named_face_regions() {
         "the person filter is ignored"
     );
     assert_eq!(names(Filter { rating: 5, ..Default::default() }), vec![], "nobody in the filtered photos");
+
+    // the library's people only: a file only browsed in a folder, or a deleted photo, holds no one (a person's page
+    // and Rename Person look at the library)
+    let mut file = |path: &str, name: &str| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: path.into() }, path, "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.meta.regions = vec![region(Some(name), RegionKind::Face)];
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    file("/shoot/g.jpg", "Ann");
+    let browsed = file("/shoot/h.jpg", "Bea");
+    c.apply(Op::SetLocal { id: browsed, local: true }).unwrap();
+    c.apply(Op::SetDeleted { id: e, deleted: true }).unwrap();
+    let names = |f: Filter| c.people_in(&f).into_iter().map(|p| p.name).collect::<Vec<_>>();
+    assert_eq!(names(Filter { folder: Some("/shoot".into()), ..Default::default() }), vec!["Ann".to_string()], "a browsed file");
+    assert!(names(Filter { deleted: true, ..Default::default() }).is_empty(), "a deleted photo");
 }
 
 /// Most photos have no regions: the field is left out of the catalog JSON then, and a catalog written
@@ -1007,6 +1181,29 @@ proptest::proptest! {
     }
 }
 
+#[test]
+fn synonym_search_observes_phrases_and_keeps_unrelated_fields_and_tags_separate() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "One.jpg", "2026-01-29");
+    let other = photo(&mut c, "Two.jpg", "2026-01-29");
+    for (id, tag) in [(id, "Street|A7"), (other, "More|A7")] {
+        let mut meta = c.photo(id).unwrap().meta.clone();
+        meta.keywords = vec![tag.into()];
+        c.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let info = keywords::KeywordInfo { synonyms: vec!["Zebra Crossing".into(), "Île".into()], ..Default::default() };
+    c.apply(Op::SetKeyword { path: "Street|a7".into(), info: Some(info) }).unwrap();
+    let filter = |text: &str| Filter { text: text.into(), ..Default::default() };
+    for query in ["zEb", "île Zebra", "keyword:Zebra Crossing", r#"kw:"Zebra crossing""#, r#""Zebra Crossing" file:one"#] {
+        let f = filter(query);
+        assert_eq!(c.query(&f, &Sort::default()), [id], "{query}");
+        assert!(f.matches(c.photo(id).unwrap(), &c));
+    }
+    for query in ["camera:zebra", "file:zebra", r#"kw:"Zebra""#, r#""Crossing Île""#] {
+        assert!(c.query(&filter(query), &Sort::default()).is_empty(), "{query}");
+    }
+}
+
 /// Search Photos finds named people in free text, and a quoted value keeps a name of several words
 /// together: `person:"Jane Doe"` (issue #1449). Malformed quotes narrow the result or change nothing.
 #[test]
@@ -1097,7 +1294,7 @@ fn photos_changed_since_names_the_photos_whose_read_aspects_changed() {
     assert_eq!(c.touched_since(start), Some(vec![a, b]), "touched_since says every photo that was touched");
     // a photo that comes in, moves or goes
     let new = add(&mut c, "c.jpg");
-    c.apply(Op::Relink { id: a, file_name: "m.jpg".into(), source: Source::File { path: "/p/m.jpg".into() }, format: None }).unwrap();
+    c.apply(Op::Relink { id: a, file_name: "m.jpg".into(), source: Source::File { path: "/p/m.jpg".into() }, format: None, kind: None }).unwrap();
     c.apply(Op::RemovePhoto { id: b }).unwrap();
     assert_eq!(c.photos_changed_since(start, files), Some(vec![a, b, new]), "each once, in id order");
     // an op that changes no photo of its own is remembered, and is not in the answer (touched_since gives up on it)

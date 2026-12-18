@@ -1023,7 +1023,7 @@ fn embedded_lens_perspective_edges_match() {
             center: Point::new(0.52, 0.48),
             radius: 0.6,
         }),
-        vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
         source: Default::default(),
     };
@@ -1035,6 +1035,25 @@ fn embedded_lens_perspective_edges_match() {
     check("embedded lens + perspective", &src, &info, &s, &RenderRequest::fit(700, 700));
     s.orientation = Orientation::Rotate270;
     check("embedded lens rotated", &src, &info, &s, &RenderRequest::fit(700, 700));
+}
+
+#[test]
+fn steep_database_shading_matches_cpu_through_the_gain_cap() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
+    let src = scene(2, 600, 400);
+    let vignette = EmbeddedVignette {
+        k: lightcraft_develop::VignettePolynomial::Attenuation { attenuation: [-0.8, -0.3, 0.05] },
+        center: Point::new(0.5, 0.5),
+        radius: 0.6,
+    };
+    let info = SourceInfo { raw: true, lens: Some(EmbeddedLens { vignette: Some(vignette), ..Default::default() }), ..Default::default() };
+    let mut s = DevelopSettings::default();
+    s.optics.lens_profile = true;
+    s.light.exposure = -3.0;
+    check("wide-end shading", &src, &info, &s, &RenderRequest::fit(600, 400));
 }
 
 #[test]
@@ -1056,6 +1075,68 @@ fn cached_renders_match_uncached() {
         let warm = lightcraft_gpu::render(&src, &info, &s, &req, Some(&cache)).expect("gpu");
         let fresh = lightcraft_gpu::render(&src, &info, &s, &req, None).expect("gpu");
         assert_eq!(warm.image, fresh.image, "step {k}");
+    }
+}
+
+/// Process V22's Exposure on a display-referred source compresses towards white instead of clipping
+/// (`lightcraft_pipeline::finish::expose`): the GPU kernel follows the CPU.
+#[test]
+fn display_exposure_shoulder_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 960, 640);
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(960, 640);
+    for ev in [0.3, 1.0, 2.5] {
+        let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
+        s.light.exposure = ev;
+        check(&format!("V22 display Exposure +{ev}"), &src, &info, &s, &req);
+        // Highlights after the compression takes the compressed luminance on both
+        s.light.highlights = -60.0;
+        check(&format!("V22 display Exposure +{ev}, Highlights -60"), &src, &info, &s, &req);
+        // Dehaze before the compression, in the plain gain's domain of its airlight, on both
+        s.effects.dehaze = 60.0;
+        check(&format!("V22 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
+        // an existing V19 edit keeps its plain gain on both
+        s.process = Process::V19.version();
+        check(&format!("V19 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
+    }
+    // a mask brightening the whole frame takes the same shoulder on its own gain, on both
+    let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
+    s.masks.push(Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { exposure: 1.2, ..Default::default() },
+        ..Default::default()
+    });
+    check("V22 local Exposure +1.2", &src, &info, &s, &req);
+    s.light.exposure = 0.8;
+    s.effects.dehaze = 60.0;
+    check("V22 Exposure +0.8, local +1.2, Dehaze 60", &src, &info, &s, &req);
+    // a warm white balance lifting channels past white, brought back by a mask darkening the whole frame: both
+    // keep the order above white, also at a tiny Exposure
+    let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
+    (s.wb.mode, s.wb.temp) = (WbMode::Custom, 12000.0);
+    s.masks.push(Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { exposure: -1.5, ..Default::default() },
+        ..Default::default()
+    });
+    // (a bright ramp, so the white balance lifts its top past white)
+    let bright = Arc::new(Rgb32f::from_fn(960, 640, |x, _| [(0.6 + 0.4 * x as f32 / 959.0).powf(2.2); 3]));
+    for ev in [0.01, 0.5] {
+        s.light.exposure = ev;
+        check(&format!("V22 warm white balance, Exposure +{ev}, mask -1.5"), &bright, &info, &s, &req);
     }
 }
 
@@ -1161,6 +1242,114 @@ fn curve_stage_matches() {
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
     check("V18 HDR preview", &src, &raw, &s, &req);
+}
+
+/// Process V18's mixer stage matches the CPU's, alone, with Calibration (still V7's operator), with the curve
+/// stage after it, and with V7's colour tools (Saturation, B&W) that still follow.
+#[test]
+fn mixer_stage_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let mut s = v18();
+    s.mixer.orange.sat = -60.0;
+    s.mixer.blue.hue = -40.0;
+    s.mixer.green.lum = 70.0;
+    s.mixer.magenta.hue = 15.0;
+    check("V18 mixer", &src, &raw, &s, &req);
+    s.calibration.red_hue = 45.0;
+    s.calibration.blue_sat = 60.0;
+    s.calibration.shadows_tint = 30.0;
+    check("V18 mixer and calibration", &src, &raw, &s, &req);
+    s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
+    s.color.saturation = 20.0;
+    check("V18 colour stage, curves, Saturation", &src, &raw, &s, &req);
+    check("V18 colour stage, not raw", &src, &SourceInfo::default(), &s, &req);
+    s.treatment = lightcraft_develop::Treatment::Bw;
+    check("V18 colour stage, B&W", &src, &raw, &s, &req);
+}
+
+/// Process V18's measured Colour Grading matches the CPU's: single wheels, all four with Blending and Balance,
+/// Luminance only, and together with the mixer stage, the curves and B&W.
+#[test]
+fn grading_stage_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let mut s = v18();
+    s.grading.shadows = lightcraft_develop::Wheel { hue: 210.0, sat: 40.0, lum: 0.0 };
+    check("V18 shadows wheel", &src, &raw, &s, &req);
+    s.grading.midtones = lightcraft_develop::Wheel { hue: 45.0, sat: 22.0, lum: -20.0 };
+    s.grading.highlights = lightcraft_develop::Wheel { hue: 46.0, sat: 80.0, lum: 30.0 };
+    s.grading.global = lightcraft_develop::Wheel { hue: 300.0, sat: 15.0, lum: 10.0 };
+    s.grading.blending = 70.0;
+    s.grading.balance = -35.0;
+    check("V18 four wheels", &src, &raw, &s, &req);
+    let mut l = v18();
+    l.grading.highlights.lum = -60.0;
+    check("V18 grading Luminance only", &src, &raw, &l, &req);
+    s.mixer.orange.sat = 40.0;
+    s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
+    check("V18 grading, mixer, curves", &src, &raw, &s, &req);
+    s.treatment = lightcraft_develop::Treatment::Bw;
+    check("V18 grading, B&W", &src, &raw, &s, &req);
+}
+
+/// Process V18's default curve for a raw whose profile has no tone curve (`default_tone`): the GPU applies it hue
+/// preserving on linear ProPhoto channels as the CPU does, alone, with an exposure offset, with Exposure and
+/// Contrast, with the curves and colour stages, and in HDR.
+#[test]
+fn default_tone_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let req = RenderRequest::fit(720, 720);
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let plain = SourceInfo { raw: true, default_tone: Some(0.0), ..Default::default() };
+    check("V18 default curve", &src, &plain, &v18(), &req);
+    let shifted = SourceInfo { default_tone: Some(-0.1), ..plain.clone() };
+    let mut s = v18();
+    s.light.exposure = 0.7;
+    s.light.contrast = 30.0;
+    check("V18 default curve, offset, Exposure, Contrast", &src, &shifted, &s, &req);
+    s.mixer.orange.sat = 40.0;
+    s.grading.shadows = lightcraft_develop::Wheel { hue: 210.0, sat: 40.0, lum: 0.0 };
+    s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
+    check("V18 default curve, mixer, grading, curves", &src, &shifted, &s, &req);
+    let mut h = v18();
+    h.hdr.enabled = true;
+    check("V18 default curve, HDR", &src, &plain, &h, &req);
+}
+
+/// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
+/// does, darkening and brightening, with Shadows, with Exposure, and in a window of a larger frame.
+#[test]
+fn hs_range_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let mut s = v18();
+    s.light.highlights = -100.0;
+    check("V18 Highlights -100", &src, &raw, &s, &req);
+    s.light.highlights = 60.0;
+    s.light.shadows = 40.0;
+    s.light.exposure = -0.5;
+    check("V18 Highlights +60, Shadows, Exposure", &src, &raw, &s, &req);
+    let win = RenderRequest { window: Some(lightcraft_pipeline::PixelWindow { x: 200, y: 120, w: 320, h: 240 }), ..req };
+    check("V18 Highlights in a window", &src, &raw, &s, &win);
 }
 
 /// Issue #632: the Highlights / Shadows base of each process (V1: the edge-aware filter of log
@@ -1819,7 +2008,7 @@ fn soft_proofs_match() {
 }
 
 /// Spot removal on the device: Clone, Heal and Remove (automatic source, scored on the device),
-/// brushed strokes, overlapping spots (each reads what the earlier ones left), feather 0 and
+/// brushed strokes, overlapping spots (each reads the image as it was before any spot), feather 0 and
 /// spots cut by the image edge and sources past it; on process V13 by the device kernels, on V14 (the
 /// pinned heal) by each spot's box read back, healed on the CPU and written back.
 #[test]
@@ -1911,6 +2100,33 @@ fn device_histogram_is_exact() {
     let r = lightcraft_gpu::render(&src, &raw, &s, &req, None).expect("gpu render");
     assert_eq!((r.image.width, r.image.height), (500, 400));
     assert_eq!(r.histogram, lightcraft_raster::Histogram::of_srgb8(&r.image), "window");
+}
+
+/// #3037: an oriented JPEG (also the input for preview-only raws). The crop spans
+/// multiple geometry dispatches and ends partway through a 16×16 workgroup.
+#[test]
+fn banded_straightened_jpeg_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(3001, 2001, |x, y| [0.1 + x as f32 / 5000.0, 0.1 + y as f32 / 4000.0, 0.3]));
+    let mut s = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    s.crop.geometry.rect = Rect::new(0.05, 0.05, 0.95, 0.95);
+    s.crop.geometry.angle = -3.0;
+    check("portrait JPEG crop", &src, &SourceInfo::default(), &s, &RenderRequest::exact(1801, 2701));
+}
+
+/// A white-balance band can end mid-row. The next pixel must get the
+/// same colour transform, including the incomplete final workgroup.
+#[test]
+fn white_balance_across_pixel_bands_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(2049, 2049, |x, y| [0.12, 0.1 + (x % 13) as f32 / 30.0, 0.1 + (y % 7) as f32 / 20.0]));
+    let mut s = DevelopSettings::default();
+    (s.wb.mode, s.wb.temp, s.wb.tint) = (WbMode::Custom, 4600.0, 15.0);
+    check("white balance across bands", &src, &SourceInfo::default(), &s, &RenderRequest::fit(2049, 2049));
 }
 
 /// The full output controls the budget even when we only draw a tiny window.

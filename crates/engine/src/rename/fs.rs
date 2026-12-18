@@ -1,5 +1,6 @@
 use super::sidecar::PacketVersion;
 use super::{HashMap, HashSet, Path, PathBuf, SidecarNaming};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Every sidecar that may belong to `path` (both naming conventions, `.xmp` and `.XMP`).
 pub(super) fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, bool)> {
@@ -24,6 +25,9 @@ pub(crate) trait MoveFs {
     fn same_file(&self, a: &Path, b: &Path) -> bool;
     /// Rename `a` to `b`, failing (never replacing) when `b` exists.
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()>;
+    /// Rename a single directory entry in place, changing only its case (`b` is `a` itself under
+    /// another spelling, so it exists: [`Self::rename_no_replace`] would refuse).
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()>;
     /// Copy `a` to a new file `b` (an independent copy, never a link), failing when `b` exists.
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()>;
     fn remove_file(&self, p: &Path) -> std::io::Result<()>;
@@ -123,18 +127,43 @@ impl MoveFs for RealFs {
         }
     }
 
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        // A hard link or a symlink to the same inode is a distinct entry.
+        if !is_respelling(self, a, b) || (!one_entry(a, b) && both_listed(self, a, b)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, b.display().to_string()));
+        }
+        std::fs::rename(a, b)?;
+        // Some hosts (Linux on a FAT or exFAT volume) answer "done" and keep the old spelling when
+        // both names are one entry. Then the folder still lists `a`, not `b`: change it in two steps.
+        if self.listed(b) { Ok(()) } else { respell_through_temp(self, a, b) }
+    }
+
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         if self.exists(b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
         }
-        // A hard link fails when `b` exists — even if it appeared since the check above — so
-        // nothing is ever replaced. Volumes without hard links (FAT, some network shares) fall back
-        // to a plain rename after the check.
+        // A single no-replace rename has no crash window with two names and
+        // cannot clobber a file that arrives after the check above.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            use rustix::io::Errno;
+            match renameat_with(CWD, a, CWD, b, RenameFlags::NOREPLACE) {
+                Ok(()) => return Ok(()),
+                Err(Errno::XDEV) => return move_across_volumes(self, a, b),
+                // (a list, not a pattern: NOTSUP and OPNOTSUPP are one value on Linux, two on macOS)
+                Err(e) if [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Without exclusive rename a hard link still fails when `b` exists. Volumes with
+        // neither (FAT, some network shares) fall back to a plain rename after the check above.
         match std::fs::hard_link(a, b) {
             Ok(()) => std::fs::remove_file(a).inspect_err(|_| {
                 // both names are the same file: dropping the new one loses nothing
                 let _ = std::fs::remove_file(b);
             }),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => move_across_volumes(self, a, b),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
             Err(_) => std::fs::rename(a, b)
                 .or_else(|e| if e.kind() == std::io::ErrorKind::CrossesDevices { move_across_volumes(self, a, b) } else { Err(e) }),
@@ -163,12 +192,14 @@ impl MoveFs for RealFs {
         if !checked.is_file() {
             return Err(std::io::Error::other(format!("{} is not a regular file", a.display())));
         }
-        let copied = (|| {
-            let mut from = open_regular(a, &checked)?;
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
-            crate::import_move::copy_in_chunks(&mut from, &mut f)?;
-            f.sync_all()
-        })();
+        // Only clean up a partial we actually created. Another writer may have won the name.
+        let mut from = open_regular(a, &checked)?;
+        let mut f = partial_options().open(&partial)?;
+        let copied = crate::import_move::copy_in_chunks(&mut from, &mut f)
+            // after the bytes, so a read-only original can't stop the writes
+            .and_then(|_| keep_permissions(&f, &checked))
+            .and_then(|()| f.sync_all());
+        drop(f);
         let placed = copied.and_then(|()| self.rename_no_replace(&partial, b));
         if placed.is_err() {
             let _ = std::fs::remove_file(&partial);
@@ -183,6 +214,32 @@ impl MoveFs for RealFs {
     fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
         crate::import_move::sibling_photo(sidecar)
     }
+}
+
+/// How a copy's temporary file is made: new, and on Unix private until it is whole, so a private
+/// original is never readable by others while it is copied.
+fn partial_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+/// Gives the copy `f` the permissions of the original (`of`), so a private file stays private. A
+/// disk whose modes are fixed when it is mounted (FAT, some shares) refuses and keeps its own.
+#[cfg(unix)]
+fn keep_permissions(f: &std::fs::File, of: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match f.set_permissions(std::fs::Permissions::from_mode(of.permissions().mode() & 0o777)) {
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_permissions(_f: &std::fs::File, _of: &std::fs::Metadata) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Opens `a` for reading and checks the open handle is the regular file `checked` (the
@@ -224,6 +281,25 @@ pub(super) const LIST_FOLDER_AT: usize = 8;
 /// are probed one by one as before.
 const LIST_ENTRIES_AT_MOST: usize = crate::walk::MAX_ENTRIES;
 
+/// A move through a second path would update only one spelling's listing. Check both
+/// ends, even a destination no photo leaves. Keep only folders with one spelling.
+fn unaliased_folders(moves: &[(String, String)]) -> HashSet<&Path> {
+    let parents: HashSet<_> = moves.iter().flat_map(|(a, b)| [a, b]).filter_map(|p| Path::new(p).parent()).collect();
+    if parents.len() < 2 {
+        return parents;
+    }
+    let mut seen = HashMap::new();
+    for dir in parents {
+        let path = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let Some(id) = crate::relocate::file_id(path, None) else {
+            // An unidentified path could be an alias of any of the listed folders.
+            return HashSet::new();
+        };
+        seen.entry(id).and_modify(|path| *path = None).or_insert(Some(dir));
+    }
+    seen.into_values().flatten().collect()
+}
+
 /// `inner`, with the question "is this sidecar a file?" answered from one listing of each folder
 /// that many photos leave ([`LIST_FOLDER_AT`]) where the listing can vouch for a "no": the folder was
 /// listed whole, and its names are all ASCII (a file system may treat other names alike in other
@@ -243,6 +319,8 @@ impl<'a> ListedSources<'a> {
 
     /// As [`Self::new`], with at most `budget` directory entries listed over all folders.
     pub(super) fn with_budget(inner: &'a dyn MoveFs, moves: &[(String, String)], mut budget: usize) -> Self {
+        // No directory lookups for batches too small to use a listing.
+        let unaliased = std::cell::LazyCell::new(|| unaliased_folders(moves));
         let mut leaving: HashMap<&Path, usize> = HashMap::new();
         for (from, _) in moves {
             if let Some(dir) = Path::new(from).parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -251,7 +329,7 @@ impl<'a> ListedSources<'a> {
         }
         let mut folders = HashMap::new();
         for (dir, n) in leaving {
-            if n < LIST_FOLDER_AT {
+            if n < LIST_FOLDER_AT || !unaliased.contains(dir) {
                 continue;
             }
             let Some(names) = inner.list_dir(dir, budget) else { continue };
@@ -318,6 +396,13 @@ impl MoveFs for ListedSources<'_> {
         }
         moved
     }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        let moved = self.inner.respell(a, b);
+        if moved.is_ok() {
+            self.arrived(b);
+        }
+        moved
+    }
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         let copied = self.inner.copy_no_replace(a, b);
         if copied.is_ok() {
@@ -350,16 +435,40 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(b);
         return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", b.display())));
     }
+    if let Err(e) = sync_parent(b) {
+        let _ = std::fs::remove_file(b);
+        return Err(e);
+    }
     std::fs::remove_file(a).inspect_err(|_| {
         // the original stays: drop the copy so the file isn't in two places
         let _ = std::fs::remove_file(b);
     })
 }
 
+/// Makes the new name `b` durable before the original goes, so a power cut never leaves the file
+/// under neither name. A folder that can't be synced (a file system without it, or one we may
+/// write to but not read) leaves nothing more to do.
+#[cfg(unix)]
+fn sync_parent(b: &Path) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    let dir = b.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let cannot = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY, Errno::NOSYS, Errno::ACCESS];
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if !cannot.iter().any(|n| e.raw_os_error() == Some(n.raw_os_error())) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Windows can't open a folder to sync it (NTFS journals the new name), and the web has none.
+#[cfg(not(unix))]
+fn sync_parent(_b: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 pub(super) use crate::import_move::same_bytes as same_contents;
 
 /// `from` → `to` differs only in letter case and `to` is that very file (a case-insensitive
-/// volume): the rename must go through a temporary name.
+/// volume): the host can change the spelling in one rename.
 pub(super) fn is_respelling(fs: &dyn MoveFs, from: &Path, to: &Path) -> bool {
     from != to && folded_path(&from.to_string_lossy()) == folded_path(&to.to_string_lossy()) && fs.exists(to) && fs.same_file(from, to)
 }
@@ -369,26 +478,88 @@ pub(super) fn folded_path(path: &str) -> String {
     if cfg!(windows) { path.replace('\\', "/").to_lowercase() } else { path.to_lowercase() }
 }
 
-/// Rename `a` to `b` without ever replacing a file; a change of letter case only goes through a
-/// unique temporary name so case-insensitive volumes see a real change.
-pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
-    if !is_respelling(fs, a, b) {
-        return fs.rename_no_replace(a, b);
+/// `a` and `b` can only be one directory entry: on unix, a plain file (no link) with a single hard
+/// link. No listing is needed to tell it from two entries, so a folder that can't be listed (or a
+/// large one) costs nothing.
+#[cfg(unix)]
+fn one_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let plain = |p: &Path| std::fs::symlink_metadata(p).ok().filter(|m| m.is_file());
+    matches!((plain(a), plain(b)), (Some(ma), Some(_)) if ma.nlink() == 1)
+}
+
+#[cfg(not(unix))]
+fn one_entry(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+/// The folder lists entries spelled exactly like `a` and like `b`: two entries, not one respelled.
+/// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly.
+fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
+    let (Some(dir), Some(name_a), Some(name_b)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
+    if b.parent() != Some(dir) {
+        return fs.listed(a) && fs.listed(b);
     }
-    let tmp = (0..1000u32)
-        .map(|k| a.with_file_name(format!(".lc-rename-{}-{k}", std::process::id())))
-        .find(|t| !fs.exists(t))
-        .ok_or_else(|| std::io::Error::other("no free temporary name"))?;
-    fs.rename_no_replace(a, &tmp)?;
-    fs.rename_no_replace(&tmp, b).map_err(|e| match fs.rename_no_replace(&tmp, a) {
-        Ok(()) => e,
-        Err(e2) => std::io::Error::other(format!("{e}; it could not be given its old name back either ({e2}): it is now {}", tmp.display())),
-    })
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let Ok(entries) = std::fs::read_dir(dir) else { return true };
+    let (mut listed_a, mut listed_b) = (false, false);
+    for e in entries.flatten() {
+        let name = e.file_name();
+        listed_a |= name == name_a;
+        listed_b |= name == name_b;
+        if listed_a && listed_b {
+            return true;
+        }
+    }
+    false
+}
+
+/// Changes `a` to `b` (one entry under two spellings) by way of a free temporary name beside it,
+/// so each step is a real rename. When the second step fails, the file is put back under `a`; if
+/// that fails too, the error names where the file is. The temporary name is short and doesn't
+/// include `a`'s, so a name near the length limit still has room for the hop (#5847). Each name is numbered from
+/// one counter for the process, so two hops at once in this process never try the same one (a volume without an exclusive rename
+/// would let the second replace the first); a name something else takes between the look and the rename is passed
+/// over for the next one only where the no-replace rename reports the collision (`AlreadyExists`). On a volume
+/// whose no-replace rename falls back to a plain rename, a file created after the look can still be replaced.
+fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
+    static TEMP_NAMES: AtomicU64 = AtomicU64::new(0);
+    let numbered = |_| a.with_file_name(format!(".lc-respell-{}-{}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
+    let mut free = (0..1000u32).map(numbered).filter(|p| !fs.exists(p));
+    let temp = loop {
+        let Some(temp) = free.next() else {
+            return Err(std::io::Error::other(format!("no free temporary name beside {}", a.display())));
+        };
+        match fs.rename_no_replace(a, &temp) {
+            Ok(()) => break temp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    match fs.rename_no_replace(&temp, b) {
+        Ok(()) => Ok(()),
+        Err(e) => match fs.rename_no_replace(&temp, a) {
+            Ok(()) => Err(e),
+            Err(back) => Err(std::io::Error::other(format!(
+                "could not rename {} to {} ({e}); it is left at {} ({back})",
+                a.display(),
+                b.display(),
+                temp.display()
+            ))),
+        },
+    }
+}
+
+/// A temporary hop could strand an original or XMP under an untracked
+/// third name after a second failure. Use one host rename for a respelling.
+pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
+    if is_respelling(fs, a, b) { fs.respell(a, b) } else { fs.rename_no_replace(a, b) }
 }
 
 #[cfg(all(test, unix))]
 mod open_regular_tests {
-    use super::{MoveFs, RealFs, open_regular, same_contents};
+    use super::{MoveFs, RealFs, open_regular, respell_through_temp, same_contents};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn packet_refuses_fifo_without_a_writer() -> std::io::Result<()> {
@@ -437,6 +608,30 @@ mod open_regular_tests {
     }
 
     #[test]
+    fn a_copy_keeps_the_original_s_permissions() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        /// The scratch folder goes away with the test, also when it fails.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("lc-copy-mode-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let guard = Scratch(dir);
+        let (a, b) = (guard.0.join("a.raw"), guard.0.join("b.raw"));
+        std::fs::write(&a, b"photo")?;
+        // (a mode no usual umask gives a new file)
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o604))?;
+        RealFs.copy_no_replace(&a, &b)?;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
+        let (from, to) = (mode(&a)?, mode(&b)?);
+        assert_eq!(to, from, "the copy is no more open than the original");
+        Ok(())
+    }
+
+    #[test]
     fn a_link_swapped_in_after_the_check_is_not_followed() {
         let dir = std::env::temp_dir().join(format!("lightcraft-open-regular-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -451,5 +646,118 @@ mod open_regular_tests {
         std::fs::rename(&link, &file).unwrap();
         assert!(open_regular(&file, &checked).is_err(), "the link's target must not be opened");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_new_spelling_reaches_the_folder_and_no_temporary_name_stays() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-temp-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("IMG_1.JPG"), dir.join("img_1.jpg"));
+        std::fs::write(&a, b"photo")?;
+        let done = respell_through_temp(&RealFs, &a, &b);
+        let mut names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        let kept = std::fs::read(&b);
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        assert_eq!(names, ["img_1.jpg"]);
+        assert_eq!(kept?, b"photo");
+        Ok(())
+    }
+
+    /// A name of 240 characters, well inside the 255-byte limit, still changes case through the temporary name:
+    /// the hop's name no longer adds the source name's length (#5847).
+    #[test]
+    fn a_long_name_changes_case_through_the_temporary_name() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-long-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let stem = "a".repeat(236);
+        let (a, b) = (dir.join(format!("{stem}.JPG")), dir.join(format!("{stem}.jpg")));
+        std::fs::write(&a, b"photo")?;
+        let done = respell_through_temp(&RealFs, &a, &b);
+        let names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let kept = std::fs::read(&b);
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        assert_eq!(names, [format!("{stem}.jpg")]);
+        assert_eq!(kept?, b"photo");
+        Ok(())
+    }
+
+    /// [`RealFs`], except that the first temporary name asked about is taken by another file just after the look.
+    #[derive(Default)]
+    struct TakenAfterTheLook(std::cell::RefCell<Option<PathBuf>>);
+
+    impl MoveFs for TakenAfterTheLook {
+        fn exists(&self, p: &Path) -> bool {
+            let mut taken = self.0.borrow_mut();
+            if taken.is_none() && p.to_string_lossy().contains(".lc-respell-") && !RealFs.exists(p) {
+                let _ = std::fs::write(p, b"other");
+                *taken = Some(p.to_path_buf());
+                return false;
+            }
+            RealFs.exists(p)
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            RealFs.is_file(p)
+        }
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            RealFs.same_file(a, b)
+        }
+        fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.rename_no_replace(a, b)
+        }
+        fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.respell(a, b)
+        }
+        fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.copy_no_replace(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(p)
+        }
+        fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+            RealFs.stem_sibling(sidecar)
+        }
+    }
+
+    /// Given the first temporary name taken by another move between the look and the rename, when a name changes
+    /// case through a temporary one, then the next name is used: the change is made and the other file is untouched.
+    #[test]
+    fn a_temporary_name_taken_after_the_look_is_passed_over() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-taken-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("IMG_1.JPG"), dir.join("img_1.jpg"));
+        std::fs::write(&a, b"photo")?;
+        let fs = TakenAfterTheLook::default();
+        let done = respell_through_temp(&fs, &a, &b);
+        let mut names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        let taken = fs.0.borrow().clone();
+        let (kept, other) = (std::fs::read(&b), taken.as_ref().map(std::fs::read));
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        let taken_name = taken.as_ref().and_then(|t| t.file_name()).map(|n| n.to_string_lossy().to_string());
+        assert_eq!(names, [taken_name.unwrap_or_default(), "img_1.jpg".to_string()]);
+        assert_eq!(kept?, b"photo");
+        assert_eq!(other.transpose()?, Some(b"other".to_vec()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_second_step_puts_the_file_back() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-back-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("IMG_1.JPG"), dir.join("taken.jpg"));
+        std::fs::write(&a, b"photo")?;
+        std::fs::write(&b, b"other")?;
+        let done = respell_through_temp(&RealFs, &a, &b);
+        let names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let kept = std::fs::read(&a);
+        std::fs::remove_dir_all(&dir)?;
+        assert!(done.is_err());
+        assert_eq!(names.len(), 2);
+        assert_eq!(kept?, b"photo");
+        Ok(())
     }
 }

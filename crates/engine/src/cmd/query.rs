@@ -38,6 +38,39 @@ pub fn photo_summary(p: &Photo) -> Value {
     })
 }
 
+/// Current catalog values, which can differ from embedded file metadata until explicitly written.
+fn catalog_metadata(photo: &Photo) -> Vec<Value> {
+    let m = &photo.meta;
+    let mut rows: Vec<_> = [
+        ("Title", &m.title),
+        ("Caption", &m.caption),
+        ("Alt Text", &m.alt_text),
+        ("Extended Description", &m.extended_description),
+        ("Creator", &m.creator),
+        ("Copyright", &m.copyright),
+        ("Rights Usage Terms", &m.usage_terms),
+        ("Copyright Info URL", &m.copyright_url),
+        ("Location", &m.location),
+        ("City", &m.city),
+        ("State / Province", &m.state),
+        ("Country", &m.country),
+    ]
+    .into_iter()
+    .filter(|(_, value)| !value.is_empty())
+    .map(|(name, value)| json!({"name":name,"value":value}))
+    .collect();
+    if let Some((lat, lon)) = m.gps {
+        rows.push(json!({"name":"GPS","value":format!("{lat:.6}, {lon:.6}")}));
+    }
+    if m.copyright_status != lightcraft_catalog::CopyrightStatus::Unknown {
+        rows.push(json!({"name":"Copyright Status","value":m.copyright_status.label()}));
+    }
+    if !m.keywords.is_empty() {
+        rows.push(json!({"name":"Keywords","value":m.keywords.join("; ")}));
+    }
+    rows
+}
+
 /// How deep [`album_json`] lists folders inside folders: a catalog that loops (an album inside
 /// itself, which [`lightcraft_catalog::Catalog::repair`] puts right on load) lists no further
 /// instead of overflowing the stack.
@@ -226,10 +259,15 @@ fn pagination_usize(value: u64) -> usize {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view", always, |s, p| {
+        cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view; omit sort to use the current library.sort", always, |s, p| {
+            let mut tests_missing = false;
             let ids = if p.get("filter").is_some() || p.get("sort").is_some() {
-                let f = p.get("filter").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
-                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_default();
+                let f = p.get("filter").map(|f| super::filters::command_filter("catalog.query", f, None)).transpose()?.unwrap_or_default();
+                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or(s.sort);
+                tests_missing = lightcraft_catalog::Filter::tests_missing_metadata(&f);
+                if tests_missing && let Some(rules) = &f.rule_set && let Some(problem) = rules.check(&s.catalog).first() {
+                    return Err(bad("catalog.query", problem.to_string()));
+                }
                 s.catalog.query(&f, &so)
             } else {
                 s.visible_cloned()
@@ -237,7 +275,13 @@ pub fn specs() -> Vec<CommandSpec> {
             let off = pagination_usize(p.get("offset").and_then(Value::as_u64).unwrap_or(0));
             let lim = pagination_usize(p.get("limit").and_then(Value::as_u64).unwrap_or(200));
             let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| photo_summary(p)).collect();
-            Ok(json!({"total": ids.len(), "photos": items}))
+            let mut page = json!({"total": ids.len(), "photos": items});
+            // Confirm this predicate on the page itself. A client can reconnect to
+            // a window that ignores the filter between two successive calls.
+            if tests_missing {
+                page["missingMetadataApplied"] = json!(true);
+            }
+            Ok(page)
         }),
         cmd!(read "catalog.stats", "Catalog Statistics", [], None, "{}", always, |s, _| {
             let all: Vec<_> = s.catalog.photos().filter(|p| p.in_library()).collect();
@@ -273,17 +317,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 "clipboard": s.clipboard.is_some(),
             }))
         }),
-        cmd!(read "photo.allMetadata", "All Metadata", [], None, "{id?} → {exif: [{group, tag, name, value}], xmp: [{name, value}]} — every EXIF / TIFF / GPS tag of the file and its XMP properties", always, |s, p| {
+        cmd!(read "photo.allMetadata", "All Metadata", [], None, "{id?} → {catalog: [{name, value}], exif: [{group, tag, name, value}], xmp: [{name, value}], note?} — the values saved in the catalog, every EXIF / TIFF / GPS tag of the file and its XMP properties; a file that can't be read gives the catalog values and a note", always, |s, p| {
             let id = photo_arg(s, p, "photo.allMetadata")?;
             let ph = s.catalog.photo(id).ok_or_else(|| super::bad("photo.allMetadata", "no such photo"))?.clone();
+            let catalog=catalog_metadata(&ph);
             let lightcraft_catalog::Source::File { path } = &ph.source else {
-                return Ok(json!({"exif": [], "xmp": [], "note": "a generated demo photo has no file"}));
+                return Ok(json!({"catalog":catalog,"exif": [], "xmp": [], "note": "a generated demo photo has no file"}));
             };
-            let bytes = match &s.media.file_bytes {
+            let bytes = match match &s.media.file_bytes {
                 Some(r) => r(path),
                 None => std::fs::read(path).map_err(|e| format!("{path}: {e}")),
-            }
-            .map_err(|e| super::bad("photo.allMetadata", e))?;
+            } {
+                Ok(bytes) => bytes,
+                // what LightCraft saved is still worth showing when the original is offline or gone
+                Err(e) => return Ok(json!({"catalog": catalog, "exif": [], "xmp": [], "note": format!("the file can't be read: {e}")})),
+            };
             let exif: Vec<Value> = lightcraft_meta::file_tag_rows(&bytes)
                 .into_iter()
                 .map(|r| json!({"group": r.group, "tag": r.tag, "name": r.name, "value": r.value}))
@@ -297,7 +345,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 .and_then(|x| lightcraft_meta::parse_xmp(&x).ok())
                 .map(|d| d.properties.into_iter().filter(|(k, _)| !k.starts_with("lc:")).map(|(k, v)| json!({"name": k, "value": v.join("; ")})).collect())
                 .unwrap_or_default();
-            Ok(json!({"exif": exif, "xmp": xmp}))
+            Ok(json!({"catalog":catalog,"exif":exif,"xmp":xmp}))
         }),
         cmd!(
             read "photo.vectorscope",
@@ -429,12 +477,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented)", always, |s, _| {
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
-        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number} — set the memory budget shared by the caches (default: a quarter of RAM, at most 1536 MB); returns the report", always, |s, p| {
+        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing: report only. 0: automatic, a quarter of RAM or of the cgroup memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB", always, |s, p| {
             if let Some(mb) = p.get("mb").and_then(Value::as_f64) {
-                if !(64.0..=1_048_576.0).contains(&mb) {
-                    return Err(bad("app.memoryBudget", "mb must be 64..1048576"));
+                if mb == 0.0 {
+                    s.reset_memory_budget();
+                } else if (64.0..=1_048_576.0).contains(&mb) {
+                    s.set_memory_budget((mb * 1048576.0) as usize);
+                } else {
+                    return Err(bad("app.memoryBudget", "mb must be 0 for the automatic budget (which can be below 64 MB), or a number of megabytes from 64 to 1048576"));
                 }
-                s.set_memory_budget((mb * 1048576.0) as usize);
             }
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
@@ -449,6 +500,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if crate::files::set_hot_pixel_limit(share) {
                     // decoded with the old limit, and their render keys change
                     s.media.clear_sources();
+                    // (and the preset previews' Auto white balance worked out on those pixels)
+                    s.auto_wb_memo.clear();
                 }
             }
             Ok(json!({"percent": crate::files::hot_pixel_limit() * 100.0, "default": lightcraft_raw::HOT_PIXEL_MAX_SHARE * 100.0}))
@@ -472,5 +525,30 @@ mod pagination_tests {
         assert_eq!(pagination_usize(u64::MAX), usize::MAX);
         #[cfg(target_pointer_width = "32")]
         assert_eq!(pagination_usize(u64::from(u32::MAX) + 1), usize::MAX);
+    }
+
+    #[test]
+    fn catalog_query_with_album_filter_uses_library_sort_when_sort_is_omitted() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+
+        let mut s = Session::new();
+        for (id, name, date) in [(1, "c.jpg", "2026-01-03T10:00:00"), (2, "a.jpg", "2026-01-01T10:00:00"), (3, "b.jpg", "2026-01-02T10:00:00")] {
+            let photo = Photo::new(PhotoId(id), Source::Demo { scene: id as u32 }, name, "JPEG", 100, 100, date);
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("album.addPhotos", &json!({"id": album, "ids": [1, 2, 3]})).unwrap();
+
+        s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+
+        let names =
+            |res: Value| -> Vec<String> { res["photos"].as_array().unwrap().iter().map(|p| p["fileName"].as_str().unwrap().to_string()).collect() };
+
+        let by_session_sort = s.execute("catalog.query", &json!({"filter": {"album": album}})).unwrap();
+        assert_eq!(names(by_session_sort), vec!["a.jpg", "b.jpg", "c.jpg"]);
+
+        let by_explicit_sort =
+            s.execute("catalog.query", &json!({"filter": {"album": album}, "sort": {"key": "fileName", "ascending": false}})).unwrap();
+        assert_eq!(names(by_explicit_sort), vec!["c.jpg", "b.jpg", "a.jpg"]);
     }
 }

@@ -52,7 +52,14 @@ impl Target {
     }
     /// The target for a photo in the catalog.
     pub fn for_photo(p: &lightcraft_catalog::Photo) -> Target {
-        Target::for_file(p.kind, &p.format, p.preview_only.is_some(), &p.meta.camera)
+        // (the photo's own scale: a stored override of what its camera implies counts)
+        if !p.develops_raw() {
+            Target::Rendered
+        } else if p.relative_wb() {
+            Target::RawRelative
+        } else {
+            Target::RawAbsolute
+        }
     }
 }
 
@@ -104,6 +111,35 @@ const NON_ADJUSTMENT: &[&str] = &[
     "crs:LensProfileSetup",
     // a crop tool option (keep the crop inside the photo), not the crop itself
     "crs:CropConstrainToUnitSquare",
+    // how the file was written, which auto-defaults apply, and where the preview cache goes:
+    // none of it changes this photo's rendering
+    "crs:ClipboardAspectRatio",
+    "crs:ClipboardOrientation",
+    "crs:Converter",
+    "crs:DNGIgnoreSidecars",
+    "crs:JPEGHandling",
+    "crs:TIFFHandling",
+    "crs:DefaultAutoGray",
+    "crs:DefaultAutoTone",
+    "crs:DefaultsSpecificToISO",
+    "crs:DefaultsSpecificToSerial",
+    "crs:AutoWhiteVersion",
+    "crs:What",
+    "crs:NegativeCacheLargePreviewSize",
+    "crs:NegativeCacheMaximumSize",
+    "crs:NegativeCachePath",
+    // how Lightroom matched the profile it names; only `LensProfileEnable` carries over
+    "crs:LensProfileMatchKeyCameraModelName",
+    "crs:LensProfileMatchKeyExifMake",
+    "crs:LensProfileMatchKeyExifModel",
+    "crs:LensProfileMatchKeyIsRaw",
+    "crs:LensProfileMatchKeyLensID",
+    "crs:LensProfileMatchKeyLensInfo",
+    "crs:LensProfileMatchKeyLensName",
+    "crs:LensProfileMatchKeySensorFormatFactor",
+    // the crop's unit labels; its edges are normalized, so the units change nothing
+    "crs:CropUnit",
+    "crs:CropUnits",
 ];
 
 /// True if the packet carries any `crs:` adjustment (not just bookkeeping fields).
@@ -180,9 +216,15 @@ fn put(out: &mut Value, path: &str, v: Value) {
     }
 }
 
-/// Relative temperature (−100..100, used for rendered files) → Kelvin, matching the UI's scale
-/// (a mired shift around 6500 K).
+/// Relative temperature (used for rendered files) → Kelvin. Lightroom's incremental unit is
+/// 100 K per step around 6500 K, not a mired shift, so -15 lands on 5000 K.
 pub fn rel_to_kelvin(r: f64) -> f64 {
+    (6500.0 + r.clamp(-100.0, 100.0) * 100.0).max(2000.0)
+}
+
+/// The relative scale's mired shift (our UI scale) → Kelvin, for carrying a mired difference
+/// measured between two whites onto 6500 K.
+pub(crate) fn mired_to_kelvin(r: f64) -> f64 {
     1e6 / (1e6 / 6500.0 - r.clamp(-100.0, 100.0) * 0.8)
 }
 
@@ -292,7 +334,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
         let r = (1e6 / as_shot - 1e6 / t) / 0.8;
         let tint = tint.map(|v| v - num(props, "crs:AsShotTint").unwrap_or(0.0));
-        Some((rel_to_kelvin(r), tint))
+        Some((mired_to_kelvin(r), tint))
     };
     let wb = match target {
         Target::RawAbsolute => abs,
@@ -500,6 +542,10 @@ fn crop(props: &Props, o: &mut Value) {
                 r.unwrap_or(1.0).clamp(0.0, 1.0),
                 b.unwrap_or(1.0).clamp(0.0, 1.0),
             );
+            // other tools write the cropped result's output dimensions beside the crop; the
+            // edges carry the rect, so these are consumed with it and their values ignored
+            note("crs:CropHeight");
+            note("crs:CropWidth");
             if r > l && b > t {
                 for k in CROP {
                     note(k);
@@ -555,9 +601,14 @@ pub fn to_partial_report(props: &Props, values: Option<&crate::crs_masks::Values
             || k.starts_with("ToneCurveName")
             || k == "AutoTone"
             || k == "AutoGrayscaleMix"
+            // the auto adjustments' result already lives in the tonal fields beside them
+            || matches!(k, "AutoBrightness" | "AutoContrast" | "AutoExposure" | "AutoShadows")
             || (k == "PointColors" && value_is(k, &empty_points))
-            // the lens profile's strength, written at its default (100 %) next to every profile
-            || (matches!(k, "LensProfileDistortionScale" | "LensProfileVignettingScale") && value_is(k, &|v| v.iter().all(|s| s.trim() == "100")))
+            // the lens profile's strengths, written at their default (100 %) next to every
+            // profile; Lightroom writes no CA scale at all in a real sidecar set, so its
+            // default comes from the same strength family
+            || (matches!(k, "LensProfileDistortionScale" | "LensProfileVignettingScale" | "LensProfileChromaticAberrationScale")
+                && value_is(k, &|v| v.iter().all(|s| s.trim() == "100")))
     };
     let mut unmapped: Vec<String> = props
         .keys()
@@ -603,6 +654,9 @@ pub fn preset_from_xmp(xmp: &str, fallback_name: &str) -> Option<Preset> {
     let id = format!("user.xmp.{}", uuid.unwrap_or_else(|| crate::presets::slug(&format!("{group}-{name}"))));
     Some(Preset { id, name, group, settings, favorite: false, builtin: false })
 }
+
+/// Adobe's `crs:` namespace and our import decision for every field of it.
+pub mod registry;
 
 #[cfg(test)]
 mod tests;

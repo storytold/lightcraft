@@ -317,6 +317,49 @@ fn embeddings_are_cached_beside_the_library_and_reset_for_another_model() {
 }
 
 #[test]
+fn a_cache_that_cannot_be_loaded_reports_its_save_error_until_the_model_changes() {
+    let d = temp("saveerr");
+    let (lib, models) = (d.join("lib"), d.join("models"));
+    let install = |s: &mut Session, dim: u64| -> String {
+        let model = d.join(format!("tiny{dim}.onnx"));
+        std::fs::write(&model, lightcraft_faces::synthetic::tiny_embedder_model(dim)).unwrap();
+        let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+        let id = r["installed"]["id"].as_str().unwrap().to_string();
+        s.execute("faces.models.select", &json!({"id": id})).unwrap();
+        id
+    };
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(models);
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, true).unwrap();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    let id = install(&mut s, 64);
+    // a directory where the cache file belongs: it cannot be loaded, so it is not written over
+    let blocked = lib.join(format!("face-embeddings-{id}.bin"));
+    std::fs::create_dir_all(&blocked).unwrap();
+    // the failed load is reported before anything is embedded or a save is attempted
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["embedded"], json!(0), "{r}");
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.pump", &json!({"pace": "pause"})).unwrap();
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    let error = r["saveError"].as_str().unwrap_or_default().to_string();
+    assert!(error.contains("refusing to overwrite"), "{r}");
+    assert!(blocked.is_dir());
+    let pump = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!(pump["saveError"], error.as_str(), "{pump}");
+    // another model has its own cache file, and the old model's error does not follow it
+    install(&mut s, 32);
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["saveError"], json!(null), "{r}");
+    assert!(s.faces.last_save_error.is_none());
+    assert!(blocked.is_dir());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn without_a_chosen_model_recognition_says_so() {
     let d = temp("nomodel");
     let mut s = Session::with_demo();
@@ -447,6 +490,11 @@ fn faces_person_lists_a_persons_faces_and_looks_for_more_only_while_recognition_
     let more = r["more"].as_array().unwrap();
     assert_eq!((more.len(), more[0]["photo"].clone(), more[0]["index"].clone()), (1, json!(b.0), json!(0)), "{r}");
     assert!(more[0]["score"].as_f64().unwrap() > 0.9);
+    let partial = s.execute("faces.person", &json!({"name": "Ann", "budgetMs": 4, "moreOnly": true})).unwrap();
+    assert_eq!(partial["more"], r["more"]);
+    assert_eq!(partial["complete"], true);
+    assert_eq!(partial["matching"]["done"], partial["matching"]["total"]);
+    assert!(partial.get("confirmed").is_none());
     // confirming it moves it from one list to the other (and is one undo step)
     s.execute("faces.setName", &json!({"id": b.0, "index": 0, "name": "Ann"})).unwrap();
     let r = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
@@ -570,6 +618,83 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
         assert!(s.execute("faces.unnamed", &odd).is_ok(), "{odd}");
     }
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, the person filter aside), as
+/// the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
+/// the library, so there it is the library's faces. An unknown scope is an error.
+#[test]
+fn unnamed_faces_can_be_those_of_the_photos_the_view_shows() {
+    let mut s = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, None)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.4, None), region(0.7, Some("Ann"))]);
+    let album = s.execute("album.create", &json!({"name": "Shoot"})).unwrap()["id"].clone();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [a.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("library.filter", &json!({"person": "Ann"})).unwrap();
+    let unnamed = |s: &mut Session, p: Value| {
+        let r = s.execute("faces.unnamed", &p).unwrap();
+        let faces: Vec<u64> = r["faces"].as_array().unwrap().iter().map(|f| f["photo"].as_u64().unwrap()).collect();
+        (r["total"].as_u64().unwrap(), faces)
+    };
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})), (1, vec![a.0]), "the album's unnamed face");
+    assert_eq!(unnamed(&mut s, json!({})).0, 3, "every unnamed face in the library");
+    assert_eq!(unnamed(&mut s, json!({"scope": null})).0, 3);
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})).0, 3, "Recently Deleted: the library's faces");
+    for odd in [json!({"scope": "nope"}), json!({"scope": "visible"}), json!({"scope": 5})] {
+        assert!(s.execute("faces.unnamed", &odd).is_err(), "{odd}");
+    }
+}
+
+/// The People view's photos follow the session clock when they are chosen by "the last N days" (the filter bar, a smart
+/// album shown, or one inside it), as the grid's do: once a photo falls out of that span its unnamed faces leave the
+/// scoped list and its people the cards, even when the clock "in the last…" rules read was last set earlier on this
+/// thread. Cards or unnamed faces asked first, each binds the clock itself.
+#[test]
+fn the_people_view_follows_the_clock_of_an_in_the_last_rule() {
+    let recent = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}});
+    for by in ["filter", "album", "nested"] {
+        for cards_first in [false, true] {
+            let mut s = Session::with_demo();
+            let (a, _) = two_photos(&s);
+            set_regions(&mut s, a, vec![region(0.1, None), region(0.4, Some("Ann"))]);
+            let captured = s.catalog.photo(a).unwrap().captured.clone().unwrap();
+            let at = |hours: i64| lightcraft_catalog::dates::shift_iso(&captured, hours * 3600).unwrap();
+            let now = std::sync::Arc::new(std::sync::Mutex::new(at(23)));
+            let clock = now.clone();
+            s.clock = Box::new(move || clock.lock().unwrap().clone());
+            assert!(!s.people_depends_on_clock(), "no rule asks about the clock");
+            if by == "filter" {
+                s.execute("library.filter", &recent).unwrap();
+            } else {
+                let mut album = s.execute("album.createSmart", &json!({"name": "Recent", "rules": recent})).unwrap()["id"].clone();
+                if by == "nested" {
+                    let rules = json!({"ruleSet": {"rules": [{"field": "album", "op": "is", "value": album}]}});
+                    album = s.execute("album.createSmart", &json!({"name": "In Recent", "rules": rules})).unwrap()["id"].clone();
+                }
+                s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+            }
+            assert!(s.people_depends_on_clock(), "{by}: the People view's photos change with the clock");
+            let unnamed = |s: &mut Session| s.execute("faces.unnamed", &json!({"scope": "view"})).unwrap()["total"].as_u64().unwrap();
+            let names = |s: &Session| s.people_in_view().into_iter().map(|p| p.name).collect::<Vec<_>>();
+            // within the day: the photo is shown, and its faces are the People view's
+            assert!(s.visible_cloned().contains(&a), "{by}");
+            assert_eq!(unnamed(&mut s), 1, "{by}");
+            assert_eq!(names(&s), ["Ann"], "{by}");
+            // a day and more later, with nothing asked since the clock those rules read was last set
+            *now.lock().unwrap() = at(25);
+            if cards_first {
+                assert!(names(&s).is_empty(), "{by}: the person on the photo left with it");
+                assert_eq!(unnamed(&mut s), 0, "{by}: and so did its unnamed face");
+            } else {
+                assert_eq!(unnamed(&mut s), 0, "{by}: the photo's unnamed face left with it");
+                assert!(names(&s).is_empty(), "{by}: and so did the person on it");
+            }
+            assert!(!s.visible_cloned().contains(&a), "{by}: as it left the grid");
+        }
+    }
 }
 
 #[test]
@@ -736,4 +861,54 @@ fn rename_person_covers_more_than_the_person_query_and_rejects_bad_input() {
     assert_eq!(r["photos"], 1, "the browsed photo is not another person and is not renamed");
     assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].name.as_deref(), Some("Bea"));
     assert_eq!(s.catalog.photo(local).unwrap().meta.regions[0].name.as_deref(), Some("Ada"));
+}
+
+/// Issue #5680: Convert to DNG records the DNG's size on the photo and its virtual copies, but the pixels are the raw's:
+/// their faces and the record that they were searched stay through the conversion, Undo and Redo, also when no content
+/// hash is on record (a raw a Lightroom catalog listed while it was offline).
+#[test]
+fn converting_to_dng_keeps_the_faces() {
+    for hashed in [true, false] {
+        let d = temp(if hashed { "todng-hashed" } else { "todng-hashless" });
+        let raw = d.join("shot.dng");
+        std::fs::write(&raw, super::xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        // catalogued as a NEF, so Convert to DNG takes it
+        let source = lightcraft_catalog::Source::File { path: raw.to_string_lossy().into() };
+        s.catalog.apply(Op::Relink { id, file_name: "shot.dng".into(), source, format: Some("NEF".into()), kind: None }).unwrap();
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        let rect = Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 };
+        for p in [id, copy] {
+            if !hashed {
+                let ph = s.catalog.photo(p).unwrap().clone();
+                let content_hash = None;
+                let (preview_only, preview_checked) = (ph.preview_only.clone(), ph.preview_checked.clone());
+                let (width, height, file_size) = (ph.width, ph.height, ph.file_size);
+                s.catalog.apply(Op::SetContent { id: p, width, height, file_size, content_hash, preview_only, preview_checked }).unwrap();
+            }
+            s.faces.index.insert(p.0, &rect, vec![1.0; 64]);
+            s.faces.scanned.insert(p.0);
+        }
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let raw_size = s.catalog.photo(id).unwrap().file_size;
+        let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+        assert_eq!(r["converted"].as_array().map(Vec::len), Some(1), "{r}");
+        assert_ne!(s.catalog.photo(id).unwrap().file_size, raw_size, "the DNG's size is recorded: a content update was made");
+        let kept = |s: &Session, after: &str| {
+            for p in [id, copy] {
+                let kept = s.faces.index.get(p.0, &rect).is_some() && s.faces.scanned.contains(p.0);
+                assert!(kept, "hashed {hashed}, after {after}: photo {} keeps its faces and isn't searched again", p.0);
+            }
+        };
+        kept(&s, "the conversion");
+        for (step, back_on_raw) in [("edit.undo", true), ("edit.redo", false)] {
+            s.execute(step, &json!({})).unwrap();
+            assert_eq!(s.catalog.photo(id).unwrap().file_size == raw_size, back_on_raw, "{step} took effect");
+            kept(&s, step);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

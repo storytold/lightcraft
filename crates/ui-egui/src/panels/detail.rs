@@ -23,6 +23,7 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
+mod point_pick;
 pub(crate) use masks::{gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod window;
@@ -186,11 +187,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let full = ui.max_rect();
     let fullscreen = app.ui.fullscreen;
     let show_film = app.ui.filmstrip && !fullscreen;
-    let film_h = if show_film { t.film_h } else { 0.0 };
+    let film_h = if show_film { crate::state::film_height(app.ui.film_height, full.height()) } else { 0.0 };
     let canvas = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - film_h));
     app.canvas_rect = Some(canvas);
     if show_film {
-        filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max));
+        filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
     }
     let Some(id) = app.session.active() else {
         show_no_photo(app, ui, canvas);
@@ -199,8 +200,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     brief_info(app, ui.ctx(), id);
     let d = (*photo.develop).clone();
-    // the full-screen preview shows the photo only: no tool overlays
-    let right = if fullscreen { RightPanel::None } else { app.ui.right };
+    // Hide the mask handles along with their effects. Full-screen preview hides all tools.
+    let right = if fullscreen || app.mask_effects_hidden() { RightPanel::None } else { app.ui.right };
     let crop_tool = right == RightPanel::Crop;
     let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, photo.embedded_lens.as_deref());
     let aspect = frame.aspect() as f32;
@@ -338,7 +339,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.renderer.set_texture_zoom(slot, app.ui.zoom);
     }
     let single = hover_key.is_none() && !split && !show_before && !split_view && !interacting;
-    let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side));
+    let camera_full = request_camera_full(app, &photo, single && !windows.is_empty(), native_long.min(texture_side), !crop_tool, overlay);
     let p = ui.painter_at(canvas);
     let turn = transformed.then_some((crop_pan, crop_angle));
     let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
@@ -346,21 +347,27 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if app.ui.soft_proof && !fullscreen {
         proof_surround(app, &p, &t, canvas);
     }
-    let shown;
+    let (shown, painted);
     // the Before label's pill, painted once the window renders are down (they would cover it)
     let mut before_badge: Option<(Rect, std::sync::Arc<egui::Galley>)> = None;
     // below what else lives in the canvas' top-left corner: the filter pill, the info overlay
     let pill_inset = if !fullscreen && filter_pill_shown(app) { FILTER_PILL_INSET + FILTER_PILL_HEIGHT } else { 0.0 };
     let badge_top_inset = pill_inset.max(info_overlay_extent(app, &p, &photo));
+    let wipe = wipe_cut(app, id, turn, [img_rect, canvas]);
     if split {
         // each view stays in its pane: zoomed in, a photo reaches past it (and would cover the
         // other view's margins with its whole-frame render, magnified and blurred)
         let br = before_img;
-        draw(Slot::Before, br, areas[0]);
-        shown = draw(Slot::Main, img_rect, main_area);
+        // an edited photo has no stand-in for Before (#2248): an empty Before pane says why (its own
+        // render's failure, or that it is rendering), as the loupe does without Before
+        let (before_shown, _) = draw(Slot::Before, br, areas[0]);
+        none_message(app, ui, &p, areas[0], id, Slot::Before, before_shown);
+        (shown, painted) = draw(Slot::Main, img_rect, main_area);
         split_labels(&p, &t, [(br, areas[0]), (img_rect, main_area)]);
     } else if show_before {
-        shown = draw(Slot::Before, img_rect, canvas);
+        (shown, painted) = draw(Slot::Before, img_rect, canvas);
+        // an edited photo has no stand-in for Before (#2248): say why the view is empty
+        none_message(app, ui, &p, canvas, id, Slot::Before, shown);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
         let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), t.font(12.0), Color32::WHITE);
@@ -368,35 +375,41 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
     {
-        draw(Slot::Hover, img_rect, canvas);
+        // the hovered look is the edits with it, so a wipe keeps it on the After side too (#2248), with its label
+        let after_side = wipe.after_clip(app.ui.before_after);
+        (_, painted) = draw(Slot::Hover, img_rect, after_side);
         let g = p.layout_no_wrap(label.to_string(), t.font(12.0), Color32::WHITE);
-        let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), canvas, g.size(), badge_top_inset);
+        let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), after_side, g.size(), badge_top_inset);
         paint_badge(&p, bg, g);
         shown = "hover";
     } else {
-        shown = draw(Slot::Main, img_rect, canvas);
-        if shown == "none" {
-            none_message(app, &p, &t, canvas, id);
-        }
+        // a wipe draws the After view only on its side of the line: the Before side is the Before view's (#2248)
+        let after_side = wipe.after_clip(app.ui.before_after);
+        (shown, painted) = draw(Slot::Main, img_rect, after_side);
+        none_message(app, ui, &p, after_side, id, Slot::Main, shown);
     }
     // a wipe shows the Before whole-frame render on its side of the line…
-    // (a turned or panned photo is cut where it is seen, not where it would sit unturned; and only
-    // as far as it is drawn turned: renders that already hold the crop are drawn straight)
-    let main_turn = drawn_turn(app, id, Slot::Main, turn);
-    let wipe_img = wipe_rect(img_rect, canvas, main_turn);
-    let line = crate::region::wipe_line(wipe_img, canvas);
-    let wipe_agrees = draw_wipe_before(app, &p, id, ppp, [img_rect, canvas, wipe_img], turn);
-    let camera_full_drawn = camera_full && draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows));
+    let line = crate::region::wipe_line(wipe.cut, canvas);
+    draw_wipe_before(app, ui, &p, id, ppp, &wipe, show_before);
+    let camera_drawn = draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows), &camera_full);
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
     let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split));
-    let shown = shown_after_windows(shown, camera_full_drawn, drawn);
+    let shown = shown_after_windows(shown, camera_drawn.is_some(), drawn);
+    let grid = app.ui.composition_grid && !crop_tool && !split && !split_view && shown != "none";
+    let grid_rect = grid.then(|| {
+        // A whole-frame stand-in can have a different aspect. Window renders and the full-size
+        // camera preview instead use the loupe's image coordinates.
+        if drawn.any || camera_drawn.is_some() { img_rect } else { painted }
+    });
+    composition_grid(&p, &t, grid_rect);
     app.loupe_shown = Some((id, shown));
     app.loupe_timing.observe(id, shown, now);
     // the camera's own JPEG is on screen, not LightCraft's rendering of the raw: say so (once), so
     // colour and tone are not judged on it (PERF-CULL-4; Lightroom Classic badges its embedded
-    // previews). Not over a window render, which is LightCraft's own.
-    if camera_jpeg_shown(app, &photo, shown, drawn) {
+    // previews). Not over a window render, which is LightCraft's own, nor over the JPEG matched to
+    // LightCraft's render (#5629).
+    if camera_jpeg_shown(app, &photo, shown, drawn, camera_drawn == Some(true)) {
         camera_preview_badge(ui, canvas, img_rect.intersect(canvas));
     }
     if let Some((bg, g)) = before_badge {
@@ -404,7 +417,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         register(ui, "canvas:beforeLabel", bg);
     }
     // the line of a wipe over both
-    draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, main_turn), line, wipe_agrees);
+    draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, wipe.main_turn), line);
     let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
@@ -510,6 +523,27 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
     });
 }
 
+/// Place the thirds on the full image before clipping to the viewport. The opposing theme
+/// colours keep the single-pixel line visible across both bright and dark parts of the photo.
+pub(super) fn composition_grid(p: &egui::Painter, t: &Tokens, img: Option<Rect>) {
+    let Some(img) = img else { return };
+    let p = p.with_clip_rect(img);
+    if !p.clip_rect().is_positive() {
+        return;
+    }
+    let pixel = 1.0 / p.pixels_per_point();
+    let edge = Stroke::new(3.0 * pixel, t.ring_inner.gamma_multiply(0.55));
+    let line = Stroke::new(pixel, t.ring_active);
+    let at = |(u, v)| img.min + vec2(img.width() * u, img.height() * v);
+    for path in super::crop_overlay::paths(crate::state::CropOverlay::Thirds, 0, img.width(), img.height()) {
+        if let &[a, b] = path.as_slice() {
+            let points = [at(a), at(b)];
+            p.line_segment(points, edge);
+            p.line_segment(points, line);
+        }
+    }
+}
+
 /// A fine grid while a transform (geometry) slider is dragged, to judge verticals.
 fn transform_grid(app: &LightcraftApp, p: &egui::Painter, img_rect: Rect) {
     if app.ui.dragging_control.as_deref().is_some_and(|c| c.starts_with("geometry.")) {
@@ -566,28 +600,56 @@ fn face_boxes(
     }
 }
 
-/// Draw the Before image with the photo's transform, then clip it at the on-screen divider. The two
-/// sides drawn differently (one turned, the other a render that already holds the crop) do not meet
-/// at a line: the wipe then waits for the renders to agree, and the photo alone shows. False then.
-fn draw_wipe_before(
-    app: &LightcraftApp,
-    p: &egui::Painter,
-    id: PhotoId,
-    ppp: f32,
-    [img_rect, canvas, wipe_img]: [Rect; 3],
-    turn: Option<(egui::Vec2, f64)>,
-) -> bool {
-    let before_turn = drawn_turn(app, id, Slot::Before, turn);
-    if before_turn != drawn_turn(app, id, Slot::Main, turn) {
-        return false;
+/// How a wipe (Split, Top/Bottom) cuts the photo this frame.
+struct Wipe {
+    /// the fitted image rect and the canvas
+    img: Rect,
+    canvas: Rect,
+    /// what the line divides: the photo as it is seen ([`wipe_rect`])
+    cut: Rect,
+    /// the turns the After view and the Before side are drawn with ([`drawn_turn`])
+    main_turn: Option<(egui::Vec2, f64)>,
+    before_turn: Option<(egui::Vec2, f64)>,
+    /// The Before side's picture meets the After view at the line: both are drawn alike (both turned, or both
+    /// straight). One drawn differently (one turned, the other a render that already holds the crop) would not, so
+    /// the Before side then draws nothing and says it is rendering until its render agrees.
+    agrees: bool,
+}
+
+impl Wipe {
+    /// Where the After view is drawn: in a wipe, always only its side of the line, so the Before side is the Before
+    /// view's (#2248); else the canvas.
+    fn after_clip(&self, mode: BeforeAfter) -> Rect {
+        crate::region::window_clip(mode, false, self.canvas, self.canvas, self.cut)
     }
-    if matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom)
-        && app.renderer.textures.get(&Slot::Before).is_some_and(|t| t.photo == id)
-    {
-        let clip = crate::region::window_clip(app.ui.before_after, true, canvas, canvas, wipe_img);
-        draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: img_rect, clip, turn: before_turn });
+}
+
+/// How a wipe cuts the photo this frame (a turned or panned photo is cut where it is seen, not where it would sit
+/// unturned; and only as far as it is drawn turned: renders that already hold the crop are drawn straight).
+/// Outside a wipe, the Before side isn't looked at: its stand-in compares settings ([`before_stand_in`]).
+fn wipe_cut(app: &LightcraftApp, id: PhotoId, turn: Option<(egui::Vec2, f64)>, [img, canvas]: [Rect; 2]) -> Wipe {
+    let main_turn = drawn_turn(app, id, Slot::Main, turn);
+    let wipe = matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom);
+    let before = if wipe { slot_texture(app, id, Slot::Before) } else { None };
+    let before_turn = before.and_then(|(tex, what)| turn.filter(|_| turns_texture(what, tex.look)));
+    Wipe { img, canvas, cut: wipe_rect(img, canvas, main_turn), main_turn, before_turn, agrees: before_turn == main_turn }
+}
+
+/// The Before side of a wipe, drawn as the Before view alone is: its own whole-frame render with the photo's
+/// transform, else only a stand-in of its before settings, else why it is empty (its render's failure, or that it
+/// is rendering), clipped at the on-screen divider. Never the edited After view, which stays on its side of the
+/// line, so the edits don't show on the Before side while its render comes (#2248); nor does a hovered look, which is
+/// the edits with that look. With `\` held, the Before view covers the canvas and there is no
+/// side to draw. A Before picture drawn unlike the After view ([`Wipe::agrees`]) would not meet it at the line: the
+/// side stays empty until its render agrees.
+fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: PhotoId, ppp: f32, w: &Wipe, show_before: bool) {
+    if show_before || !matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
+        return;
     }
-    true
+    let side = crate::region::window_clip(app.ui.before_after, true, w.canvas, w.canvas, w.cut);
+    let shown =
+        if w.agrees { draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn }).0 } else { "none" };
+    none_message(app, ui, p, side, id, Slot::Before, shown);
 }
 
 /// Once a photo is on screen, prepare its neighbours in filmstrip order (source decoded and kept,
@@ -731,18 +793,66 @@ fn window_views(mode: ViewMode, v: &Views) -> Vec<WindowView> {
     out
 }
 
-/// What the canvas says when nothing could be drawn: why the photo failed, or that it is rendering.
-fn none_message(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Rect, id: PhotoId) {
-    match app.renderer.failure_of(Slot::Main, id) {
+/// What the canvas says when `slot` drew nothing (`shown` is "none"): why its render failed, or
+/// that it is rendering. A failed Before render shows only its error: the photo itself may open
+/// fine (the After pane beside it can show it), so the "can't be opened" heading is for Main; under
+/// the error, where to go from there, and both for screen readers.
+fn none_message(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, slot: Slot, shown: &str) {
+    if shown != "none" {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    match app.renderer.failure_of(slot, id) {
+        Some(e) if slot == Slot::Before => before_failed(app, ui, p, canvas, id, e),
         Some(e) => {
-            p.text(canvas.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, crate::i18n::tr("This photo can't be opened"), t.semibold(14.0), t.text);
-            p.text(canvas.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, e, t.font(12.0), t.text_dim);
+            // wrapped and clipped to `canvas`, which is the After side of a wipe: a long error stays off the Before side
+            let heading = crate::i18n::tr("This photo can't be opened");
+            centred_lines(p, canvas, &[(heading, t.semibold(14.0), t.text), (e, t.font(12.0), t.text_dim)], 4.0);
         }
         None if app.ui.settings.loupe_messages => {
             p.text(canvas.center(), Align2::CENTER_CENTER, crate::i18n::tr("Rendering…"), t.font(13.0), t.text_dim);
         }
         None => {}
     }
+}
+
+/// A failed Before render's message in its empty view, pane or wipe side: the error and where to go from there
+/// ([`crate::thumb::failure_hint`]), wrapped and clipped to `canvas` (a narrow wipe side), one label for screen
+/// readers that is read out when it appears.
+fn before_failed(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, error: &str) {
+    let t = Tokens::get(ui.ctx());
+    let offline = app.session.catalog.photo(id).is_some_and(|ph| crate::thumb::offline_original(app, ph).is_some());
+    let hint = crate::thumb::failure_hint(offline);
+    let r = centred_lines(p, canvas, &[(error, t.font(12.0), t.text_dim), (hint, t.font(12.0), t.text_dim)], 6.0);
+    let said = format!("{error}\n{hint}");
+    let resp = ui.interact(r.intersect(canvas), egui::Id::unique(("loupe-before-failed", id.0)), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said.clone()));
+    crate::widgets::announce_live(&resp);
+}
+
+/// Paints `lines` one under the other, `gap` apart, centred in `canvas`, each wrapped to its width and clipped to it
+/// (a narrow pane or wipe side). Returns where they were painted.
+fn centred_lines(p: &egui::Painter, canvas: Rect, lines: &[(&str, egui::FontId, Color32)], gap: f32) -> Rect {
+    let wrap = (canvas.width() - 24.0).max(1.0);
+    let galleys: Vec<_> = lines
+        .iter()
+        .map(|(s, font, color)| {
+            let mut job = egui::text::LayoutJob::simple(s.to_string(), font.clone(), *color, wrap);
+            job.halign = Align2::CENTER_CENTER.x();
+            (p.layout_job(job), *color)
+        })
+        .collect();
+    let height = galleys.iter().map(|(g, _)| g.size().y).sum::<f32>() + gap * galleys.len().saturating_sub(1) as f32;
+    let p = p.with_clip_rect(canvas.intersect(p.clip_rect()));
+    let mut y = canvas.center().y - height / 2.0;
+    let mut r = Rect::NOTHING;
+    for (g, color) in galleys {
+        let at = pos2(canvas.center().x, y);
+        r = r.union(Rect::from_min_size(pos2(at.x - g.size().x / 2.0, y), g.size()));
+        y += g.size().y + gap;
+        p.galley(at, g, color);
+    }
+    r
 }
 
 /// The render failed while a stand-in is up: what is on screen is all there will be (also while a
@@ -835,10 +945,9 @@ fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay) ->
         && lightcraft_engine::gpu::available()
 }
 
-/// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline. None
-/// while the two sides do not agree (`shown` false, see [`draw_wipe_before`]).
-fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2, shown: bool) {
-    if shown && let Some(segment) = wipe_segment(mode, &photo, line) {
+/// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline.
+fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2) {
+    if let Some(segment) = wipe_segment(mode, &photo, line) {
         p.line_segment(segment, Stroke::new(1.5, Color32::WHITE));
     }
 }
@@ -897,9 +1006,22 @@ struct ToolView<'a> {
     aspect: f32,
 }
 
+/// Whether `tool_interaction` hands the photo to `general_interaction` (and so to the point pickers)
+/// for this panel and tool.
+fn general_route(right: RightPanel, tool: &str) -> bool {
+    match right {
+        RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye => false,
+        RightPanel::Edit => !tool.starts_with("lensBlur"),
+        _ => true,
+    }
+}
+
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    if !general_route(tv.right, &app.ui.tool) {
+        point_pick::forget_focus(ui);
+    }
     if brush_drag(app, ui, resp, tv.right, map) {
         return;
     }
@@ -920,7 +1042,8 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
                 (true, Some(before), Some(q)) if before.contains(q) => (CanvasMap::new(tv.frame, v.before_img), v.before_img, *before),
                 _ => (CanvasMap::new(tv.frame, v.img_rect), v.img_rect, v.main_area),
             };
-            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect })
+            let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area));
+            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect }, &keys_view)
         }
     }
 }
@@ -938,9 +1061,12 @@ fn whole_frame_edge(app: &LightcraftApp, interacting: bool, plan: &crate::region
     if interacting || plan.window_edge.is_some() {
         plan.main_edge
     } else {
-        // (a user's explicit Preview size below the preview level still caps it)
-        let limit = if app.ui.settings.preview_limit == 0 { usize::MAX } else { app.ui.settings.preview_limit as usize };
-        let floor = lightcraft_engine::SourceLevel::Preview.max_edge().min(limit).min(native_long);
+        // The floor is the preview source level, or the user's explicit Preview size when one is
+        // set: a size below the preview level lowers it, a size above it raises it. (The plan's
+        // own edge is already within the Preview size.)
+        let explicit = app.ui.settings.preview_limit;
+        let preview_edge = if explicit == 0 { lightcraft_engine::SourceLevel::Preview.max_edge() } else { explicit as usize };
+        let floor = preview_edge.min(native_long);
         plan.main_edge.max(floor).min(texture_side.max(crate::state::MIN_TEXTURE_SIDE))
     }
 }
@@ -981,34 +1107,84 @@ pub(crate) fn drop_unsettled(renderer: &mut crate::render::Renderer, photo: Phot
     }
 }
 
+/// What [`request_camera_full`] asked for.
+struct CameraFull {
+    /// The camera JPEG at full size goes under the window render.
+    wanted: bool,
+    /// The key of the JPEG matched to LightCraft's render, when that is the one asked for: drawn,
+    /// it is not the camera's own look, so it gets no "Camera preview" badge.
+    matched: Option<u64>,
+}
+
 /// Zoomed in on an unedited raw (`zoomed`: one view, window renders up): its camera JPEG at full
 /// size under the window render, so a focus check doesn't wait for the raw (PERF-CULL-5; Capture
 /// One's Cull view shows the embedded JPEG at 100 % too). Released when the view is not zoomed any
-/// more (180 MB). Whether it is wanted.
-fn request_camera_full(app: &mut LightcraftApp, photo: &lightcraft_catalog::Photo, zoomed: bool, edge: usize) -> bool {
-    let wanted = zoomed && app.session.embedded_thumb_is_final(photo);
-    if wanted {
-        if let Some(q) = app.session.embedded_full_job(photo.id, edge) {
-            app.renderer.request_quick(Slot::QuickFull, q, 98);
+/// more (180 MB). Until LightCraft's own whole-frame render is the loupe's main picture the JPEG is
+/// as the camera made it, which the "Camera preview" badge says. From then on, in any panel, it
+/// is matched to the tone and colour of the photo's kept view render (`apply_crop`: which one,
+/// issue #5629), so the swap to the camera JPEG and on to the window render does not change the
+/// exposure. With no view render kept (the photo was rendered with the Edit panel open, soft
+/// proofed or with a mask overlay, or it was evicted) the magnified render stands in, and the
+/// JPEG is asked for once one is kept. Nor does it go over LightCraft's render while that is soft
+/// proofed or carries a diagnostic `overlay`, which the kept view render never has.
+fn request_camera_full(
+    app: &mut LightcraftApp,
+    photo: &lightcraft_catalog::Photo,
+    zoomed: bool,
+    edge: usize,
+    apply_crop: bool,
+    overlay: lightcraft_pipeline::Overlay,
+) -> CameraFull {
+    let main_up = app
+        .renderer
+        .textures
+        .get(&Slot::Main)
+        .is_some_and(|t| t.photo == photo.id && t.quick.is_none_or(|q| q == lightcraft_engine::media::QuickSource::Cached));
+    let altered = main_up && (app.ui.soft_proof || overlay != lightcraft_pipeline::Overlay::None);
+    let job = if zoomed && !altered && app.session.embedded_thumb_is_final(photo) {
+        app.session.embedded_full_job(photo.id, edge, main_up.then_some(apply_crop))
+    } else {
+        None
+    };
+    // (the cache is looked in only while the matched JPEG is neither shown nor on its way)
+    let job = job.filter(|q| !main_up || app.renderer.wanted(Slot::QuickFull) == Some(q.key) || app.session.view_render_kept(photo.id, apply_crop));
+    let Some(q) = job else {
+        // (also after a failed job, so that it is asked for again when it can succeed)
+        if app.renderer.textures.contains_key(&Slot::QuickFull) || app.renderer.quick_asked(Slot::QuickFull) {
+            app.renderer.forget(Slot::QuickFull);
         }
-    } else if app.renderer.textures.contains_key(&Slot::QuickFull) || app.renderer.is_pending(Slot::QuickFull) {
-        app.renderer.forget(Slot::QuickFull);
+        return CameraFull { wanted: false, matched: None };
+    };
+    let key = q.key;
+    // the camera's own look, or a match to older settings, goes as soon as a new match is asked for
+    if main_up && app.renderer.textures.get(&Slot::QuickFull).is_some_and(|t| t.key != key) {
+        app.renderer.release(Slot::QuickFull);
     }
-    wanted
+    app.renderer.request_quick(Slot::QuickFull, q, 98);
+    CameraFull { wanted: true, matched: main_up.then_some(key) }
 }
 
 /// The camera JPEG at full size, magnified like the whole-frame render, until the window is
 /// there: only where the window will go (`cover`, see [`window_cover`]). A window capped smaller
 /// than the view leaves strips around it, and those keep the developed whole-frame render rather
-/// than an unlabelled camera JPEG (CodeRabbit on #3544). Whether it was drawn.
-fn draw_camera_full(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, img_rect: Rect, display_aspect: f32, cover: Option<Rect>) -> bool {
-    let Some(cover) = cover else { return false };
-    let Some(tex) = app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == id) else { return false };
+/// than an unlabelled camera JPEG (CodeRabbit on #3544). Whether it was drawn (`Some`), and then
+/// whether it is the one matched to LightCraft's render.
+fn draw_camera_full(
+    app: &LightcraftApp,
+    p: &egui::Painter,
+    id: PhotoId,
+    img_rect: Rect,
+    display_aspect: f32,
+    cover: Option<Rect>,
+    asked: &CameraFull,
+) -> Option<bool> {
+    let cover = cover.filter(|_| asked.wanted)?;
+    let tex = app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == id)?;
     if !crate::region::same_aspect(tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32, display_aspect) {
-        return false;
+        return None;
     }
     p.with_clip_rect(p.clip_rect().intersect(cover)).image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    true
+    Some(asked.matched == Some(tex.key))
 }
 
 /// Where on screen the requested window renders go (each its window's share of its view's drawn
@@ -1072,27 +1248,63 @@ fn shown_after_windows(shown: &'static str, camera_full_drawn: bool, drawn: Wind
     }
 }
 
-/// Whether the camera's own JPEG is what is on screen (not under a window render).
-fn camera_jpeg_shown(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, shown: &str, drawn: WindowsDrawn) -> bool {
-    !drawn.any && (shown == "embedded" || (shown == "thumb" && app.session.embedded_thumb_is_final(photo)))
+/// Whether the camera's own JPEG is what is on screen: not under a window render, and not the
+/// full-size JPEG matched to LightCraft's render (`matched`).
+fn camera_jpeg_shown(app: &LightcraftApp, photo: &lightcraft_catalog::Photo, shown: &str, drawn: WindowsDrawn, matched: bool) -> bool {
+    !drawn.any && !matched && (shown == "embedded" || (shown == "thumb" && app.session.embedded_thumb_is_final(photo)))
+}
+
+/// The loupe's render job for a request at `fit_px` (the size it is drawn at), with the cached view
+/// rules applied: a draft during a drag, or the render at rest.
+fn loupe_request_job(
+    app: &LightcraftApp,
+    mut job: lightcraft_engine::media::RenderJob,
+    interacting: bool,
+    fit_px: [usize; 2],
+) -> lightcraft_engine::media::RenderJob {
+    // editing: the photo is rendered from its source, which stays decoded for the first slider
+    // draft (a cached view render would show at once but leave the source unread until then)
+    // an explicit Preview size keeps the view cache at rest: above the preview level, a warmed
+    // view that reaches the requested edge is reused, and after an undersized one the render is
+    // kept in its place
+    if prep_mode(app) == lightcraft_engine::prep::Mode::Develop {
+        job.view_cache = None;
+    }
+    let job = if interacting { job.draft() } else { job };
+    // at rest the render is shrunk to exactly the size it is drawn at with a Lanczos filter on
+    // the worker, so the window draws it texel for texel instead of shrinking it with 2-tap
+    // sampling (the render is up to a 64 px step larger, or the preview level)
+    let mut job = if interacting { job } else { job.with_display_fit(fit_px[0], fit_px[1]) };
+    // Only for an explicit Preview size that takes the request above the preview level. In
+    // Automatic mode (preview_limit == 0), and up to the preview level, a smaller cached view
+    // that covers the drawn size still serves the request, unchanged, through the display-fit
+    // fallback in `RenderJob::cached_view` (`fit_cached` never enlarges a view): that is what
+    // neighbours are prepared at and background previews built at. Above it, such a view is only
+    // the stand-in (`request_stand_in`) until the larger render arrives.
+    let edge = job.request.max_w.max(job.request.max_h);
+    if !interacting && app.ui.settings.preview_limit != 0 && edge > lightcraft_engine::SourceLevel::Preview.max_edge() {
+        // A cached view must reach the request's long edge, not only cover the drawn size. The
+        // engine checks each kept view on the worker (the original's, then the job's own), so
+        // nothing is read here: this runs every loupe frame.
+        job = job.with_source_edge(edge);
+    }
+    job
+}
+
+/// The after image, its zoomed windows and the scopes must agree on what the eyes hide.
+pub(super) fn view_edits(app: &LightcraftApp, job: lightcraft_engine::media::RenderJob) -> lightcraft_engine::media::RenderJob {
+    let id = job.photo;
+    let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
+    if Some(id) == app.session.active() && app.mask_effects_hidden() { job.without_masks() } else { job }
 }
 
 /// Request the loupe's own render at `[rw, rh]` (drafts during drags).
 fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: [usize; 2], whole_draft: bool) {
     let (id, interacting, fit_px, overlay) = (a.id, a.interacting, a.fit_px, a.overlay);
-    if let Some(mut job) = app.session.loupe_job(id, rw.max(8), rh.max(8), a.with_crop) {
-        // editing: the photo is rendered from its source, which stays decoded for the first slider
-        // draft (a cached view render would show at once but leave the source unread until then)
-        if prep_mode(app) == lightcraft_engine::prep::Mode::Develop {
-            job.view_cache = None;
-        }
-        let job = if interacting { job.draft() } else { job };
-        // at rest the render is shrunk to exactly the size it is drawn at with a Lanczos filter on
-        // the worker, so the window draws it texel for texel instead of shrinking it with 2-tap
-        // sampling (the render is up to a 64 px step larger, or the preview level)
-        let job = if interacting { job } else { job.with_display_fit(fit_px[0], fit_px[1]) };
+    if let Some(job) = app.session.loupe_job(id, rw.max(8), rh.max(8), a.with_crop) {
+        let job = loupe_request_job(app, job, interacting, fit_px);
         let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
-        let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
+        let job = view_edits(app, job);
         app.renderer.request(Slot::Main, job, 100);
         // the photo on screen comes first: background preparation waits while it is being made
         // (only then: this runs every loupe frame, and a render already shown asks for nothing)
@@ -1128,13 +1340,15 @@ thread_local! {
 /// it is ready (nothing is committed). The key of its render and the label to show.
 fn request_hover(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) -> Option<(u64, String)> {
     match app.hover_preview.clone() {
-        Some(h) if !a.interacting => app.session.preview_job(a.id, sw.max(8), sh.max(8), a.with_crop, &h.settings).map(|job| {
-            // (the same display fit as the After view, drawn texel for texel like it)
-            let job = job.with_display_fit(a.fit_px[0], a.fit_px[1]);
-            let key = job.key;
-            app.renderer.request(Slot::Hover, job, 105);
-            (key, h.label)
-        }),
+        Some(h) if !a.interacting && !app.mask_effects_hidden() => {
+            app.session.preview_job(a.id, sw.max(8), sh.max(8), a.with_crop, &h.settings).map(|job| {
+                // (the same display fit as the After view, drawn texel for texel like it)
+                let job = job.with_display_fit(a.fit_px[0], a.fit_px[1]);
+                let key = job.key;
+                app.renderer.request(Slot::Hover, job, 105);
+                (key, h.label)
+            })
+        }
         _ => None,
     }
 }
@@ -1149,11 +1363,15 @@ fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
 }
 
 /// What a slot shows and what to call it: its own render of this photo, else the stand-ins (no
-/// blank frame between photos, and the full render replaces them in place).
+/// blank frame between photos, and the full render replaces them in place). Before takes only a
+/// stand-in shown to be a render of its settings ([`before_stand_in`]), else shows nothing.
 fn slot_texture(app: &LightcraftApp, id: PhotoId, slot: Slot) -> Option<(&crate::render::Tex, &'static str)> {
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
     if let Some(t) = mine(slot) {
         Some((t, "render"))
+    } else if slot == Slot::Before {
+        // (only once there is no Before render: the loaded path compares no settings)
+        before_stand_in(app, id).map(|t| (t, "thumb"))
     } else if let Some(t) = mine(Slot::Preview) {
         Some((t, t.quick.map(quick_name).unwrap_or("preview")))
     } else {
@@ -1172,8 +1390,8 @@ struct SlotDraw {
 }
 
 /// What a view slot shows, else the stand-ins. Returns what it drew.
-fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> &'static str {
-    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return "none" };
+fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> (&'static str, Rect) {
+    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return ("none", v.r) };
     let image_rect = snap_fit_rect(fit_texture_rect(v.r, tex.size), tex.size, ppp);
     let painter = p.with_clip_rect(v.clip);
     match v.turn.filter(|_| turns_texture(what, tex.look)) {
@@ -1183,7 +1401,17 @@ fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &
             painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
-    what
+    (what, image_rect)
+}
+
+/// What may stand in for the Before view of `id` until its own render arrives: only a thumbnail whose pixels are a
+/// render of the photo's current settings ([`crate::render::Renderer::thumb_of_current`]), and only while those are its
+/// before settings. The loupe preview and quick or embedded stand-ins can't be traced to the settings they show, and an
+/// edited photo would flash its edits before the Before render replaces them (#2248), so the view stays empty instead.
+fn before_stand_in(app: &LightcraftApp, id: PhotoId) -> Option<&crate::render::Tex> {
+    let ph = app.session.catalog.photo(id)?;
+    // (the settings comparison clones a custom Before state: only once a candidate exists)
+    app.renderer.thumb_of_current(ph).filter(|_| *ph.develop == app.session.before_settings(ph))
 }
 
 /// The outline of the photo as it is seen: `r` moved by the pan and turned by the angle (degrees)
@@ -1361,7 +1589,9 @@ fn prefetch_slot(at: usize) -> Slot {
 /// culling a folder or browsing the library.
 pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
     match app.ui.right {
-        RightPanel::Edit | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye => lightcraft_engine::prep::Mode::Develop,
+        RightPanel::Edit | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye | RightPanel::Negative => {
+            lightcraft_engine::prep::Mode::Develop
+        }
         _ => lightcraft_engine::prep::Mode::of(&app.session),
     }
 }
@@ -1489,7 +1719,7 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
         return o;
     }
     // a slider at work: the effect shows, not the overlay (it returns afterwards)
-    let shown = !adjusting(app);
+    let shown = !adjusting(app) && !app.mask_effects_hidden();
     // Show every visible mask's region at once (Ctrl+Shift+O / Cmd+Shift+O), ahead of the selected-mask overlay
     // so the shortcut is not shadowed by the single-mask overlay.
     if shown && app.ui.right == RightPanel::Masking && app.ui.mask_overlay_all && all_masks_showable(d, app.session.segmenter.busy()) {
@@ -1542,7 +1772,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
         return;
     }
     let cursor = match app.ui.tool.as_str() {
-        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" => egui::CursorIcon::Crosshair,
+        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "negBase" | "negGray" => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {
             if resp.dragged() {
@@ -1567,66 +1797,33 @@ struct PhotoPlacement {
     aspect: f32,
 }
 
-fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, placement: &PhotoPlacement) {
+fn general_interaction(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    placement: &PhotoPlacement,
+    keys_view: &(CanvasMap, Rect),
+) {
     let PhotoPlacement { img, canvas, native, aspect } = *placement;
-    if app.ui.tool == "wbPicker" {
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            // the selector samples the photo's own pixels, so the point clicked goes back through
-            // lens and perspective correction to the pixel shown under the pointer
-            let n = map.photo_point(q);
-            let _ = app.run("develop.wbPick", json!({"x": n.x, "y": n.y}));
-            app.ui.tool.clear();
-        }
+    // (the Film Base and Gray Point selectors belong to the Convert Negative panel's Advanced rows:
+    // anywhere else a click would switch the shown photo's conversion on)
+    if matches!(app.ui.tool.as_str(), "negBase" | "negGray") && (app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app)) {
+        app.ui.tool.clear();
         return;
     }
-    if app.ui.tool == "mixerPicker" {
+    if !point_pick::is_picker(&app.ui.tool) {
+        point_pick::restore_focus(app, ui);
+    }
+    if point_pick::is_picker(&app.ui.tool) {
+        // the keyboard cursor is on the After view, whatever view the pointer hovers; a click picks
+        // in the view clicked
+        let (keys_map, keys_visible) = keys_view;
+        point_pick::cursor(app, ui, keys_map, *keys_visible);
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
         {
-            // the pick samples the photo's own pixels, so the point clicked goes back through lens
-            // and perspective correction to the pixel shown under the pointer
-            let n = map.photo_point(q);
-            // a spot the maths refuses (too dark, too saturated) says why; a mixer scaled down to
-            // fit the sliders left the photo darker, and says by how much (Exposure is the
-            // photographer's: the picker never changes it)
-            let mut pick_again = false;
-            match app.run_typed("develop.mixerNeutralPick", json!({"x": n.x, "y": n.y})) {
-                Ok(r) => {
-                    let darker = r["darker"].as_f64().unwrap_or(0.0);
-                    if darker >= 0.05 {
-                        app.toast(
-                            ui.ctx(),
-                            crate::i18n::tr_format!("Darker by {ev:.1} EV to fit the mix in range: raise Exposure if needed", ev = darker),
-                        );
-                    }
-                }
-                Err(e) => {
-                    // the maths' refusals (bad parameters) show the picker's advice — a mixer no
-                    // spot can fix its own, spot-dependent one the plain advice; anything else (a
-                    // source that could not be loaded) says its own message
-                    if e.kind == lightcraft_engine::ErrorKind::BadParams {
-                        if e.message.contains(lightcraft_engine::pipeline::colorops::MIXER_IMPOSSIBLE_ERROR) {
-                            app.toast_error(
-                                ui.ctx(),
-                                crate::i18n::tr(
-                                    "The Channel Mixer's current mix can't be made neutral at any spot: change or reset the mixer, then pick again",
-                                ),
-                            );
-                        } else {
-                            app.toast_error(ui.ctx(), crate::i18n::tr("This spot can't be made neutral: pick a brighter, less saturated area"));
-                            // the advice is to pick another spot: the eyedropper stays armed for it
-                            pick_again = true;
-                        }
-                    } else {
-                        app.toast_error(ui.ctx(), e.message);
-                    }
-                }
-            }
-            if !pick_again {
-                app.ui.tool.clear();
-            }
+            point_pick::pick_at(app, ui, map, q);
         }
         return;
     }
@@ -1636,18 +1833,6 @@ fn general_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::
     }
     if app.ui.tool == "colorRange" {
         color_range_pick(app, ui, resp, map);
-        return;
-    }
-    if app.ui.tool == "pointColor" {
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let n = map.norm(q);
-            if let Ok(r) = app.run("pointColor.pick", json!({"x": n.x, "y": n.y})) {
-                app.ui.point_color = r["index"].as_u64().unwrap_or(0) as usize;
-            }
-            app.ui.tool.clear();
-        }
         return;
     }
     click_zoom_and_pan(app, resp, img, canvas);
@@ -1682,6 +1867,115 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
 
 #[cfg(test)]
 mod tests {
+    /// Names on overlapping face boxes don't cover each other: the second label moves clear of the first, and a
+    /// box on its own keeps its label against it.
+    #[test]
+    fn labels_on_overlapping_face_boxes_stay_apart() {
+        use super::masks::place_label;
+        use egui::{Rect, pos2, vec2};
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
+        let size = vec2(90.0, 28.0);
+        let a = Rect::from_min_max(pos2(400.0, 300.0), pos2(500.0, 420.0));
+        let b = a.translate(vec2(30.0, 10.0));
+        let (first, caret) = place_label(a, size, clip, &[], 5.0);
+        assert!(first.bottom() <= a.top() && caret.is_some(), "alone, a label sits above its box");
+        let (second, _) = place_label(b, size, clip, &[first], 5.0);
+        assert!(!second.intersects(first), "{second:?} covers {first:?}");
+        // a third, with both places by its box taken, still finds room
+        let (third, _) = place_label(b, size, clip, &[first, second], 5.0);
+        assert!(!third.intersects(first) && !third.intersects(second));
+        // at the bottom of the view, the third goes over the others rather than out of view
+        let low = Rect::from_min_max(pos2(400.0, 755.0), pos2(500.0, 767.0));
+        let (one, _) = place_label(low, size, clip, &[], 5.0);
+        let (two, _) = place_label(low, size, clip, &[one], 5.0);
+        let (three, _) = place_label(low, size, clip, &[one, two], 5.0);
+        assert!(clip.contains_rect(three) && !three.intersects(one) && !three.intersects(two), "{three:?}");
+        // a box as tall as the view has no room above or below it: its label still goes in view
+        let tall = Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 800.0));
+        let (label, _) = place_label(tall, size, clip, &[], 5.0);
+        assert!(clip.contains_rect(label), "{label:?}");
+        // ... and clear of a name already at the bottom of the view, when there is room above it
+        let (bottom, _) = place_label(Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 767.0)), size, clip, &[], 5.0);
+        let (next, _) = place_label(tall, size, clip, &[bottom], 5.0);
+        assert!(clip.contains_rect(next) && !next.intersects(bottom), "{next:?} covers {bottom:?}");
+    }
+
+    /// Issue #5629 review: zoomed in on an unedited raw once LightCraft's render is the main
+    /// picture, the camera JPEG is matched to the view render. With none kept (rendered with the
+    /// Edit panel open, soft proofed, evicted) nothing shows over the render; once one is kept the
+    /// matched JPEG comes (a failed match used to stay remembered for as long as the zoom lasted),
+    /// and it stays with the Edit panel open, matched to the view render kept from browsing, until
+    /// soft proofing comes on.
+    #[test]
+    fn the_matched_camera_jpeg_comes_once_a_view_render_is_kept() {
+        use crate::render::{Renderer, Slot, Tex};
+        use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+        use std::sync::Arc;
+        const CAMERA: [u8; 4] = [230, 200, 160, 255];
+        let mut s = lightcraft_engine::Session::new();
+        s.media.preview_loader = Some(Arc::new(|_: &str, edge: usize| {
+            let (w, h) = (edge.min(48), edge.min(48) * 2 / 3);
+            Some(lightcraft_raster::Rgba8 { width: w, height: h, data: vec![CAMERA; w * h] })
+        }));
+        s.media.file_loader = Some(Arc::new(|_, _, _| {
+            let mut image = lightcraft_raster::Rgb32f::new(12, 8);
+            image.data.fill([0.05, 0.04, 0.03]);
+            Ok((image, Default::default()))
+        }));
+        s.media.reduced_loader = None;
+        let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+        raw.kind = MediaKind::Raw;
+        raw.develop = Arc::new(raw.camera_defaults());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+        let mut app = crate::LightcraftApp::new(s, crate::Services::default());
+        app.renderer = Renderer::with_worker_threads(1);
+        app.renderer.keep_pixels = true;
+        let ctx = egui::Context::default();
+        // LightCraft's render is the loupe's main picture (made without keeping a view render)
+        let main = ctx.load_texture("main", egui::ColorImage::new([48, 32], vec![egui::Color32::GRAY; 48 * 32]), Default::default());
+        let tex = Tex {
+            look: None,
+            key: 1,
+            photo: PhotoId(1),
+            tex: main,
+            native: None,
+            size: [48, 32],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            full_res: false,
+            first_pixel: None,
+            pixels: None,
+            slide_photo: None,
+        };
+        app.renderer.textures.insert(Slot::Main, tex);
+        let photo = app.session.catalog.photo(PhotoId(1)).cloned().unwrap();
+        let frame = |app: &mut crate::LightcraftApp| {
+            super::request_camera_full(app, &photo, true, 48, true, lightcraft_pipeline::Overlay::None);
+            while app.renderer.wait_for_worker(std::time::Duration::from_secs(10)) {
+                app.renderer.poll(&ctx, &mut app.session);
+            }
+        };
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        assert!(!app.renderer.textures.contains_key(&Slot::QuickFull), "no camera's own look over LightCraft's render");
+        // the photo is rendered with its view render kept (the Edit panel closed, proofing off)
+        assert!(app.session.loupe_job(PhotoId(1), 48, 32, true).unwrap().run().rendered.is_ok());
+        frame(&mut app);
+        let first =
+            app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == PhotoId(1)).and_then(|t| t.pixels.as_ref()).map(|p| p.pixels[0]);
+        assert!(first.is_some_and(|c| c.to_array() != CAMERA), "the camera JPEG, matched to LightCraft's render: {first:?}");
+        // with the Edit panel open the loupe keeps no view render of its own, but the kept one still matches
+        app.ui.right = crate::state::RightPanel::Edit;
+        frame(&mut app);
+        assert!(app.renderer.textures.contains_key(&Slot::QuickFull), "the matched camera JPEG stays while editing");
+        // the kept view render is unproofed: its match must not go over a soft proof
+        app.ui.soft_proof = true;
+        frame(&mut app);
+        assert!(!app.renderer.textures.contains_key(&Slot::QuickFull), "no unproofed camera JPEG over a soft proof");
+    }
+
     /// A pan that moves the photo right moves the wipe line with it, and an untransformed view
     /// keeps its line.
     #[test]
@@ -2007,5 +2301,175 @@ mod tests {
         assert_eq!(flipped_corners(&h, true, false), screen);
         assert_eq!(flipped_corners(&v, false, true), screen);
         assert_eq!(flipped_corners(&hv, true, true), screen);
+    }
+
+    /// Given a preview size above the preview source level, the whole-frame render at rest is
+    /// raised to that size rather than staying at the preview level.
+    #[test]
+    fn preview_limit_raises_whole_frame_render_edge() {
+        use super::whole_frame_edge;
+        use crate::region::LoupePlan;
+        use lightcraft_engine::SourceLevel;
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.ui.settings.preview_limit = 3840;
+        let plan = LoupePlan { main_edge: SourceLevel::Preview.max_edge(), window_edge: None };
+        let edge = whole_frame_edge(&app, false, &plan, 6000, 16384);
+        assert_eq!(edge, 3840, "raising the preview size raises the whole-frame render edge");
+    }
+
+    /// An explicit Preview size caps the whole-frame render of a fit view on a canvas bigger than
+    /// the Preview size: the plan's edge is within it, and the floor doesn't raise it past it.
+    #[test]
+    fn explicit_preview_limit_caps_whole_frame_render_edge() {
+        use super::whole_frame_edge;
+        use crate::region::{ViewSizes, plan};
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.ui.settings.preview_limit = 3840;
+        let sizes = ViewSizes { drawn_long: 6000.0, canvas_long: 6000.0, native_long: 6000, texture_side: 16384, draft: None, windows: true };
+        let plan = plan(&app.ui.settings, sizes);
+        assert!(plan.window_edge.is_none(), "a fit view with a Preview size is a whole-frame render");
+        let edge = whole_frame_edge(&app, false, &plan, 6000, 16384);
+        assert_eq!(edge, 3840, "the Preview size caps the render on a larger canvas");
+    }
+
+    /// An explicit preview limit of 3840 must not be satisfied by a cached view built at 2560
+    /// just because it covers the drawn Fit size: the higher-resolution render is still owed.
+    #[test]
+    fn explicit_preview_limit_rejects_undersized_cached_view() {
+        use super::loupe_request_job;
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // not the Develop panels, where the view cache is dropped anyway
+        app.ui.right = crate::state::RightPanel::None;
+        app.ui.settings.preview_limit = 3840;
+        let id = app.session.active().unwrap();
+        app.session.execute("library.buildPreviews", &serde_json::json!({"ids": [id.0], "edge": 2560, "wait": true})).unwrap();
+        let job = app.session.loupe_job(id, 3840, 3840, true).unwrap();
+        assert!(job.clone().with_display_fit(256, 256).cached_view().is_some(), "the 2560 cached view is present before the check");
+        let job = loupe_request_job(&app, job, false, [256, 256]);
+        assert!(job.cached_view().is_none(), "a 2560 cached view must not satisfy a 3840 preview_limit request via the display fit alone");
+    }
+
+    /// The loupe at rest with an explicit Preview size, on a warmed view cache built at that size:
+    /// the cache is reused for the request, so the render is not made again from the source.
+    #[test]
+    fn explicit_preview_limit_reuses_warmed_view_cache() {
+        use super::loupe_request_job;
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // not the Develop panels, where the view cache is dropped anyway
+        app.ui.right = crate::state::RightPanel::None;
+        app.ui.settings.preview_limit = 3840;
+        let id = app.session.active().unwrap();
+        app.session.execute("library.buildPreviews", &serde_json::json!({"ids": [id.0], "edge": 3840, "wait": true})).unwrap();
+        let job = app.session.loupe_job(id, 3840, 3840, true).unwrap();
+        assert!(job.cached_view().is_some(), "the warmed 3840 view cache is present before the request");
+        let job = loupe_request_job(&app, job, false, [1920, 1920]);
+        assert!(job.cached_view().is_some(), "a warmed view cache at the explicit Preview size is reused at rest");
+    }
+
+    /// The loupe at rest with an explicit 3840 px Preview size, drawn at 1920 px, on a view cache
+    /// warmed at 2560 px: the warmed view covers the drawn size, but it is not reused for the
+    /// request; the higher-resolution input is rendered instead.
+    #[test]
+    fn explicit_preview_limit_renders_past_a_smaller_warmed_view() {
+        use super::loupe_request_job;
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // not the Develop panels, where the view cache is dropped anyway
+        app.ui.right = crate::state::RightPanel::None;
+        app.ui.settings.preview_limit = 3840;
+        let id = app.session.active().unwrap();
+        app.session.execute("library.buildPreviews", &serde_json::json!({"ids": [id.0], "edge": 2560, "wait": true})).unwrap();
+        let job = app.session.loupe_job(id, 3840, 3840, true).unwrap();
+        let warmed = job.clone().with_display_fit(1920, 1920).cached_view().expect("the warmed view covers the drawn size");
+        assert_eq!(warmed.width.max(warmed.height), 2560, "the view cache was warmed at 2560 px");
+        let job = loupe_request_job(&app, job, false, [1920, 1920]);
+        assert_eq!(job.source_edge, Some(3840), "the explicit Preview size is the requested source edge");
+        assert!(job.cached_view().is_none(), "the 2560 px warmed view is not reused for a 3840 px request");
+        assert_eq!(job.level, lightcraft_engine::SourceLevel::Full, "the input above the preview level is read");
+        let r = job.run();
+        assert!(r.quick.is_none(), "rendered, not taken from the warmed view");
+        let image = r.rendered.unwrap().image;
+        assert_eq!(image.width.max(image.height), 1920, "the render is shrunk to the drawn size");
+    }
+
+    /// Stepping to a neighbour prepared ahead, with an explicit Preview size set: up to the preview
+    /// level the prepared view is the loupe's render; above it the larger render is still made,
+    /// and the prepared view is shown until it arrives.
+    #[test]
+    fn explicit_preview_limit_uses_a_prepared_neighbour() {
+        use super::{loupe_request_job, neighbour_job, render_size, whole_frame_edge};
+        use lightcraft_engine::media::QuickSource;
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // not the Develop panels, where the view cache is dropped anyway
+        app.ui.right = crate::state::RightPanel::None;
+        let active = app.session.active().unwrap();
+        let (_, ids) = app.session.visible_shared();
+        let id = ids.iter().copied().find(|id| *id != active).unwrap();
+        let photo = app.session.catalog.photo(id).cloned().unwrap();
+        let frame = super::Frame::with_lens(photo.width as usize, photo.height as usize, &photo.develop, true, photo.embedded_lens.as_deref());
+        let native = super::output_px(&frame);
+        let native_long = native[0].max(native[1]);
+        let aspect = frame.aspect() as f32;
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let drawn = super::fit_rect(area, aspect, app.ui.zoom, native, 1.0, app.ui.pan);
+        let fit_px = [drawn.width().round() as usize, drawn.height().round() as usize];
+        let texture_side = 16384;
+        let prepared = neighbour_job(&mut app, id, area, 1.0, texture_side, true).unwrap().run().rendered.unwrap().image;
+        let prepared_long = prepared.width.max(prepared.height);
+        for limit in [1600, 2560, 3840] {
+            app.ui.settings.preview_limit = limit;
+            let sizes = crate::region::ViewSizes {
+                drawn_long: drawn.width().max(drawn.height()),
+                canvas_long: 640.0,
+                native_long,
+                texture_side,
+                draft: None,
+                windows: true,
+            };
+            let plan = crate::region::plan(&app.ui.settings, sizes);
+            let want = whole_frame_edge(&app, false, &plan, native_long, texture_side);
+            assert!(prepared_long < want, "{limit}: the neighbour was prepared below the edge the loupe asks for");
+            let (w, h) = render_size(want, aspect);
+            let job = app.session.loupe_job(id, w, h, true).unwrap();
+            let job = loupe_request_job(&app, job, false, fit_px);
+            if limit as usize <= lightcraft_engine::SourceLevel::Preview.max_edge() {
+                assert_eq!(job.run().quick, Some(QuickSource::Cached), "{limit}: the prepared view is the render");
+            } else {
+                assert!(want > lightcraft_engine::SourceLevel::Preview.max_edge(), "the photo is large enough for the request to be raised");
+                assert!(job.cached_view().is_none(), "{limit}: the larger render is still owed");
+                let stand_in = app.session.quick_view_job(id, want, true).unwrap().run();
+                assert_eq!(stand_in.quick, Some(QuickSource::Cached), "{limit}: the prepared view shows meanwhile");
+                let image = stand_in.rendered.unwrap().image;
+                assert_eq!(image.width.max(image.height), prepared_long);
+            }
+        }
+    }
+
+    /// An undersized view under the job's own key is rejected, with the display fit and the
+    /// write-back kept for the replacement render; a view that is large enough under the
+    /// original's key (an offline Smart Preview) still serves the request.
+    #[test]
+    fn rejecting_undersized_cached_view_keeps_display_fit() {
+        use super::loupe_request_job;
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        // not the Develop panels, where the view cache is dropped anyway
+        app.ui.right = crate::state::RightPanel::None;
+        app.ui.settings.preview_limit = 3840;
+        let id = app.session.active().unwrap();
+        let mut job = app.session.loupe_job(id, 3840, 3840, true).unwrap();
+        let (cache, own) = job.view_cache.clone().unwrap();
+        // any other key stands in for the original's
+        let (_, original) = app.session.loupe_job(id, 3840, 3840, false).unwrap().view_cache.unwrap();
+        assert_ne!(own, original);
+        job.original_keys.view = Some(original);
+        let view = |w, h| std::sync::Arc::new(lightcraft_raster::Rgba8::from_fn(w, h, |_, _| [128, 128, 128, 255]));
+        assert!(cache.put_at(job.cache_generation, own, view(2560, 1707)));
+        assert!(job.clone().with_display_fit(1920, 1920).cached_view().is_some(), "the small view covers the drawn size");
+        let rejected = loupe_request_job(&app, job.clone(), false, [1920, 1920]);
+        assert!(rejected.cached_view().is_none(), "the small view does not serve the request");
+        assert!(rejected.display_fit.is_some(), "the replacement render is still shrunk to the drawn size");
+        assert!(rejected.view_cache.as_ref().is_some_and(|(_, k)| *k == own), "the replacement render is kept under the job's own key");
+        assert!(cache.put_at(job.cache_generation, original, view(3840, 2560)));
+        let served = loupe_request_job(&app, job, false, [1920, 1920]).cached_view().expect("the original's view serves the request");
+        assert!(served.width.max(served.height) > 2560, "served from the original's view, not the small one");
     }
 }

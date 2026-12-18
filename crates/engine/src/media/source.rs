@@ -1,7 +1,11 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-/// 94: a partial camera look of a model with measured spectral matrices takes their colour (#3587).
+/// 98: a partial camera look of a model with measured spectral matrices takes their colour (#3587).
+/// 97: older Nikon NEFs (D70) are decoded with their as-shot white balance (#6035).
+/// 96: the evaluated-mask limit comes from the original photo's size rather than the preview's (#5527).
+/// 95: preserve minority colours measured by the per-photo camera matrix (#4972).
+/// 94: a camera look whose matrix tinted grey keeps grey neutral (#5230).
 /// 93: a camera look is fitted and rendered without the file's baseline exposure on top (Fujifilm RAF skies stay neutral).
 /// 92: a conditional-median tone fallback pooled over more than half a stop is refused (#3618).
 /// 91: bundled Nikon D780, D750 and D90 camera profiles (#2093).
@@ -13,7 +17,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 94;
+pub const RENDER_CACHE_VERSION: u64 = 98;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -269,9 +273,12 @@ impl DecodedSource {
     /// the database in use when it reads the file, which may be newer than the one the photo's profile came from.
     pub fn info_or(&self, header: SourceInfo) -> SourceInfo {
         match &self.info {
-            Some(info) => {
-                SourceInfo { native_long: info.native_long.or(header.native_long), lens: pinned_lens(info.lens, header.lens), ..info.clone() }
-            }
+            Some(info) => SourceInfo {
+                native_long: info.native_long.or(header.native_long),
+                native_size: info.native_size.or(header.native_size),
+                lens: pinned_lens(info.lens, header.lens),
+                ..info.clone()
+            },
             None => SourceInfo { camera_tone: self.camera_tone.or(header.camera_tone), ..header },
         }
     }
@@ -451,7 +458,8 @@ pub struct ProbeInfo {
     /// An Apple ProRAW carrying its local tone map (`ProfileGainTableMap`): its import turns Camera
     /// local tone mapping on.
     pub proraw_local_tone: bool,
-    /// The file's embedded XMP packet (raw/DNG files), for develop settings stored inside the file.
+    /// The file's embedded XMP packet, or one made from its Exif rating, for any format: its rating, label and
+    /// keywords, and a raw's develop settings stored inside the file.
     pub xmp: Option<String>,
     /// The file's Exif orientation, when it states one: how its stored pixels turn upright (`width` and `height` are
     /// the upright size).

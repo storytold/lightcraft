@@ -106,9 +106,12 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// one level (`tone::MAX_POOLED_STOPS`).
 /// 32: a look fitted to the camera JPEG is fitted and rendered at unit gain, without the file's baseline exposure on
 /// it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an X-T50), so the fit keeps the brightest unclipped pixels.
-/// 33: a partial look of a model with measured spectral matrices and no camera profile takes their colour instead of
-/// the generic one, and keeps the generic partial look when that misses the gates.
-pub const LOOK_VERSION: u32 = 33;
+/// 33: a fitted matrix that tints grey by more than MAX_NEUTRAL_TINT is refitted with the smallest neutral anchor that brings grey back (#5230).
+/// 34: allow a well-measured minority colour to determine the per-photo matrix (#4972).
+/// 35: older Nikon NEFs (D70) are fitted with the as-shot white balance the decoder now reads (#6035).
+/// 36: a partial look of a model with measured spectral matrices and no camera profile takes their colour instead of
+/// the generic one, and keeps the generic partial look when that misses the gates (#3587).
+pub const LOOK_VERSION: u32 = 36;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

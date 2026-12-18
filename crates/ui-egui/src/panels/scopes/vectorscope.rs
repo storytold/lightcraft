@@ -20,6 +20,7 @@ use std::sync::Arc;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
+use egui::emath::Rot2;
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
@@ -29,7 +30,7 @@ use serde_json::json;
 use super::State;
 use crate::LightcraftApp;
 use crate::icons::Icon;
-use crate::state::{TraceBrightness, VectorscopeSettings};
+use crate::state::{TraceBrightness, VectorscopeOrientation, VectorscopeSettings};
 use crate::theme::Tokens;
 use crate::widgets::button::Button;
 
@@ -57,7 +58,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let header_h = HEADER + if wraps { super::SPACE_LINE } else { 0.0 };
     let (r, _) = ui.allocate_exact_size(vec2(w, header_h + side + FOOTER), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(r, 0.0, t.button);
+    p.rect_filled(r, 0.0, t.field);
     // a hairline between it and the histogram above
     p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.divider));
     header(app, ui, r, &t, set, &labels, wraps);
@@ -65,15 +66,15 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let space = app.ui.scope_space.scope_space();
     let outer = Rect::from_center_size(pos2(r.center().x, r.top() + header_h + side / 2.0), vec2(side, side));
     // the data inside the rim; the rim's dots and badge reach into the margin
-    let plot = outer.shrink(MARGIN);
+    let plot = Plot::new(outer.shrink(MARGIN), set.orientation, &space);
     let reach = Vectorscope::REACH / set.zoom_factor();
-    paint_backdrop(&p, plot, &t);
+    paint_backdrop(&p, plot.rect, &t);
     let state = super::state(app, id);
     if let State::Measured(measured) = &state
         && let Some(scope) = measured.vectorscope(set.zoom)
     {
         let tex = density_texture(ui.ctx(), measured.key, scope, &t, set, &measured.space.scope_space());
-        p.image(tex.id(), plot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        p.add(Shape::mesh(plot.density_mesh(tex.id())));
         if set.extents {
             paint_extents(&p, plot, scope, &t);
         }
@@ -86,7 +87,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     // with nothing to plot yet, why, in its place
     if let Some(status) = status(&state) {
-        p.text(plot.center(), Align2::CENTER_CENTER, status, t.font(12.5), t.text_label);
+        p.text(plot.rect.center(), Align2::CENTER_CENTER, status, t.font(12.5), t.text_label);
     }
     if crate::panels::detail::host::live(ui) {
         targets(ui, id, plot, reach, set, &space);
@@ -134,12 +135,13 @@ fn settings_menu(
     space: lightcraft_engine::pipeline::OutputSpace,
     picked: &mut Option<serde_json::Value>,
 ) {
+    let live = crate::panels::detail::host::live(ui);
     let mut row = |ui: &mut egui::Ui, label: &str, checked: bool, params: serde_json::Value| {
-        let shown =
-            MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(("vectorscope-setting", label)).entry_checked(checked).keep_open(true).show(ui);
-        if shown.ran {
+        let shown = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(("vectorscope-setting", label)).check(checked).keep_open(true).show(ui);
+        if live && shown.ran {
             *picked = Some(params);
         }
+        shown.response
     };
     MenuItem::heading(crate::i18n::tr("Points").to_owned()).show(ui);
     row(ui, "Color", set.color, json!({"color": !set.color}));
@@ -149,6 +151,12 @@ fn settings_menu(
     row(ui, "Skin Tone Line", set.skin_tones, json!({"skinTones": !set.skin_tones}));
     row(ui, "Saturation Rings", set.rings, json!({"rings": !set.rings}));
     row(ui, "Color Targets", set.targets, json!({"targets": !set.targets}));
+    let red_right = set.orientation == VectorscopeOrientation::RedRight;
+    let next = if red_right { VectorscopeOrientation::Standard } else { VectorscopeOrientation::RedRight };
+    let toggle = row(ui, "Red on the Right", red_right, json!({"orientation": next}));
+    if live {
+        crate::widgets::register_response("vectorscopeOrientation", toggle.rect, &toggle);
+    }
     Divider::horizontal().show(ui);
     MenuItem::heading(crate::i18n::tr("Zoom").to_owned()).show(ui);
     for (z, label) in VectorscopeSettings::ZOOMS.into_iter().zip(ZOOM_LABELS) {
@@ -168,10 +176,10 @@ const ZOOM_LABELS: [&str; 3] = ["1×", "2×", "4×"];
 
 /// What the framework senses over the plot: the plot itself, a Tab stop named for its visible label; and the
 /// skin badge, which says what its band is (on hover or focus) while it is shown.
-fn targets(ui: &mut egui::Ui, id: PhotoId, plot: Rect, reach: f32, set: VectorscopeSettings, space: &ScopeSpace) {
+fn targets(ui: &mut egui::Ui, id: PhotoId, plot: Plot, reach: f32, set: VectorscopeSettings, space: &ScopeSpace) {
     use crate::panels::detail::host::{Target, target};
-    let shown = target(ui, ("vectorscope", id), plot, Target::new(crate::i18n::tr("Vectorscope")));
-    crate::widgets::register_response("vectorscope", plot, &shown.response);
+    let shown = target(ui, ("vectorscope", id), plot.rect, Target::new(crate::i18n::tr("Vectorscope")));
+    crate::widgets::register_response("vectorscope", plot.rect, &shown.response);
     // each 75 % box says what it marks, on hover (a label, no Tab stop: the plot is the stop)
     if set.targets {
         for (c, name) in space.targets().into_iter().zip(TARGET_NAMES) {
@@ -183,7 +191,7 @@ fn targets(ui: &mut egui::Ui, id: PhotoId, plot: Rect, reach: f32, set: Vectorsc
         }
     }
     if set.skin_tones {
-        let badge = Rect::from_center_size(at_angle(plot, SkinTones::center_in(space), plot.width() / 2.0), vec2(BADGE * 2.0, BADGE * 2.0));
+        let badge = Rect::from_center_size(at_angle(plot, SkinTones::center_in(space), plot.rect.width() / 2.0), vec2(BADGE * 2.0, BADGE * 2.0));
         let tip = crate::i18n::tr("Skin tones of every complexion fall along this line");
         let skin = target(ui, ("vectorscopeSkin", id), badge, Target::new(crate::i18n::tr("Skin tone range")).tooltip(tip));
         crate::widgets::register_response("vectorscopeSkin", badge, &skin.response);
@@ -192,7 +200,7 @@ fn targets(ui: &mut egui::Ui, id: PhotoId, plot: Rect, reach: f32, set: Vectorsc
 
 /// The outline round the furthest each hue reaches ([`Vectorscope::extents`]); a hue no pixel has pulls it in
 /// to the centre. Past the rim (zoomed in), it follows the rim.
-fn paint_extents(p: &egui::Painter, plot: Rect, scope: &Vectorscope, t: &Tokens) {
+fn paint_extents(p: &egui::Painter, plot: Plot, scope: &Vectorscope, t: &Tokens) {
     if scope.extents.iter().all(|&e| e <= 0.0) {
         return;
     }
@@ -203,7 +211,7 @@ fn paint_extents(p: &egui::Painter, plot: Rect, scope: &Vectorscope, t: &Tokens)
         .enumerate()
         .map(|(i, &e)| {
             let degrees = (i as f32 + 0.5) / n * 360.0;
-            at_angle(plot, degrees, (e / scope.reach).min(1.0) * plot.width() / 2.0)
+            at_angle(plot, degrees, (e / scope.reach).min(1.0) * plot.rect.width() / 2.0)
         })
         .collect();
     p.add(Shape::closed_line(points, Stroke::new(1.25, t.text)));
@@ -221,6 +229,41 @@ fn status(state: &State<'_>) -> Option<String> {
     }
 }
 
+/// Turn the density texture and all chroma positions about the same centre. The boxes, badge
+/// and text at those positions stay upright. Changing orientation needs no new measurement.
+#[derive(Clone, Copy)]
+struct Plot {
+    rect: Rect,
+    rotation: Rot2,
+}
+
+impl Plot {
+    fn new(rect: Rect, orientation: VectorscopeOrientation, space: &ScopeSpace) -> Self {
+        let rotation = match orientation {
+            VectorscopeOrientation::Standard => Rot2::IDENTITY,
+            VectorscopeOrientation::RedRight => {
+                // Cr points up and the screen's y axis points down. Cancel red's screen angle
+                // in the selected colour space, which need not be sRGB.
+                let [cb, cr] = chroma_in([255, 0, 0], space);
+                Rot2::from_angle(cr.atan2(cb))
+            }
+        };
+        Self { rect, rotation }
+    }
+
+    fn point(self, reach: f32, chroma: [f32; 2]) -> Pos2 {
+        let c = self.rect.center();
+        c + self.rotation * (on_plot(self.rect, reach, chroma) - c)
+    }
+
+    fn density_mesh(self, texture: egui::TextureId) -> Mesh {
+        let mut mesh = Mesh::with_texture(texture);
+        mesh.add_rect_with_uv(self.rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        mesh.rotate(self.rotation, self.rect.center());
+        mesh
+    }
+}
+
 /// Where a chroma point is drawn on `plot`, whose rim is at chroma `reach`.
 fn on_plot(plot: Rect, reach: f32, c: [f32; 2]) -> Pos2 {
     let [u, v] = Vectorscope::plot_position_within(c, reach);
@@ -228,9 +271,9 @@ fn on_plot(plot: Rect, reach: f32, c: [f32; 2]) -> Pos2 {
 }
 
 /// The point at `degrees` (counter-clockwise from +Cb) and `radius` points from the plot's centre.
-fn at_angle(plot: Rect, degrees: f32, radius: f32) -> Pos2 {
+fn at_angle(plot: Plot, degrees: f32, radius: f32) -> Pos2 {
     let a = degrees.to_radians();
-    plot.center() + vec2(a.cos(), -a.sin()) * radius
+    plot.rect.center() + plot.rotation * vec2(a.cos(), -a.sin()) * radius
 }
 
 /// The disc the points are drawn on.
@@ -240,15 +283,15 @@ fn paint_backdrop(p: &egui::Painter, plot: Rect, t: &Tokens) {
 
 /// Where the 75 % box of the colour at chroma `c` is drawn, while it is inside the rim (zoomed in, it is
 /// past it).
-fn target_box(plot: Rect, reach: f32, c: [f32; 2]) -> Option<Rect> {
+fn target_box(plot: Plot, reach: f32, c: [f32; 2]) -> Option<Rect> {
     let three_quarters = c.map(|v| v * 0.75);
-    (three_quarters[0].hypot(three_quarters[1]) < reach).then(|| Rect::from_center_size(on_plot(plot, reach, three_quarters), vec2(7.0, 7.0)))
+    (three_quarters[0].hypot(three_quarters[1]) < reach).then(|| Rect::from_center_size(plot.point(reach, three_quarters), vec2(7.0, 7.0)))
 }
 
 /// The skin tone range, the saturation rings and the colour targets (each when shown), the hue rim and its dots, and the skin badge,
 /// over the points; the rim is at chroma `reach`.
-fn paint_graticule(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, set: VectorscopeSettings, space: &ScopeSpace) {
-    let (c, rim) = (plot.center(), plot.width() / 2.0);
+fn paint_graticule(p: &egui::Painter, plot: Plot, t: &Tokens, reach: f32, set: VectorscopeSettings, space: &ScopeSpace) {
+    let (c, rim) = (plot.rect.center(), plot.rect.width() / 2.0);
     if set.rings {
         paint_rings(p, plot, t, reach);
     }
@@ -271,9 +314,9 @@ fn paint_graticule(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, set: V
     }
     // each colour's dot on the rim, at its own hue
     for (rgb, chroma) in TARGETS.into_iter().zip(space.targets()) {
-        let dot = c + (on_plot(plot, Vectorscope::REACH, chroma) - c).normalized() * rim;
+        let dot = c + (plot.point(Vectorscope::REACH, chroma) - c).normalized() * rim;
         p.circle_filled(dot, 4.5, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-        p.circle_stroke(dot, 4.5, Stroke::new(1.5, t.button));
+        p.circle_stroke(dot, 4.5, Stroke::new(1.5, t.field));
     }
     if set.skin_tones {
         paint_skin_badge(p, at_angle(plot, SkinTones::center_in(space), rim), t);
@@ -285,11 +328,14 @@ const GAMUT_BINS: usize = 180;
 
 /// A dashed closed outline of the furthest sRGB's gamut reaches in each direction of `space`'s plane, so a
 /// colour past it is known to be out of sRGB. Past the rim (zoomed in), it follows the rim.
-fn paint_srgb_gamut(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, space: &ScopeSpace) {
+fn paint_srgb_gamut(p: &egui::Painter, plot: Plot, t: &Tokens, reach: f32, space: &ScopeSpace) {
     let outline = srgb_outline_cached(p.ctx(), space);
     let n = outline.len().max(1) as f32;
-    let mut points: Vec<Pos2> =
-        outline.iter().enumerate().map(|(i, &e)| at_angle(plot, (i as f32 + 0.5) / n * 360.0, (e / reach).min(1.0) * plot.width() / 2.0)).collect();
+    let mut points: Vec<Pos2> = outline
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| at_angle(plot, (i as f32 + 0.5) / n * 360.0, (e / reach).min(1.0) * plot.rect.width() / 2.0))
+        .collect();
     if let Some(&first) = points.first() {
         points.push(first);
         p.extend(Shape::dashed_line(&points, Stroke::new(1.0, t.text_dim), 4.0, 3.0));
@@ -313,8 +359,8 @@ fn srgb_outline_cached(ctx: &egui::Context, space: &ScopeSpace) -> Arc<[f32]> {
 }
 
 /// Dashed rings at fixed saturations.
-fn paint_rings(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32) {
-    let (c, rim) = (plot.center(), plot.width() / 2.0);
+fn paint_rings(p: &egui::Painter, plot: Plot, t: &Tokens, reach: f32) {
+    let (c, rim) = (plot.rect.center(), plot.rect.width() / 2.0);
     // dashed rings at fixed saturations, to judge them by eye (as the colour grading wheel does): a
     // quarter, half and three quarters of the way to the unzoomed rim. They zoom with the points, so
     // zoomed in, the outer ones are past the rim.
@@ -324,18 +370,18 @@ fn paint_rings(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32) {
             continue;
         }
         let n = (radius * std::f32::consts::TAU / 2.0).max(8.0) as usize;
-        let ring: Vec<Pos2> = (0..=n).map(|k| c + egui::Vec2::angled(k as f32 / n as f32 * std::f32::consts::TAU) * radius).collect();
+        let ring: Vec<Pos2> = (0..=n).map(|k| c + plot.rotation * egui::Vec2::angled(k as f32 / n as f32 * std::f32::consts::TAU) * radius).collect();
         p.extend(Shape::dashed_line(&ring, Stroke::new(0.8, t.text_dim.gamma_multiply(0.5)), 4.0, 3.5));
     }
 }
 
 /// A dashed spoke to each colour's dot on the rim, with a box where 75 % of that colour lands.
-fn paint_targets(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, space: &ScopeSpace) {
-    let (c, rim) = (plot.center(), plot.width() / 2.0);
+fn paint_targets(p: &egui::Painter, plot: Plot, t: &Tokens, reach: f32, space: &ScopeSpace) {
+    let (c, rim) = (plot.rect.center(), plot.rect.width() / 2.0);
     // a dashed spoke to each colour, with a box where 75 % of that colour lands (while that is on
     // the plot: zoomed in, it is past the rim)
     for chroma in space.targets() {
-        let dir = (on_plot(plot, Vectorscope::REACH, chroma) - c).normalized();
+        let dir = (plot.point(Vectorscope::REACH, chroma) - c).normalized();
         p.extend(Shape::dashed_line(&[c, c + dir * rim], Stroke::new(1.0, t.text_dim.gamma_multiply(0.7)), 3.0, 3.0));
         // its 75 % target: a small box on its spoke (its colour is the rim's dot at the spoke's end)
         if let Some(target) = target_box(plot, reach, chroma) {
@@ -346,9 +392,9 @@ fn paint_targets(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, space: &
 
 /// The skin tone range: the band of hues skin takes, from near grey out to the saturation skin
 /// reaches, and its middle line out to the badge on the rim.
-fn paint_skin_range(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, space: &ScopeSpace) {
+fn paint_skin_range(p: &egui::Painter, plot: Plot, t: &Tokens, reach: f32, space: &ScopeSpace) {
     let center = SkinTones::center_in(space);
-    let rim = plot.width() / 2.0;
+    let rim = plot.rect.width() / 2.0;
     let (inner, outer) = ((rim * SkinTones::MIN_CHROMA / reach).min(rim), (rim * SkinTones::MAX_CHROMA / reach).min(rim));
     let (from, to) = (center - SkinTones::HALF_WIDTH, center + SkinTones::HALF_WIDTH);
     let fill = t.text_label.gamma_multiply(0.2);
@@ -372,12 +418,12 @@ fn paint_skin_range(p: &egui::Painter, plot: Rect, t: &Tokens, reach: f32, space
     let mut outline: Vec<Pos2> = arc(outer).collect();
     outline.extend(arc(inner).collect::<Vec<_>>().into_iter().rev());
     p.add(Shape::closed_line(outline, edge));
-    p.line_segment([plot.center(), at_angle(plot, center, rim)], Stroke::new(1.25, t.text_label));
+    p.line_segment([plot.rect.center(), at_angle(plot, center, rim)], Stroke::new(1.25, t.text_label));
 }
 
 /// The skin badge on the rim: a head and shoulders in a ring (our own glyph).
 fn paint_skin_badge(p: &egui::Painter, at: Pos2, t: &Tokens) {
-    p.circle_filled(at, BADGE, t.button);
+    p.circle_filled(at, BADGE, t.field);
     p.circle_stroke(at, BADGE, Stroke::new(1.25, t.text_label));
     p.circle_filled(at + vec2(0.0, -2.4), 2.4, t.text_label);
     let shoulders: Vec<Pos2> = (0..=10)
@@ -391,8 +437,8 @@ fn paint_skin_badge(p: &egui::Painter, at: Pos2, t: &Tokens) {
 
 /// The colour under the pointer (encoded in `space`): a ring on the plot filled with that colour as the screen
 /// shows it, in two strokes so it stands out over dark and light plots alike.
-fn paint_marker(p: &egui::Painter, plot: Rect, reach: f32, rgb: [u8; 3], t: &Tokens, space: &ScopeSpace) {
-    let at = on_plot(plot, reach, chroma_in(rgb, space));
+fn paint_marker(p: &egui::Painter, plot: Plot, reach: f32, rgb: [u8; 3], t: &Tokens, space: &ScopeSpace) {
+    let at = plot.point(reach, chroma_in(rgb, space));
     let [r, g, b] = space.to_srgb8(rgb);
     p.circle_filled(at, 5.0, Color32::from_rgb(r, g, b));
     p.circle_stroke(at, 6.0, Stroke::new(2.5, t.canvas));
@@ -517,6 +563,32 @@ mod tests {
     use lightcraft_raster::scope::hue_degrees;
 
     use super::*;
+
+    #[test]
+    fn red_right_turns_the_points_marker_and_guides_together_in_every_space() {
+        let rect = Rect::from_min_size(pos2(32.0, 76.0), vec2(200.0, 200.0));
+        for space in crate::state::SCOPE_SPACES {
+            let space = space.scope_space();
+            let plot = Plot::new(rect, VectorscopeOrientation::RedRight, &space);
+            let red = plot.point(Vectorscope::REACH, chroma_in([255, 0, 0], &space));
+            assert!(red.x > rect.center().x && (red.y - rect.center().y).abs() < 0.01);
+            // Locate a density cell through the texture's actual rotated mesh. Its marker
+            // and its spoke must still coincide, even when the point is pinned to the rim.
+            let mesh = plot.density_mesh(egui::TextureId::default());
+            let vertex = |u, v| mesh.vertices.iter().find(|p| p.uv == pos2(u, v)).unwrap().pos;
+            let origin = vertex(0.0, 0.0);
+            for c in space.targets() {
+                for zoom in VectorscopeSettings::ZOOMS {
+                    let reach = Vectorscope::REACH / f32::from(zoom);
+                    let [u, v] = Vectorscope::plot_position_within(c, reach);
+                    let density = origin + (vertex(1.0, 0.0) - origin) * u + (vertex(0.0, 1.0) - origin) * v;
+                    let marker = plot.point(reach, c);
+                    let spoke = at_angle(plot, c[1].atan2(c[0]).to_degrees(), marker.distance(rect.center()));
+                    assert!(marker.distance(density) < 0.01 && marker.distance(spoke) < 0.01);
+                }
+            }
+        }
+    }
 
     /// Each target sits where its own colour's pixels land, inside the rim.
     #[test]

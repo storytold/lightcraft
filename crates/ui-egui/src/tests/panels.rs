@@ -102,6 +102,27 @@ fn assert_inside_right_panel(h: &Headless, what: &str) {
 }
 
 #[test]
+fn mask_tools_stay_centred_across_panel_widths_with_one_accessible_heading() {
+    let mut h = demo([1400.0, 900.0], json!({"view":"detail","right":"masking"}));
+    h.view.ctx.enable_accesskit();
+    for width in [RIGHT_WIDTH.max, RIGHT_WIDTH.min, RIGHT_WIDTH.default] {
+        let reply = h.request("ui.set", json!({"rightWidth":width}), T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(SETTLE);
+        let panel = widget(&h, "panel:right_panel");
+        let grid = h.app.widgets.iter().filter(|(id, _)| id.starts_with("maskNew:")).map(|(_, r)| *r).reduce(egui::Rect::union).unwrap();
+        let left = grid.left() - panel.left();
+        let right = panel.right() - grid.right();
+        assert!(left > 0.0 && right > 0.0 && (left - right).abs() <= 2.0, "panel {panel:?}, grid {grid:?}");
+        let tree = h.view.accesskit.as_ref().unwrap();
+        let mut titles = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.label() == Some("Create New Mask"));
+        let header = titles.next().expect("the panel title is announced");
+        assert_eq!(header.role(), egui::accesskit::Role::Heading);
+        assert!(header.bounds().is_some() && titles.next().is_none());
+    }
+}
+
+#[test]
 fn masking_contents_fit_the_right_panel_at_any_width() {
     let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "masking"}));
     for (kind, op) in [("subject", None), ("linear", None), ("luminanceRange", Some("subtract")), ("radial", Some("intersect"))] {
@@ -266,7 +287,7 @@ fn folded_sections_of_an_older_settings_file_stay_folded() {
     assert!(ui.sidebar_section_collapsed("byDate") && ui.sidebar_section_collapsed("keywords") && !ui.sidebar_section_collapsed("albums"));
     let saved = serde_json::to_value(&ui).unwrap();
     assert!(saved.get("collapsedSidebar").is_none(), "{saved}");
-    assert_eq!(saved["sidebar"][2], json!({"id": "byDate", "hidden": false, "collapsed": true}));
+    assert_eq!(saved["sidebar"][3], json!({"id": "byDate", "hidden": false, "collapsed": true}));
 }
 
 /// Given a settings file whose sidebar arrangement is damaged, when it is loaded, then the rest of
@@ -279,6 +300,93 @@ fn a_damaged_sidebar_arrangement_does_not_lose_the_settings() {
         assert_eq!(ui.left_width, 300.0, "{saved}");
         assert_eq!(ui.sidebar.sections().len(), crate::sidebar::SidebarSection::ALL.len(), "{saved}");
     }
+}
+
+/// The sidebar as an older settings file saved it: the old usual order, Local hidden, By Date folded.
+fn old_usual_sidebar() -> serde_json::Value {
+    json!([
+        {"id": "albums", "hidden": false, "collapsed": false},
+        {"id": "local", "hidden": true, "collapsed": false},
+        {"id": "byDate", "hidden": false, "collapsed": true},
+        {"id": "folders", "hidden": false, "collapsed": false},
+        {"id": "keywords", "hidden": false, "collapsed": false}
+    ])
+}
+
+fn order_of(ui: &crate::UiState) -> Vec<&'static str> {
+    ui.sidebar.sections().iter().map(|s| s.id.id()).collect()
+}
+
+/// Given a settings file saved while Folders came after By Date (the old usual order, no order
+/// version), when it is loaded, then Folders sits above Local, with what was hidden or folded
+/// still so; and when the person then drags Folders back down, the next starts keep that order.
+#[test]
+fn a_sidebar_in_the_old_usual_order_gets_folders_above_local_once() {
+    let old = json!({"leftPanel": true, "leftWidth": 300.0, "sidebar": old_usual_sidebar()});
+    let first = serde_json::from_value::<crate::UiState>(old).unwrap().sanitized();
+    assert_eq!(order_of(&first), ["albums", "folders", "local", "byDate", "keywords"]);
+    assert!(first.sidebar_section_collapsed("byDate") && first.sidebar.is_hidden(crate::sidebar::SidebarSection::Local));
+    assert_eq!(first.left_width, 300.0, "the other settings load as they were");
+    let saved = serde_json::to_value(&first).unwrap();
+    assert_eq!(saved["sidebarOrderVersion"], crate::sidebar::ORDER_VERSION, "{saved}");
+    // the person drags Folders back below By Date; it is saved and loaded twice more
+    let mut arranged = first;
+    assert!(arranged.sidebar.move_before(crate::sidebar::SidebarSection::Folders, Some(crate::sidebar::SidebarSection::Keywords)));
+    let mut back = arranged.clone();
+    for _ in 0..2 {
+        back = serde_json::from_value::<crate::UiState>(serde_json::to_value(&back).unwrap()).unwrap().sanitized();
+        assert_eq!(order_of(&back), ["albums", "local", "byDate", "folders", "keywords"]);
+    }
+    assert_eq!(back.sidebar, arranged.sidebar);
+}
+
+/// A sidebar the person arranged before the order version existed, or one that was never saved,
+/// is not rearranged; a new library starts with Folders above Local and records the version.
+#[test]
+fn an_arranged_or_new_sidebar_is_not_moved() {
+    let custom = json!([{"id": "keywords"}, {"id": "albums"}, {"id": "local"}, {"id": "byDate"}, {"id": "folders"}]);
+    let ui = serde_json::from_value::<crate::UiState>(json!({"sidebar": custom})).unwrap().sanitized();
+    assert_eq!(order_of(&ui), ["keywords", "albums", "local", "byDate", "folders"]);
+    let ui = serde_json::from_value::<crate::UiState>(json!({"leftPanel": true})).unwrap().sanitized();
+    assert_eq!(order_of(&ui), ["albums", "folders", "local", "byDate", "keywords"]);
+    let fresh = serde_json::to_value(crate::UiState::default().sanitized()).unwrap();
+    assert_eq!(fresh["sidebarOrderVersion"], crate::sidebar::ORDER_VERSION);
+    assert_eq!(fresh["sidebar"][1]["id"], "folders");
+    // already past the version: the old order is the person's own choice
+    let saved = json!({"sidebar": old_usual_sidebar(), "sidebarOrderVersion": crate::sidebar::ORDER_VERSION});
+    let ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
+    assert_eq!(order_of(&ui), ["albums", "local", "byDate", "folders", "keywords"]);
+    // a newer build's generation is kept, not lowered, and moves nothing either
+    let saved = json!({"sidebar": old_usual_sidebar(), "sidebarOrderVersion": crate::sidebar::ORDER_VERSION + 6});
+    let ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
+    assert_eq!(order_of(&ui), ["albums", "local", "byDate", "folders", "keywords"]);
+    assert_eq!(ui.sidebar_order_version, crate::sidebar::ORDER_VERSION + 6);
+}
+
+/// Given a settings file whose order version or sidebar list is corrupt or partial, when it is
+/// loaded, then nothing panics, the other settings load and every section is listed once.
+#[test]
+fn a_corrupt_order_version_or_list_does_not_lose_the_settings() {
+    let junk = [json!("x"), json!(null), json!(-1), json!(1.5), json!(4_294_967_296_u64), json!([1]), json!({"a": 1})];
+    for version in junk {
+        for sidebar in [old_usual_sidebar(), json!(["albums", "local"]), json!([{"id": "folders"}, 7, null]), json!("oops")] {
+            let saved = json!({"leftWidth": 300.0, "sidebar": sidebar, "sidebarOrderVersion": version});
+            let ui = serde_json::from_value::<crate::UiState>(saved.clone()).unwrap().sanitized();
+            assert_eq!(ui.left_width, 300.0, "{saved}");
+            assert_eq!(ui.sidebar.sections().len(), crate::sidebar::SidebarSection::ALL.len(), "{saved}");
+            assert_eq!(ui.sidebar_order_version, crate::sidebar::ORDER_VERSION, "{saved}");
+        }
+    }
+}
+
+/// Given a library opened at 1280 × 800 with no saved arrangement, when the sidebar is drawn, then
+/// the Folders section sits above Local, right under Albums.
+#[test]
+fn the_sidebar_lists_folders_above_local() {
+    let h = demo([1280.0, 800.0], json!({"view": "photoGrid", "leftPanel": true}));
+    let drawn = sections_drawn(&h);
+    assert_eq!(drawn, ["albums", "folders", "local", "byDate", "keywords"]);
+    assert!(widget(&h, "sidebarSection:folders").top() < widget(&h, "sidebarSection:local").top());
 }
 
 /// The sections drawn in the sidebar, top to bottom.
@@ -298,7 +406,7 @@ fn the_sidebar_draws_its_sections_as_arranged() {
     // (Local is not on every platform)
     let listed = |drawn: &[String]| drawn.iter().filter(|s| s.as_str() != "local").cloned().collect::<Vec<_>>();
     let usual = sections_drawn(&h);
-    assert_eq!(listed(&usual), ["albums", "byDate", "folders", "keywords"], "{usual:?}");
+    assert_eq!(listed(&usual), ["albums", "folders", "byDate", "keywords"], "{usual:?}");
     // the demo library was imported from no folder: Folders says so in place of rows
     assert!(has(&h, "sidebarEmpty:folders") && !has(&h, "sidebarEmpty:keywords"));
     let r = h.request("ui.set", json!({"sidebar": [{"id": "keywords"}, {"id": "byDate", "hidden": true}, {"id": "albums"}]}), T);
@@ -453,7 +561,7 @@ fn a_new_album_brings_a_hidden_albums_section_back() {
 fn sidebar_commands_refuse_what_they_cannot_read() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
     for (params, says) in [
-        (json!({}), "`section` is needed (albums|local|byDate|folders|keywords)"),
+        (json!({}), "`section` is needed (albums|folders|local|byDate|keywords)"),
         (json!({"section": 3}), "`section` is needed"),
         (json!({"section": "map"}), "unknown section `map`"),
         (json!({"section": "albums", "show": "no"}), "`show` must be true or false"),
@@ -501,7 +609,7 @@ fn dragging_a_header_moves_its_section() {
     let usual = sections_drawn(&h);
     let with_local = usual.contains(&"local".to_string());
     let listed = |ids: &[&str]| ids.iter().filter(|s| with_local || **s != "local").map(|s| s.to_string()).collect::<Vec<_>>();
-    assert_eq!(usual, listed(&["albums", "local", "byDate", "folders", "keywords"]));
+    assert_eq!(usual, listed(&["albums", "folders", "local", "byDate", "keywords"]));
     assert!(has(&h, "sidebarEmpty:keywords"), "no keywords in this library: the section says so and stays");
     // Folders, dragged to just above Albums
     let (from, to) = (header(&h, "folders").center(), header(&h, "albums").center() - egui::vec2(0.0, 12.0));
@@ -941,6 +1049,7 @@ fn a_header_button_stays_with_a_folded_header() {
         assert!(h.app.ui.sidebar_section_collapsed(section));
         let (count, plus) = (widget(&h, &format!("sidebarSectionCount:{section}")), widget(&h, button));
         assert!(count.right() <= plus.left(), "{section}: the count {count:?} is left of the button {plus:?}");
+        assert!((count.center().y - plus.center().y).abs() <= 0.5, "{section}: the header's row {count:?} and its button {plus:?} share a line");
     }
     // By Date has no button: its count goes where the others have theirs
     click(&mut h, "sidebarSection:byDate");
@@ -2011,6 +2120,251 @@ fn show_in_folders_reveals_the_photo_asked_for_and_follows_to_its_folder() {
     assert!(crate::menus::show_in_folders_enabled(&h.app, Some(c)));
 }
 
+fn id_at(h: &Headless, path: &str) -> lightcraft_catalog::PhotoId {
+    h.app.session.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path: f } if f == path)).unwrap().id
+}
+
+/// The photo right-clicked within a multi-selection becomes the active one in its folder, and the
+/// rest of the selection the folder shows stays selected (#3455).
+#[test]
+fn show_in_folders_makes_the_photo_right_clicked_the_active_one() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b, c) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"), id_at(&h, "/pics/home/c.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0, c.0], "active": a.0})).unwrap();
+    h.step();
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/pics/trip"));
+    assert_eq!(h.app.session.active(), Some(b), "the photo right-clicked, not the one active before");
+    let mut sel = h.app.session.selection.ids.clone();
+    sel.sort();
+    assert_eq!(sel, vec![a, b], "the selected photos of this folder stay selected");
+}
+
+/// A photo under the top of a collapsed stack has no cell until the stack opens: Show in Folders
+/// opens it, and the photo is shown and active (#3457).
+#[test]
+fn show_in_folders_opens_the_collapsed_stack_a_photo_is_hidden_in() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.step();
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed));
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| !st.collapsed), "its stack opened");
+    assert_eq!(h.app.session.active(), Some(b));
+    assert!(h.app.session.visible().contains(&b), "the photo is in the grid");
+}
+
+/// A photo under the top of a collapsed stack that the filter bar leaves out: Show in Folders refuses before it
+/// opens the stack, so the stack stays collapsed and no stack step is added to the undo history (review of #3463).
+/// The photo isn't made active without a cell, and the filter is left as it is.
+#[test]
+fn show_in_folders_leaves_the_stack_shut_when_the_filter_hides_its_member() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.step();
+    let steps = h.app.session.undo.len();
+    let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
+    assert!(e.contains("filter"), "{e}");
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+    assert_ne!(h.app.session.active(), Some(b), "no active photo without a cell");
+    assert_eq!(h.app.session.filter.rating, 3, "the filter stays");
+}
+
+/// A collapsed stack shows its first member the view has: when the filter bar leaves the top out, the member under
+/// it already has the stack's cell, so Show in Folders makes it active without opening the stack or adding an undo
+/// step.
+#[test]
+fn show_in_folders_keeps_the_stack_shut_when_the_photo_already_is_its_cell() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.step();
+    let steps = h.app.session.undo.len();
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    assert_eq!(h.app.session.active(), Some(b));
+    assert!(h.app.session.visible().contains(&b), "the photo is in the grid");
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+}
+
+/// A held view (Library ▸ Hold View) keeps a photo's cell after it stopped matching the filter bar. With its folder
+/// already shown, Show in Folders makes that photo active as it is on screen, and nothing is refused.
+#[test]
+fn show_in_folders_takes_a_photo_a_held_view_still_shows() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.session.hold_view = true;
+    h.app.run("library.source", json!({"kind": "libraryFolder", "path": "/pics/trip"})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.app.run("library.select", json!({"ids": [a.0], "active": a.0})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
+    h.step();
+    assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
+    h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
+    h.step();
+    assert_eq!(h.app.session.active(), Some(b), "the photo on screen is made active");
+    assert!(h.app.ui.toast.is_none(), "no refusal is said");
+}
+
+/// A photo under the top of a collapsed stack that the filter bar keeps but a view's own narrowing (the Map view's
+/// location filter) leaves out: Show in Folders refuses before it opens the stack, so the stack stays collapsed and
+/// no stack step is added to the undo history. The toast names the Location Filter, not the filter bar the photo
+/// matches: clearing that filter would not bring the photo back.
+#[test]
+fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_member() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/trip/b.jpg"));
+    h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    // the Map view with its Location Filter on Tagged: none of these photos has a position
+    h.app.run("view.map", json!({})).unwrap();
+    h.app.run("map.locationFilter", json!({"mode": "tagged"})).unwrap();
+    h.step();
+    assert!(h.app.session.narrow.is_some() && !h.app.session.visible().contains(&a), "the narrowing leaves the stack out");
+    let steps = h.app.session.undo.len();
+    let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
+    assert!(e.contains("Location Filter"), "{e}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Location Filter") && toast.contains("None"), "the narrowing and what to do are said: {toast:?}");
+    assert!(!toast.contains("Clear or change the filter"), "the filter bar keeps the photo: {toast:?}");
+    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
+    h.step();
+    assert!(h.app.ui.view == crate::state::ViewMode::Map && h.app.session.narrow.is_some(), "the Map view and its filter stay, as the toast says");
+    assert!(!h.app.session.visible().contains(&b), "and the photo is still left out");
+}
+
+/// From the grid's photo menu, a photo the filter bar leaves out of its folder is refused in the window, not only in
+/// the command's result: the folder changes and the photo is nowhere to be seen, so a toast says why and what to do
+/// (review of #3463). A held view keeps the photo's cell after it stopped matching the filter, as it does after a
+/// rating changed by hand, so it can still be right-clicked.
+#[test]
+fn show_in_folders_from_the_grid_says_why_the_filter_refuses_the_photo() {
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
+    let (a, b) = (id_at(&h, "/pics/trip/a.jpg"), id_at(&h, "/pics/home/b.jpg"));
+    h.app.session.hold_view = true;
+    h.app.run("library.select", json!({"ids": [a.0], "active": a.0})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 3, "ids": [a.0, b.0]})).unwrap();
+    h.app.run("library.filter", json!({"rating": 3})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 0, "ids": [b.0]})).unwrap();
+    h.settle(SETTLE);
+    assert!(!h.app.session.view_matches(b) && h.app.session.visible().contains(&b), "held in the view, out of the filter");
+    assert!(h.app.ui.toast.is_none());
+    let at = widget(&h, &format!("thumb:{}", b.0)).center();
+    let r = h.request("ui.click", json!({"x": at.x, "y": at.y, "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    click(&mut h, "button:contextShowInFolders");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.library_folder.as_deref(), Some("/pics/home"), "the folder is shown");
+    assert_ne!(h.app.session.active(), Some(b), "no active photo without a cell");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("filter") && toast.contains("Clear"), "the refusal and what to do are said: {toast:?}");
+    assert!(h.painted_text().iter().any(|t| t.contains("Clear or change the filter")), "and drawn: {:?}", h.painted_text());
+    assert_eq!(h.app.session.filter.rating, 3, "the filter stays");
+}
+
+/// With the photo's folder already shown and the grid scrolled away from it, Show in Folders brings
+/// the grid back to the photo (#3456).
+#[test]
+fn show_in_folders_scrolls_the_grid_back_to_the_photo() {
+    let paths: Vec<String> = (0..300).map(|i| format!("/pics/trip/{i:03}.jpg")).collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut h = folders_app_sized(&refs, [1000.0, 600.0]);
+    activate(&mut h, "/pics/trip/000.jpg");
+    h.app.run("app.showInFolders", json!({})).unwrap();
+    h.settle(SETTLE);
+    let top = h.app.grid_scroll.unwrap_or_default();
+    // scroll far away from the active photo, with the wheel over the grid
+    let grid = widget(&h, "grid:scroll");
+    let r = h.request("ui.move", json!({"x": grid.center().x, "y": grid.center().y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let dy = if top > 5000.0 { 2000.0 } else { -2000.0 };
+    for _ in 0..10 {
+        let r = h.request("ui.scroll", json!({"dy": dy}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    // as when the menu is used: the pointer leaves the grid and the scroll's glide has ended
+    let r = h.request("ui.move", json!({"x": 20.0, "y": 300.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for _ in 0..60 {
+        h.step();
+    }
+    let away = h.app.grid_scroll.unwrap_or_default();
+    assert!((away - top).abs() > 2000.0, "scrolled away: {top} → {away}");
+    h.app.run("app.showInFolders", json!({})).unwrap();
+    // (the grid glides there)
+    for _ in 0..300 {
+        h.step();
+        if h.app.grid_scroll.is_some_and(|y| (y - top).abs() < 300.0) {
+            break;
+        }
+    }
+    let back = h.app.grid_scroll.unwrap_or_default();
+    assert!((back - top).abs() < 300.0, "back at the photo: {top} → {away} → {back}");
+}
+
+/// The same in the loupe: the filmstrip, scrolled away from the active photo, comes back to it when Show in Folders
+/// is used with the photo and its folder unchanged (#3456).
+#[test]
+fn show_in_folders_scrolls_the_filmstrip_back_to_the_photo() {
+    let paths: Vec<String> = (0..300).map(|i| format!("/pics/trip/{i:03}.jpg")).collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut h = folders_app_sized(&refs, [1000.0, 700.0]);
+    activate(&mut h, "/pics/trip/000.jpg");
+    h.app.run("app.showInFolders", json!({})).unwrap();
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let top = h.app.film_scroll.unwrap_or_default();
+    // scroll far away from the active photo, with the wheel over the filmstrip
+    let strip = widget(&h, "filmstrip");
+    let r = h.request("ui.move", json!({"x": strip.center().x, "y": strip.center().y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // (toward the far end from wherever the photo is)
+    let dy = if top > 5000.0 { 2000.0 } else { -2000.0 };
+    for _ in 0..10 {
+        let r = h.request("ui.scroll", json!({"dy": dy}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    // as when the menu is used: the pointer leaves the strip
+    let r = h.request("ui.move", json!({"x": 20.0, "y": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for _ in 0..60 {
+        h.step();
+    }
+    let away = h.app.film_scroll.unwrap_or_default();
+    assert!((away - top).abs() > 1000.0, "scrolled away: {top} → {away}");
+    h.app.run("app.showInFolders", json!({})).unwrap();
+    for _ in 0..300 {
+        h.step();
+        if h.app.film_scroll.is_some_and(|x| (x - top).abs() < 300.0) {
+            break;
+        }
+    }
+    let back = h.app.film_scroll.unwrap_or_default();
+    assert!((back - top).abs() < 300.0, "back at the photo: {top} → {away} → {back}");
+}
+
 /// A folder deeper than the tree goes has no row: the entry is disabled rather than failing.
 #[test]
 fn show_in_folders_is_disabled_for_a_folder_below_the_trees_depth() {
@@ -2368,14 +2722,17 @@ fn narrow_chain_of_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     h
 }
 
-/// The x of each folder's chevron down the chain `path` (`/a/b/c` → `/a`, `/a/b`, `/a/b/c`).
+/// The leading x of each folder's chevron down the chain `path` (`/a/b/c` → `/a`, `/a/b`, `/a/b/c`).
+/// Uses `.left()` rather than `.center().x` because `craft-libs` clips part bounds against the
+/// scroll viewport (`owned_part_bounds`), clamping `max.x` for chevrons past the panel edge while
+/// leaving `min.x` at each chevron's laid-out start.
 fn chevron_xs(h: &Headless, path: &str) -> Vec<f32> {
     let mut xs: Vec<f32> = Vec::new();
     let mut at = String::new();
     for name in path.split('/').filter(|n| !n.is_empty()) {
         at.push('/');
         at.push_str(name);
-        xs.push(widget(h, &format!("libraryFolderToggle:{at}")).center().x);
+        xs.push(widget(h, &format!("libraryFolderToggle:{at}")).left());
     }
     xs
 }
@@ -3228,6 +3585,32 @@ fn empty_recently_deleted_removes_only_what_it_asked_about() {
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], false, "{r}");
     assert!(photos.iter().all(|p| h.app.session.catalog.photo(*p).is_some_and(|p| p.deleted)), "all three stay in Recently Deleted");
+}
+
+/// Another record can start using a source without changing the ids in Recently Deleted (#5525).
+#[test]
+fn empty_recently_deleted_rechecks_the_source_count() {
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let path = "/offline/x.jpg";
+    let mut h = folders_app(&[path]);
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    exec(&mut h, "library.select", json!({"ids": [id.0]}));
+    exec(&mut h, "photo.delete", json!({"ids": [id.0]}));
+    crate::menubar::run_item(&mut h.app, "library.emptyRecentlyDeleted", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::EmptyRecentlyDeleted { files: 1, .. })));
+    let shows = |h: &Headless, text: &str| h.painted_text().iter().any(|t| t.contains(text));
+    assert!(shows(&h, "No files will be deleted"));
+    assert!(!shows(&h, "file manager"));
+
+    let other = h.app.session.catalog.alloc_photo_id();
+    let photo = Photo::new(other, Source::File { path: path.into() }, "x.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(h.app.session.catalog.photo(id).is_some_and(|p| p.deleted));
+    assert!(h.app.session.catalog.photo(other).is_some_and(|p| !p.deleted));
 }
 
 /// Photo ids are numbered per library: a question left open while another library opens removes

@@ -57,6 +57,7 @@ impl Default for MediaCache {
             settings_hashes: SettingsHashes::default(),
             thumbs: Lru::new(THUMB_SOURCE_BYTES.min(budget)),
             previews: Vec::new(),
+            unmeasurable_scans: HashMap::new(),
             full: Vec::new(),
             full_capacity: 1,
             on_screen: None,
@@ -76,6 +77,43 @@ impl Default for MediaCache {
             camera_profiles: HashMap::new(),
         }
     }
+}
+
+/// A batch can finish after the preview has changed. Remember which pixels
+/// failed without retaining the images of every frame in the batch.
+pub(crate) struct FailedScan {
+    image: std::sync::Weak<Rgb32f>,
+    hash: lightcraft_preview::Hash128,
+}
+
+impl FailedScan {
+    pub(crate) fn of(image: &Arc<Rgb32f>) -> Self {
+        Self { image: Arc::downgrade(image), hash: scan_fingerprint(image) }
+    }
+
+    fn matches(&self, image: &Arc<Rgb32f>) -> bool {
+        self.image.ptr_eq(&Arc::downgrade(image)) || self.hash == scan_fingerprint(image)
+    }
+}
+
+/// A cached preview (or a built-in scene) is still available. A detached
+/// file scan may only be reused after reading it and comparing the pixels.
+pub(crate) enum FlatScan {
+    Available,
+    Check(lightcraft_preview::Hash128),
+}
+
+/// What identifies a scan's pixels without holding them ([`MediaCache::remember_unmeasurable_frame`]).
+pub(crate) fn scan_fingerprint(image: &Rgb32f) -> lightcraft_preview::Hash128 {
+    let mut h = Hasher128::new();
+    h.u64(image.width as u64).u64(image.height as u64);
+    let mut buf = Vec::with_capacity(4096 * 12);
+    for chunk in image.data.chunks(4096) {
+        buf.clear();
+        buf.extend(chunk.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        h.update(&buf);
+    }
+    h.finish()
 }
 
 /// Memory for rendered previews out of the cache share: a quarter of it, so a big budget keeps
@@ -114,6 +152,7 @@ impl MediaCache {
         self.settings_hashes = SettingsHashes::default();
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
+        self.unmeasurable_scans.clear();
         self.full.clear();
     }
 
@@ -241,6 +280,53 @@ impl MediaCache {
         self.insert_source(id, level, DecodedSource::new(img, Some(info)));
     }
 
+    pub(crate) fn unmeasurable(&self, id: PhotoId, frame: super::NegativeFrame) -> bool {
+        self.unmeasurable_preview(id, frame).is_some() || self.unmeasurable_scans.get(&id).is_some_and(|(failed, _)| *failed == frame)
+    }
+
+    pub(crate) fn unmeasurable_preview(&self, id: PhotoId, frame: super::NegativeFrame) -> Option<&Arc<Rgb32f>> {
+        self.previews.iter().find(|entry| entry.0 == id && entry.3 == Some(frame)).map(|entry| &entry.1.image)
+    }
+
+    pub(crate) fn flat_scan(&mut self, photo: &Photo, frame: super::NegativeFrame) -> Option<FlatScan> {
+        if !self.unmeasurable(photo.id, frame) {
+            return None;
+        }
+        if self.has_source(photo.id, SourceLevel::Preview) {
+            // A changed camera profile or raw decode setting can disqualify this preview.
+            return matches!(self.source_ref(photo, SourceLevel::Preview), SourceRef::Loaded(_)).then_some(FlatScan::Available);
+        }
+        match photo.source {
+            Source::Demo { .. } => Some(FlatScan::Available),
+            Source::File { .. } => self.unmeasurable_scans.get(&photo.id).map(|(_, hash)| FlatScan::Check(*hash)),
+        }
+    }
+
+    /// Retry after a change of raw decode inputs or conversion state.
+    pub(crate) fn forget_unmeasurable(&mut self, id: PhotoId) {
+        for entry in self.previews.iter_mut().filter(|e| e.0 == id) {
+            entry.3 = None;
+        }
+        self.unmeasurable_scans.remove(&id);
+    }
+
+    /// [`Self::remember_unmeasurable`] for a failure found on a read that may not be in the cache: it holds whether
+    /// or not the photo has a cached preview, until one with other pixels than `scan` ([`scan_fingerprint`]) arrives.
+    pub(crate) fn remember_unmeasurable_frame(&mut self, id: PhotoId, frame: super::NegativeFrame, scan: &FailedScan) {
+        if let Some(entry) = self.previews.iter().find(|e| e.0 == id)
+            && !scan.matches(&entry.1.image)
+        {
+            return;
+        }
+        self.unmeasurable_scans.insert(id, (frame, scan.hash));
+    }
+
+    pub(crate) fn remember_unmeasurable(&mut self, id: PhotoId, image: &Arc<Rgb32f>, frame: super::NegativeFrame) {
+        if let Some(entry) = self.previews.iter_mut().find(|e| e.0 == id && Arc::ptr_eq(&e.1.image, image)) {
+            entry.3 = Some(frame);
+        }
+    }
+
     pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
         let tick = lightcraft_preview::next_tick();
         match level {
@@ -249,8 +335,21 @@ impl MediaCache {
                 self.thumbs.insert(id, img, cost);
             }
             SourceLevel::Preview => {
+                // source_now reinserts even a cache hit, and a decode of the same file gives equal pixels in a new
+                // allocation. Only those pixels keep the result (the same allocation needs no comparison).
+                let failed = self
+                    .previews
+                    .iter()
+                    .find(|e| e.0 == id && (Arc::ptr_eq(&e.1.image, &img.image) || (e.3.is_some() && *e.1.image == *img.image)))
+                    .and_then(|e| e.3);
+                if let Some((_, scan)) = self.unmeasurable_scans.get(&id)
+                    && !self.previews.iter().any(|e| e.0 == id && Arc::ptr_eq(&e.1.image, &img.image))
+                    && *scan != scan_fingerprint(&img.image)
+                {
+                    self.unmeasurable_scans.remove(&id);
+                }
                 self.previews.retain(|e| e.0 != id);
-                self.previews.push((id, img, tick));
+                self.previews.push((id, img, tick, failed));
                 let cap = if self.preview_capacity == 0 { 4 } else { self.preview_capacity };
                 while self.previews.len() > cap {
                     let oldest = self.previews.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i).unwrap_or(0);
@@ -270,6 +369,7 @@ impl MediaCache {
     pub fn forget(&mut self, id: PhotoId) {
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
+        self.unmeasurable_scans.remove(&id);
         self.full.retain(|e| e.0 != id);
     }
 
@@ -411,6 +511,12 @@ impl MediaCache {
             return None;
         }
         self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
+    }
+
+    /// What the imported camera profiles decode to, as one number: it changes when a profile is added, removed or
+    /// replaced by other data under the same id, whatever the catalog did.
+    pub fn camera_profiles_stamp(&self) -> u64 {
+        self.camera_profiles.iter().fold(0u64, |a, (id, d)| a.wrapping_add(Hasher128::new().str(id).u64(d.fingerprint).finish().0 as u64))
     }
 
     /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, 0
