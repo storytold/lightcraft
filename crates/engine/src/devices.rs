@@ -259,6 +259,44 @@ fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
     }
 }
 
+/// Canonicalize `path`, caching canonical parent folders for regular files so large batches from
+/// one folder don't repeat parent lookups. Directories (including directory symlinks with a
+/// trailing separator, which Unix `symlink_metadata` follows and reports as directories) are
+/// always canonicalized directly.
+fn canonicalize_cached(
+    path: &std::path::Path,
+    parent_cache: &mut std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>>,
+) -> Option<std::path::PathBuf> {
+    match (path.parent(), path.file_name(), std::fs::symlink_metadata(path)) {
+        (Some(parent), Some(name), Ok(meta)) if !parent.as_os_str().is_empty() && meta.file_type().is_file() => {
+            let entry = parent_cache.entry(parent.to_path_buf()).or_insert_with(|| std::fs::canonicalize(parent).ok());
+            entry.as_ref().map(|p| p.join(name))
+        }
+        _ => std::fs::canonicalize(path).ok(),
+    }
+}
+
+/// Direct child of `parent` along `path` (the volume root `path` belongs to under `parent`), if
+/// `path` lies inside `parent`.
+fn child_under(path: &std::path::Path, parent: &std::path::Path) -> Option<std::path::PathBuf> {
+    if parent.as_os_str().is_empty() || !path_within(path, parent) {
+        return None;
+    }
+    let mut rest = path.components().skip(parent.components().count());
+    let std::path::Component::Normal(child) = rest.next()? else { return None };
+    Some(parent.join(child))
+}
+
+/// Windows drive root (`D:\`–`Z:\`) that `path` belongs to, if any.
+fn windows_card_drive(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let std::path::Component::Prefix(prefix) = path.components().next()? else { return None };
+    let letter = match prefix.kind() {
+        std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => d.to_ascii_uppercase(),
+        _ => return None,
+    };
+    (b'D'..=b'Z').contains(&letter).then(|| std::path::PathBuf::from(format!("{}:\\", letter as char)))
+}
+
 /// Whether `path` lies on (or is the mount point of) any camera or memory card in `devices`.
 ///
 /// Resolves canonical paths when both `path` and a device root exist on disk (so symlinks and
@@ -282,27 +320,19 @@ where
     }
     let canon_roots: Vec<std::path::PathBuf> =
         devices.iter().filter(|d| !d.root.is_empty()).filter_map(|d| std::fs::canonicalize(&d.root).ok()).collect();
-    // Canonicalize each parent folder at most once when many files come from the same directory.
     let mut parent_cache: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> = std::collections::HashMap::new();
     for item in paths {
         let path = item.as_ref();
         if path.as_os_str().is_empty() {
             continue;
         }
-        if !canon_roots.is_empty() {
-            let canon = match (path.parent(), path.file_name(), std::fs::symlink_metadata(path)) {
-                (Some(parent), Some(name), Ok(meta)) if !parent.as_os_str().is_empty() && !meta.file_type().is_symlink() => {
-                    let entry = parent_cache.entry(parent.to_path_buf()).or_insert_with(|| std::fs::canonicalize(parent).ok());
-                    entry.as_ref().map(|p| p.join(name))
-                }
-                _ => std::fs::canonicalize(path).ok(),
-            };
-            if let Some(canon) = canon {
-                if canon_roots.iter().any(|r| path_within(&canon, r)) {
-                    return true;
-                }
-                continue;
+        if !canon_roots.is_empty()
+            && let Some(canon) = canonicalize_cached(path, &mut parent_cache)
+        {
+            if canon_roots.iter().any(|r| path_within(&canon, r)) {
+                return true;
             }
+            continue;
         }
         let lex = normalize_lexical(path);
         if lex_roots.iter().any(|r| path_within(&lex, r)) {
@@ -310,6 +340,79 @@ where
         }
     }
     false
+}
+
+/// Whether any path in `paths` lies on a mounted camera or memory card (a volume with a `DCIM`
+/// folder) under `parents`, or on Windows drives `D:`–`Z:` when `check_windows_drives` is set.
+///
+/// Unlike [`devices_now`], this only probes the specific volume(s) referenced by `paths`, never
+/// enumerating unrelated mounts (which may be stalled) and never updating the shared device cache.
+pub fn any_path_on_mounted_device_in<I, P>(paths: I, parents: &[std::path::PathBuf], check_windows_drives: bool) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let mut paths = paths.into_iter().peekable();
+    if paths.peek().is_none() {
+        return false;
+    }
+    let mut norm_parents: Vec<std::path::PathBuf> = Vec::new();
+    for p in parents {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        let lex = normalize_lexical(p);
+        if !norm_parents.contains(&lex) {
+            norm_parents.push(lex);
+        }
+        if let Ok(canon) = std::fs::canonicalize(p)
+            && !norm_parents.contains(&canon)
+        {
+            norm_parents.push(canon);
+        }
+    }
+    let mut parent_cache: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> = std::collections::HashMap::new();
+    let mut checked_roots: std::collections::HashMap<std::path::PathBuf, bool> = std::collections::HashMap::new();
+    let mut is_card_root = |root: std::path::PathBuf, skip_symlink: bool| -> bool {
+        *checked_roots.entry(root.clone()).or_insert_with(|| {
+            if skip_symlink && root.is_symlink() {
+                return false;
+            }
+            dcim_in(&root).is_some()
+        })
+    };
+    for item in paths {
+        let path = item.as_ref();
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved = canonicalize_cached(path, &mut parent_cache).unwrap_or_else(|| normalize_lexical(path));
+        for parent in &norm_parents {
+            if let Some(root) = child_under(&resolved, parent)
+                && is_card_root(root, true)
+            {
+                return true;
+            }
+        }
+        if check_windows_drives
+            && let Some(drive) = windows_card_drive(&resolved)
+            && is_card_root(drive, false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any path in `paths` lies on a mounted camera or memory card on this host, probing only
+/// the volume(s) referenced by `paths`.
+pub fn any_path_on_mounted_device<I, P>(paths: I) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let check_windows = cfg!(windows) && std::env::var_os("LIGHTCRAFT_DEVICE_ROOTS").is_none();
+    any_path_on_mounted_device_in(paths, &mount_parents(), check_windows)
 }
 
 #[cfg(test)]
