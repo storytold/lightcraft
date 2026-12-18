@@ -4712,4 +4712,14 @@ fn measured_colour_is_the_spectral_matrices_in_the_proxy_space() {
     let unknown = raw_of(RawFormat::Cr3, "Canon", "Canon EOS Unknown", Default::default());
     assert!(measured_colour(&unknown, &camera_transform(&unknown, as_shot_white_xy(&unknown))).is_none());
     assert!(measured_colour(&filled, &spectral).is_none(), "a file with matrices of its own");
+
+    // without multipliers the generic and the spectral transform balance the raw differently: no measured colour
+    let mut unbalanced = raw.clone();
+    unbalanced.wb_multipliers = None;
+    let generic = camera_transform(&unbalanced, as_shot_white_xy(&unbalanced));
+    let mut spectral_color = unbalanced.color.clone();
+    assert!(lightcraft_raw::spectral::find(Some("Canon"), "Canon EOS R50").unwrap().fill(&mut spectral_color));
+    let spectral = lightcraft_raw::color::camera_transform_of(&spectral_color, as_shot_white_xy(&unbalanced));
+    assert!(generic.wb != spectral.wb, "{:?} vs {:?}", generic.wb, spectral.wb);
+    assert!(measured_colour(&unbalanced, &generic).is_none(), "the transforms balance the raw differently");
 }

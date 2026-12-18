@@ -69,7 +69,8 @@ pub(super) fn fit_preview_with(
 /// The colour of the camera model's measured spectral matrices ([`lightcraft_raw::spectral`]) in the space of the
 /// sensor proxy developed with `transform` (the generic colour of a raw without matrices): white-balanced camera RGB
 /// through the matrices, at the file's as-shot white. Like a camera profile's colour it keeps white white, so the
-/// look's tone curve sets the brightness. `None` for a model without them or a file with matrices of its own.
+/// look's tone curve sets the brightness. `None` for a model without them, a file with matrices of its own, or a file the
+/// two transforms balance differently (no white-balance multipliers and no as-shot tags).
 pub(super) fn measured_colour(raw: &RawImage, transform: &CameraTransform) -> Option<Mat3> {
     let camera = lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), raw.metadata.model.as_deref()?)?;
     let mut color = raw.color.clone();
@@ -77,8 +78,14 @@ pub(super) fn measured_colour(raw: &RawImage, transform: &CameraTransform) -> Op
         return None;
     }
     let white = lightcraft_raw::color::as_shot_white_of(&color, raw.wb_multipliers);
-    let measured = lightcraft_raw::color::camera_transform_of(&color, white).matrix;
-    let colour = measured.mul(&transform.matrix.inverse()?);
+    let measured = lightcraft_raw::color::camera_transform_of(&color, white);
+    // The matrices take camera RGB balanced with their own multipliers; the proxy is balanced with `transform`'s.
+    // Where the two differ (a raw without multipliers or as-shot tags: generic sRGB model against the camera's D65),
+    // the colour would render neutrals with a cast no tone or chroma curve removes.
+    if !measured.wb.iter().zip(&transform.wb).all(|(a, b)| (a - b).abs() <= 1e-3 * a.abs().max(b.abs())) {
+        return None;
+    }
+    let colour = measured.matrix.mul(&transform.matrix.inverse()?);
     colour.0.iter().flatten().all(|v| v.is_finite()).then_some(colour)
 }
 
