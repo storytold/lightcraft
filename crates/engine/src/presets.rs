@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use lightcraft_catalog::PhotoId;
+use lightcraft_develop::presets::PresetFallbacks;
 use lightcraft_develop::{DevelopSettings, Preset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,8 +35,17 @@ pub struct PresetFile {
 #[derive(Clone, Debug)]
 pub struct PresetList {
     items: Vec<Preset>,
+    /// Groups the user made by name (`preset.createGroup`): every other group exists only through
+    /// the presets naming it, so an empty one needs this list to be listed and saved.
+    created_groups: std::collections::BTreeSet<String>,
+    /// Groups starred by name (`preset.favoriteGroup`), listed before the others.
+    favorite_groups: std::collections::BTreeSet<String>,
     generation: u64,
 }
+
+/// The longest new group name `preset.createGroup` and `preset.renameGroup` take, and the longest
+/// name kept when `presets.json`'s `groups` is read back (characters).
+pub const MAX_GROUP_NAME: usize = 100;
 
 static PRESET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -45,12 +55,72 @@ fn next_generation() -> u64 {
 
 impl PresetList {
     pub fn new(items: Vec<Preset>) -> PresetList {
-        PresetList { items, generation: next_generation() }
+        PresetList { items, created_groups: Default::default(), favorite_groups: Default::default(), generation: next_generation() }
     }
 
     /// Changes whenever the list may have changed.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The groups the user made by name, which stay listed while they hold no preset.
+    pub fn created_groups(&self) -> &std::collections::BTreeSet<String> {
+        &self.created_groups
+    }
+
+    /// Keep `name` as a group. False when it was one already.
+    pub fn add_created_group(&mut self, name: String) -> bool {
+        let added = self.created_groups.insert(name);
+        if added {
+            self.generation = next_generation();
+        }
+        added
+    }
+
+    /// Stop keeping `name` as a group. False when it wasn't one.
+    pub fn remove_created_group(&mut self, name: &str) -> bool {
+        let removed = self.created_groups.remove(name);
+        if removed {
+            self.generation = next_generation();
+        }
+        removed
+    }
+
+    /// The groups starred by name, which the panel lists first.
+    pub fn favorite_groups(&self) -> &std::collections::BTreeSet<String> {
+        &self.favorite_groups
+    }
+
+    /// Star group `name`, or take its star away.
+    pub fn set_favorite_group(&mut self, name: &str, favorite: bool) {
+        let changed = if favorite { self.favorite_groups.insert(name.to_string()) } else { self.favorite_groups.remove(name) };
+        if changed {
+            self.generation = next_generation();
+        }
+    }
+
+    /// Take the star from groups that no longer exist: a later group of that name is a new group,
+    /// and shouldn't come up starred. A group made by name exists while empty.
+    pub fn prune_favorite_groups(&mut self) {
+        if self.favorite_groups.is_empty() {
+            return;
+        }
+        let held: std::collections::HashSet<&str> = self.items.iter().map(|p| p.group.as_str()).collect();
+        let keep: std::collections::BTreeSet<String> =
+            self.favorite_groups.iter().filter(|g| self.created_groups.contains(*g) || held.contains(g.as_str())).cloned().collect();
+        if keep.len() != self.favorite_groups.len() {
+            self.favorite_groups = keep;
+            self.generation = next_generation();
+        }
+    }
+
+    /// Forget the groups made by name and the stars: they belong to the library being left.
+    pub fn clear_group_names(&mut self) {
+        if !self.created_groups.is_empty() || !self.favorite_groups.is_empty() {
+            self.created_groups.clear();
+            self.favorite_groups.clear();
+            self.generation = next_generation();
+        }
     }
 }
 
@@ -180,16 +250,85 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// How long a preview whose photo didn't load stands before the photo is read again.
+pub(crate) const AUTO_WB_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Session {
-    /// The settings after applying `preset` to photo `id` at `amount`. The settings the preset
-    /// names are computed on the photo's import state ([`lightcraft_catalog::Photo::import_defaults`])
+    /// The settings after applying `preset` to photo `id` at `amount`: [`Session::preset_composed`], and
+    /// for a photo on Auto that the preset converts differently, the Auto white balance of that positive
+    /// (as the commit of an edit works it out: [`Session::refresh_auto_wb`]). The UI's hover previews and
+    /// thumbnails use this, so hovering shows what a click commits. A preset that converts alike costs
+    /// nothing more; the others are worked out once and remembered ([`Session::auto_wb_memo`]).
+    pub fn preset_applied(&mut self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
+        const MEMO: usize = 64;
+        let current = self.develop_of(id)?;
+        let mut d = self.preset_composed(id, preset, amount)?;
+        // a preset that names only the balance choice measures the scan again, as `preset.apply` does
+        let names = preset.settings.get("negative").and_then(serde_json::Value::as_object).is_some_and(|n| n.contains_key("measured"));
+        let remeasure = crate::cmd::choice_needs_measuring(&current, &d, names);
+        if !remeasure && (d.wb.mode != lightcraft_develop::WbMode::Auto || crate::cmd::converts_alike(&current, &d)) {
+            return Some(d);
+        }
+        let profiles = self.media.camera_profiles_stamp();
+        let denoised = self.denoise.generation;
+        if self.auto_wb_memo_at != self.catalog.revision || self.auto_wb_memo_profiles != profiles || self.auto_wb_memo_denoise != denoised {
+            self.auto_wb_memo.clear();
+        }
+        // (a failed one is dropped once it is old enough, to be tried again)
+        self.auto_wb_memo.retain(|(_, _, _, failed, _)| failed.is_none_or(|at| at.elapsed() < AUTO_WB_RETRY));
+        // (keyed by whether the scan is measured again too: a preset that names the current measurement composes to
+        // the same settings as one that doesn't, and only the second one measures)
+        if let Some((_, _, done, _, _)) =
+            self.auto_wb_memo.iter().find(|(photo, asked, _, _, again)| *photo == id && *asked == d && *again == remeasure)
+        {
+            return Some(done.clone());
+        }
+        let asked = d.clone();
+        // (a photo whose pixels don't load is remembered too, with the white balance it had: it is tried once
+        // for a few seconds, not on every frame the panel draws)
+        let failed = if let Err(e) = crate::cmd::remeasure_for_choice(self, id, &current, &mut d, names, false, "preset.apply") {
+            // nothing to show but the photo's own settings
+            log::warn!("Measuring photo {} for a preview: {e}", id.0);
+            d = (*current).clone();
+            Some(web_time::Instant::now())
+        } else if d.wb.mode == lightcraft_develop::WbMode::Auto
+            && !crate::cmd::converts_alike(&current, &d)
+            && let Err(e) = self.refresh_auto_wb(id, &current, &mut d)
+        {
+            log::warn!("Auto white balance on photo {}: {e}", id.0);
+            Some(web_time::Instant::now())
+        } else {
+            None
+        };
+        if self.auto_wb_memo.len() >= MEMO {
+            self.auto_wb_memo.remove(0);
+        }
+        // (the decode may have recorded an as-shot white, which is a change: the revision is read after it)
+        self.auto_wb_memo_at = self.catalog.revision;
+        self.auto_wb_memo_profiles = profiles;
+        self.auto_wb_memo_denoise = denoised;
+        self.auto_wb_memo.push((id, asked, d.clone(), failed, remeasure));
+        Some(d)
+    }
+
+    /// The settings after applying `preset` to photo `id` at `amount`, an Auto white balance as the photo has it.
+    /// The settings the preset names are computed on the photo's import state ([`lightcraft_catalog::Photo::import_defaults`])
     /// when a default preset recorded one (`import_look`); a photo without one (its settings came
     /// from an XMP sidecar or a catalog import, which record none) composes them on its current
     /// settings instead, since the camera defaults are not its import state. Either way, the
     /// settings the preset does not name keep the photo's values (issue #2159). The `preset.apply`
-    /// command and the UI's hover previews and thumbnails share this, so hovering shows exactly what
-    /// a click commits, white balance preparation included ([`apply_preset_to_photo`]).
-    pub fn preset_applied(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
+    /// command, the hover previews and the thumbnails share this, white balance preparation
+    /// included ([`apply_preset_to_photo`]).
+    ///
+    /// Quiet: the panel calls this for every visible row on every frame, so a preset that falls back
+    /// is reported by the `preset.apply` command only ([`Session::preset_composed_reporting`]).
+    pub fn preset_composed(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
+        self.preset_composed_reporting(id, preset, amount).map(|(next, _)| next)
+    }
+
+    /// [`Session::preset_composed`], also telling what fell back to the photo's own settings, for the
+    /// explicit apply to report once.
+    pub fn preset_composed_reporting(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<(DevelopSettings, PresetFallbacks)> {
         let current = self.develop_of(id)?;
         let photo = self.catalog.photo(id)?;
         // The original is read only below 100 %: the panel asks for every visible row at 100 % on
@@ -198,7 +337,7 @@ impl Session {
         // the photo's source is read only for a preset that needs it (one white balance number):
         // the panel asks for every visible row on every frame
         let info = if crate::cmd::wb_partial_names_one_field(&preset.settings) { self.source_info(id) } else { Default::default() };
-        Some(apply_preset_to_photo(preset, &current, original.as_ref(), amount, &info))
+        Some(apply_preset_to_photo_reporting(preset, &current, original.as_ref(), amount, &info))
     }
 
     /// Add imported presets. Identical presets (same name, group and settings) already present are
@@ -661,18 +800,30 @@ pub fn apply_preset_to_photo(
     amount: f64,
     info: &lightcraft_pipeline::SourceInfo,
 ) -> DevelopSettings {
+    apply_preset_to_photo_reporting(preset, current, original, amount, info).0
+}
+
+/// [`apply_preset_to_photo`], also telling what fell back ([`Preset::apply_on_reporting`]). Logs
+/// nothing: the caller that applies on purpose reports it once.
+pub fn apply_preset_to_photo_reporting(
+    preset: &Preset,
+    current: &DevelopSettings,
+    original: Option<&DevelopSettings>,
+    amount: f64,
+    info: &lightcraft_pipeline::SourceInfo,
+) -> (DevelopSettings, PresetFallbacks) {
     if amount.is_nan() || (amount <= 0.0 && original.is_none()) {
-        return current.clone();
+        return (current.clone(), PresetFallbacks::default());
     }
     let prepared = crate::cmd::prepare_photo_for_wb_partial(current, &preset.settings, info);
     let on_kelvin_scale = prepared.is_some() && info.raw && !info.relative_wb;
     let base = prepared.as_ref().unwrap_or(current);
     let prepared_original = original.map(|o| crate::cmd::prepare_photo_for_wb_partial(o, &preset.settings, info).unwrap_or_else(|| o.clone()));
-    let mut next = preset.apply_on(base, prepared_original.as_ref().unwrap_or(base), amount);
+    let (mut next, fallbacks) = preset.apply_on_reporting(base, prepared_original.as_ref().unwrap_or(base), amount);
     if on_kelvin_scale {
         lightcraft_pipeline::local::normalize_wb(&mut next, info);
     }
-    next
+    (next, fallbacks)
 }
 
 #[cfg(test)]
@@ -827,6 +978,69 @@ mod tests {
 
     /// A manual edit to a setting a preset does not name survives it, though the preset styles
     /// the same group (Bright & Airy names exposure, contrast, highlights, shadows and whites).
+    /// The records logged on this thread while `f` runs (the engine's tests run on many threads).
+    fn logged_during(f: impl FnOnce()) -> Vec<String> {
+        use std::cell::RefCell;
+        thread_local! { static LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; }
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, r: &log::Record) {
+                LINES.with(|l| {
+                    if let Some(v) = l.borrow_mut().as_mut() {
+                        v.push(r.args().to_string());
+                    }
+                });
+            }
+            fn flush(&self) {}
+        }
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&Capture).expect("no other logger in the engine's tests");
+            log::set_max_level(log::LevelFilter::Debug);
+        });
+        LINES.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        f();
+        LINES.with(|l| l.borrow_mut().take()).unwrap_or_default()
+    }
+
+    /// A preset whose settings do not merge and whose mask does not parse (hand-written for this
+    /// test): previewing it on every frame logs nothing, and an explicit apply reports each category
+    /// once, without the preset's values or name, and keeps the photo's settings.
+    #[test]
+    fn a_failing_preset_is_reported_once_by_apply_and_never_by_previews() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let preset = Preset {
+            id: "user.fallback".into(),
+            name: "Fallback Fixture".into(),
+            group: "User Presets".into(),
+            settings: json!({"light": {"exposure": "very bright"}, "masks": [{"name": 7}]}),
+            favorite: false,
+            builtin: false,
+        };
+        s.presets.push(preset.clone());
+        let before = s.develop_of(id).unwrap();
+        let previews = logged_during(|| {
+            for _frame in 0..5 {
+                assert_eq!(s.preset_composed(id, &preset, 1.0).as_ref(), Some(&*before), "the preview falls back to the photo's settings");
+            }
+        });
+        assert!(previews.is_empty(), "previews logged: {previews:?}");
+        let applied = logged_during(|| {
+            let _ = s.execute("preset.apply", &json!({"id": "user.fallback", "ids": [id.0]}));
+        });
+        assert_eq!(s.develop_of(id).unwrap(), before, "the apply keeps the photo's settings");
+        let reports: Vec<&String> = applied.iter().filter(|l| l.starts_with("preset.apply:")).collect();
+        assert_eq!(reports.iter().filter(|l| l.contains("did not merge")).count(), 1, "{applied:?}");
+        assert_eq!(reports.iter().filter(|l| l.contains("did not parse")).count(), 1, "{applied:?}");
+        for l in reports {
+            assert!(!l.contains("very bright") && !l.contains("Fallback Fixture") && !l.contains("user.fallback"), "{l}");
+        }
+    }
+
     #[test]
     fn a_preset_keeps_a_setting_it_does_not_name_in_the_group_it_styles() {
         let mut s = Session::with_demo();

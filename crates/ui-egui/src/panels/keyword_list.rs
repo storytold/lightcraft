@@ -1034,7 +1034,6 @@ pub(crate) const VARIABLE_LABELS: &[&str] = &[
     "Edit Keyword Set",
     "A keyword set needs a name",
     "Recent Keywords",
-    "Keywords (⌥1–⌥9)",
     "Save as a new set",
     "Import Keywords…",
     "Export Keywords…",

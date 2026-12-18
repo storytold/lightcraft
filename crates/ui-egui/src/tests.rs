@@ -1,23 +1,10 @@
-fn settle_timeout_for_instrumentation(instrumented: bool) -> std::time::Duration {
-    std::time::Duration::from_secs(if instrumented { 600 } else { 120 })
-}
-
-fn ui_settle_timeout() -> std::time::Duration {
-    settle_timeout_for_instrumentation(std::env::var_os("LLVM_PROFILE_FILE").is_some())
-}
-
-#[test]
-fn settle_budget_only_expands_for_llvm_coverage_runs() {
-    assert_eq!(settle_timeout_for_instrumentation(false), std::time::Duration::from_secs(120));
-    assert_eq!(settle_timeout_for_instrumentation(true), std::time::Duration::from_secs(600));
-}
-
 mod activity;
 mod aidefringe;
 mod album_picker;
 mod album_remove;
 mod alt_preview;
 mod appearance;
+mod auto_wb_toast;
 mod before_after;
 mod browse_active;
 mod bursts;
@@ -59,9 +46,11 @@ mod error_kinds;
 mod export_dropdowns;
 mod filmstrip;
 mod filmstrip_drag;
+mod filmstrip_height;
 mod find_similar;
 mod focus_point;
 mod folder_drop;
+mod fullscreen_cursor;
 mod gpu_warm_up;
 mod grading;
 mod grid;
@@ -74,6 +63,7 @@ mod import_recipe;
 mod import_scan_note;
 mod import_thumbnails;
 mod import_tooltip;
+mod import_warnings;
 mod info_dialogs;
 mod info_reveal;
 mod keymap;
@@ -99,6 +89,7 @@ mod map_geotag;
 mod map_info;
 mod map_keys;
 mod map_locations;
+mod map_search;
 mod map_tracks;
 mod mask_effects;
 mod masking;
@@ -108,15 +99,20 @@ mod merge_preview;
 mod missing_sweep;
 mod mixer_picker;
 mod mode_dropdowns;
+mod mouse_nav;
 mod move_folder;
+mod negative;
 mod offline;
 mod offline_mark;
 mod open_lightroom;
 mod panel_keys;
 mod panel_restore;
 pub(super) mod panels;
+mod people_scope;
+mod point_pick_keys;
 mod ported_fills;
 mod preset_favorites;
+mod preset_groups;
 mod preset_import;
 mod preview_limit;
 mod print;
@@ -128,10 +124,12 @@ mod rating;
 mod recheck;
 mod reduce_motion;
 mod rename_person;
+mod report_bug;
 mod rules_editor;
 mod rules_reorder;
 mod sam_setup;
 mod scan_probes;
+mod scope_space;
 mod scope_tabs;
 mod scroll;
 mod sidebar_reveal;
@@ -162,4 +160,6 @@ pub(super) mod fixtures;
 pub(super) mod render_fixtures;
 
 mod port_screenshots;
+mod read_metadata;
 mod real_journey;
+mod update_links;
