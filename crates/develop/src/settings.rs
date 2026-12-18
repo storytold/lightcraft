@@ -142,16 +142,20 @@ pub enum Process {
     /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process here (pull requests #5557 and #5563 claim
     /// them): a saved 20 or 21 renders as V19.
     V22,
-    /// V22, with the vignette's Paint style flattening the corner onto a paint level of its own
-    /// (`lightcraft_pipeline::finish::PAINT_LEVEL`) instead of rendering as Color (issue #905); V1 to V22
-    /// render Paint like Color.
+    /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
+    /// on linear ProPhoto channels, as Adobe applies it, instead of on luminance
+    /// (`lightcraft_pipeline::SourceInfo::camera_tone_rgb`, issue #5147); V1 to V22 keep it on luminance.
     V23,
+    /// V23, with the vignette's Paint style flattening the corner onto a paint level of its own
+    /// (`lightcraft_pipeline::finish::PAINT_LEVEL`) instead of rendering as Color (issue #905); V1 to V23
+    /// render Paint like Color.
+    V24,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19).
-    pub const ALL: [Process; 18] = [
+    pub const ALL: [Process; 19] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -170,8 +174,9 @@ impl Process {
         Process::V19,
         Process::V22,
         Process::V23,
+        Process::V24,
     ];
-    pub const LATEST: Process = Process::V23;
+    pub const LATEST: Process = Process::V24;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -193,6 +198,7 @@ impl Process {
             Process::V19 => ProcessVersion(19),
             Process::V22 => ProcessVersion(22),
             Process::V23 => ProcessVersion(23),
+            Process::V24 => ProcessVersion(24),
         }
     }
 }

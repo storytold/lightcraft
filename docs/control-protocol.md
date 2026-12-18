@@ -119,6 +119,7 @@ filmstrip is visible.
 | Method | Params | Result |
 |---|---|---|
 | `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`). `develop.beginInteraction` returns `{interaction: number}` (the interaction's serial). Interaction-scoped commands (`develop.set`, `crop.*` drags, `develop.endInteraction`, `develop.cancelInteraction`, and any other command run during an interaction) accept an optional `interaction` integer; when supplied, the engine rejects the request without applying it or ending the live interaction if that serial was replaced (`interaction <n> was replaced by interaction <m>`) or has already ended (`interaction <n> has ended`). Omitting `interaction` keeps the unscoped behaviour. A serial that was never issued is rejected as `unknown interaction <n>`. The check is made by the engine for the commands it runs; the desktop app handles some commands itself (UI commands, and `develop.auto`) without it, so `interaction` has no effect there. |
+| `engine.executeWithFileTypes` | `{command, params}` | Same as `engine.execute`, only for `library.importLightroom` / `file.importLightroom` with `fileTypes` or `library.inspectLightroom` with `typesOnly`; an older app refuses the method instead of ignoring the option |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
 | `ui.menu.tree` | — | The menu bar as shown (File … Help): items `{id, params?, label, shortcut?, enabled, checked?}`, separators, submenus — the model behind the native macOS menu bar and the in-window menus |
@@ -334,7 +335,37 @@ places (`EngineError::LightroomCatalog`, so `lightcraft-cli --library` and `mcp 
 
 ### Import Lightroom Catalog: where the catalog goes
 
-`file.importLightroom {path?, into?, name?, location?}` (File ▸ Import Lightroom Catalog…, issue #2672). With `into`
+For one catalog, **Choose File Types…** (`button:lightroomFileTypes`) lists the original count for each
+extension. Uncheck a type with `check:lightroomType-psd`, for example. All types start checked,
+unless the command gave `fileTypes`: then only those types start checked.
+Virtual copies follow their original. The list includes videos and offline originals.
+Cancelling the count leaves the current selection in place. If the count fails, retry it or
+choose **Use All File Types** or **Keep Selected File Types** (`button:lightroomKeepTypes`)
+before confirming the import. The chooser keeps its own count and preserves the previous
+command result for clients checking import status.
+
+`library.inspectLightroom {path, typesOnly: true}` returns `fileTypes` (for example `{"arw": 4, "mov": 2}`)
+from the catalog without checking the originals. Omit `typesOnly` to also get the `missing` list.
+Both import commands accept `fileTypes`, a nonempty array of extensions such as `["arw","mov"]`.
+Case and a leading dot are optional. The job skips excluded originals before any original file checks,
+reports the number of skipped image records (including copies) as `excludedImages`, and fails if
+no original matches. Omit `fileTypes` (or send `null`) to import every supported type. A request that gives `fileTypes` together
+with several catalogs (`paths`) is refused with an error asking for one catalog at a time; the filter is never
+dropped silently. A `fileTypes` filter with `into: "new"` first has its library name and folder checked (a name or
+folder `app.newLibrary` refuses is an error at once), then is checked against the catalog, on a worker (an activity
+row you can cancel): the command returns `{running, kind: "inspect", path, checking: "fileTypes"}` at once, and
+the new library is made, opened and imported into only when an original matches. A filter that matches
+no original, or a catalog that cannot be read, creates nothing and ends with an error in the task's result.
+The recovery archive still covers the source catalog, including rows for excluded originals.
+The usual archive size and retention limits apply. An unchanged catalog can reuse the same
+archive across different selections.
+
+Connected clients should send these options via `engine.executeWithFileTypes`, with the same
+`command` and `params` as `engine.execute`. The current CLI does this automatically. An older
+desktop rejects the method before reading any originals. Do not retry an unsupported request
+with `engine.execute`, since older versions can silently ignore the selection.
+
+`file.importLightroom {path?, into?, name?, location?, fileTypes?}` (File ▸ Import Lightroom Catalog…, issue #2672). With `into`
 it acts without asking: `"open"` imports into the library open now (`library.importLightroom`); `"new"` creates the
 library `name` (default: the catalog's file name without `.lrcat`, or `Travel 2`… when taken) in the folder
 `location` (a full path; default: the open library's parent folder) under `app.newLibrary`'s rules, opens it and
