@@ -901,9 +901,9 @@ fn paint_cell_thumbnail(
 
 /// Whether a thumbnail of `id` can still arrive, so its placeholder says so with the loading cue: no
 /// thumbnail job is ever asked for a video (`Session::thumb_job`: the image decoders can't read one), and
-/// its placeholder stays plain.
+/// its placeholder stays plain; nor for a photo the catalog no longer has.
 pub(crate) fn thumb_may_arrive(app: &LightcraftApp, id: PhotoId) -> bool {
-    !app.session.catalog.photo(id).is_some_and(|p| p.is_video())
+    app.session.catalog.photo(id).is_some_and(|p| !p.is_video())
 }
 
 /// Whether `id`'s cell is waiting for its thumbnail: none is drawn, none failed, and one can still arrive (what the
