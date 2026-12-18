@@ -1,6 +1,7 @@
 //! The loupe toolbar's line that says who is in the photo: the names of the named faces, then how many
 //! are not named. Read from the photo's face regions on every frame, so it follows every edit at once.
 
+use lightcraft_geom::Orientation;
 use lightcraft_meta::{Region, RegionKind};
 
 /// Who the face regions of a photo are: the distinct names, left to right, and how many faces have none.
@@ -11,13 +12,16 @@ pub struct Who {
 }
 
 /// Count the face regions (other regions are not faces). A name is trimmed; two spellings that differ only in
-/// case are one person (as the People view groups them) and the first, left to right, is shown.
-pub fn who(regions: &[Region]) -> Who {
+/// case are one person (as the People view groups them) and the first, left to right, is shown. Left to right is as
+/// the photo is shown: regions are stored on the unturned photo, and `orientation` is how the user has turned it (the
+/// face boxes are placed the same way).
+pub fn who(regions: &[Region], orientation: Orientation) -> Who {
     let mut faces: Vec<(f64, &Region)> = regions
         .iter()
         .filter(|r| r.kind == RegionKind::Face)
         .map(|r| {
-            let centre = (r.rect.x0 + r.rect.x1) / 2.0;
+            let shown = orientation.map_norm_rect(r.rect);
+            let centre = (shown.x0 + shown.x1) / 2.0;
             (if centre.is_finite() { centre } else { 0.0 }, r)
         })
         .collect();
@@ -64,7 +68,19 @@ mod tests {
     }
 
     fn say(regions: &[Region]) -> Option<String> {
-        text(&who(regions))
+        text(&who(regions, Orientation::Normal))
+    }
+
+    #[test]
+    fn a_turned_photo_lists_the_names_as_it_is_shown() {
+        let mut high = face(0.6, Some("Bruno"));
+        (high.rect.y0, high.rect.y1) = (0.6, 0.8);
+        let r = [face(0.1, Some("Amelia")), high];
+        let half_turn = Orientation::Normal.rotated(true).rotated(true);
+        assert_eq!(text(&who(&r, half_turn)).as_deref(), Some("Bruno, Amelia"));
+        // after a quarter turn, the two orders are the two ways round: which face was higher up decides
+        let (cw, ccw) = (who(&r, Orientation::Normal.rotated(true)).names, who(&r, Orientation::Normal.rotated(false)).names);
+        assert_ne!(cw, ccw);
     }
 
     #[test]
