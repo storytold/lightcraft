@@ -159,6 +159,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // {scope: vectorscope | waveform}: the scope in front of the tabs under the histogram (one that is on)
     ("view.scopeFront", "Bring Scope to Front", None, ""),
     ("view.maskOverlay", "Mask Overlay", Some("O"), "View>Mask Overlay"),
+    ("view.maskEffects", "Mask Adjustments", None, "View>Mask Overlay"),
     // Ctrl+Shift+O / Cmd+Shift+O: every mask's region at once, not just the selected one
     ("view.maskOverlayAll", "All Mask Overlays", Some("Cmd+Shift+O"), "View>Mask Overlay"),
     // Shift+O in the Masking panel (elsewhere it cycles the crop overlay)
@@ -179,6 +180,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.done", "Done", Some("Enter"), ""),
     ("view.syncMode", "Folder Scan Mode", None, ""),
     ("view.filterBar", "Filter Bar", Some("Shift+F"), "View"),
+    ("view.timeline", "Capture Date Timeline", None, "View>Grid Info"),
     ("local.addRoot", "Add Folder to Local", None, ""),
     ("local.hide", "Remove from Local", None, ""),
     ("local.restoreHidden", "Show Hidden Local Locations", None, ""),
@@ -281,7 +283,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("photo.editInPhotoCraft", "Edit in PhotoCraft", Some("Cmd+Shift+E"), "Photo>Edit In"),
     ("photo.editInExternal", "Edit in Other Editor", Some("Cmd+Alt+E"), "Photo>Edit In"),
     // {ids?, app?}: the original files themselves (a raw stays a raw: no render, no copy), opened
-    // in the other editor, e.g. a raw developer
+    // in the other editor, e.g. a raw developer; `app` may only name that editor again, or PhotoCraft
     ("photo.openOriginalInExternal", "Open Original in Other Editor (RAW, no copy)", None, "Photo>Edit In"),
     ("dialog.mergeHdr", "HDR…", Some("Ctrl+H"), "Photo>Photo Merge"),
     ("dialog.mergePanorama", "Panorama…", Some("Ctrl+M"), "Photo>Photo Merge"),
@@ -291,7 +293,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("merge.hdrPanoramaLast", "HDR Panorama with Last Settings", None, "Photo>Photo Merge"),
     ("file.addPhotos", "Import Photos…", Some("Cmd+Shift+I"), "File"),
     ("file.addFolder", "Import from Folder…", None, "File"),
-    // {path?, into?: open | new, name?, location?}: asks where the catalog goes unless `into` (or
+    // {path?, into?: open | new, name?, location?, fileTypes?}: asks where the catalog goes unless `into` (or
     // Settings) says (#2672, `lightroom_destination`)
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
@@ -324,6 +326,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.about", "About LightCraft", None, "Help"),
     ("app.checkForUpdates", "Check for Updates…", None, "Help"),
     ("app.systemInfo", "System Info…", None, "Help"),
+    ("app.reportBug", "Report a Bug…", None, "Help"),
     ("app.openLogFolder", "Open Log Folder", None, "Help"),
     // the frame-rate display (`frame_rate`): a debugging aid, never saved
     ("view.frameRate", "Frame Rate", None, "Help>Debug"),

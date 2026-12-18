@@ -135,12 +135,23 @@ pub enum Process {
     V18,
     /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
     V19,
+    /// V19, with Exposure on a display-referred source (a JPEG, PNG or TIFF) compressing towards white instead of
+    /// clipping: past half of white a brightening gain follows a shoulder that keeps every lighter tone lighter and
+    /// puts white on white, and what is already above white grows with the gain, so raising Exposure never darkens
+    /// a pixel (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
+    /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process here (pull requests #5557 and #5563 claim
+    /// them): a saved 20 or 21 renders as V19.
+    V22,
+    /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
+    /// on linear ProPhoto channels, as Adobe applies it, instead of on luminance
+    /// (`lightcraft_pipeline::SourceInfo::camera_tone_rgb`, issue #5147); V1 to V22 keep it on luminance.
+    V23,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
-    /// render as V10).
-    pub const ALL: [Process; 16] = [
+    /// render as V10; 20 and 21 name none and render as V19).
+    pub const ALL: [Process; 18] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -157,8 +168,10 @@ impl Process {
         Process::V17,
         Process::V18,
         Process::V19,
+        Process::V22,
+        Process::V23,
     ];
-    pub const LATEST: Process = Process::V19;
+    pub const LATEST: Process = Process::V23;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -178,6 +191,8 @@ impl Process {
             Process::V17 => ProcessVersion(17),
             Process::V18 => ProcessVersion(18),
             Process::V19 => ProcessVersion(19),
+            Process::V22 => ProcessVersion(22),
+            Process::V23 => ProcessVersion(23),
         }
     }
 }
@@ -338,6 +353,19 @@ pub struct Negative {
     /// choice. Left out of the stored JSON while on.
     #[serde(skip_serializing_if = "is_true")]
     pub measure_neutral: bool,
+    /// The share of each edge the measurement leaves out (0..0.45), as the stored measurement was
+    /// made with and as every later measurement of the photo is, unless it states another. It
+    /// lives here, not in the measurement, so a cleared measurement keeps it. Left out of the
+    /// stored JSON at [`DEFAULT_MEASURE_BORDER`].
+    #[serde(skip_serializing_if = "is_default_border")]
+    pub measure_border: f64,
+}
+
+/// The border a photo's measurement leaves out until one is stated: 8 % of each edge.
+pub const DEFAULT_MEASURE_BORDER: f64 = 0.08;
+
+fn is_default_border(b: &f64) -> bool {
+    *b == DEFAULT_MEASURE_BORDER
 }
 
 fn is_true(b: &bool) -> bool {
@@ -357,6 +385,12 @@ fn complete_measurement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
     }
     let stated = Option::<Stated>::deserialize(d)?;
     Ok(stated.and_then(|m| Some(NegativeMeasurement { base: m.base?, black: m.black?, white: m.white?, balance: m.balance.unwrap_or([1.0; 3]) })))
+}
+
+/// Whether `v` reads as a stored measurement, as [`complete_measurement`] reads it: an object with all its levels. One
+/// without them (`{}`, say) is no measurement.
+pub(crate) fn is_complete_measurement(v: &serde_json::Value) -> bool {
+    complete_measurement(v).ok().flatten().is_some()
 }
 
 impl Default for Negative {
@@ -385,6 +419,7 @@ impl Default for Negative {
             gray: None,
             measured: None,
             measure_neutral: true,
+            measure_border: DEFAULT_MEASURE_BORDER,
         }
     }
 }
@@ -425,6 +460,7 @@ impl Negative {
         n.fade = fit(n.fade, -100.0, 100.0, 0.0);
         n.glow = fit(n.glow, -100.0, 100.0, 0.0);
         n.range = fit(n.range, 1.0, 10.0, 3.0);
+        n.measure_border = fit(n.measure_border, 0.0, 0.45, DEFAULT_MEASURE_BORDER);
         n.base = n.base.map(unit);
         n.gray = n.gray.map(unit);
         n.measured = n.measured.map(|m| NegativeMeasurement {
@@ -1124,12 +1160,73 @@ pub struct EmbeddedWarp {
     pub radius: f64,
 }
 
-/// DNG `FixVignetteRadial`: gain `1 + k0 r² + k1 r⁴ + … + k4 r¹⁰` with `r = |p − center| / radius`.
+/// A DNG gain polynomial or a measured lens database attenuation. The five-element
+/// array is the original catalog representation. An older reader must reject the
+/// attenuation object even if a deferred upgrade has only written a journal entry.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VignettePolynomial {
+    Gain([f64; 5]),
+    Attenuation { attenuation: [f64; 3] },
+}
+
+// The engine hashes the lens's debug representation into per-photo preview keys. Preserve the
+// original array representation for unchanged gain profiles so their previews remain usable.
+impl std::fmt::Debug for VignettePolynomial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gain(k) => std::fmt::Debug::fmt(k, f),
+            Self::Attenuation { attenuation } => f.debug_struct("Attenuation").field("attenuation", attenuation).finish(),
+        }
+    }
+}
+
+impl From<[f64; 5]> for VignettePolynomial {
+    fn from(k: [f64; 5]) -> Self {
+        Self::Gain(k)
+    }
+}
+
+impl Default for VignettePolynomial {
+    fn default() -> Self {
+        Self::Gain([0.0; 5])
+    }
+}
+
+impl VignettePolynomial {
+    pub fn coefficients(self) -> [f64; 5] {
+        match self {
+            Self::Gain(k) => k,
+            Self::Attenuation { attenuation: [a, b, c] } => [a, b, c, 0.0, 0.0],
+        }
+    }
+}
+
+/// Radial shading polynomial in `r = |p − center| / radius`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddedVignette {
-    pub k: [f64; 5],
+    pub k: VignettePolynomial,
     pub center: Point,
     pub radius: f64,
+}
+
+impl EmbeddedVignette {
+    /// The darkest calibrated shading can amplify a sample by at most 20×.
+    pub const MIN_ATTENUATION: f64 = 0.05;
+
+    /// Gain at a squared radius measured in this profile's normalized frame.
+    pub fn gain_at_radius_squared(&self, r2: f64) -> f64 {
+        let mut value = 1.0;
+        let mut power = r2;
+        for k in self.k.coefficients() {
+            value += k * power;
+            power *= r2;
+        }
+        match self.k {
+            VignettePolynomial::Gain(_) => value,
+            VignettePolynomial::Attenuation { .. } => 1.0 / value.max(Self::MIN_ATTENUATION),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

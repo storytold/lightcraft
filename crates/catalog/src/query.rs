@@ -21,6 +21,7 @@ pub enum RatingOp {
 pub struct Filter {
     /// Free-text search: every token must match filename, title, caption, keywords or synonyms, camera, lens,
     /// location or format. Tokens like `rating:3`, `rating:>=3`, `flag:pick`, `iso:>800`, `camera:x2` are fielded.
+    /// `keyword:travel` includes the named keyword and its descendants. `-keyword:travel` excludes them.
     pub text: String,
     pub rating: u8,
     pub rating_op: RatingOp,
@@ -60,6 +61,9 @@ pub struct Filter {
     pub library_folder: Option<String>,
     /// A keyword; hierarchical keywords match their children too (`travel` finds `travel|italy`).
     pub keyword: Option<String>,
+    /// Only photos without a value for this field (one of [`crate::rules::MISSING_FIELDS`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
     /// A person: photos with a named face region of this name (case-insensitive), as read from XMP.
     pub person: Option<String>,
     pub camera: Option<String>,
@@ -258,7 +262,10 @@ fn token_matches(p: &Photo, t: &str, hay: &Hay) -> bool {
             "focal" => p.meta.focal_mm.is_some_and(|a| cmp32(a, val)),
             "camera" => contains_lowered(&p.meta.camera, val),
             "lens" => contains_lowered(&p.meta.lens, val),
-            "keyword" | "kw" => hay.keyword(val, quoted.starts_with('"')),
+            "keyword" | "kw" | "-keyword" | "-kw" => {
+                // While typing a name, an empty exclusion must not match the entire library.
+                !val.trim().is_empty() && hay.keyword(val, quoted.starts_with('"')) != field.starts_with('-')
+            }
             "person" | "who" => has_person(p, val),
             "type" | "kind" => format!("{:?}", p.kind).eq_ignore_ascii_case(val),
             "edited" => (val == "true" || val == "yes") == p.is_edited(),
@@ -396,6 +403,7 @@ impl Filter {
         }
         for (name, val) in [
             ("keyword", &self.keyword),
+            ("missing", &self.missing),
             ("person", &self.person),
             ("camera", &self.camera),
             ("lens", &self.lens),
@@ -427,6 +435,11 @@ impl Filter {
         let mut out: Vec<crate::AlbumId> = self.album.into_iter().collect();
         out.extend(self.rule_set.as_ref().map(crate::RuleSet::albums_tested).unwrap_or_default());
         out
+    }
+
+    /// Both the filter picker and the smart album editor can test for absent metadata.
+    pub fn tests_missing_metadata(&self) -> bool {
+        self.missing.is_some() || self.rule_set.as_ref().is_some_and(|r| r.reads("missing"))
     }
 
     /// Whether matches depend on the clock (only "in the last…" rules do).
@@ -599,6 +612,11 @@ impl Filter {
         }
         if let Some(d) = &self.imported_from
             && p.imported.as_str() < d.as_str()
+        {
+            return false;
+        }
+        if let Some(key) = &self.missing
+            && crate::rules::missing_value(p, key) != Some(true)
         {
             return false;
         }
@@ -778,12 +796,13 @@ impl Catalog {
 
     /// [`Self::people`] among the photos `filter` lets through (its `person` is ignored): what the
     /// People view offers while other filters (a date, a rating, an album…) are active, so picking
-    /// a person never ends in an empty grid.
+    /// a person never ends in an empty grid. Only the library's photos: a file only browsed in a
+    /// folder, or a deleted photo, holds no one (a person's page looks at the library).
     pub fn people_in(&self, filter: &Filter) -> Vec<Person> {
         let filter = Filter { person: None, ..filter.clone() };
         let mut m: std::collections::HashMap<String, (Person, f64)> = Default::default();
         let prepared = filter.prepare(self);
-        for p in self.photos().filter(|p| filter.matches_in(p, self, &prepared)) {
+        for p in self.photos().filter(|p| p.in_library() && filter.matches_in(p, self, &prepared)) {
             let mut seen: Vec<String> = Vec::new();
             for r in p.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
                 let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };

@@ -253,10 +253,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             done_button(app, ui);
         });
+        // (several frames selected: the roll's frames measured together, one measurement for all of them)
+        if app.session.selected().len() > 1 && text_button(ui, "negative-roll", "Measure Selection as a Roll", false).clicked() {
+            // (a slider drag still open on one of the frames would make the command refuse)
+            app.end_drag();
+            if let Err(e) = app.run("develop.negativeRoll", json!({})) {
+                app.toast_error(ui.ctx(), e);
+            }
+        }
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new(crate::i18n::tr(
-                "The film base and levels are measured inside the crop, 8 % in from each edge. Crop to the frame and measure again if the holder or the border shows.",
+            egui::RichText::new(crate::i18n::tr_format!(
+                "The film base and levels are measured inside the crop, {} % in from each edge. Crop to the frame and measure again if the holder or the border shows.",
+                format!("{}", (n.measure_border * 1e8).round() / 1e6)
             ))
             .font(t.font(12.0))
             .color(t.text_dim),
