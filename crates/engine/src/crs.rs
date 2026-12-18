@@ -216,9 +216,15 @@ fn put(out: &mut Value, path: &str, v: Value) {
     }
 }
 
-/// Relative temperature (−100..100, used for rendered files) → Kelvin, matching the UI's scale
-/// (a mired shift around 6500 K).
+/// Relative temperature (used for rendered files) → Kelvin. Lightroom's incremental unit is
+/// 100 K per step around 6500 K, not a mired shift, so -15 lands on 5000 K.
 pub fn rel_to_kelvin(r: f64) -> f64 {
+    (6500.0 + r.clamp(-100.0, 100.0) * 100.0).max(2000.0)
+}
+
+/// The relative scale's mired shift (our UI scale) → Kelvin, for carrying a mired difference
+/// measured between two whites onto 6500 K.
+pub(crate) fn mired_to_kelvin(r: f64) -> f64 {
     1e6 / (1e6 / 6500.0 - r.clamp(-100.0, 100.0) * 0.8)
 }
 
@@ -328,7 +334,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
         let r = (1e6 / as_shot - 1e6 / t) / 0.8;
         let tint = tint.map(|v| v - num(props, "crs:AsShotTint").unwrap_or(0.0));
-        Some((rel_to_kelvin(r), tint))
+        Some((mired_to_kelvin(r), tint))
     };
     let wb = match target {
         Target::RawAbsolute => abs,

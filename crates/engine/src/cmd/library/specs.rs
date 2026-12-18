@@ -238,12 +238,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?}",
+            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
-                let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
-                lightcraft_develop::presets::deep_merge(&mut v, p);
-                let mut f = crate::cmd::filters::command_filter("library.filter", v)?;
+                let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
                 // a blank folder is no folder: no hidden "filters active" state
                 f.library_folder = f.library_folder.filter(|d| !d.trim().is_empty());
                 if f.library_folder.is_some() && s.source == LibrarySource::LibraryFolder {
@@ -252,9 +250,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 // checked like a smart album's rules when this call sets them: an unknown field or a value
                 // that can't match is an error, not an empty grid. Rules that stopped checking since
                 // (their album was deleted) don't block other filter changes.
-                if let Some(rules) = f.rule_set.as_mut() {
-                    rules.upgrade();
-                }
                 let sets_rules = p.get("ruleSet").is_some_and(|r| !r.is_null());
                 if let Some(problems) = f.rule_set.as_ref().filter(|_| sets_rules).map(|rs| rs.check(&s.catalog)).filter(|p| !p.is_empty()) {
                     return Err(bad("library.filter", problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));
@@ -511,6 +506,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let vis = s.visible_cloned();
                 Ok(serde_json::to_value(s.catalog.date_runs(&vis, key, by)).unwrap_or_default())
+            }
+        ),
+        cmd!(
+            query "library.dateHistogram",
+            "Capture Date Timeline",
+            [],
+            None,
+            "{by?: year (default) | month | day} → {by, counts: {ISO date prefix: photos}, undated} in the current view, regardless of sort",
+            always,
+            |s, p| {
+                let by = match p.get("by") {
+                    None | Some(serde_json::Value::Null) => GroupBy::Year,
+                    Some(v) => v.as_str().and_then(GroupBy::parse)
+                        .filter(|by| matches!(by, GroupBy::Year | GroupBy::Month | GroupBy::Day))
+                        .ok_or_else(|| bad("library.dateHistogram", "by must be year, month or day"))?,
+                };
+                let ids = s.visible_shared().1;
+                Ok(json!(s.catalog.date_histogram(&ids, by)))
             }
         ),
         // ---- selection
@@ -1096,7 +1109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Smart Album…",
             [],
             None,
-            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, dateFrom, dateTo, date, text, album, ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
+            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Smart Album").trim().to_string();
@@ -1107,6 +1120,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(r) => merge_rules(&lightcraft_catalog::Filter::default(), r, "album.createSmart", &s.catalog, None)?,
                     None => view_rules(s),
                 };
+                s.prepare_filter_save(&rules)?;
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
                 let id = s.catalog.alloc_album_id();
                 let album = Album { parent, smart: Some(Box::new(rules)), ..Album::new(id, name) };
@@ -1169,7 +1183,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     view
                 } else {
                     let replace = bool_or(p, "replace", false);
-                    let (folder, album) = (cur.library_folder.clone(), cur.album);
+                    let (folder, album, missing) = (cur.library_folder.clone(), cur.album, cur.missing.clone());
                     let base = if replace { Default::default() } else { cur };
                     let mut r = merge_rules(&base, p.get("rules").unwrap_or(&Value::Null), "album.setRules", &s.catalog, Some(id))?;
                     // the rules dialog has no folder field: replacing its rules keeps the folder
@@ -1182,8 +1196,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     if replace && p.get("rules").and_then(|r| r.get("album")).is_none() {
                         r.album = album;
                     }
+                    // Keep a saved missing field unless the editor explicitly
+                    // removes it with `missing: null`.
+                    if replace && p.get("rules").and_then(|r| r.get("missing")).is_none() {
+                        r.missing = missing;
+                    }
                     r
                 };
+                s.prepare_filter_save(&rules)?;
                 let set = Op::SetAlbumRules { id, rules: Box::new(rules) };
                 // a new name goes with the rules: one step, applied (and undone) together
                 let rename = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty() && s.catalog.album(id).is_some_and(|a| a.name != *n));
@@ -1617,25 +1637,27 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         // ---- import
         cmd!(query "library.inspectLightroom", "Inspect Lightroom Catalog", [], None,
-        "{path: .lrcat, or a Lightroom catalog backup .zip} → {photos, collections, missing, warnings}; read-only, no Lightroom required",
+        "{path: .lrcat, or a Lightroom catalog backup .zip, typesOnly?: bool} → {photos, collections, fileTypes: counts per extension, missing?, warnings}; typesOnly skips checks on originals and omits missing",
         always, |s, p| {
             let path = str_param(p,"path").ok_or_else(|| bad("library.inspectLightroom","missing path"))?;
+            let types_only = crate::lightroom_catalog::types_only(p).map_err(|why| bad("library.inspectLightroom", why))?;
             let (cancel, total, done) = Default::default();
             let temp = crate::lightroom_catalog::backup_temp_root(s);
             let data = crate::lightroom_catalog::read_source(std::path::Path::new(path), temp.as_deref(), &cancel, &total, &done)
                 .map_err(|e| bad("library.inspectLightroom",e))?;
-            Ok(json!({"photos":data.photos.len(),"collections":data.collections.iter().filter(|r|r.get("systemOnly").and_then(Value::as_f64).unwrap_or(0.0)==0.0).count(),"missing":data.photos.iter().filter(|p| !p.original_is_file()).map(|p|&p.path).collect::<Vec<_>>(),"warnings":data.warnings,"skipped":data.skipped}))
+            Ok(data.inspection(types_only))
         }),
         cmd!(
             "library.importLightroom",
             "Import Lightroom Catalog",
             [],
             None,
-            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false}; direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only.",
+            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false, fileTypes?: [extension, ...]}; only matching originals and their virtual copies are read and imported. Reports excludedImages. Direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only.",
             always,
             |s, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("library.importLightroom", "missing path"))?;
-                crate::lightroom_catalog::import(s, std::path::Path::new(path), bool_or(p, "updateExisting", false))
+                let types = crate::lightroom_catalog::parse_file_types(p).map_err(|why| bad("library.importLightroom", why))?;
+                crate::lightroom_catalog::import_selected(s, std::path::Path::new(path), bool_or(p, "updateExisting", false), types)
             }
         ),
         cmd!(

@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 97: older Nikon NEFs (D70) are decoded with their as-shot white balance (#6035).
 /// 96: the evaluated-mask limit comes from the original photo's size rather than the preview's (#5527).
 /// 95: preserve minority colours measured by the per-photo camera matrix (#4972).
 /// 94: a camera look whose matrix tinted grey keeps grey neutral (#5230).
@@ -15,7 +16,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 96;
+pub const RENDER_CACHE_VERSION: u64 = 97;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

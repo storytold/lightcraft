@@ -15,9 +15,9 @@ pub use settings::{
     STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
 };
 pub use view::{
-    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage,
-    LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN,
-    THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
+    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
+    InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
+    RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
 
 /// Which photo to show on the second display. Photo ids only apply
@@ -342,6 +342,14 @@ impl PixelFormat {
     }
 }
 
+/// The aspect ratio picked from the crop menu, by what the user picked: a saved ratio by its name, or a built-in by its
+/// key (`4x5`). Two of them can be the same shape, and the menu shows and ticks the one picked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickedAspect {
+    Saved(String),
+    Builtin(String),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -422,6 +430,10 @@ pub struct UiState {
     /// Presets column: show a live thumbnail of the photo with each preset.
     pub preset_thumbs: bool,
     pub filmstrip: bool,
+    /// The filmstrip's height in points, set by dragging its top edge ([`film_height`]; issue #4110). Read
+    /// leniently: a stored value that is not a number is the usual height, never the other settings lost.
+    #[serde(deserialize_with = "lenient_film_height")]
+    pub film_height: f32,
     pub zoom: Zoom,
     /// Pan offset of the loupe when zoomed (image-normalized centre).
     pub pan: (f32, f32),
@@ -516,6 +528,16 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
+    /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
+    /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
+    /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
+    /// named by it.
+    #[serde(skip)]
+    pub crop_aspect_picked: std::collections::HashMap<lightcraft_catalog::PhotoId, PickedAspect>,
+    /// The ratio picked with the remembered ratio ([`Self::crop_default_aspect`]): an untouched photo, which shows that
+    /// ratio, shows this one, and a photo cropped to the remembered ratio is named by it.
+    #[serde(skip)]
+    pub crop_aspect_picked_last: Option<PickedAspect>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
     /// focal length) or `date`.
@@ -720,6 +742,8 @@ pub struct UiState {
     pub spots_threshold: f32,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
+    /// The optional capture-date chart. Auto drills down as the date filter narrows.
+    pub timeline: Option<lightcraft_catalog::GroupBy>,
     /// Folders kept in Local (Browse Folder…, Keep in Local / Add to Local; `local.addRoot`):
     /// listed after the built-in locations, across restarts, whatever is browsed.
     pub local_roots: Vec<String>,
@@ -995,6 +1019,7 @@ impl Default for UiState {
             presets: false,
             preset_thumbs: false,
             filmstrip: true,
+            film_height: FILM_HEIGHT_MIN,
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
             click_zoom: 100,
@@ -1034,6 +1059,8 @@ impl Default for UiState {
             mask_overlay_all: false,
             crop_overlay: CropOverlay::Thirds,
             crop_default_aspect: None,
+            crop_aspect_picked: Default::default(),
+            crop_aspect_picked_last: None,
             crop_overlay_orient: 0,
             show_filenames: true,
             grid_info: "filename".into(),
@@ -1131,6 +1158,7 @@ impl Default for UiState {
             settings: AppSettings::default(),
             window_fullscreen: None,
             filter_bar: false,
+            timeline: None,
             local_roots: Vec::new(),
             local_browse_root: None,
             compare: None,
@@ -1259,6 +1287,16 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
+    /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
+    /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
+    pub(crate) fn keep_picked_aspect(&mut self, now: &Self) {
+        self.crop_aspect_picked = now.crop_aspect_picked.clone();
+        if self.crop_default_aspect == now.crop_default_aspect {
+            self.crop_aspect_picked_last = now.crop_aspect_picked_last.clone();
+        }
+    }
+
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
     /// names is the only one on and in front, `null` turns every scope off. Giving it with `scopes` is an error.
     pub(crate) fn fold_legacy_scope_key(&mut self, p: &serde_json::Value) -> Result<(), String> {
@@ -1279,6 +1317,7 @@ impl UiState {
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
         self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
+        self.film_height = film_height(self.film_height, f32::INFINITY);
         self.import_thumb_size = crate::import::thumb_size(self.import_thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
@@ -1322,6 +1361,13 @@ impl UiState {
     pub fn record_startup_dialog_seen(&mut self) {
         self.seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
     }
+}
+
+/// The filmstrip height read leniently: anything but a number is [`FILM_HEIGHT_MIN`] (the range is
+/// [`UiState::sanitized`]'s).
+fn lenient_film_height<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_f64().map_or(FILM_HEIGHT_MIN, |v| v as f32))
 }
 
 /// A generation number read leniently: what isn't a whole number that fits reads as 0, the

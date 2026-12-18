@@ -9,6 +9,7 @@ mod actions_external155_tests;
 mod sdk_tests;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timeline;
 
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
@@ -28,7 +29,7 @@ use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
 /// Bar width (points) below which the controls take two rows.
-const WIDE: f32 = 1240.0;
+const WIDE: f32 = 1380.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -145,7 +146,13 @@ fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checke
 /// A dropdown showing `current`; `items` are (label, filter patch, selected).
 fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, current: &str, active: bool, items: Vec<(String, Value, bool)>) {
     let user_names = matches!(id, "camera" | "lens" | "keyword");
-    let shown = if active && user_names { current.to_owned() } else { crate::i18n::tr(current).to_owned() };
+    let shown = if active && user_names {
+        current.to_owned()
+    } else if active && id == "missing" {
+        crate::i18n::tr_format!("Missing {field}", field = crate::i18n::tr(current))
+    } else {
+        crate::i18n::tr(current).to_owned()
+    };
     let face = dropdown_face(ui, &format!("filter-{id}"), &shown, active);
     let mut chosen = None;
     // A measuring or sizing run shows no layer: its rows would claim the menu's ids a second time in the pass.
@@ -242,6 +249,24 @@ fn filter_action(ui: &mut egui::Ui, widget: &str, label: &str, enabled: bool) ->
     enabled && shown.clicked()
 }
 
+/// A button that picks one of several choices: the chosen one stays enabled and exposes its
+/// selected state, so it is not read as unavailable. True when another choice was activated.
+fn filter_choice(ui: &mut egui::Ui, widget: &str, label: &str, chosen: bool) -> bool {
+    let enabled = ui.is_enabled();
+    let shown = Button::new(crate::i18n::tr(label).to_owned())
+        .id(egui::Id::unique(widget))
+        .size(craft::theme::ControlSize::Sm)
+        .variant(craft::theme::Variant::GHOST)
+        .selected(chosen)
+        .enabled(enabled)
+        .show(ui);
+    if measuring(ui) {
+        return false;
+    }
+    crate::widgets::register_response(widget, shown.response.rect, &shown.response);
+    enabled && !chosen && shown.clicked()
+}
+
 /// What the filter presets menu asked for.
 enum PresetAction {
     Apply(String),
@@ -318,6 +343,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut row2 = row(ui, 1.0);
     let ui = &mut row1;
 
+    if toggle(
+        ui,
+        "timeline",
+        app.ui.timeline.is_some(),
+        "Capture Date Timeline",
+        FilterGlyph::Icon { icon: Icon::Calendar, tint: Color32::TRANSPARENT },
+    ) {
+        let _ = app.run("view.timeline", json!({}));
+    }
     // rating: operator + stars
     caption(ui, "Rating");
     let op_label = match f.rating_op {
@@ -453,6 +487,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let shown = if shown.chars().count() > 22 { format!("{}…", shown.chars().take(21).collect::<String>()) } else { shown };
         picker(app, ui, id, &shown, current.is_some(), items);
     }
+
+    // Missing values are independent of exact camera, lens and keyword filters.
+    let mut items = vec![("Any photo".into(), json!({"missing": Value::Null}), f.missing.is_none())];
+    items.extend(
+        lightcraft_catalog::rules::MISSING_FIELDS
+            .iter()
+            .map(|&(key, label)| (label.to_owned(), json!({"missing": key}), f.missing.as_deref() == Some(key))),
+    );
+    let selected = f.missing.as_deref().and_then(|field| lightcraft_catalog::rules::choice_label("missing", field));
+    picker(app, ui, "missing", selected.unwrap_or("Missing"), selected.is_some(), items);
 
     // save / clear
     ui.add_space(14.0);

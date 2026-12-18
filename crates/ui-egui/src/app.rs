@@ -122,6 +122,12 @@ impl LightcraftApp {
             dropped_files: vec![],
             deferred_dropped_file_count: 0,
             synthetic_in_flight: false,
+            synthetic_edits: false,
+            synthetic_input_len: 0,
+            held_input: Vec::new(),
+            host_clipboard: false,
+            client_pastes_asked: 0,
+            host_pastes: 0,
             ui_passes: 0,
             #[cfg(test)]
             library_passes: vec![],
@@ -134,11 +140,13 @@ impl LightcraftApp {
             fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
+            side_button_presses: vec![],
             pointer_cleanup: false,
             drop_hover: vec![],
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
+            opening_library: None,
             missing: Default::default(),
             synthetic_mods: egui::Modifiers::NONE,
             synthetic_mods_release: false,
@@ -193,12 +201,14 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
+            lightroom_waiting: Vec::new(),
             lightroom_queue: None,
             lightroom_results: Vec::new(),
             review_pending: None,
             review_pending_listed: None,
             shown_library: None,
             export: None,
+            export_queue: Default::default(),
             tasks: Default::default(),
             last_export_result: None,
             slideshow_export_reported: true,
@@ -441,9 +451,28 @@ impl LightcraftApp {
         r
     }
 
+    /// After `id` succeeded with `params`: a `crop.aspect` that chose a ratio updates the one picked in the menu ([`Self::set_picked_aspect`]).
+    fn picked_aspect_after(&mut self, id: &str, params: &Value) {
+        if id != "crop.aspect" || matches!(params.get("aspect").and_then(Value::as_str), Some("toggle" | "current")) {
+            return;
+        }
+        // a ratio chosen anywhere is no longer the saved one picked by name; the menu names it again after this. A
+        // built-in's key names only that built-in, from the menu or from automation alike, so it is the one picked
+        // and a saved ratio of the same shape does not take its place (Free and Original need no pick)
+        let builtin = params
+            .get("aspect")
+            .and_then(Value::as_str)
+            .filter(|k| !matches!(*k, "free" | "original") && lightcraft_engine::cmd::crop_aspects::BUILTIN_ASPECTS.iter().any(|(_, b)| b == k))
+            .map(|k| crate::state::PickedAspect::Builtin(k.to_owned()));
+        self.set_picked_aspect(builtin);
+    }
+
     /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
     /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
+        if r.is_ok() {
+            self.picked_aspect_after(id, params);
+        }
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -599,10 +628,35 @@ impl LightcraftApp {
     pub(crate) fn apply_crop_preview(&mut self) {
         if self.crop_tool_preview().is_some()
             && let Some(aspect) = self.ui.crop_default_aspect.clone()
-            && let Err(e) = self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"}))
         {
-            self.ui.status = e.to_string();
+            match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
+                Ok(_) => self.picked_aspect_follows_to_active(),
+                Err(e) => self.ui.status = e.to_string(),
+            }
         }
+    }
+
+    /// The remembered ratio was just applied to the active photo: the ratio picked with it in the menu names that
+    /// photo's crop too, and with none a ratio picked there earlier goes. The photos it was picked on keep it.
+    fn picked_aspect_follows_to_active(&mut self) {
+        if let Some(active) = self.session.active() {
+            match self.ui.crop_aspect_picked_last.clone() {
+                Some(picked) => self.ui.crop_aspect_picked.insert(active, picked),
+                None => self.ui.crop_aspect_picked.remove(&active),
+            };
+        }
+    }
+
+    /// The saved or built-in ratio picked in the menu on the active photo, or none (Custom or a ratio chosen outside the
+    /// menu): it names that photo's crop and goes with the remembered ratio.
+    pub(crate) fn set_picked_aspect(&mut self, picked: Option<crate::state::PickedAspect>) {
+        if let Some(active) = self.session.active() {
+            match &picked {
+                Some(picked) => self.ui.crop_aspect_picked.insert(active, picked.clone()),
+                None => self.ui.crop_aspect_picked.remove(&active),
+            };
+        }
+        self.ui.crop_aspect_picked_last = picked;
     }
 
     /// Called only after a crop gesture begins, inside its undo transaction.
@@ -612,13 +666,17 @@ impl LightcraftApp {
         if self.session.interaction.is_some()
             && self.session.active().and_then(|id| self.session.develop_of(id)).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
             && aspect != serde_json::json!("free")
-            // the remembered ratio, turned like the new photo's crop (as a named ratio is)
-            && let Err(e) = self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"}))
         {
-            // A remembered value the command refuses (a hand-edited settings file) would refuse
-            // every crop drag on an untouched photo: forget it and let this drag go ahead.
-            self.ui.crop_default_aspect = None;
-            self.ui.status = e.to_string();
+            // the remembered ratio, turned like the new photo's crop (as a named ratio is)
+            match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
+                Ok(_) => self.picked_aspect_follows_to_active(),
+                Err(e) => {
+                    // A remembered value the command refuses (a hand-edited settings file) would refuse
+                    // every crop drag on an untouched photo: forget it and let this drag go ahead.
+                    self.ui.crop_default_aspect = None;
+                    self.ui.status = e.to_string();
+                }
+            }
         }
         Ok(())
     }
@@ -761,6 +819,15 @@ impl LightcraftApp {
         }
     }
 
+    /// As the app quits, before the app settings are written: a change the session made to the app-wide settings it keeps
+    /// (the crop tool's aspect list, background preparation) since the last logic pass is copied to them, or the last
+    /// change would be lost. Before the first pass the session hasn't taken the settings yet, and nothing is copied.
+    pub fn sync_settings_at_exit(&mut self) {
+        if self.prep_synced {
+            self.sync_prep_settings();
+        }
+    }
+
     /// The app-wide background preparation settings live with the app settings (`ui.json`): taken
     /// into the session once, then a change made through `prefs.setBackgroundPrep` is saved with
     /// them. Run at the start of every logic pass, before any command of that pass (also before
@@ -768,9 +835,16 @@ impl LightcraftApp {
     fn sync_prep_settings(&mut self) {
         if !self.prep_synced {
             self.session.prep.app = self.ui.settings.background_prep.sanitized();
+            // the crop tool's aspect list too: app-wide, the same in every library (#1854)
+            self.session.crop_aspects = self.ui.settings.crop_aspects.clone().sanitized();
             self.prep_synced = true;
-        } else if self.session.prep.app != self.ui.settings.background_prep {
-            self.ui.settings.background_prep = self.session.prep.app;
+        } else {
+            if self.session.prep.app != self.ui.settings.background_prep {
+                self.ui.settings.background_prep = self.session.prep.app;
+            }
+            if self.session.crop_aspects != self.ui.settings.crop_aspects {
+                self.ui.settings.crop_aspects.clone_from(&self.session.crop_aspects);
+            }
         }
     }
 
@@ -925,6 +999,7 @@ impl LightcraftApp {
             self.accesskit_language = Some(language.to_owned());
         }
         let t0 = monotonic_ms();
+        crate::library_open::run_pending(self, ctx);
         self.note_max_texture_side(ctx);
         self.note_shot_geometry(ctx);
         self.ensure_fonts(ctx);
@@ -955,9 +1030,45 @@ impl LightcraftApp {
                 }
             }
         });
+        self.open_requested_links(ctx);
         self.perf.frame_ms = monotonic_ms() - t0;
         self.perf.update_ms = self.perf.logic_ms + self.perf.frame_ms;
         self.perf.max_update_ms = self.perf.max_update_ms.max(self.perf.update_ms);
+    }
+
+    /// Links opened this pass go to the host's `open_url`, as LightCraft's own links do: those asked of
+    /// the framework (its `Link`s, such as the update prompt's What's New), which waits for the app to
+    /// open them, and those asked of egui (`Context::open_url`, such as the prompt's Download): the
+    /// desktop build leaves out egui's own link opener (eframe without default features), so egui
+    /// drops them (issue #3689). A host without `open_url` keeps them for its own integration.
+    fn open_requested_links(&mut self, ctx: &egui::Context) {
+        use craft::ui::runtime::{frame, open};
+
+        if self.services.open_url.is_none() {
+            return;
+        }
+        let mut urls = Vec::new();
+        for request in frame::take_output(ctx).opened {
+            if let open::OpenRequest::Url { url, .. } = request {
+                urls.push(url);
+            } else if let Err(e) = open::run(ctx, &request) {
+                self.toast_error(ctx, e);
+            }
+        }
+        ctx.output_mut(|o| {
+            o.commands.retain(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => {
+                    urls.push(open.url.clone());
+                    false
+                }
+                _ => true,
+            });
+        });
+        for url in urls {
+            if let Err(e) = crate::links::open(self, &url) {
+                self.toast_error(ctx, crate::i18n::tr_format!("Couldn't open {url}: {e}", url = url, e = e));
+            }
+        }
     }
 
     /// Ends drags that must not go on, before any panel or dialog sees the frame: Esc gives up a
