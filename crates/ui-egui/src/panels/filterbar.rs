@@ -22,6 +22,7 @@ use egui::{Color32, Rect, Sense, Stroke, vec2};
 use lightcraft_catalog::{ColorLabel, Flag, MediaKind, RatingOp};
 use serde_json::{Value, json};
 
+pub(crate) use self::people::{filter_people, toggle_person};
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;

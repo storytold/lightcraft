@@ -324,7 +324,7 @@ fn order_of(ui: &crate::UiState) -> Vec<&'static str> {
 fn a_sidebar_in_the_old_usual_order_gets_folders_above_local_once() {
     let old = json!({"leftPanel": true, "leftWidth": 300.0, "sidebar": old_usual_sidebar()});
     let first = serde_json::from_value::<crate::UiState>(old).unwrap().sanitized();
-    assert_eq!(order_of(&first), ["albums", "folders", "local", "byDate", "keywords"]);
+    assert_eq!(order_of(&first), ["albums", "folders", "local", "byDate", "keywords", "people"]);
     assert!(first.sidebar_section_collapsed("byDate") && first.sidebar.is_hidden(crate::sidebar::SidebarSection::Local));
     assert_eq!(first.left_width, 300.0, "the other settings load as they were");
     let saved = serde_json::to_value(&first).unwrap();
@@ -335,7 +335,7 @@ fn a_sidebar_in_the_old_usual_order_gets_folders_above_local_once() {
     let mut back = arranged.clone();
     for _ in 0..2 {
         back = serde_json::from_value::<crate::UiState>(serde_json::to_value(&back).unwrap()).unwrap().sanitized();
-        assert_eq!(order_of(&back), ["albums", "local", "byDate", "folders", "keywords"]);
+        assert_eq!(order_of(&back), ["albums", "local", "byDate", "folders", "keywords", "people"]);
     }
     assert_eq!(back.sidebar, arranged.sidebar);
 }
@@ -346,20 +346,20 @@ fn a_sidebar_in_the_old_usual_order_gets_folders_above_local_once() {
 fn an_arranged_or_new_sidebar_is_not_moved() {
     let custom = json!([{"id": "keywords"}, {"id": "albums"}, {"id": "local"}, {"id": "byDate"}, {"id": "folders"}]);
     let ui = serde_json::from_value::<crate::UiState>(json!({"sidebar": custom})).unwrap().sanitized();
-    assert_eq!(order_of(&ui), ["keywords", "albums", "local", "byDate", "folders"]);
+    assert_eq!(order_of(&ui), ["keywords", "albums", "local", "byDate", "folders", "people"]);
     let ui = serde_json::from_value::<crate::UiState>(json!({"leftPanel": true})).unwrap().sanitized();
-    assert_eq!(order_of(&ui), ["albums", "folders", "local", "byDate", "keywords"]);
+    assert_eq!(order_of(&ui), ["albums", "folders", "local", "byDate", "people", "keywords"]);
     let fresh = serde_json::to_value(crate::UiState::default().sanitized()).unwrap();
     assert_eq!(fresh["sidebarOrderVersion"], crate::sidebar::ORDER_VERSION);
     assert_eq!(fresh["sidebar"][1]["id"], "folders");
     // already past the version: the old order is the person's own choice
     let saved = json!({"sidebar": old_usual_sidebar(), "sidebarOrderVersion": crate::sidebar::ORDER_VERSION});
     let ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
-    assert_eq!(order_of(&ui), ["albums", "local", "byDate", "folders", "keywords"]);
+    assert_eq!(order_of(&ui), ["albums", "local", "byDate", "folders", "keywords", "people"]);
     // a newer build's generation is kept, not lowered, and moves nothing either
     let saved = json!({"sidebar": old_usual_sidebar(), "sidebarOrderVersion": crate::sidebar::ORDER_VERSION + 6});
     let ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
-    assert_eq!(order_of(&ui), ["albums", "local", "byDate", "folders", "keywords"]);
+    assert_eq!(order_of(&ui), ["albums", "local", "byDate", "folders", "keywords", "people"]);
     assert_eq!(ui.sidebar_order_version, crate::sidebar::ORDER_VERSION + 6);
 }
 
@@ -385,7 +385,7 @@ fn a_corrupt_order_version_or_list_does_not_lose_the_settings() {
 fn the_sidebar_lists_folders_above_local() {
     let h = demo([1280.0, 800.0], json!({"view": "photoGrid", "leftPanel": true}));
     let drawn = sections_drawn(&h);
-    assert_eq!(drawn, ["albums", "folders", "local", "byDate", "keywords"]);
+    assert_eq!(drawn, ["albums", "folders", "local", "byDate", "people", "keywords"]);
     assert!(widget(&h, "sidebarSection:folders").top() < widget(&h, "sidebarSection:local").top());
 }
 
@@ -406,14 +406,14 @@ fn the_sidebar_draws_its_sections_as_arranged() {
     // (Local is not on every platform)
     let listed = |drawn: &[String]| drawn.iter().filter(|s| s.as_str() != "local").cloned().collect::<Vec<_>>();
     let usual = sections_drawn(&h);
-    assert_eq!(listed(&usual), ["albums", "folders", "byDate", "keywords"], "{usual:?}");
+    assert_eq!(listed(&usual), ["albums", "folders", "byDate", "people", "keywords"], "{usual:?}");
     // the demo library was imported from no folder: Folders says so in place of rows
     assert!(has(&h, "sidebarEmpty:folders") && !has(&h, "sidebarEmpty:keywords"));
     let r = h.request("ui.set", json!({"sidebar": [{"id": "keywords"}, {"id": "byDate", "hidden": true}, {"id": "albums"}]}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     let drawn = sections_drawn(&h);
-    assert_eq!(listed(&drawn), ["keywords", "albums", "folders"], "{drawn:?}");
+    assert_eq!(listed(&drawn), ["keywords", "albums", "folders", "people"], "{drawn:?}");
     assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("source:date:")), "a hidden section draws no rows");
     // every header sits the same gap below the last row above it
     let mut rows: Vec<egui::Rect> =
@@ -561,7 +561,7 @@ fn a_new_album_brings_a_hidden_albums_section_back() {
 fn sidebar_commands_refuse_what_they_cannot_read() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
     for (params, says) in [
-        (json!({}), "`section` is needed (albums|folders|local|byDate|keywords)"),
+        (json!({}), "`section` is needed (albums|folders|local|byDate|people|keywords)"),
         (json!({"section": 3}), "`section` is needed"),
         (json!({"section": "map"}), "unknown section `map`"),
         (json!({"section": "albums", "show": "no"}), "`show` must be true or false"),
@@ -609,7 +609,7 @@ fn dragging_a_header_moves_its_section() {
     let usual = sections_drawn(&h);
     let with_local = usual.contains(&"local".to_string());
     let listed = |ids: &[&str]| ids.iter().filter(|s| with_local || **s != "local").map(|s| s.to_string()).collect::<Vec<_>>();
-    assert_eq!(usual, listed(&["albums", "folders", "local", "byDate", "keywords"]));
+    assert_eq!(usual, listed(&["albums", "folders", "local", "byDate", "people", "keywords"]));
     assert!(has(&h, "sidebarEmpty:keywords"), "no keywords in this library: the section says so and stays");
     // Folders, dragged to just above Albums
     let (from, to) = (header(&h, "folders").center(), header(&h, "albums").center() - egui::vec2(0.0, 12.0));
@@ -643,12 +643,12 @@ fn dragging_a_header_moves_its_section() {
     h.step();
     assert_eq!(h.app.ui.dragging_section, None);
     assert!(!has(&h, "sidebarSectionDrop"));
-    assert_eq!(sections_drawn(&h), listed(&["folders", "albums", "local", "byDate", "keywords"]));
+    assert_eq!(sections_drawn(&h), listed(&["folders", "albums", "local", "byDate", "people", "keywords"]));
     // dragged below everything: last
     let end = egui::pos2(header(&h, "keywords").center().x, widget(&h, "panel:left_panel").bottom() - 20.0);
     let from = header(&h, "albums").center();
     drag_between(&mut h, from, end, Vec::new());
-    assert_eq!(sections_drawn(&h), listed(&["folders", "local", "byDate", "keywords", "albums"]));
+    assert_eq!(sections_drawn(&h), listed(&["folders", "local", "byDate", "people", "keywords", "albums"]));
     // kept with the UI state
     let back = serde_json::from_value::<crate::UiState>(serde_json::to_value(&h.app.ui).unwrap()).unwrap().sanitized();
     assert_eq!(back.sidebar, h.app.ui.sidebar);
@@ -716,6 +716,7 @@ fn a_section_moves_up_and_down_from_its_menu() {
     // (Local is not on every platform: taken out, so the same sections are there everywhere)
     exec(&mut h, "view.sidebarSection", json!({"section": "local", "show": false}));
     exec(&mut h, "view.sidebarSection", json!({"section": "folders", "show": false}));
+    exec(&mut h, "view.sidebarSection", json!({"section": "people", "show": false}));
     assert_eq!(sections_drawn(&h), ["albums", "byDate", "keywords"]);
     right_click(&mut h, "sidebarSection:keywords");
     click(&mut h, "sidebarMenu:moveUp");

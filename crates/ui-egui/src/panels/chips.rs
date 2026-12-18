@@ -92,6 +92,10 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lightcraft_catalog::Filt
         };
         return format!("{}: {names}", tr("Flag"));
     }
+    if chip.clear.get("people").is_some() && chip.label.starts_with("People: ") {
+        let or_and = if filter.people_all { tr("and") } else { tr("or") };
+        return format!("{}: {}", tr("People"), lightcraft_engine::people_in_short(&filter.people, &format!(" {or_and} ")));
+    }
     if chip.clear.get("people").is_some()
         && let Some((word @ ("or" | "and"), name)) = chip.label.split_once(' ')
     {

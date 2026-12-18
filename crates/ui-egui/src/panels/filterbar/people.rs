@@ -54,6 +54,24 @@ fn choose(app: &mut LightcraftApp, names: &[String], all: bool) {
     filter(app, patch);
 }
 
+/// Filter by exactly these people, any or `all` of them; by nobody when there are none (the sidebar's People section).
+pub(crate) fn filter_people(app: &mut LightcraftApp, names: Vec<String>, all: bool) {
+    filter(app, json!({"person": serde_json::Value::Null, "people": names, "peopleAll": all}));
+}
+
+/// Add `name` to the people the filter names, or take them out of it.
+pub(crate) fn toggle_person(app: &mut LightcraftApp, name: &str) {
+    let f = &app.session.filter;
+    let all = f.people_all;
+    let mut names: Vec<String> = f.people_shown().into_iter().map(str::to_string).collect();
+    if f.names_person(name) {
+        names.retain(|n| n.trim().to_lowercase() != name.trim().to_lowercase());
+    } else {
+        names.push(name.to_string());
+    }
+    choose(app, &names, all);
+}
+
 pub(super) fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let f = &app.session.filter;
     let chosen: Vec<String> = f.people_shown().into_iter().map(str::to_string).collect();

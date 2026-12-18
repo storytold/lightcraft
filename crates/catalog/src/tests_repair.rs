@@ -176,6 +176,22 @@ fn a_long_valid_folder_chain_is_retained_when_its_child_is_visited_first() {
     assert!(c.repair().is_empty());
 }
 
+#[test]
+fn folders_of_people_that_loop_or_lost_their_parent_move_to_the_top() {
+    let (mut c, _) = sound();
+    let folder = |parent| Some(PersonFolder { name: "F".into(), parent, people: vec!["Ann".into()] });
+    for (id, parent) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(3))] {
+        c.apply(Op::SetPersonFolder { id, folder: folder(parent) }).unwrap();
+    }
+    let (fixed, report) = load_edited(&c, |v| {
+        v["person_folders"]["1"]["parent"] = serde_json::json!(2);
+        v["person_folders"]["4"]["parent"] = serde_json::json!(99);
+    });
+    let parents: Vec<_> = fixed.person_folders().values().map(|f| f.parent).collect();
+    assert_eq!(parents, [None, Some(1), Some(2), None]);
+    assert_eq!(report.repaired.len(), 2, "{:?}", report.repaired);
+}
+
 /// Id counters left at the top (or behind the ids in use) by a damaged file: allocating no longer
 /// overflows (a panic in debug builds) and never hands out an id already in use.
 #[test]

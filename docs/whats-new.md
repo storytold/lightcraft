@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### A People section in the sidebar, with folders
+- The left sidebar has a **People** section: everyone named on a face, with how many photos they are in. Click someone
+  to see their photos, and again to see all photos. Ctrl-click (Cmd-click on a Mac) adds more people or takes them out.
+- Sort the section into folders, also one inside another: **+** on its header makes one, and people go in by dragging
+  or with **Move to** in their menu. Drop someone on the People header to take them out again.
+- Click a folder to see the photos with anyone in it. Ctrl-click adds or removes the whole folder.
+- Deleting a folder keeps the people in it, and renaming or combining people keeps them in their folder.
+- The library gets a new format for this when it is opened: older versions of LightCraft can't open it afterwards. A
+  copy of the catalog as it was is kept beside it.
+- If you used LightCraft before, People comes last in the sidebar: drag it by its header to where you want it.
+
 ### Filter the grid by people
 - The filter bar has a People menu: everyone named on a face in the photos the other filters let through, with photo
   counts and a search. Tick one person or several, and choose photos with any of them or with all of them.

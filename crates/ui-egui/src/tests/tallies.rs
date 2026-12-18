@@ -26,15 +26,30 @@ fn app() -> LightcraftApp {
     LightcraftApp::new(s, Services { png: None, ..Default::default() })
 }
 
+/// The photo `id` has one face for each of `names`, and no other.
+fn name_faces(a: &mut LightcraftApp, id: u64, names: &[&str]) {
+    let id = lightcraft_catalog::PhotoId(id);
+    let Some(mut meta) = a.session.catalog.photo(id).map(|p| p.meta.clone()) else { return };
+    let face = |name: &&str| lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.5 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: Some(name.to_string()),
+        description: None,
+    };
+    meta.regions = names.iter().map(face).collect();
+    a.session.commit("Name", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+}
+
 /// The tallies as the panels would show them now.
 fn shown(a: &mut LightcraftApp) -> String {
     let cat = &a.session.catalog;
     format!(
-        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
         a.caches.folder_tree(cat),
         a.caches.keyword_tree(cat),
         a.caches.date_groups(cat),
         a.caches.person_names(cat),
+        a.caches.people_by_name(cat),
         a.caches.counts(cat)
     )
 }
@@ -42,12 +57,15 @@ fn shown(a: &mut LightcraftApp) -> String {
 /// The same tallies made from every photo.
 fn fresh(a: &LightcraftApp) -> String {
     let cat = &a.session.catalog;
+    let mut people: Vec<(String, usize)> = cat.people().into_iter().map(|p| (p.name, p.count)).collect();
+    people.sort_by_key(|(name, _)| name.to_lowercase());
     format!(
-        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
         cat.folder_tree(),
         cat.keyword_tree(),
         cat.date_groups(),
         cat.people().into_iter().map(|p| p.name).collect::<Vec<_>>(),
+        people,
         crate::Caches::default().counts(cat)
     )
 }
@@ -99,7 +117,7 @@ fn a_tally_kept_through_an_edit_is_the_tally_made_from_every_photo() {
                 continue;
             }
         }
-        let _ = match roll(11) {
+        let _ = match roll(12) {
             0 | 1 => a.session.execute("photo.rate", &json!({"rating": roll(6)})),
             2 => a.session.execute("photo.flag", &json!({"flag": flag})),
             3 | 4 => a.session.execute("photo.setMeta", &json!({"addKeywords": [keyword]})),
@@ -108,6 +126,11 @@ fn a_tally_kept_through_an_edit_is_the_tally_made_from_every_photo() {
             7 => a.session.execute("develop.set", &json!({"control": "light.exposure", "value": 0.1 * roll(9) as f64})),
             8 => a.session.execute("photo.delete", &json!({})),
             9 => a.session.execute("photo.label", &json!({"label": "red"})),
+            10 => {
+                let names = [&[][..], &["Ann"], &["ann", "Bob"], &["Cid", "Bob"]][roll(4)];
+                name_faces(&mut a, id, names);
+                Ok(json!(null))
+            }
             _ => a.session.undo_step().map(|_| serde_json::Value::Null),
         };
         // (not every frame asks for every tally: sometimes several edits pass between two looks)

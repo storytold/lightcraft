@@ -820,6 +820,7 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-18 | minor | LR-FILT-PEOPLE: a People section in the sidebar lists the named people, and sorts them into folders kept in the catalog (`Op::SetPersonFolder`, format 23; `people.folders`, `people.createFolder`, `people.renameFolder`, `people.deleteFolder`, `people.moveFolder`, `people.moveToFolder`); a click on a folder filters by anyone in it; status unchanged |
 | 2026-12-18 | minor | LR-FILT-PEOPLE, LRC-LIB-FILTERBAR: a searchable People picker in the filter bar with photo counts, for one person or several, any or all of them (`library.filter` `people`, `peopleAll`), a chip for each; statuses unchanged (LR-FILT-PEOPLE 🟡, LRC-LIB-FILTERBAR ✅) (#1449) |
 | 2026-12-16 | minor | LRC-LIB-SMARTCOLL, LRC-LIB-FILTERBAR: a Missing filter in the filter bar (`library.filter` `missing`: GPS, keywords, title, caption, camera, lens, creator, copyright, rating, flag or colour label) and a Missing Value smart album rule find photos without a value for one field; statuses unchanged |
 | 2026-12-16 | minor | LR-VIEW-PHOTOGRID: with Automatic grouping at day size, neighbouring days of one or two photos in the same month fold into one header (`library.groups` keys can be a month or an interval like `2026-09-01/2026-09-18`) (#5670); status unchanged (✅) |

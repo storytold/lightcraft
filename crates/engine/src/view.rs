@@ -153,8 +153,12 @@ pub struct FilterChip {
 }
 
 /// A chip for each of several people, so one of them can be taken out: its label, and the patch that leaves the others.
-fn people_chips(f: &Filter) -> impl Iterator<Item = (String, serde_json::Value)> + '_ {
-    f.people.iter().enumerate().map(move |(i, name)| {
+/// A folder of people can hold many, and then one chip names the first few and clears them all.
+fn people_chips(f: &Filter) -> Vec<(String, serde_json::Value)> {
+    if f.people.len() > MOST_PEOPLE_CHIPS {
+        return several_people(f).into_iter().collect();
+    }
+    let chip = |(i, name): (usize, &String)| {
         let others: Vec<&String> = f.people.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, n)| n).collect();
         let before = match (i, f.people_all) {
             (0, _) => "Person:",
@@ -162,7 +166,8 @@ fn people_chips(f: &Filter) -> impl Iterator<Item = (String, serde_json::Value)>
             (_, false) => "or",
         };
         (format!("{before} {name}"), serde_json::json!({"people": others}))
-    })
+    };
+    f.people.iter().enumerate().map(chip).collect()
 }
 
 /// The chips for every constraint in the filter bar / search / sidebar (not the source itself).
@@ -248,7 +253,7 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
             add(format!("{name}: {x}"), json!({key: Null}));
         }
     }
-    people_chips(f).for_each(|(label, clear)| add(label, clear));
+    people_chips(f).into_iter().for_each(|(label, clear)| add(label, clear));
     if let Some(d) = &f.date {
         add(format!("Date: {}", date_label(d)), json!({"date": Null}));
     }
@@ -274,6 +279,22 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         add(format!("Only {n} photos"), json!({"only": [], "onlyNone": false}));
     }
     v
+}
+
+/// The chip of a filter by several people, and what clears it.
+fn several_people(f: &Filter) -> Option<(String, serde_json::Value)> {
+    let names = people_in_short(&f.people, if f.people_all { " and " } else { " or " });
+    (!f.people.is_empty()).then(|| (format!("People: {names}"), serde_json::json!({"people": [], "peopleAll": false})))
+}
+
+/// The most people a filter shows a chip each for.
+const MOST_PEOPLE_CHIPS: usize = 4;
+
+/// `names` joined for a filter chip: the first few, then how many more (a folder of people can hold many).
+pub fn people_in_short(names: &[String], joiner: &str) -> String {
+    const SHOWN: usize = MOST_PEOPLE_CHIPS;
+    let first = names.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(joiner);
+    if names.len() > SHOWN { format!("{first} +{}", names.len() - SHOWN) } else { first }
 }
 
 /// `2026-01-16` → "January 16, 2026"; `2026-01` → "January 2026"; anything else as is.

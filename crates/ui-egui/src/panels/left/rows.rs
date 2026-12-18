@@ -663,6 +663,10 @@ pub(super) struct SectionDrag {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AlbumDrag(pub u64);
 
+/// What dragging a row of the People section carries: the row's key.
+#[derive(Clone, Debug)]
+pub(super) struct PersonDrag(pub String);
+
 /// How a sidebar list is shown.
 pub(super) struct SideSpec<'a> {
     /// Keeps the list's id apart from the others.
@@ -671,6 +675,8 @@ pub(super) struct SideSpec<'a> {
     pub name: &'a str,
     /// The key of the row to show as the chosen one.
     pub selected: Option<&'a str>,
+    /// The keys of the rows to show as chosen, in a list where several can be.
+    pub several: &'a [String],
     pub show_counts: bool,
     /// The rows nest: indented by depth, with triangles for the groups.
     pub tree: bool,
@@ -683,6 +689,8 @@ pub(super) struct SideSpec<'a> {
     pub section_drag: Option<(SidebarSection, bool)>,
     /// Dragging a row drags the album or folder whose id ends its key.
     pub album_drag: bool,
+    /// Dragging a row drags the person or folder of people it stands for.
+    pub person_drag: bool,
 }
 
 impl<'a> SideSpec<'a> {
@@ -691,12 +699,14 @@ impl<'a> SideSpec<'a> {
             salt,
             name,
             selected: None,
+            several: &[],
             show_counts,
             tree: true,
             build_all: false,
             focus_on_press: true,
             section_drag: None,
             album_drag: false,
+            person_drag: false,
         }
     }
 
@@ -705,9 +715,26 @@ impl<'a> SideSpec<'a> {
         self
     }
 
+    /// Several rows shown as chosen.
+    pub(super) fn several(mut self, keys: &'a [String]) -> Self {
+        self.several = keys;
+        self
+    }
+
+    /// Whether the row `key` is shown as chosen.
+    fn is_chosen(&self, key: &str) -> bool {
+        self.selected == Some(key) || self.several.iter().any(|k| k == key)
+    }
+
     /// The row drags `section`: the drag is the framework's, so Escape and a lost press end it.
     pub(super) fn section_drag(mut self, section: SidebarSection, pinned: bool) -> Self {
         self.section_drag = Some((section, pinned));
+        self
+    }
+
+    /// The rows drag people and the folders they are in.
+    pub(super) fn person_drag(mut self) -> Self {
+        self.person_drag = true;
         self
     }
 
@@ -896,9 +923,7 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     let (mut rows, above, below) = if !build_all && rows.len() > WINDOW_FROM { built_rows(ui, rows, salt, want.as_ref()) } else { (rows, 0.0, 0.0) };
     // Distinguish the selected source without a new paint or hit owner. Change its text
     // role before constructing SideRows so both the count pin and the real row agree.
-    if let Some(selected) = spec.selected
-        && let Some(row) = rows.iter_mut().find(|row| row.register && row.key == selected)
-    {
+    for row in rows.iter_mut().filter(|row| row.register && spec.is_chosen(&row.key)) {
         row.strong = true;
     }
     if tree && let Some(deepest) = rows.iter().map(SideRow::steps).max() {
@@ -956,7 +981,7 @@ pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, size: egui::Vec2, m
 }
 
 fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> SideOut {
-    let SideSpec { salt, name, selected, show_counts, tree, focus_on_press, section_drag, album_drag, .. } = *spec;
+    let SideSpec { salt, name, selected, several, show_counts, tree, focus_on_press, section_drag, album_drag, person_drag, .. } = *spec;
     let has_notes = source.rows.iter().any(|row| row.note.is_some());
     let has_marks = source.rows.iter().any(|row| row.mark.is_some());
     let ctx = ui.ctx().clone();
@@ -984,7 +1009,10 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
     }
     // The collection's lead is transient navigation, not the sidebar's choice: only its real
     // Activate event runs the row's command.
-    let mut chosen = selected.map(|key| Selection::single(key.to_owned())).unwrap_or_default();
+    let mut chosen = match selected {
+        Some(key) => Selection::single(key.to_owned()),
+        None => Selection::new(several.to_vec(), several.last().cloned(), several.last().cloned()),
+    };
     let mut list = List::<String>::new(name.to_owned())
         .id_salt(("left-list", salt))
         .header(false)
@@ -1003,6 +1031,9 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
     }
     if album_drag {
         list = list.drag_payload(|drag: &ListDrag<String>| drag.grabbed.rsplit(':').next().and_then(|id| id.parse::<u64>().ok()).map(AlbumDrag));
+    }
+    if person_drag {
+        list = list.drag_payload(|drag: &ListDrag<String>| Some(PersonDrag(drag.grabbed.clone())));
     }
     let out = list.show_items(ui, source, &mut |key, icx| {
         let item = &source.rows[source.index[key]];
@@ -1036,7 +1067,7 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
     if let Some(first) = out.shown.iter().find(|row| source.rows[source.index[&row.key]].fill.is_none()) {
         note_row_height(ui, salt, first.rect.height());
     }
-    let shown = list_shown(ui, &out, source, selected, counts, &style);
+    let shown = list_shown(ui, &out, source, spec, counts, &style);
     let mut events = list_events(&out, source);
     // the menu opens from a row's triangle too (the list reports a request for the row itself only)
     let secondary = ui.input(|i| if i.pointer.button_clicked(egui::PointerButton::Secondary) { i.pointer.interact_pos() } else { None });
@@ -1056,7 +1087,7 @@ fn list_shown<E>(
     ui: &mut egui::Ui,
     out: &CollectionResponse<String, E>,
     source: &SideRows,
-    selected: Option<&str>,
+    spec: &SideSpec<'_>,
     counts: Counts,
     style: &StyleCx<'_>,
 ) -> Vec<SideShown> {
@@ -1069,7 +1100,7 @@ fn list_shown<E>(
         // the row's cells as the item closure placed them: the same pin, from the same numbers
         let pinned = Pinned::of(style, row.rect, &row.cells, item, counts);
         if item.register {
-            register_row(ui, item, row.rect, &pinned, selected == Some(item.key.as_str()));
+            register_row(ui, item, row.rect, &pinned, spec.is_chosen(&item.key));
         }
         if let Some(toggle) = &item.toggle {
             for (_, response) in &row.openers {
