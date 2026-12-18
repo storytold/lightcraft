@@ -141,25 +141,23 @@ pub(crate) fn cards_seen(app: &mut LightcraftApp, now: Vec<lightcraft_engine::de
 }
 
 /// Whether any scanned path or discovered candidate lies on a mounted camera or memory card.
-/// Runs on the scan worker thread so device scanning never blocks the UI.
+/// Runs on the scan worker thread and only probes the volume(s) referenced by the scanned paths,
+/// never enumerating unrelated mounts or updating the shared device cache.
 fn sources_on_device(
     paths: &[String],
     candidates: &[lightcraft_engine::import::ImportCandidate],
     #[cfg(test)] test_devices: Option<Vec<lightcraft_engine::devices::Device>>,
 ) -> bool {
     #[cfg(test)]
-    let devices = match test_devices {
-        Some(list) => list,
-        None if cfg!(target_arch = "wasm32") => Vec::new(),
-        None => lightcraft_engine::devices::devices_now(),
-    };
-    #[cfg(not(test))]
-    let devices = if cfg!(target_arch = "wasm32") { Vec::new() } else { lightcraft_engine::devices::devices_now() };
-    if devices.is_empty() {
+    if let Some(devices) = test_devices {
+        return lightcraft_engine::devices::any_on_device(paths, &devices)
+            || lightcraft_engine::devices::any_on_device(candidates.iter().map(|c| c.path.as_str()), &devices);
+    }
+    if cfg!(target_arch = "wasm32") {
         return false;
     }
-    lightcraft_engine::devices::any_on_device(paths, &devices)
-        || lightcraft_engine::devices::any_on_device(candidates.iter().map(|c| c.path.as_str()), &devices)
+    lightcraft_engine::devices::any_path_on_mounted_device(paths)
+        || lightcraft_engine::devices::any_path_on_mounted_device(candidates.iter().map(|c| c.path.as_str()))
 }
 
 /// Scan `paths` in the background, then open the review dialog (see [`poll_scan`]).
