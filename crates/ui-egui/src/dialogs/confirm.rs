@@ -204,10 +204,20 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             p["resetBursts"] = json!(reset_bursts);
             app.run("photo.analyze", p)
         }
-        Dialog::SmartRules { id, name, rules, parent, allow_matching, cleared, .. } => {
+        Dialog::SmartRules { id, name, rules, parent, allow_matching, cleared, pending_edit, .. } => {
             // Automation can confirm before the next frame has drawn the warning.
             if let Some(message) = super::smart_album_conflict(app, dlg) {
                 return Err(message.to_owned());
+            }
+            if let (Some(id), Some(applied)) = (*id, pending_edit)
+                && applied.0 == *name
+                && applied.1 == *rules
+                && *cleared == Default::default()
+                && !*allow_matching
+            {
+                // Retry the pending write without adding an undo step. The frame loop may already have saved it.
+                app.session.persist().map_err(|e| e.to_string())?;
+                return Ok(json!({"count": app.session.catalog.album_count(lightcraft_catalog::AlbumId(id))}));
             }
             let name = if name.trim().is_empty() { "Smart Album".to_string() } else { name.trim().to_string() };
             if let Some(id) = *id
@@ -238,6 +248,10 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
                     }
                     if cleared.kind {
                         criteria["kind"] = serde_json::Value::Null;
+                    } else if let Some(kind) = app.session.catalog.album(lightcraft_catalog::AlbumId(*id)).and_then(|a| a.smart.as_ref()?.kind) {
+                        // The visible checkbox belongs to the editor. A plain automation
+                        // replacement can still drop a media kind by omitting it.
+                        criteria["kind"] = json!(kind);
                     }
                     app.run("album.setRules", json!({"id": id, "name": name, "replace": true, "rules": criteria}))
                 }

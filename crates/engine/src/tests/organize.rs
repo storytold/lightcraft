@@ -195,6 +195,24 @@ fn intersecting_an_empty_rule_set_with_a_kind_keeps_the_album_editable() {
 }
 
 #[test]
+fn replacing_a_plain_media_filter_still_accepts_photos_of_other_kinds() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for (id, format, kind) in [(1, "JPEG", MediaKind::Image), (2, "RAW", MediaKind::Raw)] {
+        let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, format, format, 64, 64, "2026-01-01T00:00:00");
+        photo.kind = kind;
+        photo.rating = 5;
+        s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let raw = s.execute("album.createSmart", &json!({"name":"Raw", "rules":{"kind":"raw"}})).unwrap();
+    let rules = json!({"ruleSet":{"rules":[{"field":"rating","op":"is","value":5}]}});
+    let patch = s.execute("album.setRules", &json!({"id":raw["id"],"rules":rules})).unwrap();
+    assert_eq!(patch["count"], raw["count"]);
+    let replaced = s.execute("album.setRules", &json!({"id":raw["id"],"replace":true,"rules":rules})).unwrap();
+    assert_eq!(replaced["count"], 2);
+}
+
+#[test]
 fn replacing_rules_keeps_both_types_of_a_jpeg_view_until_one_is_cleared() {
     use lightcraft_catalog::{AlbumId, MediaKind};
     let mut s = Session::new();

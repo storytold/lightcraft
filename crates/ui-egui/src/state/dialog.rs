@@ -40,14 +40,15 @@ impl Dialog {
         name: String,
         rules: lightcraft_catalog::RuleSet,
         parent: Option<u64>,
-        original: Option<lightcraft_catalog::Album>,
+        original: Option<(u64, lightcraft_catalog::Album)>,
     ) -> Dialog {
         Dialog::SmartRules {
             id,
             name,
             rules,
             parent,
-            original: original.map(std::sync::Arc::new),
+            original: original.map(|(library, album)| (library, std::sync::Arc::new(album))),
+            pending_edit: None,
             allow_matching: false,
             cleared: ClearedAlbumFilters::default(),
             instance: new_smart_rules_instance(),
@@ -267,9 +268,12 @@ pub enum Dialog {
         id: Option<u64>,
         name: String,
         rules: lightcraft_catalog::RuleSet,
-        /// A clear or rename applies only to the definition the editor opened.
+        /// A clear or rename applies only to this library generation and album definition.
         #[serde(skip)]
-        original: Option<std::sync::Arc<lightcraft_catalog::Album>>,
+        original: Option<(u64, std::sync::Arc<lightcraft_catalog::Album>)>,
+        /// The draft already applied in memory when the journal write failed.
+        #[serde(skip)]
+        pending_edit: Option<std::sync::Arc<(String, lightcraft_catalog::RuleSet)>>,
         /// For an explicit no-match album, allow its original saved criteria to match again.
         #[serde(skip)]
         allow_matching: bool,

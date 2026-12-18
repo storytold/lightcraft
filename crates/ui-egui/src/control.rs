@@ -513,8 +513,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
         }
         "ui.dialog.confirm" => match app.ui.dialog.take() {
-            Some(d) => {
-                let r = crate::panels::dialogs::confirm_dialog(app, &d);
+            Some(mut d) => {
+                let r = crate::dialogs::confirm_open_dialog(app, &mut d);
                 // a refused one-line prompt says why on screen, as with its button; a folder made says where
                 match (&r, &d) {
                     (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),

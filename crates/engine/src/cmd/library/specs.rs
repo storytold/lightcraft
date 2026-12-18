@@ -1150,7 +1150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Smart Album",
             [],
             None,
-            "{id, rules?: partial Filter merged onto the current rules (null clears an optional field), replace?: bool (keeps saved album, libraryFolder, missing, jpegOnly and kind unless specified), fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither. Clear the JPEG restriction with jpegOnly: false and the media kind with kind: null.",
+            "{id, rules?: partial Filter merged onto the current rules (null clears an optional field), replace?: bool (keeps saved album, libraryFolder, missing and jpegOnly unless specified, plus kind on a JPEG-only view), fromView?: bool (use the current view), name?: also rename it (blank keeps the name) — one undo step, both or neither. Clear the JPEG restriction with jpegOnly: false and the media kind with kind: null.",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.setRules")?;
@@ -1174,8 +1174,17 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     view
                 } else {
-                    // Overlay explicit clears on the same saved constraints used for the preview.
-                    let base = if bool_or(p, "replace", false) { cur.album_rule_scope() } else { cur };
+                    let base = if bool_or(p, "replace", false) {
+                        let mut scope = cur.album_rule_scope();
+                        // Legacy callers replace a plain media filter by omitting kind.
+                        // A JPEG intersection keeps its other half when clearing just JPEG.
+                        if !cur.jpeg_only {
+                            scope.kind = None;
+                        }
+                        scope
+                    } else {
+                        cur
+                    };
                     merge_rules(&base, p.get("rules").unwrap_or(&Value::Null), "album.setRules", &s.catalog, Some(id))?
                 };
                 s.prepare_filter_save(&rules)?;

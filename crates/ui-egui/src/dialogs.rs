@@ -1076,7 +1076,7 @@ pub(crate) fn toast_created_folder(app: &mut LightcraftApp, ctx: &egui::Context,
 /// The dialog's confirm was pressed: do it. Whether the dialog closes.
 fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> bool {
     let mut closed = false;
-    match confirm_dialog(app, dlg) {
+    match confirm_open_dialog(app, dlg) {
         // the import review stays open on an error (e.g. an unusable folder template), and so
         // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
         // (a time that isn't a date, or a shift it refuses), and the lens database offer (a download that can't
@@ -1559,10 +1559,33 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     });
 }
 
+/// Both the Save button and automation keep the editor open after a failed
+/// write. Only adopt a change committed by this synchronous confirmation.
+pub(crate) fn confirm_open_dialog(app: &mut LightcraftApp, dlg: &mut Dialog) -> Result<serde_json::Value, String> {
+    let before = app.session.commits();
+    let result = confirm_dialog(app, dlg);
+    if result.is_err()
+        && app.session.commits() != before
+        && app.session.unsaved().is_some()
+        && let Dialog::SmartRules { original: Some((library, original)), name, rules, cleared, allow_matching, pending_edit, .. } = dlg
+        && *library == app.session.library_generation()
+        && let Some(applied) = app.session.catalog.album(original.id)
+    {
+        *original = std::sync::Arc::new(applied.clone());
+        *pending_edit = Some(std::sync::Arc::new((name.clone(), rules.clone())));
+        *cleared = Default::default();
+        *allow_matching = false;
+    }
+    result
+}
+
 /// Another client can edit a smart album while the dialog is open. Only the
 /// name and rules are written here. Changes to photos or the cover are fine.
 fn smart_album_conflict(app: &LightcraftApp, dlg: &Dialog) -> Option<&'static str> {
-    let Dialog::SmartRules { original: Some(original), .. } = dlg else { return None };
+    let Dialog::SmartRules { original: Some((library, original)), .. } = dlg else { return None };
+    if *library != app.session.library_generation() {
+        return Some(crate::i18n::tr("The library changed. Reopen the smart album in the original library before saving."));
+    }
     if app.session.catalog.album(original.id).is_some_and(|a| a.name == original.name && a.smart == original.smart) {
         return None;
     }
