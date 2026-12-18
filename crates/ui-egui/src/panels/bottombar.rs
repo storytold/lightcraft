@@ -273,7 +273,11 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
 /// button. It takes no room from anything else, is shortened with an ellipsis to fit (the tooltip then has it whole) and
 /// goes before anything would overlap. It is a toggle for the face boxes, as the button is.
 fn face_summary(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
-    let who = app.session.active().and_then(|id| app.session.catalog.photo(id)).map(|p| crate::panels::face_summary::who(&p.meta.regions, p.develop.orientation, p.develop.crop.flip_h));
+    let who = app
+        .session
+        .active()
+        .and_then(|id| app.session.catalog.photo(id))
+        .map(|p| crate::panels::face_summary::who(&p.meta.regions, p.develop.orientation, p.develop.crop.flip_h));
     let text = who.as_ref().and_then(crate::panels::face_summary::text).unwrap_or_default();
     app.ui.face_summary.clone_from(&text);
     let room = to - from;
