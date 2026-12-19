@@ -409,6 +409,17 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
     None
 }
 
+/// Replace the UI state while keeping native fullscreen requests and ending preview when needed.
+fn replace_ui_state(app: &mut LightcraftApp, mut state: crate::UiState) {
+    let ends_full_screen = app.ui.fullscreen && !state.fullscreen;
+    state.window_fullscreen = app.ui.window_fullscreen;
+    crate::docking::cancel_replaced_gesture(app, state.docking.as_ref());
+    app.ui = state;
+    if ends_full_screen {
+        crate::panels::slideshow::end(app);
+    }
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -568,13 +579,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
-                    let ends_full_screen = app.ui.fullscreen && !u.fullscreen;
-                    u.window_fullscreen = app.ui.window_fullscreen;
-                    crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
-                    app.ui = u;
-                    if ends_full_screen {
-                        crate::panels::slideshow::end(app);
-                    }
+                    replace_ui_state(app, u);
                     app.end_stale_mask_preview();
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn
