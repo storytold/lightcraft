@@ -660,8 +660,10 @@ fn remove_find_film_defects_is_for_converted_negatives_and_runs_in_the_backgroun
     assert_eq!(f.app.session.journal.len(), journal, "the worker edits nothing");
     let enabled = |f: &Fixture| f.ctx.read_response(f.hit("button:findFilmDefects").id).unwrap().enabled();
     f.frame(vec![]);
+    f.frame(vec![]);
     assert!(!enabled(&f), "the button is disabled while the search runs");
     assert!(crate::tasks::wait_for(&mut f.app, &f.ctx, crate::film_defects::LABEL, std::time::Duration::from_secs(60)));
+    f.frame(vec![]);
     f.frame(vec![]);
     assert!(enabled(&f), "and enabled again when it ends");
     assert_eq!(f.app.ui.toast.as_ref().map(|toast| toast.0.as_str()), Some(crate::i18n::tr("No film defects found")));
@@ -670,4 +672,7 @@ fn remove_find_film_defects_is_for_converted_negatives_and_runs_in_the_backgroun
     f.track("ui.filmDefectSensitivity", 0.8);
     assert!(f.app.ui.film_defect_sensitivity > 60.0 && f.develop().spots == before.spots);
     f.idle();
+    f.click("button:findFilmDefects");
+    assert!(f.app.tasks.is_running(crate::film_defects::LABEL), "a second click starts a second search");
+    assert!(crate::tasks::wait_for(&mut f.app, &f.ctx, crate::film_defects::LABEL, std::time::Duration::from_secs(60)));
 }
