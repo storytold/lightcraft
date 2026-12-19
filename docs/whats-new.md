@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Auto Fix: light and colour in one click
+- Photo ▸ Auto Fix (Alt+Shift+A, also in the grid's right-click menu) does what Auto Settings does and also removes a
+  clear colour cast with the automatic white balance, in one undo step, on every selected photo it can read: a photo
+  that can't be read (offline, no decoder) is left out and reported. A photo that is already neutral keeps its white
+  balance, and a second Auto Fix changes nothing. Auto Settings is unchanged
+  (`develop.autoFix`, issue #4856).
+
 ### An empty Folders section offers the import
 - The sidebar's Folders section, when it has no imported folders yet, now offers Import Photos… and (in the desktop
   app) Import from Folder… as rows under "No imported folders yet", instead of only saying it is empty. Folders' header
