@@ -221,9 +221,10 @@ pub struct PrepState {
     /// The view (its signature) whose build was started, or that the user stopped.
     started_for: Option<u64>,
     declined_for: Option<u64>,
-    /// A build that couldn't start, or that waits for the face scan: the view (its signature), and when it may try
-    /// again (not on every tick while the cause lasts; CodeRabbit on #3080).
+    /// A build that couldn't start: the view (its signature) and when it may try again.
     pub retry_at: Option<(u64, web_time::Instant)>,
+    /// Preparation deferred by the face scan. Resume with the view then shown, even from the grid.
+    deferred_for_scan: bool,
     /// Tests: the next starts to fail, as a build thread that can't be spawned does.
     #[cfg(test)]
     pub(crate) fail_starts: usize,
@@ -664,15 +665,23 @@ impl Session {
         }
         if !wanted {
             self.drop_plan();
+            self.prep.deferred_for_scan = false;
             return;
         }
         // a view whose build failed to start (its plan may have ended in the grid) is tried again where it is, once its
         // wait is over (CodeRabbit on #3936); which view that is gets checked below
         let retry_due = self.prep.retry_at.is_some_and(|(_, at)| web_time::Instant::now() >= at);
-        if at.is_none() && self.prep.plan.is_none() && (!retry_due || self.face_scan_running()) {
-            // (the grid: no photo to build from, and no frame wanted for it; a view waiting for the face scan is looked
-            // at once the scan is done, not hashed again on every frame meanwhile)
+        if at.is_none() && self.prep.plan.is_none() && !self.prep.deferred_for_scan && !retry_due {
             self.prep.advancing = false;
+            return;
+        }
+        let scanning = self.face_scan_running();
+        if scanning && self.prep.plan.is_some() {
+            // Remember the interruption even if the view or the jobs changed in the same frame.
+            self.drop_plan();
+            self.prep.deferred_for_scan = true;
+        }
+        if scanning && (at.is_none() || self.prep.deferred_for_scan) {
             return;
         }
         let (sig, ids) = self.view_signature(want.scope);
@@ -705,11 +714,6 @@ impl Session {
             if busy {
                 // a build that was asked for began, or waits to: this one starts over once it is done
                 self.drop_plan();
-            } else if self.face_scan_running() {
-                // the face scan began: no row that never moves meanwhile; planned again once it is done, from the grid
-                // too (as a view whose start failed is tried again where it is)
-                self.drop_plan();
-                self.prep.retry_at = Some((sig, web_time::Instant::now()));
             } else {
                 // (in the grid too: a plan goes on to its build as a build that runs goes on, its row advancing; a
                 // plan held there would show a preparation that never moves, @vangel76 on #3936)
@@ -717,18 +721,20 @@ impl Session {
             }
             return;
         }
-        // the grid starts only the retry of the view whose start failed (no photo there to count steps by)
-        if at.is_none() && self.prep.retry_at.is_none_or(|(view, _)| view != sig) {
+        // In the grid, start only work deferred by the scan or a retry for this view.
+        if at.is_none() && !self.prep.deferred_for_scan && self.prep.retry_at.is_none_or(|(view, _)| view != sig) {
             self.prep.advancing = false;
             return;
         }
         if busy
-            || (at.is_some() && self.prep.steps < STEPS_BEFORE_BUILD)
-            || self.prep.started_for == Some(sig)
-            || self.prep.declined_for == Some(sig)
+            || (at.is_some() && !self.prep.deferred_for_scan && self.prep.steps < STEPS_BEFORE_BUILD)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
             || self.library.as_ref().is_none_or(|l| !l.on_disk)
         {
+            return;
+        }
+        if self.prep.started_for == Some(sig) || self.prep.declined_for == Some(sig) {
+            self.prep.deferred_for_scan = false;
             return;
         }
         // the library's denoised pictures not indexed yet (it was just opened): every key would be
@@ -739,12 +745,11 @@ impl Session {
             self.prep.index_wait = true;
             return;
         }
-        // the face scan has photos left: nothing is planned beside it, and the view is started where the user is once
-        // the scan is done, from the grid too (as a view whose start failed is tried again)
-        if self.face_scan_running() {
-            self.prep.retry_at = Some((sig, web_time::Instant::now()));
+        if scanning {
+            self.prep.deferred_for_scan = true;
             return;
         }
+        self.prep.deferred_for_scan = false;
         self.prep.started_for = Some(sig);
         if ids.is_empty() {
             return;
@@ -845,6 +850,7 @@ impl Session {
         self.drop_plan();
         let p = &mut self.prep;
         (p.started_for, p.declined_for, p.retry_at, p.checked_for) = (None, None, None, None);
+        p.deferred_for_scan = false;
         (p.steps_in, p.last_at, p.steps) = (None, None, 0);
     }
 

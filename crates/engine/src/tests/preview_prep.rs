@@ -1630,6 +1630,42 @@ fn the_background_preparation_waits_for_the_face_scan_then_prepares_the_view() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A rating can change the marked view on the tick a scan interrupts planning, or after the
+/// loupe has requested preparation during a scan. Both cases should resume in the grid.
+#[test]
+fn preparation_after_a_face_scan_uses_the_current_marked_view() {
+    let mode = crate::prep::Mode::Library;
+    for interrupted in [true, false] {
+        let (mut s, root, ids) = library("prep-faces-marked", 5);
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids_json(&ids[..3]), "rating": 3})).unwrap();
+        if interrupted {
+            start_planning(&mut s, &ids, mode);
+        }
+        let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+        if !interrupted {
+            step_through(&mut s, &ids, mode);
+        }
+        s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 3})).unwrap();
+        s.prep_tick(mode, None, false);
+        assert!(s.preview_build.is_none() && !s.prep_planning() && prep_rows(&s).is_empty());
+        drop(scan);
+
+        for _ in 0..30 {
+            s.prep_tick(mode, None, false);
+            if s.preview_build.is_some() {
+                break;
+            }
+        }
+        let b = s.preview_build.clone().expect("the grid resumes preparation after the scan");
+        assert!(wait_finished(&b));
+        assert_eq!(b.total, 4, "only the currently marked photos are prepared");
+        assert!(all_built(&mut s, &ids[..4]));
+        drop(s);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 /// Issue #5466: a background build that runs when the face scan begins (recognition switched on, photos added) is held
 /// while the scan has photos left, not stopped, and says so: its photos aren't planned again, and the same build goes on
 /// once the scan is done, also in the grid.
