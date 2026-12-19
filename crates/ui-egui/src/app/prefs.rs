@@ -120,9 +120,25 @@ impl LightcraftApp {
         }
         let (fullscreen, maximized) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized));
         if let Some(fs) = fullscreen {
+            // A direct command can queue preview entry against the previous snapshot. Yield to
+            // newly reported external fullscreen if no fullscreen command has been sent yet.
+            if fs
+                && !self.window_is_fullscreen
+                && self.fullscreen_preview_entered_window
+                && self.ui.window_fullscreen == Some(true)
+                && self.window_fullscreen_request_outstanding.is_none()
+            {
+                self.ui.window_fullscreen = None;
+                self.fullscreen_preview_entered_window = false;
+            }
             self.window_is_fullscreen = fs;
-            if !fs && maximized == Some(true) {
-                self.window_maximize_restore_pending = false;
+        }
+        if let Some(deadline) = self.window_maximize_restore_deadline {
+            let remaining = deadline - self.tick_now();
+            if (fullscreen == Some(false) && maximized == Some(true)) || remaining <= 0.0 {
+                self.window_maximize_restore_deadline = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
             }
         }
         if let Some((target, deadline)) = self.window_fullscreen_request_outstanding {
@@ -188,12 +204,15 @@ impl LightcraftApp {
         };
         let keep_apart = ctx.os() == egui::os::OperatingSystem::Windows;
         let (host_fs, host_max, start_size) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized, i.content_rect().size()));
+        let reverses_request = self.window_fullscreen_request_outstanding.is_some_and(|(target, _)| target != on);
+        let now = self.tick_now();
+        let ack_timeout = std::time::Duration::from_secs(2);
         let mut restored_maximized = false;
         if on {
             // An exit flushed earlier in this frame may already have queued maximize.
             // Keep the original restore flag when a repeat enter sees the intermediate unmaximize.
-            if keep_apart && ((!self.window_is_fullscreen && host_max == Some(true)) || self.window_maximize_restore_pending) {
-                self.window_maximize_restore_pending = false;
+            if keep_apart && ((!self.window_is_fullscreen && host_max == Some(true)) || self.window_maximize_restore_deadline.is_some()) {
+                self.window_maximize_restore_deadline = None;
                 self.window_maximized_before_fullscreen = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             }
@@ -202,15 +221,13 @@ impl LightcraftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             if keep_apart && std::mem::take(&mut self.window_maximized_before_fullscreen) {
                 restored_maximized = true;
-                self.window_maximize_restore_pending = true;
+                self.window_maximize_restore_deadline = Some(now + ack_timeout.as_secs_f64());
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
         }
         self.window_is_fullscreen = on;
-        let now = self.tick_now();
         // Give the host longer to acknowledge than the layout can safely stay frozen, but
         // eventually trust the viewport again if the host ignores the command.
-        let ack_timeout = std::time::Duration::from_secs(2);
         self.window_fullscreen_request_outstanding = Some((on, now + ack_timeout.as_secs_f64()));
         ctx.request_repaint_after(ack_timeout);
 
@@ -222,7 +239,7 @@ impl LightcraftApp {
                 transition.expect_maximized = restored_maximized;
                 transition.deadline = now + 0.15;
             }
-        } else if host_fs == Some(!on) {
+        } else if host_fs == Some(!on) || (keep_apart && reverses_request) {
             self.window_fullscreen_transition = Some(crate::WindowFullscreenTransition {
                 target: on,
                 expect_maximized: restored_maximized,
