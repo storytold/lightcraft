@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod poi;
+pub mod poi_build;
 pub mod unzip;
 
 use std::collections::HashMap;

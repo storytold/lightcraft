@@ -190,6 +190,10 @@ pub struct AppSettings {
     /// leniently: a value this build doesn't know is the defaults, never the other settings lost.
     #[serde(deserialize_with = "lenient")]
     pub background_prep: lightcraft_engine::prep::PrepSettings,
+    /// Settings ▸ Map ▸ Place names: the Map search and Fill Location from GPS use all places (the places file:
+    /// towns of 1 000 people or more, peaks, museums, beaches…) instead of the towns of 15 000 or more. Handed
+    /// to the session at launch and kept in step with it (`map.placeSource`).
+    pub map_places_all: bool,
     /// The crop tool's saved aspect ratios and the built-in ones hidden (issue #1854), app-wide: handed to the session
     /// at launch and kept in step with it, as `background_prep` is. Only what the commands would accept is kept; read
     /// leniently, so a value that isn't a list of them never loses the other settings.
@@ -292,6 +296,7 @@ impl Default for AppSettings {
             grid_badges: GridBadges::Auto,
             loupe_messages: true,
             background_prep: Default::default(),
+            map_places_all: false,
             crop_aspects: Default::default(),
             keymap: Default::default(),
             appearance_mode: AppearanceMode::Dark,

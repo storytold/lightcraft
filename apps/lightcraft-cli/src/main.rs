@@ -7,6 +7,7 @@
 //! lightcraft-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
 //! lightcraft-cli synth-merge hdr|panorama -o DIR
+//! lightcraft-cli places build --input DIR [--out FILE] [--min-pop N] [--aliases N]
 //! lightcraft-cli denoise-serve [--model ID] [--models DIR] [--listen ADDR] [--token-env VAR] [--run-on auto|gpu|cpu]
 //! lightcraft-cli commands [--json]
 //! lightcraft-cli controls [--json]
@@ -102,6 +103,16 @@ USAGE:
         --preview OUT.png   only render a ≤ 1024 px preview (nothing written next to the files)
   lightcraft-cli synth-merge hdr|panorama -o DIR
       Write synthetic merge inputs (procedural scene; bracketed DNGs or overlapping PNG views).
+  lightcraft-cli places build --input DIR [--out FILE] [--min-pop N] [--aliases N]
+      Build the places file the Map search reads when Settings ▸ Map ▸ Place names is All places. First download
+      allCountries.zip (about 400 MB) from https://download.geonames.org/export/dump/ together with
+      admin1CodesASCII.txt and countryInfo.txt, and unzip it into DIR yourself (allCountries.txt is about 1.5 GB;
+      nothing is downloaded or unzipped here). Takes about a minute and writes about 130 MB. Options:
+        --input DIR      the folder holding the three GeoNames files
+        --out FILE       where to write (default: places.lcpoi in the place names folder of the settings folder)
+        --min-pop N      smallest town kept, capitals always (default 1000)
+        --aliases N      other spellings kept per place (default 4)
+      Place names: GeoNames (geonames.org), CC-BY 4.0: keep that credit with the file.
   lightcraft-cli denoise-serve [OPTIONS]
       Run AI Denoise tiles for LightCraft on other computers (LIGHTCRAFT_DENOISE_URL=<this host>:7990 and
       LIGHTCRAFT_DENOISE_TOKEN there; see docs/denoise.md). Serves the installed model selected in Settings,
@@ -211,6 +222,7 @@ fn main() -> ExitCode {
         Some("merge") => merge(&args[1..]),
         Some("synth-merge") => synth_merge(&args[1..]),
         Some("controls") => controls(&args[1..]),
+        Some("places") => places(&args[1..]),
         Some("denoise-serve") => denoise_serve(&args[1..]),
         Some("calibrate") => calibrate(&args[1..]),
         Some("bench-cull") => bench_cull::run(&args[1..]),
@@ -1139,6 +1151,46 @@ fn controls(args: &[String]) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+/// `places build`: the places file from a GeoNames dump the user unzipped ([`lightcraft_engine::cmd::geocode::poi_build`]).
+fn places(args: &[String]) -> Result<(), String> {
+    use lightcraft_engine::cmd::geocode::poi_build::{self, Options};
+    if args.first().map(String::as_str) != Some("build") {
+        return Err("usage: lightcraft-cli places build --input DIR [--out FILE] [--min-pop N] [--aliases N]".into());
+    }
+    let (mut input, mut out, mut o) = (None, None, Options::default());
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => input = Some(std::path::PathBuf::from(take_value(args, &mut i, "--input")?)),
+            "--out" => out = Some(std::path::PathBuf::from(take_value(args, &mut i, "--out")?)),
+            "--min-pop" => o.min_pop = take_value(args, &mut i, "--min-pop")?.parse().map_err(|_| "--min-pop is a whole number")?,
+            "--aliases" => o.aliases = take_value(args, &mut i, "--aliases")?.parse().map_err(|_| "--aliases is a whole number")?,
+            other => return Err(format!("unknown option `{other}`")),
+        }
+        i += 1;
+    }
+    let input = input.ok_or("--input DIR is needed: the folder you unzipped the GeoNames dump into")?;
+    let out = match out {
+        Some(o) => o,
+        None => lightcraft_engine::config::config_dir().ok_or("no settings folder: give --out FILE")?.join("geonames").join("places.lcpoi"),
+    };
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut shown = 0;
+    let (c, bytes) = poi_build::build_dir(&input, &out, &o, &mut |done, total| {
+        let pct = (done * 100).checked_div(total).unwrap_or(0);
+        if pct >= shown + 10 {
+            shown = pct;
+            eprintln!("reading the dump: {pct}%");
+        }
+        true
+    })?;
+    println!("{}: {} towns and {} sights, {:.1} MB", out.display(), c.towns, c.sights, bytes as f64 / 1e6);
+    println!("Credit with the file: Place names: GeoNames (geonames.org), CC-BY 4.0");
     Ok(())
 }
 

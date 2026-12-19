@@ -253,3 +253,18 @@ fn clearing_the_pin_drops_the_box() {
     frames(&mut h, 2);
     assert!(widget(&h, "map:search:apply").is_none());
 }
+
+/// Given the saved setting says All places, When the app starts, Then the session uses the places file; and a
+/// change made through `map.placeSource` is saved with the settings.
+#[test]
+fn the_place_names_choice_is_kept_with_the_settings() {
+    let mut h = demo();
+    assert!(!h.app.session.place_names.all, "Towns of 15,000+ is the default");
+    h.app.ui.settings.map_places_all = true;
+    h.app.places_synced = false;
+    frames(&mut h, 2);
+    assert!(h.app.session.place_names.all, "taken from the settings at launch");
+    h.app.run("map.placeSource", json!({"all": false})).unwrap();
+    frames(&mut h, 2);
+    assert!(!h.app.ui.settings.map_places_all, "a change by command is saved with the settings");
+}

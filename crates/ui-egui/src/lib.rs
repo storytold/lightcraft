@@ -379,6 +379,8 @@ pub struct LightcraftApp {
     /// The app-wide background preparation settings were handed from the saved app settings to
     /// the session ([`Self::background_prep`]).
     prep_synced: bool,
+    /// The place names choice was handed from the saved app settings to the session.
+    places_synced: bool,
     /// The loupe's look-ahead: the photo it was made for, the direction of travel (+1 / -1), the
     /// catalog revision and the edge, so it is worked out again only when one of them changes.
     pub(crate) look_ahead: panels::detail::LookAhead,

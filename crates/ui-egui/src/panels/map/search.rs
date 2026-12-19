@@ -1,5 +1,5 @@
 //! The Map view's search field (top right): typed coordinates, or a place from the offline place
-//! names (`map.search`: the towns of the GeoNames list) as you type. The place
+//! names (`map.search`: towns, and with the places file peaks, museums, beaches…) as you type. The place
 //! picked centres the map and gets a search pin until Esc or the next search. It can then be written to
 //! the selected photos' place fields (`map.applyPlace`) from the box under the field, which carries the
 //! GeoNames credit.
@@ -70,6 +70,7 @@ fn zoom_for(kind: &str) -> f64 {
         "beach" => 14.0,
         "peak" => 13.0,
         "town" => 11.0,
+        "area" => 12.0,
         _ => 15.0,
     }
 }
