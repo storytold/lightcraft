@@ -5964,7 +5964,7 @@ dependencies = [
 name = "lightcraft-flickr"
 version = "0.23.0"
 dependencies = [
- "hmac",
+ "hmac 0.12.1",
  "lightcraft-fetch",
  "log",
  "serde",
@@ -8918,6 +8918,17 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]
