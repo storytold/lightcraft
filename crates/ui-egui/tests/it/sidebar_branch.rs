@@ -275,6 +275,7 @@ fn cmd_arrows_expand_and_collapse_all_subfolders_in_folders_and_local() {
     let raw_row = format!("source:local:{raw_s}");
     assert!(has(&h, &root_row), "Local root listed");
     click(&mut h, &root_row, false);
+    assert!(h.settle(T), "the focused Local root has its first listing before the shortcut");
     press_key(&mut h, "Right", &["cmd"]);
     assert!(h.step_until(T, |h| has(h, &raw_row)), "Cmd/Ctrl+Right expands nested Local subfolders");
     assert!(has(&h, &shoot_row));
@@ -341,6 +342,10 @@ fn folder_branch_hotkeys_appear_in_keyboard_shortcuts_and_rebind() {
     press_key(&mut h, "Right", &[]);
     assert!(has(&h, "source:libfolder:/lc-keymap/a"), "plain Right still expands one level");
     assert!(!has(&h, deepest), "rebound Shift+Left collapsed the descendants too");
+
+    h.app.run("app.setShortcut", json!({"id": "folder.expandAll", "shortcut": "Alt+1"})).unwrap();
+    press_key(&mut h, "1", &["alt"]);
+    assert!(has(&h, deepest), "the Alt-digit capture still routes the rebound command to the sidebar");
 }
 
 /// When keyboard focus moves in the Library sidebar without changing the selected folder,
@@ -396,7 +401,7 @@ fn cmd_arrows_operate_on_focused_item_not_selected_item() {
 
     click(&mut h, &format!("source:local:{a_s}"), false);
     press_key(&mut h, "Down", &[]);
-    frames(&mut h);
+    assert!(h.settle(T), "the newly focused Local row has its first listing");
     press_key(&mut h, "Right", &["cmd"]);
     assert!(h.step_until(T, |h| has(h, &b_raw)), "Cmd/Ctrl+Right expands focused Local root B");
     assert!(!has(&h, &a_child), "selected Local root A stays collapsed");
@@ -784,6 +789,10 @@ fn focused_folders_leaf_does_not_fall_back_to_selected_branch() {
     press_key(&mut h, "Right", &["cmd"]);
     press_key(&mut h, "Down", &[]);
     assert_eq!(h.app.session.library_folder.as_deref(), Some("/2025"), "Down moves focus only");
+    for params in [json!({"kind": "libraryFolder", "path": "/2025/01"}), json!({"path": "/2025/01"})] {
+        assert!(h.app.run("folder.expandAll", params).unwrap_err().contains("no subfolders"));
+    }
+
     let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
     assert_eq!(r["ok"], false, "the focused childless /2025/01 must refuse: {r}");
     assert!(has(&h, "source:libfolder:/2025/01"), "the selected parent stays expanded");
@@ -806,6 +815,11 @@ fn library_collapse_before_draw_wins_over_selection_reveal() {
     h.app.run("library.source", json!({"kind": "libraryFolder", "path": "/2025/02"})).unwrap();
     frames(&mut h);
     assert!(has(&h, "source:libfolder:/2025/02"), "a later selection still reveals its ancestors");
+
+    h.app.run("app.showInFolders", json!({"id": 1})).unwrap();
+    h.app.run("folder.collapseAll", json!({"kind": "libraryFolder", "path": "/2025"})).unwrap();
+    frames(&mut h);
+    assert!(!has(&h, "source:libfolder:/2025/01"), "a pending Show in Folders must not undo an explicit collapse");
 }
 
 #[test]
@@ -830,13 +844,37 @@ fn local_collapse_before_first_draw_is_not_undone_by_browse_reveal() {
     assert!(h.step_until(T, |h| has(h, &child)), "the place opens one level");
     assert!(h.settle(T));
     assert!(!has(&h, &format!("source:local:{}", browsed.display())), "recursive collapse also leaves the child closed");
+
+    h.app.run("library.source", json!({"kind": "all"})).unwrap();
+    frames(&mut h);
+    h.app.run("library.browse", json!({"path": browsed})).unwrap();
+    assert!(h.step_until(T, |h| has(h, &format!("source:local:{}", browsed.display()))), "a later browse of the same path reveals it again");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn focused_local_leaf_refuses_instead_of_acting_on_selected_folder() {
+    let root = std::env::temp_dir().join(format!("lc-local-leaf-{}", std::process::id()));
+    let child = root.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let mut h = start(Session::new());
+    h.app.run("local.addRoot", json!({"path": root})).unwrap();
+    click(&mut h, &format!("source:local:{}", root.display()), false);
+    h.app.run("folder.expandAll", json!({"kind": "local", "path": root})).unwrap();
+    let row = format!("source:local:{}", child.display());
+    assert!(h.step_until(T, |h| has(h, &row)));
+    press_key(&mut h, "Down", &[]);
+    let r = execute(&mut h, "folder.collapseAll", json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap_or_default().contains("no subfolders"), "{r}");
+    assert!(has(&h, &row), "the selected parent must stay expanded");
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
 #[test]
 fn local_branch_command_keeps_literal_backslashes_distinct_from_nested_folders() {
-    let root = std::env::temp_dir().join(format!("lc-local-backslash-{}\\", std::process::id()));
+    let root = std::env::temp_dir().join(format!("lc-local-backslash-{}", std::process::id()));
     let literal = root.join(r"a\b");
     let nested = root.join("a").join("b");
     std::fs::create_dir_all(literal.join("literal-child")).unwrap();

@@ -261,7 +261,7 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     let live = !measuring(ui) && ui.is_enabled();
     if live {
         if out.response.as_ref().is_some_and(egui::Response::has_focus) {
-            super::set_focused_folder(ui.ctx(), super::FocusedFolder::Leaf);
+            super::set_focused_folder(ui.ctx(), super::FocusedFolder::Header(section));
         }
         register(ui, format!("{widget}:{id}"), r);
         if let Some(count) = out.shown.first().and_then(|row| row.count) {

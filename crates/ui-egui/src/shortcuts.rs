@@ -633,7 +633,7 @@ fn to_craft_chord(ctx: &egui::Context, m: Modifiers, k: Key) -> Option<craft::ke
 }
 
 fn folder_branch_shortcuts_live(app: &LightcraftApp, ctx: &egui::Context) -> bool {
-    !app.ui.fullscreen
+    crate::panels::left::library_visible(app)
         && app.ui.dialog.is_none()
         && app.ui.name_edit.is_none()
         && app.recording_shortcut.is_none()
@@ -646,7 +646,6 @@ fn folder_branch_shortcuts_live(app: &LightcraftApp, ctx: &egui::Context) -> boo
         && !crate::panels::map::locations::row_has_focus(ctx)
         && !crate::widgets::slider_has_focus(ctx)
         && !crate::canvas_keys::has_focus(ctx)
-        && crate::docking::exposed(app, crate::docking::Panel::Library)
 }
 
 /// Holds the active modified shortcuts for `folder.expandAll` and `folder.collapseAll` so the
