@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Stacks added to albums keep all their photos
+- A collapsed stack added to an album now brings every photo in the stack: dragged onto an album, with Add to Album,
+  with B (Add to Target Album, the Quick Collection unless another album is the target) and with New Album's Include
+  selected photos. B on a collapsed stack that's all in the album takes the whole stack out. This holds when a filter
+  hides the stack's top photo too. Before, only one photo went in, and the album still showed the stack badge until
+  the stack was ungrouped (issue #4977).
+
 ### Automatic sources for spots near a photo's edge
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can

@@ -1087,7 +1087,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Album",
             ["File"],
             None,
-            "{name, parent?: folderId, folder?: bool, addSelected?: bool, ids?: photo ids (instead of the selection)} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
+            "{name, parent?: folderId, folder?: bool, addSelected?: bool (a collapsed stack brings all its photos), ids?: photo ids (instead of the selection, exactly these)} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Untitled Album").trim().to_string();
@@ -1101,7 +1101,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else if let Some(ids) = crate::cmd::photo_ids(p, "album.create")? {
                     album_targets(s, ids)
                 } else if bool_or(p, "addSelected", false) {
-                    album_targets(s, s.selected())
+                    album_targets(s, s.selected_with_stacks())
                 } else {
                     (vec![], 0)
                 };
@@ -1396,12 +1396,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Add to Album",
                 ["Photo"],
                 None,
-                "{id: albumId, ids?: [photoIds]} (default: selection) → {added, skipped}; Local photos are skipped (albums hold library photos), only Local ones is an error; ids the library doesn't have are dropped; nothing new to add changes nothing (no undo step)",
+                "{id: albumId, ids?: [photoIds]} (default: selection, where a collapsed stack brings all its photos) → {added, skipped}; Local photos are skipped (albums hold library photos), only Local ones is an error; ids the library doesn't have are dropped; nothing new to add changes nothing (no undo step)",
                 has_library_selection,
                 |s, p| {
                     crate::cmd::enabled_unless_ids(s, p, "album.addPhotos", has_library_selection)?;
                     let id = album_param(p, "id", "album.addPhotos")?;
-                    let targets = crate::cmd::photo_ids(p, "album.addPhotos")?.unwrap_or_else(|| s.selected());
+                    // a collapsed stack in the selection is all its photos: else the album would show the stack
+                    // with only its top photo in it (issue #4977)
+                    let targets = crate::cmd::photo_ids(p, "album.addPhotos")?.unwrap_or_else(|| s.selected_with_stacks());
                     let al = s.catalog.album(id).ok_or_else(|| bad("album.addPhotos", "no such album"))?;
                     if al.is_smart() || al.folder {
                         return Err(bad("album.addPhotos", "smart albums and folders can't hold photos"));
@@ -1435,14 +1437,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Add to Target Album",
                 [],
                 None,
-                "{ids?} — B: adds the photos to the target album (the Quick Collection unless one is set), or removes them when they're all in it → {album, added, toggled, skipped}; Local photos are skipped, ids the library doesn't have are dropped (none left: nothing changes and `added` is null)",
+                "{ids?} (default: selection, where a collapsed stack brings all its photos) — B: adds the photos to the target album (the Quick Collection unless one is set), or removes them when they're all in it → {album, added, toggled, skipped}; Local photos are skipped, ids the library doesn't have are dropped (none left: nothing changes and `added` is null)",
                 has_library_selection,
                 |s, p| {
                     crate::cmd::enabled_unless_ids(s, p, "album.toggleTarget", has_library_selection)?;
                     let targets = album_targets_or_err(
                         s,
                         "album.toggleTarget",
-                        crate::cmd::photo_ids(p, "album.toggleTarget")?.unwrap_or_else(|| s.selected()),
+                        crate::cmd::photo_ids(p, "album.toggleTarget")?.unwrap_or_else(|| s.selected_with_stacks()),
                     )?;
                     let (targets, skipped) = targets;
                     // nothing left to toggle (every id named is gone): no album is made or changed
