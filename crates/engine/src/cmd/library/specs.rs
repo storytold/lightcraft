@@ -1406,10 +1406,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 |s, p| {
                     crate::cmd::enabled_unless_ids(s, p, "album.addPhotos", has_library_selection)?;
                     let id = album_param(p, "id", "album.addPhotos")?;
-                    // photos that are there: an album doesn't list one that is gone (a selection
-                    // dragged here after an undo took one of its photos away)
-                    let mut targets = crate::cmd::photo_ids(p, "album.addPhotos")?.unwrap_or_else(|| s.selected());
-                    targets.retain(|t| s.catalog.photo(*t).is_some());
+                    let targets = crate::cmd::photo_ids(p, "album.addPhotos")?.unwrap_or_else(|| s.selected());
                     let al = s.catalog.album(id).ok_or_else(|| bad("album.addPhotos", "no such album"))?;
                     if al.is_smart() || al.folder {
                         return Err(bad("album.addPhotos", "smart albums and folders can't hold photos"));
