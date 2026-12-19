@@ -340,9 +340,7 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
         show_result(app);
     }
     let imported = matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) && value.get("error").is_none();
-    // the originals this import couldn't find (not every photo missing in the library)
-    let missing_after_import =
-        imported.then(|| value.get("report").unwrap_or(&value)["missing"].as_array().cloned()).flatten().filter(|m| !m.is_empty());
+    let missing_after_import = missing_after_import(imported, &value);
     // a count that only decides whether a new library is made goes on to the import when an original matches
     settle(app, ctx, task, value, message);
     // several catalogs chosen: the next one merges into the library this one went into; a cancelled or failed
@@ -358,9 +356,22 @@ fn terminal(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, 
             }
         }
     }
-    // Settings ▸ Missing photos: the originals the import couldn't find are looked for on the other drives (once the
-    // batch's other catalogs are in, when several were chosen)
-    if let Some(paths) = missing_after_import.filter(|_| app.ui.settings.missing_other_drives_auto) {
+    search_after_import(app, ctx, missing_after_import);
+}
+
+/// The originals a finished import couldn't find (not every photo missing in the library): `None` when it didn't
+/// import or found them all.
+fn missing_after_import(imported: bool, value: &Value) -> Option<Vec<Value>> {
+    if !imported {
+        return None;
+    }
+    value.get("report").unwrap_or(value)["missing"].as_array().filter(|m| !m.is_empty()).cloned()
+}
+
+/// Settings ▸ Missing photos: the originals the import couldn't find are looked for on the other drives (once the
+/// batch's other catalogs are in, when several were chosen).
+fn search_after_import(app: &mut LightcraftApp, ctx: &egui::Context, missing: Option<Vec<Value>>) {
+    if let Some(paths) = missing.filter(|_| app.ui.settings.missing_other_drives_auto) {
         search_other_drives(app, ctx, paths);
     }
 }
