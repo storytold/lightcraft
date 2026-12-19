@@ -872,7 +872,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Resize Face Box",
             [],
             None,
-            "{id?, index, rect: {x0, y0, x1, y1}} — set one face / pet region's box (normalized, in the photo's upright frame; clamped to the photo, at least 0.5 % each way) in the catalog; undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
+            "{id?, index, rect: {x0, y0, x1, y1}} — set one face / pet region's box in the catalog (normalized in the upright frame, clamped to the photo). Each dimension must be at least 0.5 % unless already smaller, in which case it can stay the same or grow. Undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
             always,
             |s, p| {
                 const C: &str = "photo.setRegion";
@@ -890,11 +890,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let (a, b, c, d) = (num("x0")?, num("y0")?, num("x1")?, num("y1")?);
                 let (x0, x1) = (a.min(c).clamp(0.0, 1.0), a.max(c).clamp(0.0, 1.0));
                 let (y0, y1) = (b.min(d).clamp(0.0, 1.0), b.max(d).clamp(0.0, 1.0));
-                if x1 - x0 < 0.005 || y1 - y0 < 0.005 {
-                    return Err(bad(C, "the box would be too small"));
-                }
                 let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
                 let region = meta.regions.get_mut(index).ok_or_else(|| bad(C, "no such region"))?;
+                // Inverting a rotation or flip can round either edge by a few ulps,
+                // both at the minimum size and when moving a smaller imported box.
+                let fits = |size: f64, old: f64| {
+                    let minimum = if old > 0.0 { old.min(0.005) } else { 0.005 };
+                    size > 0.0 && size + 4.0 * f64::EPSILON >= minimum
+                };
+                if !fits(x1 - x0, region.rect.width()) || !fits(y1 - y0, region.rect.height()) {
+                    return Err(bad(C, "the box would be too small"));
+                }
                 region.rect = lightcraft_geom::Rect { x0, y0, x1, y1 };
                 s.commit("Resize Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
                 s.skip_auto_write = true;
