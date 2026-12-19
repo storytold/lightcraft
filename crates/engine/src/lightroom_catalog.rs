@@ -54,7 +54,7 @@ pub(crate) fn number_for_job(r: &Row, k: &str) -> i64 {
     number(r, k)
 }
 /// The photo a side-table row (develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
-/// its `image` as a whole number, or `None` when that is missing, NULL, text or a fraction. [`number`] would read
+/// its `image` as a whole number, or `None` when that is missing, NULL, text, a fraction or outside the 64-bit integer range. [`number`] would read
 /// those as 0, giving the row to a photo whose `id_local` is 0, and 2.5 as 2, giving it to photo 2.
 fn image_of(r: &Row) -> Option<i64> {
     let n = r.get("image")?.as_number()?;
@@ -173,9 +173,13 @@ impl Reader {
                             row.insert(column.clone(), Value::String(text));
                         }
                         Err(why) => {
-                            // as in `xmp_table_within`: a row that names no photo is reported under its table
-                            let label = image_of(&row).map_or_else(|| name.to_string(), |image| format!("image {image}"));
-                            warnings.push(format!("{label}: {what} {}: {why}; archived without its settings", number(&row, "id_local")));
+                            // as in `xmp_table_within`: a row that names no photo is reported under its table, and
+                            // is skipped (`by_image` leaves it out), not archived
+                            let (label, outcome) = match image_of(&row) {
+                                Some(image) => (format!("image {image}"), "archived without its settings"),
+                                None => (name.to_string(), "skipped"),
+                            };
+                            warnings.push(format!("{label}: {what} {}: {why}; {outcome}", number(&row, "id_local")));
                         }
                     }
                 }

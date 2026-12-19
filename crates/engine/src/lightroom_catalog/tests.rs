@@ -2905,12 +2905,12 @@ fn undecodable_settings_are_reported_under_their_own_image() {
         catalog.warnings,
         [
             "image 1: history step 1: truncated settings header; archived without its settings",
-            "Adobe_libraryImageDevelopHistoryStep: history step 2: truncated settings header; archived without its settings",
-            "Adobe_libraryImageDevelopHistoryStep: history step 3: truncated settings header; archived without its settings",
+            "Adobe_libraryImageDevelopHistoryStep: history step 2: truncated settings header; skipped",
+            "Adobe_libraryImageDevelopHistoryStep: history step 3: truncated settings header; skipped",
             "Adobe_libraryImageDevelopHistoryStep: 2 records skipped; their image is not a photo id",
             "image 1: snapshot 1: truncated settings header; archived without its settings",
-            "Adobe_libraryImageDevelopSnapshot: snapshot 2: truncated settings header; archived without its settings",
-            "Adobe_libraryImageDevelopSnapshot: snapshot 3: truncated settings header; archived without its settings",
+            "Adobe_libraryImageDevelopSnapshot: snapshot 2: truncated settings header; skipped",
+            "Adobe_libraryImageDevelopSnapshot: snapshot 3: truncated settings header; skipped",
             "Adobe_libraryImageDevelopSnapshot: 2 records skipped; their image is not a photo id",
         ]
     );

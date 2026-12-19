@@ -111,7 +111,7 @@ The in-tree, read-only Rust SQLite B-tree reader follows SQLite's public file-fo
 specification; it introduces no dependency or C runtime.
 Optional history, keyword and collection tables that exceed limits are skipped with warnings;
 required photo tables still report errors. A develop settings, metadata, keyword, history, snapshot or
-collection member record whose `image` is not a whole number (missing, NULL, text or a fraction)
+collection member record whose `image` is not a whole number (missing, NULL, text, a fraction or outside the 64-bit integer range)
 belongs to no photo: it is left out, with one warning per table; a collection member stays in the
 recovery archive but joins no album. A record whose `image` is a whole number naming no photo in
 the catalog is still dropped without a warning. Unrelated unsupported schemas are ignored. A needed
