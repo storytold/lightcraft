@@ -144,6 +144,19 @@ fn translation_gaps() {
     }
 }
 
+/// `ci --shard`'s `-p PKG` / `--package PKG` options: the package names and the indexes of their
+/// values in `args`, so the unknown-option check skips them.
+fn package_args(args: &[&str]) -> Result<(std::collections::BTreeSet<String>, Vec<usize>), String> {
+    let mut packages = std::collections::BTreeSet::new();
+    let mut values = Vec::new();
+    for (i, a) in args.iter().enumerate().filter(|(_, a)| matches!(**a, "-p" | "--package")) {
+        let name = args.get(i + 1).ok_or_else(|| format!("ci: {a} needs a package name"))?;
+        packages.insert((*name).to_owned());
+        values.push(i + 1);
+    }
+    Ok((packages, values))
+}
+
 pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let hardware = args.contains(&"--hardware");
     let print_md = args.contains(&"--summary-md");
@@ -154,15 +167,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let shard_at = args.iter().position(|a| *a == "--shard");
     let shard =
         shard_at.map(|i| args.get(i + 1).copied().ok_or_else(|| "ci: --shard needs k/N".to_owned()).and_then(shard::parse_shard)).transpose()?;
-    let mut packages = std::collections::BTreeSet::new();
-    let mut package_values = Vec::new();
-    for (i, a) in args.iter().enumerate() {
-        if matches!(*a, "-p" | "--package") {
-            let name = args.get(i + 1).ok_or_else(|| format!("ci: {a} needs a package name"))?;
-            packages.insert((*name).to_owned());
-            package_values.push(i + 1);
-        }
-    }
+    let (packages, package_values) = package_args(args)?;
     let unknown = args.iter().enumerate().find(|(i, a)| {
         !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "-p" | "--package")
             && base_at.is_none_or(|b| *i != b + 1)
