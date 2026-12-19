@@ -110,6 +110,10 @@ const PRIORITY: u32 = 80;
 /// readout is on and the pointer is over the photo (only then: the readout alone costs no render
 /// while the pointer is elsewhere). Only the pass that draws for real asks.
 pub(crate) fn request_frame(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId) {
+    // the Lab histogram, drawn just above, has asked for this same frame already
+    if app.ui.histogram && app.ui.histogram_mode == crate::state::HistogramMode::Lab {
+        return;
+    }
     let needed = !app.ui.scopes.is_empty() || (app.ui.pixel_values && hovered_point(app, ui.ctx()).is_some());
     if needed && crate::panels::detail::host::live(ui) {
         request(app, id);
@@ -191,10 +195,11 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
 
 /// Ask for the scopes' render of `id` as the loupe shows it: cropped, soft-proofed and with hidden
 /// grading wheels hidden, a draft while a control is being dragged, in the scopes' colour space.
-fn request(app: &mut LightcraftApp, id: PhotoId) {
-    if let Some(job) = job(app, id) {
-        app.renderer.request(Slot::Scopes, job, PRIORITY);
-    }
+pub(crate) fn request(app: &mut LightcraftApp, id: PhotoId) -> Option<u64> {
+    let job = job(app, id)?;
+    let key = job.key;
+    app.renderer.request(Slot::Scopes, job, PRIORITY);
+    Some(key)
 }
 
 /// The job that makes the scopes' frame of `id`.
