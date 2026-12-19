@@ -1508,6 +1508,7 @@ mod tests_format_table {
             ATTENUATION_FORMAT_VERSION,
             MISSING_FORMAT_VERSION,
             START_STEP_FORMAT_VERSION,
+            FILM_FORMAT_VERSION,
         ];
         let mut sorted = versions.to_vec();
         sorted.sort_unstable();
@@ -1522,8 +1523,9 @@ mod tests_format_table {
         let source = include_str!("journal.rs");
         let rows: Vec<u32> = source
             .lines()
-            .filter_map(|line| line.strip_prefix("//! | "))
-            .filter_map(|rest| rest.split(" |").next())
+            .filter_map(|line| line.strip_prefix("//!"))
+            .filter_map(|rest| rest.trim_start().strip_prefix('|'))
+            .filter_map(|rest| rest.split('|').next())
             .filter_map(|cell| cell.trim().parse::<u32>().ok())
             .collect();
         assert!(!rows.is_empty(), "no format table rows found");
