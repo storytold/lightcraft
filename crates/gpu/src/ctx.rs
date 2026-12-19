@@ -1312,6 +1312,70 @@ mod tests {
         assert!(super::MODULES.iter().all(|m| !m.src.contains("select(e, lut_hold(")));
     }
 
+    /// The calls of `lut_hold` in finish module source `src`, and how many of them can run outside the clipping-HDR
+    /// condition: not inside the accept side of an `if (clips)`, `clips` being the entry point's
+    /// `hdr && pu(F_LUT_CLIP) != 0u` (a call in any other function can't be traced to it, so it counts as outside).
+    fn holds_outside_clipping_hdr(src: &str) -> (usize, usize) {
+        use wgpu::naga::{Block, Expression, Function, Handle, Statement};
+        fn walk(b: &Block, hold: Handle<Function>, clips: Option<Handle<Expression>>, guarded: bool, n: &mut (usize, usize)) {
+            for st in b.iter() {
+                match st {
+                    Statement::Call { function, .. } if *function == hold => {
+                        n.1 += 1;
+                        if !guarded {
+                            n.0 += 1;
+                        }
+                    }
+                    Statement::If { condition, accept, reject } => {
+                        walk(accept, hold, clips, guarded || Some(*condition) == clips, n);
+                        walk(reject, hold, clips, guarded, n);
+                    }
+                    Statement::Block(inner) => walk(inner, hold, clips, guarded, n),
+                    Statement::Loop { body, continuing, .. } => {
+                        walk(body, hold, clips, guarded, n);
+                        walk(continuing, hold, clips, guarded, n);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| walk(&c.body, hold, clips, guarded, n)),
+                    _ => {}
+                }
+            }
+        }
+        assert!(src.contains("let hdr = peak > 1.0;"), "the entry point's `hdr` is the render's");
+        assert!(src.contains("let clips = hdr && pu(F_LUT_CLIP) != 0u;"), "`clips` is the clipping-HDR condition");
+        let module = wgpu::naga::front::wgsl::parse_str(src).unwrap();
+        let hold = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("lut_hold")).unwrap().0;
+        let mut n = (0, 0);
+        for (_, f) in module.functions.iter() {
+            walk(&f.body, hold, None, false, &mut n);
+        }
+        for e in &module.entry_points {
+            let clips = e.function.named_expressions.iter().find(|(_, name)| name.as_str() == "clips").map(|(h, _)| *h);
+            walk(&e.function.body, hold, clips, false, &mut n);
+        }
+        n
+    }
+
+    /// Every `lut_hold` call in the finish kernel runs only under the clipping-HDR condition (`clips`): a hold under
+    /// another condition (the table being on, or HDR alone), even in a branch of its own, holds colours a table that
+    /// extends its space, or an SDR render, must keep. The check itself is shown to catch such a hold.
+    #[test]
+    fn the_finish_kernel_holds_to_a_tables_space_only_for_a_table_that_clips_in_hdr() {
+        let finish = super::MODULES.iter().find(|m| m.src.contains("fn lut_hold(")).unwrap();
+        let src = super::module_source(finish, &super::constants());
+        let (outside, calls) = holds_outside_clipping_hdr(&src);
+        assert!(calls > 0, "the kernel holds a colour somewhere");
+        assert_eq!(outside, 0, "`lut_hold` runs outside the clipping-HDR condition");
+        let guarded = "if (clips) {\n            held = lut_hold(e);";
+        assert!(src.contains(guarded), "the hold the check is shown against");
+        for (name, moved) in [
+            ("under the table being on", "if (pu(F_LUT) != 0u) {\n            held = lut_hold(e);"),
+            ("under HDR alone", "if (hdr) {\n            held = lut_hold(e);"),
+            ("for every pixel", "held = lut_hold(e);\n        if (clips) {"),
+        ] {
+            assert!(holds_outside_clipping_hdr(&src.replace(guarded, moved)).0 > 0, "a hold {name} is caught");
+        }
+    }
+
     #[test]
     fn limits_override_parses() {
         assert_eq!(super::parse_limits("webgpu"), Some((128 << 20, 256 << 20)));
