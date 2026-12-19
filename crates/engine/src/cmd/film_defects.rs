@@ -299,7 +299,8 @@ pub(crate) fn run_capped(
     };
     // a finding inside an existing spot's footprint is left out, so a second run adds only what the
     // cap left out of the first
-    let existing: Vec<(Vec<Point>, f64)> = plan.settings.spots.iter().map(|sp| (sp.points.clone(), sp.size * long)).collect();
+    let existing: Vec<(Vec<Point>, f64)> =
+        plan.settings.spots.iter().filter(|sp| sp.opacity > 0.0).map(|sp| (sp.points.clone(), sp.size * long)).collect();
     let duplicates = std::cell::Cell::new(0usize);
     let within = |q: &(f32, f32)| polygon.as_ref().is_none_or(|poly| in_convex(poly, norm(*q)));
     let covered = |q: &(f32, f32)| {
@@ -364,16 +365,22 @@ pub(crate) fn run_capped(
         duplicates.set(duplicates.get() + usize::from(covered && kept.is_empty()));
         kept
     };
-    let (pieces, capped, unsourced) = film_dust::pieces(img, &found.findings, &found.avoid, min_r, max_r, max_spots, &refine);
-    let spots = pieces
-        .iter()
-        .filter_map(|piece| {
-            let (q, d) = (*piece.points.first()?, piece.offset?);
-            let (a, b) = (norm(q), norm((q.0 + d.0, q.1 + d.1)));
-            let points: Vec<Point> = piece.points.iter().map(|q| norm(*q)).collect();
-            Some(Planned { points, size: f64::from(piece.radius) / long, source: Point::new(b.x - a.x, b.y - a.y) })
-        })
-        .collect();
+    let (pieces, capped, mut unsourced) = film_dust::pieces(img, &found.findings, &found.avoid, min_r, max_r, max_spots, &refine);
+    let mut spots = Vec::with_capacity(pieces.len());
+    for piece in &pieces {
+        let (Some(q), Some(d)) = (piece.points.first(), piece.offset) else { continue };
+        let (a, b) = (norm(*q), norm((q.0 + d.0, q.1 + d.1)));
+        let source = Point::new(b.x - a.x, b.y - a.y);
+        // the warp may scale the picture: the spot scales with the distance to its source, which stays as clear as on the scan
+        let away = (source.x * ow).hypot(source.y * oh);
+        let size = (f64::from(piece.radius) * away / f64::from(d.0.hypot(d.1)) / long).clamp(SPOT_SIZE.0, SPOT_SIZE.1);
+        // (a spot has a least size, and in a picture scaled down far enough that reaches its source)
+        if away < 2.0 * size * long {
+            unsourced += 1;
+            continue;
+        }
+        spots.push(Planned { points: piece.points.iter().map(|q| norm(*q)).collect(), size, source });
+    }
     Ok(Detected {
         spots,
         findings: found.findings.len(),

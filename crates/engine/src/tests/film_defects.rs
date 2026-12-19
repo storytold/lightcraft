@@ -332,6 +332,36 @@ fn a_spot_follows_an_upright_that_is_not_solved_yet() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// In a picture that Geometry scales down, a spot shrinks with it and its source stays clear of it.
+#[test]
+fn a_spot_scales_with_the_geometry() {
+    let (mut s, id, dir) = session("scale");
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.geometry.scale = 50.0;
+    s.set_develop(id, d, "scale").unwrap();
+    s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+    let d = s.develop_of(id).unwrap();
+    assert!(!d.spots.is_empty());
+    for sp in &d.spots {
+        let o = sp.source_offset.unwrap();
+        let away = (o.x * W as f64).hypot(o.y * H as f64);
+        assert!(away >= 2.0 * sp.size * W as f64, "the source is {away} px away from a spot of radius {} px", sp.size * W as f64);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A spot with no opacity heals nothing, so the speck under it is still found.
+#[test]
+fn a_transparent_spot_does_not_cover_a_defect() {
+    let (mut s, id, dir) = session_with("transparent", scan_of(&[(250.0, 120.0)], false));
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.spots.push(lightcraft_develop::Spot { opacity: 0.0, ..spot_at(250.0, 120.0) });
+    s.set_develop(id, d, "spot").unwrap();
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+    assert_eq!(r["added"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A smart preview standing in for an offline original is refused rather than searched.
 #[test]
 fn a_smart_preview_is_not_searched() {
