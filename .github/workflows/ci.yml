@@ -3,8 +3,9 @@ name: CI
 # Quality gates for every push to main and every pull request, through the suite's shared gate
 # workflow in craft-common-actions: a lint leg runs `cargo xtask ci --lint` and four test legs run
 # `cargo xtask ci --shard k/4`, which together are `cargo xtask ci`. The lint leg is its own check
-# (`gate / lint (ubuntu-24.04)`), next to `gate / gate (ubuntu-24.04)` for the shards; the nightly
-# candidate policy requires both (.github/nightly-signing-policy.json).
+# (`gate / lint (<os>)`), next to `gate / gate (<os>)` for the shards. Pushes and manual runs on main
+# use the `artcraft-k8s-main` runner and everything else `ubuntu-24.04`; the nightly candidate policy
+# (.github/nightly-signing-policy.json) requires the two `artcraft-k8s-main` checks on main commits.
 on:
   push:
     branches: [main]
@@ -24,6 +25,7 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      os: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && '["artcraft-k8s-main"]' || '["ubuntu-24.04"]' }}
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       # The lint checks (fmt, clippy, heif, parity, layers, assets, roots, wasm) on their own leg, beside the tests.
