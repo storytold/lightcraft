@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Find missing photos on another drive
+- File ▸ Find Missing Photos on Other Drives looks for each missing photo at the same path on the other drives: another
+  drive letter on Windows, or another disk under /Volumes, /media or /mnt. A library whose drive letter changed, or whose
+  photos are on a copy of the disk, finds them again without searching folder by folder. A file is relinked only when
+  something proves it is the photo: its content matches (the whole-file comparison, on by default, when the library
+  knows it), or both its size and the capture time in its header match. A content match wins over a capture time edited
+  since. A file that only has the right name or another capture time, and look-alikes on several drives, are reported
+  as not sure and left for you to confirm, never guessed. The relink is one undo step.
+- After a Lightroom catalog import, the originals it couldn't find are looked for this way automatically. Both are
+  in Settings ▸ General ▸ Missing photos. A catalog gives no file size or content for an original the import couldn't
+  read, so a file found for one of those is reported as not confirmed, for you to check with Locate, not relinked.
+
 ### Automatic sources for spots near a photo's edge
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
