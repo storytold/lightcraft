@@ -2616,6 +2616,201 @@ fn dng_colour_renders_like_the_raws_starting_colour() {
     }
 }
 
+/// A fitted tone whose middle segment is far steeper than its neighbours must reach the render and the DNG tags
+/// with that jump spread out: a narrow steep segment passes `starting_colour_at` and `dng_colour` unchanged today and
+/// renders as a posterised step.
+#[test]
+fn fitted_tone_steep_segment_is_smoothed() {
+    use lightcraft_raw::color::camera_transform_of;
+
+    // A smooth base tone with one knot jumped upward: the segment into the jump is far steeper
+    // (elasticity ~14) than the base (~1) and than the segment after it.
+    let base = |x: f32| 0.3 * x / (x + 0.18);
+    let xs: [f32; 32] = std::array::from_fn(|i| 0.005 * 1.13f32.powi(i as i32));
+    let stepped: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let y = base(xs[i]) * if i >= 17 { 5.0 } else { 1.0 };
+        [xs[i], y.min(0.95)]
+    });
+    let fitted_tone = CameraTone::new(stepped).unwrap();
+    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone: fitted_tone, hue_sat: None };
+    // The fit is accepted unchanged today: the steep segment's elasticity is ~14, far above the smooth base's ~1.
+    let elasticity = |w: &[[f32; 2]]| {
+        ((f64::from(w[1][1]) + ELASTICITY_BLACK) / (f64::from(w[0][1]) + ELASTICITY_BLACK)).ln() / (f64::from(w[1][0]) / f64::from(w[0][0])).ln()
+    };
+    let peak = fitted.tone.knots().windows(2).map(elasticity).fold(0.0f64, f64::max);
+    assert!(peak > 8.0, "the synthetic curve must reproduce the steep segment: {peak}");
+    let smooth_peak =
+        stepped.windows(2).filter(|w| !(w[0] == [xs[16], stepped[16][1]] || w[0] == [xs[17], stepped[17][1]])).map(elasticity).fold(0.0f64, f64::max);
+    assert!(smooth_peak < 4.0, "away from the jump the base curve is not steep: {smooth_peak}");
+
+    // 1. The render: `starting_colour_at` must not hand the fitted tone through unchanged.
+    let t = camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
+    let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+    let fitted_for_render = fitted.clone();
+    let (xy, fitted_t, look) = starting_colour_at(
+        false,
+        &mut raw,
+        |_, _| (Some(fitted_for_render), false),
+        |_, _| panic!("no monochrome fit after an accepted fit"),
+        |_, _| panic!("no dark tone fit after an accepted fit"),
+    );
+    let _ = (xy, fitted_t);
+    // The way this fix is verified may be `starting_colour_at` (module-internal) smoothing the look, or
+    // `dng_colour` smoothing it for the tags; the render path is pinned here, and the tags are pinned below.
+    let rendered_look = look.expect("the fitted look reaches the render");
+    let rendered = rendered_look.tone;
+    let rendered_knots = rendered.knots();
+    let worst_change = rendered_knots.windows(3).map(|w| (elasticity(&[w[1], w[2]]) - elasticity(&[w[0], w[1]])).abs()).fold(0.0f64, f64::max);
+    assert!(
+        worst_change < 6.0,
+        "a narrow steep segment reaches the render unsmoothed: adjacent-segment elasticity changes by {worst_change} (segment elasticities {:?})",
+        rendered_knots.windows(2).map(elasticity).collect::<Vec<_>>()
+    );
+
+    // 2. The DNG tags: the render's look, as `starting_colour_tags` hands it to `dng_colour`, carries no steep segment.
+    let dng = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&rendered_look)).unwrap();
+    let tagged =
+        crate::files::dng_tone_curve(dng.profile.tone_curve.as_ref().expect("the look's tone curve as tags")).expect("the tagged tone curve");
+    let tagged_knots = tagged.knots();
+    let tagged_change = tagged_knots.windows(3).map(|w| (elasticity(&[w[1], w[2]]) - elasticity(&[w[0], w[1]])).abs()).fold(0.0f64, f64::max);
+    assert!(
+        tagged_change < 6.0,
+        "a narrow steep segment reaches the DNG tags unsmoothed: adjacent-segment elasticity changes by {tagged_change} (segment elasticities {:?})",
+        tagged_knots.windows(2).map(elasticity).collect::<Vec<_>>()
+    );
+}
+
+/// The look `starting_colour_at` hands the render for a fitted `tone`, and the tags' tone curve read back from it.
+fn rendered_and_tagged(tone: CameraTone) -> (CameraTone, lightcraft_raw::profile::ToneCurve) {
+    use lightcraft_raw::color::camera_transform_of;
+
+    let t = camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
+    let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone, hue_sat: None };
+    let (_, _, look) = starting_colour_at(
+        false,
+        &mut raw,
+        |_, _| (Some(fitted), false),
+        |_, _| panic!("no monochrome fit after an accepted fit"),
+        |_, _| panic!("no dark tone fit after an accepted fit"),
+    );
+    let look = look.expect("the fitted look reaches the render");
+    let dng = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&look)).unwrap();
+    let tagged = dng.profile.tone_curve.expect("the look's tone curve as tags");
+    (look.tone, tagged)
+}
+
+/// The shape of issue #5186: a narrow band (0.020 to 0.031) whose linear slope is about 5.8, flanked by flat
+/// segments, every segment well under the elasticity bound of the fits. The band holds `inside` knots of its own
+/// (a quantile fit bunches knots where the image has content).
+fn spike_tone(inside: usize) -> CameraTone {
+    let xs: [f32; 32] = std::array::from_fn(|i| match i {
+        0..=15 => 0.020 * 0.8f32.powi(15 - i as i32),
+        _ if i < 16 + inside => 0.020 * (0.031f32 / 0.020).powf((i - 15) as f32 / (inside + 1) as f32),
+        _ => 0.031 * 1.25f32.powi((i - 16 - inside) as i32),
+    });
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| [xs[i], 0.418 * xs[i].powf(0.6) + 0.0513 * ((xs[i] - 0.020) / 0.011).clamp(0.0, 1.0)]);
+    CameraTone::new(knots).unwrap()
+}
+
+/// A narrow steep band between flat segments is under the fits' elasticity bound but still posterises: the render
+/// and the tags must spread it, keeping the knots away from it where they are.
+#[test]
+fn fitted_tone_narrow_slope_spike_is_spread() {
+    for inside in [0, 1, 3] {
+        assert_spike_spread(inside);
+    }
+}
+
+fn assert_spike_spread(inside: usize) {
+    let linear_slope = |w: &[[f32; 2]]| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]);
+    // the steepest linear slope around the band (the toe below it is steep in its own right)
+    let max_slope =
+        |tone: &CameraTone| tone.knots().windows(2).filter(|w| w[0][0] >= 0.012 && w[1][0] <= 0.06).map(linear_slope).fold(0.0f32, f32::max);
+    let fitted = spike_tone(inside);
+    assert!(max_slope(&fitted) > 5.0, "the synthetic curve ({inside} knots in the band) must carry the band's steep slope: {}", max_slope(&fitted));
+    let (rendered, tagged) = rendered_and_tagged(fitted);
+    assert!(
+        max_slope(&rendered) < max_slope(&fitted),
+        "the band's linear slope ({inside} knots in the band) reaches the render: {}",
+        max_slope(&rendered)
+    );
+    assert!(rendered.knots().windows(2).all(|w| w[1][1] >= w[0][1]), "the smoothed curve stays monotone");
+    for (a, b) in fitted.knots().iter().zip(rendered.knots()) {
+        assert_eq!(a[0], b[0], "the scene knots do not move");
+    }
+    assert_eq!(fitted.knots()[0], rendered.knots()[0]);
+    assert_eq!(fitted.knots()[31], rendered.knots()[31]);
+    // read back as LightCraft does (32 knots over 12 stops), against the tags of the unsmoothed look
+    let tagged = crate::files::dng_tone_curve(&tagged).expect("the tagged tone curve");
+    let t = lightcraft_raw::color::camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
+    let plain = CameraLook { matrix: Mat3::IDENTITY, tone: fitted, hue_sat: None };
+    let plain = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&plain)).unwrap();
+    let plain = crate::files::dng_tone_curve(plain.profile.tone_curve.as_ref().unwrap()).expect("the unsmoothed tone curve");
+    assert!(
+        max_slope(&tagged) < max_slope(&plain),
+        "the band's linear slope ({inside} knots in the band) reaches the DNG tags: {} vs {}",
+        max_slope(&tagged),
+        max_slope(&plain)
+    );
+}
+
+/// A smooth camera curve, with no band steeper than its neighbours, keeps its knots in the render, and the tags
+/// carry the render's curve sampled densely.
+#[test]
+fn fitted_tone_smooth_curve_is_unchanged() {
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let x = 0.005 * 1.13f32.powi(i as i32);
+        [x, 0.8 * x / (x + 0.12)]
+    });
+    let fitted = CameraTone::new(knots).unwrap();
+    let (rendered, tagged) = rendered_and_tagged(fitted);
+    assert_eq!(rendered, fitted, "a curve under the bound with no spike passes unchanged");
+    let tags = crate::files::dng_tone_curve(&tagged).expect("the tagged tone curve");
+    for x in [0.01, 0.05, 0.2, 0.6] {
+        assert!((tags.apply(x) - rendered.apply(x)).abs() < 0.003, "the tag follows the render at {x}");
+    }
+}
+
+/// One wide segment (over two stops, as between sparse knots at a toe or shoulder) that is steeper than its
+/// neighbours by more than a narrow spike would be is the curve's own shape, not the posterisation band: it keeps
+/// its knots in the render.
+#[test]
+fn fitted_tone_wide_steeper_segment_is_unchanged() {
+    // elasticity 0.4 everywhere but 1.6 over the wide segment 15 (1.6 in natural-log input)
+    let mut u = [0.0f64; 32];
+    let mut v = [0.005f64.ln(); 32];
+    u[0] = 0.004f64.ln();
+    for i in 1..32 {
+        let (du, elasticity) = if i == 16 { (1.6, 1.6) } else { (0.2, 0.4) };
+        u[i] = u[i - 1] + du;
+        v[i] = v[i - 1] + elasticity * du;
+    }
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| [u[i].exp() as f32, (v[i].exp() - ELASTICITY_BLACK) as f32]);
+    let fitted = CameraTone::new(knots).unwrap();
+    let (rendered, _) = rendered_and_tagged(fitted);
+    assert_eq!(rendered, fitted, "a wide segment under the bound passes unchanged");
+}
+
+/// An ordinary quantile-fitted curve (31 segments of equal width in log input, the toe held at the fits' bound, a
+/// steepest mid segment well above its neighbours, a long flat shoulder) is not a #5186 band: the render keeps
+/// every knot. Elasticities of the segments, steepest first at the toe, then a mid segment of 3.0 between 1.8s.
+#[test]
+fn fitted_tone_ordinary_quantile_curve_is_unchanged() {
+    let profile = [3.9, 2.5, 1.8, 3.0, 1.8, 1.2, 0.9];
+    let mut u = [0.002f64.ln(); 32];
+    let mut v = [(0.002f64 + ELASTICITY_BLACK).ln(); 32];
+    for i in 1..32 {
+        let elasticity = profile.get(i - 1).copied().unwrap_or(0.25);
+        u[i] = u[i - 1] + 0.25;
+        v[i] = v[i - 1] + elasticity * 0.25;
+    }
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| [u[i].exp() as f32, (v[i].exp() - ELASTICITY_BLACK) as f32]);
+    let fitted = CameraTone::new(knots).unwrap();
+    let (rendered, _) = rendered_and_tagged(fitted);
+    assert_eq!(rendered, fitted, "a curve with ordinary steeper and flatter stretches passes unchanged");
+}
+
 /// The merged DNG declares the white balance its source shows, also when the look's matrix doesn't keep white
 /// neutral, as fitted looks often don't, and renders at As Shot as the source does. Real ARW merges declared their
 /// colour matrix from the look: As Shot about 7000 K / +115 where the ARWs show 4800 K / +8.
