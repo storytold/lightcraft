@@ -140,11 +140,30 @@ pub fn binaries(stdout: &str, packages: &BTreeMap<String, Package>) -> Vec<Binar
     found
 }
 
+/// The (non-test) executables of the selected packages' `bin` targets among the artifacts in
+/// cargo's JSON messages: `(target name, executable path)`, what `CARGO_BIN_EXE_<name>` points to
+/// for a package's integration tests.
+pub fn bin_executables(stdout: &str, packages: &BTreeMap<String, Package>) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|msg| msg["reason"] == "compiler-artifact" && msg["profile"]["test"] == false)
+        .filter(|msg| msg["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == "bin")))
+        .filter_map(|msg| {
+            packages.get(msg["manifest_path"].as_str()?)?;
+            Some((msg["target"]["name"].as_str()?.to_owned(), msg["executable"].as_str()?.to_owned()))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// Build every workspace test target once and return the test binaries of `packages`, the log
 /// line saying what runs `then`. Building with `-p` instead would resolve features per selection:
 /// different artifacts from `ci`'s workspace build, so it would recompile ~130 crates.
 pub fn build(packages: &BTreeMap<String, Package>, then: Option<&str>) -> Result<Vec<Binary>, String> {
-    build_scoped(packages, &["--workspace"], &[], then)
+    build_scoped(packages, &["--workspace"], &[], then).map(|(binaries, _)| binaries)
 }
 
 /// Build only the test targets of `packages` (`-p` each) and return their test binaries: for a
@@ -152,11 +171,18 @@ pub fn build(packages: &BTreeMap<String, Package>, then: Option<&str>) -> Result
 /// reuse and building every crate would cost more than the per-selection features do. `extra` are
 /// more cargo arguments (`--target TRIPLE` for a cross build, `ci --build-tests`).
 pub fn build_only(packages: &BTreeMap<String, Package>, extra: &[&str]) -> Result<Vec<Binary>, String> {
+    build_only_with_bins(packages, extra).map(|(binaries, _)| binaries)
+}
+
+/// [`build_only`], also returning the packages' `bin` executables ([`bin_executables`]).
+pub fn build_only_with_bins(packages: &BTreeMap<String, Package>, extra: &[&str]) -> Result<(Vec<Binary>, Vec<(String, String)>), String> {
     let scope: Vec<&str> = packages.values().flat_map(|p| ["-p", p.name.as_str()]).collect();
     build_scoped(packages, &scope, extra, None)
 }
 
-fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], extra: &[&str], then: Option<&str>) -> Result<Vec<Binary>, String> {
+type Built = (Vec<Binary>, Vec<(String, String)>);
+
+fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], extra: &[&str], then: Option<&str>) -> Result<Built, String> {
     let what = format!("cargo test {} {} --no-run --lib --bins --tests", scope.join(" "), extra.join(" "));
     match then {
         Some(then) => eprintln!("$ {what} (then {then})"),
@@ -178,7 +204,7 @@ fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], extra: &[&
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     record_units(&stdout);
-    Ok(binaries(&stdout, packages))
+    Ok((binaries(&stdout, packages), bin_executables(&stdout, packages)))
 }
 
 /// Record xtask's own build units: `cargo xtask` builds it before anything can record, and the

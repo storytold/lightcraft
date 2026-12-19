@@ -76,11 +76,11 @@ commands:
                   -p limits the shard to the named packages (shard 1's workspace-wide extras are then skipped)
   ci --build-tests DIR --target TRIPLE -p PKG...
                   build the packages' test targets for TRIPLE (a cross build) and collect the test executables
-                  in DIR/bin/ with their list in DIR/tests.json, for `ci --shard --prebuilt` on another machine
+                  (and the packages' own binaries) in DIR/bin/ with their list in DIR/tests.json, for `ci --shard --prebuilt` on another machine
                   (the Windows gate builds on Linux and runs on Windows); goes alone
   ci --shard K/N --prebuilt DIR -p PKG... [--affected [--base REF]]
                   the same shard, run from the test binaries in DIR (made by --build-tests) instead of building:
-                  no cargo build; -p is required and limits the shard to those packages of DIR. Outside
+                  no cargo build; the tests get NEXTEST_BIN_EXE_<name> for the binaries in DIR; -p is required and limits the shard to those packages of DIR. Outside
                   cargo, set CARGO_MANIFEST_DIR to the xtask directory (xtask finds the workspace from it);
                   .cargo/config.toml's [env] entries are given to the tests unless already set
   ci --shard K/N --affected [--base REF] [-p PKG]...
