@@ -493,14 +493,15 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
 }
 
 /// The font families used by this app instance, including the browser's separately loaded face.
+///
+/// The embedded craft-fonts are named as a group, not family by family: the list is long, and the About dialog
+/// (which does not scroll) grew taller than a short window with it.
 pub fn font_credits(chinese_loaded: bool) -> String {
     let mut families = vec!["Inter"];
-    for f in lightcraft_engine::CRAFT_FONTS {
-        if !families.contains(&f.family) {
-            families.push(f.family);
-        }
+    if !lightcraft_engine::CRAFT_FONTS.is_empty() {
+        families.push("the craft-fonts families");
     }
-    if chinese_loaded && !families.contains(&"Noto Sans CJK SC") {
+    if chinese_loaded && !lightcraft_engine::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans CJK SC") {
         families.push("Noto Sans CJK SC");
     }
     families.join(" / ")
@@ -700,6 +701,14 @@ mod tests {
     use super::*;
     use crate::button::contrast;
     use crate::i18n::{Locale, set_language};
+
+    /// The About dialog does not scroll, so its font line must not grow with the number of embedded families.
+    #[test]
+    fn the_font_credit_does_not_list_every_embedded_family() {
+        let credit = font_credits(true);
+        assert!(credit.starts_with("Inter"), "{credit}");
+        assert!(credit.chars().count() < 80, "{credit}");
+    }
 
     /// The selection ring is a mark on the grid: 3:1 or more against what it is drawn over, in
     /// every theme. The active photo's ring reads on the grid and on a selected or unselected
