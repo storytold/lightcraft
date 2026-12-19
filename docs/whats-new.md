@@ -11,7 +11,8 @@
   since. A file that only has the right name or another capture time, and look-alikes on several drives, are reported
   as not sure and left for you to confirm, never guessed. The relink is one undo step.
 - After a Lightroom catalog import, the originals it couldn't find are looked for this way automatically. Both are
-  in Settings ▸ General ▸ Missing photos.
+  in Settings ▸ General ▸ Missing photos. A catalog gives no file size or content for an original the import couldn't
+  read, so a file found for one of those is reported as not confirmed, for you to check with Locate, not relinked.
 
 ### Automatic sources for spots near a photo's edge
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source

@@ -206,7 +206,9 @@ from that share. A path that is not a path on this computer (a Windows drive pat
 Linux) is not looked at either and stays catalogued as missing. After the import, Settings ▸ General ▸
 Missing photos (on by default) looks for it on this computer's drives: its path below the drive
 letter, under each mount (`file.findMissingOnOtherDrives`), relinked only on proof that the file is
-that photo.
+that photo. The catalog records neither a file size nor a content fingerprint for an original the
+import could not read, so there is nothing to prove it with: the file found is only reported, as not
+confirmed, for the user to check with Locate, and is never relinked by itself.
 
 ## Online-only originals
 
