@@ -333,7 +333,7 @@ pub(super) fn messages_in(source: &str) -> BTreeSet<String> {
 
 /// The literal key of every `tr("…")` call in the app's non-test source.
 pub(super) fn source_messages() -> BTreeSet<String> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     for source in SOURCES {
         assert!(root.join(source).is_dir(), "{source} (relative to the crate) is not a folder: the report has nothing to scan");

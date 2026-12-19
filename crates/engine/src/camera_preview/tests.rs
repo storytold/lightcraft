@@ -746,7 +746,7 @@ fn the_sensor_proxy_follows_the_cameras_lens_warp() {
 fn corpus_lens_corrected_jpegs_pair_with_the_warped_sensor() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         eprintln!("skip: no corpus at {}", dir.display());
@@ -985,7 +985,7 @@ fn a_camera_outside_the_table_keeps_the_fallback() {
 fn corpus_colour_precedence() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for name in ["arw-sony-a7m4-14bit.arw", "cr2-canon-5d3.cr2", "nef-nikon-d5100-lossless.nef", "cr2-canon-7d.cr2", "dng-canon-5d3-16bit.dng"] {
         let Ok(bytes) = std::fs::read(dir.join(name)) else {
@@ -2207,7 +2207,7 @@ fn cr3_rejected_profile_preserves_accepted_framing_fallback() {
 fn corpus_cr3_gets_a_framing_aligned_camera_look() {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/cr3-canon-r100-raw.cr3");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -2243,7 +2243,7 @@ fn corpus_cr3_gets_a_framing_aligned_camera_look() {
 fn corpus_uses_the_bundled_profile(file: &str, model: &str) {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw")
         .join(file);
     let bytes = match std::fs::read(&path) {
@@ -2318,7 +2318,7 @@ fn corpus_d90_uses_the_bundled_profile() {
 fn corpus_nef_gets_a_camera_look() {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d7500-lossless14.nef");
     let Ok(bytes) = std::fs::read(&path) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", path.display());
@@ -2335,7 +2335,7 @@ fn corpus_nef_gets_a_camera_look() {
 fn corpus_a7cr_codings_get_a_camera_look() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for name in ["arw-sony-a7cr-lossless-l.arw", "arw-sony-a7cr-lossless-m.arw", "arw-sony-a7cr-compressed.arw"] {
         let bytes = match std::fs::read(dir.join(name)) {
@@ -2359,7 +2359,7 @@ fn corpus_a7cr_codings_get_a_camera_look() {
 fn corpus_rw2_with_an_in_camera_crop_gets_a_camera_look() {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/rw2-panasonic-fz1000m2-4x3.rw2");
     let Ok(bytes) = std::fs::read(&path) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", path.display());
@@ -2378,7 +2378,7 @@ fn corpus_rw2_with_an_in_camera_crop_gets_a_camera_look() {
 fn corpus_arw_with_a_lens_corrected_preview_gets_a_camera_look() {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/arw-sony-a7rm2-12bit-uncompressed.arw");
     let Ok(bytes) = std::fs::read(&path) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", path.display());
@@ -2664,7 +2664,7 @@ fn the_lowered_curve_stays_below_the_fitted_one_past_its_last_knot() {
 fn corpus_arw_with_dro_is_lowered_to_the_dro_off_tone() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let samples = [
         ("arw-sony-a7rm2-12bit-uncompressed.arw", true, [0.01, 0.05, 0.1]),
@@ -2759,7 +2759,7 @@ fn fits_a_slightly_misaligned_camera_jpeg_away_from_edges() {
 fn corpus_raf_colour_and_white_balance() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     // (the GFX100S shares the GFX 100's measured sensor, so its white balance is in Kelvin through those
     // matrices; the X-T2 and X-T20 have none but read Kelvin from the RAF's own Illuminant A / D65 neutral pair, #730)
@@ -2790,7 +2790,7 @@ fn corpus_raf_colour_and_white_balance() {
 fn corpus_arw_white_balance_in_kelvin_through_the_presets() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for (name, kelvin) in [("arw-sony-a3500-5600k.arw", 5600.0), ("arw-sony-a7s-shade.arw", 7500.0), ("arw-sony-a33.arw", 5311.0)] {
         let Ok(bytes) = std::fs::read(dir.join(name)) else {
@@ -3794,7 +3794,7 @@ fn corpus_arw6_full_frame_gets_a_camera_look() {
     const { assert!(FIT_PREVIEW_MAX_PIXELS >= 100_000_000) };
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/arw6-sony-ilce7rm6-ff-land-c.arw");
     let Ok(bytes) = std::fs::read(&path) else {
         eprintln!("skip: {} absent", path.display());
