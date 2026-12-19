@@ -655,8 +655,11 @@ fn the_dialog_uploads_the_photo_it_opened_for() {
     h.app.run("dialog.flickrUpload", json!({})).unwrap();
     // an agent selects another photo while the dialog (with the first one's title) is open
     h.app.run("library.select", json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
-    let dialog = h.app.ui.dialog.take().unwrap();
-    crate::panels::dialogs::confirm_dialog(&mut h.app, &dialog).unwrap();
+    let Some(Dialog::FlickrUpload { mut opts }) = h.app.ui.dialog.take() else { panic!("no dialog") };
+    // a small render, as in the other upload tests: this one is about which photo goes, and the
+    // dialog's full 2048 px render outlasted the wait on a loaded Windows runner
+    opts.long_edge = 128;
+    crate::panels::dialogs::confirm_dialog(&mut h.app, &Dialog::FlickrUpload { opts }).unwrap();
     assert!(h.step_until(T, |h| h.app.flickr.last_result.is_some()));
     let r = h.app.flickr.last_result.clone().unwrap();
     assert_eq!((r["uploaded"].as_u64(), r["photos"][0]["photo"].as_u64()), (Some(1), Some(ids[0])), "the photo the dialog showed: {r}");
@@ -732,4 +735,27 @@ fn the_upload_dialog_stays_open_when_automation_cannot_start_it() {
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert!(r["error"].is_string(), "an album needs a name: {r}");
     assert!(matches!(&h.app.ui.dialog, Some(Dialog::FlickrUpload { opts }) if opts.new_album), "the dialog and its choices stay");
+}
+
+/// Photo ids start again in every library: a dialog opened in one library is refused once another
+/// is open, so none of the new library's photos goes up under the first one's title (CodeRabbit on
+/// #1120).
+#[test]
+fn the_dialog_refuses_once_another_library_is_open() {
+    let (mut h, _) = app("http://127.0.0.1:9");
+    signed_in(&mut h);
+    let opened_in = h.app.session.library_generation();
+    h.app.run("dialog.flickrUpload", json!({})).unwrap();
+    let Some(Dialog::FlickrUpload { mut opts }) = h.app.ui.dialog.take() else { panic!("no dialog") };
+    assert_eq!(opts.library, Some(opened_in), "the dialog keeps the library it opened in");
+    // the account check stays out of it: only the library changes
+    opts.account.clear();
+    let dir = std::env::temp_dir().join(format!("lc-flickr-library-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    h.app.run("app.openLibrary", json!({"path": dir.to_string_lossy()})).unwrap();
+    assert_ne!(h.app.session.library_generation(), opened_in, "another library is open");
+    let e = crate::panels::dialogs::confirm_dialog(&mut h.app, &Dialog::FlickrUpload { opts }).unwrap_err();
+    assert!(e.contains("Another library"), "{e}");
+    assert!(!h.app.flickr.uploading(), "nothing goes up from the other library");
+    let _ = std::fs::remove_dir_all(&dir);
 }
