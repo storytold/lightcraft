@@ -6,6 +6,9 @@
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
   (issue #5622). Spots already saved without a source look as they did.
+- A Heal or Remove stroke brushed along a long thin feature, such as a cable, could pick a source further along the same
+  feature and copy it back. The automatic source now keeps off the stroke's own path and is matched along the whole
+  stroke (issue #5832).
 
 ### Saturated colours keep their depth with imported camera profiles (process 23)
 - A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour

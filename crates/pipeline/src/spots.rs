@@ -185,8 +185,9 @@ pub fn auto_source(img: &Rgb32f, target: (f32, f32), r: f32) -> (f32, f32) {
 /// A source offset (normalized, as [`Spot::source_offset`]) for `spot` on `src` developed with
 /// `s`: the best match, or with `avoid` (the current offset) the best one at least a spot radius
 /// away from it ("refresh source"). Unlike the render of a saved spot without a source (which keeps
-/// its look), this takes the whole stroke into account, so the source stays inside the photo where it
-/// can. `None` when no source fits.
+/// its look), this takes the whole stroke into account: the source stays inside the photo where it
+/// can, keeps off the stroke's own path, and is matched along the stroke, not only at its start.
+/// `None` when no source fits.
 pub fn pick_source(
     src: &Rgb32f,
     info: &crate::SourceInfo,
@@ -259,10 +260,13 @@ impl SourceProxy {
         Some(s.offset(t, d))
     }
 
-    /// [`SourceProxy::pick`] for a new or refreshed source: the best source from the first point that
-    /// takes the whole stroke's box (what it writes, clipped to the photo) inside the photo. When none
-    /// does, as near an edge, the candidate that overruns the photo least, then scores best on the
-    /// surroundings both of it and the target have inside.
+    /// [`SourceProxy::pick`] for a new or refreshed source. A stroke of several points gets the offset
+    /// that keeps the stroke's box (what it writes, clipped to the photo) inside the photo, keeps the
+    /// shifted stroke two radii off the stroke itself and matches best along the stroke; when every
+    /// ring around the first point overlaps the stroke, rings sized to the stroke are tried. When
+    /// none fits, and for a single point, the best source from the first point that takes the box
+    /// inside the photo; when none does, as near an edge, the candidate that overruns the photo
+    /// least, then scores best on the surroundings both of it and the target have inside.
     pub(crate) fn pick_for_stroke(&self, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
         let img = &self.img;
         let s = self.setup(spot, avoid);
@@ -286,6 +290,17 @@ impl SourceProxy {
             (-(x0 + dx)).max(-(y0 + dy)).max(x1 + dx - w).max(y1 + dy - h).max(0.0)
         };
         let at = (first.x as f32, first.y as f32);
+        if pts.len() > 1 {
+            let xy: Vec<(f32, f32)> = pts.iter().map(|p| (p.x as f32, p.y as f32)).collect();
+            let ok = |d: &(f32, f32)| s.far(d) && overrun(d) == 0.0;
+            if let Some(d) = best_along_stroke(img, s.r, &xy, candidates(s.r), &ok) {
+                return Some(s.offset(first, d));
+            }
+            let path = path_samples(&xy, s.r);
+            if let Some(d) = best_along_stroke(img, s.r, &xy, far_candidates(s.r, &path), &ok) {
+                return Some(s.offset(first, d));
+            }
+        }
         if let Some(d) = ranked_sources(img, at, s.r).into_iter().find(|d| s.far(d) && overrun(d) == 0.0) {
             return Some(s.offset(first, d));
         }
@@ -304,6 +319,94 @@ impl SourceProxy {
 
 /// The most a window grows to take in the spots that touch it.
 const MAX_SPOT_SPAN: usize = if cfg!(target_arch = "wasm32") { 4096 } else { 8192 };
+/// The most dabs of a stroke a source is scored on.
+const SCORED_DABS: usize = 16;
+/// The most points a stroke's path is sampled at to find where a source overlaps it.
+const PATH_SAMPLES: usize = 256;
+
+/// The stroke's path as points at most half a radius apart along it (fewer, further apart, for a
+/// path longer than `PATH_SAMPLES` half radii), so its cost stays bounded however many dabs it has.
+fn path_samples(pts: &[(f32, f32)], r: f32) -> Vec<(f32, f32)> {
+    let dist = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+    let Some(&first) = pts.first() else { return Vec::new() };
+    let len: f32 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
+    let n = ((len / (r * 0.5)).ceil() as usize).clamp(1, PATH_SAMPLES - 1);
+    let step = len / n as f32;
+    let mut out = vec![first];
+    let (mut walked, mut next) = (0.0f32, step);
+    for w in pts.windows(2) {
+        let seg = dist(w[0], w[1]);
+        while out.len() <= n && next <= walked + seg && seg > 0.0 {
+            let f = (next - walked) / seg;
+            out.push((w[0].0 + (w[1].0 - w[0].0) * f, w[0].1 + (w[1].1 - w[0].1) * f));
+            next += step;
+        }
+        walked += seg;
+    }
+    // rounding can leave the end short of the last step
+    if let Some(&last) = pts.last()
+        && out.len() <= n
+    {
+        out.push(last);
+    }
+    out
+}
+
+/// Whether `path` shifted by `d` comes within two radii of `path` (its segments, so a path sampled
+/// sparsely still counts as the line it is).
+fn overlaps_itself(path: &[(f32, f32)], d: (f32, f32), r: f32) -> bool {
+    let to_segment = |p: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+        let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 0.0 { (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        ((p.0 - a.0 - vx * t).powi(2) + (p.1 - a.1 - vy * t).powi(2)).sqrt()
+    };
+    path.iter().any(|q| {
+        let q = (q.0 + d.0, q.1 + d.1);
+        match path {
+            [only] => to_segment(q, *only, *only) < 2.0 * r,
+            _ => path.windows(2).any(|w| to_segment(q, w[0], w[1]) < 2.0 * r),
+        }
+    })
+}
+
+/// Candidate offsets for a stroke too long for the rings around its first point to clear it: 16
+/// directions at its extent (the furthest its path gets from its first point) plus 2.4 and plus 4.2
+/// radii.
+fn far_candidates(r: f32, path: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let first = path.first().copied().unwrap_or_default();
+    let extent = path.iter().map(|p| ((p.0 - first.0).powi(2) + (p.1 - first.1).powi(2)).sqrt()).fold(0.0f32, f32::max);
+    let mut c = Vec::with_capacity(32);
+    for ring in [2.4f32, 4.2] {
+        for i in 0..16 {
+            let a = i as f32 / 16.0 * std::f32::consts::TAU;
+            c.push((a.cos() * (extent + r * ring), a.sin() * (extent + r * ring)));
+        }
+    }
+    c
+}
+
+/// The candidate that passes `ok`, keeps the stroke `pts` two radii off itself and scores best,
+/// averaged over up to `SCORED_DABS` of its dabs spread along it (the first and the last among
+/// them); ties go to the earlier candidate. `None` when no candidate does.
+fn best_along_stroke(img: &Rgb32f, r: f32, pts: &[(f32, f32)], cands: Vec<(f32, f32)>, ok: &dyn Fn(&(f32, f32)) -> bool) -> Option<(f32, f32)> {
+    let path = path_samples(pts, r);
+    let m = pts.len().min(SCORED_DABS);
+    let dabs: Vec<(f32, f32)> = (0..m).filter_map(|k| pts.get(if m > 1 { k * (pts.len() - 1) / (m - 1) } else { 0 }).copied()).collect();
+    let mut best: Option<(f32, (f32, f32))> = None;
+    for d in cands.into_iter().filter(|d| ok(d) && !overlaps_itself(&path, *d, r)) {
+        let scores: Vec<f32> = dabs.iter().map(|p| score_partial(img, *p, (p.0 + d.0, p.1 + d.1), r)).filter(|s| *s < f32::MAX).collect();
+        if scores.is_empty() {
+            continue;
+        }
+        let mean = scores.iter().sum::<f32>() / scores.len() as f32;
+        if best.is_none_or(|(b, _)| mean < b) {
+            best = Some((mean, d));
+        }
+    }
+    best.map(|(_, d)| d)
+}
+
 /// Strokes with more dabs than this are not examined dab by dab (the render would be too slow anyway).
 const MAX_DABS_CONSIDERED: usize = 200_000;
 
@@ -1218,6 +1321,37 @@ mod tests {
         {
             let spot = Spot { points: vec![Point::new(from.0, from.1), Point::new(to.0, to.1)], size: 0.03, ..Default::default() };
             assert_source_stays_inside(&img, &spot);
+        }
+    }
+
+    #[test]
+    fn a_source_picked_for_a_long_stroke_stays_off_the_stroke() {
+        // a dark thin diagonal line on plain grey, brushed over end to end
+        let (w, h) = (512usize, 384usize);
+        let (a, b) = ((60.0f32, 50.0f32), (450.0f32, 330.0f32));
+        let img = Rgb32f::from_fn(w, h, |x, y| {
+            let (px, py) = (x as f32 - a.0, y as f32 - a.1);
+            let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+            let t = ((px * vx + py * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+            let d = ((px - vx * t).powi(2) + (py - vy * t).powi(2)).sqrt();
+            let v = if d < 1.5 { 0.1 } else { 0.5 + 0.01 * (x as f32 * 0.3).sin() * (y as f32 * 0.2).cos() };
+            [v; 3]
+        });
+        let points: Vec<Point> = (0..48)
+            .map(|i| {
+                let t = 0.05 + 0.9 * i as f64 / 47.0;
+                Point::new((a.0 as f64 + (b.0 - a.0) as f64 * t) / w as f64, (a.1 as f64 + (b.1 - a.1) as f64 * t) / h as f64)
+            })
+            .collect();
+        let spot = Spot { points, size: 0.012, ..Default::default() };
+        assert_source_stays_inside(&img, &spot);
+        let off = pick_source(&img, &crate::SourceInfo::default(), &DevelopSettings::default(), &spot, None).unwrap();
+        let (rx, ry) = (spot.size, spot.size * w as f64 / h as f64);
+        for p in &spot.points {
+            for q in &spot.points {
+                let (dx, dy) = ((p.x + off.x - q.x) / rx, (p.y + off.y - q.y) / ry);
+                assert!(dx.hypot(dy) >= 1.8, "the shifted stroke comes within {:.2} radii of the stroke itself", dx.hypot(dy));
+            }
         }
     }
 
