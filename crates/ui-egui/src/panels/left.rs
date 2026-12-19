@@ -272,11 +272,16 @@ fn local_target(
     open: bool,
     lookup: local::Lookup,
 ) -> Result<FocusedFolder, local::RowLookupError> {
-    let (place, path) = local::row_for(app, ctx, path, place, lookup)?;
+    let requested = (!open).then(|| local::requested_collapse_target(app, ctx, path, place)).flatten();
+    let (place, path) = match local::row_for(app, ctx, path, place, lookup) {
+        Ok(row) => row,
+        Err(error) => requested.clone().ok_or(error)?,
+    };
     if local::at_disclosure_limit(&place, &path) {
         return Err(local::RowLookupError::Failure(local::disclosure_limit_message(&path)));
     }
-    if open || !local::branch_is_open(ctx, &place, &path) {
+    let saved_here = requested.as_ref().is_some_and(|(root, branch)| local::same_folder(root, &place) && local::same_folder(branch, &path));
+    if open || (!saved_here && !local::branch_is_open(ctx, &place, &path)) {
         local::require_listing(ctx, &path, lookup)?;
     }
     Ok(FocusedFolder::Local { place, path })

@@ -97,7 +97,13 @@ In the Library sidebar (**Folders**, **Local**, **Albums**, **Keywords**, and **
 
 <!-- coderabbit-ai-generated-section:v1:1da9364fb042c2ac69da2d64d35f29de67bda1e1d93faaed1cf0d4c643758611 -->
 
-Local shows folders up to eight levels below each place. Within that depth, it opens up to 256 descendant folders automatically per expansion. If the expansion reaches the 256-folder cap, expand the remaining branches separately. Automation returns this cap as `descendantLimit`; listings load in the background. An expansion reply acknowledges the request. A named expansion returns `deferred: true` if an ancestor is closed (including when the expansion reaches its folder cap), the Library panel is not visible, or the Local section is hidden or collapsed. The saved expansion takes effect once the branch is visible. While the Local section is open, `ui.inspect` reports `localExpansion.pending` and `localExpansion.errors` for the current tree, including failed ancestor listings that hide an active expansion. Readable folders remain visible if a listing fails in part; a toast reports those failures after the remaining listings settle.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2fde98d59c7b33c350739441f17fe98e447f8853d055f6c5e8f5c414571a2501 -->
+
+Local shows folders up to eight levels below each place. Within that depth, it opens up to 256 descendant folders automatically per expansion. If the expansion reaches the 256-folder cap, expand the remaining branches separately. Automation returns this cap as `descendantLimit`; listings load in the background. An expansion reply acknowledges the request. A named expansion returns `deferred: true` if an ancestor is closed (including when the expansion reaches its folder cap), the Library panel is not visible, or the Local section is hidden or collapsed. The saved expansion takes effect once the branch is visible. While the Local section is open, `ui.inspect` reports `localExpansion.pending` and `localExpansion.errors` for the current tree, including failed ancestor listings that hide an active expansion. Readable folders remain visible if a listing fails in part; a toast reports those failures even while other listings remain pending.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 <!-- /coderabbit-ai-generated:v1 -->
 

@@ -487,6 +487,7 @@ impl Headless {
             || self.app.survey_motion.moving(self.time)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
+            || !self.app.after_folder_shortcut.is_empty()
             || !self.app.pending_gestures.is_empty()
             || !self.events.is_empty()
     }
@@ -610,7 +611,7 @@ impl Headless {
         };
         // let injected input (clicks, keys, drags) play out before the next request
         let t1 = Instant::now();
-        while (!self.app.synthetic.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
+        while (!self.app.synthetic.is_empty() || !self.app.after_folder_shortcut.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
             self.step();
         }
         self.step();

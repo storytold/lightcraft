@@ -356,7 +356,7 @@ pub(super) fn focused_target(ctx: &egui::Context, place: String, path: String, o
     match command_listing(ctx, &path, lookup) {
         Ok(listed) => match &listed.error {
             Some(error) if open || !branch_is_open(ctx, &place, &path) => FocusedFolder::Failure(error.clone()),
-            None if listed.children.is_empty() => FocusedFolder::Leaf,
+            None if listed.children.is_empty() && (open || requested_branch(ctx, &path, Some(&place)).is_none()) => FocusedFolder::Leaf,
             _ => FocusedFolder::Local { place, path },
         },
         _ if !open && branch_is_open(ctx, &place, &path) => FocusedFolder::Local { place, path },
@@ -407,6 +407,30 @@ pub(super) fn branch_is_open(ctx: &egui::Context, place: &str, path: &str) -> bo
 
 fn revealed_key(place: &str, path: &str) -> egui::Id {
     egui::Id::unique(("folder-revealed", folder_key(place), folder_key(path)))
+}
+
+/// A previously accepted expansion remains addressable even while an ancestor listing hides it.
+pub(super) fn requested_branch(ctx: &egui::Context, path: &str, place: Option<&str>) -> Option<(String, String)> {
+    expansion_admissions(ctx)
+        .requested
+        .values()
+        .filter(|(root, branch)| same_folder(branch, path) && place.is_none_or(|place| same_folder(root, place)))
+        .max_by_key(|(root, _)| folder_key(root).len())
+        .cloned()
+}
+
+/// With no explicit place, keep the normal most-specific-place rule when recovering a saved root.
+pub(super) fn requested_collapse_target(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Option<&str>) -> Option<(String, String)> {
+    let requested = requested_branch(ctx, path, place)?;
+    if place.is_none() {
+        let (places, _) = known_places(app, ctx);
+        if let Some((_, selected)) = places.into_iter().filter(|(_, root)| folder_within(path, root)).max_by_key(|(_, root)| folder_key(root).len())
+            && !same_folder(&requested.0, &selected)
+        {
+            return None;
+        }
+    }
+    Some(requested)
 }
 
 /// Change the branch and report whether it was reachable through its ancestors.
@@ -958,7 +982,7 @@ impl LocalListings {
             let noticed = d.get_temp_mut_or_default::<std::collections::BTreeMap<String, String>>(Self::id().with("noticed"));
             // A listing that hangs keeps `pending` set, so the toast follows the errors alone: one for each new set.
             let notify = !self.errors.is_empty() && self.errors != *noticed;
-            if notify || !self.pending {
+            if *noticed != self.errors {
                 noticed.clone_from(&self.errors);
             }
             d.insert_temp(Self::id(), self);
@@ -1234,6 +1258,10 @@ mod tests {
         assert!(app.ui.toast.take().is_some(), "a new set of errors toasts again");
         failed(&["/a", "/b"], false).publish(&mut app, &ctx);
         assert!(app.ui.toast.is_none(), "settling with the same errors does not toast again");
+        failed(&[], true).publish(&mut app, &ctx);
+        assert!(app.ui.toast.is_none(), "no toast for an empty error set");
+        failed(&["/a"], true).publish(&mut app, &ctx);
+        assert!(app.ui.toast.take().is_some(), "an error returning after it cleared is reported again");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1671,16 +1699,100 @@ mod tests {
     fn only_drawn_admissions_make_inherited_ancestors_reachable() {
         use super::super::rows::set_tree_open_at;
         let ctx = egui::Context::default();
-        let root = "/photos";
-        let child = "/photos/child";
-        let path = "/photos/child/target";
-        let root_key = super::open_key(root, root);
-        let child_key = super::open_key(root, child);
+        // The renderer builds child paths with native separators on each platform.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy();
+        let child = dir.path().join("child");
+        let path = child.join("target");
+        let child = child.to_string_lossy();
+        let path = path.to_string_lossy();
+        let root_key = super::open_key(&root, &root);
+        let child_key = super::open_key(&root, &child);
         let mut admissions = super::LocalExpandAdmitted::with_limit(1);
         set_tree_open_at(&ctx, root_key, true, true);
-        assert!(super::open_ancestors(&ctx, root, path, &admissions).is_none(), "an undrawn expansion cannot promise a child a slot");
+        assert!(super::open_ancestors(&ctx, &root, &path, &admissions).is_none(), "an undrawn expansion cannot promise a child a slot");
         assert!(admissions.admit(super::super::rows::tree_inside_at(&ctx, root_key, None).unwrap(), child_key));
-        assert!(super::open_ancestors(&ctx, root, path, &admissions).is_some(), "the renderer has admitted the child");
+        assert!(super::open_ancestors(&ctx, &root, &path, &admissions).is_some(), "the renderer has admitted the child");
+    }
+
+    #[test]
+    fn a_saved_expansion_can_be_collapsed_after_it_disappears_from_a_listing() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let place = "/photos";
+        let path = "/photos/temporarily-missing";
+        super::set_branch_open(&app, &ctx, place, path, true);
+        assert!(super::requested_branch(&ctx, path, Some(place)).is_some());
+
+        let result = super::super::folder_branch_command(&mut app, &ctx, false, &serde_json::json!({"kind": "local", "place": place, "path": path}))
+            .expect("the previously accepted expansion can be canceled");
+        assert_eq!(result["open"], false);
+        assert!(super::requested_branch(&ctx, path, Some(place)).is_none(), "the saved instruction is removed");
+        assert!(
+            super::super::folder_branch_command(&mut app, &ctx, false, &serde_json::json!({"kind": "local", "place": place, "path": path}),).is_err(),
+            "a path without an accepted instruction must still be validated"
+        );
+    }
+
+    #[test]
+    fn an_expansion_saved_under_another_place_does_not_skip_listing_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().to_string_lossy().into_owned();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let path = child.to_string_lossy().into_owned();
+        let services =
+            crate::Services { local_places: Some(vec![("outer".into(), place.clone()), ("inner".into(), path.clone())]), ..Default::default() };
+        let app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), services);
+        let ctx = egui::Context::default();
+        super::set_branch_open(&app, &ctx, &place, &path, true);
+        let nested = child.join("nested").to_string_lossy().into_owned();
+        super::set_branch_open(&app, &ctx, &place, &nested, true);
+        std::fs::remove_dir(&child).unwrap();
+
+        assert!(
+            super::super::local_target(&app, &ctx, &nested, None, false, super::Lookup::Named).is_err(),
+            "an omitted inner listing must not cancel an expansion saved under the outer place"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match super::super::local_target(&app, &ctx, &path, None, false, super::Lookup::Named) {
+                Err(super::RowLookupError::Pending(_)) => {
+                    assert!(std::time::Instant::now() < deadline, "listing should finish");
+                    std::thread::yield_now();
+                }
+                Err(super::RowLookupError::Failure(_)) => break,
+                _ => panic!("the other place's missing listing must be reported"),
+            }
+        }
+        assert!(super::requested_branch(&ctx, &path, Some(&place)).is_some(), "the other occurrence remains untouched");
+    }
+
+    #[test]
+    fn a_focused_empty_local_branch_can_cancel_its_saved_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let ctx = egui::Context::default();
+        let app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        super::set_branch_open(&app, &ctx, path, path, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match super::require_listing(&ctx, path, super::Lookup::Interactive) {
+                Ok(()) => break,
+                Err(super::RowLookupError::Pending(_)) => {
+                    assert!(std::time::Instant::now() < deadline, "empty listing should finish");
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("empty listing failed: {error:?}"),
+            }
+        }
+        assert!(
+            matches!(
+                super::focused_target(&ctx, path.to_owned(), path.to_owned(), false, super::Lookup::Interactive),
+                super::super::FocusedFolder::Local { .. }
+            ),
+            "the open branch should remain collapsible after its empty listing arrives"
+        );
     }
 
     #[test]

@@ -276,6 +276,38 @@ fn folder_shortcut_runs_before_later_navigation_and_panel_shortcut() {
 }
 
 #[test]
+fn headless_settle_drains_a_long_host_shortcut_batch() {
+    let mut h = start(library(&[("/2025/01/one.jpg", &[], "2025-01-05T10:00:00"), ("/2025/02/two.jpg", &[], "2025-02-01T10:00:00")]));
+    click(&mut h, "source:libfolder:/2025", false);
+    assert!(h.settle(T));
+    let command = egui::Modifiers::COMMAND | if h.view.ctx.os().is_mac() { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL };
+    let mut events = Vec::new();
+    for index in 0..18 {
+        let key = if index % 2 == 0 { egui::Key::ArrowRight } else { egui::Key::ArrowLeft };
+        for pressed in [true, false] {
+            events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: command });
+        }
+    }
+    for pressed in [true, false] {
+        events.push(egui::Event::Key {
+            key: egui::Key::F7,
+            physical_key: Some(egui::Key::F7),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    let mut raw = HeadlessView::raw_input(h.size, h.pixels_per_point, h.time(), events);
+    h.app.raw_input_hook(&h.view.ctx, &mut raw);
+    h.view.run(raw, |ui| {
+        h.app.logic(ui.ctx());
+        h.app.ui(ui);
+    });
+    assert!(h.settle(T), "all queued host input can settle");
+    assert!(!h.app.ui.left_panel, "the last shortcut ran before settle returned");
+}
+
+#[test]
 fn folder_shortcut_can_expand_after_an_earlier_shortcut_reveals_the_panel() {
     let mut h = start(library(&[("/2025/01/one.jpg", &[], "2025-01-05T10:00:00"), ("/2025/02/two.jpg", &[], "2025-02-01T10:00:00")]));
     click(&mut h, "source:libfolder:/2025", false);
