@@ -61,9 +61,9 @@ pub fn reload() {
 }
 
 /// The remembered choices changed ([`crate::lens_memory`]): photos looked up before may now find a profile, as when the
-/// database changed ([`generation`]). With `changed` a choice was added or forgotten, so a profile the database gave
-/// before may be another one now: photos with one are looked up again too ([`replacements`]). Reading the choices at
-/// the start is no change.
+/// database changed ([`generation`]). With `changed` a choice was added, so a profile the database gave before may be
+/// another one now: photos with one are looked up again too ([`replacements`]). Reading the choices at the start and
+/// forgetting them are not such a change: photos that have a profile keep it.
 pub(crate) fn note_choices_changed(changed: bool) {
     if changed {
         REPLACED.fetch_add(1, Ordering::Relaxed);
@@ -356,6 +356,11 @@ pub fn lookup_with(
     let shot = Shot { focal, aperture: m.f_number, distance: None, crop_factor: crop, width: w, height: h };
     let corr = lens.correction(&shot)?;
     Some(EmbeddedLens { source: LensSource::Database, ..lightcraft_pipeline::optics::reorient_lens(&corr, orientation, w, h) })
+}
+
+/// Whether `db` has a profile shown as `name` (one of [`choices`]).
+pub fn has_profile_named(db: &LensDb, name: &str) -> bool {
+    db.lenses.iter().any(|l| display_name(l).as_deref() == Some(name))
 }
 
 /// The camera as the library shows it: the make and the model, as the catalog's `camera` field says.

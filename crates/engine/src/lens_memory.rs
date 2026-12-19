@@ -170,8 +170,11 @@ pub fn get(key: &LensKey) -> Option<String> {
 /// written is logged: the choice still holds for this run.
 pub fn remember(key: LensKey, profile: &str) -> bool {
     let mut s = STATE.write().unwrap_or_else(PoisonError::into_inner);
-    let changed = s.memory.insert(key, profile);
+    // what is saved must be read back: a choice that would make the file larger than [`load`] reads is refused
+    let mut next = s.memory.clone();
+    let changed = next.insert(key, profile) && next.to_bytes().len() as u64 <= MAX_BYTES;
     if changed {
+        s.memory = next;
         save(&s);
     }
     drop(s);
@@ -191,7 +194,8 @@ pub fn forget_all() -> usize {
     }
     drop(s);
     if n > 0 {
-        crate::lens_profiles::note_choices_changed(true);
+        // photos that have a profile keep it (until Reload from Disk): only those without one are read again
+        crate::lens_profiles::note_choices_changed(false);
     }
     n
 }
