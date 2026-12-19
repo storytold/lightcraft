@@ -1150,8 +1150,9 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         {
             app.toast(ctx, e)
         }
-        // the SAM 3 dialog stays open to show the download (or why it can't start)
-        Err(e) if matches!(dlg, Dialog::SamModel { .. }) => {
+        // the SAM 3 dialog stays open to show the download (or why it can't start); a refused paste stays open too,
+        // with its chosen groups for a retry (the command already shows its refusal)
+        Err(e) if matches!(dlg, Dialog::SamModel { .. } | Dialog::PasteSettings { .. }) => {
             if let Dialog::SamModel { error, .. } = dlg {
                 *error = Some(e);
             }
