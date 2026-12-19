@@ -508,7 +508,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(crate::lightroom_import::command(app, id, p, &ctx));
     }
     if id == "develop.auto" {
-        return Some(crate::auto_settings::command(app, p));
+        return Some(crate::auto_settings::command(app, p, false));
+    }
+    if id == "develop.autoFix" {
+        return Some(crate::auto_settings::command(app, p, true));
     }
     if matches!(id, "develop.negative" | "develop.negativeRoll")
         && let Some(r) = crate::negative_task::command(app, id, p)
