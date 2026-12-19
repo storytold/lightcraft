@@ -107,7 +107,8 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an X-T50), so the fit keeps the brightest unclipped pixels.
 /// 33: a fitted matrix that tints grey by more than MAX_NEUTRAL_TINT is refitted with the smallest neutral anchor that brings grey back (#5230).
 /// 34: allow a well-measured minority colour to determine the per-photo matrix (#4972).
-pub const LOOK_VERSION: u32 = 34;
+/// 35: older Nikon NEFs (D70) are fitted with the as-shot white balance the decoder now reads (#6035).
+pub const LOOK_VERSION: u32 = 35;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

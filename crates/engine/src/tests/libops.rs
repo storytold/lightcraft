@@ -5,6 +5,22 @@ use serde_json::json;
 
 use crate::Session;
 
+#[test]
+fn date_histogram_follows_the_view_even_when_it_is_not_sorted_by_date() {
+    let mut s = Session::with_demo();
+    s.execute("library.sort", &json!({"key":"fileName"})).unwrap();
+    let all = s.execute("library.dateHistogram", &json!({"by":"month"})).unwrap();
+    let counts = all["counts"].as_object().unwrap();
+    assert!(counts.len() > 1);
+    let (month, count) = counts.iter().next().unwrap();
+    s.execute("library.filter", &json!({"date":month})).unwrap();
+    let days = s.execute("library.dateHistogram", &json!({"by":"day"})).unwrap();
+    let days = days["counts"].as_object().unwrap();
+    assert!(days.keys().all(|d| d.starts_with(month)));
+    assert_eq!(days.values().map(|n| n.as_u64().unwrap()).sum::<u64>(), count.as_u64().unwrap());
+    assert!(s.execute("library.dateHistogram", &json!({"by":"auto"})).is_err());
+}
+
 /// Date headers follow the grid order and the sort's grouping.
 #[test]
 fn date_groups_follow_sort_and_grouping() {

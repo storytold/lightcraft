@@ -46,6 +46,7 @@ pub mod grading_stage;
 #[rustfmt::skip]
 mod grading_stage_model;
 pub mod hs_range;
+pub mod imported;
 pub mod lens_blur;
 pub mod light_v3;
 // generated (`light_v3_params.rs`), kept in its own compact layout
@@ -137,6 +138,10 @@ pub struct SourceInfo {
     /// the developed pixels (Bradford, linear Rec.2020).
     pub camera_color: Option<Arc<CameraColor>>,
     pub camera_tone: Option<tone::CameraTone>,
+    /// `camera_tone` is an imported DNG camera profile's (`.dcp`) `ProfileToneCurve`: the tone map
+    /// then runs per channel in linear ProPhoto RGB, as Adobe applies a profile's curve (DNG SDK
+    /// `RefBaselineRGBTone`), instead of on luminance (issue #5147, [`default_tone::rgb_tone`]).
+    pub camera_tone_rgb: bool,
     /// The raw is rendered through a camera profile without a tone curve of its own (a DCP without
     /// `ProfileToneCurve`, such as Adobe Standard): from process V18 its base tone is the fitted default curve,
     /// with the scene shifted by this many stops, the camera's measured exposure offset
@@ -158,6 +163,11 @@ pub struct SourceInfo {
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
+    /// The imported creative profiles a render can resolve a profile id to: the session's
+    /// catalogue as it was when the render job was built ([`imported`]). The render reads an
+    /// imported profile's LUT and look only from here, so what the session holds later (another
+    /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
+    pub profiles: imported::ImportedProfiles,
 }
 
 impl Default for SourceInfo {
@@ -171,12 +181,14 @@ impl Default for SourceInfo {
             legacy_relative_wb: false,
             camera_color: None,
             camera_tone: None,
+            camera_tone_rgb: false,
             default_tone: None,
             mattes: None,
             local_tone: None,
             proraw: None,
             native_long: None,
             native_size: None,
+            profiles: Default::default(),
         }
     }
 }
@@ -478,6 +490,10 @@ impl StageCache {
             for p in planes.chain(pl.texture.iter().map(|x| &x.1)).chain(pl.sharpen.iter().map(|x| &x.1)).chain(pl.dark.iter().map(|x| &x.1)) {
                 add(Arc::as_ptr(p) as usize, size(p));
             }
+            // the chroma plane of a Moiré or Noise mask is a whole colour image (#6007)
+            if let Some((_, c)) = &pl.chroma {
+                add(Arc::as_ptr(c) as usize, size(c));
+            }
         }
         total
     }
@@ -595,7 +611,7 @@ const CONTEXT_PROXY_EDGE: usize = 512;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
-    let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s) {
+    let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s, info) {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
         Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
     };
@@ -986,6 +1002,7 @@ fn prepare_cpu(
         Some(e) => e.sampled.clone(),
         None => Arc::new(frame.sample(src_img, w, h)),
     };
+    let cache_target = shared.map(|(source, cache)| (source, cache, Arc::clone(&sampled)));
     lap("sample", t);
 
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
@@ -994,7 +1011,7 @@ fn prepare_cpu(
         Some((_, img)) => img,
         None => {
             // Without a cache the resampled buffer is ours: work on it in place.
-            let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
+            let mut img = Arc::unwrap_or_clone(sampled);
             let (_, b) = *black.get_or_insert_with(|| (plan.black_key, black_noise(src_img, info, plan)));
             lin_cpu(&mut img, info, plan, b);
             if colour_noise.is_none() {
@@ -1024,7 +1041,7 @@ fn prepare_cpu(
     }
     prep.hs_range = plan.hs_range;
     lap("prepare", t);
-    if let Some((a, c)) = shared {
+    if let Some((a, c, sampled)) = cache_target {
         c.put(CacheEntry { src: Arc::downgrade(a), geo, sampled, lin: Some((lin_key, lin)), colour_noise, black_noise: black, planes });
     }
     prep

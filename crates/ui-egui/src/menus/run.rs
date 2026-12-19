@@ -663,13 +663,16 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"show": app.ui.face_boxes}))
         }
         "view.people" => {
-            // Everyone; the page just left stays one click away (the chip next to the title)
+            // Everyone in the photos the view shows; the page just left stays one click away (the chip next to the title)
             if let Some(name) = app.ui.person_page.take() {
                 app.ui.last_person = Some(name);
             }
             app.ui.person_from = None;
             app.ui.view = ViewMode::People;
-            Ok(json!({"people": app.session.catalog.people().len()}))
+            // and the source they come from (null: the whole library)
+            let people = app.caches.people(&app.session).len();
+            let source = app.session.people_follow_source().then(|| crate::i18n::source_title(&app.session));
+            Ok(json!({"people": people, "source": source}))
         }
         "view.map" | "panel.map" => {
             app.ui.view = ViewMode::Map;
@@ -953,7 +956,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             li.path = path;
             li.show = true;
             li.revision = li.revision.wrapping_add(1);
-            app.toast(ctx, "Layout Image On");
+            app.toast(ctx, crate::i18n::tr("Layout Image On"));
             Ok(json!({"layoutImage": app.ui.layout_image}))
         }
         "view.layoutImage" => {
@@ -963,7 +966,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 return run_ui_command(app, "view.chooseLayoutImage", &json!({}));
             }
             app.ui.layout_image.show = show;
-            app.toast(ctx, if show { "Layout Image On" } else { "Layout Image Off" });
+            app.toast(ctx, crate::i18n::tr(if show { "Layout Image On" } else { "Layout Image Off" }));
             Ok(json!({"layoutImage": app.ui.layout_image}))
         }
         "view.layoutImageOpacity" | "view.layoutImageMatte" => {
@@ -1451,6 +1454,33 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
             json!({"soloSections": app.ui.single_panel})
         }),
+        "view.timeline" => {
+            use lightcraft_catalog::GroupBy;
+            let by = match p.get("by") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_str().and_then(GroupBy::parse) {
+                    Some(by @ (GroupBy::Year | GroupBy::Month | GroupBy::Day | GroupBy::Auto)) => Some(by),
+                    _ => return Some(Err("view.timeline: by must be auto, year, month or day".into())),
+                },
+            };
+            bool_param(id, p, "on").map(|on| {
+                let open = on.unwrap_or(by.is_some() || !app.ui.filter_bar || app.ui.timeline.is_none());
+                if open {
+                    if app.ui.fullscreen {
+                        crate::panels::slideshow::end(app);
+                    }
+                    app.ui.filter_bar = true;
+                    app.ui.timeline = Some(by.or(app.ui.timeline).unwrap_or(GroupBy::Auto));
+                    if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
+                        app.ui.view = ViewMode::PhotoGrid;
+                    }
+                } else {
+                    app.ui.timeline = None;
+                    app.caches.timeline = None;
+                }
+                json!({"on":open,"by":app.ui.timeline})
+            })
+        }
         "view.syncMode" => crate::sync::set_mode(app, p),
         "view.filterBar" => {
             app.ui.filter_bar = !app.ui.filter_bar;
@@ -1888,8 +1918,8 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "app.print" => {
-            if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
+            if let Some(why) = crate::export_task::export_busy(app) {
+                return Some(Err(why.into()));
             }
             let mut params = p.clone();
             if p.get("path").is_none() {
@@ -1905,8 +1935,8 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             crate::export_task::start_print(app, &params)
         }
         "app.contactSheet" => {
-            if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
+            if let Some(why) = crate::export_task::export_busy(app) {
+                return Some(Err(why.into()));
             }
             let mut params = p.clone();
             if p.get("path").is_none() {
@@ -2031,6 +2061,7 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             Ok(json!({"text": crate::panels::dialogs::WHATS_NEW}))
         }
         "app.systemInfo" => app_system_info_command(app, p),
+        "app.reportBug" => crate::bug_report::command(app, p),
         "app.shortcuts" => {
             app.ui.dialog = Some(Dialog::Shortcuts);
             Ok(Value::Null)
@@ -2241,7 +2272,7 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "file.exportCurvePresets" => file_export_curve_presets_command(app, ctx, id, p),
         "app.export" => export_and_warn(app, ctx, p),
         "app.showInFinder" => show_in_finder(app, p),
-        "app.showInFolders" => show_in_folders(app, p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId)),
+        "app.showInFolders" => show_in_folders(app, ctx, p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
         "app.discord" | "app.website" | "app.github" | "app.artcraft" | "app.help" | "app.feedback" => {
             let url = crate::links::url_of(id).unwrap_or(crate::links::WEBSITE);
@@ -2508,44 +2539,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
 
 /// The `app.systemInfo` command.
 fn app_system_info_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    let info = app.session.execute("library.info", &json!({})).unwrap_or_default();
-    let gpu = (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten();
-    let mb = |b: u64| format!("{:.0} MB", b as f64 / (1u64 << 20) as f64);
-    let mut rows = vec![
-        ("Version".to_string(), crate::channel::display_version()),
-        ("System".to_string(), format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)),
-        ("CPU threads".to_string(), std::thread::available_parallelism().map(|n| n.get().to_string()).unwrap_or_else(|_| "?".into())),
-        (
-            "GPU".to_string(),
-            gpu.unwrap_or_else(|| match lightcraft_engine::gpu::unavailable_reason() {
-                Some(why) => crate::i18n::tr_format!("none (CPU rendering): {why}", why = why),
-                None => "none (CPU rendering)".into(),
-            }),
-        ),
-        ("GPU rendering".to_string(), if app.ui.settings.gpu { "on".into() } else { "off".into() }),
-        ("Memory budget".to_string(), mb(lightcraft_engine::memory::default_budget() as u64)),
-        (
-            "Preview size".to_string(),
-            match app.ui.settings.preview_limit {
-                0 => "automatic".to_string(),
-                n => format!("{n} px"),
-            },
-        ),
-        ("Photos".to_string(), info["photos"].to_string()),
-        ("Albums".to_string(), info["albums"].to_string()),
-    ];
-    if let Some(dir) = info["dir"].as_str().or(info["path"].as_str()) {
-        rows.push(("Library".into(), dir.to_string()));
-    }
-    rows.push(("Frame time".into(), format!("{:.1} ms ({:.0} fps)", app.perf.frame_ms, app.perf.fps)));
-    rows.push((
-        "Frame update".into(),
-        format!("{:.1} ms (logic {:.1} ms; slowest {:.0} ms)", app.perf.update_ms, app.perf.logic_ms, app.perf.max_update_ms),
-    ));
-    rows.push(("Last loupe render".into(), format!("{:.0} ms", app.renderer.last_main_ms)));
-    if let Some(f) = lightcraft_engine::gpu::last_fallback() {
-        rows.push(("Last GPU fallback".into(), f));
-    }
+    let rows = crate::bug_report::system_rows(app);
     let r = json!(rows.iter().map(|(k, v)| json!({"label": k, "value": v})).collect::<Vec<_>>());
     if p.get("open").and_then(Value::as_bool).unwrap_or(true) {
         app.ui.dialog = Some(Dialog::SystemInfo { rows });
@@ -2794,35 +2788,153 @@ struct ImportNews {
     parts: Vec<String>,
     /// `name: reason` for each file that couldn't be imported
     problems: Vec<String>,
+    /// The profile half's `not imported` rows (among `problems`): the preset half reading the same zip or folder
+    /// reports them again, and they are said once.
+    refused: Vec<String>,
+    /// The profiles imported (one row per profile id, both halves': [`merge_profile_rows`]), said once both halves have
+    /// run ([`say_profiles`]).
+    profile_rows: Vec<Value>,
+    /// Where in `parts` what is said of them goes: where the profile half, which runs first, left off.
+    profile_at: Option<usize>,
+}
+
+/// Merge the preset half's profile rows (`later`) into those of the import so far (`rows`): one row per profile id. A
+/// profile already said is said again only when the later file changed it (`updated`): that version is the one said
+/// (its camera, its colour table), as imported when the import so far imported it new. An unchanged duplicate (a zip
+/// handed to both halves) is said once.
+fn merge_profile_rows(rows: &mut Vec<Value>, later: &[Value]) {
+    for r in later {
+        let at = r["id"].as_str().and_then(|id| rows.iter().position(|x| x["id"].as_str() == Some(id)));
+        match at.and_then(|i| rows.get_mut(i)) {
+            Some(slot) if r["updated"] == true => {
+                let mut merged = r.clone();
+                if slot["existing"] != true
+                    && let Some(o) = merged.as_object_mut()
+                {
+                    o.remove("existing");
+                    o.remove("updated");
+                }
+                *slot = merged;
+            }
+            Some(_) => {}
+            None => rows.push(r.clone()),
+        }
+    }
+}
+
+/// Say what the import did with its profiles ([`ImportNews::profile_rows`]), once.
+fn say_profiles(news: &mut ImportNews) {
+    let rows = std::mem::take(&mut news.profile_rows);
+    let mut said = ImportNews::default();
+    profile_news(&rows, &mut said);
+    let at = news.profile_at.take().unwrap_or(news.parts.len()).min(news.parts.len());
+    news.parts.splice(at..at, said.parts);
+}
+
+/// `name: reason` for each row of a `skipped` list (`profile.import`'s, `preset.import`'s `lookProfilesSkipped`) whose
+/// file wasn't imported (`[file, "not imported: …"]`; a file another one replaced, `replaced by …`, was).
+fn refused_files(skipped: &Value) -> impl Iterator<Item = String> + '_ {
+    skipped.as_array().into_iter().flatten().filter_map(|f| {
+        let reason = f.get(1).and_then(Value::as_str).filter(|r| r.starts_with("not imported"))?;
+        Some(format!("{}: {reason}", f.get(0).and_then(Value::as_str).unwrap_or_default()))
+    })
+}
+
+/// `name: reason` for one `[name, reason]` of a `failed` list.
+fn failed_line(f: &Value) -> String {
+    let name = f.get(0).and_then(Value::as_str).unwrap_or_default();
+    let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
+    format!("{name}: {reason}")
 }
 
 /// `name: reason` for each `[name, reason]` of a `failed` list.
 fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
-    v["failed"].as_array().into_iter().flatten().map(|f| {
-        let name = f.get(0).and_then(Value::as_str).unwrap_or_default();
-        let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
-        format!("{name}: {reason}")
-    })
+    v["failed"].as_array().into_iter().flatten().map(failed_line)
 }
 
-/// Import the `.cube` LUTs (and those inside zips / folders) as profiles; the answer to report back.
+/// What an import says about the profiles it imported (`rows`: `{existing?, updated?, colorTable?, cameraModel?,
+/// unmapped?}` each, see [`profile_row_note`]): how many are new, how many were updated by a new version of their file,
+/// how many were there already (the same file again), and for
+/// each what of them can't be used — their colour table (missing from its file, or not supported), the
+/// camera they are made for — and the settings they don't carry over. Each clause speaks of its own profiles only.
+fn profile_news(rows: &[Value], news: &mut ImportNews) {
+    let (old, new): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|i| i["existing"] == true);
+    // a profile imported before that the file changed (a new version) is not "already imported": it is said apart
+    let (updated, old): (Vec<&Value>, Vec<&Value>) = old.into_iter().partition(|i| i["updated"] == true);
+    if !new.is_empty() {
+        let n = new.len();
+        let head = crate::i18n::tr_format!("Imported {profiles} profile{} (Profile browser → their groups)", crate::i18n::plural_s(n), profiles = n);
+        news.parts.push(head + &profile_notes(&new));
+    }
+    if !updated.is_empty() {
+        let n = updated.len();
+        let head = crate::i18n::tr_format!("Updated {updated} profile{} from a new version of its file", crate::i18n::plural_s(n), updated = n);
+        news.parts.push(head + &profile_notes(&updated));
+    }
+    if !old.is_empty() {
+        let n = old.len();
+        let head = crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(n), already = n);
+        news.parts.push(head + &profile_notes(&old));
+    }
+}
+
+/// What can't be used of `rows` (one category of an import's profiles), as clauses to follow its count: each note
+/// once with how many it is about (no count for one profile), then the settings they don't carry over.
+fn profile_notes(rows: &[&Value]) -> String {
+    let mut out = String::new();
+    let mut notes: Vec<(String, usize)> = Vec::new();
+    for n in rows.iter().filter_map(|r| profile_row_note(r)) {
+        match notes.iter_mut().find(|(x, _)| *x == n) {
+            Some((_, c)) => *c += 1,
+            None => notes.push((n, 1)),
+        }
+    }
+    for (note, n) in notes {
+        if rows.len() == 1 {
+            out += &format!(" — {note}");
+        } else {
+            out += &crate::i18n::tr_format!(" — {n} profile{}: {note}", crate::i18n::plural_s(n), n = n, note = note);
+        }
+    }
+    // settings of theirs that don't carry over
+    let mut skipped: Vec<&str> = rows.iter().flat_map(|r| r["unmapped"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
+    skipped.sort_unstable();
+    skipped.dedup();
+    if !skipped.is_empty() {
+        let names: Vec<&str> = skipped.iter().take(3).copied().collect();
+        out += &crate::i18n::tr_format!(" — not carried over: {}{}", names.join(", "), if skipped.len() > 3 { "…" } else { "" });
+    }
+    out
+}
+
+/// What the toast says about one imported profile's row (`{colorTable?, cameraModel?}`): fixed messages with the
+/// camera as a parameter, so each is one translatable message (the row's English `note` is for the control channel,
+/// never looked up). `None`: nothing to say.
+pub(crate) fn profile_row_note(r: &Value) -> Option<String> {
+    let mut said: Vec<String> = Vec::new();
+    match r["colorTable"].as_str() {
+        Some("notSupported") => said.push(crate::i18n::tr("its colour table isn't supported yet").to_string()),
+        Some("missing") => said.push(crate::i18n::tr("its colour table is missing from its file").to_string()),
+        _ => {}
+    }
+    if let Some(camera) = r["cameraModel"].as_str().filter(|c| !c.trim().is_empty()) {
+        said.push(crate::i18n::tr_format!("made for the {camera} only: offered for its photos alone", camera = camera));
+    }
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// Import the `.cube` LUTs, profile XMP files and camera profiles (and those inside zips / folders) as profiles; the
+/// answer to report back.
 fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut ImportNews) -> Value {
     match app.session.execute("profile.import", &json!({"paths": lut_paths})) {
         Ok(v) => {
-            let all = v["imported"].as_array().map_or(0, Vec::len);
-            let already = v["imported"].as_array().into_iter().flatten().filter(|i| i["existing"] == true).count();
-            let profiles = all - already;
-            if profiles > 0 {
-                news.parts.push(crate::i18n::tr_format!(
-                    "Imported {profiles} profile{} (Profile browser → their groups)",
-                    crate::i18n::plural_s(profiles),
-                    profiles = profiles
-                ));
-            }
-            if already > 0 {
-                news.parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
-            }
+            // (said once the preset half has run: it may bring a later version of one of them)
+            news.profile_at = Some(news.parts.len());
+            merge_profile_rows(&mut news.profile_rows, v["imported"].as_array().map_or(&[], Vec::as_slice));
             news.problems.extend(failed_files(&v));
+            // a file left out (`not imported`) is not imported: said with the failures, never passed over
+            news.refused = refused_files(&v["skipped"]).collect();
+            news.problems.extend(news.refused.iter().cloned());
             v
         }
         Err(e) => {
@@ -2870,9 +2982,11 @@ fn presets_sentence(v: &Value, profile_news: bool) -> Option<String> {
     Some(msg + &not_carried_over(v))
 }
 
-/// Import the preset files; adds to what `news` reports.
+/// Import the preset files; adds to what `news` reports, and says what the import did with its profiles (both
+/// halves', one row per profile).
 fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: &mut ImportNews) -> Result<Value, String> {
     if preset_paths.is_empty() {
+        say_profiles(news);
         return Ok(json!({"imported": [], "failed": [], "skipped": 0}));
     }
     let r = app.session.execute("preset.import", &json!({"paths": preset_paths})).map_err(|e| e.to_string());
@@ -2881,11 +2995,40 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
         }
+        // profiles read from XMP among the files (a zip handed to both halves has them reported by the profile half:
+        // said once, unless a later file of this half changed one; a profile file imported again on its own is
+        // reported as already imported)
+        merge_profile_rows(&mut news.profile_rows, v["lookProfiles"].as_array().map_or(&[][..], Vec::as_slice));
+        say_profiles(news);
+        // its profile files left out, but those the profile half already said (one row each per half)
+        for refused in refused_files(&v["lookProfilesSkipped"]) {
+            match news.refused.iter().position(|r| *r == refused) {
+                Some(i) => {
+                    news.refused.swap_remove(i);
+                }
+                None => news.problems.push(refused),
+            }
+        }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
-        news.parts.extend(presets_sentence(v, profile_news));
+        // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
+        let mut shown = v.clone();
+        if let Some(failed) = shown["failed"].as_array_mut() {
+            // (the profile half names a file by its stem, this half by its path)
+            failed.retain(|f| {
+                let path = f.get(0).and_then(Value::as_str).map(std::path::Path::new);
+                // only a zip is sent to both halves: another file of the same name is another file
+                let zip = path.and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+                let stem = path.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
+                let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
+                !(zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))))
+            });
+        }
+        news.parts.extend(presets_sentence(&shown, profile_news));
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
             app.ui.presets = true;
         }
+    } else {
+        say_profiles(news);
     }
     r
 }
@@ -3156,3 +3299,7 @@ fn show_right_panel(app: &mut LightcraftApp, to_detail: bool) {
     }
     remove_brush(app);
 }
+
+#[cfg(test)]
+#[path = "run_profile_news_tests.rs"]
+mod profile_news_tests;

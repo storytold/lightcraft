@@ -142,12 +142,16 @@ pub enum Process {
     /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process here (pull requests #5557 and #5563 claim
     /// them): a saved 20 or 21 renders as V19.
     V22,
+    /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
+    /// on linear ProPhoto channels, as Adobe applies it, instead of on luminance
+    /// (`lightcraft_pipeline::SourceInfo::camera_tone_rgb`, issue #5147); V1 to V22 keep it on luminance.
+    V23,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19).
-    pub const ALL: [Process; 17] = [
+    pub const ALL: [Process; 18] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -165,8 +169,9 @@ impl Process {
         Process::V18,
         Process::V19,
         Process::V22,
+        Process::V23,
     ];
-    pub const LATEST: Process = Process::V22;
+    pub const LATEST: Process = Process::V23;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -187,6 +192,7 @@ impl Process {
             Process::V18 => ProcessVersion(18),
             Process::V19 => ProcessVersion(19),
             Process::V22 => ProcessVersion(22),
+            Process::V23 => ProcessVersion(23),
         }
     }
 }
@@ -244,6 +250,12 @@ pub struct DevelopSettings {
     pub channel_mixer: ChannelMixer,
     /// Section on/off toggles (the "eye" buttons on panel headers): section id → enabled.
     pub disabled_sections: Vec<String>,
+    /// Set only on the settings a render resolves (the pipeline's `profiles::effective`): the profile's imported look
+    /// put something of its own in them. A look's point curve applies only where the photo has none of its own, so
+    /// whether it applied can't be read from the resolved curve (the photo's own may equal it); the resolution step
+    /// records it here. Never stored (not serialized) and `false` on any settings a photo holds.
+    #[serde(skip)]
+    pub profile_look_applied: bool,
 }
 
 impl Default for DevelopSettings {
@@ -279,6 +291,7 @@ impl Default for DevelopSettings {
             calibration: Calibration::default(),
             channel_mixer: ChannelMixer::default(),
             disabled_sections: Vec::new(),
+            profile_look_applied: false,
         }
     }
 }
@@ -1154,12 +1167,73 @@ pub struct EmbeddedWarp {
     pub radius: f64,
 }
 
-/// DNG `FixVignetteRadial`: gain `1 + k0 r² + k1 r⁴ + … + k4 r¹⁰` with `r = |p − center| / radius`.
+/// A DNG gain polynomial or a measured lens database attenuation. The five-element
+/// array is the original catalog representation. An older reader must reject the
+/// attenuation object even if a deferred upgrade has only written a journal entry.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VignettePolynomial {
+    Gain([f64; 5]),
+    Attenuation { attenuation: [f64; 3] },
+}
+
+// The engine hashes the lens's debug representation into per-photo preview keys. Preserve the
+// original array representation for unchanged gain profiles so their previews remain usable.
+impl std::fmt::Debug for VignettePolynomial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gain(k) => std::fmt::Debug::fmt(k, f),
+            Self::Attenuation { attenuation } => f.debug_struct("Attenuation").field("attenuation", attenuation).finish(),
+        }
+    }
+}
+
+impl From<[f64; 5]> for VignettePolynomial {
+    fn from(k: [f64; 5]) -> Self {
+        Self::Gain(k)
+    }
+}
+
+impl Default for VignettePolynomial {
+    fn default() -> Self {
+        Self::Gain([0.0; 5])
+    }
+}
+
+impl VignettePolynomial {
+    pub fn coefficients(self) -> [f64; 5] {
+        match self {
+            Self::Gain(k) => k,
+            Self::Attenuation { attenuation: [a, b, c] } => [a, b, c, 0.0, 0.0],
+        }
+    }
+}
+
+/// Radial shading polynomial in `r = |p − center| / radius`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddedVignette {
-    pub k: [f64; 5],
+    pub k: VignettePolynomial,
     pub center: Point,
     pub radius: f64,
+}
+
+impl EmbeddedVignette {
+    /// The darkest calibrated shading can amplify a sample by at most 20×.
+    pub const MIN_ATTENUATION: f64 = 0.05;
+
+    /// Gain at a squared radius measured in this profile's normalized frame.
+    pub fn gain_at_radius_squared(&self, r2: f64) -> f64 {
+        let mut value = 1.0;
+        let mut power = r2;
+        for k in self.k.coefficients() {
+            value += k * power;
+            power *= r2;
+        }
+        match self.k {
+            VignettePolynomial::Gain(_) => value,
+            VignettePolynomial::Attenuation { .. } => 1.0 / value.max(Self::MIN_ATTENUATION),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

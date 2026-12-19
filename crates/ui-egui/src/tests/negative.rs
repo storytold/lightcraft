@@ -326,6 +326,12 @@ fn the_menu_entry_converts_a_flat_frame_and_toasts_that_it_was_not_measured() {
     assert_eq!((h.app.ui.right, h.app.ui.view), (RightPanel::Negative, ViewMode::Detail));
     let n = negative(&h);
     assert!(n.enabled && n.measured.is_none(), "{n:?}");
+    h.app.ui.toast = None;
+    h.request("ui.menu.invoke", json!({"command": "tool.done"}), T);
+    let again = h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(h.app.ui.right, RightPanel::Negative);
+    assert!(h.app.ui.toast.as_ref().is_none_or(|t| !t.0.contains("could not be measured")));
 }
 
 fn select(h: &mut Headless, n: usize) -> Vec<u64> {
@@ -496,7 +502,9 @@ fn job_rows(app: &LightcraftApp) -> Vec<(&'static str, String, bool)> {
 }
 
 fn finish_job(app: &mut LightcraftApp, label: &str) {
-    assert!(crate::tasks::wait_for(app, &egui::Context::default(), label, Duration::from_secs(60)), "{label} did not end");
+    // (the coverage allowance: the conversion of demo photos runs past the native limit under instrumentation)
+    let timeout = crate::headless::test_wait(Duration::from_secs(60));
+    assert!(crate::tasks::wait_for(app, &egui::Context::default(), label, timeout), "{label} did not end");
 }
 
 fn app_toast(app: &LightcraftApp) -> String {

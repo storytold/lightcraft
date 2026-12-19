@@ -38,10 +38,18 @@ pub(crate) use value_keys::{slider_command, take_horizontal};
 
 /// The Edit panel's key hooks over host input, in the order that keeps one arrow press from nudging twice: the
 /// hovered value readout takes its keys first, then the Light and Color rows' hovered-or-focused ones.
-pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+pub(crate) fn prepare_keys(app: &mut LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let before = raw.events.len();
     value_keys::prepare_keys(app, ctx, raw);
     light_controls::prepare_keys(app, ctx, raw);
     color_controls::prepare_keys(app, ctx, raw);
+    // Routed keys leave the event list before the background workers' input
+    // pumps see it. Count them as activity just like keys passed on to egui.
+    if raw.events.len() < before {
+        let now = app.tick_now();
+        app.caches.last_input = now;
+        app.caches.last_move = now;
+    }
 }
 
 /// Drops a hovered-value nudge that has nothing to land on.
