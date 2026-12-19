@@ -2,7 +2,7 @@ use craft::ui::contract::{Props as _, Show as _};
 use serde_json::json;
 
 use super::controls::{self, button, choice, register};
-use super::tags::{tag_field_width, tag_help, tag_toggle, unknown_tags_warning};
+use super::tags::{import_unknown_tags_warning, tag_field_width, tag_help_with, tag_toggle};
 use super::{Color32, ImportDialog, LightcraftApp, Rect, Sense, Slot, Stroke, StrokeKind, Tokens, Value, Vec2, pos2, vec2};
 
 /// The review dialog's first size (points). It can be resized; the photo grid takes the height.
@@ -386,14 +386,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             }
         });
         field(ui, "Folders", |ui| {
-            let opts = [
-                ("date", "By day (YYYY/YYYY-MM-DD)"),
-                ("month", "By month (YYYY/YYYY-MM)"),
-                ("flat", "Into one folder"),
-                ("custom", "Custom template…"),
-            ];
-            let key = if d.organize.is_empty() { "date".to_string() } else { d.organize.clone() };
-            if let Some(key) = controls::select(ui, "importOrganize", "Organize into", &key, &opts, true) {
+            if let Some(key) = super::organize_picker(ui, "importOrganize", &d.organize) {
                 d.organize = key;
                 if d.organize == "custom" && d.folder_template.trim().is_empty() {
                     d.folder_template = DEFAULT_FOLDER_TEMPLATE.into();
@@ -416,7 +409,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 Some(e) => {
                     ui.label(egui::RichText::new(e).color(t.caution));
                 }
-                None => unknown_tags_warning(ui, &d.folder_template),
+                None => import_unknown_tags_warning(ui, &d.folder_template),
             }
             ui.label(
                 egui::RichText::new(crate::i18n::tr(
@@ -425,6 +418,13 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 .color(t.text_dim)
                 .small(),
             );
+        }
+        if d.organize != "flat" {
+            field(ui, "No capture date", |ui| {
+                if let Some(key) = super::missing_date_picker(ui, "importMissingDate", d.missing_date) {
+                    d.missing_date = key;
+                }
+            });
         }
         if !d.move_files {
             field(ui, "Raw files", |ui| {
@@ -441,7 +441,12 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
         if tags_open {
             native_tag_help(ui, "importRename", &mut d.rename, rename_id);
         }
-        unknown_tags_warning(ui, &d.rename);
+        import_unknown_tags_warning(ui, &d.rename);
+        if d.needs_event() {
+            field(ui, "Event name", |ui| {
+                controls::text(ui, "field:importEvent", "Event name", &mut d.event, "For this import only", f32::INFINITY);
+            });
+        }
         if let Some(example) = example_destination(app, d) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
@@ -450,11 +455,14 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Backup: {example}", example = b)).color(t.text_dim));
                 register(ui, "label:importBackupExample", r.rect);
             }
-            ui.label(
-                egui::RichText::new(crate::i18n::tr("Folders and {date} use the capture time; a photo without one uses today's date."))
-                    .color(t.text_dim)
-                    .small(),
-            );
+            let note = if d.organize == "flat" || d.missing_date == lightcraft_engine::import::MissingDate::File {
+                crate::i18n::tr("Dates use the capture time, then the file date, then the import date. A sidecar can change the date at import.")
+            } else {
+                crate::i18n::tr(
+                    "Import also checks sidecars for a capture date. Without one, photos go in the chosen folder and names use the file or import date.",
+                )
+            };
+            ui.label(egui::RichText::new(note).color(t.text_dim).small());
         }
     }
     if d.options_skip_browsed() {
@@ -599,7 +607,8 @@ fn native_tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, id: egui::Id
         let height = ui.ctx().data(|data| data.get_temp::<f32>(height_key)).unwrap_or(212.0);
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     } else {
-        let shown = ui.scope(|ui| tag_help(ui, key, text, id));
+        let tags = lightcraft_engine::import::IMPORT_TOKENS.iter().map(|(tag, example)| (tag, crate::i18n::tr(example).to_owned()));
+        let shown = ui.scope(|ui| tag_help_with(ui, key, text, id, tags));
         ui.ctx().data_mut(|data| data.insert_temp(height_key, shown.response.rect.height()));
     }
 }
@@ -827,6 +836,10 @@ pub fn example_backup(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
 
 /// The first selected photo's folders and name as the import gives them, under `root`.
 fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<String> {
+    let event = d.event.trim();
+    if d.needs_event() && event.is_empty() {
+        return None;
+    }
     let c = d.candidates.iter().zip(&d.checked).enumerate().find(|(i, (_, on))| **on && d.importable(*i)).map(|(_, (c, _))| c)?;
     let organize = match d.organize_param().ok()? {
         Some(o) => lightcraft_engine::import::Organize::parse(&o)?,
@@ -844,13 +857,27 @@ fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<
     );
     q.captured = c.captured.clone();
     // the probe's metadata, so {camera}, {title}… preview as they will import
-    if let Some(info) = app.session.import_probes.get(&c.path) {
+    let probe = app.session.import_probes.get(&c.path);
+    // The probe knows whether the file itself has a capture date. A scanned candidate says when its
+    // date came from the file. A browsed one has only the catalog's date, which can be the file's
+    // own: without a probe its folder can't be told, so no example is given where it would matter.
+    let has_capture = match probe {
+        Some(info) => info.captured.is_some(),
+        None if c.local => {
+            if d.missing_date != lightcraft_engine::import::MissingDate::File && organize != lightcraft_engine::import::Organize::Flat {
+                return None;
+            }
+            true
+        }
+        None => c.captured.is_some() && !c.date_from_file,
+    };
+    if let Some(info) = probe {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::rename::expand(d.rename.trim(), &q, 1) };
+    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lightcraft_engine::import::file_name(d.rename.trim(), &q, 1, event) };
     let sep = std::path::MAIN_SEPARATOR_STR;
     let mut parts = vec![root];
-    parts.extend(organize.folders(&q));
+    parts.extend(organize.import_folders(&q, event, has_capture, d.missing_date));
     parts.push(name);
     Some(parts.join(sep))
 }
