@@ -153,6 +153,26 @@ fn log_records_keep_their_grids_inline() {
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
 }
 
+/// #5998: copying the shared grids into masks is bounded; the mask past the budget is left empty, not copied.
+#[test]
+fn grid_expansion_stops_at_the_budget() {
+    let grids = vec!["x".repeat(100)];
+    let holder = |exposure: f64| {
+        let mut s = settings_with_seg(SegMask { side: 4, data: String::new(), rect: None, grid: Some(0) }, exposure);
+        s.masks[0].id = 1;
+        Arc::new(s)
+    };
+    let (mut a, mut b) = (holder(1.0), holder(2.0));
+    let (mut done, mut budget) = (ResolvedGrids::new(), 150usize);
+    let n = resolve_grids(&mut a, &grids, 0, &mut done, &mut budget);
+    let n = resolve_grids(&mut b, &grids, n, &mut done, &mut budget);
+    let data = |s: &Arc<DevelopSettings>| match &s.masks[0].components[0].shape {
+        MaskShape::Object { seg: Some(seg), .. } => (seg.data.len(), seg.grid),
+        _ => panic!("an Object mask"),
+    };
+    assert_eq!((data(&a), data(&b), n, budget), ((100, None), (0, None), 1, 50));
+}
+
 /// A reference that points past the shared table is cleared (the mask renders nothing, like any
 /// damaged grid); a good reference resolves back to the full grid.
 #[test]
