@@ -31,12 +31,12 @@ mod cache;
 mod quick;
 mod render;
 mod session;
-pub(crate) use session::MeasuredAuto;
 mod settings_hash;
 mod source;
 mod tone_match;
 
 pub use cache::DenoiseIndex;
+pub(crate) use cache::chosen_lens;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
 pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
@@ -68,8 +68,6 @@ impl From<&DevelopSettings> for NegativeFrame {
 }
 
 pub struct MediaCache {
-    /// How many times decoded sources were forgotten: what was measured on a decode made before no longer stands.
-    pub(crate) forgotten: u64,
     settings_hashes: SettingsHashes,
     /// Decoded thumbnail-level sources (LRU by bytes).
     thumbs: Lru<PhotoId, DecodedSource>,

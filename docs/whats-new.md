@@ -192,6 +192,7 @@
 - The Advanced panel adds Border (how much of each edge the measurement leaves out, measured again when you release the slider), Color Separation, highlight, shadow and mid-tone tints (Hue, Amount and, for highlights and shadows, Reach) and Highlight and Shadow Roll-off. Border is `develop.negative`'s `border`; the others are `negative.*` controls. All are part of the photo's edit, and at their defaults the picture does not change.
 - The catalog format is now version 24 (the new Convert Negative controls). Once this version has opened a library,
   older versions refuse it, as with every format change.
+- An import that converts a negative (an import preset, a default preset, Auto Import or a sidecar) measures each scan that has no measurement of its own, on the import's worker, and an Auto white balance is worked out on the measured positive. A frame with no tonal range imports converted without a measurement, and the import says so (`notMeasured`).
 
 ### Close or group panels from their tool icons
 - Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.

@@ -925,75 +925,6 @@ impl crate::Session {
             .collect()
     }
 
-    /// [`Session::refresh_auto_wb`] for a preset's preview. The preview is worked out again after every edit of the photo,
-    /// and a decode that stays out of the source cache (another camera profile than the photo has, see
-    /// [`Session::frame_reads`]) would read the file again each time, on the UI thread: the Auto measured on such a decode
-    /// is remembered for as long as what it was measured on stays the same ([`MeasuredOf`]).
-    pub(crate) fn refresh_auto_wb_for_preview(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> crate::Result<()> {
-        const MEMO: usize = 64;
-        if !crate::needs_own_auto(before, d) {
-            return Ok(());
-        }
-        let Some(read) = self.frame_reads(&[(id, Some(Arc::new(d.clone())))], SourceLevel::Thumb).into_iter().next().filter(|r| !r.stores) else {
-            return self.refresh_auto_wb(id, before, d);
-        };
-        if let Some(of) = self.measured_of(id, d)
-            && let Some(m) = self.auto_wb_measured.iter().find(|m| m.of == of)
-        {
-            crate::store_auto_wb(m.auto, &m.info, d);
-            return Ok(());
-        }
-        let r = match read.load() {
-            Ok(r) => r,
-            Err(e) => {
-                crate::keep_wb(before, d);
-                return Err(crate::EngineError::Other(e));
-            }
-        };
-        if read.learns
-            && let Some(info) = &r.info
-        {
-            self.learn_as_shot_wb(id, info);
-        }
-        let info = match r.info {
-            Some(_) => r.info_or(read.photo.as_deref().map(source_info).unwrap_or_default()),
-            None => read.photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
-        };
-        let auto = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(&r.image, d), &info);
-        crate::store_auto_wb(auto, &info, d);
-        // (a smart preview only stands in until the original can be read: what was measured on one isn't kept.
-        // The key is taken after the read, which may have recorded the file's as-shot white)
-        if !r.from_proxy
-            && let Some(of) = self.measured_of(id, d)
-        {
-            if self.auto_wb_measured.len() >= MEMO {
-                self.auto_wb_measured.remove(0);
-            }
-            self.auto_wb_measured.push(MeasuredAuto { of, auto, info });
-        }
-        Ok(())
-    }
-
-    /// What an Auto measured on photo `id` developed as `d` depends on, as things are now.
-    fn measured_of(&self, id: PhotoId, d: &DevelopSettings) -> Option<MeasuredOf> {
-        let p = self.catalog.photo(id)?;
-        Some(MeasuredOf {
-            id,
-            source: p.source.clone(),
-            file_size: p.file_size,
-            content_hash: p.content_hash.clone(),
-            as_shot_wb: p.as_shot_wb,
-            source_relative_wb: p.source_relative_wb,
-            preview_only: p.preview_only.clone(),
-            lens: super::cache::chosen_lens(p),
-            camera_profile: self.media.camera_profile_named(&d.profile.id).map(|(tag, _)| tag),
-            hot_pixels: d.removes_hot_pixels(),
-            negative: lightcraft_pipeline::negative::enabled(d).then(|| d.negative.clone()),
-            forgotten: self.media.forgotten,
-            denoised: self.denoise.generation,
-        })
-    }
-
     /// Record what a worker's reads found of the photos' files that the catalog doesn't have yet (the as-shot white
     /// balance), as [`Session::sources_with`] does for its own: `(photo, the decoder's facts)` of each read with `learns`.
     pub(crate) fn learn_from_reads(&mut self, learned: &[(PhotoId, SourceInfo)]) {
@@ -1001,32 +932,6 @@ impl crate::Session {
             self.learn_as_shot_wb(*id, info);
         }
     }
-}
-
-/// An Auto white balance `(temp, tint)` measured for a preset's preview, with the decoder's facts it was measured with.
-pub(crate) struct MeasuredAuto {
-    of: MeasuredOf,
-    auto: (f64, f64),
-    info: SourceInfo,
-}
-
-/// The pixels, camera profile and negative conversion an Auto was measured on: the file as the catalog knows it, how it
-/// was decoded, and the conversion that came before the measurement.
-#[derive(PartialEq)]
-struct MeasuredOf {
-    id: PhotoId,
-    source: Source,
-    file_size: u64,
-    content_hash: Option<String>,
-    as_shot_wb: Option<(f64, f64)>,
-    source_relative_wb: Option<bool>,
-    preview_only: Option<String>,
-    lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
-    camera_profile: Option<String>,
-    hot_pixels: bool,
-    negative: Option<lightcraft_develop::Negative>,
-    forgotten: u64,
-    denoised: u64,
 }
 
 /// One photo's read of a source at a level, made ready by [`Session::frame_reads`] to run without the session.

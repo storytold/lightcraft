@@ -12,41 +12,13 @@ pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Res
 ///
 /// The file-system half ([`ImportJob::prepare`]: expanding folders, probing, reading sidecars,
 /// copying / placing files) and the catalog half ([`commit_prepared`]) are separate so the app can
-/// run the first on a worker thread; here both run in turn, [`batch_size`] files at a time, so that at most one
-/// batch's Auto white balance thumbnails (about 2 MB each) are alive. The batches' undo steps are merged into one.
-/// A batch whose commit fails ends the import, and the batches before it stay (as in the app).
+/// run the first on a worker thread; here both run in turn.
 pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> crate::Result<ImportReport> {
     let mut job = ImportJob::new(s, opts.clone())?;
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let found = job.expand_report(paths);
-    let skipped = super::types::Skipped { unreadable: found.unreadable, unsupported: found.unsupported };
-    let undo0 = s.undo.len();
-    let mut total = ImportReport { skipped, ..Default::default() };
-    let mut result = Ok(());
-    // (an import of no files still commits once, for its report)
-    let mut chunks = crate::sidecar::stem_batches(&found.files, super::commit::batch_size());
-    if chunks.is_empty() {
-        chunks.push(Vec::new());
-    }
-    for chunk in chunks {
-        let prepared = job.prepare_files(chunk, &cancel);
-        match commit_prepared(s, &job.opts, &job.now, prepared) {
-            Ok(report) => total.absorb(report),
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        }
-    }
+    let prepared = job.prepare(paths, &std::sync::atomic::AtomicBool::new(false));
     // probes a scan left for files not imported now stay for a later import
     s.import_probes.extend(std::mem::take(&mut job.cache));
-    let (verb, n) = if total.imported.is_empty() && !total.restored.is_empty() {
-        ("Restore", total.restored.len())
-    } else {
-        ("Add", total.imported.len().max(1))
-    };
-    s.merge_undo(s.undo.len().saturating_sub(undo0), &format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }));
-    result.map(|()| total)
+    commit_prepared(s, &job.opts, &job.now, prepared)
 }
 
 /// Everything the file-system half of an import needs, detached from the session so it can run
@@ -99,6 +71,8 @@ pub struct ImportJob {
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// How the files that may end on a preset's Auto white balance are read ([`super::auto_read`]).
     auto_reader: super::auto_read::AutoReader,
+    /// How the scans a converting import measures are read ([`super::negative_read`]).
+    scan_reader: super::negative_read::ScanReader,
 }
 
 /// The outcome of [`ImportJob::prepare`] for one batch, in file order.
@@ -111,6 +85,17 @@ pub struct Prepared {
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
+}
+
+impl Prepared {
+    /// Add the files of a later batch to this one, to commit them together.
+    pub fn absorb(&mut self, other: Prepared) {
+        self.items.extend(other.items);
+        self.scanned += other.scanned;
+        self.cut_short |= other.cut_short;
+        self.skipped.unreadable += other.skipped.unreadable;
+        self.skipped.unsupported += other.skipped.unsupported;
+    }
 }
 
 #[derive(Debug)]
@@ -127,6 +112,9 @@ pub(super) enum PreparedItem {
         file: Option<Box<FileFacts>>,
     },
     Failed(String, String),
+    /// A file a Cancel stopped before its Auto white balance or scan was read: what the import wrote for it is removed,
+    /// and it is neither imported nor reported as a failure (the file is as good as it was).
+    Cancelled,
     Kept(Kept),
     Ready(Box<ReadyFile>),
 }
@@ -140,14 +128,15 @@ pub(super) struct ReadyFile {
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
     pub(super) backup: Option<Result<String, String>>,
-    /// What this import wrote at the destination for the file and removes when the file is cut short during the Auto
-    /// reads ([`super::auto_read`]): a Copy's photo and each backup copy this import made (not a backup that was already
-    /// there). A Move's photo is `placed`. ([`Prepared::rollback`] leaves copies in place.)
+    /// What this import wrote at the destination for the file and a cancelled import removes: a Copy's photo and each
+    /// backup copy this import made (not a backup that was already there). A Move's photo is `placed`.
     pub(super) written: Vec<crate::import_move::Written>,
-    /// The file's thumbnail source, read for the Auto white balance a preset brings ([`super::auto_read`]); `None` when
-    /// the file needs no read (no preset that applies to it names Auto, and its sidecar does not select Auto alone), or
-    /// it did not decode.
+    /// The file's thumbnail source, read for the Auto white balance of a preset ([`super::auto_read`]); `None` when
+    /// no preset of the import names Auto and the file's sidecar does not select Auto alone, or the file did not decode.
     pub(super) auto_read: Option<super::auto_read::AutoRead>,
+    /// The measurement of the scan, when the settings the file is predicted to end with convert a negative without one
+    /// ([`super::negative_read`]).
+    pub(super) scan: Option<super::negative_read::ScanRead>,
 }
 
 impl ReadyFile {
@@ -161,16 +150,20 @@ impl ReadyFile {
     }
 }
 
-impl Prepared {
-    /// Add the files of a later batch to this one, to commit them together.
-    pub fn absorb(&mut self, other: Prepared) {
-        self.items.extend(other.items);
-        self.scanned += other.scanned;
-        self.cut_short |= other.cut_short;
-        self.skipped.unreadable += other.skipped.unreadable;
-        self.skipped.unsupported += other.skipped.unsupported;
+/// Take the ready file at `items[i]` out of a batch that a Cancel cut short: what the import wrote for it is removed, and so
+/// is the note right before it that a Move adds the file where it is. The other items keep their places.
+pub(super) fn cancel_file(items: &mut [PreparedItem], i: usize) -> Option<Box<ReadyFile>> {
+    let PreparedItem::Ready(r) = std::mem::replace(items.get_mut(i)?, PreparedItem::Cancelled) else { return None };
+    r.undo_disk();
+    if let Some(note) = i.checked_sub(1).and_then(|j| items.get_mut(j))
+        && matches!(note, PreparedItem::Kept(k) if k.path == r.path)
+    {
+        *note = PreparedItem::Cancelled;
     }
+    Some(r)
+}
 
+impl Prepared {
     /// Forget the thumbnail sources read for Auto white balance, as when no file decoded.
     #[cfg(test)]
     pub(crate) fn forget_auto_reads(&mut self) {
@@ -181,10 +174,10 @@ impl Prepared {
         }
     }
 
-    /// How many ready files hold an Auto read (a thumbnail source).
+    /// Per ready file with an Auto read: whether its Auto is that of a converted negative.
     #[cfg(test)]
-    pub(crate) fn auto_reads_held(&self) -> usize {
-        self.items.iter().filter(|it| matches!(it, PreparedItem::Ready(r) if r.auto_read.is_some())).count()
+    pub(crate) fn auto_reads_converting(&self) -> Vec<bool> {
+        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.converts()) } else { None }).collect()
     }
 
     /// Per ready file with an Auto read: whether its pixels were kept (a negative conversion may need them).
@@ -198,6 +191,11 @@ impl Prepared {
     #[cfg(test)]
     pub(crate) fn read_autos(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
         job.auto_reader.read(&mut self.items, cancel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_scans(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        job.scan_reader.read(&job.auto_reader, &mut self.items, cancel)
     }
 
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
@@ -240,7 +238,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read, scan } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -262,7 +260,7 @@ impl Prepared {
                     })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read, scan })));
             }
         }
         self.items = items;
@@ -339,6 +337,7 @@ impl ImportJob {
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         let auto_reader = super::auto_read::AutoReader::new(s, &opts);
+        let scan_reader = super::negative_read::ScanReader::new(s, &opts);
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
@@ -363,15 +362,14 @@ impl ImportJob {
             read_total: Default::default(),
             read_done: Default::default(),
             auto_reader,
+            scan_reader,
         })
     }
 
     /// The file-system half of importing `paths`: expand folders, skip known paths, probe, skip
     /// duplicates by content, read sidecars, copy or place (Move) the files — several at once,
-    /// with the names and outcomes of one after another; then read the pixels of the files that may end on an Auto
-    /// white balance a preset brings ([`super::auto_read`]). Nothing in the catalog changes. Stops
-    /// before the next file once `cancel` is set. A Cancel during the Auto reads cuts the files not read short: they
-    /// are left out of the batch (what was written for them is removed) and [`Prepared::cut_short`] is set.
+    /// with the names and outcomes of one after another. Nothing in the catalog changes. Stops
+    /// before the next file once `cancel` is set.
     pub fn prepare(&mut self, paths: &[String], cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         let found = self.expand_report(paths);
         let mut prepared = self.prepare_files(found.files, cancel);
@@ -763,11 +761,16 @@ impl ImportJob {
                 backup,
                 written: Vec::new(),
                 auto_read: None,
+                scan: None,
             }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
         // (the slow part of Auto white balance for the preset's photos: here, not in the commit on the session's thread)
         if self.auto_reader.read(&mut out.items, cancel) {
+            out.cut_short = true;
+        }
+        // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
+        if self.scan_reader.read(&self.auto_reader, &mut out.items, cancel) {
             out.cut_short = true;
         }
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may

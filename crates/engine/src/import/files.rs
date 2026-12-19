@@ -694,6 +694,7 @@ mod prepared_tests {
             backup: None,
             written: Vec::new(),
             auto_read: None,
+            scan: None,
         };
         let mut prepared = Prepared {
             scanned: 2,

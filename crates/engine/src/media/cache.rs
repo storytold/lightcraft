@@ -54,7 +54,6 @@ impl Default for MediaCache {
     fn default() -> Self {
         let budget = crate::memory::cache_share(crate::memory::budget());
         MediaCache {
-            forgotten: 0,
             settings_hashes: SettingsHashes::default(),
             thumbs: Lru::new(THUMB_SOURCE_BYTES.min(budget)),
             previews: Vec::new(),
@@ -151,7 +150,6 @@ impl MediaCache {
 
     /// Forget every decoded source (photo ids changed meaning, e.g. another library was opened).
     pub fn clear_sources(&mut self) {
-        self.forgotten += 1;
         self.settings_hashes = SettingsHashes::default();
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
@@ -370,7 +368,6 @@ impl MediaCache {
 
     /// Forget a photo's decoded sources (e.g. after its file changed).
     pub fn forget(&mut self, id: PhotoId) {
-        self.forgotten += 1;
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);
@@ -538,6 +535,12 @@ impl MediaCache {
             return None;
         }
         self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
+    }
+
+    /// Every imported camera profile as [`MediaCache::camera_profile_named`] gives it, by id: what an import's worker
+    /// decodes with, as the session would.
+    pub(crate) fn camera_profiles_by_id(&self) -> HashMap<String, (String, Arc<DcpProfile>)> {
+        self.camera_profiles.keys().filter_map(|id| self.camera_profile_named(id).map(|found| (id.clone(), found))).collect()
     }
 
     /// What the imported camera profiles decode to, as one number: it changes when a profile is added, removed or

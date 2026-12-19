@@ -1,7 +1,7 @@
 use super::defaults::apply_import_defaults;
 use super::files::copy_into;
 use super::job::{Prepared, PreparedItem, ReadyFile};
-use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
+use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
@@ -185,7 +185,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let backup = backup.map(|(root, to)| {
         back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }, &mut written)
     });
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read: None }))
+    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read: None, scan: None }))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -280,18 +280,10 @@ impl Session {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The most Auto reads (thumbnail sources) a batch held when this thread committed it.
-    pub(crate) static MOST_AUTO_READS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
-    #[cfg(test)]
-    MOST_AUTO_READS_HELD.with(|m| m.set(m.get().max(prepared.auto_reads_held())));
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
@@ -390,9 +382,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 }
             }
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
+            PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, written: _, auto_read } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, written: _, auto_read, scan } = *r;
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
@@ -488,6 +481,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     report.kept_own_profile_photos.insert(id.0);
                 }
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
+                // (before the Auto white balance: it is worked out on the positive, which the measurement shapes)
+                report.not_measured.extend(super::negative_read::store(s, scan, &mut p).map(|reason| NotMeasured { id: id.0, reason }));
                 preset_auto.work_out(s, &mut p, auto_read.as_ref());
                 p.local = opts.local;
                 if opts.local {

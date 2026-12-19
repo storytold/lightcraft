@@ -244,6 +244,10 @@ pub struct ImportReport {
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// Imported photos whose settings convert a negative and that have no measurement of the scan, and why (Convert
+    /// Negative then uses the film preset's levels).
+    #[serde(rename = "notMeasured", skip_serializing_if = "Vec::is_empty")]
+    pub not_measured: Vec<NotMeasured>,
     /// Photos that kept their own profile because the import's preset (or default preset, or sidecar) names one made
     /// for another camera, as commands report `keptOwnProfile`.
     #[serde(rename = "keptOwnProfile", skip_serializing_if = "is_zero")]
@@ -255,29 +259,15 @@ pub struct ImportReport {
     pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
 }
 
-fn is_zero(n: &usize) -> bool {
-    *n == 0
+/// A photo imported with Convert Negative on and no measurement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NotMeasured {
+    pub id: u64,
+    pub reason: String,
 }
 
-impl ImportReport {
-    /// Add the report of a later batch of the same import to this one.
-    pub(super) fn absorb(&mut self, r: ImportReport) {
-        self.imported.extend(r.imported);
-        self.duplicates.extend(r.duplicates);
-        self.restored.extend(r.restored);
-        self.moved.extend(r.moved);
-        self.kept.extend(r.kept);
-        self.failed.extend(r.failed);
-        self.backups.extend(r.backups);
-        self.backup_failed.extend(r.backup_failed);
-        self.scanned += r.scanned;
-        self.sidecars += r.sidecars;
-        self.skipped.unreadable += r.skipped.unreadable;
-        self.skipped.unsupported += r.skipped.unsupported;
-        self.warnings.extend(r.warnings);
-        self.kept_own_profile += r.kept_own_profile;
-        self.kept_own_profile_photos.extend(r.kept_own_profile_photos);
-    }
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A structured diagnostic from foreign XMP develop settings.

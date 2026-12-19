@@ -96,10 +96,15 @@ fn keep_own_negative(current: &mut Value, own_settings: &Value, conversion: bool
         if !held || stated {
             continue;
         }
+        let add: Vec<(String, Value)> = own.iter().filter(|(k, _)| is_measurement(k) == is_m).map(|(k, v)| (k.clone(), v.clone())).collect();
+        // (no `negative` object for a preset that has no key of this group)
+        if add.is_empty() {
+            continue;
+        }
         if let Some(o) = current.as_object_mut() {
             let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
             if let Some(n) = n.as_object_mut() {
-                n.extend(own.iter().filter(|(k, _)| is_measurement(k) == is_m).map(|(k, v)| (k.clone(), v.clone())));
+                n.extend(add);
             }
         }
     }
@@ -255,6 +260,15 @@ pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value,
 /// changes nothing, so it names no white balance.
 fn wb_partial_names_a_field(partial: &Value) -> bool {
     partial.get("wb").and_then(Value::as_object).is_some_and(|wb| ["mode", "temp", "tint", "scale"].iter().any(|k| wb.contains_key(*k)))
+}
+
+/// Whether a preset whose settings are `preset`, applied to a photo that has `before`, gives `next`, keeps the white
+/// balance numbers it names as they are: it names numbers and no mode, the photo is on Auto and the preset leaves its
+/// conversion alone. `preset.apply` stores them without the photo's own Auto, and the previews show the same.
+pub(crate) fn preset_keeps_wb_numbers(preset: &Value, before: &DevelopSettings, next: &DevelopSettings) -> bool {
+    preset.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"))
+        && before.wb.mode == WbMode::Auto
+        && super::converts_alike(before, next)
 }
 
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
@@ -556,10 +570,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
             s.names_wb = wb_partial_names_a_field(&partial);
             // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
-            // (Auto keeps its mode and reads them back), when the merge also converts the negative alike; a merge that
-            // converts it differently, like a partial that names Auto or brings it, goes through the commit's refresh,
-            // which replaces the numbers with the Auto worked out on the photo's pixels
-            if crate::sets_wb_numbers_on_auto(&partial, &before, &d) {
+            // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
+            // Auto, worked out by the commit
+            let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
+            if numbers_only && before.wb.mode == WbMode::Auto && super::converts_alike(&before, &d) {
                 s.set_develop_with_wb_numbers(id, d, &label)?;
             } else {
                 s.set_develop(id, d, &label)?;
@@ -599,8 +613,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
                 })
                 .collect();
-            // (the white balance is the import look's, an Auto one worked out at import, or As Shot: stored as it is. Worked out
-            // again, a photo whose file can't be read now would keep the edited white balance instead)
+            // (an import look brings its own white balance, Auto numbers worked out on this photo: they are kept as they are)
             s.commit_keeping_wb("Reset", Op::Batch { ops })?;
             ok()
         }),
@@ -654,8 +667,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
-            // (a reset white balance number on a photo that stays on Auto is stored as it is, as a merge of numbers does: the
-            // commit would take it for a white balance brought from another photo and replace both numbers with the Auto)
+            // (a white balance control reset on a photo on Auto sets its number and keeps the mode: the numbers are stored as
+            // they are, not worked out on the photo again)
             let wb = c.starts_with("wb.");
             edit_naming_wb_as(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;
@@ -1693,14 +1706,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 // `id` names the preset here: the photos are `ids`, else the selection
                 let ids = s.targets(&json!({"ids": p.get("ids")}))?;
                 let (mut ops, mut kept_noop) = (Vec::new(), false);
-                // the photos a preset that names white balance numbers and no mode only sets numbers on: they are stored as they are
-                let mut numbers = Vec::new();
                 let (mut kept, mut masks_skipped) = (0usize, 0usize);
+                // a preset that names white balance numbers and no mode, applied to a photo on Auto: the numbers are set (Auto
+                // keeps its mode and reads them back), as `develop.merge` does; the photo's own Auto is worked out for the rest
+                let mut numbers: Vec<PhotoId> = Vec::new();
                 for id in ids {
                     let Some(before) = s.develop_of(id) else { continue };
                     // the same composition, white balance preparation and final scale as previews and import
-                    // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance the preset
-                    // brings out on the photo's own pixels ([`Session::refresh_auto_wb_in`])
+                    // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance the preset brings out on the photo's own pixels ([`Session::refresh_auto_wb_in`])
                     // (a profile made for another camera than this photo's stays off it, counted for the report)
                     let Some((mut next, kept_own, fallbacks)) = s.preset_composed_reporting(id, &preset, amount) else { continue };
                     kept += usize::from(fallbacks.merge_failed);
@@ -1714,16 +1727,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     if kept_own {
                         s.note_kept_own_profile(id);
                     }
+                    if preset_keeps_wb_numbers(&preset.settings, &before, &next) {
+                        numbers.push(id);
+                    }
                     // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
                     let keep = crate::LensBlurKeep::of_partial(&preset.settings);
-                    let sets_numbers = crate::sets_wb_numbers_on_auto(&preset.settings, &before, &next);
                     match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), keep) {
-                        Some(op) => {
-                            if sets_numbers {
-                                numbers.push(id);
-                            }
-                            ops.push(op);
-                        }
+                        Some(op) => ops.push(op),
                         None => kept_noop = true,
                     }
                 }
@@ -1738,7 +1748,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // the camera rule left every photo as it was: no empty undo step, which would clear the redo history
                 // (otherwise committed as ever, an empty batch included)
                 if !(ops.is_empty() && kept_noop) {
-                    s.commit_with_resolved_wb(&format!("Preset: {}", preset.name), Op::Batch { ops }, &numbers)?;
+                    s.commit_keeping_wb_of(&format!("Preset: {}", preset.name), Op::Batch { ops }, &numbers)?;
                 }
                 ok()
             }

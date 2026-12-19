@@ -1298,29 +1298,6 @@ fn stem_key(original: &str) -> String {
     sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
 }
 
-/// `files` in batches of about `size`, files that share a stem ([`stem_key`]) kept in one batch (in the order they first
-/// appear, so a TIFF listed before its raw is ranked against it): a later batch's raw can't take back the stem sidecar
-/// an earlier batch's TIFF already read ([`ImportStems::against`]). A batch may pass `size` to finish a stem.
-pub(crate) fn stem_batches(files: &[String], size: usize) -> Vec<Vec<String>> {
-    let mut groups: Vec<Vec<&String>> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
-    for f in files {
-        let g = *at.entry(stem_key(f)).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[g].push(f);
-    }
-    let mut out: Vec<Vec<String>> = Vec::new();
-    for g in groups {
-        match out.last_mut() {
-            Some(last) if last.len() + g.len() <= size => last.extend(g.into_iter().cloned()),
-            _ => out.push(g.into_iter().cloned().collect()),
-        }
-    }
-    out
-}
-
 /// A path written the Windows way: a drive (`C:\`, `C:/`) or a UNC share (`\\server`, or `//server` spelled with a `\`
 /// somewhere, as a synchronization can write the root of a share with `/` and the rest with `\`). Only there is `\` a
 /// separator; a `//`-rooted path with no `\` has nothing to fold either way.
