@@ -604,3 +604,47 @@ fn windows_failed_manual_entry_does_not_leak_maximize_restore() {
     assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true), ViewportCommand::Fullscreen(false)]);
     assert!(!h.window_fullscreen && !h.window_maximized);
 }
+
+#[test]
+fn preview_cleans_up_native_entry_that_lands_after_ack_timeout() {
+    let (_lib, mut h) = demo_app("fullscreen-window-late-preview-entry");
+    h.view.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.window_maximized = true;
+    h.step();
+    key_down(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen && !h.window_maximized);
+    h.window_fullscreen = false;
+    h.time += 3.0;
+    key_up(&mut h, Key::F);
+    assert!(!h.app.window_fullscreen_transitioning());
+
+    h.window_fullscreen = true;
+    h.step();
+    h.window_commands.clear();
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen && !h.window_fullscreen && h.window_maximized);
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false), ViewportCommand::Maximized(true)]);
+}
+
+#[test]
+fn non_windows_reversal_renews_presentation_hold_after_timeout() {
+    let (_lib, mut h) = demo_app("fullscreen-window-non-win-reversal");
+    h.view.ctx.set_os(egui::os::OperatingSystem::Mac);
+    key(&mut h, Key::F);
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    h.window_fullscreen = true;
+    h.time += 1.0;
+    h.step();
+    assert!(!h.app.window_fullscreen_transitioning());
+    assert!(!h.app.presenting_fullscreen());
+
+    h.window_commands.clear();
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true)]);
+    assert!(h.app.window_fullscreen_transitioning());
+    assert!(!h.app.presenting_fullscreen(), "keep workspace until the reversal is acknowledged");
+    h.step();
+    assert!(h.app.presenting_fullscreen());
+}

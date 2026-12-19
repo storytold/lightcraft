@@ -477,6 +477,8 @@ pub struct LightcraftApp {
     /// Full Screen Preview (`F`) took a windowed window into native full screen, so leaving
     /// preview restores the windowed state unless `view.enterFullScreen` took over meanwhile.
     pub(crate) fullscreen_preview_entered_window: bool,
+    /// The host has reported fullscreen since this preview took ownership.
+    pub(crate) fullscreen_preview_confirmed_window: bool,
     /// A new preview relies on existing or pending fullscreen until the host confirms it.
     pub(crate) fullscreen_preview_check_host: bool,
     /// Windows only (`winit#4756`): the window was maximized when entering native full screen,

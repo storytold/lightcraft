@@ -132,6 +132,9 @@ impl LightcraftApp {
                 self.fullscreen_preview_entered_window = false;
             }
             self.window_is_fullscreen = fs;
+            if fs && self.fullscreen_preview_entered_window {
+                self.fullscreen_preview_confirmed_window = true;
+            }
         }
         if let Some(deadline) = self.window_maximize_restore_deadline {
             let remaining = deadline - self.tick_now();
@@ -150,12 +153,17 @@ impl LightcraftApp {
             }
         }
         // A windowed report only ends the old fullscreen session once there is no native
-        // enter request still awaiting acknowledgment. A queued preview entry can still own
-        // its next fullscreen session, but it starts with the host's current placement.
+        // enter request still awaiting acknowledgment.
         if fullscreen == Some(false) && !self.window_fullscreen_request_outstanding.is_some_and(|(target, _)| target) {
-            self.window_maximized_before_fullscreen = false;
-            if self.ui.window_fullscreen != Some(true) {
+            // An expired entry request can still land. Only retire ownership after the
+            // host has actually reported the fullscreen state that preview acquired.
+            if self.ui.window_fullscreen != Some(true) && std::mem::take(&mut self.fullscreen_preview_confirmed_window) {
                 self.fullscreen_preview_entered_window = false;
+            }
+            // An unconfirmed preview still owns its cleanup, including Windows placement.
+            // A failed manual entry has no such owner and must not affect a later preview.
+            if !self.fullscreen_preview_entered_window {
+                self.window_maximized_before_fullscreen = false;
             }
         }
         self.sync_window_fullscreen_transition(ctx);
@@ -259,7 +267,7 @@ impl LightcraftApp {
                 transition.expect_maximized = restored_maximized;
                 transition.deadline = now + 0.15;
             }
-        } else if host_fs == Some(!on) || (keep_apart && reverses_request) {
+        } else if host_fs == Some(!on) || reverses_request {
             self.window_fullscreen_transition = Some(crate::WindowFullscreenTransition {
                 target: on,
                 expect_maximized: restored_maximized,
