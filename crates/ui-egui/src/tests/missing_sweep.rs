@@ -319,3 +319,27 @@ fn find_missing_in_a_folder_is_searched_off_the_ui_thread_and_answered_when_done
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["found"][0]["id"], 4, "{reply}");
 }
+
+/// `library.findMissingOnOtherDrives` over the control channel probes the drives and reads files on a worker thread,
+/// answered when it is done; meanwhile a search in a folder is refused, from the control channel and the menu alike
+/// (both leave their result in the one place a caller that waits reads).
+#[test]
+fn find_missing_on_other_drives_is_searched_off_the_ui_thread_and_answered_when_done() {
+    let (mut h, _share) = app_on_a_slow_share(Duration::ZERO);
+    h.app.ui.find_missing_test_delay = Some(Duration::from_millis(500));
+
+    let rx = h.send("engine.execute", json!({"command": "library.findMissingOnOtherDrives", "params": {"hash": false}})).unwrap();
+    h.step();
+    assert!(rx.try_recv().is_err(), "answered while the UI thread searched");
+    assert!(h.app.tasks.is_running("Find Missing Photos on Other Drives"));
+
+    let folder = h.send("engine.execute", json!({"command": "library.findMissing", "params": {"folder": "/nowhere"}})).unwrap();
+    let refused = answer(&mut h, &folder);
+    assert_eq!(refused["ok"], false, "{refused}");
+    let menu = crate::menus::run_ui_command(&mut h.app, "file.findMissing", &json!({"folder": "/nowhere"}));
+    assert!(matches!(&menu, Some(Err(e)) if e.contains("already searching")), "{menu:?}");
+
+    let reply = answer(&mut h, &rx);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(reply["result"]["missing"].as_u64().is_some(), "{reply}");
+}

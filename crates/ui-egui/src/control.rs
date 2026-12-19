@@ -409,6 +409,46 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
     None
 }
 
+/// Engine commands that look at every photo's file or the other drives run on a worker thread and are answered when
+/// done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
+fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Value, req: &ControlRequest) -> Option<Outcome> {
+    if id == "library.missing" {
+        // looks at every photo's file: on a worker thread, answered when it is done
+        let started = crate::missing_sweep::ask(app, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    if id == "library.findMissing"
+        && !params.get("found").is_some_and(Value::is_array)
+        && let Some(folder) = params.get("folder").and_then(Value::as_str)
+    {
+        // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
+        let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    if id == "library.findMissingOnOtherDrives" {
+        // probes every drive and reads the files it finds: on a worker thread, answered when it is done
+        let started = crate::menus::find_missing_on_other_drives_for_control(app, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(id, "library.inspectLightroom" | "library.importLightroom") && params.get("wait").and_then(Value::as_bool) == Some(true) {
+        // the task runs on a worker: answered when it is done, not by holding this thread
+        let started = crate::lightroom_import::ask(app, id, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    if id == "library.findSimilar" {
+        // reads every photo: on a worker thread, answered when it is done
+        let started = crate::find_similar::ask(app, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    None
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -422,32 +462,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Ok(command) => command,
                 Err(why) => return err(why),
             };
-            if id == "library.missing" {
-                // looks at every photo's file: on a worker thread, answered when it is done
-                let started = crate::missing_sweep::ask(app, req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            if id == "library.findMissing"
-                && !params.get("found").is_some_and(Value::is_array)
-                && let Some(folder) = params.get("folder").and_then(Value::as_str)
-            {
-                // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
-                let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if matches!(id, "library.inspectLightroom" | "library.importLightroom") && params.get("wait").and_then(Value::as_bool) == Some(true) {
-                // the task runs on a worker: answered when it is done, not by holding this thread
-                let started = crate::lightroom_import::ask(app, id, &params, req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            if id == "library.findSimilar" {
-                // reads every photo: on a worker thread, answered when it is done
-                let started = crate::find_similar::ask(app, &params, req.reply.clone());
-                ctx.request_repaint();
+            if let Some(started) = on_worker(app, ctx, id, &params, req) {
                 return started;
             }
             let r = app.run(id, params);
