@@ -76,10 +76,10 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                     app.session.active().and_then(|p| app.session.develop_of(p)).and_then(|d| d.spots.get(index).map(|s| (s.size, s.feather)));
                 let Some((size, feather)) = current else { return };
                 if app.session.active_spot != Some(index) {
-                    let _ = app.run("spot.select", json!({"index": index}));
+                    app.act("spot.select", json!({"index": index}));
                 }
                 if ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))).is_none() {
-                    let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
+                    app.act("develop.beginInteraction", json!({"label": "Edit Spot"}));
                 }
                 ui.data_mut(|d| d.insert_temp(egui::Id::unique(WHEEL_EDIT), (index, now)));
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(WHEEL_EDIT_PAUSE));
@@ -90,7 +90,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                 if df != 0.0 {
                     p["feather"] = json!((feather + df as f64).clamp(0.0, 100.0));
                 }
-                let _ = app.run("spot.update", p);
+                app.act("spot.update", p);
             }
             None => {
                 deselect_spot(app, right);
@@ -115,7 +115,7 @@ const WHEEL_EDIT_PAUSE: f64 = 0.5;
 /// Commits a wheel gesture's spot edits as one undo step.
 fn end_wheel_edit(app: &mut LightcraftApp, ctx: &egui::Context) {
     if ctx.data_mut(|d| d.remove_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))).is_some() && app.session.interaction.is_some() {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
 }
 
@@ -132,7 +132,7 @@ pub(crate) fn settle_wheel_edit(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// Lets go of the selected Remove spot, so the brush (which shows a selected spot's settings) is the next stroke's alone.
 fn deselect_spot(app: &mut LightcraftApp, right: RightPanel) {
     if right == RightPanel::Remove && app.session.active_spot.is_some() {
-        let _ = app.run("spot.select", json!({"index": null}));
+        app.act("spot.select", json!({"index": null}));
     }
 }
 

@@ -63,8 +63,7 @@ fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             continue;
         }
         crate::widgets::register_response(row.widget, shown.response.rect, &shown.response);
-        if shown.ran {
-            let _ = app.run(row.command, json!({}));
+        if shown.ran && app.act(row.command, json!({})).is_some() {
             let now = crate::panels::scopes::shown(&app.ui, row.scope);
             app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
         }
@@ -74,8 +73,7 @@ fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let item = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(widget).radio_mark(app.ui.histogram_mode == mode).show(ui);
         if crate::panels::detail::host::live(ui) {
             crate::widgets::register_response(widget, item.response.rect, &item.response);
-            if item.ran {
-                let _ = app.run("view.setHistogram", json!({"mode":mode}));
+            if item.ran && app.act("view.setHistogram", json!({"mode":mode})).is_some() {
                 app.toast(ui.ctx(), crate::i18n::tr(label));
             }
         }
@@ -253,7 +251,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         paint(p, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, mark);
     }
     if clicked {
-        let _ = app.run("view.clipping", json!({}));
+        app.act("view.clipping", json!({}));
     }
     // the tonal zone the pointer is on replaces the EXIF strip while it is there
     if let Some(text) = zone.as_ref().and_then(|a| a.readout()) {
@@ -319,7 +317,7 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
                     }
                 }
                 if dest != app.ui.proof.dest_warning || disp != app.ui.proof.display_warning {
-                    let _ = app.run("view.softProof", json!({"destWarning": dest, "displayWarning": disp}));
+                    app.act("view.softProof", json!({"destWarning": dest, "displayWarning": disp}));
                 }
             });
         });
@@ -350,7 +348,7 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
                             .entry_checked(device.is_none() && cur == s)
                             .show(ui);
                         if real && row.ran {
-                            let _ = app.run("view.softProof", json!({"space": s}));
+                            app.act("view.softProof", json!({"space": s}));
                         }
                     }
                     if let Some(n) = &device {
@@ -364,11 +362,8 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
                     }
                 },
             );
-            if pick
-                && let Some(path) = app.services.pick_display_profile.as_mut().and_then(|pick| pick().into_iter().next())
-                && let Err(e) = app.run("view.softProof", json!({"profile": path}))
-            {
-                app.toast(ui.ctx(), e);
+            if pick && let Some(path) = app.services.pick_display_profile.as_mut().and_then(|pick| pick().into_iter().next()) {
+                app.act("view.softProof", json!({"profile": path}));
             }
         });
         if app.ui.proof_profile.is_some() {
@@ -377,17 +372,17 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
             let mut paper = app.ui.proof_paper_ink;
             proof_options(ui, &mut intent, &mut paper);
             if intent != app.ui.proof_intent {
-                let _ = app.run("view.softProof", json!({"intent": intent.name()}));
+                app.act("view.softProof", json!({"intent": intent.name()}));
             }
             if paper != app.ui.proof_paper_ink {
-                let _ = app.run("view.softProof", json!({"paperInk": paper}));
+                app.act("view.softProof", json!({"paperInk": paper}));
             }
         }
         ui.add_space(gap.row);
         if proof_button(ui, "button:createProofCopy", "Create Proof Copy", false) {
             let target = app.ui.proof_profile.as_ref().map_or_else(|| app.ui.proof.space.label().to_string(), |(_, n)| n.clone());
             let name = crate::i18n::tr_format!("Proof Copy ({})", target);
-            if app.run("photo.virtualCopy", json!({"ids": [id.0], "name": name})).is_ok() {
+            if app.act("photo.virtualCopy", json!({"ids": [id.0], "name": name})).is_some() {
                 app.toast(ui.ctx(), crate::i18n::tr("Proof copy created"));
             }
         }

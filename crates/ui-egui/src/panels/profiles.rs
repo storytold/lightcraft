@@ -503,10 +503,10 @@ fn profile_cell_apply(app: &mut LightcraftApp, ui: &egui::Ui, p_id: &str, intent
     }
     match intent {
         ProfileCellIntent::Favorite => {
-            let _ = app.run("profile.favorite", json!({"id": p_id}));
+            app.act("profile.favorite", json!({"id": p_id}));
         }
         ProfileCellIntent::Apply => {
-            let _ = app.run("develop.profile", json!({"id": p_id, "amount": 100}));
+            app.act("develop.profile", json!({"id": p_id, "amount": 100}));
             ui.data_mut(|m| m.remove::<(PhotoId, String)>(egui::Id::unique("last-profile-hover")));
         }
         ProfileCellIntent::None => {}

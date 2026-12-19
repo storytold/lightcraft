@@ -170,21 +170,22 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         let params = with_answer(&p.params, p.key, p.kind, &paths);
         // a library chosen in Open Library opens once the window says so (#2718)
-        let r = match crate::library_open::later(app, &p.command, &params) {
-            Some(r) => r,
-            None => app.run(&p.command, params),
-        };
-        match r {
-            Ok(r) => {
-                if p.command == "photo.moveToFolder" {
-                    // as when the dialog answers at once: the photos that left the view leave the selection
-                    crate::panels::left::keep_selection_visible(app);
-                }
-                if let Some(text) = answered_message(&p.command, &r) {
-                    app.toast(ctx, text);
-                }
+        let ran = match crate::library_open::later(app, &p.command, &params) {
+            Some(Ok(r)) => Some(r),
+            Some(Err(e)) => {
+                app.toast_error(ctx, e);
+                None
             }
-            Err(e) => app.toast_error(ctx, e),
+            None => app.act(&p.command, params),
+        };
+        if let Some(r) = ran {
+            if p.command == "photo.moveToFolder" {
+                // as when the dialog answers at once: the photos that left the view leave the selection
+                crate::panels::left::keep_selection_visible(app);
+            }
+            if let Some(text) = answered_message(&p.command, &r) {
+                app.toast(ctx, text);
+            }
         }
     }
 }
@@ -354,6 +355,19 @@ mod tests {
         assert!(h.app.pending_picks.is_empty());
         assert!(std::path::Path::new(&first).is_file() && std::path::Path::new(&second).is_file(), "nothing moved");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command run after a host dialog is refused like any other the person started: the toast
+    /// says the reason, not the command's id (it used to be `run` plus the whole error).
+    #[test]
+    fn a_command_refused_after_its_dialog_says_why() {
+        let (mut h, asked) = app_with_picker();
+        h.app.run("file.exportPresets", json!({"group": "No such group"})).unwrap();
+        asked.lock().unwrap()[0].1.send(vec!["/tmp/lc-pick-refused.lcpreset".to_string()]).unwrap();
+        h.step_until(SETTLE, |h| h.app.ui.toast.is_some());
+        let said = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(said.contains("no presets to export") || said.contains("No presets to export"), "{said}");
+        assert!(!said.contains("preset.export"), "the reason, without the command's id: {said}");
     }
 
     #[test]

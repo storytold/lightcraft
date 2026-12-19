@@ -56,7 +56,7 @@ fn keywording(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 .clicked()
                 || returned
             {
-                let _ = app.run("tool.keywordPainter", json!({"keyword": if painting.is_some() { serde_json::Value::Null } else { json!(k) }}));
+                app.act("tool.keywordPainter", json!({"keyword": if painting.is_some() { serde_json::Value::Null } else { json!(k) }}));
             }
         });
         ui.add_space(10.0);
@@ -82,7 +82,7 @@ fn keywording(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         && app.session.active() == active
                         && app.session.selected() == selection
                     {
-                        let _ = app.run("photo.setMeta", json!({"addKeywords": [k]}));
+                        app.act("photo.setMeta", json!({"addKeywords": [k]}));
                     }
                 }
             });
@@ -386,7 +386,7 @@ fn keyword_set(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         name == current,
                         true,
                     ) {
-                        let _ = app.run("keyword.useSet", json!({"name": name}));
+                        app.act("keyword.useSet", json!({"name": name}));
                     }
                 }
                 crate::widgets::menu_divider(ui);
@@ -425,7 +425,7 @@ fn keyword_set(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         true,
                     )
                 {
-                    let _ = app.run("keyword.deleteSet", json!({"name": current}));
+                    app.act("keyword.deleteSet", json!({"name": current}));
                 }
             },
         );
@@ -482,7 +482,7 @@ fn keyword_set(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     crate::widgets::register_response(format!("kwSetSome:{}", i + 1), rect, r);
                 }
                 if shown.clicked() {
-                    let _ = app.run("keyword.toggleFromSet", json!({"index": i + 1}));
+                    app.act("keyword.toggleFromSet", json!({"index": i + 1}));
                 }
             }
             if i % 3 == 2 {

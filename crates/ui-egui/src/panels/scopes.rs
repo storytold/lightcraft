@@ -189,7 +189,7 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
         }
     }
     if let Some(scope) = picked.filter(|s| *s != front) {
-        let _ = app.run("view.scopeFront", serde_json::json!({"scope": scope}));
+        app.act("view.scopeFront", serde_json::json!({"scope": scope}));
     }
 }
 

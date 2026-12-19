@@ -66,7 +66,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         },
     );
     if live && let Some(f) = picked {
-        let _ = app.run("view.pixelValues", json!({"format": f}));
+        app.act("view.pixelValues", json!({"format": f}));
     }
     // the swatch and the values, or what to do to get some
     let x = face_rect.right() + 12.0;

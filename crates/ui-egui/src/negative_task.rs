@@ -8,7 +8,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use lightcraft_engine::cmd::negative::{ConvertPlan, RollPlan};
 use serde_json::{Value, json};
 
-use crate::{CommandError, LightcraftApp};
+use crate::{LightcraftApp, Refusal};
 
 /// The activity row of a conversion of several photos, and its kind.
 pub const CONVERT_LABEL: &str = "Converting negatives";
@@ -92,9 +92,9 @@ fn finish(
     params: &Value,
     apply: impl FnOnce(&mut lightcraft_engine::Session) -> lightcraft_engine::Result<Value>,
 ) {
-    let r = app.session.execute_fn(id, apply).map_err(CommandError::from);
+    let r = app.session.execute_fn(id, apply).map_err(Refusal::from);
     app.after_command(id, params, &r);
     if let Err(e) = r {
-        app.toast_error(ctx, e.message);
+        app.toast_error(ctx, e.error);
     }
 }

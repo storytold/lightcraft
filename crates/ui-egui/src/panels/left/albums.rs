@@ -54,7 +54,7 @@ pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
                         set_tree_open(ui, open_id, !m.open);
                     }
                 } else {
-                    let _ = app.run("library.source", json!({"kind": "album", "id": m.album.id.0}));
+                    app.act("library.source", json!({"kind": "album", "id": m.album.id.0}));
                 }
             }
             SideEvent::Menu { key, at } => {
@@ -225,14 +225,14 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
                 ("Create Folder…", "dialog.newFolder"),
             ] {
                 if entry("new", crate::i18n::tr(label)).show(ui) {
-                    let _ = app.run(command, json!({"parent": a.id.0}));
+                    app.act(command, json!({"parent": a.id.0}));
                 }
             }
         });
         if app.session.catalog.album_children_are_ordered(Some(a.id))
             && entry("album", crate::i18n::tr("Sort Contents A–Z")).tip(crate::i18n::tr("Go back to listing them by name")).show(ui)
         {
-            let _ = app.run("album.sort", json!({"parent": a.id.0}));
+            app.act("album.sort", json!({"parent": a.id.0}));
         }
         rule(ui);
     }
@@ -241,19 +241,19 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
         import_menu(app, ui, a);
         let is_target = app.session.target_album == Some(a.id) || (app.session.target_album.is_none() && a.quick);
         if !is_target && entry("album", crate::i18n::tr("Set as Target Album (B adds to it)")).show(ui) {
-            let _ = app.run("album.setTarget", json!({"id": if a.quick { serde_json::Value::Null } else { json!(a.id.0) }}));
+            app.act("album.setTarget", json!({"id": if a.quick { serde_json::Value::Null } else { json!(a.id.0) }}));
         }
         if is_target && !a.quick && entry("album", crate::i18n::tr("Stop Using as Target Album")).show(ui) {
-            let _ = app.run("album.setTarget", json!({"id": null}));
+            app.act("album.setTarget", json!({"id": null}));
         }
     }
     if a.quick && entry("album", crate::i18n::tr("Clear Quick Collection")).show(ui) {
-        let _ = app.run("album.clearQuick", json!({}));
+        app.act("album.clearQuick", json!({}));
     }
     if a.is_smart() && entry("album", crate::i18n::tr("Edit Smart Album…")).show(ui) {
         // the same editor as `dialog.smartAlbum` (older smart albums keep their filter fields;
         // it works on the rule set, upgraded)
-        let _ = app.run("dialog.smartAlbum", json!({"id": a.id.0}));
+        app.act("dialog.smartAlbum", json!({"id": a.id.0}));
     }
     if a.is_smart() && entry("album", crate::i18n::tr("Update Rules from Current Filter")).show(ui) {
         // refused when the view would make the album test itself: say why
@@ -327,8 +327,8 @@ fn import_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
 
 /// Show the album and select its photos, so an export takes them.
 fn show_all(app: &mut LightcraftApp, a: &Album) {
-    let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
-    let _ = app.run("library.selectAll", json!({}));
+    app.act("library.source", json!({"kind": "album", "id": a.id.0}));
+    app.act("library.selectAll", json!({}));
 }
 
 /// Export: show the album, select its photos, then the dialog / a preset.
@@ -336,7 +336,7 @@ fn export_items(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
     let has_photos = app.session.catalog.album_count(a.id) > 0;
     if entry("album", crate::i18n::tr("Export Album…")).enabled(has_photos).show(ui) {
         show_all(app, a);
-        let _ = app.run("dialog.export", json!({}));
+        app.act("dialog.export", json!({}));
     }
     submenu(ui, crate::i18n::tr("Export Album with Preset"), None, has_photos, |ui, _| {
         for (p, _) in app.session.all_export_presets() {
@@ -357,11 +357,11 @@ fn move_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
     folders.sort_by_key(|(_, n)| n.to_lowercase());
     submenu(ui, crate::i18n::tr("Move to"), None, true, |ui, _| {
         if entry("move", crate::i18n::tr("Top Level")).enabled(a.parent.is_some()).show(ui) {
-            let _ = app.run("album.move", json!({"id": a.id.0, "parent": null}));
+            app.act("album.move", json!({"id": a.id.0, "parent": null}));
         }
         for (fid, name) in &folders {
             if entry(&format!("move-{fid}"), name).enabled(a.parent.map(|p| p.0) != Some(*fid)).show(ui) {
-                let _ = app.run("album.move", json!({"id": a.id.0, "parent": fid}));
+                app.act("album.move", json!({"id": a.id.0, "parent": fid}));
             }
         }
     });

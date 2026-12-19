@@ -68,13 +68,13 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
     hint(ui, t, crate::i18n::tr("Settings new raw photos start from. Changing them doesn't touch photos already in the library."));
     row(ui, t, crate::i18n::tr("Raw photos"), |ui| {
         if let Some(v) = preset_combo(app, ui, "settingsRawPreset", crate::i18n::tr("Raw default"), d.raw_preset.as_deref(), "LightCraft Default") {
-            let _ = app.run("library.preferences", json!({"import": {"rawPreset": v}}));
+            app.act("library.preferences", json!({"import": {"rawPreset": v}}));
         }
     });
     let mut per = d.per_camera;
     row(ui, t, "", |ui| {
         if check(ui, "settings.perCamera", &mut per, "Use camera-specific defaults") {
-            let _ = app.run("library.preferences", json!({"import": {"perCamera": per}}));
+            app.act("library.preferences", json!({"import": {"perCamera": per}}));
         }
     });
     if per {
@@ -112,7 +112,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
                         Some(pid) => json!({"camera": cam, "preset": pid}),
                     });
                     if let Some(c) = pick {
-                        let _ = app.run("library.preferences", json!({"camera": c}));
+                        app.act("library.preferences", json!({"camera": c}));
                     }
                 });
             }
@@ -121,7 +121,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
     heading(ui, t, "Other images (JPEG, PNG, TIFF, HEIC…)");
     row(ui, t, crate::i18n::tr("Non-raw photos"), |ui| {
         if let Some(v) = preset_combo(app, ui, "settingsOtherPreset", crate::i18n::tr("Other preset"), d.other_preset.as_deref(), "None") {
-            let _ = app.run("library.preferences", json!({"import": {"otherPreset": v}}));
+            app.act("library.preferences", json!({"import": {"otherPreset": v}}));
         }
     });
     heading(ui, t, "Metadata");
@@ -137,7 +137,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
             let widget = format!("field:settings.{key}");
             let shown = field(ui, crate::text_field::TextField::singleline(&widget, &mut text).hint(hint_text).width(240.0));
             if shown.committed() && text.trim() != value {
-                let _ = app.run("library.preferences", json!({"import": {key: text.trim()}}));
+                app.act("library.preferences", json!({"import": {key: text.trim()}}));
             }
             if shown.editing {
                 ui.data_mut(|m| m.insert_temp(id, text));
@@ -162,21 +162,21 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
                 Some(240.0),
             );
             if let Some(n) = pick {
-                let _ = app.run("library.preferences", json!({"import": {"metadataPreset": n}}));
+                app.act("library.preferences", json!({"import": {"metadataPreset": n}}));
             }
         });
     }
     heading(ui, t, "XMP sidecars");
     let mut xmp = app.session.xmp;
     if check(ui, "settings.autoWriteXmp", &mut xmp.auto_write, "Automatically write changes into XMP sidecars") {
-        let _ = app.run("library.xmpPreferences", json!({"autoWrite": xmp.auto_write}));
+        app.act("library.xmpPreferences", json!({"autoWrite": xmp.auto_write}));
     }
     row(ui, t, crate::i18n::tr("Sidecar names"), |ui| {
         use lightcraft_engine::sidecar::SidecarNaming as N;
         let mut n = xmp.naming;
         if choices(ui, "settingsXmpNaming", &[(N::Stem, "IMG_1.xmp"), (N::Full, "IMG_1.CR3.xmp")], &mut n) {
             let naming = if n == N::Full { "full" } else { "stem" };
-            let _ = app.run("library.xmpPreferences", json!({"naming": naming}));
+            app.act("library.xmpPreferences", json!({"naming": naming}));
         }
     });
     row(ui, t, crate::i18n::tr("Face regions in files are drawn on"), |ui| {
@@ -197,7 +197,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         );
         if let Some(frame) = pick {
             let frame = if frame == F::Stored { "stored" } else { "detect" };
-            let _ = app.run("library.xmpPreferences", json!({"regionFrame": frame}));
+            app.act("library.xmpPreferences", json!({"regionFrame": frame}));
         }
     });
     hint(
@@ -213,7 +213,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         heading(ui, t, "Cameras and Cards");
         let mut on_card = d.show_on_card;
         if check(ui, "settings.importOnCard", &mut on_card, "Show the import review when a camera or card is connected") {
-            let _ = app.run("library.preferences", json!({"import": {"showOnCard": on_card}}));
+            app.act("library.preferences", json!({"import": {"showOnCard": on_card}}));
         }
         heading(ui, t, "Auto Import");
         hint(ui, t, crate::i18n::tr("Photos that arrive in this folder (tethering, a scanner, a sync app) are added as soon as they're complete."));
@@ -237,7 +237,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
                 app.toast(ui.ctx(), e);
             }
             if d.auto_folder.is_some() && auto_import_button(ui, "button:settingsAutoOff", "Turn Off", true) {
-                let _ = app.run("library.autoImport", json!({"folder": null}));
+                app.act("library.autoImport", json!({"folder": null}));
             }
         });
         // the last listing of the watched folder failed: say why (it reads "OS error: reason")
@@ -252,7 +252,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         if d.auto_folder.is_some() {
             row(ui, t, "", |ui| {
                 if let Some(copy) = auto_import_copy(ui, d.auto_copy) {
-                    let _ = app.run("library.autoImport", json!({"copy": copy}));
+                    app.act("library.autoImport", json!({"copy": copy}));
                 }
             });
             row(ui, t, crate::i18n::tr("Album"), |ui| {
@@ -264,7 +264,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
                     crate::text_field::TextField::singleline("field:settingsAutoAlbum", &mut name).hint(crate::i18n::tr("None")).width(180.0),
                 );
                 if shown.committed() {
-                    let _ = app.run("library.autoImport", json!({"album": name.trim()}));
+                    app.act("library.autoImport", json!({"album": name.trim()}));
                 }
                 ui.data_mut(|m| m.insert_temp(id, name));
             });

@@ -188,7 +188,7 @@ fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, t: &Tokens, set: 
     if crate::panels::detail::host::live(ui)
         && let Some(params) = picked
     {
-        let _ = app.run("view.waveform", params);
+        app.act("view.waveform", params);
     }
 }
 

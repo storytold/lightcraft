@@ -55,11 +55,11 @@ pub(super) fn controls(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, comman
     ui.horizontal_wrapped(|ui| {
         let (toggled, select) = button(ui, "button:scopeSelectArea", if region.selecting { "Done" } else { "Select Area…" });
         if toggled {
-            let _ = app.run(command, json!({"selectArea": !region.selecting}));
+            app.act(command, json!({"selectArea": !region.selecting}));
         }
         // Whole Photo leaves with its click: the focus goes to the button that selects an area again
         if region.area.is_some() && button(ui, "button:scopeWhole", "Whole Photo").0 {
-            let _ = app.run(command, json!({"area":null, "selectArea":false}));
+            app.act(command, json!({"area":null, "selectArea":false}));
             craft::ui::runtime::focus::request(ui.ctx(), craft::ui::runtime::focus::FocusTarget::Id(select));
         }
     });
@@ -112,7 +112,7 @@ pub(super) fn controls(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, comman
         });
     }
     if changed && let Some(area) = ScopeArea::new(bounds) {
-        let _ = app.run(command, json!({"area":area}));
+        app.act(command, json!({"area":area}));
     }
 }
 
@@ -140,7 +140,7 @@ pub(crate) fn select(app: &mut LightcraftApp, ui: &Ui, response: &Response, imag
         if let Some(area) = ScopeArea::new([start.x, start.y, end.x, end.y])
             && Some(area) != selected
         {
-            let _ = app.run(super::row_of(front).command, json!({"area":area}));
+            app.act(super::row_of(front).command, json!({"area":area}));
             selected = Some(area);
         }
     }

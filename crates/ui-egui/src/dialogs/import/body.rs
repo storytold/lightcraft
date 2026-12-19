@@ -48,7 +48,7 @@ fn thumb_size_slider(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         track: Track::Plain,
     };
     if let Some(size) = controls::number(ui, &SIZE, f64::from(thumb_size(app.ui.import_thumb_size))) {
-        let _ = app.run("view.importThumbSize", json!({"size": SIZE.clamp(size)}));
+        app.act("view.importThumbSize", json!({"size": SIZE.clamp(size)}));
     }
 }
 

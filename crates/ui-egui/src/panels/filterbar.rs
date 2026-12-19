@@ -35,7 +35,7 @@ const WIDE: f32 = 1380.0;
 pub use crate::theme::label_color;
 
 fn filter(app: &mut LightcraftApp, patch: Value) {
-    let _ = app.run("library.filter", patch);
+    app.act("library.filter", patch);
 }
 
 /// Whether this pass draws nothing the user can reach: a sizing or measuring run publishes no
@@ -312,10 +312,10 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
     menu_closed(ui, &face, menu.output.closed.is_some());
     match action {
         Some(PresetAction::Apply(name)) => {
-            let _ = app.run("filter.applyPreset", json!({"name": name}));
+            app.act("filter.applyPreset", json!({"name": name}));
         }
         Some(PresetAction::Delete(name)) => {
-            let _ = app.run("filter.deletePreset", json!({"name": name}));
+            app.act("filter.deletePreset", json!({"name": name}));
         }
         Some(PresetAction::Save) => {
             crate::panels::dialogs::prompt(app, "Save Filter Preset", "Preset name", "", "filter.savePreset", json!({}), "name");
@@ -361,7 +361,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         "Capture Date Timeline",
         FilterGlyph::Icon { icon: Icon::Calendar, tint: Color32::TRANSPARENT },
     ) {
-        let _ = app.run("view.timeline", json!({}));
+        app.act("view.timeline", json!({}));
     }
     // rating: operator + stars
     caption(ui, "Rating");
@@ -519,11 +519,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.add_space(14.0);
     let filtering = app.session.filter != Default::default();
     if filter_action(ui, "button:filterSave", "Save as Smart Album…", filtering) {
-        let _ = app.run("dialog.newSmartAlbum", json!({}));
+        app.act("dialog.newSmartAlbum", json!({}));
     }
     if filter_action(ui, "button:filterClear", "Clear", filtering) {
         app.ui.search.clear();
-        let _ = app.run("library.clearFilter", json!({}));
+        app.act("library.clearFilter", json!({}));
     }
     // filter presets: apply one, save the current filter, delete
     presets_menu(app, ui, filtering);

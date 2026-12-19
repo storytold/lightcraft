@@ -812,7 +812,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         select_pin(app, ui, &ids, m, &mut map_ui);
     }
     if let Some(id) = double_clicked_photo {
-        let _ = app.run("library.select", json!({"ids": [id.0]}));
+        app.act("library.select", json!({"ids": [id.0]}));
         app.ui.view = ViewMode::Detail;
     }
     pin_menu(app, &canvas_response, &clusters, (local, |p: Pos2| vp.to_lat_lon(local(p))), &mut map_ui);

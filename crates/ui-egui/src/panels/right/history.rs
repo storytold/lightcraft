@@ -15,7 +15,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
             ui.disable();
         }
         if text_button(ui, "versionCreate", crate::i18n::tr("Create Version"), false).clicked() {
-            let _ = app.run("version.create", json!({}));
+            app.act("version.create", json!({}));
         }
         ui.add_space(8.0);
         // Named (made by you) and Auto (made by LightCraft) versions
@@ -87,7 +87,7 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                 if resp.double_clicked() {
                     crate::panels::dialogs::prompt(app, "Rename Version", "Version name", &v.name, "version.rename", json!({"index": i}), "name");
                 } else if resp.clicked() && !current {
-                    let _ = app.run("version.restore", json!({"index": i}));
+                    app.act("version.restore", json!({"index": i}));
                 }
                 // Native egui popups route Tab away from SDK stops. The SDK menu must own this layer.
                 if !measuring && !crate::widgets::carrying(ui.ctx()) {
@@ -128,10 +128,10 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                     if interactive && eligible {
                         match action {
                             Some(VersionMenuAction::Restore) => {
-                                let _ = app.run("version.restore", json!({"index": i}));
+                                app.act("version.restore", json!({"index": i}));
                             }
                             Some(VersionMenuAction::Update) => {
-                                let _ = app.run("version.update", json!({"index": i}));
+                                app.act("version.update", json!({"index": i}));
                             }
                             Some(VersionMenuAction::Rename) => {
                                 crate::panels::dialogs::prompt(
@@ -145,10 +145,10 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                                 );
                             }
                             Some(VersionMenuAction::Before) => {
-                                let _ = app.run("beforeAfter.setBefore", json!({"source": "version", "name": v.name}));
+                                app.act("beforeAfter.setBefore", json!({"source": "version", "name": v.name}));
                             }
                             Some(VersionMenuAction::Delete) => {
-                                let _ = app.run("version.delete", json!({"index": i}));
+                                app.act("version.delete", json!({"index": i}));
                             }
                             None => {}
                         }
@@ -233,7 +233,7 @@ pub(super) fn activity(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                     text,
                 );
                 if resp.clicked() {
-                    let _ = app.run("history.restore", json!({"index": i}));
+                    app.act("history.restore", json!({"index": i}));
                 }
                 // Native egui popups route Tab away from SDK stops. The SDK menu must own this layer.
                 if !measuring && !crate::widgets::carrying(ui.ctx()) {
@@ -266,14 +266,16 @@ pub(super) fn activity(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                     if interactive && eligible {
                         match action {
                             Some(HistoryMenuAction::Before) => {
-                                let _ = app.run("beforeAfter.setBefore", json!({"source": "history", "index": i}));
+                                app.act("beforeAfter.setBefore", json!({"source": "history", "index": i}));
                             }
                             Some(HistoryMenuAction::CreateVersion) => {
-                                let _ = app.run("history.restore", json!({"index": i}));
-                                let _ = app.run("version.create", json!({"name": h.label}));
+                                // refused: `act` said why, and a version of the current step would be wrong
+                                if app.act("history.restore", json!({"index": i})).is_some() {
+                                    app.act("version.create", json!({"name": h.label}));
+                                }
                             }
                             Some(HistoryMenuAction::Clear) => {
-                                let _ = app.run("history.clear", json!({}));
+                                app.act("history.clear", json!({}));
                             }
                             None => {}
                         }

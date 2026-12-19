@@ -73,7 +73,7 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
         let opts = [(0u32, "Never"), (7, "After 7 days"), (30, "After 30 days"), (90, "After 90 days"), (365, "After a year")];
         let mut v = app.session.forget_local_days;
         if choices(ui, "settingsForgetLocal", &opts, &mut v) {
-            let _ = app.run("library.preferences", json!({"forgetLocalDays": v}));
+            app.act("library.preferences", json!({"forgetLocalDays": v}));
         }
     });
     hint(
@@ -366,7 +366,7 @@ fn clear_preview_cache_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         crate::widgets::register_response("button:settingsClearCache", response.rect, &response);
     }
     if !measuring && ui.is_enabled() && clicked {
-        let _ = app.run("library.clearPreviews", json!({}));
+        app.act("library.clearPreviews", json!({}));
     }
 }
 
@@ -390,7 +390,7 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         // Automatic then changes it; CodeRabbit on #3583)
         let mut v = if CACHE_SIZES.contains(&cur) || custom.is_some() { cur } else { 0 };
         if choices(ui, "settingsCache", &opts, &mut v) && ui.is_enabled() && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-            let _ = app.run("library.preferences", json!({"cacheMb": v}));
+            app.act("library.preferences", json!({"cacheMb": v}));
         }
     });
     hint(

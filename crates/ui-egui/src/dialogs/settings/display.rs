@@ -310,7 +310,7 @@ pub(super) fn duration_slider(
                 // by that final value alone (the command merges, saves and records).
                 let start = held(ui).unwrap_or_else(|| app.session.slideshow.clone());
                 app.session.slideshow = start;
-                let _ = app.run("slideshow.playback", json!({ key: v }));
+                app.act("slideshow.playback", json!({ key: v }));
             }
             // The gesture is over, saved or given back: nothing of it waits for the next change, so
             // a later one-pass change can't write its old settings back over what was changed since.

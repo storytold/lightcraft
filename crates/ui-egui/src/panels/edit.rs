@@ -112,12 +112,12 @@ fn optics_checkbox(ui: &mut egui::Ui, key: &str, label: &str, value: bool) -> Op
 
 fn optics_checkboxes(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings) -> bool {
     if let Some(ca) = optics_checkbox(ui, "check:optics.removeCA", "Remove Chromatic Aberration", d.optics.remove_ca) {
-        let _ = app.run("develop.merge", json!({"settings": {"optics": {"remove_ca": ca}}, "label": "Remove CA"}));
+        app.act("develop.merge", json!({"settings": {"optics": {"remove_ca": ca}}, "label": "Remove CA"}));
     }
     let mut lp = d.optics.lens_profile;
     if let Some(on) = optics_checkbox(ui, "check:optics.lensProfile", "Enable Lens Corrections", lp) {
         lp = on;
-        let ok = app.run("develop.merge", json!({"settings": {"optics": {"lens_profile": lp}}, "label": "Lens Corrections"})).is_ok();
+        let ok = app.act("develop.merge", json!({"settings": {"optics": {"lens_profile": lp}}, "label": "Lens Corrections"})).is_some();
         // Only a successfully enabled target may enter the existing deferred lookup path.
         if ok && lp {
             let without = crate::lens_db::to_look_up(&app.session, id);
@@ -264,15 +264,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Frame::NONE.inner_margin(panel_margin(gap.item, gap.section)).show(ui, |ui| {
         let tip = reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac);
         let clicks = header_buttons(ui, crate::is_bw(&d), d.hdr.enabled, &tip);
-        if clicks.auto {
-            let _ = app.run("develop.auto", json!({}));
+        if clicks.auto && app.act("develop.auto", json!({})).is_some() {
             app.toast(ui.ctx(), crate::i18n::tr("Auto settings applied"));
         }
         if clicks.bw {
-            let _ = app.run("develop.treatment", json!({}));
+            app.act("develop.treatment", json!({}));
         }
         if clicks.hdr {
-            let _ = app.run("develop.hdr", json!({"enabled": !d.hdr.enabled}));
+            app.act("develop.hdr", json!({"enabled": !d.hdr.enabled}));
         }
         reset_clicked = clicks.reset;
     });
@@ -293,7 +292,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 ui.label(egui::RichText::new(crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n)).color(t.accent).size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if text_button_quiet(ui, "autoSyncOff", crate::i18n::tr("Turn Off"), false).clicked() {
-                        let _ = app.run("develop.autoSync", json!({"on": false}));
+                        app.act("develop.autoSync", json!({"on": false}));
                     }
                 });
             });
@@ -333,7 +332,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     && !ui.is_sizing_pass()
                     && !craft::ui::runtime::measure::active(ui.ctx())
                 {
-                    let _ = app.run("panel.profiles", json!({}));
+                    app.act("panel.profiles", json!({}));
                 }
             });
         });
@@ -349,7 +348,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if local_tone {
         egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| {
             if let Some(on) = camera_local_tone_checkbox(ui, id, d.profile.camera_local_tone) {
-                let _ = app.run("develop.merge", json!({"settings": {"profile": {"camera_local_tone": on}}, "label": "Camera Local Tone Mapping"}));
+                app.act("develop.merge", json!({"settings": {"profile": {"camera_local_tone": on}}, "label": "Camera Local Tone Mapping"}));
             }
         });
     }
@@ -404,9 +403,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     {
                         if active {
                             app.ui.tool.clear();
-                        } else if let Err(e) = app.run("tool.wbPicker", json!({})) {
+                        } else {
                             // the same as W: from Compare, Survey or the grid it opens the photo in Detail
-                            app.toast(ui.ctx(), e);
+                            app.act("tool.wbPicker", json!({}));
                         }
                     }
                 });
@@ -458,8 +457,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         sub_title(ui, crate::i18n::tr("Vignette"));
         if let Some(style) = vignette_style(app, ui, id, d.vignette.style) {
-            let _ =
-                app.run("develop.merge", serde_json::json!({"settings": {"vignette": {"style": serde_json::to_value(style).unwrap_or_default()}}}));
+            app.act("develop.merge", serde_json::json!({"settings": {"vignette": {"style": serde_json::to_value(style).unwrap_or_default()}}}));
         }
         for c in ["vignette.amount", "vignette.midpoint", "vignette.feather", "vignette.roundness", "vignette.highlights"] {
             let enabled = c == "vignette.amount" || d.vignette.amount != 0.0;
@@ -496,7 +494,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
                 let mut on = d.detail.nr_outliers;
                 if crate::dialogs::settings::check(ui, "detail.nrOutliers", &mut on, "Remove Hot Pixels") {
-                    let _ = app.run("develop.merge", json!({"settings": {"detail": {"nr_outliers": on}}, "label": "Remove Hot Pixels"}));
+                    app.act("develop.merge", json!({"settings": {"detail": {"nr_outliers": on}}, "label": "Remove Hot Pixels"}));
                 }
             });
         }
@@ -573,14 +571,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 {
                     if active {
                         app.ui.tool.clear();
-                    } else if let Err(e) = app.run("tool.mixerPicker", json!({})) {
-                        app.toast(ui.ctx(), e);
+                    } else {
+                        app.act("tool.mixerPicker", json!({}));
                     }
                 }
-                if crate::widgets::text_button(ui, "mixerSwapRB", "Swap Red and Blue", false).clicked()
-                    && let Err(e) = app.run("develop.mixerSwapRB", json!({}))
-                {
-                    app.toast(ui.ctx(), e);
+                if crate::widgets::text_button(ui, "mixerSwapRB", "Swap Red and Blue", false).clicked() {
+                    app.act("develop.mixerSwapRB", json!({}));
                 }
             });
         });
@@ -607,7 +603,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     ui.add_space(craft::theme::Space::S32.px());
     // A pending numeric edit commits on blur before the explicit Reset takes precedence.
     if reset_clicked {
-        let _ = app.run("develop.reset", json!({}));
+        app.act("develop.reset", json!({}));
     }
 }
 

@@ -228,10 +228,8 @@ fn bottom_group(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, has_phot
 }
 
 /// A click on a strip icon: its panel command, whose refusal (a locked workspace keeps its panels) is said in a toast.
-fn run_panel(app: &mut LightcraftApp, ui: &egui::Ui, command: &str) {
-    if let Err(error) = app.run(command, json!({})) {
-        app.toast_error(ui.ctx(), error);
-    }
+fn run_panel(app: &mut LightcraftApp, _ui: &egui::Ui, command: &str) {
+    app.act(command, json!({}));
 }
 
 /// The fixed tool rail remains reachable when a panel is an icon, a background tab or floating.
@@ -258,10 +256,8 @@ fn panel_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, response: &egui::Respo
             crate::widgets::register_response(format!("menu:panel-group-{}", panel.id()), group.response.rect, &group.response);
         }
     });
-    if let Some(params) = action
-        && let Err(error) = app.run("ui.dock", params)
-    {
-        app.toast_error(ui.ctx(), error);
+    if let Some(params) = action {
+        app.act("ui.dock", params);
     }
 }
 

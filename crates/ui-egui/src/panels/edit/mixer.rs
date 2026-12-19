@@ -221,7 +221,7 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
             let spoken = format!("{} ({})", crate::i18n::tr(name), crate::i18n::tr(label));
             let owner = app.session.active();
             let out = ui.push_id(("mixer-photo", owner), |ui| crate::widgets::slider_named(ui, spec, v, true, Some(name), Some(&spoken))).inner;
-            apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
+            apply_slider_out(app, spec, out, |app, v| app.act("develop.set", json!({"control": id, "value": v})));
         }
     }
 }
@@ -285,7 +285,7 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
                     .on_hover_text(crate::i18n::tr("Set the mix from the photo's colours"))
                     .clicked()
                 {
-                    let _ = app.run("develop.autoBwMix", json!({}));
+                    app.act("develop.autoBwMix", json!({}));
                 }
             });
         });
@@ -429,7 +429,7 @@ pub(super) fn point_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Develo
             point_color_visualize(ui, &mut app.ui.point_color_visualize);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if text_button(ui, "pointColorDelete", crate::i18n::tr("Delete"), false).clicked() {
-                    let _ = app.run("pointColor.delete", json!({"index": sel}));
+                    app.act("pointColor.delete", json!({"index": sel}));
                 }
             });
         });

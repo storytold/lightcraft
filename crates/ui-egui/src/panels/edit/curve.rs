@@ -84,7 +84,7 @@ fn commit_interaction(app: &mut LightcraftApp, ui: &egui::Ui, dragging: bool, st
     if !dragging || !(stopped || released) {
         return false;
     }
-    let _ = app.run("develop.endInteraction", json!({}));
+    app.act("develop.endInteraction", json!({}));
     true
 }
 
@@ -124,7 +124,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         && near_curve(q) <= PARAM_GRAB
     {
         let x = from_screen_x(q);
-        let _ = app.run("develop.beginInteraction", json!({"label": "Parametric Curve"}));
+        app.act("develop.beginInteraction", json!({"label": "Parametric Curve"}));
         let region = model.region_at(x);
         let initial_amount = model.amount(region);
         let start_pos = to_screen(x, model.at(x));
@@ -149,7 +149,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         }
     }
     if let Some((id, v)) = set {
-        let _ = app.run("develop.set", json!({"control": id, "value": v}));
+        app.act("develop.set", json!({"control": id, "value": v}));
     }
     let dropped = resp.drag_stopped();
     if commit_interaction(app, ui, dragged.is_some(), dropped) {
@@ -271,7 +271,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
                 if let Some(out) = out {
                     if out.double_clicked() {
                         app.ui.curve_channel = ch.into();
-                        let _ = app.run("curve.reset", json!({"channel": ch}));
+                        app.act("curve.reset", json!({"channel": ch}));
                     } else if out.clicked() {
                         app.ui.curve_channel = ch.into();
                     }
@@ -413,7 +413,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         };
         // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
         if let Some((i, added)) = grabbed {
-            let _ = app.run("develop.beginInteraction", json!({"label": "Tone Curve"}));
+            app.act("develop.beginInteraction", json!({"label": "Tone Curve"}));
             dragging = Some(i);
             new_pts = added;
         }
@@ -441,7 +441,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     }
     if let Some(v) = new_pts {
         let arr: Vec<[f64; 2]> = v.iter().map(|p| [p.x, p.y]).collect();
-        let _ = app.run("develop.curve", json!({"channel": ch, "points": arr}));
+        app.act("develop.curve", json!({"channel": ch, "points": arr}));
     }
     // the drag is over when egui says so, or when the pointer comes up without it saying so (a
     // release outside the window would otherwise leave the interaction open, and every later edit a
@@ -515,14 +515,14 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                                 true,
                             );
                             if ran {
-                                let _ = app.run("curve.applyPreset", json!({"name": p.name}));
+                                app.act("curve.applyPreset", json!({"name": p.name}));
                             }
                             if active && !p.builtin && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
                                 Menu::context(crate::i18n::tr("Delete Preset"), &r).id_salt(("curve-preset-context", &p.name)).show(ui, |ui, _| {
                                     if preset_item(ui, &format!("curvePresetDelete:{}", p.name), crate::i18n::tr("Delete Preset"), None, active, true)
                                         .1
                                     {
-                                        let _ = app.run("curve.deletePreset", json!({"name":p.name}));
+                                        app.act("curve.deletePreset", json!({"name":p.name}));
                                     }
                                 });
                             }
@@ -542,11 +542,11 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                         )
                         .1
                         {
-                            let _ = app.run("file.importCurvePresets", json!({}));
+                            app.act("file.importCurvePresets", json!({}));
                         }
                         let can_export = app.services.save_curve_preset_file.is_some() && !app.session.curve_presets.is_empty();
                         if preset_item(ui, "curvePresetMenu:export", crate::i18n::tr("Export Presets…"), None, active, can_export).1 {
-                            let _ = app.run("file.exportCurvePresets", json!({}));
+                            app.act("file.exportCurvePresets", json!({}));
                         }
                         if presets.iter().any(|p| !p.builtin) {
                             ui.label(RichText::new(crate::i18n::tr("Right-click a preset to delete it")).font(t.font(11.0)).color(t.text_dim));
@@ -565,7 +565,7 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                     "Reset all curves: point curves (all channels) and parametric (double-click a channel to reset only that one)",
                 ));
                 if r.clicked() {
-                    let _ = app.run("curve.reset", json!({"channel": "all"}));
+                    app.act("curve.reset", json!({"channel": "all"}));
                 }
             });
         });
@@ -633,10 +633,10 @@ fn curve_reset_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, ch: &str) {
         real && shown.ran
     };
     if item(ui, "curveMenu:resetChannel", label) {
-        let _ = app.run("curve.reset", json!({"channel": ch}));
+        app.act("curve.reset", json!({"channel": ch}));
     }
     if item(ui, "curveMenu:resetAll", crate::i18n::tr("Reset All Curves").to_string()) {
-        let _ = app.run("curve.reset", json!({"channel": "all"}));
+        app.act("curve.reset", json!({"channel": "all"}));
     }
 }
 

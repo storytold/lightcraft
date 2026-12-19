@@ -517,7 +517,7 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         craft::ui::menu::Menu::submenu_row(ui, crate::i18n::tr("Zoom"), |ui, _| {
             for (label, cmd) in [("Fit", "view.zoomFit"), ("100%", "view.zoom100"), ("Zoom In", "view.zoomIn"), ("Zoom Out", "view.zoomOut")] {
                 if craft::ui::menu::MenuItem::new(crate::i18n::tr(label)).show(ui).ran {
-                    let _ = app.run(cmd, json!({}));
+                    app.act(cmd, json!({}));
                 }
             }
         });
@@ -589,21 +589,20 @@ fn face_boxes(
             app.ui.name_edit = None;
             super::faces::take_step(app, ui.ctx(), setup);
         }
-        Some(RegionEdit::Remove(index)) => match app.run("photo.removeRegion", json!({"id": id.0, "index": index})) {
-            Ok(_) => app.toast(ui.ctx(), crate::i18n::tr("Region removed. Undo to restore it.")),
-            Err(e) => app.toast_error(ui.ctx(), e),
-        },
+        Some(RegionEdit::Remove(index)) => {
+            if app.act("photo.removeRegion", json!({"id": id.0, "index": index})).is_some() {
+                app.toast(ui.ctx(), crate::i18n::tr("Region removed. Undo to restore it."));
+            }
+        }
         Some(RegionEdit::Name(index, name)) => {
             app.ui.name_edit = None;
-            let _ = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name}));
+            app.act("faces.setName", json!({"id": id.0, "index": index, "name": name}));
             if let Some(current) = app.session.catalog.photo(id) {
                 masks::remember_face(ui.ctx(), current, index);
             }
         }
         Some(RegionEdit::Resize(index, r)) => {
-            if let Err(e) = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": r})) {
-                app.toast_error(ui.ctx(), e);
-            }
+            app.act("photo.setRegion", json!({"id": id.0, "index": index, "rect": r}));
             if let Some(current) = app.session.catalog.photo(id) {
                 masks::remember_face(ui.ctx(), current, index);
             }
@@ -1615,7 +1614,7 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     if resp.drag_started()
         && let Some(q) = resp.interact_pointer_pos()
     {
-        let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
+        app.act("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
         app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
     }
     if resp.dragged()
@@ -1630,12 +1629,12 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
             if target == "curve" && app.ui.curve_channel != "parametric" {
                 p["channel"] = json!(app.ui.curve_channel);
             }
-            let _ = app.run("develop.targeted", p);
+            app.act("develop.targeted", p);
         }
     }
     if resp.drag_stopped() && matches!(app.gesture, Some(Gesture::Targeted { .. })) {
         app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.act("develop.endInteraction", json!({}));
     }
 }
 

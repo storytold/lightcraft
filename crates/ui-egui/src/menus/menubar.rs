@@ -1181,6 +1181,42 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Run a menu item. Rating, flag and label items behave like their keys (the active photo only in
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    clicked_item(app, id, params, LightcraftApp::run)
+}
+
+/// [`run_item`] for a click on the item: a refusal is said in a toast ([`LightcraftApp::act`]).
+/// `None` when it was refused.
+pub fn act_item(app: &mut LightcraftApp, id: &str, params: Value) -> Option<Value> {
+    clicked_item(app, id, params, LightcraftApp::act)
+}
+
+/// What [`clicked_item`] returns: `run_item`'s error, or `act_item`'s option.
+trait MenuOutcome {
+    fn early(result: Result<Value, String>) -> Self;
+    fn went(&self) -> bool;
+}
+
+impl MenuOutcome for Result<Value, String> {
+    fn early(result: Result<Value, String>) -> Self {
+        result
+    }
+    fn went(&self) -> bool {
+        self.is_ok()
+    }
+}
+
+impl MenuOutcome for Option<Value> {
+    fn early(result: Result<Value, String>) -> Self {
+        result.ok()
+    }
+    fn went(&self) -> bool {
+        self.is_some()
+    }
+}
+
+/// A menu item run by `run`, which `went` says went through; `None` when the item only opened
+/// its confirmation.
+fn clicked_item<R: MenuOutcome>(app: &mut LightcraftApp, id: &str, params: Value, run: impl FnOnce(&mut LightcraftApp, &str, Value) -> R) -> R {
     let mut params = if params.is_null() { json!({}) } else { params };
     let culling_cmd = matches!(
         id,
@@ -1199,11 +1235,11 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
         crate::panels::compare::target_active(app, &mut params);
     }
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
-        return Ok(Value::Null);
+        return R::early(Ok(Value::Null));
     }
     // Open Recent Library: the window says which library is opening before it does (#2718)
     if let Some(r) = crate::library_open::later(app, id, &params) {
-        return r;
+        return R::early(r);
     }
     // Empty Recently Deleted always asks: the photos leave the library and their files stay on disk
     if id == "library.emptyRecentlyDeleted" {
@@ -1212,7 +1248,7 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
             let ids = ids.into_iter().map(|p| p.0).collect();
             let library = app.session.library_generation();
             app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { ids, files: paths.len(), paths: paths.into(), copy_result: None, library });
-            return Ok(Value::Null);
+            return R::early(Ok(Value::Null));
         }
     }
     // a Set Color Label item takes the label off the active photo's colour, as its key does (#3081)
@@ -1224,8 +1260,8 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
         o.insert("label".into(), Value::String(crate::shortcuts::toggled_label(app, &l)));
     }
     let was = app.session.active();
-    let r = app.run(id, params);
-    if culling_cmd && r.is_ok() && app.ui.auto_advance {
+    let r = run(app, id, params);
+    if culling_cmd && r.went() && app.ui.auto_advance {
         crate::panels::compare::advance(app, was);
     }
     r
@@ -1264,12 +1300,6 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     NativeCommand::Run
 }
 
-/// Menu commands that can refuse after the click (no folder to export to, unsaved changes before a
-/// restore, a photo that can't be copied): their refusal is shown instead of doing nothing.
-fn says_why_it_refused(id: &str) -> bool {
-    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "file.backupLibrary" | "file.restoreLibrary")
-}
-
 /// Run one command resolved from a native menu event under [`native_command_policy`].
 ///
 /// The host calls this for every queued native command, so a macOS accelerator, click or About/
@@ -1279,11 +1309,7 @@ pub fn run_native_command(app: &mut LightcraftApp, id: &str, params: Value) -> N
     let policy = native_command_policy(app, id);
     match policy {
         NativeCommand::Run => {
-            if let Err(e) = run_item(app, id, params)
-                && says_why_it_refused(id)
-            {
-                app.toast_error_now(e);
-            }
+            act_item(app, id, params);
         }
         NativeCommand::Blocked => log::debug!("native menu: {id} is blocked while another window owns input"),
         NativeCommand::Quit => {}
@@ -1417,14 +1443,8 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         }
     }
     if let Some((id, params)) = clicked.into_inner() {
-        let r = run_item(app, &id, params);
-        // an export that can't start (e.g. no folder), or a backup / restore the host refuses
-        // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
-        if let Err(e) = r
-            && says_why_it_refused(&id)
-        {
-            app.toast(ui.ctx(), e);
-        }
+        // an item that can't run (an export with no folder…) says why instead of doing nothing
+        act_item(app, &id, params);
     }
     used
 }

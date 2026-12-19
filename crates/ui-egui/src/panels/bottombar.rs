@@ -59,7 +59,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     if ui.available_width() >= 291.0 + 12.0 + PILL_W {
                         for &(id, icon, mode, tip) in VIEW_MODES {
                             if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
-                                let _ = app.run(&format!("view.{id}"), json!({}));
+                                app.act(&format!("view.{id}"), json!({}));
                             }
                         }
                         ui.add_space(10.0);
@@ -97,7 +97,7 @@ fn second_window_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         .map(|sc| format!("{label} ({})", crate::menubar::shortcut_text(sc, mac)))
         .unwrap_or_else(|| label.to_string());
     if icon_button(ui, "secondWindow", Icon::SecondWindow, vec2(32.0, 32.0), app.ui.second_window, true, &tooltip).clicked() {
-        let _ = app.run("view.secondWindow", json!({}));
+        app.act("view.secondWindow", json!({}));
     }
 }
 
@@ -131,7 +131,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     if let Some(r) = crate::rating::Rating::new("bottom", rating).show(&mut pill_ui) {
         let mut params = json!({"rating": r});
         crate::panels::compare::target_active(app, &mut params);
-        let _ = app.run("photo.rate", params);
+        app.act("photo.rate", params);
     }
     pill_ui.add_space(6.0);
     let flag = active.as_ref().map(|p| p.flag).unwrap_or_default();
@@ -187,7 +187,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
         {
             let mut params = json!({"flag": match f { Flag::Pick => "pick", Flag::Reject => "reject", Flag::None => "none" }});
             crate::panels::compare::target_active(app, &mut params);
-            let _ = app.run("photo.flag", params);
+            app.act("photo.flag", params);
         }
     }
     // copy / paste settings
@@ -234,12 +234,15 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
         && settings_transfer_owner(app) == context
     {
         // Paste remains selection-wide in Compare. Do not use Pick's target_active adapter.
-        let r = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
+        // the success only when it went through: refused, `act` said why
+        let r = if has_clip { app.act("develop.paste", json!({})) } else { app.act("develop.copy", json!({})) };
         // (a paste that left frames unmeasured has said so already: its toast stays)
-        let unmeasured = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        if !unmeasured {
-            let msg = if has_clip { "Settings pasted" } else { "Edit settings copied" };
-            app.toast(ui.ctx(), crate::i18n::tr(msg));
+        if let Some(v) = r {
+            let unmeasured = v.get("notMeasured").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            if !unmeasured {
+                let msg = if has_clip { "Settings pasted" } else { "Edit settings copied" };
+                app.toast(ui.ctx(), crate::i18n::tr(msg));
+            }
         }
         context = settings_transfer_owner(app);
     }
@@ -258,7 +261,7 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
         && gear.clicked()
         && settings_transfer_owner(app) == context
     {
-        let _ = app.run("dialog.copySettings", json!({}));
+        app.act("dialog.copySettings", json!({}));
     }
 }
 
@@ -306,7 +309,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         )
         .clicked()
     {
-        let _ = app.run("view.autoAdvance", json!({}));
+        app.act("view.autoAdvance", json!({}));
     }
     if app.ui.view == ViewMode::Survey {
         // no zoom or thumbnail size in Survey
@@ -314,21 +317,21 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         // the map has its own zoom; the grid's thumbnail size means nothing here, the filmstrip
         // under the map (to drag photos onto it) does
         if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
-            let _ = app.run("view.filmstrip", json!({}));
+            app.act("view.filmstrip", json!({}));
         }
     } else if matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
         if icon_button(&mut child, "beforeAfter", Icon::BeforeAfter, vec2(30.0, 30.0), app.ui.before_after.is_layout(), true, "Before/After (Y)")
             .clicked()
         {
-            let _ = app.run("view.beforeAfter", json!({}));
+            app.act("view.beforeAfter", json!({}));
         }
         if app.ui.view == ViewMode::Detail
             && icon_button(&mut child, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, true, "Face boxes").clicked()
         {
-            let _ = app.run("view.faceBoxes", json!({}));
+            app.act("view.faceBoxes", json!({}));
         }
         if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
-            let _ = app.run("view.filmstrip", json!({}));
+            app.act("view.filmstrip", json!({}));
         }
         child.add_space(10.0);
         let zoom_label = match app.ui.zoom {
@@ -359,7 +362,7 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
                 ratio = click_zoom_rows(app.ui.click_zoom, ui);
             });
             if let Some(ratio) = ratio {
-                let _ = app.run("view.clickZoom", json!({"ratio": ratio}));
+                app.act("view.clickZoom", json!({"ratio": ratio}));
             }
         }
     } else {
@@ -516,7 +519,7 @@ fn sort_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
         sort_rows(app, ui, enabled, &mut pick);
     });
     if let Some((command, params)) = pick {
-        let _ = app.run(command, params);
+        app.act(command, params);
     }
 }
 
@@ -548,10 +551,10 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
         }
     });
     if let Some(id) = view {
-        let _ = app.run(&format!("view.{id}"), json!({}));
+        app.act(&format!("view.{id}"), json!({}));
     }
     if let Some((command, params)) = pick {
-        let _ = app.run(command, params);
+        app.act(command, params);
     }
 }
 

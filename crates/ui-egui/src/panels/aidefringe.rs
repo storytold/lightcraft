@@ -58,7 +58,7 @@ fn switch(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, mut on: bool)
         ));
         register(ui, "aidefringe:enabled", r.rect);
         if r.changed() {
-            let _ = app.run("aiDefringe.toggle", json!({"id": id.0, "enabled": on}));
+            app.act("aiDefringe.toggle", json!({"id": id.0, "enabled": on}));
             app.caches.aidefringe.next_pump = 0.0;
         }
     });

@@ -66,7 +66,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 .show(ui);
             register(ui, "button:shortcutsResetAll", &shown.response);
             if !measuring(ui) && shown.clicked() {
-                let _ = app.run("app.resetShortcuts", serde_json::json!({}));
+                app.act("app.resetShortcuts", serde_json::json!({}));
                 app.recording_shortcut = None;
             }
         });
