@@ -748,6 +748,7 @@ fn related_fields_share_a_group() {
     same(&["keywords", "keywordCount", "person", "personCount"], "Keywords & People");
     same(&["title", "caption", "altText", "creator", "copyright", "copyrightStatus"], "Description");
     same(&["location", "city", "state", "country", "hasGps", "gpsArea", "gpsRadius"], "Location");
+    same(&["filmStock", "filmCamera", "filmLens"], "Film");
     for f in ["rating", "flag", "label", "text"] {
         assert_eq!(field_group(f), None, "{f} stays at the top level");
     }
@@ -1134,9 +1135,6 @@ fn film_notes_are_found_by_rules_filter_and_search() {
     let by = |field: &str, value: &str, p: &Photo| rs(json!({"rules": [{"field": field, "op": "is", "value": value}]})).matches(p, &cat);
     assert!(by("filmCamera", "pentax k1000", &film) && !by("filmCamera", "pentax k1000", &digital));
     assert!(by("filmLens", "smc 50mm f/2", &film) && !by("filmLens", "smc 50mm f/2", &digital));
-    for field in ["filmStock", "filmCamera", "filmLens"] {
-        assert_eq!(field_group(field), Some("Film"));
-    }
     let q = |f: Filter, p: &Photo| f.matches(p, &cat);
     assert!(q(Filter { film_stock: Some("PORTRA".into()), ..Default::default() }, &film));
     assert!(!q(Filter { film_stock: Some("portra".into()), ..Default::default() }, &digital));
