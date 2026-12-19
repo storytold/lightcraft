@@ -41,6 +41,9 @@ fn panel(width: f32) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
         let raw = HeadlessView::raw_input(vec2(width, 4000.0), 1.0, frame as f64 / 60.0, vec![]);
         let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                // chrome holds the applied profile's header (drawn above the cells); show is the
+                // scrolling body — both are needed to draw the full browser like right.rs does
+                crate::panels::profiles::chrome(&mut app, ui, photo);
                 crate::panels::profiles::show(&mut app, ui, photo);
             });
         });
