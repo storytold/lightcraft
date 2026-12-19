@@ -419,9 +419,9 @@ With `--library`, a command whose change can't be written to disk (disk full, â€
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
 
 Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
-a demo photo or an edited preview already decoded in memory. It takes an
-optional photo `id`, render `size` and scope `space`. The command returns an
-error if the requested preview would require loading a file. As in Pixel
+a render of the photo with its stored edits. It takes an optional photo `id`,
+render `size` and scope `space`. Like `photo.waveform` and `photo.vectorscope`,
+it decodes the file when needed without updating the catalog. As in Pixel
 Values, Lab uses the sRGB appearance and D65 white. It measures the edit
 without the window's soft proofing or hidden color grading wheels, so its
 counts differ from the Edit panel's Lab histogram while either is on.
