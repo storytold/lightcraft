@@ -85,6 +85,16 @@
   edit. Click it to go back to them; the later steps stay listed until the next edit, as with any History step. Photos
   that already have History keep their list as it is (issue #4203).
 
+### Keep unwanted faces out of People
+- Select one or several faces in Unnamed faces and choose **Ignore selected faces**. A person's page also offers
+  selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
+  across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
+  restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
+  Existing libraries upgrade to catalog format 26, retaining film notes and rules, film toning, profiles recorded when
+  reading sidecars, History Import markers, smart albums, measured lens shading, negative measurement borders, source
+  facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings and manually arranged culling bursts.
+  Older builds cannot open an upgraded library.
+
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
 - A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
@@ -414,8 +424,8 @@
   when the database changes (a download or update), when Enable Lens Corrections is ticked on it, when an agent asks
   for every photo (`library.refreshLensProfiles` with `all`), or when its file changed or was replaced (Reload from
   Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
-- The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
-  library, older versions refuse it, as with every format change.
+- Lens lookup stamps were introduced in catalog format 16 (`Photo.lens_checked`, `Op::SetLensChecked`).
+  Builds that predate a catalog's format refuse to open it.
 
 ### Reload and Locate keep a photo's file facts current
 - Reload from Disk and Locate Missing File now update what the catalog knows about a photo's file from the file

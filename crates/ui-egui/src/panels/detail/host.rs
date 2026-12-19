@@ -150,7 +150,7 @@ pub(crate) struct Target<'a> {
     /// Whether a press may become a drag (the host reads `drag_started` from the response).
     pub drag: bool,
     /// Whether the target reads as the selected one.
-    pub selected: bool,
+    pub selected: Option<bool>,
     /// How it takes part in input.
     pub mode: Mode,
     _lifetime: std::marker::PhantomData<&'a ()>,
@@ -158,7 +158,7 @@ pub(crate) struct Target<'a> {
 
 impl<'a> Target<'a> {
     pub fn new(label: impl Into<String>) -> Self {
-        Target { label: label.into(), tooltip: String::new(), drag: false, selected: false, mode: Mode::Control, _lifetime: std::marker::PhantomData }
+        Target { label: label.into(), tooltip: String::new(), drag: false, selected: None, mode: Mode::Control, _lifetime: std::marker::PhantomData }
     }
 
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
@@ -178,7 +178,7 @@ impl<'a> Target<'a> {
     }
 
     pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
+        self.selected = Some(selected);
         self
     }
 
@@ -192,11 +192,11 @@ impl<'a> Target<'a> {
 /// Show a host-painted target over `rect`, named `key` for egui. The caller registers its automation name with
 /// `register_response` when the pass is a live one.
 pub(crate) fn target(ui: &mut Ui, key: impl Hash + std::fmt::Debug, rect: Rect, spec: Target<'_>) -> HostOutput {
-    let mut control = HostTarget { common: Common::new(), drag: spec.drag, mode: spec.mode }
-        .id(egui::Id::unique(key))
-        .label(spec.label)
-        .selected(spec.selected)
-        .enabled(ui.is_enabled());
+    let mut control =
+        HostTarget { common: Common::new(), drag: spec.drag, mode: spec.mode }.id(egui::Id::unique(key)).label(spec.label).enabled(ui.is_enabled());
+    if let Some(selected) = spec.selected {
+        control = control.selected(selected);
+    }
     if !spec.tooltip.is_empty() {
         control = control.tooltip(spec.tooltip);
     }

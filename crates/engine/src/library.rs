@@ -1062,6 +1062,7 @@ impl Session {
         self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
+        self.sidecar_policies.clear();
         self.place_names.fill_job = None;
         self.selection = Selection::default();
         self.source = LibrarySource::All;
@@ -1357,6 +1358,7 @@ impl Session {
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
             self.pending_log.clear();
+            self.sidecar_policies.clear();
             lib.last_error = None;
         }
         poll_compaction(lib);
@@ -1516,6 +1518,7 @@ impl Session {
             // the snapshot holds the queued ops: they are saved, never append them again
             log::info!("library: {unlogged} queued change(s) saved in the closing snapshot");
             self.pending_log.clear();
+            self.sidecar_policies.clear();
             lib.unsaved_error = None;
             lib.retry_at = None;
             lib.snapshot_retry_at = None;

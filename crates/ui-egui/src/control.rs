@@ -97,6 +97,20 @@ fn wrap(r: Result<Value, String>) -> Outcome {
     }
 }
 
+/// Keep the usual error message alongside structured face-request details.
+fn command_outcome(result: Result<Value, crate::CommandError>) -> Outcome {
+    match result {
+        Ok(v) => ok(v),
+        Err(e) => {
+            let mut reply = failure(&e);
+            if let lightcraft_engine::ErrorKind::FaceRequest(details) = e.kind {
+                reply["errorDetails"] = json!(details);
+            }
+            Outcome::Done(reply)
+        }
+    }
+}
+
 pub fn all_commands(app: &LightcraftApp) -> Value {
     let keymap = &app.ui.settings.keymap;
     let mut v: Vec<Value> = app
@@ -450,9 +464,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
-            let r = app.run(id, params);
+            let r = app.run_typed(id, params);
             ctx.request_repaint();
-            wrap(r)
+            command_outcome(r)
         }
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
