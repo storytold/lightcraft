@@ -12,6 +12,29 @@ fn find<'a>(nodes: &'a [MenuNode], id: &str) -> Option<&'a MenuNode> {
     })
 }
 
+/// In the Map view the keys it takes for its own commands (Cmd+1: the first map style) aren't shown
+/// on the menu items that have them elsewhere (the Light section), so the macOS menu bar, which
+/// installs a menu's shown keys, leaves them to the Map view; the menu changes, so it is rebuilt.
+#[test]
+fn the_map_views_own_keys_leave_the_menus_in_the_map_view() {
+    let mut a = app();
+    let key_of = |a: &LightcraftApp, id: &str| {
+        let bar = menu_bar(a);
+        bar.iter().find_map(|(_, nodes)| match find(nodes, id) {
+            Some(MenuNode::Item { shortcut, .. }) => Some(shortcut.clone()),
+            _ => None,
+        })
+    };
+    let light = key_of(&a, "section.light").expect("a Light section item");
+    assert!(light.is_some(), "the Light section keeps its key outside the Map view");
+    let before = native_menu_structure(&menu_bar(&a), &a.ui.settings.keymap);
+    a.ui.view = ViewMode::Map;
+    assert_eq!(key_of(&a, "section.light"), Some(None), "in the Map view Cmd+1 picks a map style");
+    assert_ne!(native_menu_structure(&menu_bar(&a), &a.ui.settings.keymap), before, "the native menu is rebuilt");
+    a.ui.fullscreen = true;
+    assert_eq!(key_of(&a, "section.light"), Some(light), "full screen: the key is the section's again");
+}
+
 /// #2500: a direct-grid binding takes precedence over the borrowed cycle hint.
 #[test]
 fn grid_menu_shortcut_hints_preserve_direct_bindings_and_clicks() {
@@ -330,7 +353,10 @@ fn export_with_preset_submenu() {
         })
         .collect();
     assert_eq!(presets.first().map(String::as_str), Some("JPEG (Small)"));
-    assert!(find(children, "dialog.export").is_some(), "Custom… opens the dialog");
+    let Some(MenuNode::Item { label, .. }) = find(children, "dialog.export") else {
+        panic!("Custom… opens the dialog");
+    };
+    assert!(label.contains("Export"), "custom export label: {label:?}");
     // a user preset appears after the built-ins; choosing it exports with its settings
     app.session.execute("export.savePreset", &json!({"name": "Tiny PNG", "params": {"format": "png", "width": 40}})).unwrap();
     let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
@@ -764,7 +790,7 @@ fn find_missing_waited_timeout_behavior() {
 
     // Clean up the running task so no worker hangs
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
-    assert!(crate::tasks::wait_for(&mut app, &ctx, "Find Missing Photos", std::time::Duration::from_secs(5)));
+    assert!(crate::tasks::wait_for(&mut app, &ctx, "Find Missing Photos", crate::headless::test_wait(std::time::Duration::from_secs(5))));
     assert!(!app.tasks.is_running("Find Missing Photos"));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -926,7 +952,10 @@ fn native_menu_commands_respect_the_blocking_window_policy() {
 
     // A quit/settings notice owns input in the same way.
     h.app.library_problem = None;
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     assert_eq!(native_command_policy(&h.app, "app.settings"), NativeCommand::Blocked);
     assert_eq!(run_native_command(&mut h.app, "app.settings", Value::Null), NativeCommand::Blocked);
     assert!(h.app.ui.dialog.is_none(), "Settings must not open behind a notice");
@@ -1008,11 +1037,11 @@ fn every_menu_command_has_a_place_in_the_layout() {
 
 /// Given the grid, the loupe or Compare with library photos selected, When a menu is opened,
 /// Then no command shows up twice in it (with the same parameters), under the same label or
-/// another one. The one repeat on purpose: Custom… ends File ▸ Export with Preset with the
+/// another one. The one repeat on purpose: Export Custom… ends File ▸ Export with Preset with the
 /// Export dialog.
 #[test]
 fn no_menu_offers_the_same_command_twice() {
-    const ON_PURPOSE: &[(&str, &str)] = &[("dialog.export", "Custom…")];
+    const ON_PURPOSE: &[(&str, &str)] = &[("dialog.export", "Export Custom…")];
     for a in apps_in_every_view() {
         for (title, items) in menu_bar(&a) {
             let mut seen: Vec<(&str, &Value, &str)> = Vec::new();
@@ -1206,4 +1235,76 @@ fn edit_menu_has_no_language_submenu_because_settings_has_the_choice() {
     }
     run_item(&mut a, "app.language.german", Value::Null).expect("the command still switches language");
     assert_eq!(a.ui.language, crate::i18n::Locale::De);
+}
+
+/// The View menu's window full screen row: `(label, shortcut, checked)`.
+fn window_full_screen_row(a: &LightcraftApp) -> (String, Option<String>, Option<bool>) {
+    let bar = menu_bar(a);
+    let view = &bar.iter().find(|(title, _)| title == "View").unwrap().1;
+    match find(view, "view.enterFullScreen") {
+        Some(MenuNode::Item { label, shortcut, checked, .. }) => (label.clone(), shortcut.clone(), *checked),
+        other => panic!("View has no Enter Full Screen row: {other:?}"),
+    }
+}
+
+/// Given the macOS menu bar (AppKit's own full-screen row is switched off), Then LightCraft's row
+/// is the only one, reads Exit Full Screen while the window is full screen like every Mac app's,
+/// takes the system key ⌃⌘F, and shows no check mark besides the changing label.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_the_window_full_screen_row_flips_its_label_and_takes_the_system_key() {
+    let mut a = app();
+    a.window_is_fullscreen = false;
+    assert_eq!(window_full_screen_row(&a), ("Enter Full Screen".into(), Some("Ctrl+Cmd+F".into()), None));
+    a.window_is_fullscreen = true;
+    assert_eq!(window_full_screen_row(&a), ("Exit Full Screen".into(), Some("Ctrl+Cmd+F".into()), None));
+}
+
+/// Given a non-English language, When the window is full screen, Then the macOS row's label is the
+/// message key "Exit Full Screen" and the menu shows what that language's catalog has for it, as
+/// for every other row ([`display_item_label`] translates what [`live_label`] returns). The German
+/// text itself comes from storytold/craft-i18n; until it lands the lookup falls back to English.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_the_exit_full_screen_row_is_shown_in_the_users_language() {
+    struct RestoreLanguage(crate::i18n::Locale);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_language(self.0);
+        }
+    }
+    let _restore = RestoreLanguage(crate::i18n::language());
+    let mut a = app();
+    a.window_is_fullscreen = true;
+    let (label, ..) = window_full_screen_row(&a);
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let shown = display_item_label("view.enterFullScreen", &Value::Null, &label);
+    assert_eq!(shown, crate::i18n::Locale::De.tr("Exit Full Screen"));
+}
+
+/// Given German, Then the window full-screen row's label goes through the translation system
+/// (`display_item_label`) like every other row, on every platform: its "Enter Full Screen" shows
+/// German's catalog entry. This is what the macOS Exit Full Screen label relies on too.
+#[test]
+fn the_window_full_screen_row_is_shown_in_the_users_language() {
+    struct RestoreLanguage(crate::i18n::Locale);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_language(self.0);
+        }
+    }
+    let _restore = RestoreLanguage(crate::i18n::language());
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let shown = display_item_label("view.enterFullScreen", &Value::Null, "Enter Full Screen");
+    assert_ne!(shown, "Enter Full Screen", "the row's label is translated, not shown as its key");
+}
+
+/// Given the in-window menu of Windows and Linux, Then the row keeps its label, its ⇧Ctrl+F key
+/// and its check mark.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_macos_the_window_full_screen_row_keeps_its_label_key_and_check_mark() {
+    let mut a = app();
+    a.window_is_fullscreen = true;
+    assert_eq!(window_full_screen_row(&a), ("Enter Full Screen".into(), Some("Cmd+Shift+F".into()), Some(true)));
 }

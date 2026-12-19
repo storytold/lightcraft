@@ -62,6 +62,8 @@ pub enum Slot {
     Import(u32),
     /// The second window's view of the active photo.
     Second,
+    /// Fitted Compare and Survey tiles in the second window have independent render sizes.
+    SecondTile(usize),
     /// A slideshow slide (the one up, the one fading out, the next ones prepared in advance; see
     /// [`crate::panels::slideshow`]): a photo's, or a title screen.
     Slide(lightcraft_engine::slideshow::Item),
@@ -73,9 +75,10 @@ pub enum Slot {
     HdrHistogram,
     /// Input of the selected Tone Curve. Strict request identity, no displayed texture.
     CurveHistogram,
-    /// A small sRGB render of the loupe's photo that the scopes under the histogram measure
-    /// ([`Renderer::scope_frame`]); no texture. Never converted for the display profile: the
-    /// scopes read the photo's sRGB values.
+    /// A small render of the loupe's photo that the scopes under the histogram measure
+    /// ([`Renderer::scope_frame`]), in the colour space they measure in
+    /// ([`crate::state::UiState::scope_space`]); no texture. Never converted for the display
+    /// profile: the scopes read the photo's values in that space.
     Scopes,
 }
 
@@ -84,7 +87,9 @@ pub struct ScopeFrame {
     pub photo: PhotoId,
     /// The render job's key: a new frame replaces the scopes' textures.
     pub key: u64,
-    /// The photo, sRGB, small (its long edge about [`crate::panels::scopes::EDGE`]).
+    /// The colour space the image is rendered in, and so measured in.
+    pub space: lightcraft_engine::pipeline::OutputSpace,
+    /// The photo, in `space` (encoded 8-bit), small (its long edge about [`crate::panels::scopes::EDGE`]).
     pub image: Arc<lightcraft_raster::Rgba8>,
 }
 
@@ -94,28 +99,54 @@ pub struct ScopeFrame {
 /// keeps the last one. [`Renderer::scope_measurements`] keeps the last one of each scope.
 pub struct ScopeMeasurement {
     pub photo: PhotoId,
-    /// The key of the frame it was measured on.
+    /// The frame and the measured area together key the density texture.
     pub key: u64,
+    pub area: Option<lightcraft_engine::scope::ScopeArea>,
+    /// The measured frame's pixel boundaries, for positioning the hover marker.
+    pub(crate) sampled_area: Option<lightcraft_engine::scope::ScopeArea>,
     /// The scope it was measured for.
     pub scope: crate::state::Scope,
+    /// The colour space of the frame it was measured in: it is only ever drawn against that space's graticule.
+    pub space: lightcraft_engine::pipeline::OutputSpace,
     vectorscopes: Vec<(u8, Arc<lightcraft_raster::scope::Vectorscope>)>,
     waveform: Option<Arc<lightcraft_raster::scope::Waveform>>,
 }
 
 impl ScopeMeasurement {
-    fn of(photo: PhotoId, key: u64, scope: crate::state::Scope, image: &lightcraft_raster::Rgba8) -> Self {
+    fn of(
+        photo: PhotoId,
+        key: u64,
+        scope: crate::state::Scope,
+        space: lightcraft_engine::pipeline::OutputSpace,
+        area: Option<lightcraft_engine::scope::ScopeArea>,
+        image: &lightcraft_raster::Rgba8,
+    ) -> Self {
         use lightcraft_raster::scope::{Vectorscope, Waveform};
+        // Crop once on the measurement worker. Pixel Values still reads the whole frame.
+        let cropped = area.map(|a| a.crop_with_bounds(image));
+        let sampled_area = cropped.as_ref().map(|(_, bounds)| *bounds);
+        let image = cropped.as_ref().map_or(image, |(part, _)| part);
+        let measured_in = space.scope_space();
         let (mut vectorscopes, mut waveform) = (Vec::new(), None);
         match scope {
             crate::state::Scope::Vectorscope => {
                 vectorscopes = crate::state::VectorscopeSettings::ZOOMS
                     .iter()
-                    .map(|&z| (z, Arc::new(if z <= 1 { Vectorscope::of_srgb8(image) } else { Vectorscope::zoomed(image, f32::from(z)) })))
+                    .map(|&z| {
+                        (
+                            z,
+                            Arc::new(if z <= 1 {
+                                Vectorscope::of(image, &measured_in)
+                            } else {
+                                Vectorscope::zoomed_in(image, f32::from(z), &measured_in)
+                            }),
+                        )
+                    })
                     .collect();
             }
-            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of_srgb8(image))),
+            crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
         }
-        Self { photo, key, scope, vectorscopes, waveform }
+        Self { photo, key, area, sampled_area, scope, space, vectorscopes, waveform }
     }
 
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
@@ -325,7 +356,7 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
     let idle_rank = |s: Slot| match s {
         Slot::Hover => 0,
         Slot::Compare(_) | Slot::CompareRegion(_) => 2,
-        Slot::Second => 3,
+        Slot::Second | Slot::SecondTile(_) => 3,
         _ => 5,
     };
     let view_rank = |s: Slot| match s {
@@ -417,9 +448,15 @@ pub struct Renderer {
     /// (photo, size bucket, job key, whether the request went through an embedded stand-in, and the
     /// priority of the caller that queued it — a stand-in's background render runs below that)
     thumb_inputs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64, bool, u32)>,
+    /// The session's imported profiles as the thumbnail records above were last checked against
+    /// ([`Self::follow_profiles`]): a profile's content changed since makes its photos' records stale.
+    profiles_seen: Option<lightcraft_pipeline::imported::ImportedProfiles>,
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64)>,
     pool: JobPool<Slot, Finished>,
+    /// The context the pool's workers wake (see [`Self::wake_pool_for`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    woken: Option<egui::Context>,
     /// Jobs run elsewhere (see [`RenderOffload`]); `queue` holds the ones not started yet.
     offload: Option<Box<dyn RenderOffload>>,
     queue: Vec<Queued>,
@@ -435,6 +472,9 @@ pub struct Renderer {
     pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
     /// The last [`Slot::Scopes`] result.
     pub scope_frame: Option<ScopeFrame>,
+    /// The colour space each recent [`Slot::Scopes`] request asked for, by job key (a finished frame
+    /// is in the space it was asked for, which may no longer be the one wanted).
+    scope_spaces: Vec<(u64, lightcraft_engine::pipeline::OutputSpace)>,
     /// The last measurement of each scope (at most one per scope, of any frame, so a scope brought to the
     /// front shows its last plot while the new one is made), and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
@@ -445,6 +485,7 @@ pub struct Renderer {
     /// The scope in front, so its frames are worth measuring (the pixel readout alone reads
     /// only the frame's pixels, and a scope behind a tab costs nothing); set every frame.
     pub measure_scope: Option<crate::state::Scope>,
+    pub scope_region: crate::state::ScopeRegion,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
     curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
     pub last_main_ms: f64,
@@ -501,6 +542,13 @@ pub struct Renderer {
     frame: u64,
     /// Slideshow slides may be held ([`Self::release_slides`] has something to do).
     slides_live: bool,
+    /// The [`Slot::SecondTile`] index each photo shown in the second window keeps while it stays.
+    second_tiles: HashMap<PhotoId, usize>,
+    /// Thumbnails on the other display stay visible when the main grid scrolls.
+    pub(crate) second_grid: std::collections::HashSet<PhotoId>,
+    /// Thumbnails asked for while drawing this frame (the filmstrip, Compare and Survey stand-ins
+    /// and so on), for the second Grid to keep when it evicts.
+    pub(crate) thumbs_in_use: std::collections::HashSet<PhotoId>,
     /// Stage caches cleared to stay in budget (see [`stage_trim_order`]).
     stages_trimmed: u64,
     /// A budget other than the memory budget's share (tests).
@@ -533,6 +581,14 @@ pub const AHEAD_SLOTS: u8 = 6;
 /// After this long without renders the GPU renderer's pool of recycled buffers is freed.
 #[cfg(not(target_arch = "wasm32"))]
 const IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How soon a finished render asks for a frame. Not zero: egui draws two frames for an immediate
+/// request and one for a delayed one, and renders that finish together share a frame.
+#[cfg(not(target_arch = "wasm32"))]
+const RESULT_WAKE: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// While renders are pending, the longest the window sleeps without a wake. A safety net only.
+const PENDING_FALLBACK: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Slot {
     /// Only native photo-view renders expose original pixels. Thumbnails and stand-ins stay
@@ -611,7 +667,10 @@ impl Renderer {
             epoch: 0,
             preview_generation: None,
             pool: JobPool::new(threads),
+            #[cfg(not(target_arch = "wasm32"))]
+            woken: None,
             thumb_inputs: HashMap::new(),
+            profiles_seen: None,
             embedded_thumbs: HashMap::new(),
             offload: None,
             queue: Vec::new(),
@@ -622,10 +681,12 @@ impl Renderer {
             live_hdr_histogram: None,
             curve_histogram: None,
             scope_frame: None,
+            scope_spaces: Vec::new(),
             scope_measurements: Vec::new(),
             scope_measuring: None,
             scope_measure_failed: None,
             measure_scope: None,
+            scope_region: crate::state::ScopeRegion::default(),
             curve_input_request: None,
             last_main_ms: 0.0,
             completed: 0,
@@ -648,6 +709,9 @@ impl Renderer {
             variant_want: 0,
             frame: 0,
             slides_live: false,
+            second_tiles: HashMap::new(),
+            second_grid: Default::default(),
+            thumbs_in_use: Default::default(),
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
@@ -922,6 +986,7 @@ impl Renderer {
                 | Slot::Compare(_)
                 | Slot::CompareRegion(_)
                 | Slot::Second
+                | Slot::SecondTile(_)
                 | Slot::Slide(_)
                 | Slot::CurveHistogram
         )
@@ -1052,6 +1117,12 @@ impl Renderer {
         }
         self.note_request(slot, job.key, priority, "requested", || render_subject(slot, job.photo, Some(&job.origin)));
         self.pending.insert(slot, (job.key, priority));
+        if slot == Slot::Scopes {
+            self.scope_spaces.retain(|(k, _)| *k != job.key);
+            self.scope_spaces.push((job.key, job.request.space));
+            let extra = self.scope_spaces.len().saturating_sub(16);
+            self.scope_spaces.drain(..extra);
+        }
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
             slot,
@@ -1068,7 +1139,7 @@ impl Renderer {
         }
         let key = job.key;
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
-        // (the scopes measure sRGB: their render is never converted to the display's values)
+        // (the scopes measure their own colour space's values: their render is never converted for the display)
         let display = if slot == Slot::Scopes { None } else { self.display.clone() };
         self.pool.submit(
             slot,
@@ -1295,6 +1366,27 @@ impl Renderer {
         self.prefetched.get(&slot) == Some(&key)
     }
 
+    /// The tile slot of each of `photos` in the second window: the one it had, else the lowest
+    /// free one. Slots of photos no longer shown are freed (their renders forgotten), so a photo
+    /// joining or leaving does not move the others' renders.
+    pub(crate) fn assign_second_tiles(&mut self, photos: &[PhotoId]) -> Vec<usize> {
+        let gone: Vec<usize> = self.second_tiles.iter().filter(|(id, _)| !photos.contains(id)).map(|(_, &i)| i).collect();
+        self.second_tiles.retain(|id, _| photos.contains(id));
+        for i in gone {
+            self.forget(Slot::SecondTile(i));
+        }
+        let used: Vec<usize> = self.second_tiles.values().copied().collect();
+        let mut free = (0..).filter(move |i| !used.contains(i));
+        photos.iter().map(|id| *self.second_tiles.entry(*id).or_insert_with(|| free.next().unwrap_or_default())).collect()
+    }
+
+    /// Another mode or a closed window frees all tile slots.
+    pub(crate) fn release_second_tiles(&mut self) {
+        for (_, i) in std::mem::take(&mut self.second_tiles) {
+            self.forget(Slot::SecondTile(i));
+        }
+    }
+
     /// Drop the slideshow slides other than `keep`: their textures and their requests that have
     /// not started (a slide that is no longer near is not worth rendering).
     pub fn release_slides(&mut self, keep: &[lightcraft_engine::slideshow::Item]) {
@@ -1363,6 +1455,12 @@ impl Renderer {
         self.pending.contains_key(&slot)
     }
 
+    /// Whether a stand-in was asked for in `slot` and not forgotten since: made, on its way, or
+    /// failed ([`Self::request_quick`] asks once per key; [`Self::forget`] lets it ask again).
+    pub fn quick_asked(&self, slot: Slot) -> bool {
+        self.quick_tried.contains_key(&slot)
+    }
+
     /// The app is closing: drop the jobs that have not started and wait up to `timeout` for the
     /// ones running on the worker threads. Returns whether all of them have ended. Nothing is
     /// rendered afterwards.
@@ -1390,6 +1488,18 @@ impl Renderer {
     /// The texture to show for a grid/filmstrip thumbnail: the rendered one, else its stand-in.
     pub fn thumb(&self, id: PhotoId) -> Option<&Tex> {
         self.textures.get(&Slot::Thumb(id)).or_else(|| self.textures.get(&Slot::ThumbQuick(id)))
+    }
+
+    /// The rendered thumbnail of `photo` only when its pixels are a render of the photo as it is now: the last
+    /// thumbnail job remembered for this photo was built from this very `Photo` (an edit, undo or reload moves it to
+    /// a new allocation, see [`Self::thumb_current`]) and the texture is that job's result. Never a quick or
+    /// embedded stand-in, nor a thumbnail kept from an older state of the photo.
+    pub fn thumb_of_current(&self, photo: &Arc<lightcraft_catalog::Photo>) -> Option<&Tex> {
+        let (old, _, key, _, _) = self.thumb_inputs.get(&photo.id)?;
+        if old.as_ptr() != Arc::as_ptr(photo) {
+            return None;
+        }
+        self.textures.get(&Slot::Thumb(photo.id)).filter(|t| t.key == *key && t.quick.is_none())
     }
 
     pub fn queued(&self) -> usize {
@@ -1458,6 +1568,12 @@ impl Renderer {
         self.failed.get(&slot).filter(|f| f.3 == photo).map(|f| f.1.as_str())
     }
 
+    /// A failed edit can leave a usable texture from another edit of the same photo.
+    /// Only the failure of the requested render belongs over that texture.
+    pub(crate) fn failure_for_key(&self, slot: Slot, photo: PhotoId, key: u64) -> Option<&str> {
+        self.failed.get(&slot).filter(|f| f.3 == photo && f.0 == key).map(|f| f.1.as_str())
+    }
+
     /// Whether `slot`'s pending render asks again for the key that last failed (a library change
     /// to its photo retries it): what is on screen stays what the failure left until it answers.
     pub fn retrying(&self, slot: Slot) -> bool {
@@ -1500,6 +1616,30 @@ impl Renderer {
             }
         }
         self.catalog_rev = rev;
+    }
+
+    /// Follow the session's imported profiles (`profiles`): a thumbnail record ([`Self::thumb_current`]) knows its
+    /// photo by its `Arc`, which a profile imported again with other content doesn't change, so the records of photos
+    /// whose profile now renders otherwise are dropped and their thumbnails asked for again (under the new content's
+    /// keys). A profile imported again unchanged keeps its fingerprint: its photos' records, and their thumbnails,
+    /// stay.
+    fn follow_profiles(&mut self, profiles: &lightcraft_pipeline::imported::ImportedProfiles) {
+        let Some(seen) = self.profiles_seen.as_ref() else {
+            self.profiles_seen = Some(profiles.clone());
+            return;
+        };
+        if seen == profiles {
+            // (the same content: keep the newer snapshot, so the next look compares pointers)
+            self.profiles_seen = Some(profiles.clone());
+            return;
+        }
+        let changed = |photo: &lightcraft_catalog::Photo| {
+            let (id, camera) = (photo.develop.profile.id.as_str(), lightcraft_engine::presets::photo_camera(&photo.meta));
+            seen.fingerprint_for(id, camera) != profiles.fingerprint_for(id, camera)
+        };
+        self.thumb_inputs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
+        self.embedded_thumbs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
+        self.profiles_seen = Some(profiles.clone());
     }
 
     /// Drop the failures of photos whose files were known missing and are now found back.
@@ -1626,8 +1766,12 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.follow_catalog(&session.catalog, &session.media.availability);
+        self.follow_profiles(&session.media.imported_profiles);
         self.frame += 1;
         self.trim_stages();
+        // before the results are collected: one that comes later wakes the window
+        #[cfg(not(target_arch = "wasm32"))]
+        self.wake_pool_for(ctx);
         // wasm: run one job per frame on this thread, timed with the host clock
         #[cfg(target_arch = "wasm32")]
         let inline_ms = {
@@ -1642,9 +1786,24 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         self.trim_when_idle(ctx);
         if !self.pending.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            // (inline jobs run one per frame, and an offload isn't required to wake the window)
+            let frame = cfg!(target_arch = "wasm32") || self.offload.is_some();
+            ctx.request_repaint_after(if frame { std::time::Duration::from_millis(16) } else { PENDING_FALLBACK });
         }
         changed
+    }
+
+    /// Make the pool's workers wake `ctx` when a result is ready, so the window sleeps meanwhile.
+    /// The root viewport is named: a plain request from another thread would go to whichever
+    /// viewport is being drawn.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wake_pool_for(&mut self, ctx: &egui::Context) {
+        if self.woken.as_ref() == Some(ctx) {
+            return;
+        }
+        let wake = ctx.clone();
+        self.pool.set_wake(Arc::new(move || wake.request_repaint_after_for(RESULT_WAKE, egui::ViewportId::ROOT)));
+        self.woken = Some(ctx.clone());
     }
 
     /// In a slider drag, give the loupe's draft (just requested) until `budget` to finish, so that it
@@ -1699,8 +1858,10 @@ impl Renderer {
         if slot != Slot::Scopes {
             return self.keep_histogram(slot, photo, key, rendered.histogram);
         }
-        // (measured off the UI thread: [`Self::advance_scope_measurement`])
-        self.scope_frame = Some(ScopeFrame { photo, key, image: Arc::new(rendered.image) });
+        // (measured off the UI thread: [`Self::advance_scope_measurement`]; in the space it was asked in. A result too
+        // old for that to be known is dropped, never guessed to be sRGB: the newest request's key is always known)
+        let Some(space) = self.scope_spaces.iter().rev().find(|(k, _)| *k == key).map(|(_, s)| *s) else { return false };
+        self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image) });
         true
     }
 
@@ -1720,9 +1881,19 @@ impl Renderer {
         self.scope_measuring.is_some()
     }
 
+    fn scope_key(&self, frame: &ScopeFrame) -> u64 {
+        use std::hash::{Hash, Hasher};
+        // (a plain hash: an egui id would keep a debug-name entry for every area a drag passes through)
+        self.scope_region.for_photo(Some(frame.photo)).area.map_or(frame.key, |area| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ("scope-area", frame.key, area.bounds().map(f32::to_bits)).hash(&mut h);
+            h.finish()
+        })
+    }
+
     /// Whether measuring the newest scope frame for the scope in front failed.
     pub fn scope_measure_failed(&self) -> bool {
-        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
+        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((self.scope_key(f), scope)))
     }
 
     /// Take a finished scope measurement, and start measuring the newest scope frame when
@@ -1753,12 +1924,15 @@ impl Renderer {
         let Some(scope) = self.measure_scope else { return arrived };
         let Some(frame) = self.scope_frame.as_ref() else { return arrived };
         // (the measurement of this frame for the scope in front: an older frame's plot is shown meanwhile)
-        let measured = self.scope_measurement(scope).is_some_and(|m| m.photo == frame.photo && m.key == frame.key);
-        if measured || self.scope_measure_failed == Some((frame.key, scope)) {
+        let key = self.scope_key(frame);
+        let measured = self.scope_measurement(scope).is_some_and(|m| m.photo == frame.photo && m.key == key);
+        if measured || self.scope_measure_failed == Some((key, scope)) {
             return arrived;
         }
-        let (photo, key, image) = (frame.photo, frame.key, frame.image.clone());
-        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, &image));
+        let (photo, space, image) = (frame.photo, frame.space, frame.image.clone());
+        let area = self.scope_region.for_photo(Some(photo)).area;
+        let measure =
+            move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, space, area, &image));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -2292,6 +2466,13 @@ impl Renderer {
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued
     /// thumbnail jobs for photos that scrolled out of `keep`.
     pub fn evict_thumbs(&mut self, keep: &std::collections::HashSet<PhotoId>, max: usize) {
+        let both;
+        let keep = if self.second_grid.is_empty() {
+            keep
+        } else {
+            both = keep.union(&self.second_grid).copied().collect();
+            &both
+        };
         self.thumb_inputs.retain(|id, _| keep.contains(id));
         let dropped = self.pool.reprioritize(|s, p| match s {
             Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep.contains(id) && p <= 11 => None,
