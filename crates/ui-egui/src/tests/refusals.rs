@@ -273,25 +273,31 @@ fn key(h: &mut Headless, key: &str, cmd: bool) {
     assert_eq!(r["ok"], true, "{r}");
 }
 
-/// Edit ▸ Auto on a photo whose original is missing: nothing changed, and the toast used to read
-/// "Auto settings applied" (the success was said whatever the command answered).
+/// Edit ▸ Auto is a background task: it says its result when the task ends. On a photo whose
+/// original is missing, the toast gives the reason (it used to read "Auto settings applied" at
+/// the click, whatever came of it), stays as long as a refusal's, and the status keeps it.
 #[test]
 fn the_auto_button_doesnt_claim_success_when_refused() {
     let mut h = headless(missing_originals(), json!({"view": "detail", "right": "edit"}));
     let before = h.app.session.develop_of(lightcraft_catalog::PhotoId(1));
     click(&mut h, "button:auto");
+    assert!(!toast(&h.app).unwrap_or_default().contains("Auto settings applied"), "nothing is claimed at the click: {:?}", toast(&h.app));
+    assert!(crate::tasks::wait_for(&mut h.app, &egui::Context::default(), "Auto Settings", SETTLE));
     let said = toast(&h.app).expect("a toast").to_string();
-    assert!(!said.contains("Auto settings applied"), "{said}");
-    assert!(h.app.ui.status.contains("develop.auto"), "the refusal it is about: {}", h.app.ui.status);
+    assert!(!said.contains("Auto settings applied") && said != "Auto Settings", "the reason, not a success: {said}");
+    assert!(!h.app.ui.status.is_empty() && said.contains(&h.app.ui.status), "the reason is the status too: {}", h.app.ui.status);
+    let (_, until, _) = h.app.ui.toast.clone().unwrap();
+    assert!(until - h.app.tick_now() >= 5.0, "long enough to read a sentence");
     assert_eq!(h.app.session.develop_of(lightcraft_catalog::PhotoId(1)), before, "nothing changed");
 }
 
-/// And where Auto goes through, it still says so.
+/// And where Auto goes through, its completion says so.
 #[test]
 fn the_auto_button_says_so_when_it_went_through() {
     let mut h = headless(lightcraft_engine::Session::with_demo(), json!({"view": "detail", "right": "edit"}));
     click(&mut h, "button:auto");
-    assert_eq!(toast(&h.app), Some("Auto settings applied"));
+    assert!(crate::tasks::wait_for(&mut h.app, &egui::Context::default(), "Auto Settings", SETTLE));
+    assert_eq!(toast(&h.app), Some("Auto Settings"));
 }
 
 /// A preset row clicked with nothing selected: the toast used to read "Preset: <name>".

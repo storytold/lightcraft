@@ -1027,8 +1027,18 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
         cull(app, id, params, advance);
     } else {
         // a command that can't run (an export with no folder…) says why instead of doing nothing
-        app.act(id, params);
+        act_key(app, id, params);
     }
+}
+
+/// `act` for a key's command, except that the thumbnail-size keys stay silent where there is
+/// nothing to size: they have no job in that view, and the refusal's words name an internal id.
+fn act_key(app: &mut LightcraftApp, id: &str, params: serde_json::Value) -> Option<serde_json::Value> {
+    if matches!(id, "view.thumbSizeUp" | "view.thumbSizeDown") && !crate::menus::thumb_size_view(app) {
+        // refusal expected: outside Photo Grid, Square Grid and People the key has nothing to size
+        return app.quiet(id, params);
+    }
+    app.act(id, params)
 }
 
 /// The toast naming a flag.
@@ -1075,7 +1085,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
     }
     // a command that can't run (an export with no folder, nothing to undo…) says why
     // instead of doing nothing; its success is said only when it went through
-    if app.act(f, json!({})).is_some() {
+    if act_key(app, f, json!({})).is_some() {
         match f {
             "edit.undo" => app.toast(ctx, crate::i18n::tr("Undo")),
             "edit.redo" => app.toast(ctx, crate::i18n::tr("Redo")),

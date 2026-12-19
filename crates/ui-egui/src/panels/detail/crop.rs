@@ -322,7 +322,9 @@ impl CropView<'_> {
                 let n = self.to_crop_space(q, angle);
                 // Shift holds the drawn proportions for this gesture (the Lock toggle is untouched)
                 let keep_ratio = self.ui.input(|i| i.modifiers.shift);
-                self.box_updated = self.app.act("crop.box", json!({"from": [a0.x, a0.y], "to": [n.x, n.y], "keepRatio": keep_ratio})).is_some();
+                // refusal expected: near the edge of a turned photo no box of the minimum size fits at the press point, on
+                // any frame of the drag; the size readout stays quiet then too
+                self.box_updated = self.app.quiet("crop.box", json!({"from": [a0.x, a0.y], "to": [n.x, n.y], "keepRatio": keep_ratio})).is_some();
                 if self.box_updated && !applied {
                     self.app.gesture = Some(Gesture::CropNewBox { a0, applied: true });
                 }

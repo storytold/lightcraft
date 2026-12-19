@@ -264,8 +264,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Frame::NONE.inner_margin(panel_margin(gap.item, gap.section)).show(ui, |ui| {
         let tip = reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac);
         let clicks = header_buttons(ui, crate::is_bw(&d), d.hdr.enabled, &tip);
-        if clicks.auto && app.act("develop.auto", json!({})).is_some() {
-            app.toast(ui.ctx(), crate::i18n::tr("Auto settings applied"));
+        if clicks.auto {
+            // a background task: it says its result (Auto Settings, or why not) when it ends
+            app.act("develop.auto", json!({}));
         }
         if clicks.bw {
             app.act("develop.treatment", json!({}));

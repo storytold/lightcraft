@@ -184,7 +184,11 @@ impl From<lightcraft_engine::EngineError> for Refusal {
         let why = match &e {
             EngineError::Disabled(_, why) => why.clone(),
             EngineError::BadParams { msg, .. } => msg.clone(),
-            other => other.to_string(),
+            other => {
+                // an error that wraps an engine one (the detector's `ModelMissing` carries a `BadParams` text)
+                let text = other.to_string();
+                engine_reason(&text).map(str::to_owned).unwrap_or(text)
+            }
         };
         Refusal { error: e.to_string(), why: sentence(&why), kind: e.kind() }
     }
