@@ -504,6 +504,8 @@ pub struct Session {
     /// Overrides for log records emitted in the current outer command, indexed in pending_log.
     /// Absent records use op_photos; empty targets suppress only that record, not its neighbours.
     sidecar_policies: std::collections::HashMap<usize, Vec<PhotoId>>,
+    /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
+    pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
     /// ([`Session::refresh_auto_wb_in`]); the command's result names them (`autoWbKept`).
     pub(crate) auto_wb_kept: Vec<PhotoId>,
@@ -790,6 +792,7 @@ impl Session {
             interaction_serial: 0,
             skip_auto_write: false,
             sidecar_policies: Default::default(),
+            folder_metadata: None,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
             auto_wb_memo_at: 0,
