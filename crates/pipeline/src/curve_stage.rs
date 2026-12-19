@@ -334,7 +334,7 @@ mod tests {
     /// A red, green or blue point curve follows the cubic spline on its own ProPhoto channel and leaves the others.
     #[test]
     fn a_channel_curve_moves_its_prophoto_channel_only() {
-        let pts = [(0.0, 0.0), (63.0, 63.0), (133.0, 144.0), (137.0, 90.0), (255.0, 255.0)].map(|(x, y)| (x / 255.0, y / 255.0));
+        let pts = [(0.0, 0.0), (64.0, 128.0), (128.0, 240.0), (160.0, 32.0), (255.0, 255.0)].map(|(x, y)| (x / 255.0, y / 255.0));
         let spline = Process::V22.point_curve(&pts);
         let (to, from) = matrices();
         for channel in 0..3 {

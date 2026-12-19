@@ -6,11 +6,10 @@
 //! and not an interpolation that stays between them: with a few points it swings past them
 //! (bumps and dips between neighbours) and is then cut off at 0 and 1, flat at the top and the
 //! bottom. A point curve imported from an XMP (`ToneCurvePV2012`) renders as it does there only
-//! if it is interpolated the same way. Measured on two captures of Lightroom Classic's curve
-//! graph (5 and 8 points), a natural cubic spline (zero second derivative at both ends) clamped
-//! to 0..1 lies within 0.9 of a 0..255 level of the drawn curve (rms 0.14 level); the other end
-//! conditions tried (end slope = first / last chord, parabolic runout, not-a-knot) and the
-//! monotone spline fit worse.
+//! if it is interpolated the same way. The kind of spline was chosen by comparing candidates (this
+//! one, other end conditions, the monotone spline) with two screenshots of Lightroom Classic's
+//! curve graph; a natural cubic spline (zero second derivative at both ends) clamped to 0..1 was
+//! the one that fits. Nothing measured on them is kept here: the tests check the spline's maths.
 //!
 //! [`MonotoneCurve`] never overshoots between control points, so it can't invert tones by
 //! accident.
@@ -269,62 +268,14 @@ mod tests {
         assert_eq!(Lut1 { v: vec![0.7] }.eval(0.3), 0.7);
     }
 
-    /// Points of the two Lightroom Classic captures, in 0..255 levels as its XMP stores them, and
-    /// samples of the curve it drew through them: the centre of its 2-pixel line, one sample in
-    /// ~50 of 1160 traced per capture, with the stretches the graph frame cuts off left out. A
-    /// graph pixel is 255 / 418 = 0.61 of a level.
-    const LR_8_POINTS: [(f64, f64); 8] = [(0., 0.), (63., 63.), (70., 113.), (133., 144.), (162., 142.), (166., 74.), (234., 95.), (255., 255.)];
-    const LR_8_TRACE: [(f64, f64); 24] = [
-        (52.3, 3.4),
-        (58.5, 33.9),
-        (64.7, 76.6),
-        (71.2, 119.9),
-        (78.7, 151.0),
-        (98.4, 149.8),
-        (114.4, 121.6),
-        (130.9, 137.6),
-        (139.6, 178.4),
-        (146.0, 208.9),
-        (156.8, 198.0),
-        (160.1, 167.5),
-        (163.2, 122.9),
-        (164.9, 92.4),
-        (167.6, 48.5),
-        (169.6, 18.0),
-        (224.6, 19.2),
-        (228.5, 49.7),
-        (232.3, 80.8),
-        (237.8, 124.8),
-        (241.7, 155.9),
-        (245.8, 186.4),
-        (250.0, 217.5),
-        (253.9, 248.0),
-    ];
-    const LR_5_POINTS: [(f64, f64); 5] = [(0., 0.), (63., 63.), (133., 144.), (137., 90.), (255., 255.)];
-    const LR_5_TRACE: [(f64, f64); 14] = [
-        (45.7, 3.4),
-        (63.8, 69.9),
-        (73.8, 123.5),
-        (82.4, 177.8),
-        (91.9, 231.5),
-        (126.0, 218.1),
-        (131.3, 163.8),
-        (137.5, 83.3),
-        (141.9, 29.0),
-        (228.6, 31.4),
-        (235.3, 85.1),
-        (241.7, 139.4),
-        (248.1, 193.7),
-        (254.0, 248.0),
-    ];
+    /// Points of our own, in 0..255 levels, steep enough for the spline through them to leave 0..1: above
+    /// white between the second and the third, below black between the fourth and the last.
+    const STEEP: [(f64, f64); 5] = [(0., 0.), (64., 128.), (128., 240.), (160., 32.), (255., 255.)];
+    /// Points whose spline stays inside 0..1.
+    const INSIDE: [(f64, f64); 5] = [(0.0, 0.1), (0.2, 0.5), (0.45, 0.4), (0.7, 0.9), (1.0, 0.8)];
 
     fn levels(points: &[(f64, f64)]) -> PointCurve {
         PointCurve::new(&points.iter().map(|&(x, y)| (x / 255.0, y / 255.0)).collect::<Vec<_>>())
-    }
-
-    /// Distance, in levels, from `p` (x, y in levels) to the curve, which is sampled finely.
-    fn distance_to(c: &PointCurve, p: (f64, f64)) -> f64 {
-        (0..=40_000).map(|i| i as f64 / 40_000.0 * 255.0).map(|x| (x - p.0).hypot(c.eval(x / 255.0) * 255.0 - p.1)).fold(f64::MAX, f64::min)
     }
 
     /// The curve, in levels, at 1001 evenly spaced inputs from `from` to `to` (levels).
@@ -333,37 +284,41 @@ mod tests {
     }
 
     #[test]
-    fn point_curve_follows_the_lightroom_captures() {
-        // Measured over every traced pixel: rms 0.14 level, at most 0.9 (at the cut-off ends).
-        for (points, trace) in [(&LR_8_POINTS[..], &LR_8_TRACE[..]), (&LR_5_POINTS[..], &LR_5_TRACE[..])] {
-            let c = levels(points);
-            for &p in trace {
-                let d = distance_to(&c, p);
-                assert!(d < 1.0, "{p:?} is {d} levels from the curve");
-            }
+    fn point_curve_is_the_natural_cubic_spline() {
+        // worked out by hand: the chords' slopes 1.5 and 0.5 give a second derivative of -3 at the middle point and
+        // 0 at the ends, so the middle of each half is 3/64 above its chord
+        let c = PointCurve::new(&[(0.0, 0.0), (0.5, 0.75), (1.0, 1.0)]);
+        assert!((c.eval(0.25) - (0.375 + 3.0 / 64.0)).abs() < 1e-12);
+        assert!((c.eval(0.75) - (0.875 + 3.0 / 64.0)).abs() < 1e-12);
+
+        // what defines it, with more points: no bend at the ends, the same slope and bend on both sides of each
+        // point between them. Taken on one side of `x` by differences that are exact for a cubic.
+        let c = PointCurve::new(&INSIDE);
+        let slope_and_bend = |x: f64, h: f64| {
+            let f = [0.0, 1.0, 2.0, 3.0].map(|k| c.eval(x + k * h));
+            ((-11.0 * f[0] + 18.0 * f[1] - 9.0 * f[2] + 2.0 * f[3]) / (6.0 * h), (2.0 * f[0] - 5.0 * f[1] + 4.0 * f[2] - f[3]) / (h * h))
+        };
+        for (end, h) in [(0.0, 0.01), (1.0, -0.01)] {
+            let (_, bend) = slope_and_bend(end, h);
+            assert!(bend.abs() < 1e-6, "the curve bends by {bend} at {end}");
         }
-        // a monotone spline is far off the same trace: it never swings past the points
-        let m = MonotoneCurve::new(&LR_5_POINTS.map(|(x, y)| (x / 255.0, y / 255.0)));
-        assert!(m.eval(0.42) < 0.6 && levels(&LR_5_POINTS).eval(0.42) == 1.0);
+        for (x, _) in &INSIDE[1..4] {
+            let (before, after) = (slope_and_bend(*x, -0.01), slope_and_bend(*x, 0.01));
+            assert!((before.0 - after.0).abs() < 1e-6 && (before.1 - after.1).abs() < 1e-6, "{x}: {before:?} then {after:?}");
+        }
     }
 
     #[test]
     fn point_curve_swings_past_its_points_and_is_cut_off_at_0_and_1() {
-        let c = levels(&LR_8_POINTS);
-        let on = |from: f64, to: f64| sweep(&c, from, to);
-        // between (70, 113) and (133, 144) it rises to ~160; between (133, 144) and (162, 142) to ~218
-        assert!(on(70.0, 133.0).fold(0.0, f64::max) > 155.0);
-        assert!(on(133.0, 162.0).fold(0.0, f64::max) > 210.0);
-        // past (166, 74) it would dip below 0 before (234, 95): it stays at 0 instead
-        assert!(on(176.0, 218.0).all(|y| y == 0.0));
-        // and the capture's other curve is flat at 1 where it would rise past it
-        let top = levels(&LR_5_POINTS);
-        assert!((98..=119).all(|x| top.eval(x as f64 / 255.0) == 1.0));
-        assert!(top.eval(96.0 / 255.0) < 1.0 && top.eval(122.0 / 255.0) < 1.0);
-        for i in 0..=2000 {
-            let y = c.eval(i as f64 / 2000.0);
-            assert!((0.0..=1.0).contains(&y), "{y}");
-        }
+        // past its highest point, inside 0..1
+        let c = PointCurve::new(&INSIDE);
+        let top = sweep(&c, 0.0, 255.0).fold(0.0, f64::max) / 255.0;
+        assert!(top > 0.95 && top < 1.0, "{top}");
+        // past white and past black: flat there
+        let c = levels(&STEEP);
+        assert!(sweep(&c, 100.0, 122.0).all(|y| y == 255.0));
+        assert!(sweep(&c, 168.0, 205.0).all(|y| y == 0.0));
+        assert!(sweep(&c, 0.0, 255.0).all(|y| (0.0..=255.0).contains(&y)));
     }
 
     #[test]
@@ -386,9 +341,8 @@ mod tests {
 
     #[test]
     fn point_curve_passes_through_its_points() {
-        let pts = [(0.0, 0.1), (0.2, 0.5), (0.45, 0.4), (0.7, 0.9), (1.0, 0.8)];
-        let c = PointCurve::new(&pts);
-        for (x, y) in pts {
+        let c = PointCurve::new(&INSIDE);
+        for (x, y) in INSIDE {
             assert!((c.eval(x) - y).abs() < 1e-12, "{x}");
         }
     }

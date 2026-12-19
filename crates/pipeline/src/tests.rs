@@ -514,9 +514,9 @@ fn the_point_curve_is_a_natural_cubic_spline_from_v22_and_monotone_before() {
     use lightcraft_geom::Point;
     let plain = level_ramp(&DevelopSettings::default());
     assert!(plain.iter().enumerate().all(|(k, &v)| (v as i32 - k as i32).abs() <= 1), "{plain:?}");
-    // the five points of a Lightroom Classic capture, in levels: the curve it draws rises to 1 and
-    // stays there, then falls to 0 and stays there, between and after points that are all inside
-    let pts = [(0.0, 0.0), (63.0, 63.0), (133.0, 144.0), (137.0, 90.0), (255.0, 255.0)].map(|(x, y)| (x / 255.0, y / 255.0));
+    // in levels: the natural spline rises to 1 and stays there between the second and the third point, then falls to
+    // 0 and stays there between the fourth and the last
+    let pts = [(0.0, 0.0), (64.0, 128.0), (128.0, 240.0), (160.0, 32.0), (255.0, 255.0)].map(|(x, y)| (x / 255.0, y / 255.0));
     let mut s = DevelopSettings::default();
     s.curve.master = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let (monotone, natural) = (MonotoneCurve::new(&pts), PointCurve::new(&pts));
@@ -530,8 +530,8 @@ fn the_point_curve_is_a_natural_cubic_spline_from_v22_and_monotone_before() {
             assert!((v as i32 - want).abs() <= 1, "{process:?}, level {k}: {v} instead of {want}");
         }
         if process == Process::V22 {
-            assert!(out[100..=118].iter().all(|&v| v == 255), "cut off at white: {:?}", &out[95..125]);
-            assert!(out[8..=40].iter().all(|&v| v == 0) && out[150..=220].iter().all(|&v| v == 0), "cut off at black");
+            assert!(out[100..=122].iter().all(|&v| v == 255), "cut off at white: {:?}", &out[95..130]);
+            assert!(out[168..=205].iter().all(|&v| v == 0), "cut off at black: {:?}", &out[160..215]);
         }
     }
 }
