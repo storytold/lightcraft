@@ -10,8 +10,8 @@
   `library.filter` refuses an album that doesn't exist. Opening another library starts with no filter, no target
   album and no "previous photo", as after a restart: they named albums and photos of the library before.
 - When an undo takes selected photos away, commands on the selection act on the photos that are left; when none is
-  left they are not available, so nothing is recorded and redo still brings the photos back. Add to Album used to
-  write a missing photo into the album, and rating the selection failed for all of it.
+  left they are not available, so nothing is recorded and redo still brings the photos back. Rating the selection
+  used to fail for all of it when one photo was gone.
 - A smart album saved from the view of an album is marked ⚠ when that album is deleted, instead of being
   quietly empty. OK in Edit Smart Album, or Update Rules from Current Filter, saves its rules without the album that
   is gone and clears the mark.
