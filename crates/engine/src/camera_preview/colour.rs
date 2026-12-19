@@ -215,14 +215,19 @@ fn smoothed_tone(tone: &CameraTone) -> CameraTone {
 /// 2.2, flanked by segments under 1): it amplifies the noise of the tones in the band and compresses those next to
 /// it, so a smooth gradient splits into two levels.
 const MAX_SPIKE_ELASTICITY: f64 = 1.0;
+/// How many times the larger neighbouring elasticity a spike's must be as well. An ordinary fitted curve has steeper
+/// and flatter stretches (the steepest segment of the median fitted look is 2.1, of the 95th percentile 3.6, with
+/// neighbours not far below it): a rise by less than this factor is that shape, not a band standing out from flat tones.
+/// 3.0 beside 1.8 is left as it is, 2.2 beside 0.9 is not.
+const MIN_SPIKE_RATIO: f64 = 2.0;
 /// Widest a spike may be, in natural-log input (one stop), whether it is one segment or several. The knots of a
 /// quantile fit bunch where the image has content, so a narrow band can hold several; a wider rise, a single wide
 /// segment included, is the curve's own shape (an ordinary toe or shoulder) and is left as it is.
 const MAX_SPIKE_WIDTH: f64 = std::f64::consts::LN_2;
 
 /// `knots` with each elasticity spike spread: a run of one or more segments no wider than [`MAX_SPIKE_WIDTH`], whose
-/// end-to-end elasticity is more than [`MAX_SPIKE_ELASTICITY`] above that of the segment before it and of the one after
-/// it. The knots of the run move onto the straight log-log line between the unchanged outer ends of the run and its two
+/// end-to-end elasticity is more than [`MAX_SPIKE_ELASTICITY`] above, and [`MIN_SPIKE_RATIO`] times, that of the segment
+/// before it and of the one after it. The knots of the run move onto the straight log-log line between the unchanged outer ends of the run and its two
 /// neighbouring segments, so the band's slope is spread over them and monotonicity is kept. Knots away from a spike do
 /// not move, and a curve without one is returned as it is.
 fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
@@ -238,10 +243,10 @@ fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
         let spike = (1..30)
             .flat_map(|a| (a + 1..31).map(move |b| (a, b)))
             .filter(|&(a, b)| u[b] - u[a] <= MAX_SPIKE_WIDTH)
-            .map(|(a, b)| (a, b, slope(a, b) - slope(a - 1, a).max(slope(b, b + 1))))
-            .filter(|&(_, _, excess)| excess > MAX_SPIKE_ELASTICITY)
-            .max_by(|x, y| x.2.total_cmp(&y.2));
-        let Some((a, b, _)) = spike else { break };
+            .map(|(a, b)| (a, b, slope(a, b), slope(a - 1, a).max(slope(b, b + 1))))
+            .filter(|&(_, _, run, flank)| run - flank > MAX_SPIKE_ELASTICITY && run > MIN_SPIKE_RATIO * flank)
+            .max_by(|x, y| (x.2 - x.3).total_cmp(&(y.2 - y.3)));
+        let Some((a, b, _, _)) = spike else { break };
         let (lo, hi) = (a - 1, b + 1);
         for k in a..=b {
             v[k] = v[lo] + (v[hi] - v[lo]) * (u[k] - u[lo]) / (u[hi] - u[lo]);

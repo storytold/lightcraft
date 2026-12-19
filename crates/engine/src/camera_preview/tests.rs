@@ -2601,6 +2601,25 @@ fn fitted_tone_wide_steeper_segment_is_unchanged() {
     assert_eq!(rendered, fitted, "a wide segment under the bound passes unchanged");
 }
 
+/// An ordinary quantile-fitted curve (31 segments of equal width in log input, the toe held at the fits' bound, a
+/// steepest mid segment well above its neighbours, a long flat shoulder) is not a #5186 band: the render keeps
+/// every knot. Elasticities of the segments, steepest first at the toe, then a mid segment of 3.0 between 1.8s.
+#[test]
+fn fitted_tone_ordinary_quantile_curve_is_unchanged() {
+    let profile = [3.9, 2.5, 1.8, 3.0, 1.8, 1.2, 0.9];
+    let mut u = [0.002f64.ln(); 32];
+    let mut v = [(0.002f64 + ELASTICITY_BLACK).ln(); 32];
+    for i in 1..32 {
+        let elasticity = profile.get(i - 1).copied().unwrap_or(0.25);
+        u[i] = u[i - 1] + 0.25;
+        v[i] = v[i - 1] + elasticity * 0.25;
+    }
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| [u[i].exp() as f32, (v[i].exp() - ELASTICITY_BLACK) as f32]);
+    let fitted = CameraTone::new(knots).unwrap();
+    let (rendered, _) = rendered_and_tagged(fitted);
+    assert_eq!(rendered, fitted, "a curve with ordinary steeper and flatter stretches passes unchanged");
+}
+
 /// The merged DNG declares the white balance its source shows, also when the look's matrix doesn't keep white
 /// neutral, as fitted looks often don't, and renders at As Shot as the source does. Real ARW merges declared their
 /// colour matrix from the look: As Shot about 7000 K / +115 where the ARWs show 4800 K / +8.
