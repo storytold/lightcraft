@@ -93,7 +93,10 @@ macro_rules! language_table {
                     return Some(*exact);
                 }
                 let mut parts = lower.split('-');
-                let language = parts.next()?;
+                let language = match parts.next()? {
+                    "iw" => "he",
+                    other => other,
+                };
                 // `zh-Hans-CN`, `zh-CN` and `zh` all name the same base language.
                 let script = parts.next().and_then(|part| match part {
                     "hans" | "cn" | "sg" => Some("Hans"),
@@ -137,6 +140,7 @@ language_table! {
     Fi, "fi", "Suomi", "Latn", include_str!("../locales/fi.json");
     Id, "id", "Bahasa Indonesia", "Latn", include_str!("../locales/id.json");
     Vi, "vi", "Tiếng Việt", "Latn", include_str!("../locales/vi.json");
+    He, "he", "עברית", "Hebr", include_str!("../locales/he.json");
 }
 
 impl Locale {
@@ -224,6 +228,22 @@ pub fn set_language(language: Locale) {
 
 pub fn language() -> Locale {
     LOCALE.with(std::cell::Cell::get)
+}
+
+/// Resolved UI layout direction for `locale`, honouring `CRAFT_UI_DIRECTION` (`rtl` / `ltr`)
+/// when set on native targets.
+pub fn ui_direction(locale: Locale) -> craft::i18n::Direction {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(override_dir) = std::env::var("CRAFT_UI_DIRECTION") {
+        let trimmed = override_dir.trim();
+        if trimmed.eq_ignore_ascii_case("rtl") {
+            return craft::i18n::Direction::Rtl;
+        }
+        if trimmed.eq_ignore_ascii_case("ltr") {
+            return craft::i18n::Direction::Ltr;
+        }
+    }
+    craft::i18n::direction(locale.code())
 }
 
 /// The craft framework's own words (its dialogs' titles and buttons, menus, tooltips, table headers, common actions)

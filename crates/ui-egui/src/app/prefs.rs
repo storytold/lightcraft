@@ -33,8 +33,13 @@ impl LightcraftApp {
         self.follow_system_reduce_motion();
         crate::motion::sync(ctx, self.reduce_motion());
         let wanted = self.ui.settings.theme(self.system_theme(ctx));
-        if theme::current(ctx) != Some(wanted) {
+        let theme_changed = theme::current(ctx) != Some(wanted);
+        if theme_changed {
             theme::apply_kind(ctx, wanted);
+        }
+        let rtl = crate::i18n::ui_direction(self.ui.language).is_rtl();
+        if theme_changed || ctx.global_style().right_to_left != rtl {
+            ctx.all_styles_mut(|style| style.right_to_left = rtl);
         }
     }
 
