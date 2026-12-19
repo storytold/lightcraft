@@ -1200,15 +1200,16 @@ pub fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
 /// most `max_spots` come back (a finding is never cut), strongest first; the second value counts the
 /// pieces dropped by the cap, the third those dropped because no source near them is clear. The
 /// sources keep clear of every piece of `findings` and of `avoid`, whether or not `keep` and the cap
-/// let it through, so a source never lands on a defect that is left unhealed.
+/// let it through, so a source never lands on a defect that is left unhealed. `apart` says whether a piece and
+/// a source at an offset from it stay apart where the caller places them (its frame may be warped).
 pub fn pieces(
     src: &Rgb32f,
     findings: &[Finding],
     avoid: &[Finding],
-    min_r: f32,
-    max_r: f32,
+    (min_r, max_r): (f32, f32),
     max_spots: usize,
     keep: &dyn Fn(Piece) -> Vec<Piece>,
+    apart: &dyn Fn(&Piece, (f32, f32)) -> bool,
 ) -> (Vec<Piece>, usize, usize) {
     let cell = 64.0f32;
     let mut grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>> = HashMap::new();
@@ -1233,7 +1234,7 @@ pub fn pieces(
         // (the sources first: a piece without one takes no place under the limit)
         let wanted = mine.len();
         mine.retain_mut(|p| {
-            p.offset = choose_offset(&scan, p, &grid, reach, cell, size);
+            p.offset = choose_offset(&scan, p, &grid, reach, cell, size, apart);
             p.offset.is_some()
         });
         unsourced += wanted - mine.len();
@@ -1255,6 +1256,7 @@ fn choose_offset(
     reach: i32,
     cell: f32,
     (w, h): (f32, f32),
+    apart: &dyn Fn(&Piece, (f32, f32)) -> bool,
 ) -> Option<(f32, f32)> {
     let r = p.radius;
     let n = p.points.len();
@@ -1315,7 +1317,7 @@ fn choose_offset(
                     let m = (q.0 + o.0, q.1 + o.1);
                     m.0 >= r + 2.0 && m.1 >= r + 2.0 && m.0 <= w - r - 2.0 && m.1 <= h - r - 2.0 && clear(m)
                 };
-                if !p.points.iter().all(fits) {
+                if !p.points.iter().all(fits) || !apart(p, o) {
                     continue;
                 }
                 let moved: Vec<(f32, f32)> = sample.iter().map(|q| (q.0 + o.0, q.1 + o.1)).collect();
@@ -1486,7 +1488,7 @@ mod tests {
         let found = run(&img, 50.0);
         assert_eq!(found.findings.len(), 1, "{found:?}");
         assert_eq!(found.findings[0].kind, Kind::Scratch);
-        let (pieces, capped, _) = pieces(&img, &found.findings, &found.avoid, 4.0, 60.0, 400, &|p| vec![p]);
+        let (pieces, capped, _) = pieces(&img, &found.findings, &found.avoid, (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
         assert_eq!(capped, 0);
         assert!(pieces.len() > 1, "a long scratch is cut into several spots");
         for p in &pieces {
@@ -1581,14 +1583,15 @@ mod tests {
             (a.points[0].0 + dx - b.points[0].0).hypot(a.points[0].1 + dy - b.points[0].1) >= 2.0 * r + 2.0
         };
         // the limit leaves the second defect without a spot
-        let (kept, capped, _) = pieces(&img, &[a.clone(), b.clone()], &[], 4.0, 60.0, 1, &|p| vec![p]);
+        let (kept, capped, _) = pieces(&img, &[a.clone(), b.clone()], &[], (4.0, 60.0), 1, &|p| vec![p], &|_, _| true);
         assert_eq!((kept.len(), capped), (1, 1));
         assert!(clear(&kept[0]), "{:?}", kept[0]);
         // the filter drops the second one's piece
-        let (kept, _, _) = pieces(&img, &[a.clone(), b.clone()], &[], 4.0, 60.0, 400, &|p| if p.points[0].0 > 105.0 { Vec::new() } else { vec![p] });
+        let (kept, _, _) =
+            pieces(&img, &[a.clone(), b.clone()], &[], (4.0, 60.0), 400, &|p| if p.points[0].0 > 105.0 { Vec::new() } else { vec![p] }, &|_, _| true);
         assert!(kept.len() == 1 && clear(&kept[0]), "{kept:?}");
         // a defect the caller refused is avoided too
-        let (kept, _, _) = pieces(&img, std::slice::from_ref(&a), std::slice::from_ref(&b), 4.0, 60.0, 400, &|p| vec![p]);
+        let (kept, _, _) = pieces(&img, std::slice::from_ref(&a), std::slice::from_ref(&b), (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
         assert!(kept.len() == 1 && clear(&kept[0]), "{kept:?}");
     }
 
@@ -1599,7 +1602,7 @@ mod tests {
         let stroke = Finding { kind: Kind::Scratch, points: vec![(100.0, 300.0), (1060.0, 300.0)], radius: 44.1, strength: 2.0 };
         // straight below the stroke, at the distance of the first source tried
         let speck = Finding { kind: Kind::Speck, points: vec![(380.0, 444.0)], radius: 3.0, strength: 2.0 };
-        let (kept, _, _) = pieces(&img, &[stroke], std::slice::from_ref(&speck), 4.0, 60.0, 400, &|p| vec![p]);
+        let (kept, _, _) = pieces(&img, &[stroke], std::slice::from_ref(&speck), (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
         for p in &kept {
             let (dx, dy) = p.offset.expect("a source was found");
             let near = p.points.iter().map(|q| (q.0 + dx - 380.0).hypot(q.1 + dy - 444.0)).fold(f32::INFINITY, f32::min);
@@ -1624,11 +1627,25 @@ mod tests {
     fn a_spot_without_a_clear_source_is_left_out() {
         let img = Rgb32f::filled(400, 32, [0.4; 3]);
         let stroke = |x1: f32| Finding { kind: Kind::Scratch, points: vec![(150.0, 16.0), (x1, 16.0)], radius: 3.06, strength: 2.0 };
-        let (kept, _, unsourced) = pieces(&img, &[stroke(162.0)], &[], 4.0, 60.0, 400, &|p| vec![p]);
+        let (kept, _, unsourced) = pieces(&img, &[stroke(162.0)], &[], (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
         assert!(kept.len() == 1 && unsourced == 0, "{kept:?}");
         assert!(kept[0].offset.is_some_and(|o| o.0.abs() > 12.0 + kept[0].radius), "{kept:?}");
-        let (kept, _, unsourced) = pieces(&img, &[stroke(300.0)], &[], 4.0, 60.0, 400, &|p| vec![p]);
+        let (kept, _, unsourced) = pieces(&img, &[stroke(300.0)], &[], (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
         assert!(kept.is_empty() && unsourced > 0, "{kept:?}");
+    }
+
+    /// A source the caller refuses is passed over for one farther away, and a piece with none left takes no place under the limit.
+    #[test]
+    fn a_source_the_caller_refuses_is_passed_over() {
+        let img = Rgb32f::filled(W, H, [0.4; 3]);
+        let speck = |x: f32| Finding { kind: Kind::Speck, points: vec![(x, 120.5)], radius: 3.0, strength: 2.0 };
+        let far = |p: &Piece, o: (f32, f32)| o.0.hypot(o.1) > 5.0 * p.radius;
+        let (kept, ..) = pieces(&img, &[speck(100.5)], &[], (4.0, 60.0), 400, &|p| vec![p], &far);
+        assert!(kept.len() == 1 && kept[0].offset.is_some_and(|o| far(&kept[0], o)), "{kept:?}");
+        let right = |p: &Piece, _: (f32, f32)| p.points[0].0 > 150.0;
+        let (kept, capped, unsourced) = pieces(&img, &[speck(100.5), speck(200.5)], &[], (4.0, 60.0), 1, &|p| vec![p], &right);
+        assert_eq!((kept.len(), capped, unsourced), (1, 0, 1), "{kept:?}");
+        assert!(kept[0].points[0].0 > 150.0);
     }
 
     /// A piece without a clear source takes no place under the limit: the one beside it still gets the last spot.
@@ -1636,7 +1653,7 @@ mod tests {
     fn a_piece_without_a_source_does_not_use_up_the_limit() {
         let img = Rgb32f::filled(400, 32, [0.4; 3]);
         let stroke = Finding { kind: Kind::Scratch, points: vec![(100.0, 16.0), (204.0, 16.0)], radius: 3.06, strength: 2.0 };
-        let (kept, capped, unsourced) = pieces(&img, &[stroke], &[], 4.0, 60.0, 1, &|p| vec![p]);
+        let (kept, capped, unsourced) = pieces(&img, &[stroke], &[], (4.0, 60.0), 1, &|p| vec![p], &|_, _| true);
         assert_eq!((kept.len(), capped, unsourced), (1, 0, 1), "{kept:?}");
     }
 
