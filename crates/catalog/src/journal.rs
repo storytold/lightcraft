@@ -52,7 +52,7 @@
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
-//! filters before v21, film fields before v23.)
+//! filters before v21, film fields (film notes, film rules and film search tokens) before v25.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -79,7 +79,9 @@
 //! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
 //! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
 //! | 22 | History's Import step is marked, so an older edit labelled Import is trimmed as an edit (#4203) | `HistoryStep.start` |
-//! | 23 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens`, `Filter.film_stock`, `Filter.film_camera`, `Filter.film_lens` (smart albums) |
+//! | 23 | the profile a photo had when another app's sidecar was read | `Op::SetSidecarReadProfile`, `Photo.sidecar_read_profile` |
+//! | 24 | film toning controls kept per photo | `Negative.separation`, `highlight_hue`, `highlight_amount`, `highlight_reach`, `shadow_hue`, `shadow_amount`, `shadow_reach`, `mid_hue`, `mid_amount`, `highlight_rolloff`, `shadow_rolloff` (develop settings) |
+//! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -144,10 +146,10 @@ const MISSING_FORMAT_VERSION: u32 = 21;
 /// The format that marks History's Import step (`HistoryStep.start`).
 const START_STEP_FORMAT_VERSION: u32 = 22;
 /// The format that records and replays film notes, film rules and film search tokens.
-const FILM_FORMAT_VERSION: u32 = 23;
+const FILM_FORMAT_VERSION: u32 = 25;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 25;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -703,12 +705,12 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
     Ok((s, h.version))
 }
 
-/// Whether a photo carries a film stock, film camera or film lens, which a format-22 build drops on replay.
+/// Whether a photo carries a film stock, film camera or film lens, which a format-21 build drops on replay.
 fn has_film_notes(meta: &crate::Meta) -> bool {
     !(meta.film_stock.is_empty() && meta.film_camera.is_empty() && meta.film_lens.is_empty())
 }
 
-/// Whether a smart album's filter tests a film field which a format-22 build ignores (it would match more photos).
+/// Whether a smart album's filter tests a film field which a format-21 build ignores (it would match more photos).
 fn names_film_field(filter: &crate::Filter) -> bool {
     fn in_set(set: &crate::RuleSet) -> bool {
         set.rules.iter().any(|rule| match rule {
@@ -905,7 +907,7 @@ impl Journal {
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again). Only ops older readers cannot replay (source facts before v18, lens shading
-            // before v20, missing-metadata filters before v21, film fields before v23) must wait for an upgrade
+            // before v20, missing-metadata filters before v21, film fields before v25) must wait for an upgrade
             // ([`Journal::needs_snapshot_for`]): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
@@ -1112,7 +1114,7 @@ impl Journal {
 
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21, film notes and film rules before v23. Always false when
+    /// filters on missing metadata before v21, film notes and film rules before v25. Always false when
     /// the library is in this build's format. Other format changes need not block writes when an
     /// upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {

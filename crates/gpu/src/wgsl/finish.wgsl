@@ -4,6 +4,9 @@
 // (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | light operator tables), out (packed RGBA8; a float render:
 // three words per pixel, see `F_DEEP`).
 
+// `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
+const PAINT_LEVEL: f32 = 0.08;
+
 // `proraw::tone_eval`: the tone table at `aux` offset `o` (linear below its first entry).
 fn tone_at(o: u32, y: f32) -> f32 {
     if (y <= 0.0) {
@@ -774,6 +777,44 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
     return mix(mix(c00, c10, fr.y), mix(c01, c11, fr.y), fr.z);
 }
 
+// (`color_table::hdr_axis`) a colour table's bake past SDR white or below 0 has the SDR bake's grid from 0 (at
+// `LUT_KNEE0`) to SDR white (at `LUT_KNEE`, `color_table::hdr_knees`) and ones sized to its reach below and above
+// them, over `lo`-`hi`: where `c` lies on the even axis `lut_apply` samples.
+fn lut_hdr_axis(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
+    let n = pu(F_LUT_N);
+    let last = f32(max(n, 2u) - 1u);
+    let k0 = f32(pu(F_LUT_KNEE0));
+    let k1 = f32(pu(F_LUT_KNEE));
+    var out = c;
+    for (var k = 0u; k < 3u; k++) {
+        var at = k0 + clamp(c[k], 0.0, 1.0) * (k1 - k0);
+        if (c[k] < 0.0 && lo[k] < 0.0) {
+            at = (max(c[k], lo[k]) - lo[k]) / -lo[k] * k0;
+        } else if (c[k] > 1.0 && hi[k] > 1.0) {
+            at = k1 + (min(c[k], hi[k]) - 1.0) / (hi[k] - 1.0) * (last - k1);
+        }
+        out[k] = lo[k] + at / last * (hi[k] - lo[k]);
+    }
+    return out;
+}
+
+// (`color_table::ClipSpace::hold`) an encoded output colour held to the space of a colour table that clips: to the
+// table's linear RGB (`LUT_INTO`), clamped to its cube, and back (`LUT_BACK`), the sRGB curve odd-symmetric. A colour
+// outside the table's space is clipped where the table clips it, never to the bake's domain channel by channel first.
+fn lut_hold(c: vec3<f32>) -> vec3<f32> {
+    var lin = c;
+    for (var k = 0u; k < 3u; k++) {
+        lin[k] = sign(c[k]) * srgb_linear(abs(c[k]));
+    }
+    let t = clamp(mul3(mat_at(F_LUT_INTO), lin), vec3<f32>(0.0), vec3<f32>(1.0));
+    let o = mul3(mat_at(F_LUT_BACK), t);
+    var out = o;
+    for (var k = 0u; k < 3u; k++) {
+        out[k] = sign(o[k]) * srgb_exact(abs(o[k]));
+    }
+    return out;
+}
+
 const BAYER_8X8 = array<f32, 64>(
      0.0, 32.0,  8.0, 40.0,  2.0, 34.0, 10.0, 42.0,
     48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0,
@@ -882,8 +923,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gain != 1.0) {
         c = c * gain;
     }
-    // (the shoulder's factor is read here, off the plain gain's pixel, and applied after Dehaze)
-    let shoulder = exposure_scale(c, gain, pf(F_EXPO_KNEE));
+    // (the shoulder's factor is read here, off the plain gain's pixel, and applied after Dehaze; a negative Dehaze
+    // adds its haze after it)
+    var shoulder = exposure_scale(c, gain, pf(F_EXPO_KNEE));
     let l_pre = log_l[i];
     let l0 = l_pre + ev;
 
@@ -949,7 +991,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             c = max((c - air * (1.0 - t)) / t, vec3<f32>(0.0));
         } else {
             let k = min(-dz, 1.0) * 0.7 * (0.35 + 0.65 * d);
-            c = c + (air * 0.9 - c) * k;
+            // the haze goes on after the compression, towards the airlight compressed the same way, so a darker
+            // pixel's larger factor can't lift it past a brighter neighbour (`adjust_scene_pixel`)
+            let air_c = air * exposure_scale(vec3<f32>(air), gain, pf(F_EXPO_KNEE));
+            c = c * shoulder;
+            shoulder = 1.0;
+            c = c + (air_c * 0.9 - c) * k;
         }
     }
     c = c * shoulder;
@@ -1106,17 +1153,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t = sstep(start, start + pf(F_VIG_WIDTH), dist);
         if (t > 0.0) {
             let lum = clamp(lum2020(d), 0.0, 1.0);
+            let style = pu(F_VIG_STYLE);
             if (amount < 0.0) {
-                var f = 1.0 + amount * t;
-                let style = pu(F_VIG_STYLE);
-                if (style == 1u) {
-                    f += (1.0 - f) * pf(F_VIG_HL) * sstep(0.4, 1.0, lum);
-                }
+                var scale = 1.0 + amount * t;
+                var base = 0.0;
                 if (style == 2u) {
-                    d = d * (1.0 - (-amount) * t) + 0.0;
-                } else {
-                    d = d * f;
+                    // paint the corner: it settles on the paint's own level instead of scaling towards zero
+                    let k = (-amount) * t;
+                    scale = 1.0 - k;
+                    base = PAINT_LEVEL * k;
+                } else if (style == 1u) {
+                    scale += (1.0 - scale) * pf(F_VIG_HL) * sstep(0.4, 1.0, lum);
                 }
+                if (pu(F_VIG_KEEP) != 0u) {
+                    // the part up to SDR white darkens, the excess above it stays (an SDR-only profile in HDR)
+                    d = min(d, vec3<f32>(1.0)) * scale + vec3<f32>(base) + max(d - 1.0, vec3<f32>(0.0));
+                } else {
+                    d = d * scale + vec3<f32>(base);
+                }
+            } else if (style == 2u) {
+                let k = amount * t;
+                let flat = 1.0 - PAINT_LEVEL;
+                // never pulls a pixel down, so anything brighter than the paint (HDR highlights included)
+                // is left alone
+                d = d + max(vec3<f32>(flat) - d, vec3<f32>(0.0)) * k;
             } else if (hdr) {
                 // lighten towards SDR white; never pull HDR highlights down to it
                 d = d + max(1.0 - d, vec3<f32>(0.0)) * amount * t * 0.85;
@@ -1185,11 +1245,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if (pu(F_LUT) != 0u) {
-        let lc = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
-        let m = lut_apply(lc);
+        let clips = hdr && pu(F_LUT_CLIP) != 0u;
+        // (`lut_hdr` in finish.rs) a colour table that clips to its space is baked over that space
+        // past SDR white and below 0: the colour is held to the table's space (`lut_hold`), which lies within the
+        // bake's domain, never to the output's 0-1 first
+        let lo = select(vec3<f32>(0.0), vec3<f32>(pf(F_LUT_MIN), pf(F_LUT_MIN + 1u), pf(F_LUT_MIN + 2u)), clips);
+        let hi = select(vec3<f32>(1.0), max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo), clips);
+        // (a branch, not `select`: `select` evaluates both sides, so every pixel would pay for `lut_hold` whenever a
+        // table is on, SDR and tables that don't clip included)
+        var held = e;
+        if (clips) {
+            held = lut_hold(e);
+        }
+        let lc = clamp(held, lo, hi);
+        let two = clips && (any(hi > vec3<f32>(1.0)) || any(lo < vec3<f32>(0.0)));
+        let m = lut_apply(select(lc, lut_hdr_axis(lc, lo, hi), two));
         if (hdr) {
-            // the LUT sees SDR values; the part above SDR white is carried over
-            e = e + (m - lc) * pf(F_LUT_AMT);
+            // the LUT sees SDR values; the part above SDR white is carried over, except through a
+            // colour table that clips to its space (its result is all there is)
+            let base = select(e, lc, clips);
+            e = base + (m - lc) * pf(F_LUT_AMT);
         } else {
             e = e + (m - e) * pf(F_LUT_AMT);
         }

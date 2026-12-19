@@ -530,7 +530,7 @@ impl Filter {
         self.lens.as_deref().map(str::to_lowercase)
     }
 
-    /// The film notes asked for, lower-cased (once per pass, see [`Prepared`]): stock, camera, lens.
+    /// The film stock, camera and lens filters, lower-cased (once per pass, see [`Prepared`]).
     fn film_lowered(&self) -> [Option<String>; 3] {
         [&self.film_stock, &self.film_camera, &self.film_lens].map(|w| w.as_deref().map(str::to_lowercase))
     }

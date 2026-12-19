@@ -13,7 +13,7 @@ mod run;
 mod ui_commands;
 
 pub use files::{confirm_delete, delete_in_album, reveal_label, reveal_path, show_in_folders_enabled};
-pub(crate) use run::{find_missing_for_control, resize_brush};
+pub(crate) use run::{find_missing_for_control, profile_row_note, resize_brush};
 pub use run::{parse_rgb, run_ui_command};
 pub use ui_commands::{LANGUAGE_COMMANDS, UI_COMMANDS, language_from_command, ui_commands};
 
@@ -53,6 +53,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "photo.tagFromTracklog" => app.session.active().is_some() && app.services.pick_tracklog.is_some(),
         "photo.editInPhotoCraft" | "photo.editInExternal" => app.session.active().is_some() && app.services.open_with.is_some(),
         "app.exportPrevious" => app.session.active().is_some() && app.session.last_export.is_some(),
+        "app.copyPhoto" => crate::export_task::can_copy_photo(app),
         "dialog.pasteSettings" => app.session.active().is_some() && app.session.clipboard.is_some(),
         "photo.openOriginalInExternal" => {
             // only a file type LightCraft reads can be handed over (#2135); the extension alone

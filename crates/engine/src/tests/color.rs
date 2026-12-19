@@ -601,7 +601,11 @@ fn zero_amount_preset_keeps_as_shot_mode_and_settings() {
     let before = (*s.develop_of(id).unwrap()).clone();
     assert_eq!(before.wb.mode, WbMode::AsShot);
     for amount in [0.0, -1.0, f64::NAN] {
-        assert_eq!(crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id)), before, "preview at {amount}");
+        assert_eq!(
+            crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id), &|_| true).0,
+            before,
+            "preview at {amount}"
+        );
         assert_eq!(s.preset_applied(id, &preset, amount).unwrap(), before, "panel preview at {amount}");
     }
     s.execute("preset.apply", &json!({"id": preset.id, "amount": 0})).unwrap();

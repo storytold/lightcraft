@@ -762,6 +762,11 @@ mod tests {
         let (mut t, _) = SavedLocations::load(serde_json::from_slice(&s.to_file()).unwrap(), 0);
         let next = t.add_folder("Work", None).unwrap().id;
         assert!(next != gone && next != kept, "{next} reuses {gone} or {kept}");
+        // a file of an older build has no lastFolderId: deleting its folder still retires the id
+        let old = json!({"id": 7, "name": "Trips"});
+        let (mut u, _) = SavedLocations::load(LocationsFile { version: 1, folders: Value::Array(vec![old]), ..LocationsFile::default() }, 0);
+        u.remove_folder(7).unwrap();
+        assert_ne!(u.add_folder("Work", None).unwrap().id, 7);
     }
 
     #[test]
@@ -1028,5 +1033,34 @@ mod tests {
         let (s, dropped) = SavedLocations::load(file, 0);
         assert_eq!((s.len(), dropped), (1, 1));
         assert!(!s.is_incomplete());
+    }
+
+    /// A folder whose parent is missing goes to the top level; its child stays inside it,
+    /// whichever record comes first.
+    #[test]
+    fn a_missing_parent_keeps_the_child_link_in_either_order() {
+        let child = json!({"id": 2, "name": "Child", "parent": 1});
+        let parent = json!({"id": 1, "name": "Parent", "parent": 99});
+        for folders in [json!([child.clone(), parent.clone()]), json!([parent.clone(), child.clone()])] {
+            let file: LocationsFile = serde_json::from_value(json!({"version": 2, "locations": [], "folders": folders})).unwrap();
+            let (s, dropped) = SavedLocations::load(file, 0);
+            let at = |id: u64| s.folder(id).map(|f| f.parent);
+            assert_eq!((at(1), at(2), dropped), (Some(None), Some(Some(1)), 1), "{folders}");
+        }
+    }
+
+    /// A loop is broken on the loop itself: a folder hanging off it stays where it was, whichever
+    /// record comes first.
+    #[test]
+    fn a_loop_keeps_the_folder_hanging_off_it_in_either_order() {
+        let child = json!({"id": 3, "name": "Child", "parent": 1});
+        let a = json!({"id": 1, "name": "A", "parent": 2});
+        let b = json!({"id": 2, "name": "B", "parent": 1});
+        for folders in [json!([child.clone(), a.clone(), b.clone()]), json!([a.clone(), b.clone(), child.clone()])] {
+            let file: LocationsFile = serde_json::from_value(json!({"version": 2, "locations": [], "folders": folders})).unwrap();
+            let (s, dropped) = SavedLocations::load(file, 0);
+            assert_eq!((s.folder(3).map(|f| f.parent), dropped), (Some(Some(1)), 1), "{folders}");
+            assert!(s.folders().iter().all(|f| s.depth(f.id).is_some()), "no loop left: {folders}");
+        }
     }
 }

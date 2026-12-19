@@ -119,6 +119,7 @@ filmstrip is visible.
 | Method | Params | Result |
 |---|---|---|
 | `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`). `develop.beginInteraction` returns `{interaction: number}` (the interaction's serial). Interaction-scoped commands (`develop.set`, `crop.*` drags, `develop.endInteraction`, `develop.cancelInteraction`, and any other command run during an interaction) accept an optional `interaction` integer; when supplied, the engine rejects the request without applying it or ending the live interaction if that serial was replaced (`interaction <n> was replaced by interaction <m>`) or has already ended (`interaction <n> has ended`). Omitting `interaction` keeps the unscoped behaviour. A serial that was never issued is rejected as `unknown interaction <n>`. The check is made by the engine for the commands it runs; the desktop app handles some commands itself (UI commands, and `develop.auto`) without it, so `interaction` has no effect there. |
+| `engine.executeWithFileTypes` | `{command, params}` | Same as `engine.execute`, only for `library.importLightroom` / `file.importLightroom` with `fileTypes` or `library.inspectLightroom` with `typesOnly`; an older app refuses the method instead of ignoring the option |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
 | `ui.menu.tree` | — | The menu bar as shown (File … Help): items `{id, params?, label, shortcut?, enabled, checked?}`, separators, submenus — the model behind the native macOS menu bar and the in-window menus |
@@ -148,12 +149,12 @@ filmstrip is visible.
 | `engine.execute {command: "map.clearCache"}` | — | Deletes every cached tile (all sources) → `{bytes, tiles, dir}` deleted |
 | `engine.execute {command: "map.state"}` | — | The Map view as drawn last frame (app only) → `{lat, lon, zoom, maxZoom, source, offline, attribution, shown, canvas: {x, y, width, height}, filmstrip, pins: [{ids, count, selected, x, y, lat, lon}], clusterCount, clusterMs, withGps, withoutGps, lockMarkers, movingPin: {id, x, y}, hovered, drop: {count, x, y, lat, lon}, miniMap: {photo, lat, lon, zoom, rect, pin, tiles}}` (`miniMap`: the Info panel's map, null when not drawn); `selected` is how many of a pin's photos are selected, `x`/`y` are screen points, at most 500 pins listed. See `docs/map.md` |
 | `engine.execute {command: "map.fit"}`, `map.setView`, `map.zoomIn`, `map.zoomOut` | `map.setView {lat?, lon?, zoom?}` | The Map view (UI commands): fit the photos with a position; set the centre (lat −90…90, lon wrapped) and zoom (0…24, shown within the source's own range), anything else refused; one zoom level in / out → the map state |
-| `engine.execute {command: "map.search"}`, `map.find` | `{query, limit?}`, `map.find {query}` | The map's search: typed coordinates, else places from the offline place names (name prefix first, then a later word's, most populous first) → `{coordinates}` or `{places: [{name, state, country, iso, lat, lon, population}]}`; `map.find` (UI command) centres the map on the first and shows the search pin (`""` removes it) → the map state |
+| `engine.execute {command: "map.search"}`, `map.find` | `{query, limit?}`, `map.find {query}` | The map's search: typed coordinates, else places from the offline place names (name prefix first, then a later word's, most populous first) → typed coordinates: `{coordinates: {lat, lon}, places: []}`; a place name: `{places: [{name, state, country, iso, lat, lon, population}], attribution}`; `map.find` (UI command) centres the map on the first and shows the search pin (`""` removes it) → the map state |
 | `engine.execute {command: "map.lockMarkers"}` | `{on?}` | Lock Markers on / off, toggles without `on` (UI command; ⌘K / Ctrl+K in the Map view; `map.toggleLock` and `map.lock` are older names) → `{on}` |
 | `engine.execute {command: "map.showPins"}` | `{on?}`; `map.showLocations {on?}`; `map.settings` | Hide Pins (H in the Map view) and the saved locations list (O) on / off, toggling without `on` → `{on}`; `map.settings` opens Settings ▸ Map (UI commands) |
 | `engine.execute {command: "map.locationFilter"}` | `{mode?: visible\|tagged\|untagged\|none}` | The Map view's location filter (UI command): narrows the photos in view over the library's filter while the Map view is shown → `{mode, visible, tagged, untagged, all, area, countMs, shown}`. See `docs/map.md` → Location filter |
 | `engine.execute {command: "map.locations"}` | `map.location.add {name, lat, lon, radius?, private?}` or `{name, fromSelection: true}`, `map.location.update {id, …}`, `map.location.remove {id}`, `map.location.photos {id, inView?}`, `map.locations.confirm {}` (keep the list after entries were left out: `incomplete`); app: `map.location.show {id}`, `map.location.select {id}`, `map.location.new {name?}` | The library's saved locations (`locations.json`) → `{locations: [{id, name, lat, lon, radius, private, folder, photos, inView}], count, folders: [{id, name, parent, open, photos, inView}], incomplete, countMs}`. Not undo steps. See `docs/map.md` → Saved locations |
-| `engine.execute {command: "map.folder.add"}` | `{name, parent?}`; `map.folder.update {id, name?, parent?, open?}`, `map.folder.remove {id}`, `map.folder.photos {id, inView?}`; `map.location.add` / `.update` take `folder` (null: the top level) | Folders of saved locations, nested at most 16 deep: a folder never goes inside itself or a folder it holds; deleting one moves what it holds up to its parent; a folder's counts cover every location inside it, at any depth, each photo once. Not undo steps |
+| `engine.execute {command: "map.folder.add"}` | `{name, parent?}`; `map.folder.update {id, name?, parent?, open?}`, `map.folder.remove {id}`, `map.folder.photos {id, inView?}`; `map.location.add` / `.update` take `folder` (null: the top level) | Folders of saved locations, nested at most 16 deep: a folder never goes inside itself or a folder it holds; deleting one moves what it holds up to its parent; a folder's counts cover every location inside it, at any depth, each photo once. `map.folder.add` / `.update` → the folder `{id, name, parent, open, photos, inView}`, `map.folder.remove` → `{removed, name, movedTo}`; when `locations.json` can't be written they still succeed with the change made in memory only and add `notSaved`: the error (the write is retried until it lands, and the library won't close before it does). Not undo steps |
 | `engine.execute {command: "map.trackLog"}` | `{path?, gpx?, active?, offset?, clear?}`; app: `map.loadTrackLog {path?}` (a worker thread), `map.trackLog.autoTag {offset?}`, `map.trackLog.setOffset {offset?}`, `map.trackLog.fit` | The Map view's track log (session only) → `{loaded, path, name, points, tracks, active, start, end, duration, offset, startLocal, endLocal, generation, …}`; `photo.autoTagTracklog {loaded: true}` tags from it. See `docs/map.md` → Track logs |
 | `engine.execute {command: "photo.setGps"}` | `{ids?, lat, lon}` | Sets the photos' position (default: the selection), one undo step "Set GPS Coordinates"; lat −90…90, lon wrapped into −180…180, unknown ids refused → `{updated, lat, lon}`; what a drop on the Map view runs |
 | `engine.execute {command: "photo.removeGps"}` | `{ids?}` | Clears the photos' position (default: the selection), one undo step "Remove GPS Coordinates"; unknown ids are refused; `photo.clearGps` is its older name → `{changed, cleared}` |
@@ -190,6 +191,19 @@ balance mode answers its own white — `As Shot`, or a named preset on a raw edi
 out as `Custom` values first, because a number merged into such a mode would otherwise be stored where no render
 reads it (the panel would show 5800 while the photo stayed at as shot); a partial that names a `mode` itself stays
 authoritative. Partials naming both fields mean the same as before.
+
+The desktop UI command `app.copyPhoto` sends the active edited photo to the clipboard
+as 8-bit sRGB pixels without file metadata. Set `longEdge`, `shortEdge`, `width`, `height`,
+`megapixels`, `percent` or the `resize` object as for `app.export`. With both width and height,
+`fit` can be `dimensions` (either orientation) or `widthHeight` (each edge bound separately).
+Omitted or null sizes default to a 2048-pixel long edge. Use `longEdge: 0` for full size.
+`dontEnlarge` defaults to true and applies to the default size too. The command also accepts
+`sharpen`, `sharpenAmount` and `watermark`. A `rights` object may override only the creator
+and copyright that a text watermark shows; other rights fields are rejected.
+The image must fit within 8 megapixels and 8192 pixels per side. The reply contains
+`status: "pending"`, `id`, `width` and `height`. Read `ui.inspect` → `clipboardPhoto` for
+`sent` (handed to the desktop host), `cancelled` or `failed` with `error`. The headless
+host uses its own in-memory clipboard. Browser builds refuse this command.
 
 With a photo open in Detail and the Masking panel visible, `view.maskEffects` toggles
 its mask adjustments for preview.
@@ -238,12 +252,26 @@ With several photos selected, the Info panel's Show Metadata For is `view.infoSe
 shows the values the selected photos share, leaves each text field and GPS where they differ empty with a Mixed hint,
 and shows Mixed as the Copyright Status when the statuses differ.
 
-The second display accepts `view.secondWindow {show?, mode?, id?}`. With no arguments it
-toggles the window. Choosing a mode opens it unless `show` is false. In `normal` it follows
-the active photo. In `live` a hovered or focused grid or filmstrip thumbnail takes precedence.
-In `locked` it holds the current selection's active photo or the given photo `id` until
-another mode or reference is chosen. Changing libraries clears the lock. The command and
-`ui.inspect.secondWindow` report `{show, mode, id}` with the target photo or null.
+Choose an independent view on a second display with `view.secondWindow {view?, mode?, id?, show?}`.
+The views are `loupe`, `grid`, `compare` and `survey`. Choosing a view or mode opens the window
+unless `show` is false. With no arguments the window toggles. The two windows share the selection,
+filters and sort order. In an embedded second window, including headless mode, activate
+`secondPhoto:<id>` to select a grid photo or make a compared or surveyed photo active.
+A queued tile click is canceled if another library opens before activation, even when it reuses
+the photo id. A separate native window handles its own pointer input. Its tiles are absent
+from `ui.widgets`. Use `library.select` to change the shared selection.
+
+The second comparison keeps its left and right photos as you switch between them.
+When the main window is in Compare, activating a tile puts that photo on screen.
+Compare and Survey keep the other photos selected (`compare.set` with `keepSelection: true`).
+Grid replaces the selection with the new pair, like the main filmstrip.
+Tab and Shift+Tab scroll through the second grid without changing the selection.
+
+A mode by itself selects Loupe. In `normal` it follows the active photo. In `live` a hovered or
+focused grid or filmstrip thumbnail takes precedence. In `locked` it holds the current selection's
+active photo or the given photo `id` until another mode or reference is chosen. Switching views
+keeps the Loupe mode. Changing libraries clears the lock. The command and `ui.inspect.secondWindow`
+report `{show, view, mode, id}` with the Loupe target photo or null.
 
 The interface theme is `view.appearance {mode?: "auto" | "light" | "dark"}` (no mode: the next one,
 Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) and `view.theme {theme:
@@ -334,7 +362,37 @@ places (`EngineError::LightroomCatalog`, so `lightcraft-cli --library` and `mcp 
 
 ### Import Lightroom Catalog: where the catalog goes
 
-`file.importLightroom {path?, into?, name?, location?}` (File ▸ Import Lightroom Catalog…, issue #2672). With `into`
+For one catalog, **Choose File Types…** (`button:lightroomFileTypes`) lists the original count for each
+extension. Uncheck a type with `check:lightroomType-psd`, for example. All types start checked,
+unless the command gave `fileTypes`: then only those types start checked.
+Virtual copies follow their original. The list includes videos and offline originals.
+Cancelling the count leaves the current selection in place. If the count fails, retry it or
+choose **Use All File Types** or **Keep Selected File Types** (`button:lightroomKeepTypes`)
+before confirming the import. The chooser keeps its own count and preserves the previous
+command result for clients checking import status.
+
+`library.inspectLightroom {path, typesOnly: true}` returns `fileTypes` (for example `{"arw": 4, "mov": 2}`)
+from the catalog without checking the originals. Omit `typesOnly` to also get the `missing` list.
+Both import commands accept `fileTypes`, a nonempty array of extensions such as `["arw","mov"]`.
+Case and a leading dot are optional. The job skips excluded originals before any original file checks,
+reports the number of skipped image records (including copies) as `excludedImages`, and fails if
+no original matches. Omit `fileTypes` (or send `null`) to import every supported type. A request that gives `fileTypes` together
+with several catalogs (`paths`) is refused with an error asking for one catalog at a time; the filter is never
+dropped silently. A `fileTypes` filter with `into: "new"` first has its library name and folder checked (a name or
+folder `app.newLibrary` refuses is an error at once), then is checked against the catalog, on a worker (an activity
+row you can cancel): the command returns `{running, kind: "inspect", path, checking: "fileTypes"}` at once, and
+the new library is made, opened and imported into only when an original matches. A filter that matches
+no original, or a catalog that cannot be read, creates nothing and ends with an error in the task's result.
+The recovery archive still covers the source catalog, including rows for excluded originals.
+The usual archive size and retention limits apply. An unchanged catalog can reuse the same
+archive across different selections.
+
+Connected clients should send these options via `engine.executeWithFileTypes`, with the same
+`command` and `params` as `engine.execute`. The current CLI does this automatically. An older
+desktop rejects the method before reading any originals. Do not retry an unsupported request
+with `engine.execute`, since older versions can silently ignore the selection.
+
+`file.importLightroom {path?, into?, name?, location?, fileTypes?}` (File ▸ Import Lightroom Catalog…, issue #2672). With `into`
 it acts without asking: `"open"` imports into the library open now (`library.importLightroom`); `"new"` creates the
 library `name` (default: the catalog's file name without `.lrcat`, or `Travel 2`… when taken) in the folder
 `location` (a full path; default: the open library's parent folder) under `app.newLibrary`'s rules, opens it and
@@ -348,6 +406,46 @@ choice it opens with, `"open"` when the library is empty, else `"new"`). Its wid
 empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"lightroomImport": "alwaysMerge"}}`,
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
+
+### Lab histogram
+
+Right-click the Edit panel histogram or focus it and press Shift+F10 to switch
+between **RGB Histogram** and **Lab Histogram**. In Lab mode each channel
+has its own scale. The checkboxes choose which rows to show. The distribution
+uses the edited scope preview as it appears in sRGB, with D65 white, like
+Pixel Values. Switch back to RGB for the clipping buttons and status, EXIF strip,
+tonal-zone drags and HDR stop scale. J still toggles clipping warnings in Lab.
+Hiding the plot or switching to Lab during a tonal-zone drag commits the edit
+as one undo step. If saving fails, the command reports the error and keeps the
+RGB plot visible. The edit remains in memory.
+
+Use `engine.execute` with `view.setHistogram` and
+`{"show":true,"mode":"lab","l":true,"a":false,"b":true}` for L* and b*.
+At least one Lab channel must stay selected. The choices persist across
+mode changes. Omitted settings stay as they are. An empty object returns
+the current settings. Check for `view.setHistogram` in `engine.commands`
+before configuring an older window. Use `view.histogram` with no arguments
+to toggle visibility. This toggle returns `null`.
+
+### Measuring part of a photo
+
+`photo.vectorscope` and `photo.waveform` accept `area: [left, top, right, bottom]` in fractions of
+the edited photo's width and height, measured from its top left after cropping. Both intervals
+must increase and stay in the range 0 to 1. For example, `{"area":[0.25,0.25,0.75,0.75]}`
+measures the centre quarter of the picture. Counts include pixels touched by the rectangle.
+The result echoes the rectangle as `area` when one was given, and its counts (`total`, `peak`, `columns`
+and the cells) are of that rectangle only. `at` still takes photo coordinates. A point outside the
+rectangle returns `null`.
+
+The same `area` on `view.vectorscope` or `view.waveform` sets the shared rectangle on the active
+photo. Omit it to keep the current measurement or use `area: null` for the whole photo.
+Changing photos or libraries clears the selection, even between commands queued in the same frame.
+Changes that reshape the image, such as a crop or disabling a perspective correction, also clear it.
+While a new measurement is pending, the marker follows the area and pixel columns of the displayed plot.
+In the Edit panel choose **Select Area…** (`selectArea: true`)
+to drag on a single photo or enter the four edges as percentages. **Done** closes the controls
+and keeps the measurement live during edits. **Whole Photo** clears it. Pixel Values continues
+to read anywhere on the photo.
 
 ## External controllers
 
@@ -481,7 +579,10 @@ one pixel.
 
   `tour.jsonl` holds one request per line (`#` comments allowed), e.g.
   `{"method": "ui.set", "params": {"view": "detail", "right": "edit", "openSections": ["optics"]}}`
-  then `{"method": "ui.screenshot"}`. Replies are printed to stdout. A failed request
+  then `{"method": "ui.screenshot"}`. The Masking panel's groups of sliders open the same way:
+  `"maskOpenGroups": ["maskLight", "maskColor", "maskEffectsGroup", "maskDetail"]` (Light alone is open at first;
+  the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
+  `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
   run — but the exit status is non-zero when any request failed, as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without

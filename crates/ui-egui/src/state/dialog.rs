@@ -28,14 +28,59 @@ impl Dialog {
     }
 }
 
+/// Regions have no stable IDs. A later removal leaves this slot intact, unless
+/// an identical region could have shifted into it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RegionTarget {
+    photo: u64,
+    pub index: usize,
+    region: lightcraft_meta::Region,
+    later_copies: usize,
+}
+
+impl RegionTarget {
+    pub fn capture(photo: &lightcraft_catalog::Photo, index: usize) -> Option<Self> {
+        let all = &photo.meta.regions;
+        let region = all.get(index)?;
+        let later_copies = all[index + 1..].iter().filter(|r| *r == region).count();
+        Some(Self { photo: photo.id.0, index, region: region.clone(), later_copies })
+    }
+
+    pub fn matches(&self, photo: &lightcraft_catalog::Photo, index: usize) -> bool {
+        let all = &photo.meta.regions;
+        // Removal can move an identical successor into this slot. Undo can
+        // also put a predecessor back and shift the original to the right.
+        self.photo == photo.id.0
+            && self.index == index
+            && all.get(index) == Some(&self.region)
+            && all[index + 1..].iter().filter(|r| *r == &self.region).count() == self.later_copies
+    }
+}
+
 /// A face's name being typed in the loupe: which face, and what has been typed so far.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NameEdit {
     pub photo: u64,
     pub index: usize,
     pub text: String,
+    /// Only a name opened from a keyboard-focused box returns focus to it.
+    pub(crate) return_to_box: bool,
+    /// The original slot and its contents while the text field owns focus.
+    pub(crate) original: Option<RegionTarget>,
     /// Just opened: the text box takes the keyboard focus once.
     pub fresh: bool,
+}
+
+impl NameEdit {
+    /// Once the slot changes, even Undo or an identical replacement cannot
+    /// prove it holds the face whose name the user began typing.
+    pub(crate) fn check_target(&mut self, photo: Option<&lightcraft_catalog::Photo>) -> bool {
+        if self.original.as_ref().is_some_and(|target| photo.is_some_and(|p| target.matches(p, self.index))) {
+            return true;
+        }
+        self.original = None;
+        false
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -340,6 +385,9 @@ pub enum Dialog {
         location: String,
         /// "Don't ask again (always merge into the open library)".
         dont_ask: bool,
+        /// Counts and original formats chosen in the file type picker.
+        #[serde(default)]
+        file_types: Box<crate::lightroom_destination::FileTypePicker>,
         /// `Session::library_generation` when the window opened.
         generation: u64,
         /// The other catalogs chosen with this one, imported after it into the same library once the window

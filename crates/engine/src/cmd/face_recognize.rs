@@ -361,13 +361,15 @@ mod imp {
             lightcraft_faces::OutputSpec::Embedding { dim } => dim as usize,
             _ => return Err(bad(cmd, "the chosen model is not a recognition model")),
         };
-        let cache = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-embeddings-{id}.bin")));
-        s.faces.index.reset(&tag, dim, cache);
-        // an error from saving the previous model's index says nothing about this one
-        s.faces.last_save_error = None;
-        s.faces.queue.clear();
-        s.faces.queue_stamp = None;
-        s.faces.in_flight.clear();
+        // Clearing the choice unloads the model. Choosing it again can reuse its index,
+        // including a session's in-memory entries that have no file to reload them from.
+        if s.faces.index.tag != tag || s.faces.index.dim != dim {
+            let cache = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-embeddings-{id}.bin")));
+            s.faces.index.reset(&tag, dim, cache);
+            // an error from saving the previous model's index says nothing about this one
+            s.faces.last_save_error = None;
+        }
+        s.faces.reset_scan();
         s.faces.embedder = Some((tag, embedder.clone()));
         Ok(embedder)
     }
@@ -392,6 +394,9 @@ mod imp {
     fn prepare(s: &mut Session, id: PhotoId, search: bool) -> Option<Prepared> {
         let tag = s.faces.index.tag.clone();
         let photo = s.catalog.photo(id)?.clone();
+        if search && !photo.in_library() {
+            return None;
+        }
         let todo: Vec<Rect> =
             photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face && s.faces.index.needs(id.0, &r.rect)).map(|r| r.rect).collect();
         // finding faces needs the detector the user may not have downloaded: such a photo is left unsearched, not marked as searched
@@ -436,11 +441,10 @@ mod imp {
     /// Take a finished photo into the index (ignored when it was made for another model or another library, or from
     /// a file the photo no longer has: issue #1524). Returns (embedded, failed).
     fn ingest(s: &mut Session, d: Done) -> (usize, usize) {
-        s.faces.in_flight.remove(&d.id);
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
         }
-        if s.catalog.photo(d.id).is_none_or(|p| crate::media::content_key(p) != d.content) {
+        if s.catalog.photo(d.id).is_none_or(|p| !p.in_library() || crate::media::content_key(p) != d.content) {
             return (0, 0);
         }
         if d.detect_wanted {
@@ -474,6 +478,11 @@ mod imp {
     fn collect(s: &mut Session) -> (usize, usize) {
         let finished = s.faces.worker.as_ref().map(Worker::finished).unwrap_or_default();
         finished.into_iter().fold((0, 0), |(e, f), d| {
+            // A synchronous faces.index may have worked on this photo too. Only the
+            // worker that took a slot in this reserve can give it back.
+            if d.epoch == s.faces.epoch {
+                s.faces.in_flight.remove(&d.id);
+            }
             let (de, df) = ingest(s, d);
             (e + de, f + df)
         })
@@ -680,11 +689,20 @@ mod imp {
         // and what is already running finishes
         let pace = Pace::parse(p.get("pace").and_then(Value::as_str));
         let target = target_workers(pace);
+        // A host that wakes less often needs more work in reserve between refills. Keep the
+        // old 50 ms default for other callers, and bound even an untrusted interval.
+        let refill = match p.get("refillMs") {
+            None | Some(Value::Null) => 50,
+            Some(ms) => ms.as_u64().ok_or_else(|| bad(C, "refillMs must be a non-negative integer"))?.clamp(50, 250),
+        };
+        let reserve = (target + PREFETCH) * refill.div_ceil(50) as usize;
         // a model that has finished downloading is installed and switched on here, whether or not recognition was on
         finish_downloads(s);
         let enabled = s.face_models_dir.clone().is_some_and(|d| enabled_cached(s, &d));
         if !enabled {
-            track(s, 0);
+            if s.faces.task.is_some() {
+                s.faces.reset_scan();
+            }
             return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         }
         if s.faces.retry_at.is_some_and(|t| Instant::now() < t) {
@@ -693,8 +711,10 @@ mod imp {
         }
         let Ok(embedder) = current_with(s, C, false) else {
             // the chosen model is gone or broken: look again in a few seconds, not every frame
+            if s.faces.embedder.is_some() || s.faces.task.is_some() {
+                s.faces.model_changed();
+            }
             s.faces.retry_at = Some(Instant::now() + Duration::from_secs(3));
-            track(s, 0);
             return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         };
         s.faces.retry_at = None;
@@ -721,17 +741,21 @@ mod imp {
             s.faces.queue_stamp = Some(s.catalog.revision);
         }
         if target > 0 && s.faces.worker.is_none() && !s.faces.queue.is_empty() {
-            s.faces.worker = Worker::start(max_workers());
+            s.faces.worker = Worker::start(max_workers(), s.faces.epoch);
         }
-        // the workers are allowed `target` photos at once; a couple more wait behind them, so a worker that finishes has its
-        // next photo at once instead of waiting for the next frame to hand it one
+        // A prepared job can share the preview already in memory. The same worker and
+        // memory limits govern new decodes, even with a longer refill interval.
         if let Some(w) = &s.faces.worker {
             w.allow(target, pace);
         }
         // the GPU is held back the same way: a light pace leaves it mostly free for the window's own renders
         let (runs, share) = crate::faces_worker::gpu_pace(pace);
         lightcraft_gpu::faces::set_pace(runs, share);
-        while target > 0 && s.faces.in_flight.len() < target + PREFETCH {
+        // File checks for these jobs can wait for the next progress wake. A visible
+        // request for the same path will still wake the window as soon as it is ready.
+        let prefetch = s.media.availability.for_prefetch();
+        let visible = std::mem::replace(&mut s.media.availability, prefetch);
+        while target > 0 && s.faces.in_flight.len() < reserve {
             let Some(id) = s.faces.queue.pop() else { break };
             let Some(job) = prepare(s, id, true) else { continue };
             if s.faces.worker.as_ref().is_some_and(|w| w.submit(embedder.clone(), job)) {
@@ -740,8 +764,15 @@ mod imp {
                 break;
             }
         }
+        s.media.availability = visible;
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
         let peak = track(s, pending as u64);
+        if pending > 0
+            && s.faces.queue.is_empty()
+            && let Some(worker) = &s.faces.worker
+        {
+            worker.wake_when_done(&s.activity);
+        }
         Ok(json!({
             "active": true,
             "inFlight": s.faces.in_flight.len(),
@@ -1254,7 +1285,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
+            "{pace?: pause | light | normal | full, refillMs?: 50} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, saveError} — collects finished photos and queues work until the next call (refillMs defaults to 50 and is limited to 50–250 ms). Pace limits simultaneous decodes (none when paused, one when light, half the machine's threads when normal, four fifths when full). Inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
             super::always,
             imp::pump
         ),

@@ -4,7 +4,8 @@
 //! set with `develop.set`).
 
 use lightcraft_develop::{DevelopSettings, Negative};
-use lightcraft_pipeline::negative::film::{Look, Preset, Tone, WbPreset};
+use lightcraft_geom::CropGeometry;
+use lightcraft_pipeline::negative::film::{Format, Look, Method, Preset, Tone, WbPreset};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, f64_req, has_active, has_selection, str_param};
@@ -301,12 +302,47 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
     // (the balance choice reaches the positive only through the measurement it made, compared as stored)
     n.measure_neutral = Negative::default().measure_neutral;
     n.measure_border = Negative::default().measure_border;
-    let mut simple = n.clone();
     let d = lightcraft_develop::Negative::default();
+    // (a tint's hue shows only at an Amount above 0, so it is left out at 0)
+    if n.highlight_amount <= 0.0 {
+        n.highlight_hue = d.highlight_hue;
+    }
+    if n.shadow_amount <= 0.0 {
+        n.shadow_hue = d.shadow_hue;
+    }
+    if n.mid_amount <= 0.0 {
+        n.mid_hue = d.mid_hue;
+    }
+    let mut simple = n.clone();
     (simple.tone, simple.look, simple.wb) = (d.tone, d.look, d.wb);
     (simple.highlights, simple.shadows, simple.whites, simple.blacks, simple.fade, simple.glow, simple.range) =
         (d.highlights, d.shadows, d.whites, d.blacks, d.fade, d.glow, d.range);
     (simple.base, simple.gray) = (None, None);
+    (
+        simple.separation,
+        simple.highlight_hue,
+        simple.highlight_amount,
+        simple.highlight_reach,
+        simple.shadow_hue,
+        simple.shadow_amount,
+        simple.shadow_reach,
+        simple.mid_hue,
+        simple.mid_amount,
+        simple.highlight_rolloff,
+        simple.shadow_rolloff,
+    ) = (
+        d.separation,
+        d.highlight_hue,
+        d.highlight_amount,
+        d.highlight_reach,
+        d.shadow_hue,
+        d.shadow_amount,
+        d.shadow_reach,
+        d.mid_hue,
+        d.mid_amount,
+        d.highlight_rolloff,
+        d.shadow_rolloff,
+    );
     let advanced_only_at_defaults = lightcraft_develop::Negative { advanced: true, ..simple.clone() } == n;
     if !n.advanced || advanced_only_at_defaults {
         simple.advanced = false;
@@ -1024,6 +1060,111 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             )
         },
+        cmd!(
+            "crop.toFilmFrame",
+            "Crop to Frame",
+            [],
+            None,
+            "{margin?: 0..10 (% of the shorter side the crop is inset from the frame's edges, default 1), method?: auto|holder|picture (default auto), format?: auto|35mm|half|pano|6x4.5|6x6|6x7|6x8|6x9 (default auto)} — finds the exposed frame of the film scan (turned by up to 10°) and crops to it, setting the crop and the straighten angle. holder reads the film's geometry (strip edges, sprocket holes, the format's frame size, so it needs the holder and film border in view) and declines when unsure; picture reads the picture against the film base (for scans with no film structure, such as a flatbed scan of one frame); auto tries holder, then picture when holder finds no film structure (also a 120 strip whose edges it finds but whose frame size it can't establish); a strip whose frames holder places but can't choose between, or whose nearest frame is blank, is declined. format states the film format for holder (auto detects it). With Convert Negative on, the scan is measured again inside the new crop in the same step. Only the active photo changes, with Auto Sync on too. An error while a slider drag is open on the photo (develop.endInteraction or develop.cancelInteraction first). A picked film base that finds no frame is dropped for the base estimated from the scan (`note` says so). A crop that can't be measured keeps the frame found and drops the old measurement (`notMeasured`: the reason). No clear frame: an error naming the method tried, nothing changes → {rect, angle, measured, method: holder|picture, format?, confidence?, notMeasured?, note?}",
+            has_active,
+            |s, p| {
+                let c = "crop.toFilmFrame";
+                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                // The crop is committed from the settings the photo shows. With a drag open those carry its preview, which
+                // Cancel and Undo of the crop could then not take back.
+                if s.interaction.as_ref().is_some_and(|i| i.photo == id) {
+                    return Err(bad(c, format!("photo {} has a slider drag in progress: end or cancel it first", id.0)));
+                }
+                let margin = match p.get("margin") {
+                    None | Some(Value::Null) => 1.0,
+                    Some(v) => match v.as_f64() {
+                        Some(m) if m.is_finite() && (0.0..=10.0).contains(&m) => m,
+                        _ => return Err(bad(c, "`margin` must be a number from 0 to 10 (%)")),
+                    },
+                };
+                let method = match p.get("method") {
+                    None | Some(Value::Null) => Method::Auto,
+                    Some(Value::String(m)) => Method::from_name(m).ok_or_else(|| bad(c, format!("unknown method {m} (auto, holder or picture)")))?,
+                    Some(m) => return Err(bad(c, format!("unknown method {m} (auto, holder or picture)"))),
+                };
+                let format = match p.get("format") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(f)) if f == "auto" => None,
+                    Some(Value::String(f)) => Some(
+                        Format::from_name(f)
+                            .ok_or_else(|| bad(c, format!("unknown format {f} (auto, 35mm, half, pano, 6x4.5, 6x6, 6x7, 6x8 or 6x9)")))?,
+                    ),
+                    Some(f) => return Err(bad(c, format!("unknown format {f} (auto, 35mm, half, pano, 6x4.5, 6x6, 6x7, 6x8 or 6x9)"))),
+                };
+                // the oriented scan, whatever the crop is now
+                let src = s.source_now(id, SCAN).map_err(|e| bad(c, e))?;
+                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                let o = src.oriented(d.orientation);
+                let pixels = lightcraft_pipeline::negative::scan_values(&o);
+                // The film base the user picked, else the one the scan shows. The measured base is not
+                // used: before the crop it is read from a scan with the holder and the sprocket
+                // holes in it, and can be the brightness of a hole.
+                let known = d.negative.base.map(|b| b.map(|v| v as f32));
+                let margin = (margin / 100.0) as f32;
+                let find = |base| lightcraft_pipeline::negative::film::find_frame(&pixels, o.width, o.height, base, margin, format, method);
+                // A base that finds no frame is not the end: the scan's own base is tried, and the result says so.
+                let mut note = None;
+                let frame = match known.map(|b| find(Some(b))) {
+                    Some(Ok(f)) => f,
+                    Some(Err(picked)) => match find(None) {
+                        Ok(f) => {
+                            note = Some(format!("the picked film base found no frame ({picked}): the base estimated from the scan was used"));
+                            f
+                        }
+                        Err(e) => {
+                            return Err(bad(c, format!("{e} (method tried: {}; with the picked film base: {picked})", method.name())));
+                        }
+                    },
+                    None => find(None).map_err(|e| bad(c, format!("{e} (method tried: {})", method.name())))?,
+                };
+                let (w, h) = (o.width as f64, o.height as f64);
+                let [x0, y0, x1, y1] = frame.rect.map(f64::from);
+                let angle = (f64::from(frame.angle) * 100.0).round() / 100.0;
+                d.crop.geometry = CropGeometry { rect: lightcraft_geom::Rect::new(x0, y0, x1, y1), angle }.constrained(w, h);
+                let mut measured = false;
+                let mut not_measured = None;
+                if lightcraft_pipeline::negative::enabled(&d) {
+                    // (the crop is stored with this measurement, so one undo step takes back both)
+                    // A crop that can't be measured keeps the frame found, as when the conversion is switched on.
+                    match try_measure_scan(&src, &d, d.negative.measure_border, d.negative.measure_neutral, c)? {
+                        Ok(m) => {
+                            d.negative.measured = Some(m);
+                            measured = true;
+                        }
+                        Err(why) => {
+                            // the measurement kept would be of another crop: the conversion uses the preset's levels
+                            d.negative.measured = None;
+                            not_measured = Some(why);
+                        }
+                    }
+                }
+                let r = d.crop.geometry.rect;
+                // A detected frame belongs to this scan: it goes to this photo only (the explicit-target path), not to the
+                // other selected photos through Auto Sync.
+                if let Some(op) = s.develop_op(id, d, "Crop to Frame") {
+                    s.commit("Crop to Frame", op)?;
+                }
+                let mut out = json!({ "rect": [r.x0, r.y0, r.x1, r.y1], "angle": angle, "measured": measured, "method": frame.method.name() });
+                if let Some(f) = frame.format {
+                    out["format"] = json!(f.name());
+                }
+                if let Some(q) = frame.confidence {
+                    out["confidence"] = json!(q);
+                }
+                if let Some(why) = not_measured {
+                    out["notMeasured"] = json!(why);
+                }
+                if let Some(note) = note {
+                    out["note"] = json!(note);
+                }
+                Ok(out)
+            }
+        ),
         cmd!(
             "develop.negativePick",
             "Film Base Selector",
