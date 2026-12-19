@@ -234,6 +234,7 @@
   "{name} Off": "{name} pois",
   "{name} On": "{name} päällä",
   "{name} opened for editing; it is stacked with the original": "{name} avattu muokattavaksi; se pinotaan alkuperäisen kanssa",
+  "{name} changed on disk and could not be read again; it was left as it was": "{name} muuttui levyllä, eikä sitä voitu lukea uudelleen; se jätettiin ennalleen",
   "{name} opened in the other editor": "{name} avattu toisessa muokkausohjelmassa",
   "{name} · {terms}": "{name} · {terms}",
   "{name} — double-click to reset it": "{name} — kaksoisnapsauta nollataksesi sen",

@@ -158,6 +158,7 @@
   "{name} Off": "{name}: desactivado",
   "{name} On": "{name}: activado",
   "{name} opened for editing; it is stacked with the original": "{name} abierta para editar; está apilada con el original",
+  "{name} changed on disk and could not be read again; it was left as it was": "{name} cambió en el disco y no se pudo volver a leer; se dejó como estaba",
   "{name} — double-click to reset it": "{name}: doble clic para restablecer",
   "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.": "Cambios que no se pudieron escribir en el disco: {n}{0:.0}: {e}\nSi se sale ahora, se perderán.{1:.0}",
   "{n} change{} saved in memory but not written to disk: {e}\nLightCraft retries automatically; quitting now would lose {}.": "Cambios guardados en memoria, pero no escritos en el disco: {n}{0:.0}: {e}\nLightCraft vuelve a intentarlo automáticamente; si se sale ahora, se perderán.{1:.0}",

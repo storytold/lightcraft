@@ -192,6 +192,7 @@
   "Working on {what} for {} photos…": "Processando {what} em {} fotos…",
   "{label} {index} of {n}": "{label} {index} de {n}",
   "{name} opened for editing; it is stacked with the original": "{name} aberta para edição; está empilhada com o original",
+  "{name} changed on disk and could not be read again; it was left as it was": "{name} mudou no disco e não pôde ser lido novamente; foi deixado como estava",
   "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.": "{n} alteração(ões){0:.0} não puderam ser gravadas no disco: {e}\nSe você sair agora, elas serão perdidas.{1:.0}",
   "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry": "{n} alteração(ões){:.0} salva(s) na memória, mas não gravada(s) no disco: {e} — o LightCraft tentará de novo",
   "{pid} (missing)": "{pid} (ausente)",

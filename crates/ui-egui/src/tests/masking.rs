@@ -1689,6 +1689,96 @@ fn edit_in_reports_an_editor_that_wont_open_without_failing() {
     h.settle(SETTLE);
 }
 
+/// Review of #5593: Edit In again, after an editor saved bytes this version can't read over the earlier copy (whose
+/// stored content hash is now stale), adds the render as its own photo and leaves the earlier copy as it was, a warning
+/// in the result. The app's user must be told too: the toast names the earlier copy and says it was left as it was.
+/// Before, the toast only said the new copy was opened.
+#[test]
+fn edit_in_tells_the_user_an_earlier_copy_it_could_not_read_was_left_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-ext-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    let first = h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy()}}), T);
+    assert_eq!(first["ok"], true, "{first}");
+    let first_path = first["result"]["path"].as_str().unwrap().to_string();
+    let first_name = std::path::Path::new(&first_path).file_name().unwrap().to_string_lossy().to_string();
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(!toast.contains("left as it was"), "nothing to warn about the first time: {toast}");
+    // the editor saved something this version can't decode over the first copy
+    std::fs::write(&first_path, b"saved by another editor").unwrap();
+    h.app.ui.toast = None;
+    // Edit In selects its copies: edit the original again
+    let original = first["result"]["original"].as_u64().unwrap();
+    let again =
+        h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy(), "ids": [original]}}), T);
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(again["result"]["warnings"][0]["path"], json!(first_path), "the engine warns: {again}");
+    let second = again["result"]["path"].as_str().unwrap();
+    assert_ne!(second, first_path, "{again}");
+    let second_name = std::path::Path::new(second).file_name().unwrap().to_string_lossy().to_string();
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains(&second_name), "the new copy is opened: {toast}");
+    assert!(
+        toast.contains(&format!("{first_name} changed on disk and could not be read again; it was left as it was")),
+        "the toast tells the user about the earlier copy: {toast}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
+/// Review of #5593: an older warning (Auto white balance kept) is about to expire when Edit In says an earlier copy was
+/// left as it was. The notice keeps its own reading time and drops the older warning when that expires, whose expiry is
+/// left as it was. Before, the notice's life was cut to the older warning's: it vanished half a second later.
+#[test]
+fn edit_in_notice_keeps_its_time_when_an_older_warning_is_about_to_expire() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-ext-stale-toast-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let services = Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    let first = h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy()}}), T);
+    assert_eq!(first["ok"], true, "{first}");
+    let first_path = first["result"]["path"].as_str().unwrap().to_string();
+    std::fs::write(&first_path, b"saved by another editor").unwrap();
+    let original = first["result"]["original"].as_u64().unwrap();
+    // (the harness drives the app clock: each frame sets it to `h.time`)
+    h.time = 100.0;
+    let older = "Auto white balance kept on 1 photo: the pixels could not be read.".to_string();
+    h.app.ui.kept_wb_toast = Some((older.clone(), 100.5));
+    h.app.ui.toast = Some((older.clone(), 100.5, None));
+    let again =
+        h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {"dir": dir.to_string_lossy(), "ids": [original]}}), T);
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(again["result"]["warnings"][0]["path"], json!(first_path), "{again}");
+    let shown_at = h.time;
+    let (text, until, _) = h.app.ui.toast.clone().expect("the notice shows");
+    assert!(shown_at < 100.5, "the older warning still shows when the notice comes: {shown_at}");
+    assert!(text.contains("left as it was") && !text.contains("Auto white balance kept"), "the notice is its own line: {text}");
+    let (lines, _) = crate::panels::shown_toast(&h.app.ui, shown_at).expect("both show");
+    assert!(lines.contains("left as it was") && lines.contains("Auto white balance kept"), "both, while the older one shows: {lines}");
+    assert!(until >= 100.0 + 15.0 && until <= shown_at + 15.0, "the notice keeps its own 15 s: until {until}");
+    assert_eq!(h.app.ui.kept_wb_toast, Some((older, 100.5)), "the older warning keeps its expiry");
+    // the older warning expires: the notice stays, alone, for the rest of its time
+    h.time = 101.0;
+    h.step();
+    let (text, after, _) = h.app.ui.toast.clone().expect("the notice still shows after the older warning expired");
+    assert!(text.contains("left as it was") && !text.contains("Auto white balance kept"), "{text}");
+    let (lines, _) = crate::panels::shown_toast(&h.app.ui, h.time).expect("the notice shows");
+    assert!(lines.contains("left as it was") && !lines.contains("Auto white balance kept"), "{lines}");
+    assert_eq!(after, until);
+    h.time = until - 0.5;
+    h.step();
+    assert!(h.app.ui.toast.is_some(), "still readable near the end of its time");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// Edit in PhotoCraft: a PSD copy (what PhotoCraft saves back to), handed to "PhotoCraft" for
 /// the host to find; when the host can't find it, no copy is made.
 #[test]

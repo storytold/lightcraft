@@ -194,6 +194,7 @@
   "{name} Off": "{name} vypnuto",
   "{name} On": "{name} zapnuto",
   "{name} opened for editing; it is stacked with the original": "{name} otevřeno k úpravám; je v sadě s originálem",
+  "{name} changed on disk and could not be read again; it was left as it was": "{name} se na disku změnil a nepodařilo se jej znovu načíst; zůstal beze změny",
   "{name} · {terms}": "{name} · {terms}",
   "{name} — double-click to reset it": "{name} — dvojklikem obnovíte",
   "{n} Local photo{} skipped: albums hold library photos (Add to My Photos first)": "Přeskočené místní fotografie: {n}{:.0}; alba obsahují fotografie z knihovny (nejprve přidat do mých fotografií)",

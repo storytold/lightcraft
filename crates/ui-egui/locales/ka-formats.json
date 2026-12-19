@@ -195,6 +195,7 @@
   "{name} Off": "{name}: გამორთულია",
   "{name} On": "{name}: ჩართულია",
   "{name} opened for editing; it is stacked with the original": "{name} გაიხსნა რედაქტირებისთვის; ორიგინალთან ერთ დასტაშია",
+  "{name} changed on disk and could not be read again; it was left as it was": "{name} დისკზე შეიცვალა და ხელახლა ვერ წაიკითხა; ის უცვლელად დარჩა",
   "{name} opened in the other editor": "{name} გაიხსნა სხვა რედაქტორში",
   "{name} · {terms}": "{name} · {terms}",
   "{name} — double-click to reset it": "{name} — ორმაგი დაწკაპუნებით ჩამოყრა",

@@ -111,6 +111,25 @@ pub(crate) fn fold_key(path: &str) -> String {
     path.nfd().collect::<String>().to_lowercase().to_uppercase().nfd().collect()
 }
 
+const COPY_NUMBERS: std::ops::Range<usize> = 2..1_000_000;
+
+fn numbered_name(name: &str, n: usize) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}-{n}.{ext}"),
+        None => format!("{name}-{n}"),
+    }
+}
+
+/// Is this the exported name or one of the numbered alternatives we generate on a clash?
+pub(crate) fn matches_export_name(name: &str, candidate: &str) -> bool {
+    if candidate == name {
+        return true;
+    }
+    let stem = candidate.rsplit_once('.').map_or(candidate, |(stem, _)| stem);
+    let Some(n) = stem.rsplit_once('-').and_then(|(_, n)| n.parse::<usize>().ok()) else { return false };
+    COPY_NUMBERS.contains(&n) && numbered_name(name, n) == candidate
+}
+
 fn join_path(a: &str, b: &str) -> String {
     if a.is_empty() { b.to_string() } else { format!("{}/{b}", a.trim_end_matches('/')) }
 }
@@ -296,9 +315,10 @@ impl<'a> Placer<'a> {
                 let free = if !clash(&path) {
                     Ok(path.clone())
                 } else {
-                    let (stem, ext) = e.file_name.rsplit_once('.').map_or((e.file_name.as_str(), None), |(a, b)| (a, Some(b)));
-                    let name = |n: usize| join_path(dir, &ext.map_or(format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")));
-                    (2..1_000_000).map(name).find(|p| !clash(p)).ok_or_else(|| format!("{path}: no free file name"))
+                    COPY_NUMBERS
+                        .map(|n| join_path(dir, &numbered_name(&e.file_name, n)))
+                        .find(|p| !clash(p))
+                        .ok_or_else(|| format!("{path}: no free file name"))
                 };
                 match free {
                     Ok(p) if o.conflict == Conflict::Skip && on_disk(&p) => {

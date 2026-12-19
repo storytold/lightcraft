@@ -5900,3 +5900,29 @@ fn reload_repairs_old_source_classification_without_replacing_edits() {
         assert_eq!(s.catalog.photo(id).unwrap(), &repaired);
     }
 }
+
+/// `staleContent` names library photos whose files are known to hold other bytes than their stored content hash
+/// says: a file with that hash is imported as a photo of its own instead of being skipped as their duplicate, while a
+/// match by path still counts, and a bad list is refused before anything is imported (#5593).
+#[test]
+fn import_does_not_take_a_file_for_a_copy_of_a_photo_with_a_stale_hash() {
+    let dir = temp_dir("stale-content");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&a, 3);
+    std::fs::copy(&a, &b).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let had = s.active().unwrap();
+    let r = s.execute("library.import", &json!({"paths": [b.to_string_lossy()]})).unwrap();
+    assert_eq!(r["duplicates"][0]["existing"], json!(had.0), "{r}");
+    let e = s.execute("library.import", &json!({"paths": [b.to_string_lossy()], "staleContent": ["x"]})).unwrap_err();
+    assert!(e.to_string().contains("staleContent"), "{e}");
+    assert_eq!(s.catalog.len(), 1);
+    let r = s.execute("library.import", &json!({"paths": [b.to_string_lossy()], "staleContent": [had.0]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(s.catalog.len(), 2);
+    // (by path, the photo is still the one the library has)
+    let r = s.execute("library.import", &json!({"paths": [a.to_string_lossy()], "staleContent": [had.0]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(0), "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
