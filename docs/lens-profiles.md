@@ -106,8 +106,9 @@ calibration still requires the independent geometry gates described in
 
 Fisheye and other non-rectilinear lenses get no distortion correction. For rectilinear lenses, LightCraft fits the
 distortion and lateral CA as a DNG `WarpRectilinear` polynomial. A fit that misses the error limit gets a second
-fit weighted toward its largest displacements. The accepted warp must stay within 0.001 of the half diagonal and
-preserve radial order.
+fit weighted toward its largest displacements. The accepted warp must stay within 0.001 of the half diagonal, or
+for a strong distortion within a twentieth of the displacement it removes and never more than 0.002; it must preserve
+radial order.
 
 Vignetting normally uses a DNG `FixVignetteRadial` gain polynomial. When that fit misses the 1% tolerance, the CPU
 and GPU can evaluate the calibrated attenuation directly, with the same 20× gain ceiling. This keeps distortion

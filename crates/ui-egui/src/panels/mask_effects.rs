@@ -165,7 +165,14 @@ fn action(ui: &mut egui::Ui, widget: &str, text: &str, enabled: bool, flat: bool
 /// alike) and Escape or a click away closes. `body` returns whether to close it, after a choice.
 /// The open state is kept under `key` between passes, and a popover that was not drawn on the
 /// pass before comes back closed.
-fn popover(ui: &mut egui::Ui, key: egui::Id, label: &str, opener: &egui::Response, clicked: bool, mut body: impl FnMut(&mut egui::Ui) -> bool) {
+pub(super) fn popover(
+    ui: &mut egui::Ui,
+    key: egui::Id,
+    label: &str,
+    opener: &egui::Response,
+    clicked: bool,
+    mut body: impl FnMut(&mut egui::Ui) -> bool,
+) {
     use craft::ui::contract::Bind;
     use craft::ui::popover::Popover;
     use craft::ui::runtime::focus::Initial;

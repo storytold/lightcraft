@@ -2,12 +2,14 @@
 //!
 //! Embedding a face costs a model run (tens to hundreds of milliseconds), so each region is embedded once and
 //! remembered, keyed by its photo and its box. The cache file (`face-embeddings-<model id>.bin` in the library folder,
-//! one per model, so switching back to an earlier model does not start over) belongs to one model: its header names the
-//! model and its file hash, and a file made by another model, an older format, or one with a damaged header is simply
-//! ignored and rebuilt. A file that cannot be opened or read, is over the size cap ([`MAX_FILE`]) or would not fit in the
-//! memory that is free (in [`UNKNOWN_MEMORY_LIMIT`] where the system does not say) is a failed load instead: it is left
-//! as it is, nothing is written over it (the session's new faces stay in memory and the load is tried again from time to
-//! time), and saving also refuses to grow it past the cap.
+//! one per model id, so switching back to an earlier model does not start over) belongs to one `<model id>@<sha256>`
+//! tag. When an existing file of this format carries a different tag (for instance a changed model hash), it is moved
+//! aside to `face-embeddings-<model id>.<hash>[.n].bin` rather than overwritten. Nothing reads or prunes those
+//! archives yet (each is about the size of the cache it was, which can grow beyond 1 GiB). A file of an older format or
+//! with a damaged header is simply ignored and rebuilt. A file that cannot be opened or read, is over the size cap
+//! ([`MAX_FILE`]) or would not fit in the memory that is free (in [`UNKNOWN_MEMORY_LIMIT`] where the system does not
+//! say) is a failed load instead: it is left as it is, nothing is written over it (the session's new faces stay in
+//! memory and the load is tried again from time to time), and saving also refuses to grow it past the cap.
 //! Embeddings are kept out of the catalog on purpose: they are large, rebuildable, and not comparable between models.
 //!
 //! Each face also keeps the box to cut its picture from (its "view"): the detector's box when the detector found the same
@@ -83,6 +85,11 @@ pub(crate) struct Index {
     file_matches: bool,
     /// Records were dropped ([`Index::forget_photo`]): the cache file is written fresh at the next save.
     rewrite: bool,
+    /// The mismatched cache could not be moved aside (e.g. the directory is unwritable); saves for the current
+    /// model retry the move before writing and return the failure instead of dropping pending records (note that
+    /// switching models again via [`Index::reset`] clears any unsaved records of the abandoned model if its own
+    /// flush fails).
+    archival_blocked: bool,
     /// Loading an existing cache file failed (I/O error, over-limit, or OOM): refuse to overwrite it on save.
     load_failed: bool,
     /// When a save may try the failed load again.
@@ -198,12 +205,130 @@ impl Index {
         self.skipped.clear();
         self.file_matches = false;
         self.rewrite = false;
+        self.archival_blocked = false;
         self.load_failed = false;
         self.retry_load_at = None;
         self.forgotten.clear();
         if let Some(p) = self.path.clone() {
+            // a cache written for another model (or another hash of this one) is moved aside, not
+            // overwritten, so switching never destroys the embeddings already made. The header is read
+            // bounded (not the whole file) and a failed rename is logged, not swallowed.
+            match Self::read_cache_tag(&p) {
+                Ok(Some(old)) if old.as_slice() != tag.as_bytes() => {
+                    let aside = Self::archive_path_for(&p, &old);
+                    match std::fs::rename(&p, &aside) {
+                        Ok(()) => log::info!("moved aside a faces cache written for another model: {}", aside.display()),
+                        Err(e) => {
+                            // the original still holds the old model's embeddings; do not let a later
+                            // save overwrite them. Keep the path so a retry can move it once the directory
+                            // is writable again, and report the failure instead of dropping records.
+                            log::warn!("could not move aside a mismatched faces cache {}; keeping it in place: {e}", p.display());
+                            self.archival_blocked = true;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // the header could not be read, so it is not known whether the file holds another
+                    // model's embeddings: do not let a save overwrite it until a retry can tell
+                    log::warn!("could not read the header of the faces cache {}; keeping it in place: {e}", p.display());
+                    self.archival_blocked = true;
+                }
+            }
             self.load(&p);
         }
+    }
+
+    /// Read just the cache header (bounded, not the whole file) and return its model tag: `None` when there is no
+    /// file or it is not a cache of this format, an error when it could not be read.
+    fn read_cache_tag(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        // a link to a device or a FIFO is refused without blocking
+        let f = match lightcraft_catalog::safe_file::open_regular_max(path, u64::MAX) {
+            Ok((f, _)) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut buf = Vec::with_capacity(512);
+        f.take(512).read_to_end(&mut buf)?;
+        Ok(Self::cache_tag(&buf))
+    }
+
+    /// A fixed 64-bit FNV-1a hash of a model tag, used to name a cache moved aside.
+    fn tag_hash(tag: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in tag {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// First non-existing `face-embeddings-<id>.<hash>[.n].bin` archive path for `tag`.
+    fn archive_path_for(path: &Path, tag: &[u8]) -> PathBuf {
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let hash = Self::tag_hash(tag);
+        let mut aside = path.with_file_name(format!("{stem}.{hash:016x}.bin"));
+        for n in 1u32.. {
+            if !aside.exists() {
+                break;
+            }
+            aside = path.with_file_name(format!("{stem}.{hash:016x}.{n}.bin"));
+        }
+        aside
+    }
+
+    /// Retry moving a mismatched cache aside after a failed archival. On success the path is writable
+    /// again and the index is no longer blocked; the failure is returned otherwise so the caller keeps the
+    /// pending records.
+    fn retry_archival(&mut self) -> std::io::Result<()> {
+        let Some(p) = self.path.clone() else {
+            return Ok(());
+        };
+        let old = match Self::read_cache_tag(&p)? {
+            Some(old) if old.as_slice() != self.tag.as_bytes() => old,
+            // no file, or not a cache of this format: nothing to move aside
+            None => {
+                self.archival_blocked = false;
+                return Ok(());
+            }
+            // the file belongs to this model after all (it could not be read at the switch): it is loaded, with this
+            // session's faces kept on top, by the retry of a failed load
+            Some(_) => {
+                self.archival_blocked = false;
+                if !self.load_failed {
+                    self.load_failed = true;
+                    self.retry_load_at = None;
+                }
+                return Ok(());
+            }
+        };
+        let aside = Self::archive_path_for(&p, &old);
+        match std::fs::rename(&p, &aside) {
+            Ok(()) => {
+                log::info!("moved aside a faces cache written for another model: {}", aside.display());
+                self.archival_blocked = false;
+                Ok(())
+            }
+            // the cache is gone, so there is nothing to archive: let the fresh write proceed
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.archival_blocked = false;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The model tag a cache file was written for, or `None` when it is not a cache of this format.
+    fn cache_tag(bytes: &[u8]) -> Option<Vec<u8>> {
+        let rest = bytes.strip_prefix(MAGIC)?;
+        let (v, rest) = rest.split_first()?;
+        if *v != VERSION {
+            return None;
+        }
+        let (l, rest) = rest.split_at_checked(2)?;
+        let taglen = usize::from(u16::from_le_bytes([l[0], l[1]]));
+        let (tag, _) = rest.split_at_checked(taglen)?;
+        Some(tag.to_vec())
     }
 
     /// The load failed: nothing of the file is kept, and saving leaves it alone until a later load succeeds.
@@ -366,6 +491,14 @@ impl Index {
         };
         if !self.has_unsaved() {
             return Ok(());
+        }
+        // a blocked archival is retried before writing; the failure is returned so the pending records
+        // are kept rather than dropped
+        if self.archival_blocked
+            && let Err(e) = self.retry_archival()
+        {
+            // a cache that could not be read at all fails both ways: the load failure is the one reported
+            return Err(if self.load_failed { std::io::Error::other(LOAD_FAILED_MESSAGE) } else { e });
         }
         // a cache that could not be loaded is not written over; it is loaded again from time to time
         self.retry_load(&path);
@@ -614,11 +747,12 @@ mod tests {
         let mut again = Index::default();
         again.reset("n@def", 4, Some(path.clone()));
         assert_eq!(again.len(), 1);
+        // capture the bytes before the switch moves the old model's file aside
+        let bytes = std::fs::read(&path).unwrap();
         let mut old = Index::default();
         old.reset("m@abc", 3, Some(path.clone()));
         assert_eq!(old.len(), 0, "the old model's records are gone");
         // a torn last record loses only that record
-        let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() - 5]).unwrap();
         let mut torn = Index::default();
         torn.reset("n@def", 4, Some(path.clone()));
@@ -735,6 +869,41 @@ mod tests {
     }
 
     #[test]
+    fn switching_tags_archives_the_old_cache_without_overwriting_earlier_archives() {
+        let dir = std::env::temp_dir().join(format!("lc-faces-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let emb = dir.join("face-embeddings-m.bin");
+
+        let mut a = Index::default();
+        a.reset("m@v1", 3, Some(emb.clone()));
+        a.insert(1, &rect(0.1), vec![1.0, 0.0, 0.0]);
+        a.save().unwrap();
+        let v1_bytes = std::fs::read(&emb).unwrap();
+
+        // First switch: m@v1 -> m@v2 archives m@v1 with its original contents.
+        a.reset("m@v2", 3, Some(emb.clone()));
+        let archive0 = dir.join(format!("face-embeddings-m.{:016x}.bin", Index::tag_hash(b"m@v1")));
+        assert_eq!(std::fs::read(&archive0).unwrap(), v1_bytes);
+        a.insert(2, &rect(0.2), vec![0.0, 1.0, 0.0]);
+        a.save().unwrap();
+
+        // Switch back to m@v1 and write a smaller/different cache, then switch to m@v2 again:
+        // the second archive of m@v1 must pick `.1.bin` and leave the first archive intact.
+        a.reset("m@v1", 3, Some(emb.clone()));
+        a.insert(3, &rect(0.3), vec![0.0, 0.0, 1.0]);
+        a.save().unwrap();
+        let v1_second = std::fs::read(&emb).unwrap();
+        assert_ne!(v1_second, v1_bytes);
+
+        a.reset("m@v2", 3, Some(emb.clone()));
+        let archive1 = dir.join(format!("face-embeddings-m.{:016x}.1.bin", Index::tag_hash(b"m@v1")));
+        assert_eq!(std::fs::read(&archive0).unwrap(), v1_bytes, "first archive must stay untouched");
+        assert_eq!(std::fs::read(&archive1).unwrap(), v1_second, "second switch picks .1.bin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn large_index_spanning_multiple_read_buffers_loads_and_appends() {
         let dir = std::env::temp_dir().join(format!("lc-faces-stream-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -763,6 +932,71 @@ mod tests {
         assert_eq!(c.get(0, &rect(0.1)).map(|e| e[0]), Some(0.0));
         assert_eq!(c.get((count - 1) as u64, &rect(0.1)).map(|e| e[0]), Some((count - 1) as f32));
         assert_eq!(c.get(count as u64, &rect(0.2)).map(|e| e[0]), Some(42.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_archival_keeps_pending_records_and_retries_on_later_save() {
+        let dir = std::env::temp_dir().join(format!("lc-faces-archival-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let emb = dir.join("face-embeddings-m.bin");
+
+        let mut a = Index::default();
+        a.reset("m@v1", 3, Some(emb.clone()));
+        a.insert(1, &rect(0.1), vec![1.0, 0.0, 0.0]);
+        a.save().unwrap();
+        let v1_bytes = std::fs::read(&emb).unwrap();
+
+        // Block renaming `emb` while still allowing `read_cache_tag` to read it (`FILE_SHARE_READ` = 1 on Windows; read-only dir on Unix).
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            Some(std::fs::OpenOptions::new().read(true).share_mode(1).open(&emb).unwrap())
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // root ignores directory permission bits: then nothing blocks the rename, so the test cannot run
+            let probe = dir.join("probe");
+            if std::fs::File::create(&probe).is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                lightcraft_testkit::skip!(System, "running as root: a read-only folder can still be written");
+                return;
+            }
+        }
+
+        a.reset("m@v2", 3, Some(emb.clone()));
+        assert!(a.archival_blocked);
+        // With nothing pending yet, save() is a no-op and does not error.
+        a.save().unwrap();
+
+        // Once records are pending, save() returns Err and keeps both the old cache and unsaved records.
+        a.insert(2, &rect(0.2), vec![0.0, 1.0, 0.0]);
+        assert!(a.save().is_err());
+        assert!(a.has_unsaved());
+        assert_eq!(std::fs::read(&emb).unwrap(), v1_bytes, "old cache must not be overwritten");
+
+        // Unblock archival: next save() moves v1 aside and writes v2.
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        a.save().unwrap();
+        assert!(!a.archival_blocked);
+        assert!(!a.has_unsaved());
+        let archive = dir.join(format!("face-embeddings-m.{:016x}.bin", Index::tag_hash(b"m@v1")));
+        assert_eq!(std::fs::read(&archive).unwrap(), v1_bytes);
+
+        let mut verify = Index::default();
+        verify.reset("m@v2", 3, Some(emb));
+        assert_eq!(verify.get(2, &rect(0.2)).map(|e| e.to_vec()), Some(vec![0.0, 1.0, 0.0]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -987,7 +1221,7 @@ pub(crate) struct FacesState {
     pub queue_stamp: Option<u64>,
     /// When the index was last written to its cache file by the background pump.
     pub saved_at: Option<std::time::Instant>,
-    /// Bumped when another library is opened: what a worker was making for the old one is dropped.
+    /// Bumped when prepared jobs no longer belong to the current scan.
     pub epoch: u64,
     /// Photos already searched for faces.
     pub scanned: Scanned,
@@ -1010,21 +1244,50 @@ impl FacesState {
 
     /// Another library is being opened: what was learned about the old one is saved when it can be (faces whose save
     /// fails are dropped, with a warning in the log), and nothing of it is kept (photo ids are only unique within a
-    /// library). The loaded model stays; the index is reloaded for the new library.
+    /// library). The index is reloaded for the new library.
     pub fn library_changed(&mut self) {
         self.suggestions = None;
         self.index.reset("", 0, None);
         self.scanned.reset(None);
         self.scan_failed.clear();
+        self.model_changed();
+        self.saved_at = None;
+        self.last_save_error = None;
+    }
+
+    /// Stop using the old recogniser immediately. The next pump must check the new choice
+    /// even if it just checked the old one or was waiting to retry a missing model.
+    pub fn model_changed(&mut self) {
         self.embedder = None;
         self.checked = None;
+        self.enabled_seen = None;
+        self.retry_at = None;
+        self.reset_scan();
+    }
+
+    /// Discard the reserve before any more of the old scan's files are opened. Keep the
+    /// same pool so work already running still counts towards the memory limit.
+    pub fn reset_scan(&mut self) {
         self.queue.clear();
         self.queue_stamp = None;
         self.in_flight.clear();
-        self.retry_at = None;
-        self.saved_at = None;
-        self.last_save_error = None;
+        self.task = None;
+        self.peak = 0;
+        self.invalidate_jobs();
+    }
+
+    /// An edit moved a reserved file or changed its library membership. Rebuild just the
+    /// bounded reserve from the new catalog, keeping the backlog and the progress row.
+    pub fn requeue_reserve(&mut self) {
+        self.queue.extend(self.in_flight.drain());
+        self.invalidate_jobs();
+    }
+
+    fn invalidate_jobs(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        if let Some(worker) = &self.worker {
+            worker.set_epoch(self.epoch);
+        }
     }
 
     /// Photo `id`'s file was replaced by other content: the faces made from the old pixels are dropped and the photo is

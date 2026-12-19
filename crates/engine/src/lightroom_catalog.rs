@@ -952,11 +952,26 @@ fn file_import_look(p: &Photo) -> Arc<lightcraft_develop::DevelopSettings> {
 
 /// An untouched record made from the catalog's row alone (`wanted`) has no file to read: it still gets what a file
 /// import gives its kind (a raw's sharpening and colour noise reduction, the user's default preset). Only the develop
-/// settings and import look: the metadata defaults go to every record alike, not to these alone.
-fn offline_import_defaults(s: &crate::Session, p: &mut Photo, wanted: bool) {
-    if wanted {
-        crate::import::apply_import_look(s, p);
+/// settings and import look: the metadata defaults go to every record alike, not to these alone. Returns whether the
+/// record kept its own profile because the default preset's is made for another camera, as a file import says.
+fn offline_import_defaults(s: &crate::Session, p: &mut Photo, wanted: bool) -> bool {
+    wanted && crate::import::apply_import_look(s, p)
+}
+
+/// Puts `p` back to the look a file import gives it ([`file_import_look`]), unedited, when `untouched` (the other app
+/// marks it untouched); returns whether it did.
+fn back_to_file_import_look(p: &mut Photo, untouched: bool) -> bool {
+    if untouched {
+        p.develop = file_import_look(p);
+        p.edited = None;
     }
+    untouched
+}
+
+/// Whether the library photo a catalogue row resolves to (`existing_id`) already kept its own profile before the row:
+/// as an earlier row of this import left it (`kept`), else as this import's file step left it (`files`).
+fn kept_before_row(existing_id: Option<PhotoId>, kept: &HashMap<PhotoId, bool>, files: &crate::import::ImportReport) -> bool {
+    existing_id.and_then(|id| kept.get(&id).copied()).unwrap_or_else(|| existing_id.is_some_and(|id| files.kept_own_profile_photos.contains(&id.0)))
 }
 
 /// Lightroom doesn't count a crop as a develop adjustment, so an untouched photo still takes the crop of
@@ -1466,7 +1481,14 @@ struct XmpShape {
     untouched: bool,
 }
 
-fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFrame, shape: XmpShape, now: &str) -> Result<(), String> {
+fn merge_catalog_xmp(
+    p: &mut Photo,
+    xmp: &str,
+    frame: lightcraft_meta::RegionFrame,
+    shape: XmpShape,
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    now: &str,
+) -> Result<crate::sidecar::Merged, String> {
     let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
     let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
     if untouched {
@@ -1489,11 +1511,20 @@ fn merge_catalog_xmp(p: &mut Photo, xmp: &str, frame: lightcraft_meta::RegionFra
         strip_xmp_sentinels(partial);
         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
     }
-    crate::sidecar::merge_into(p, &sc, now);
+    let merged = crate::sidecar::merge_into(p, &sc, luts, now);
     if upright {
         std::mem::swap(&mut p.width, &mut p.height);
     }
-    Ok(())
+    Ok(merged)
+}
+
+/// When the catalog's packet for `p` was read into it (`read`; [`crate::sidecar::merge_into`] records the profile the
+/// photo then had, [`lightcraft_catalog::Photo::sidecar_read_profile`]): the profile the photo has once the import's
+/// settings are all in is the one a later sidecar save compares with.
+fn profile_after_catalog_read(p: &mut Photo, read: bool) {
+    if read && let Some(at_read) = p.sidecar_read_profile.as_mut() {
+        *at_read = p.develop.profile.id.clone();
+    }
 }
 
 /// Lightroom's own caption, over the cached packet's (which can lack it or be older, #4043).
@@ -1527,6 +1558,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = 0;
+    // (per photo: two catalogue rows that resolve to one photo of the library count it once, as it stands after both)
+    let mut kept_own_profile: std::collections::HashMap<PhotoId, bool> = std::collections::HashMap::new();
     // Library photos in Recently Deleted that a catalog photo matched: they stay there (only an
     // import of the files themselves brings a photo back, see `OnDeleted`), and the report says so.
     let mut in_trash = HashSet::new();
@@ -1536,6 +1569,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+    // Files more than one row names: only those rows can resolve to the same library photo (a library photo is found
+    // by its file's path, see `existing_id`), so only their photos are kept staged in `planned` for the next row.
+    let repeated_paths: HashSet<_> = {
+        let mut seen = HashSet::new();
+        data.photos.iter().map(|p| key(&p.path)).filter(|k| !seen.insert(k.clone())).collect()
+    };
     let mut default_denoiser = None;
     for src in photos {
         let master = number(&src.image, "masterImage");
@@ -1557,11 +1596,25 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
         // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
         let mut offline = false;
+        // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`. A photo this
+        // import's file step made starts from what that step gave it: its default preset or sidecar may have named a
+        // profile made for another camera, which the steps below keep unless the catalogue gives it another)
+        // (an earlier row of this import that resolved to the same photo is where this one starts from: what it kept
+        // stays kept unless this row changes the profile)
+        let from_file_step = kept_before_row(existing_id, &kept_own_profile, &files);
+        let mut kept = from_file_step;
+        // (whether the library's record had edits before this import: an earlier row of it that edited the photo
+        // doesn't make this row keep that row's settings as the photo's own)
+        let mut stored_edited = false;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
                 in_trash.insert(id.id);
             }
-            (**id).clone()
+            stored_edited = id.edited.is_some();
+            // an earlier row of this import that resolved to the same photo staged it: this row starts from what that
+            // row gave it (profile, settings, metadata, keywords…), so the rows compose in order instead of this one
+            // putting the stored photo back over the earlier row's ops
+            planned.get(&id.id).cloned().unwrap_or_else(|| (**id).clone())
         } else if master != 0 {
             let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
             let mut p = planned
@@ -1574,11 +1627,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.copy_name = Some(text(&src.image, "copyName").to_string());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
-            if src.untouched {
-                // an untouched copy has its master's import look, not the edits the master was given
-                p.develop = file_import_look(&p);
-                p.edited = None;
-            }
+            // an untouched copy has its master's import look, not the edits the master was given
+            back_to_file_import_look(&mut p, src.untouched);
             p
         } else if let Some((duplicate, file)) =
             duplicates.get(&key(&src.path)).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta)))
@@ -1616,7 +1666,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 let m = &duplicate.meta;
                 let meta = lightcraft_catalog::Meta {
                     camera: m.camera.clone(),
+                    // (its maker too: the camera rule of a profile made for one camera reads which words are the
+                    // maker's from it, and it names the lens's maker)
+                    make: m.make.clone(),
                     lens: m.lens.clone(),
+                    lens_make: m.lens_make.clone(),
                     focal_mm: m.focal_mm,
                     aperture: m.aperture,
                     shutter: m.shutter.clone(),
@@ -1629,7 +1683,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // as a file import of it: its file's metadata and capture time, the import defaults
             // (as-shot white balance, embedded lens corrections, the default preset), its XMP
             // sidecar; the catalog's settings and metadata apply on top
-            crate::import::start_from_file(s, &mut p, file, &now);
+            crate::import::start_from_file(s, &mut p, file, &now, &mut kept);
             p
         } else {
             let id = s.catalog.alloc_photo_id();
@@ -1653,22 +1707,23 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
             p.kind = lightcraft_catalog::MediaKind::Video;
         }
-        offline_import_defaults(s, &mut p, offline && src.untouched);
+        // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
+        kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
-        let keep_develop = existing_id.is_some() && p.edited.is_some() && !update_existing;
+        let keep_develop = existing_id.is_some() && stored_edited && !update_existing;
         let previous_develop = (p.develop.clone(), p.edited.clone());
         if keep_develop {
             preserved += 1;
         }
-        if existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched {
-            // the catalog's settings replace the photo's, and an untouched photo's are a file import's (one
-            // this run just added already has them, its XMP sidecar's settings included)
-            p.develop = file_import_look(&p);
-            p.edited = None;
-        }
+        // the catalog's settings replace the photo's, and an untouched photo's are a file import's (one this run just
+        // added already has them, its XMP sidecar's settings included). (Its import look is what an earlier import gave
+        // it: nothing this one carried, an earlier row's included, is left on it to have been kept.)
+        let reset = existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched;
+        kept &= !back_to_file_import_look(&mut p, reset);
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
+        let mut read_xmp = false;
         if !src.xmp.is_empty() {
             let stored_frame = s.xmp.region_frame;
             // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
@@ -1678,8 +1733,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     && p.width != p.height
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
             let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
-            if let Err(e) = merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &now) {
-                warnings.push(format!("image {} XMP: {e}", src.source_id));
+            let before = p.develop.profile.clone();
+            match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
+                Ok(merged) => {
+                    read_xmp = true;
+                    kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile);
+                }
+                Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
         }
         // Lightroom's own caption, over the cached packet's (which can lack it or be older)
@@ -1711,7 +1771,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             ) {
                 Ok((partial, _)) if src.untouched => untouched_crop(&mut p, &partial, &now),
                 Ok((partial, unknown)) => {
-                    p.develop = Arc::new(lightcraft_develop::apply_partial(&p.develop, &partial, 1.0));
+                    let mut next = lightcraft_develop::apply_partial(&p.develop, &partial, 1.0);
+                    let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
+                    kept = crate::presets::still_kept(kept, &p.develop.profile, &next.profile, fitted);
+                    p.develop = Arc::new(next);
                     p.edited = Some(now.clone());
                     if !unknown.is_empty() {
                         unmapped.insert(src.source_id, unknown);
@@ -1722,7 +1785,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
         if keep_develop {
             (p.develop, p.edited) = previous_develop;
+            // (nothing was carried onto the record's own settings: what it has is what it had, the file step's for a
+            // photo that step made)
+            kept = from_file_step;
         }
+        profile_after_catalog_read(&mut p, read_xmp);
+        kept_own_profile.insert(p.id, kept);
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
         // Import still joins the library, and a virtual copy must inherit that membership.
@@ -1738,16 +1806,25 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
             p.captured = None;
         }
-        // Only virtual-copy masters need a second owned photo while operations are staged.
-        // Keeping every photo here doubled the new-record working set on large catalogs.
-        if copy_masters.contains(&src.source_id) {
-            planned.insert(photo_id, p.clone());
-        }
-        if let Some(old) = s.catalog.photo(p.id) {
-            if old.kind != p.kind {
+        // Only virtual-copy masters, and library photos more than one row resolves to, need a second owned photo while
+        // operations are staged. Keeping every photo here doubled the new-record working set on large catalogs.
+        // (an earlier row's staging of the photo, which this row started from: the batch holds it once this row's ops
+        // follow its)
+        let earlier = if copy_masters.contains(&src.source_id) || (existing_id.is_some() && repeated_paths.contains(&key(&src.path))) {
+            planned.insert(photo_id, p.clone())
+        } else {
+            None
+        };
+        if let Some(stored) = s.catalog.photo(p.id).cloned() {
+            // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
+            // (its ops come before this row's), else the stored record. Every before/after comparison below goes
+            // through it, so a field an earlier row set and this row sets back is changed back. (Whether the library
+            // keeps its own edits is decided above, from the stored record.)
+            let before = earlier.map_or(stored, Arc::new);
+            if before.kind != p.kind {
                 // Repair older imports with existing reversible operations. Removing just the
                 // record leaves album/stack membership intact; the enclosing batch is atomic.
-                let mut repaired = (**old).clone();
+                let mut repaired = (*before).clone();
                 repaired.kind = p.kind;
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
             }
@@ -1763,6 +1840,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Op::SetCaptured { id: p.id, captured: p.captured.clone() },
             ]);
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
+            ops.extend(
+                (before.sidecar_read_profile != p.sidecar_read_profile)
+                    .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
+            );
         } else {
             imported += 1;
             ops.push(Op::AddPhoto { photo: Box::new(p) });
@@ -1774,10 +1855,14 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         s.commit("Import Lightroom Catalog", Op::Batch { ops })?;
     }
     s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
-    Ok(AppliedImport {
-        report: json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved,"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
-        index: index.clone(),
-    })
+    let mut report = json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved,"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids});
+    // (photos that kept their own profile, the one the default preset, the sidecar or the catalogue carried being made
+    // for another camera, as a file import says)
+    let kept_own_profile = kept_own_profile.values().filter(|k| **k).count();
+    if kept_own_profile > 0 {
+        report["keptOwnProfile"] = Value::from(kept_own_profile);
+    }
+    Ok(AppliedImport { report, index: index.clone() })
 }
 
 /// The collection set a Lightroom collection's album goes into (`None`: the top level), and whether that isn't its

@@ -1090,7 +1090,10 @@ impl Session {
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
         let profiles = on_disk.then(|| dir.join("Profiles"));
-        self.lut_profiles = prefs.lut_profiles;
+        // (an id is trusted from here on: one that can't name its copy in Profiles/ is refused, not kept to be written through)
+        let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
+        self.lut_profiles = luts;
+        settings.warnings.extend(refused);
         crate::cmd::lut_profiles::register_all(self, profiles.as_deref());
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());

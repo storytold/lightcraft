@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 
+mod clipboard;
+pub(crate) use clipboard::{can_copy_photo, clipboard_option, copy_photo, is_copying};
+
 pub struct ExportTask {
     pub total: usize,
     /// Photos started so far and the file in progress.
