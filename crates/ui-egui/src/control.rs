@@ -165,6 +165,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "hoverPreview": app.hover_preview.as_ref().map(|h| h.label.clone()),
         "status": app.ui.status,
         "copied": app.copied,
+        "clipboardPhoto": app.clipboard_photo,
         "notices": app.notices.iter().map(|n| &n.text).collect::<Vec<_>>(),
         // the heading (English key) of the notice on screen, the first in the queue unless a quit prompt
         // or the previous library's low-disk notice keeps it off screen
@@ -539,6 +540,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.collapsed_sidebar.clear();
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
+                    u.keep_second_compare(&app.ui);
                     u.metadata_failed_toast = app.ui.metadata_failed_toast.clone();
                     u.second_follow = app.ui.second_follow;
                     u.masks_hidden = app.ui.masks_hidden.clone();

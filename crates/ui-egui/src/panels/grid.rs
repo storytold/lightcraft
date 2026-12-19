@@ -739,6 +739,7 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
 /// [`lightcraft_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
 /// network share is the difference between reading every file whole and reading a preview each.
 pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32) {
+    app.renderer.thumbs_in_use.insert(id);
     // A slider drag changes the photo every frame: its thumbnail follows once the drag ends, so its
     // renders (a raw decode the first time) don't compete with the loupe's drafts.
     if app.session.interaction.as_ref().is_some_and(|i| i.photo == id) && app.renderer.thumb(id).is_some() {
@@ -879,7 +880,7 @@ pub(crate) fn cell_description(app: &LightcraftApp, photo: &lightcraft_catalog::
     spoken
 }
 
-fn paint_cell_thumbnail(
+pub(super) fn paint_cell_thumbnail(
     app: &mut LightcraftApp,
     p: &egui::Painter,
     t: &Tokens,
@@ -987,11 +988,11 @@ fn cell_interaction(
     }
 }
 
-struct ThumbFlags {
-    state: lightcraft_engine::SelectionState,
-    onscreen: bool,
-    ppp: f32,
-    aspect: f32,
+pub(super) struct ThumbFlags {
+    pub state: lightcraft_engine::SelectionState,
+    pub onscreen: bool,
+    pub ppp: f32,
+    pub aspect: f32,
 }
 
 /// How `cell` is drawn: the layout, whether it is on screen, the pixel scale, and the photo's stack position.
