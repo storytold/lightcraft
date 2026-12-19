@@ -13,7 +13,13 @@ fn photo(id: u64, file: &str) -> Photo {
 }
 
 fn face(name: &str) -> Region {
-    Region { rect: Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 }, kind: RegionKind::Face, name: Some(name.into()), description: None }
+    Region {
+        rect: Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 },
+        kind: RegionKind::Face,
+        name: Some(name.into()),
+        description: None,
+        rejected: Vec::new(),
+    }
 }
 
 /// Photos whose text is hard on a lower-casing shortcut: Unicode that changes length or depends on

@@ -79,6 +79,11 @@ pub(crate) struct Suggestions {
     published: Vec<(Key, f32)>,
     published_next: usize,
     deferred: bool,
+    /// Faces said not to be this person: a candidate more like one of them than like the person comes after the others.
+    counter: Vec<(Key, Arc<[f32]>)>,
+    /// Whether a candidate (as embedded then) is more like a counter-example than like the person, worked out once per
+    /// candidate and set of counter-examples.
+    like_counter: HashMap<Key, (Arc<[f32]>, bool)>,
 }
 
 impl Suggestions {
@@ -94,7 +99,60 @@ impl Suggestions {
             published: Vec::new(),
             published_next: 0,
             deferred: false,
+            counter: Vec::new(),
+            like_counter: HashMap::new(),
         }
+    }
+
+    /// The faces said not to be this person, as counter-examples; what was worked out for the old ones is forgotten
+    /// when they changed.
+    pub fn set_counter_examples(&mut self, counter: Vec<(Key, Arc<[f32]>)>) {
+        let same = counter.len() == self.counter.len()
+            && counter.iter().zip(&self.counter).all(|((k, e), (old_k, old_e))| k == old_k && Arc::ptr_eq(e, old_e));
+        if !same {
+            self.counter = counter;
+            self.like_counter.clear();
+        }
+    }
+
+    /// The published faces at or above `threshold`, each with whether it is more like a counter-example than like the
+    /// person; those come after the others (each part best first), and then the list is cut to `limit`, so they give way
+    /// to the others.
+    pub fn results_after_counter_examples(&mut self, threshold: f32, limit: usize) -> Vec<(&Face, f32, bool)> {
+        let shown: Vec<(Key, f32)> = self.published.iter().filter(|(_, score)| *score >= threshold).copied().collect();
+        let mut flags = Vec::with_capacity(shown.len());
+        for (key, score) in &shown {
+            let Some(face) = self.candidate(key) else {
+                flags.push(false);
+                continue;
+            };
+            let embedding = face.embedding.clone();
+            let known = self.like_counter.get(key).filter(|(e, _)| Arc::ptr_eq(e, &embedding)).map(|(_, like)| *like);
+            let like = known.unwrap_or_else(|| {
+                // more like one face that is not them than like them (their best two, as the score is)
+                self.counter.iter().any(|(_, c)| cosine(&embedding, c).is_some_and(|v| v > *score))
+            });
+            if known.is_none() && !self.counter.is_empty() {
+                self.like_counter.insert(*key, (embedding, like));
+            }
+            flags.push(like);
+        }
+        let mut order: Vec<usize> = (0..shown.len()).collect();
+        // stable: each part keeps its order, best first
+        order.sort_by_key(|&i| flags.get(i).copied().unwrap_or(false));
+        order
+            .into_iter()
+            .take(limit)
+            .filter_map(|i| {
+                let (key, score) = shown.get(i)?;
+                Some((self.candidate(key)?, *score, flags.get(i).copied().unwrap_or(false)))
+            })
+            .collect()
+    }
+
+    fn candidate(&self, key: &Key) -> Option<&Face> {
+        let index = self.candidates.binary_search_by_key(key, |candidate| candidate.face.key).ok()?;
+        Some(&self.candidates.get(index)?.face)
     }
 
     /// Removing an example only invalidates candidates whose shortlist no longer proves their best two.
@@ -250,6 +308,9 @@ impl Suggestions {
         (self.next, self.candidates.len())
     }
 
+    /// The published faces at or above `threshold`, best first, at most `limit`, without the counter-examples' order
+    /// ([`Self::results_after_counter_examples`] is what `faces.person` shows).
+    #[cfg(test)]
     pub fn results(&self, threshold: f32, limit: usize) -> Vec<(&Face, f32)> {
         self.published
             .iter()

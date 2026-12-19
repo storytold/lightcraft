@@ -684,15 +684,19 @@ pub enum Editor {
     Cancel,
     /// The offer to set up recognition was pressed.
     Setup,
+    /// **Not …** was pressed: the face is not the person it was suggested to be.
+    Reject(String),
 }
 
 /// The inline name box under a face: type a name (completed from the people already named), pick one of the
 /// suggestions, Enter to confirm, Escape to cancel. While recognition is not set up it offers the next step (`setup`).
+/// For an unnamed face with a `suggested` name it also offers **Not …**, to say the face is not them.
 pub fn name_editor(
     ctx: &egui::Context,
     at: egui::Pos2,
     edit: &mut crate::state::NameEdit,
     candidates: &[(String, f32)],
+    suggested: Option<&str>,
     people: &[String],
     setup: Setup,
 ) -> Editor {
@@ -748,6 +752,16 @@ pub fn name_editor(
                 control_response(ui, format!("faceName:pick:{name}"), &b.response);
                 if !measuring(ui) && b.clicked() {
                     outcome = Editor::Submit(name);
+                }
+            }
+            if let Some(who) = suggested {
+                let label = crate::i18n::tr_format!("Not {name}", name = who);
+                let tip = crate::i18n::tr("Never suggest this name for this face again (Undo takes it back)");
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 24.0), egui::Sense::hover());
+                let b = Button::new(label).id_salt("face-name-reject").variant(craft::theme::Variant::GHOST).tooltip(tip).show_at(ui, rect);
+                control_response(ui, "faceName:reject", &b.response);
+                if !measuring(ui) && b.clicked() {
+                    outcome = Editor::Reject(who.to_string());
                 }
             }
             if let Some(label) = setup.short() {

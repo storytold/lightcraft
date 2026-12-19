@@ -709,13 +709,13 @@ fn op_variants_are_versioned() {
             Op::SetSidecarReadProfile { .. } => 23,
         }
     }
-    /// v25: `Meta.film_stock`, `film_camera` and `film_lens`.
+    /// v26: `Region.rejected`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
     /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
     /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 25;
+    const NEWEST_FIELDS: u32 = 26;
     let newest = since(&Op::SetSidecarReadProfile { id: PhotoId(1), profile: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1728,4 +1728,45 @@ fn film_search_tokens_wait_for_the_format_22_snapshot() {
             assert_eq!(journal.append(&[op]).is_ok(), accepted, "{search:?}");
         }
     }
+}
+
+/// A name rejected for a face is a field an older build would drop without saying so (and then suggest the name again):
+/// a library whose upgrade is deferred journals none, and once upgraded the rejection replays.
+#[test]
+fn rejected_names_wait_for_the_upgrade_and_then_replay() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(25, &base, ""));
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    meta.regions.push(lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.4, y1: 0.5 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: None,
+        description: None,
+        rejected: vec!["Ann".into()],
+    });
+    let change = Op::SetMeta { id, meta: Box::new(meta.clone()) };
+    let mut added = (**catalog.photo(id).unwrap()).clone();
+    added.meta = meta.clone();
+    for op in [change.clone(), Op::Batch { ops: vec![change.clone()] }, Op::AddPhoto { photo: Box::new(added) }] {
+        assert!(journal.needs_snapshot_for(std::slice::from_ref(&op)), "a rejection needs the upgrade first");
+        assert!(journal.append(std::slice::from_ref(&op)).is_err());
+    }
+    // a face without rejections is what a format-25 build reads already
+    let mut plain = meta.clone();
+    plain.regions.iter_mut().for_each(|r| r.rejected.clear());
+    assert!(!journal.needs_snapshot_for(&[Op::SetMeta { id, meta: Box::new(plain) }]));
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(25));
+    assert!(!journal.needs_snapshot_for(std::slice::from_ref(&change)));
+    journal.append(std::slice::from_ref(&change)).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().meta.regions.last().map(|r| r.rejected.clone()), Some(vec!["Ann".to_string()]));
 }

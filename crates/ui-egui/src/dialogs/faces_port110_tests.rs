@@ -163,16 +163,16 @@ fn inline_name_typing_submits_trimmed_text_and_escape_cancels() {
     let mut frames = Frames::new();
     let mut edit = NameEdit { fresh: true, ..Default::default() };
     let mut outcome = Editor::Open;
-    frames.settle(|ui| outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &[], Setup::Running));
+    frames.settle(|ui| outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], None, &[], Setup::Running));
     frames.frame(vec![Event::Text("  Ada  ".into())], |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &[], Setup::Running);
+        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], None, &[], Setup::Running);
     });
     frames.frame(key(Key::Enter), |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &[], Setup::Running);
+        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], None, &[], Setup::Running);
     });
     assert!(matches!(&outcome, Editor::Submit(name) if name == "Ada"));
     frames.frame(key(Key::Escape), |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], &[], Setup::Running);
+        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &[], None, &[], Setup::Running);
     });
     assert!(matches!(outcome, Editor::Cancel));
 }
@@ -183,13 +183,31 @@ fn inline_suggestion_and_setup_link_keep_their_distinct_actions() {
     let mut edit = NameEdit { fresh: true, ..Default::default() };
     let candidates = vec![("Ada".into(), 0.95)];
     let mut outcome = Editor::Open;
-    frames.settle(|ui| outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, &[], Setup::GetModel));
+    frames.settle(|ui| outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, None, &[], Setup::GetModel));
     frames.click("faceName:pick:Ada", PointerButton::Primary, 0.0, |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, &[], Setup::GetModel);
+        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, None, &[], Setup::GetModel);
     });
     assert!(matches!(&outcome, Editor::Submit(name) if name == "Ada"));
     frames.click("faces:setup", PointerButton::Primary, 0.0, |ui| {
-        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, &[], Setup::GetModel);
+        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, None, &[], Setup::GetModel);
     });
     assert!(matches!(outcome, Editor::Setup));
+}
+
+/// For an unnamed face with a suggestion, **Not …** says the face is not that person (#3249), apart from picking a name.
+#[test]
+fn inline_not_rejects_the_suggested_name_and_is_offered_only_with_one() {
+    let mut frames = Frames::new();
+    let mut edit = NameEdit { fresh: true, ..Default::default() };
+    let candidates = vec![("Ada".into(), 0.95), ("Bea".into(), 0.6)];
+    let mut outcome = Editor::Open;
+    frames.settle(|ui| outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, Some("Ada"), &[], Setup::Running));
+    frames.click("faceName:reject", PointerButton::Primary, 0.0, |ui| {
+        outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, Some("Ada"), &[], Setup::Running);
+    });
+    assert!(matches!(&outcome, Editor::Reject(name) if name == "Ada"), "a rejection, not a name");
+    let mut frames = Frames::new();
+    let mut edit = NameEdit { fresh: true, ..Default::default() };
+    frames.settle(|ui| outcome = name_editor(ui.ctx(), egui::pos2(20.0, 20.0), &mut edit, &candidates, None, &[], Setup::Running));
+    assert!(!frames.rects.iter().any(|(id, _)| id == "faceName:reject"), "nothing suggested, nothing to reject");
 }

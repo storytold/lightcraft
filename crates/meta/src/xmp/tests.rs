@@ -471,7 +471,7 @@ fn mwg_regions_are_clipped_to_the_frame_and_off_photo_ones_dropped() {
 /// `extract()`'s precedence (EXIF/IPTC never carry regions; XMP is read and filled in like keywords).
 #[test]
 fn regions_merge_like_keywords() {
-    let with_region = Region { rect: Rect::from_center(Point::new(0.5, 0.5), 0.2, 0.2), kind: RegionKind::Face, name: None, description: None };
+    let with_region = Region { rect: Rect::from_center(Point::new(0.5, 0.5), 0.2, 0.2), kind: RegionKind::Face, name: None, description: None, rejected: Vec::new() };
     let mut a = Metadata::default();
     let b = Metadata { regions: vec![with_region.clone()], ..Default::default() };
     a.fill_missing(&b);

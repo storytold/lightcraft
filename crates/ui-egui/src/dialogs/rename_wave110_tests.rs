@@ -73,6 +73,7 @@ fn rename_wave110_person_merge_requires_checkbox_and_undo_restores() {
             kind: lightcraft_meta::RegionKind::Face,
             name: Some(name.into()),
             description: None,
+            rejected: Vec::new(),
         }];
         h.app.session.commit("setup", lightcraft_catalog::Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
     }

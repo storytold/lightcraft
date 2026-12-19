@@ -643,6 +643,7 @@ fn people_from_named_face_regions() {
         kind,
         name: name.map(str::to_string),
         description: None,
+        rejected: Vec::new(),
     };
     let mut c = Catalog::new();
     let mut add = |name: &str, regions: Vec<Region>| {
@@ -728,6 +729,7 @@ fn empty_regions_are_not_serialized_and_default_when_missing() {
         kind: lightcraft_meta::RegionKind::Face,
         name: Some("A".into()),
         description: None,
+        rejected: Vec::new(),
     });
     let back: Meta = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
     assert_eq!(back, with);
@@ -1271,6 +1273,7 @@ fn search_text_finds_people_and_quoted_values() {
         kind,
         name: Some(name.to_string()),
         description: None,
+        rejected: Vec::new(),
     };
     let mut c = Catalog::new();
     let mut add = |name: &str, regions: Vec<Region>, keywords: &[&str]| {
@@ -1463,6 +1466,7 @@ fn metadata_that_leaves_the_keywords_keeps_the_keyword_index() {
         kind: lightcraft_meta::RegionKind::Face,
         name: None,
         description: None,
+        rejected: Vec::new(),
     });
     faced.title = "Forum".into();
     let before = c.revision;

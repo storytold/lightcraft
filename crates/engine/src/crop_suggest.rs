@@ -514,7 +514,7 @@ mod tests {
         let id = PhotoId(1);
         let mut p = Photo::new(id, Source::File { path: "grid.jpg".into() }, "grid.jpg", "JPEG", 1024, 680, "2026-01-01T00:00:00");
         let face = Rect::new(0.42, 0.0, 0.58, 1.0);
-        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None });
+        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None, rejected: Vec::new() });
         Arc::make_mut(&mut p.develop).optics.remove_ca = true;
         let mut trial = (*p.develop).clone();
         trial.crop.geometry = crop_fit_angle(1024.0, 680.0, 0.0, Some(1.0));
@@ -541,7 +541,7 @@ mod tests {
         settings.optics.remove_ca = true;
         settings.optics.ai_defringe = 60.0;
         let face = Rect::new(0.35, 0.30, 0.50, 0.50);
-        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None });
+        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None, rejected: Vec::new() });
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         s.media.insert(id, SourceLevel::Thumb, Arc::new(Rgb32f::from_fn(400, 300, |_, _| [0.2; 3])));
         let suggestions = Job::prepare(&mut s, id, Some(1.0), 0.55).unwrap().run().unwrap();
@@ -584,7 +584,7 @@ mod tests {
         let id = PhotoId(1);
         let mut p = Photo::new(id, Source::File { path: "grid.jpg".into() }, "grid.jpg", "JPEG", 600, 400, "2026-01-01T00:00:00");
         let face = Rect::new(0.42, 0.0, 0.58, 1.0);
-        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None });
+        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None, rejected: Vec::new() });
         Arc::make_mut(&mut p.develop).optics.remove_ca = false;
         let mut corrected = (*p.develop).clone();
         corrected.optics.remove_ca = true;
@@ -626,7 +626,7 @@ mod tests {
         let id = PhotoId(1);
         let mut p = Photo::new(id, Source::File { path: "wide.jpg".into() }, "wide.jpg", "JPEG", 1920, 96, "2026-01-01T00:00:00");
         let face = Rect::new(0.42, 0.0, 0.58, 1.0);
-        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None });
+        p.meta.regions.push(lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None, rejected: Vec::new() });
         Arc::make_mut(&mut p.develop).optics.remove_ca = false;
         let mut corrected = (*p.develop).clone();
         corrected.optics.remove_ca = true;
@@ -650,7 +650,7 @@ mod tests {
         let id = s.active().unwrap();
         let face = Rect::new(0.73, 0.20, 0.84, 0.43);
         let mut meta = s.catalog.photo(id).unwrap().meta.clone();
-        meta.regions = vec![lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None }];
+        meta.regions = vec![lightcraft_meta::Region { rect: face, kind: RegionKind::Face, name: None, description: None, rejected: Vec::new() }];
         s.commit("setup", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
         s.execute("photo.rotateRight", &json!({})).unwrap();
         let d = s.develop_of(id).unwrap();

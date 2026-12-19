@@ -62,6 +62,7 @@ fn put_faces(h: &mut Headless, count: usize) {
                 kind: lightcraft_meta::RegionKind::Face,
                 name: None,
                 description: None,
+                rejected: Vec::new(),
             }
         })
         .collect();

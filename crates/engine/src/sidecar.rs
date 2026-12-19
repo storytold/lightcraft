@@ -437,13 +437,16 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
         m.keywords = k.clone();
     }
     if let Some(r) = &sc.regions {
-        m.regions = r.clone();
+        let before = std::mem::replace(&mut m.regions, r.clone());
         // (the photo's size is the upright one)
         if let Some(o) = sc.orientation {
             let stored = if o.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
             let frame = if sc.stored_regions { lightcraft_meta::RegionFrame::Stored } else { lightcraft_meta::RegionFrame::Detect };
             lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
         }
+        // rejected names are the catalog's alone, a file never states them: the boxes still there (compared once upright)
+        // keep theirs
+        lightcraft_meta::carry_rejections(&before, &mut m.regions);
     }
     let merged = merge_develop(p, sc, luts, now);
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save

@@ -713,6 +713,7 @@ fn naming_a_face_in_the_loupe() {
         kind: lightcraft_meta::RegionKind::Face,
         name: None,
         description: None,
+        rejected: Vec::new(),
     }];
     h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
     h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
@@ -763,6 +764,7 @@ fn a_small_or_covered_face_box_can_be_removed() {
         kind: lightcraft_meta::RegionKind::Face,
         name: Some(name.into()),
         description: None,
+        rejected: Vec::new(),
     };
     let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
     // a big box, a tiny one inside it, and a tiny one on its own
@@ -952,6 +954,7 @@ fn people_and_the_name_box_offer_to_set_face_recognition_up() {
         kind: lightcraft_meta::RegionKind::Face,
         name: None,
         description: None,
+        rejected: Vec::new(),
     }];
     h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
     let offers = |h: &mut Headless| h.request("ui.widgets", json!({}), t).to_string().contains("\"faces:setup\"");
@@ -1041,6 +1044,7 @@ fn a_persons_page_shows_their_faces_and_back_returns_to_everyone() {
         kind: lightcraft_meta::RegionKind::Face,
         name: Some(name.to_string()),
         description: None,
+        rejected: Vec::new(),
     };
     // Jane Doe twice in the first photo and once in the second; John Roe in the third
     for (id, regions) in
@@ -1115,7 +1119,7 @@ fn a_persons_page_shows_their_faces_and_back_returns_to_everyone() {
 }
 
 /// A person's More grid confirms a score-bounded batch through either ↑ or the focused tile's A key. Both
-/// routes use one undo step and leave hidden, lower-score and already named faces alone.
+/// routes use one undo step and leave rejected, lower-score and already named faces alone.
 #[test]
 fn person_more_confirms_all_above_with_one_undo_step() {
     use lightcraft_catalog::Op;
@@ -1128,6 +1132,7 @@ fn person_more_confirms_all_above_with_one_undo_step() {
         kind: lightcraft_meta::RegionKind::Face,
         name: name.map(str::to_string),
         description: None,
+        rejected: Vec::new(),
     };
     for (id, name) in ids.iter().zip([Some("Jane Doe"), None, None, None, None, None, Some("John Roe")]) {
         let mut meta = h.app.session.catalog.photo(*id).unwrap().meta.clone();
@@ -1144,6 +1149,8 @@ fn person_more_confirms_all_above_with_one_undo_step() {
             .iter()
             .zip([0.95, 0.80, 0.80, 0.80, 0.60])
             .map(|(id, score)| crate::panels::person::Face { photo: id.0, index: 0, rect: region(None).rect, score })
+            // a face said not to be her is never in More (the engine leaves it out)
+            .filter(|f| f.photo != ids[4].0)
             .collect(),
         ready: true,
         pending: 0,
@@ -1154,7 +1161,6 @@ fn person_more_confirms_all_above_with_one_undo_step() {
             Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page.clone())));
         h.step();
     };
-    h.app.ui.dismissed_faces.insert((ids[4].0, 0));
     set_page(&mut h);
     let bulk_id = format!("more-face-above:{}:0", ids[2].0);
     assert!(h.request("ui.widgets", json!({"filter": "more-face-above:"}), t).to_string().contains(&bulk_id));
@@ -1228,6 +1234,7 @@ fn unnamed_faces_are_selected_and_named_together() {
         kind: lightcraft_meta::RegionKind::Face,
         name: name.map(str::to_string),
         description: None,
+        rejected: Vec::new(),
     };
     for (id, regions) in [
         (ids[0], vec![face(0.1, Some("Jane Doe")), face(0.5, None)]),
@@ -1307,6 +1314,7 @@ fn double_clicking_an_unnamed_face_opens_its_photo() {
             kind: lightcraft_meta::RegionKind::Face,
             name: None,
             description: None,
+            rejected: Vec::new(),
         }];
         h.app.session.commit("setup", Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
     }
@@ -1355,6 +1363,7 @@ fn the_unnamed_faces_name_field_pastes_and_escape_clears() {
         kind: lightcraft_meta::RegionKind::Face,
         name: None,
         description: None,
+        rejected: Vec::new(),
     }];
     h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
     h.request("engine.execute", json!({"command": "view.people"}), t);
@@ -1397,6 +1406,7 @@ fn a_screenful_of_small_faces_is_not_evicted_and_left_blank() {
                 kind: lightcraft_meta::RegionKind::Face,
                 name: None,
                 description: None,
+                rejected: Vec::new(),
             })
             .collect();
         h.app.session.commit("setup", Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
@@ -6836,4 +6846,54 @@ fn desktop_host_asks_the_os_fallback_for_bengali() {
     }
     assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
     assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
+}
+
+/// The × on a More face says the face is not them (#3249): one undo step, kept on the face in the catalog, and the page's
+/// Bring Back Rejected Faces offers it to them again.
+#[test]
+fn person_more_cross_rejects_the_face_and_bring_back_offers_it_again() {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+    let region = |name: Option<&str>| lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: 0.25, y0: 0.2, x1: 0.55, y1: 0.6 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: name.map(str::to_string),
+        description: None,
+        rejected: Vec::new(),
+    };
+    for (id, name) in ids.iter().zip([Some("Jane Doe"), None]) {
+        let mut meta = h.app.session.catalog.photo(*id).unwrap().meta.clone();
+        meta.regions = vec![region(name)];
+        h.app.session.commit("setup", Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
+    }
+    h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), t);
+    h.settle(SETTLE);
+    let page = crate::panels::person::PersonPage {
+        name: "Jane Doe".into(),
+        total: 1,
+        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }].into(),
+        more: vec![crate::panels::person::Face { photo: ids[1].0, index: 0, rect: region(None).rect, score: 0.9 }],
+        ready: true,
+        ..Default::default()
+    };
+    h.app.caches.person_page = Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page)));
+    h.step();
+    let rejected = |h: &Headless| h.app.session.catalog.photo(ids[1]).unwrap().meta.regions[0].rejected.clone();
+    let undo = h.app.session.undo.len();
+    let r = h.request("ui.clickWidget", json!({"id": format!("more-face-x:{}:0", ids[1].0)}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(rejected(&h), ["Jane Doe"], "kept on the face, not for the session");
+    assert_eq!(h.app.session.catalog.photo(ids[1]).unwrap().meta.regions[0].name, None, "and not named");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "person:unreject"}), t);
+    assert_eq!(r["ok"], true, "the page offers the face back: {r}");
+    h.step();
+    assert!(rejected(&h).is_empty());
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+    h.settle(SETTLE);
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == "person:unreject"), "nothing left to bring back");
 }

@@ -14,6 +14,8 @@ pub(super) enum RegionEdit {
     Resize(usize, lightcraft_geom::Rect),
     /// A name was typed or picked for the face.
     Name(usize, String),
+    /// The face is not the person it was suggested to be.
+    Reject(usize, String),
     /// The name box's offer to set up face recognition was pressed.
     SetUp,
 }
@@ -602,6 +604,42 @@ fn check_face_focus(
     }
 }
 
+/// The name box open under face `index` (its label at `label`, the face's box at `rect`), and what was done in it: a name,
+/// a rejected suggestion or the offer to set recognition up. A box that closes otherwise leaves `editing` empty.
+fn name_box(
+    ui: &mut egui::Ui,
+    regions: &RegionContext,
+    editing: &mut Option<crate::state::NameEdit>,
+    index: usize,
+    hint: Option<&crate::panels::faces::Hint>,
+    (label, rect, clip): (Rect, Rect, Rect),
+) -> Option<RegionEdit> {
+    let RegionContext { photo, people, setup, movable, .. } = *regions;
+    let e = editing.as_mut()?;
+    let same_face = e.check_target(Some(photo));
+    let candidates = hint.filter(|_| same_face).map(|h| h.candidates.as_slice()).unwrap_or(&[]);
+    // only an unnamed face's suggestion can be said to be wrong here
+    let unnamed = photo.meta.regions.get(index).is_some_and(|r| r.name.is_none());
+    let suggested = hint.filter(|_| same_face && unnamed).and_then(|h| h.suggestion.as_ref()).map(|(n, _)| n.clone());
+    let at = pos2(label.left(), label.bottom().max(rect.bottom()) + 8.0);
+    match crate::panels::faces::name_editor(ui.ctx(), at, e, candidates, suggested.as_deref(), people, setup) {
+        crate::panels::faces::Editor::Submit(name) if same_face => {
+            leave_face_name(ui, e, movable, rect.intersects(clip));
+            Some(RegionEdit::Name(index, name))
+        }
+        crate::panels::faces::Editor::Reject(name) if same_face => {
+            leave_face_name(ui, e, movable, rect.intersects(clip));
+            Some(RegionEdit::Reject(index, name))
+        }
+        crate::panels::faces::Editor::Setup => Some(RegionEdit::SetUp),
+        crate::panels::faces::Editor::Cancel | crate::panels::faces::Editor::Submit(_) | crate::panels::faces::Editor::Reject(_) => {
+            leave_face_name(ui, e, movable, same_face && rect.intersects(clip));
+            *editing = None;
+            None
+        }
+        crate::panels::faces::Editor::Open => None,
+    }
+}
 pub(super) fn region_overlay(
     ui: &mut egui::Ui,
     p: &egui::Painter,
@@ -609,7 +647,7 @@ pub(super) fn region_overlay(
     regions: &RegionContext,
     editing: &mut Option<crate::state::NameEdit>,
 ) -> Option<RegionEdit> {
-    let RegionContext { photo, orient, hints, people, setup, movable } = *regions;
+    let RegionContext { photo, orient, hints, movable, .. } = *regions;
     let all = &photo.meta.regions;
     let clip = p.clip_rect();
     let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -756,28 +794,8 @@ pub(super) fn region_overlay(
                 });
             }
         }
-        if editing_this && let Some(e) = editing.as_mut() {
-            let same_face = e.check_target(Some(photo));
-            let candidates = hint.filter(|_| same_face).map(|h| h.candidates.as_slice()).unwrap_or(&[]);
-            match crate::panels::faces::name_editor(
-                ui.ctx(),
-                pos2(label.left(), label.bottom().max(rect.bottom()) + 8.0),
-                e,
-                candidates,
-                people,
-                setup,
-            ) {
-                crate::panels::faces::Editor::Submit(name) if same_face => {
-                    leave_face_name(ui, e, movable, rect.intersects(clip));
-                    edit = Some(RegionEdit::Name(index, name));
-                }
-                crate::panels::faces::Editor::Setup => edit = Some(RegionEdit::SetUp),
-                crate::panels::faces::Editor::Cancel | crate::panels::faces::Editor::Submit(_) => {
-                    leave_face_name(ui, e, movable, same_face && rect.intersects(clip));
-                    *editing = None;
-                }
-                crate::panels::faces::Editor::Open => {}
-            }
+        if editing_this && let Some(done) = name_box(ui, regions, editing, index, hint, (label, rect, clip)) {
+            edit = Some(done);
         }
     }
     edit
@@ -2018,7 +2036,13 @@ mod region_drag_tests {
         );
         photo.meta.regions = regions
             .into_iter()
-            .map(|rect| lightcraft_meta::Region { rect, kind: lightcraft_meta::RegionKind::Face, name: Some("Jane".into()), description: None })
+            .map(|rect| lightcraft_meta::Region {
+                rect,
+                kind: lightcraft_meta::RegionKind::Face,
+                name: Some("Jane".into()),
+                description: None,
+                rejected: Vec::new(),
+            })
             .collect();
         let mut editing = None;
         let runner = ctx.clone();
@@ -2210,7 +2234,13 @@ mod region_drag_tests {
         );
         photo.meta.regions = boxes
             .iter()
-            .map(|(rect, _)| lightcraft_meta::Region { rect: *rect, kind: lightcraft_meta::RegionKind::Face, name: None, description: None })
+            .map(|(rect, _)| lightcraft_meta::Region {
+                rect: *rect,
+                kind: lightcraft_meta::RegionKind::Face,
+                name: None,
+                description: None,
+                rejected: Vec::new(),
+            })
             .collect();
         let mut against = None;
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
@@ -2256,7 +2286,13 @@ mod region_drag_tests {
             );
             photo.meta.regions = boxes
                 .iter()
-                .map(|(rect, _)| lightcraft_meta::Region { rect: *rect, kind: lightcraft_meta::RegionKind::Face, name: None, description: None })
+                .map(|(rect, _)| lightcraft_meta::Region {
+                    rect: *rect,
+                    kind: lightcraft_meta::RegionKind::Face,
+                    name: None,
+                    description: None,
+                    rejected: Vec::new(),
+                })
                 .collect();
             let mut rects = Vec::new();
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
@@ -2319,6 +2355,7 @@ mod region_drag_tests {
                     kind: lightcraft_meta::RegionKind::Face,
                     name: Some("Jane Doe".into()),
                     description: None,
+                    rejected: Vec::new(),
                 })
                 .collect();
             let mut rects = Vec::new();
@@ -2435,6 +2472,7 @@ mod region_drag_tests {
             kind: lightcraft_meta::RegionKind::Face,
             name: Some("Jane".to_string()),
             description: None,
+            rejected: Vec::new(),
         }];
         let mut editing = None;
         let mut run_frame = |events: &[egui::Event]| -> Option<RegionEdit> {

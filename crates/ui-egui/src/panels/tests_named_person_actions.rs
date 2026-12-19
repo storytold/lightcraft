@@ -41,6 +41,7 @@ impl Frames {
                 kind: lightcraft_meta::RegionKind::Face,
                 name: Some(name.into()),
                 description: None,
+                rejected: Vec::new(),
             }];
             session.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         }

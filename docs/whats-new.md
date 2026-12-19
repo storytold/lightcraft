@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Faces you say are not someone stay that way
+- The × on a face in a person's More used to hide it only until LightCraft was quit (issue #3249). It now says the face
+  is not that person, and the face is never suggested for them again, in More, in Unnamed faces or in the loupe.
+  Another person can still be suggested for it.
+- In Unnamed faces, **Not …** in the bar above the faces does the same for every selected face and the name suggested
+  for it; in the loupe, the name box of an unnamed face offers **Not …** for its suggestion. Each is one undo step.
+- In a person's More, faces that look more like one you rejected than like them come after the others.
+- **Bring Back Rejected Faces (N)** on a person's page offers all of those faces to them again. Naming a face that name
+  after all, renaming the person and combining two people keep it right.
+- The names stay in the library's catalog and are never written to the photos' files.
+
 ### Large libraries
 - Saving follows what changed, not the size of the library: the catalog file is rewritten once there are at least 2000
   changes since the last rewrite and they have grown to a quarter of its size, where it used to be rewritten every

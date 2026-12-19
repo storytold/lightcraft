@@ -15,7 +15,12 @@ use crate::{Result, Session};
 
 /// The `name` parameter of the naming commands: a name, or none (`null`, empty) to clear it.
 fn name_param(p: &Value, c: &str) -> Result<Option<String>> {
-    let name = match p.get("name") {
+    name_value(p.get("name"), c)
+}
+
+/// A name value as [`name_param`] reads it (`None`: nothing given).
+pub(super) fn name_value(v: Option<&Value>, c: &str) -> Result<Option<String>> {
+    let name = match v {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().ok_or_else(|| bad(c, "`name` must be text or null"))?.trim().to_string()).filter(|n| !n.is_empty()),
     };
@@ -27,9 +32,14 @@ fn name_param(p: &Value, c: &str) -> Result<Option<String>> {
     Ok(name)
 }
 
-/// Give a face region its name. Naming makes the face yours: a later "Detect Faces" run no longer replaces it.
+/// Give a face region its name. Naming makes the face yours: a later "Detect Faces" run no longer replaces it. A name
+/// the face had rejected is no longer rejected: an explicit choice wins, in the same edit.
 fn apply_name(region: &mut lightcraft_meta::Region, name: &Option<String>) {
     region.name = name.clone();
+    if let Some(n) = name {
+        let key = n.trim().to_lowercase();
+        region.rejected.retain(|r| r.trim().to_lowercase() != key);
+    }
     if name.is_some() && region.description.as_deref().is_some_and(|d| d.starts_with(super::face_detect::MARK)) {
         region.description = None;
     }
@@ -93,6 +103,22 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id.0, "index": index, "name": name}))
 }
 
+/// A person was renamed: the face's rejections of `from_key` (lower case) become rejections of `to`, each name once, and a
+/// face that is now called `to` does not reject itself.
+fn rewrite_rejections(region: &mut lightcraft_meta::Region, from_key: &str, to: &str) {
+    let to_key = to.trim().to_lowercase();
+    let own = region.name.as_deref().map(|n| n.trim().to_lowercase());
+    let mut out: Vec<String> = Vec::new();
+    for r in std::mem::take(&mut region.rejected) {
+        let key = r.trim().to_lowercase();
+        let (key, shown) = if key == from_key { (to_key.clone(), to.to_string()) } else { (key, r) };
+        if own.as_deref() != Some(key.as_str()) && !out.iter().any(|o| o.trim().to_lowercase() == key) {
+            out.push(shown);
+        }
+    }
+    region.rejected = out;
+}
+
 /// `faces.renamePerson {from, to, merge?}`: give every in-library face of `from` the exact name `to`, as one undo
 /// step. Names match the People view (trimmed, case-insensitive). A `to` that is already someone else is refused
 /// unless `merge` is set, and then the two people become one. The sidecar is not touched, and a refusal changes nothing.
@@ -133,10 +159,14 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<_> = s.catalog.photos().filter(|ph| ph.in_library()).map(|ph| ph.id).collect();
     for id in ids {
         let Some(ph) = s.catalog.photo(id) else { continue };
-        let mut indexes = Vec::new();
+        let (mut indexes, mut rewrites) = (Vec::new(), Vec::new());
         for (i, r) in ph.meta.regions.iter().enumerate() {
             if r.kind != lightcraft_meta::RegionKind::Face {
                 continue;
+            }
+            // the names it says are not its own follow the person to the new name, whoever the face is
+            if r.rejects(&from) {
+                rewrites.push(i);
             }
             let Some(n) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
             let key = n.to_lowercase();
@@ -149,14 +179,24 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
                 other = true;
             }
         }
-        if indexes.is_empty() {
+        if indexes.is_empty() && rewrites.is_empty() {
             continue;
         }
         let mut meta = ph.meta.clone();
-        for i in indexes {
+        for &i in &indexes {
             if let Some(region) = meta.regions.get_mut(i) {
                 region.name = Some(to.clone());
                 faces += 1;
+            }
+        }
+        // (after the names, so a face that is now `to` does not reject itself; a renamed face also drops a rejection of
+        // `to` it already held)
+        rewrites.extend(indexes);
+        rewrites.sort_unstable();
+        rewrites.dedup();
+        for i in rewrites {
+            if let Some(region) = meta.regions.get_mut(i) {
+                rewrite_rejections(region, &from_key, &to);
             }
         }
         ops.push(Op::SetMeta { id, meta: Box::new(meta) });
@@ -273,9 +313,12 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
             json!({"more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
         );
     }
-    let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
+    let (mut shown, mut total, mut confirmed, mut rejected) = (name.to_string(), 0usize, Vec::new(), 0usize);
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
         for (index, r) in ph.meta.regions.iter().enumerate() {
+            if r.kind == lightcraft_meta::RegionKind::Face && r.rejects(&key) {
+                rejected += 1;
+            }
             let Some(n) = r.name.as_deref().filter(|n| r.kind == lightcraft_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
                 continue;
             };
@@ -294,7 +337,7 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
         Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     };
     Ok(
-        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
+        json!({"name": shown, "total": total, "rejected": rejected, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
     )
 }
 
@@ -423,7 +466,13 @@ mod imp {
         }
         let mut meta = photo.meta.clone();
         for rect in found {
-            meta.regions.push(Region { rect: *rect, kind: RegionKind::Face, name: None, description: Some(format!("{MARK}{LABEL}")) });
+            meta.regions.push(Region {
+                rect: *rect,
+                kind: RegionKind::Face,
+                name: None,
+                description: Some(format!("{MARK}{LABEL}")),
+                rejected: Vec::new(),
+            });
         }
         let before = s.catalog.revision;
         if s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).is_ok() {
@@ -789,7 +838,8 @@ mod imp {
     /// The unnamed faces that look most like the person whose lower-cased name is `key`, best first, at most `limit`: each
     /// is scored like a suggestion (the mean of its two closest faces of theirs) and kept above four fifths of the
     /// model's suggestion bar, since a person looks at these before anything is named. Only faces already embedded can be
-    /// found; `ready` says whether recognition is running at all.
+    /// found; `ready` says whether recognition is running at all. A face said not to be them (`faces.reject`) is left
+    /// out, and a face more like one of those than like them comes after the others (`likeRejected`).
     pub fn similar(s: &mut Session, key: &str, limit: usize, budget: Option<Duration>) -> Similar {
         let none = Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) };
         let Some(dir) = s.face_models_dir.clone() else { return none };
@@ -807,11 +857,19 @@ mod imp {
             .as_mut()
             .is_some_and(|job| job.index_edits != s.faces.index.edit_generation || job.refresh_needed(stamp, budget.is_none()))
         {
-            let (mut gallery, mut candidates) = (Vec::new(), Vec::new());
+            let (mut gallery, mut candidates, mut counter) = (Vec::new(), Vec::new(), Vec::new());
             for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
                 for (index, r) in ph.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::Face) {
                     let Some(e) = s.faces.index.get(ph.id.0, &r.rect) else { continue };
                     let is_person = r.name.as_deref().is_some_and(|n| n.trim().to_lowercase() == key);
+                    // a face said not to be them is never offered to them again, and the faces more like it than like
+                    // them move down (#3249)
+                    if !is_person && r.rejects(key) {
+                        if counter.len() < MAX_COUNTER_EXAMPLES {
+                            counter.push(((ph.id.0, index), e.clone()));
+                        }
+                        continue;
+                    }
                     if r.name.is_some() && !is_person {
                         continue;
                     }
@@ -829,6 +887,7 @@ mod imp {
                 }
             }
             if let Some(job) = &mut s.faces.suggestions {
+                job.set_counter_examples(counter);
                 job.index_edits = s.faces.index.edit_generation;
                 if budget.is_some() {
                     job.refresh_incremental(gallery, candidates, stamp);
@@ -840,14 +899,29 @@ mod imp {
         let Some(job) = &mut s.faces.suggestions else { return none };
         job.step(budget);
         let bar = embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD) * 0.8;
-        let items = job.results(bar, limit)
+        let items = job
+            .results_after_counter_examples(bar, limit)
             .into_iter()
-            .map(|(face, score)| {
-                json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score})
+            .map(|(face, score, like_rejected)| {
+                json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score, "likeRejected": like_rejected})
             })
             .collect();
         Similar { items, ready: true, pending, complete: job.current_complete(), matching: job.progress() }
     }
+
+    /// `gallery` ranked against `query` without the people the face rejected (compared like people are).
+    fn rank_without(query: &[f32], gallery: &[(&str, &[f32])], rejected: &[String]) -> Vec<matching::Ranked> {
+        if rejected.is_empty() {
+            return matching::rank(query, gallery);
+        }
+        let keys: Vec<String> = rejected.iter().map(|r| r.trim().to_lowercase()).collect();
+        let kept: Vec<(&str, &[f32])> = gallery.iter().filter(|(n, _)| !keys.contains(&n.trim().to_lowercase())).copied().collect();
+        matching::rank(query, &kept)
+    }
+
+    /// Most faces said not to be a person that move the faces like them down in [`similar`] (each is compared with every
+    /// face offered, once).
+    const MAX_COUNTER_EXAMPLES: usize = 200;
 
     /// Most faces put in order of likeness (the order is a pass over every pair of them).
     const MAX_ARRANGED: usize = 1500;
@@ -919,7 +993,8 @@ mod imp {
         let mut suggestions = std::collections::HashMap::new();
         if !refs.is_empty() {
             for ((photo, index, _), e) in ordered.iter().take(limit) {
-                if let Some(x) = matching::suggest(&matching::rank(e, &refs), threshold, DEFAULT_MARGIN) {
+                let rejected = s.catalog.photo(PhotoId(*photo)).and_then(|p| p.meta.regions.get(*index)).map_or(&[][..], |r| &r.rejected[..]);
+                if let Some(x) = matching::suggest(&rank_without(e, &refs, rejected), threshold, DEFAULT_MARGIN) {
                     suggestions.insert((*photo, *index), (x.name, x.score));
                 }
             }
@@ -989,7 +1064,8 @@ mod imp {
                     faces.push(json!({"index": index, "pending": true}));
                     continue;
                 };
-                let ranked = matching::rank(q, &refs);
+                // the people the face was said not to be are neither suggested nor candidates
+                let ranked = rank_without(q, &refs, &r.rejected);
                 let suggestion = matching::suggest(&ranked, threshold, margin);
                 faces.push(json!({
                     "index": index,
@@ -1276,7 +1352,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Suggest Names for Faces",
             [],
             None,
-            "{ids?, threshold?, margin?, budgetMs?} → {photos: [{id, faces: [{index, suggestion: {name, score, runnerUp} | null, candidates: [{name, score}]}]}]} — who the unnamed faces in these photos might be, from the faces already named in the library. Only suggestions: nothing is named",
+            "{ids?, threshold?, margin?, budgetMs?} → {photos: [{id, faces: [{index, suggestion: {name, score, runnerUp} | null, candidates: [{name, score}]}]}]} — who the unnamed faces in these photos might be, from the faces already named in the library, never a person the face was said not to be (`faces.reject`). Only suggestions: nothing is named",
             super::always,
             imp::suggest
         ),
@@ -1312,7 +1388,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Name Faces",
             [],
             None,
-            "{faces: [{photo, index}], name} → {named, photos} — name (or, with a null or empty name, clear) many face regions as one undoable step; the sidecar is not touched",
+            "{faces: [{photo, index}], name} → {named, photos} — name (or, with a null or empty name, clear) many face regions as one undoable step; a face named a name it was said not to be no longer rejects it; the sidecar is not touched",
             super::always,
             name_faces
         ),
@@ -1321,7 +1397,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
+            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, rejected, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score, likeRejected}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. A face said not to be them (`faces.reject`) is never in `more`, and the faces more like one of those than like them (`likeRejected`) come after the others; `rejected` counts the faces said not to be them (`faces.unreject` brings them back). Confirm with `faces.setName` or `faces.nameFaces`",
             super::always,
             person
         ),
@@ -1339,7 +1415,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Person",
             [],
             None,
-            "{from, to, merge?: bool} → {faces, photos, from, to, merged} — give every in-library face of `from` the name `to` (trimmed, any capitalization), one undo step; refused when `to` is already someone else unless `merge` is true, which combines the two; the sidecar is not touched",
+            "{from, to, merge?: bool} → {faces, photos, from, to, merged} — give every in-library face of `from` the name `to` (trimmed, any capitalization), one undo step; refused when `to` is already someone else unless `merge` is true, which combines the two; the names faces were said not to be follow the rename; the sidecar is not touched",
             super::always,
             rename_person
         ),

@@ -591,9 +591,6 @@ pub struct UiState {
     /// Whether Assisted Culling stacked its bursts the last time it was confirmed (this session).
     #[serde(skip)]
     pub cull_stack: bool,
-    /// "More" faces the user hid with ×, for this session: (photo, region index).
-    #[serde(skip)]
-    pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
     /// The unnamed faces selected in the People view (photo, region), the name being typed for them, the face last
     /// clicked (Shift-click selects a range from it) and whether the name box should take the keyboard.
     #[serde(skip)]
@@ -1106,7 +1103,6 @@ impl Default for UiState {
             last_person: None,
             cull_burst: None,
             cull_stack: false,
-            dismissed_faces: Default::default(),
             unnamed_selected: Default::default(),
             unnamed_name: String::new(),
             unnamed_anchor: None,

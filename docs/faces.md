@@ -353,11 +353,11 @@ by its own box.
 
 In **People**, a click on a person opens their page: **only cropped faces**, never whole photos. First the faces named
 with their name (a click opens that photo), then **More**: the unnamed faces that look like them, most alike first. Click one
-to confirm it (that names the face, as one undo step, and it moves up into their faces), or × to hide it for this session.
-The `↑` control at the top left of a suggested face confirms that face and every currently shown, non-hidden suggestion
+to confirm it (that names the face, as one undo step, and it moves up into their faces), or × to say it is not them.
+The `↑` control at the top left of a suggested face confirms that face and every currently shown suggestion
 with an equal or higher similarity score. Its tooltip names the person and shows the number of faces before you act.
 Hover a suggestion or focus it with the keyboard and press `A` for the same action. The batch is one undo step;
-suggestions below that score, previously confirmed faces and hidden suggestions stay as they were. Nothing is named
+suggestions below that score and previously confirmed faces stay as they were. Nothing is named
 without this explicit action.
 **Show photos** puts their photos in the grid; **‹ People** or Escape goes back. "More" only holds faces the scan has
 already embedded, so it fills in as the scan goes; it shows faces scoring above four fifths of the model's suggestion bar,
@@ -372,6 +372,18 @@ shot), so check a model on your own photos before trusting it:
 `faces.evaluate` tests a model on *your* photos: it hides each named face in turn, asks who it looks like from the others
 (ignoring shots taken within a few seconds of it, which would make it too easy) and reports, for each threshold, how many
 suggestions it would make and how many were right.
+
+### Not this person
+
+A face can be said not to be someone: with × on a person's page, with **Not …** in the bar above Unnamed faces (each
+selected face is not the person it was suggested to be, as one undo step), or with **Not …** in the loupe's name box for an
+unnamed face (`faces.reject`). The name is kept on that face, in the catalog only: it is never written to a sidecar or
+another file, and a box that another app's sidecar brings back in the same place keeps it. From then on that name is not
+suggested for that face anywhere (Unnamed faces, the loupe, the person's More), while another person still can be. In
+that person's More, a face that looks more like one of the faces said not to be them than like them comes after the
+others (up to 200 such faces are compared). Renaming or combining people carries the names along; naming the face that
+name after all drops it. Undo takes a rejection back, and **Bring Back Rejected Faces (N)** on the person's page does so
+for all of that person's faces at once (`faces.unreject`), also as one undo step. The names came with catalog format 26.
 
 ## Face pictures in the People view
 
@@ -408,7 +420,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step), `faces.reject {faces: [{photo, index, name?}], name?, clearName?}` (say the faces are not that person, one undo step), `faces.unreject {name}` (take that back for all of a person's faces) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

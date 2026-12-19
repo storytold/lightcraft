@@ -1,6 +1,7 @@
 //! A person's page in the People view: only cropped faces, never whole photos. First the faces already named, then a
 //! "More" section with the unnamed faces that look like them (best first), to be confirmed one at a time or in a
-//! user-chosen batch.
+//! user-chosen batch. The × on a More face says it is not them: it is never offered to them again (`faces.reject`), and
+//! the faces more like it than like them move down. **Bring Back Rejected Faces** takes that back for all of them.
 //!
 //! The engine does the looking (`faces.person`); this draws it. Only the rows on screen ask for a face render.
 
@@ -33,6 +34,8 @@ pub struct Face {
 pub struct PersonPage {
     pub name: String,
     pub total: usize,
+    /// Faces said not to be them (`faces.reject`), which **Bring Back Rejected Faces** offers again.
+    pub rejected: usize,
     pub confirmed: Arc<[Face]>,
     pub more: Vec<Face>,
     /// Recognition is on, so an empty "More" means "none yet" and not "not looking".
@@ -59,6 +62,7 @@ pub fn parse(v: &Value) -> PersonPage {
     PersonPage {
         name: v["name"].as_str().unwrap_or("").to_string(),
         total: v["total"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
+        rejected: v["rejected"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
         confirmed: faces("confirmed").into(),
         more: faces("more"),
         ready: v["ready"] == true,
@@ -90,6 +94,7 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     let confirmed_indexed = if let Some((i, previous)) = retained {
         page.name = previous.name.clone();
         page.total = previous.total;
+        page.rejected = previous.rejected;
         page.confirmed = previous.confirmed.clone();
         i
     } else {
@@ -106,7 +111,8 @@ enum Hit {
     Open,
     Confirm,
     ConfirmAbove,
-    Dismiss,
+    /// The × : not this person.
+    Reject,
 }
 
 /// The current, session-visible candidates at or above the selected score. The score, not the tile position, is the
@@ -144,13 +150,12 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
     let target = page
         .more
         .iter()
-        .filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index)))
         .find(|f| {
             let widget = format!("more-face:{}:{}", f.photo, f.index);
             app.widgets.iter().any(|(id, rect)| id == &widget && pointer.is_some_and(|p| rect.contains(p)))
         })
         .or_else(|| {
-            page.more.iter().filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index))).find(|f| {
+            page.more.iter().find(|f| {
                 ctx.memory(|m| {
                     m.has_focus(egui::Id::unique(("more-face", f.photo, f.index)))
                         || m.has_focus(egui::Id::unique(("more-face-above", f.photo, f.index)))
@@ -158,7 +163,7 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
             })
         });
     let Some(target) = target else { return false };
-    let more: Vec<&Face> = page.more.iter().filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index))).collect();
+    let more: Vec<&Face> = page.more.iter().collect();
     confirm_above(app, ctx, &name, &more, target.score);
     true
 }
@@ -198,6 +203,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         }
         let count = if page.total == 1 { "1 face".to_string() } else { format!("{} faces", page.total) };
         ui.label(RichText::new(count).color(t.text_dim));
+        if page.rejected > 0 {
+            let label = crate::i18n::tr_format!("Bring Back Rejected Faces ({count})", count = page.rejected);
+            let unreject = Button::new(label)
+                .id_salt("person:unreject")
+                .variant(craft::theme::Variant::GHOST)
+                .tooltip(crate::i18n::tr("Offer again the faces you said are not this person"))
+                .show(ui);
+            if real_pass {
+                register_response("person:unreject", unreject.response.rect, &unreject.response);
+            }
+            if real_pass
+                && unreject.clicked()
+                && let Err(error) = app.run("faces.unreject", json!({"name": shown_name}))
+            {
+                app.toast(ui.ctx(), error);
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(PAD - 4.0);
             let photos = Button::new(crate::i18n::tr("Show photos"))
@@ -227,8 +249,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         );
         return;
     }
-    let dismissed = &app.ui.dismissed_faces;
-    let more: Vec<&Face> = page.more.iter().filter(|f| !dismissed.contains(&(f.photo, f.index))).collect();
+    let more: Vec<&Face> = page.more.iter().collect();
     // what the "More" section says when it has no faces to show
     let recognising = app.caches.faces_active || page.ready;
     // with a model installed the button switches recognition on; without one it opens Settings ▸ Faces
@@ -281,7 +302,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         let title = ui.painter().text(heading, Align2::LEFT_CENTER, "More", t.semibold(15.0), t.text);
         let sub = match &note {
             Some(n) => n.clone(),
-            None => format!("Faces that look like {shown_name}. Click to confirm one, ↑ for all above, or × to hide."),
+            None => format!("Faces that look like {shown_name}. Click to confirm one, ↑ for all above, or × if it is not them."),
         };
         ui.painter().text(pos2(area.left() + PAD, area.top() + more_top + 36.0), Align2::LEFT_CENTER, sub, t.font(12.0), t.text_dim);
         if !recognising {
@@ -310,7 +331,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 match tile(app, ui, &TileSpec { r: Rect::from_min_size(min, vec2(edge, edge)), f, ppp, more: true, name: &shown_name, above_count }) {
                     Hit::Confirm => hit = Some((Hit::Confirm, (*f).clone())),
                     Hit::ConfirmAbove => hit = Some((Hit::ConfirmAbove, (*f).clone())),
-                    Hit::Dismiss => hit = Some((Hit::Dismiss, (*f).clone())),
+                    Hit::Reject => hit = Some((Hit::Reject, (*f).clone())),
                     _ => {}
                 }
             }
@@ -332,8 +353,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 let _ = app.run("faces.setName", json!({"id": f.photo, "index": f.index, "name": shown_name}));
             }
             Hit::ConfirmAbove => confirm_above(app, ui.ctx(), &shown_name, &more, f.score),
-            Hit::Dismiss => {
-                app.ui.dismissed_faces.insert((f.photo, f.index));
+            Hit::Reject => {
+                if let Err(error) = app.run("faces.reject", json!({"faces": [{"photo": f.photo, "index": f.index}], "name": shown_name})) {
+                    app.toast(ui.ctx(), error);
+                }
             }
             Hit::Nothing => {}
         }
@@ -356,7 +379,7 @@ struct TileSpec<'a> {
 }
 
 /// One face tile. A confirmed one opens its photo when clicked; a "More" one is confirmed when clicked, and has a × that
-/// hides it.
+/// says it is not them.
 fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let TileSpec { r, f, ppp, more, name, above_count } = *spec;
     let t = Tokens::get(ui.ctx());
@@ -374,8 +397,18 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     }
     // the × is added after the tile, so it wins where they overlap
     let x_rect = Rect::from_min_size(pos2(r.right() - 24.0, r.top() + 4.0), vec2(20.0, 20.0));
-    let x_resp =
-        more.then(|| super::detail::host::target(ui, ("more-face-x", f.photo, f.index), x_rect, host(crate::i18n::tr("Hide this face").to_string())));
+    let x_resp = more.then(|| {
+        super::detail::host::target(
+            ui,
+            ("more-face-x", f.photo, f.index),
+            x_rect,
+            host(crate::i18n::tr("Not this person").to_string())
+                .tooltip(crate::i18n::tr_format!("Not {name}: never suggest this face for them again", name = name)),
+        )
+    });
+    if real && let Some(x) = x_resp.as_ref() {
+        register_response(format!("more-face-x:{}:{}", f.photo, f.index), x_rect, x);
+    }
     let above_rect = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0), vec2(24.0, 20.0));
     let above_resp = more.then(|| {
         let tip =
@@ -406,7 +439,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     }
     let mut hit = Hit::Nothing;
     if more && hovered {
-        // a check at the bottom right says a click confirms; × hides and ↑ names all above this score
+        // a check at the bottom right says a click confirms; × says it is not them and ↑ names all above this score
         let badge = Rect::from_min_size(pos2(r.right() - 28.0, r.bottom() - 28.0), vec2(24.0, 24.0));
         p.circle_filled(badge.center(), 12.0, Color32::from_rgba_unmultiplied(30, 30, 30, 220));
         let c = badge.center();
@@ -426,7 +459,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     }
     if more {
         if x_resp.as_ref().is_some_and(|x| x.clicked()) {
-            hit = Hit::Dismiss;
+            hit = Hit::Reject;
         } else if above_resp.as_ref().is_some_and(|x| x.clicked()) {
             hit = Hit::ConfirmAbove;
         } else if resp.clicked() {
@@ -451,9 +484,9 @@ mod tests {
         let face = |photo, score| Face { photo, index: 0, rect: lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, score };
         // The tie is deliberately after a lower-score tile: an index slice would miss it.
         let candidates = [face(1, 0.95), face(2, 0.80), face(3, 0.70), face(4, 0.80), face(5, 0.60)];
-        let dismissed = (2_u64, 0_usize);
-        let shown: Vec<&Face> = candidates.iter().filter(|f| (f.photo, f.index) != dismissed).collect();
-        assert_eq!(at_or_above(&shown, 0.80), vec![(1, 0), (4, 0)], "the dismissed face is excluded and the late tie included");
+        let rejected = (2_u64, 0_usize);
+        let shown: Vec<&Face> = candidates.iter().filter(|f| (f.photo, f.index) != rejected).collect();
+        assert_eq!(at_or_above(&shown, 0.80), vec![(1, 0), (4, 0)], "a face not shown is excluded and the late tie included");
         assert_eq!(at_or_above(&shown, 0.95), vec![(1, 0)], "the highest choice names only itself");
         assert_eq!(at_or_above(&shown, 0.60), vec![(1, 0), (3, 0), (4, 0), (5, 0)], "the lowest choice names the full displayed range");
     }

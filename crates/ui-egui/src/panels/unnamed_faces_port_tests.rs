@@ -31,6 +31,7 @@ impl Panel {
                 kind: lightcraft_meta::RegionKind::Face,
                 name: None,
                 description: None,
+                rejected: Vec::new(),
             })
             .collect();
         app.session.commit("unnamed port fixture", lightcraft_catalog::Op::SetMeta { id: photo, meta: Box::new(meta) }).unwrap();
@@ -232,4 +233,50 @@ fn unnamed_port_sizing_never_registers_or_changes_selection_or_settings() {
             assert_eq!(before, after);
         }
     }
+}
+
+/// Not … rejects each selected face's own suggestion (#3249): one undo step, the faces stay unnamed, and a face without a
+/// suggestion offers nothing to reject.
+#[test]
+fn unnamed_port_not_rejects_each_selected_faces_own_suggestion_in_one_undo() {
+    let mut p = Panel::new();
+    let photo = p.list.faces[0].photo;
+    for (face, who) in p.list.faces.iter_mut().zip(["Ann", "Ann", "Bob"]) {
+        face.suggestion = Some(who.to_string());
+    }
+    let scope = p.app.caches.people_scope(&p.app.session);
+    p.app.caches.unnamed = Some((p.app.session.catalog.revision, scope, p.app.caches.faces_indexed, 0.0, Arc::new(p.list.clone())));
+    let rejected = |p: &Panel| -> Vec<Vec<String>> {
+        let id = lightcraft_catalog::PhotoId(photo);
+        p.app.session.catalog.photo(id).unwrap().meta.regions.iter().map(|r| r.rejected.clone()).collect()
+    };
+    // two faces with the same suggestion: the bar names it
+    p.app.ui.unnamed_selected.extend([(photo, 0), (photo, 1)]);
+    p.frame(vec![], Pass::Real);
+    p.frame(vec![], Pass::Real);
+    assert!(p.view.painted_text().iter().any(|text| text == "Not Ann"), "{:?}", p.view.painted_text());
+    let undo = p.app.session.undo.len();
+    p.click("unnamed:reject");
+    assert_eq!(rejected(&p), [vec!["Ann".to_string()], vec!["Ann".to_string()], vec![]]);
+    assert_eq!(p.app.session.undo.len(), undo + 1);
+    assert!(p.app.ui.unnamed_selected.is_empty());
+    let id = lightcraft_catalog::PhotoId(photo);
+    assert!(p.app.session.catalog.photo(id).unwrap().meta.regions.iter().all(|r| r.name.is_none()), "nothing is named");
+    // different suggestions: each face rejects its own
+    let scope = p.app.caches.people_scope(&p.app.session);
+    p.app.caches.unnamed = Some((p.app.session.catalog.revision, scope, p.app.caches.faces_indexed, 0.0, Arc::new(p.list.clone())));
+    p.app.ui.unnamed_selected.extend([(photo, 1), (photo, 2)]);
+    p.frame(vec![], Pass::Real);
+    p.frame(vec![], Pass::Real);
+    assert!(p.view.painted_text().iter().any(|text| text == "Not the Suggested Names"));
+    p.click("unnamed:reject");
+    assert_eq!(rejected(&p), [vec!["Ann".to_string()], vec!["Ann".to_string()], vec!["Bob".to_string()]]);
+    // a face with no suggestion has nothing to reject
+    p.list.faces[0].suggestion = None;
+    let scope = p.app.caches.people_scope(&p.app.session);
+    p.app.caches.unnamed = Some((p.app.session.catalog.revision, scope, p.app.caches.faces_indexed, 0.0, Arc::new(p.list.clone())));
+    p.app.ui.unnamed_selected.insert((photo, 0));
+    p.frame(vec![], Pass::Real);
+    p.frame(vec![], Pass::Real);
+    assert!(!p.rects.iter().any(|(id, _)| id == "unnamed:reject"));
 }

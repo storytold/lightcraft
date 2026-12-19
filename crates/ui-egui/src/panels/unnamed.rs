@@ -1,7 +1,8 @@
 //! The unnamed faces in the People view: every face nobody has named, as cropped pictures, with look-alikes next to each
 //! other (once recognition has looked at them). Click faces to select them (Shift-click selects a range), type a name in
 //! the bar above, press Enter: they are all named at once, in one undo step. A face the named ones recognise carries the
-//! name they suggest; clicking that name accepts it for that face alone.
+//! name they suggest; clicking that name accepts it for that face alone, and **Not …** in the bar says the selected faces
+//! are not who they were suggested to be (`faces.reject`), so that name is never suggested for them again.
 //!
 //! The engine does the looking (`faces.unnamed`) and the naming (`faces.nameFaces`); this draws and selects.
 
@@ -129,7 +130,21 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             (names.len() == 1).then(|| names.into_iter().next().flatten().map(str::to_string)).flatten()
         })
     };
+    // the selected faces that carry a suggestion, each with its own (what **Not …** rejects)
+    let suggestions: Vec<(u64, usize, String)> = app
+        .caches
+        .unnamed
+        .as_ref()
+        .map(|c| {
+            c.4.faces
+                .iter()
+                .filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index)))
+                .filter_map(|f| Some((f.photo, f.index, f.suggestion.clone()?)))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut submit: Option<String> = None;
+    let mut reject = false;
     let mut clear = false;
     // Measuring must not publish targets or apply an action before the real pass.
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -155,6 +170,18 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         if real && b.clicked() {
             submit = Some(chosen);
+        }
+        if !suggestions.is_empty() {
+            let label = match &suggested {
+                Some(who) => crate::i18n::tr_format!("Not {name}", name = who),
+                None => crate::i18n::tr("Not the Suggested Names").to_string(),
+            };
+            let tip = crate::i18n::tr("Never suggest these names for the selected faces again (Undo takes it back)");
+            let r = Button::new(label).id_salt("unnamed:reject").variant(craft::theme::Variant::GHOST).tooltip(tip).show(ui);
+            if real {
+                crate::widgets::register_response("unnamed:reject", r.response.rect, &r.response);
+            }
+            reject = real && r.clicked();
         }
         let c = Button::new(crate::i18n::tr("Clear")).id_salt("unnamed:clear").variant(craft::theme::Variant::GHOST).show(ui);
         if real {
@@ -182,7 +209,15 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             });
         }
     }
-    if let Some(who) = submit {
+    if reject {
+        let faces: Vec<Value> = suggestions.iter().map(|(photo, index, who)| json!({"photo": photo, "index": index, "name": who})).collect();
+        if let Err(error) = app.run("faces.reject", json!({"faces": faces})) {
+            app.toast(ui.ctx(), error);
+        }
+        app.ui.unnamed_selected.clear();
+        app.ui.unnamed_name.clear();
+        app.ui.unnamed_anchor = None;
+    } else if let Some(who) = submit {
         name(app, &selected, &who);
         app.ui.unnamed_selected.clear();
         app.ui.unnamed_name.clear();

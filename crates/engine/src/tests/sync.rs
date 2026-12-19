@@ -825,6 +825,7 @@ fn face_regions_found_meanwhile_leave_the_scan_current() {
         kind: lightcraft_meta::RegionKind::Face,
         name: None,
         description: Some(format!("{}test detector", crate::cmd::face_detect::MARK)),
+        rejected: Vec::new(),
     };
     // The detector can add, reposition or replace its own unnamed boxes without making the
     // scan stale. Use its real provenance marker, not an unmarked box drawn by a person.
