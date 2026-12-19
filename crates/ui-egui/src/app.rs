@@ -339,8 +339,10 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        self.check_face_editor();
         let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        self.check_face_editor();
         // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
         if self.ui.tool == "guidedUpright"
             && (id == "geometry.upright" || id.starts_with("geometry.upright."))
@@ -386,6 +388,15 @@ impl LightcraftApp {
             self.selection_seen = (key, self.selection_seen.1.wrapping_add(1));
         }
         self.selection_seen.1
+    }
+
+    // Two commands between frames can remove a face and put an identical
+    // one in its slot. Observe each change while the editor owns focus.
+    fn check_face_editor(&mut self) {
+        if let Some(editor) = &mut self.ui.name_edit {
+            let photo = self.session.catalog.photo(lightcraft_catalog::PhotoId(editor.photo));
+            editor.check_target(photo.map(AsRef::as_ref));
+        }
     }
 
     /// The notices a command's result `r` carries for photos it left partly as they were (`after_command`).
