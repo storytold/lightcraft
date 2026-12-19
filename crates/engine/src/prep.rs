@@ -335,6 +335,11 @@ fn signature(ids: &[PhotoId], s: &Session, scope: Scope) -> u64 {
     h.finish().0 as u64
 }
 
+/// A build at `built` px covers a request for `wanted` px (the tolerance `already_built` uses).
+fn covers(built: usize, wanted: usize) -> bool {
+    built == wanted || (built > 0 && wanted > 0 && built as f64 >= wanted as f64 * 0.99)
+}
+
 /// Whether `id` is a pick, or has stars or a colour label (the [`Scope::Marked`] photos).
 pub fn marked(s: &Session, id: PhotoId) -> bool {
     s.catalog.photo(id).is_some_and(|p| p.flag == lightcraft_catalog::Flag::Pick || p.rating > 0 || p.label.is_some())
@@ -369,14 +374,18 @@ impl Session {
         if let Some(b) = self.prep.build.clone() {
             if b.running() {
                 if !wanted {
-                    b.cancel.store(true, Ordering::Relaxed);
+                    // switched off here (not stopped from its row, which already set `cancel` and
+                    // keeps its view): the view is forgotten, so it may start again later
+                    if !b.cancel.swap(true, Ordering::Relaxed) {
+                        self.prep.started_for = None;
+                    }
                 } else if b.cancel.load(Ordering::Relaxed) {
                     // stopping already (from its row, say): the view it was for is kept until it has, so
                     // a stop still holds for that view when the size changes meanwhile (CodeRabbit on #4096)
                 } else if self
                     .prep
                     .started_for
-                    .is_some_and(|(sig, edge)| edge != self.prep.edge || sig != signature(&self.visible_cloned(), self, want.scope))
+                    .is_some_and(|(sig, edge)| !covers(edge, self.prep.edge) || sig != signature(&self.visible_cloned(), self, want.scope))
                 {
                     // another view (a folder, a filter, another library) or another size: this
                     // build's previews are not the ones wanted; stopped, and the view now shown is
@@ -418,7 +427,7 @@ impl Session {
         let busy = self.preview_build.as_ref().is_some_and(|b| b.running());
         if busy
             || self.prep.steps < STEPS_BEFORE_BUILD
-            || self.prep.started_for == Some((sig, self.prep.edge))
+            || self.prep.started_for.is_some_and(|(s, e)| s == sig && covers(e, self.prep.edge))
             || self.prep.declined_for == Some(sig)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
             || self.library.as_ref().is_none_or(|l| !l.on_disk)

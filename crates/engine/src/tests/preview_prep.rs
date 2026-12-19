@@ -326,17 +326,47 @@ fn the_background_build_makes_previews_at_the_frontends_standard_size() {
     }
     // a stop from its row still holds for the view, whatever size comes next
     let hold = crate::prep::TestHold::new();
-    s.prep.edge = 400;
+    s.prep.edge = 800;
     s.prep_tick(mode, Some(ids[2]), false);
     let stopped = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &bigger)).expect("started at the next size");
     stopped.cancel.store(true, Ordering::Relaxed);
     drop(hold);
     assert!(wait_finished(&stopped), "a cancelled build stops");
     s.prep_tick(mode, Some(ids[2]), false);
-    s.prep.edge = 450;
+    s.prep.edge = 900;
     s.prep_tick(mode, Some(ids[1]), false);
     assert!(same_build(&s, &stopped), "not started again in the view it was stopped in");
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// wanikhawar on #4096: a smaller size (or one within 1 %) is covered by the build that runs: the
+/// same build goes on, and no pass starts over the view once it has finished.
+#[test]
+fn a_smaller_size_keeps_the_running_build_and_starts_no_new_pass() {
+    let (mut s, root, ids) = library("prep-edge-shrink", 3);
+    s.prep.edge = 300;
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("the view is prepared");
+    assert!(b.running());
+    for edge in [299, 200] {
+        s.prep.edge = edge;
+        s.prep_tick(mode, Some(ids[2]), false);
+        assert!(b.running() && !b.cancel.load(Ordering::Relaxed), "a smaller size ({edge}) doesn't stop the build");
+        assert!(same_build(&s, &b), "the same build goes on at {edge}");
+    }
+    drop(hold);
+    assert!(wait_finished(&b), "built");
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    for k in 0..3 {
+        s.prep_tick(mode, Some(ids[k]), false);
+    }
+    assert!(same_build(&s, &b), "no new pass after it finished");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// CodeRabbit on #4096: a size that changes while a stopped build is still finishing its photos
