@@ -28,8 +28,8 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
-/// Bar width (points) below which the controls take two rows.
-const WIDE: f32 = 1380.0;
+/// Bar width (points) below which the controls take two rows: one row needs 1672 with the default labels.
+const WIDE: f32 = 1680.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
