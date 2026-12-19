@@ -44,6 +44,9 @@ pub struct PreviewBuild {
     pub background: bool,
     /// A background build held while the face scan runs (set by [`crate::prep`] every tick): its lanes wait.
     pub held: AtomicBool,
+    /// Tests: a lane acknowledges that it is waiting for the scan and the foreground is idle.
+    #[cfg(test)]
+    pub(crate) scan_ack: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     /// The photos in build order (ids), and where the user is among them: the next photo built
     /// is the nearest one not built yet from there, in the direction of travel
     /// ([`PreviewBuild::focus_on`]).
@@ -560,7 +563,7 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 break;
             }
             // the background preparation waits while the photo on screen is being made, and while it is held
-            if state.background && (state.error().is_some() || crate::prep::wait_for_foreground(&state.cancel, &state.held)) {
+            if state.background && (state.error().is_some() || crate::prep::wait_for_preview_lane(state)) {
                 break;
             }
             let next = {

@@ -1666,6 +1666,42 @@ fn preparation_after_a_face_scan_uses_the_current_marked_view() {
     }
 }
 
+#[test]
+fn editing_a_planned_photo_after_a_face_scan_restarts_the_plan_in_the_grid() {
+    let (mut s, root, ids) = library("prep-faces-resumed-edit", 4);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    assert!(!s.prep_planning());
+    drop(scan);
+    s.prep_tick(mode, None, false);
+    assert!(s.prep_planning(), "the scan-deferred plan resumes in the grid");
+
+    let first = s.visible_cloned()[0];
+    s.selection = crate::Selection::single(first);
+    let before = s.catalog.photo(first).unwrap().develop.hash64();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    assert_ne!(s.catalog.photo(first).unwrap().develop.hash64(), before, "the planned photo was edited");
+    for _ in &ids {
+        s.prep_tick(mode, None, false);
+        if s.preview_build.is_some() {
+            break;
+        }
+    }
+    let b = s.preview_build.clone().expect("the plan restarts in the grid after the edit");
+    assert!(wait_finished(&b));
+    assert!(all_built(&mut s, &ids), "the current previews are built for the whole view");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn wait_for_scan_hold(b: &crate::cmd::previews::PreviewBuild) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    b.scan_ack.set(tx).expect("the acknowledgement is requested once per build");
+    rx.recv_timeout(std::time::Duration::from_secs(30)).expect("a lane is waiting for the scan alone");
+}
+
 /// Issue #5466: a background build that runs when the face scan begins (recognition switched on, photos added) is held
 /// while the scan has photos left, not stopped, and says so: its photos aren't planned again, and the same build goes on
 /// once the scan is done, also in the grid.
@@ -1680,10 +1716,7 @@ fn a_running_background_build_is_held_while_faces_are_found_then_goes_on() {
     s.prep_tick(mode, None, false);
     // the photo on screen is no longer being made: only the scan holds the build back
     drop(hold);
-    for _ in 0..10 {
-        s.prep_tick(mode, None, false);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    wait_for_scan_hold(&b);
     assert!(b.running() && !b.cancel.load(Ordering::Relaxed), "held, not stopped");
     assert_eq!(b.done.load(Ordering::Relaxed), 0, "nothing is built while faces are being found");
     assert_eq!(b.json()["held"], true, "and the build says so");
@@ -1713,6 +1746,7 @@ fn a_cancelled_held_build_does_not_report_held() {
     let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
     s.prep_tick(mode, None, false);
     drop(hold);
+    wait_for_scan_hold(&b);
     assert_eq!(b.json()["held"], true, "a live build waiting for the scan says so");
     b.cancel.store(true, Ordering::Relaxed);
     assert!(wait_finished(&b), "the cancelled build ends");
@@ -1720,5 +1754,29 @@ fn a_cancelled_held_build_does_not_report_held() {
     s.prep_tick(mode, None, false);
     assert_eq!(b.json()["held"], false, "a build that ended is not waiting");
     drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn dropping_the_session_stops_its_scan_held_build() {
+    let (mut s, root, ids) = library("prep-faces-held-drop", 4);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let b = s.preview_build.clone().expect("the view is prepared");
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    drop(hold);
+    wait_for_scan_hold(&b);
+
+    drop(s);
+    let cancelled_on_drop = b.cancel.load(Ordering::Relaxed);
+    if !cancelled_on_drop {
+        // Let the detached worker exit even if the drop failed to cancel it.
+        b.cancel.store(true, Ordering::Relaxed);
+    }
+    assert!(wait_finished(&b), "the worker exits while the scan still holds it");
+    assert!(cancelled_on_drop, "dropping the session cancelled its held build");
+    drop(scan);
     std::fs::remove_dir_all(&root).unwrap();
 }

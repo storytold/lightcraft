@@ -273,6 +273,8 @@ pub struct PrepState {
 /// A plan that no longer matches them ([`Session::plan_outdated`]) is planned again.
 struct Planning {
     sig: u64,
+    /// A scan interrupted preparation. This view can restart an outdated plan in the grid.
+    resumed_after_scan: bool,
     plan: crate::cmd::previews::BuildPlan,
     cache: Arc<lightcraft_preview::PreviewCache>,
     generation: u64,
@@ -304,6 +306,18 @@ pub struct Prepared {
 impl std::fmt::Debug for PrepState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PrepState").field("app", &self.app).field("library", &self.library).field("steps", &self.steps).finish()
+    }
+}
+
+impl Drop for PrepState {
+    fn drop(&mut self) {
+        // A held worker would otherwise wait for a tick that can no longer release it.
+        if let Some(b) = &self.build
+            && b.running()
+            && b.held.load(Ordering::Relaxed)
+        {
+            b.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -358,7 +372,7 @@ pub fn foreground() {
 /// Whether the photo on screen is being made now.
 pub fn foreground_busy() -> bool {
     #[cfg(test)]
-    if TEST_HOLD.load(Ordering::Relaxed) > 0 {
+    if TEST_HOLD.load(Ordering::Acquire) > 0 {
         return true;
     }
     clock_ms() < FOREGROUND_UNTIL.load(Ordering::Relaxed)
@@ -386,23 +400,35 @@ impl TestHold {
 impl Drop for TestHold {
     fn drop(&mut self) {
         // (one release per hold made: never below 0)
-        TEST_HOLD.fetch_sub(1, Ordering::Relaxed);
+        TEST_HOLD.fetch_sub(1, Ordering::Release);
     }
 }
 
-/// Wait while the photo on screen is being made, or the build is `held` (the face scan runs). `true`: `cancel` was set
-/// meanwhile.
-pub fn wait_for_foreground(cancel: &AtomicBool, held: &AtomicBool) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    while foreground_busy() || held.load(Ordering::Relaxed) {
+/// Wait until foreground rendering is quiet. Returns true if cancelled.
+pub fn wait_for_foreground(cancel: &AtomicBool) -> bool {
+    wait_while_busy(cancel, || false)
+}
+
+/// A preview worker also waits while the face scan holds its build.
+pub(crate) fn wait_for_preview_lane(build: &PreviewBuild) -> bool {
+    wait_while_busy(&build.cancel, || {
+        let held = build.held.load(Ordering::Relaxed);
+        #[cfg(test)]
+        if held && let Some(ack) = build.scan_ack.get() {
+            let _ = ack.try_send(());
+        }
+        held
+    })
+}
+
+fn wait_while_busy(cancel: &AtomicBool, held: impl Fn() -> bool) -> bool {
+    // The web build runs in place and must never block the foreground.
+    while !cfg!(target_arch = "wasm32") && (foreground_busy() || held()) {
         if cancel.load(Ordering::Relaxed) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
-    // (a build on the web runs in place and is never held: no face scan there)
-    #[cfg(target_arch = "wasm32")]
-    let _ = held;
     cancel.load(Ordering::Relaxed)
 }
 
@@ -685,9 +711,13 @@ impl Session {
             return;
         }
         let (sig, ids) = self.view_signature(want.scope);
-        if self.prep.plan.as_ref().is_some_and(|p| p.sig != sig || self.plan_outdated(p)) {
+        let mut restart_after_scan = false;
+        if let Some(p) = &self.prep.plan
+            && (p.sig != sig || self.plan_outdated(p))
+        {
             // the view changed while its photos were being planned (or the library, its preview cache or what a
             // photo is rendered from did): the plan is of another view, or its jobs are out of date
+            restart_after_scan = p.sig == sig && p.resumed_after_scan;
             self.drop_plan();
         }
         // (a plan that is still current is current as of this catalog: the next tick looks only at what changes from
@@ -722,12 +752,13 @@ impl Session {
             return;
         }
         // In the grid, start only work deferred by the scan or a retry for this view.
-        if at.is_none() && !self.prep.deferred_for_scan && self.prep.retry_at.is_none_or(|(view, _)| view != sig) {
+        let resumed_after_scan = self.prep.deferred_for_scan || restart_after_scan;
+        if at.is_none() && !resumed_after_scan && self.prep.retry_at.is_none_or(|(view, _)| view != sig) {
             self.prep.advancing = false;
             return;
         }
         if busy
-            || (at.is_some() && !self.prep.deferred_for_scan && self.prep.steps < STEPS_BEFORE_BUILD)
+            || (at.is_some() && !resumed_after_scan && self.prep.steps < STEPS_BEFORE_BUILD)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
             || self.library.as_ref().is_none_or(|l| !l.on_disk)
         {
@@ -788,7 +819,7 @@ impl Session {
         let plan = crate::cmd::previews::BuildPlan::new(self, ids, want.scope == Scope::Marked, Some(standard), sig);
         let (cache, revision) = (self.media.rendered.clone(), self.catalog.revision);
         let generation = cache.generation();
-        self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
+        self.prep.plan = Some(Planning { sig, resumed_after_scan, plan, cache, generation, revision, standard });
         self.advance_plan(at, backward);
     }
 
@@ -889,23 +920,24 @@ impl Session {
     /// Plan one more slice of the build's photos; once all are planned, start the build, from `at` (the photo in the
     /// loupe) when there is one.
     fn advance_plan(&mut self, at: Option<PhotoId>, backward: bool) {
-        let Some(Planning { sig, mut plan, cache, generation, revision, standard }) = self.prep.plan.take() else { return };
+        let Some(mut planning) = self.prep.plan.take() else { return };
         #[cfg(test)]
         let slice = self.prep.slice.unwrap_or(crate::cmd::previews::PLAN_SLICE);
         #[cfg(not(test))]
         let slice = crate::cmd::previews::PLAN_SLICE;
-        let done = crate::guard::catch("preparing photos", || plan.advance(self, slice));
+        let done = crate::guard::catch("preparing photos", || planning.plan.advance(self, slice));
         self.prep.advancing = matches!(done, Ok(false));
         // (what the build records if it ends cleanly: worked out once every photo is planned)
         let mut marker = None;
         let started = match done {
             Ok(false) => {
-                self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
+                self.prep.plan = Some(planning);
                 return;
             }
-            Ok(true) if plan.selected == 0 => return,
+            Ok(true) if planning.plan.selected == 0 => return,
             Ok(true) => {
-                marker = Some(Prepared { view: plan.view_marker(), edge: standard });
+                let plan = planning.plan;
+                marker = Some(Prepared { view: plan.view_marker(), edge: planning.standard });
                 let launch = crate::cmd::previews::Launch {
                     edge: plan.edge(),
                     background: true,
@@ -938,7 +970,7 @@ impl Session {
             Err(e) => {
                 // not started: this view tries again after a while (not on every tick)
                 self.prep.started_for = None;
-                self.prep.retry_at = web_time::Instant::now().checked_add(RETRY_AFTER).map(|at| (sig, at));
+                self.prep.retry_at = web_time::Instant::now().checked_add(RETRY_AFTER).map(|at| (planning.sig, at));
                 log::info!("background preparation: {e}");
             }
         }
@@ -1030,11 +1062,10 @@ mod tests {
         foreground();
         assert!(foreground_busy());
         let t = web_time::Instant::now();
-        let free = AtomicBool::new(false);
-        assert!(!wait_for_foreground(&cancel, &free));
+        assert!(!wait_for_foreground(&cancel));
         assert!(t.elapsed().as_millis() >= 100, "waited for the foreground to go quiet");
         cancel.store(true, Ordering::Relaxed);
         foreground();
-        assert!(wait_for_foreground(&cancel, &free), "a cancel ends the wait");
+        assert!(wait_for_foreground(&cancel), "a cancel ends the wait");
     }
 }
