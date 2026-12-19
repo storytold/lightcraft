@@ -73,8 +73,10 @@ impl ImportDefaults {
 }
 
 /// Give a freshly imported photo its default settings: the camera defaults, then the matching
-/// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look.
-pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
+/// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look. Returns whether the photo
+/// kept its own profile because the preset's is made for another camera ([`crate::presets::apply_preset_to_photo`]),
+/// for the import's `keptOwnProfile`.
+pub fn apply_import_defaults(s: &Session, p: &mut Photo) -> bool {
     // metadata defaults fill gaps only: the file's own copyright / creator win
     let d = &s.import_defaults;
     if p.meta.copyright.trim().is_empty() && !d.copyright.trim().is_empty() {
@@ -86,25 +88,62 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
     if let Some(mp) = d.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
-    apply_import_look(s, p);
+    apply_import_look(s, p)
 }
 
 /// The develop part of [`apply_import_defaults`]: the camera defaults, then the matching default preset,
-/// remembered as the photo's import look. The photo's metadata is left as it is.
-pub fn apply_import_look(s: &Session, p: &mut Photo) {
+/// remembered as the photo's import look. The photo's metadata is left as it is. Returns whether the photo kept its
+/// own profile because the preset's is made for another camera, as [`apply_import_defaults`] does.
+pub fn apply_import_look(s: &Session, p: &mut Photo) -> bool {
+    apply_default_look(&s.import_defaults, &s.presets, &s.lut_profiles, p)
+}
+
+/// [`apply_import_look`] from the defaults, presets and imported profiles as they were when an import started (an
+/// import's worker predicts the settings a photo will end with from them).
+pub(crate) fn apply_default_look(
+    defaults: &ImportDefaults,
+    presets: &[lightcraft_develop::Preset],
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    p: &mut Photo,
+) -> bool {
     let base = p.camera_defaults();
     // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
-    let raw = p.develops_raw();
-    let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
+    let preset = default_preset_in(defaults, presets, &p.meta.camera, p.develops_raw());
     match preset {
         Some(pr) => {
-            let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p)));
+            let fits = |id: &str| crate::presets::profile_fits(luts, id, crate::presets::photo_camera(&p.meta));
+            let (look, kept) = crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p), &fits);
+            let look = std::sync::Arc::new(look);
             p.develop = look.clone();
             p.import_look = (*look != base).then_some(look);
+            kept
         }
         None => {
             p.develop = std::sync::Arc::new(base);
             p.import_look = None;
+            false
         }
     }
+}
+
+/// The default preset a photo of `camera` gets ([`ImportDefaults::preset_for`]), when the library still has it.
+pub(crate) fn default_preset_of<'a>(s: &'a Session, camera: &str, raw: bool) -> Option<&'a lightcraft_develop::Preset> {
+    default_preset_in(&s.import_defaults, &s.presets, camera, raw)
+}
+
+/// [`default_preset_of`] among `presets`.
+fn default_preset_in<'a>(
+    defaults: &ImportDefaults,
+    presets: &'a [lightcraft_develop::Preset],
+    camera: &str,
+    raw: bool,
+) -> Option<&'a lightcraft_develop::Preset> {
+    defaults.preset_for(raw, camera).and_then(|id| presets.iter().find(|x| x.id == id))
+}
+
+/// Whether any default preset of `d` names the Auto white balance mode: an import may then end with a photo on the
+/// numbers of the photo the preset was saved from, which its own pixels replace.
+pub(crate) fn defaults_bring_auto_wb(d: &ImportDefaults, presets: &[lightcraft_develop::Preset]) -> bool {
+    let ids = [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
+    ids.filter_map(|id| presets.iter().find(|p| p.id == id)).any(crate::presets::preset_brings_auto_wb)
 }

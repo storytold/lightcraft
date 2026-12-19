@@ -216,6 +216,12 @@ macro_rules! controls {
         /// Write a control value by id (clamped to the spec range). Returns false for unknown ids.
         pub fn set(s: &mut DevelopSettings, id: &str, v: f64) -> bool {
             let Some(spec) = find(id) else { return false };
+            // a tint hue is circular: 400° is 40°, not the end of the slider
+            let v = if matches!(id, "negative.highlightHue" | "negative.shadowHue" | "negative.midHue") {
+                crate::settings::wrap_hue(v, spec.default)
+            } else {
+                v
+            };
             let v = spec.clamp(v);
             match id {
                 $( $id => { s.$($field).+ = v as _; true } )*
@@ -381,6 +387,17 @@ controls! {
     "negative.fade" => negative.fade, "Fade", Negative, -100, 100, 0, 1, 0, Centered;
     "negative.glow" => negative.glow, "Glow", Negative, -100, 100, 0, 1, 0, Centered;
     "negative.range" => negative.range, "Dynamic Range", Negative, 1, 10, 3, 0.1, 1, Plain;
+    "negative.separation" => negative.separation, "Color Separation", Negative, -50, 50, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#e04a3a" };
+    "negative.highlightHue" => negative.highlight_hue, "Highlight Hue", Negative, 0, 360, 0, 1, 0, Rainbow;
+    "negative.highlightAmount" => negative.highlight_amount, "Highlight Amount", Negative, 0, 100, 0, 1, 0, Plain;
+    "negative.highlightReach" => negative.highlight_reach, "Highlight Reach", Negative, 0, 100, 30, 1, 0, Plain;
+    "negative.shadowHue" => negative.shadow_hue, "Shadow Hue", Negative, 0, 360, 0, 1, 0, Rainbow;
+    "negative.shadowAmount" => negative.shadow_amount, "Shadow Amount", Negative, 0, 100, 0, 1, 0, Plain;
+    "negative.shadowReach" => negative.shadow_reach, "Shadow Reach", Negative, 0, 100, 30, 1, 0, Plain;
+    "negative.midHue" => negative.mid_hue, "Mid-tone Hue", Negative, 0, 360, 0, 1, 0, Rainbow;
+    "negative.midAmount" => negative.mid_amount, "Mid-tone Amount", Negative, 0, 100, 0, 1, 0, Plain;
+    "negative.highlightRolloff" => negative.highlight_rolloff, "Highlight Roll-off", Negative, 0, 100, 0, 1, 0, Plain;
+    "negative.shadowRolloff" => negative.shadow_rolloff, "Shadow Roll-off", Negative, 0, 100, 0, 1, 0, Plain;
 }
 
 /// Template specs of the indexed controls (`<family>.<field>`; addressed as `<family>.<i>.<field>`).
@@ -622,7 +639,10 @@ mod tests {
         for c in CONTROLS {
             assert!(seen.insert(c.id), "duplicate {}", c.id);
             assert!(set(&mut s, c.id, c.max + 1000.0));
-            assert_eq!(get(&s, c.id), Some(c.max), "{}", c.id);
+            // a tint hue is circular, so past its end it goes round instead of stopping there
+            let circular = matches!(c.id, "negative.highlightHue" | "negative.shadowHue" | "negative.midHue");
+            let top = if circular { (c.max + 1000.0).rem_euclid(360.0) } else { c.max };
+            assert_eq!(get(&s, c.id), Some(top), "{}", c.id);
             assert!(set(&mut s, c.id, f64::NAN));
             assert_eq!(get(&s, c.id), Some(c.default));
         }

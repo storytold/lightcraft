@@ -52,7 +52,7 @@
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
-//! filters before v21.)
+//! filters before v21, film fields (film notes, film rules and film search tokens) before v25.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -79,6 +79,9 @@
 //! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
 //! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
 //! | 22 | History's Import step is marked, so an older edit labelled Import is trimmed as an edit (#4203) | `HistoryStep.start` |
+//! | 23 | the profile a photo had when another app's sidecar was read | `Op::SetSidecarReadProfile`, `Photo.sidecar_read_profile` |
+//! | 24 | film toning controls kept per photo | `Negative.separation`, `highlight_hue`, `highlight_amount`, `highlight_reach`, `shadow_hue`, `shadow_amount`, `shadow_reach`, `mid_hue`, `mid_amount`, `highlight_rolloff`, `shadow_rolloff` (develop settings) |
+//! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -142,9 +145,11 @@ const ATTENUATION_FORMAT_VERSION: u32 = 20;
 const MISSING_FORMAT_VERSION: u32 = 21;
 /// The format that marks History's Import step (`HistoryStep.start`).
 const START_STEP_FORMAT_VERSION: u32 = 22;
+/// The format that records and replays film notes, film rules and film search tokens.
+const FILM_FORMAT_VERSION: u32 = 25;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 25;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -700,6 +705,26 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
     Ok((s, h.version))
 }
 
+/// Whether a photo carries a film stock, film camera or film lens, which a format-21 build drops on replay.
+fn has_film_notes(meta: &crate::Meta) -> bool {
+    !(meta.film_stock.is_empty() && meta.film_camera.is_empty() && meta.film_lens.is_empty())
+}
+
+/// Whether a smart album's filter tests a film field which a format-21 build ignores (it would match more photos).
+fn names_film_field(filter: &crate::Filter) -> bool {
+    fn in_set(set: &crate::RuleSet) -> bool {
+        set.rules.iter().any(|rule| match rule {
+            crate::Rule::Group { group } => in_set(group),
+            crate::Rule::Field { field, .. } => matches!(field.as_str(), "filmStock" | "filmCamera" | "filmLens"),
+        })
+    }
+    filter.film_stock.is_some()
+        || filter.film_camera.is_some()
+        || filter.film_lens.is_some()
+        || filter.rule_set.as_ref().is_some_and(in_set)
+        || crate::query::has_film_token(&filter.text)
+}
+
 impl Journal {
     /// Open (or create) the catalog in `store`: load the snapshot, replay the log, repair a torn
     /// tail. Fails if the snapshot is unreadable or a newer LightCraft's (then nothing is
@@ -882,7 +907,7 @@ impl Journal {
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again). Only ops older readers cannot replay (source facts before v18, lens shading
-            // before v20, missing-metadata filters before v21) must wait for an upgrade
+            // before v20, missing-metadata filters before v21, film fields before v25) must wait for an upgrade
             // ([`Journal::needs_snapshot_for`]): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
@@ -1080,28 +1105,37 @@ impl Journal {
     }
 
     /// A preset can outlive a session in the same way as an album. Older
-    /// readers of the library would silently ignore a missing-field filter.
+    /// readers of the library would silently ignore a missing-field filter or a film filter.
     pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
-        self.behind.is_some_and(|version| version < MISSING_FORMAT_VERSION) && filter.tests_missing_metadata()
+        self.behind.is_some_and(|version| {
+            (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata()) || (version < FILM_FORMAT_VERSION && names_film_field(filter))
+        })
     }
 
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21. Always false when the library is in this build's
-    /// format. Other format changes need not block writes when an upgrade is deferred.
+    /// filters on missing metadata before v21, film notes and film rules before v25. Always false when
+    /// the library is in this build's format. Other format changes need not block writes when an
+    /// upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
         let shading = behind < ATTENUATION_FORMAT_VERSION;
+        let film = behind < FILM_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
-                Op::AddPhoto { photo } if facts && photo.source_relative_wb.is_some() => return true,
+                Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
-                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => return true,
-                Op::SetAlbumRules { rules, .. } if self.needs_snapshot_for_filter(rules) => return true,
+                Op::SetMeta { meta, .. } if film && has_film_notes(meta) => return true,
+                Op::SetAlbumRules { rules, .. } if (film && names_film_field(rules)) || self.needs_snapshot_for_filter(rules) => return true,
+                Op::AddAlbum { album }
+                    if album.smart.as_deref().is_some_and(|f| (film && names_film_field(f)) || self.needs_snapshot_for_filter(f)) =>
+                {
+                    return true;
+                }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -1116,7 +1150,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading or missing-metadata filters"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters or film fields"
             )));
         }
         let t0 = web_time::Instant::now();

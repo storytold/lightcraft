@@ -366,7 +366,8 @@ fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
         wb: lightcraft_develop::WhiteBalance { mode: WbMode::Auto, temp: 5100.0, tint: 3.0, scale: WbScale::Kelvin },
         ..DevelopSettings::for_raw(as_shot.0, as_shot.1)
     };
-    s.set_develop(kelvin, auto_photo, "auto").unwrap();
+    // (stored as given: Auto numbers set this way are not worked out on the photo, which has no pixels here)
+    s.set_develop_keeping_wb(kelvin, auto_photo, "auto").unwrap();
     s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 5800.0, "scale": "kelvin"}}})).unwrap();
     let d = dev(&s, kelvin);
     assert_eq!((d.wb.mode, d.wb.temp, d.wb.tint), (WbMode::Auto, 5800.0, 3.0), "{:?}", d.wb);
@@ -601,7 +602,11 @@ fn zero_amount_preset_keeps_as_shot_mode_and_settings() {
     let before = (*s.develop_of(id).unwrap()).clone();
     assert_eq!(before.wb.mode, WbMode::AsShot);
     for amount in [0.0, -1.0, f64::NAN] {
-        assert_eq!(crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id)), before, "preview at {amount}");
+        assert_eq!(
+            crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id), &|_| true).0,
+            before,
+            "preview at {amount}"
+        );
         assert_eq!(s.preset_applied(id, &preset, amount).unwrap(), before, "panel preview at {amount}");
     }
     s.execute("preset.apply", &json!({"id": preset.id, "amount": 0})).unwrap();

@@ -421,21 +421,36 @@ pub(crate) fn footer_button_responses(ui: &mut egui::Ui, salt: impl egui::AsIdSa
 }
 
 /// The footer of the generic dialog: Cancel and the confirm, the confirm on the right with Cancel to its left (macOS
-/// and GNOME's order), filled with the accent when it is the dialog's primary action.
+/// and GNOME's order), filled with the accent when it is the dialog's primary action. A rendered single-photo Export
+/// dialog puts Copy Active Photo before them.
 struct Footer {
     buttons: Vec<FooterSpec>,
+    copy: Option<usize>,
     ok: Option<usize>,
     informational: bool,
     primary: bool,
 }
 
 impl Footer {
-    /// Cancel (none in a dialog that only shows something) and the confirm (none when it has no label).
+    /// Copy Active Photo (only in a rendered single-photo Export dialog), Cancel (none in a dialog that only shows
+    /// something) and the confirm (none when it has no label).
     fn of(app: &LightcraftApp, dlg: &Dialog) -> Footer {
         let informational = is_informational(dlg);
         let sam = SamState::of(app);
         let primary = !informational && confirm_style(dlg) == ConfirmStyle::Primary;
-        let mut footer = Footer { buttons: Vec::new(), ok: None, informational, primary };
+        let mut footer = Footer { buttons: Vec::new(), copy: None, ok: None, informational, primary };
+        if !cfg!(target_arch = "wasm32")
+            && let Dialog::Export { opts, photos: None, .. } = dlg
+            && opts.format.is_rendered()
+        {
+            footer.copy = Some(footer.buttons.len());
+            footer.buttons.push(FooterSpec {
+                label: crate::i18n::tr("Copy Active Photo").to_string(),
+                name: "button:exportClipboard".into(),
+                enabled: crate::export_task::can_copy_photo(app),
+                primary: false,
+            });
+        }
         if !informational {
             let label = crate::i18n::tr(cancel_label(dlg, &sam)).to_string();
             footer.buttons.push(FooterSpec { label, name: "button:dialogCancel".into(), enabled: true, primary: false });
@@ -541,6 +556,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // before the dialog: drawing it closes a dropdown the key or click lands outside of
     let popup_was_open = egui::Popup::is_any_open(&ctx) || popup_open(&ctx);
     let mut footer = Footer::of(app, &dlg);
+    let copying = crate::export_task::is_copying(app);
     let (informational, ok_at) = (footer.informational, footer.ok);
     // The backdrop dims the window under the dialog. Like a macOS sheet, the dialog leaves the integrated title bar
     // lit: the window buttons the OS draws over it do not dim. It is an area below the dialog's layer.
@@ -568,7 +584,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         .initial_focus(craft::ui::runtime::focus::Initial::Keep);
     if !footer.buttons.is_empty() {
         let (buttons, can_now, picked) = (&mut footer.buttons, &can_now, &picked);
-        let (ok, primary) = (footer.ok, footer.primary);
+        let (ok, primary, copy) = (footer.ok, footer.primary, footer.copy);
         let salt = id;
         dialog = dialog.footer(move |ui, _| {
             // the confirm follows the draft the body just wrote
@@ -578,8 +594,14 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 button.enabled = can;
                 button.primary = primary && can;
             }
-            if let Some(at) = footer_buttons(ui, salt, &buttons[..]) {
-                picked.set(Some(at));
+            let (at, responses) = footer_button_responses(ui, salt, buttons);
+            if let Some(button) = copy.and_then(|i| responses.get(i)) {
+                let note = crate::i18n::tr("Uses size, sharpening and watermark. Copies 8-bit sRGB pixels without file metadata.");
+                let why = if copying { "A photo is already being copied." } else { "Select a photo to copy." };
+                button.clone().on_hover_text(note).on_disabled_hover_text(crate::i18n::tr(why));
+            }
+            if at.is_some() {
+                picked.set(at);
             }
         });
     }
@@ -693,6 +715,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             at_start: &at_start,
             informational,
             ok_at,
+            copy_at: footer.copy,
             confirm,
             close,
             raw_blocked,
@@ -712,6 +735,7 @@ struct Closing<'a> {
     at_start: &'a Dialog,
     informational: bool,
     ok_at: Option<usize>,
+    copy_at: Option<usize>,
     confirm: bool,
     close: bool,
     raw_blocked: bool,
@@ -729,8 +753,21 @@ struct Closing<'a> {
 fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, closing: Closing<'_>) {
     use craft::ui::runtime::overlay::CloseReason;
 
-    let Closing { at_start, informational, ok_at, mut confirm, mut close, raw_blocked, blocked, window, title_bar, popup_was_open, closed, picked } =
-        closing;
+    let Closing {
+        at_start,
+        informational,
+        ok_at,
+        copy_at,
+        mut confirm,
+        mut close,
+        raw_blocked,
+        blocked,
+        window,
+        title_bar,
+        popup_was_open,
+        closed,
+        picked,
+    } = closing;
     let import = matches!(dlg, Dialog::Import { .. });
     // The startup dialog is recorded once it was presented, not when the logic tick picked it: a host that runs
     // `logic` and quits before a visible frame does not burn the tour, and a crash while it is up still does not
@@ -763,6 +800,10 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
             None => {}
         }
         match picked {
+            Some(at) if Some(at) == copy_at => {
+                confirm = false;
+                export::copy_photo(app, ctx, &dlg);
+            }
             Some(at) if Some(at) == ok_at && !informational => confirm = true,
             // Cancel, or the Close of a dialog that only shows something
             Some(_) => close = true,

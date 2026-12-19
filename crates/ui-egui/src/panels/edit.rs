@@ -21,6 +21,7 @@ use crate::widgets::{
     BAND_COLORS, PANEL_LEFT, SliderOut, divider, flyout_row, hex, panel_margin, panel_row, register, section_header, slider, text_button,
     text_button_quiet,
 };
+use craft::theme::TypeRole;
 
 mod color_controls;
 pub(crate) use color_controls::frame_begin as color_frame_begin;
@@ -38,10 +39,18 @@ pub(crate) use value_keys::{slider_command, take_horizontal};
 
 /// The Edit panel's key hooks over host input, in the order that keeps one arrow press from nudging twice: the
 /// hovered value readout takes its keys first, then the Light and Color rows' hovered-or-focused ones.
-pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+pub(crate) fn prepare_keys(app: &mut LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let before = raw.events.len();
     value_keys::prepare_keys(app, ctx, raw);
     light_controls::prepare_keys(app, ctx, raw);
     color_controls::prepare_keys(app, ctx, raw);
+    // Routed keys leave the event list before the background workers' input
+    // pumps see it. Count them as activity just like keys passed on to egui.
+    if raw.events.len() < before {
+        let now = app.tick_now();
+        app.caches.last_input = now;
+        app.caches.last_move = now;
+    }
 }
 
 /// Drops a hovered-value nudge that has nothing to land on.
@@ -148,12 +157,12 @@ fn vignette_style(
                 ui.disable();
             }
             let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(1.0)).max(1.0);
-            let cell_width = ((width - 2.0 * gap.inline) / 3.0).max(1.0);
+            let cells = choice_widths(ui, (width - 2.0 * gap.inline).max(3.0), styles.map(|(_, label, _)| crate::i18n::tr(label)));
             let mut activated = None;
             let mut body = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap.inline;
-                    for (index, (_, label, key)) in styles.iter().enumerate() {
+                    for (index, ((_, label, key), cell_width)) in styles.iter().zip(cells).enumerate() {
                         ui.allocate_ui_with_layout(egui::vec2(cell_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.set_min_width(cell_width);
                             ui.set_max_width(cell_width);
@@ -202,13 +211,25 @@ fn vignette_style(
     if interactive && app.session.active() == Some(owner) { picked.and_then(|index| styles.get(index).map(|(style, _, _)| *style)) } else { None }
 }
 
+/// How wide each of three radio choices in a row of `width` is: room for its own label, with the rest shared equally,
+/// so a longer word isn't broken while its neighbours have room to spare. Equal thirds when the labels don't all fit.
+fn choice_widths(ui: &egui::Ui, width: f32, labels: [&str; 3]) -> [f32; 3] {
+    let font = Tokens::role(ui, TypeRole::Body);
+    let texts = labels.map(|label| ui.painter().layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x.ceil());
+    let rest = (width - texts.iter().sum::<f32>()) / 3.0;
+    // the mark and its gap take less than a control's height
+    let mark = craft::ui::runtime::env::Env::of(ui).tokens.size.control.md;
+    if rest >= mark { texts.map(|text| text + rest) } else { [width / 3.0; 3] }
+}
+
 /// The camera photo `id` was taken with, maker and model ([`lightcraft_catalog::Meta::camera_name`]), on its own line
 /// above the Edit header (widget `edit:camera`). A label, so screen readers read it; a long name is cut short with …
 /// and shown whole on hover. The line keeps its height for a photo that names no camera, so the controls below stay
 /// in place from one photo to the next.
 fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) {
-    let font = t.font(12.5);
-    let height = ui.ctx().fonts_mut(|f| f.row_height(&font));
+    let font = Tokens::role(ui, TypeRole::Body);
+    // a drawn line is rounded to whole pixels, which the font's own row height is not
+    let height = ui.painter().layout_no_wrap(" ".to_owned(), font.clone(), t.text_label).size().y;
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::Frame::NONE.inner_margin(panel_margin(gap.section, 0.0)).show(ui, |ui| {
         ui.set_min_size(vec2(ui.available_width(), height));
@@ -252,7 +273,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // header: Edit + Auto / B&W / HDR
     let mut reset_clicked = false;
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    ui.painter().text(pos2(hr.left() + PANEL_LEFT, hr.bottom() - 10.0), Align2::LEFT_CENTER, crate::i18n::tr("Edit"), t.semibold(15.0), t.text);
+    ui.painter().text(
+        pos2(hr.left() + PANEL_LEFT, hr.bottom() - 10.0),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr("Edit"),
+        Tokens::role(ui, TypeRole::Heading),
+        t.text,
+    );
     egui::Frame::NONE.inner_margin(panel_margin(gap.item, gap.section)).show(ui, |ui| {
         let tip = reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac);
         let clicks = header_buttons(ui, crate::is_bw(&d), d.hdr.enabled, &tip);
@@ -282,7 +309,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if app.session.auto_sync && n > 1 {
         egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n)).color(t.accent).size(12.0));
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n))
+                        .font(Tokens::role(ui, TypeRole::Label))
+                        .color(t.accent),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if text_button_quiet(ui, "autoSyncOff", crate::i18n::tr("Turn Off"), false).clicked() {
                         let _ = app.run("develop.autoSync", json!({"on": false}));
@@ -295,12 +326,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // profile row
     egui::Frame::NONE.inner_margin(panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr("Profile")).font(t.font(13.0)).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr("Profile")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
             // a long name is cut short before Browse Profiles: a wider row would widen the whole panel's
             // content, and the sliders below would run past its edge
             let max = ui.available_width() - 28.0 - ui.spacing().item_spacing.x;
-            let r = crate::widgets::dropdown_within(ui, "profile", crate::i18n::profile_label(&d.profile.id, name), t.font(15.0), t.text_label, max);
+            let r = crate::widgets::dropdown_within(
+                ui,
+                "profile",
+                crate::i18n::profile_label(&d.profile.id, name),
+                Tokens::role(ui, TypeRole::Body),
+                t.text_label,
+                max,
+            );
             // a speculative pass (egui sizing, an SDK measure) shows no menu: its rows would claim the real run's ids
             if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
                 use craft::ui::contract::ShowContainer as _;
@@ -379,7 +417,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // White balance row
         egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr("White Balance")).font(t.font(13.0)).color(t.text_dim));
+                ui.label(egui::RichText::new(crate::i18n::tr("White Balance")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
                 color_controls::preset(app, ui, d.wb.mode);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let active = app.ui.tool == "wbPicker";
@@ -430,7 +468,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if open {
                 egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
                     let note = crate::i18n::tr("Vibrance and Saturation can change the strength of the B&W mix.");
-                    ui.label(egui::RichText::new(note).color(t.text_label));
+                    ui.label(egui::RichText::new(note).font(Tokens::role(ui, TypeRole::Body)).color(t.text_label));
                 });
                 strength(app, ui);
             }
@@ -501,7 +539,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if lp && let Some(p) = app.session.catalog.photo(id).cloned() {
                 let text = crate::lens_db::readout(app, &p);
                 if !text.is_empty() {
-                    let r = ui.label(egui::RichText::new(text).size(11.0).color(Tokens::get(ui.ctx()).text_dim));
+                    let r = ui.label(egui::RichText::new(text).font(Tokens::role(ui, TypeRole::Caption)).color(Tokens::get(ui.ctx()).text_dim));
                     crate::widgets::register(ui, "optics:lensProfile", r.rect);
                 }
                 lens_profile_choice(app, ui, id, &p);
@@ -634,10 +672,10 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
         // reason is in English)
         Ok(r) => {
             if let Some(why) = r["skipped"].as_array().and_then(|a| a.first()).and_then(|s| s["why"].as_str()) {
-                app.ui.status = crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why);
+                app.toast_error(ui.ctx(), crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why));
             }
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => app.toast_error(ui.ctx(), e),
     }
 }
 

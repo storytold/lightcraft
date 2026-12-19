@@ -149,12 +149,12 @@ filmstrip is visible.
 | `engine.execute {command: "map.clearCache"}` | — | Deletes every cached tile (all sources) → `{bytes, tiles, dir}` deleted |
 | `engine.execute {command: "map.state"}` | — | The Map view as drawn last frame (app only) → `{lat, lon, zoom, maxZoom, source, offline, attribution, shown, canvas: {x, y, width, height}, filmstrip, pins: [{ids, count, selected, x, y, lat, lon}], clusterCount, clusterMs, withGps, withoutGps, lockMarkers, movingPin: {id, x, y}, hovered, drop: {count, x, y, lat, lon}, miniMap: {photo, lat, lon, zoom, rect, pin, tiles}}` (`miniMap`: the Info panel's map, null when not drawn); `selected` is how many of a pin's photos are selected, `x`/`y` are screen points, at most 500 pins listed. See `docs/map.md` |
 | `engine.execute {command: "map.fit"}`, `map.setView`, `map.zoomIn`, `map.zoomOut` | `map.setView {lat?, lon?, zoom?}` | The Map view (UI commands): fit the photos with a position; set the centre (lat −90…90, lon wrapped) and zoom (0…24, shown within the source's own range), anything else refused; one zoom level in / out → the map state |
-| `engine.execute {command: "map.search"}`, `map.find` | `{query, limit?}`, `map.find {query}` | The map's search: typed coordinates, else places from the offline place names (name prefix first, then a later word's, most populous first) → `{coordinates}` or `{places: [{name, state, country, iso, lat, lon, population}]}`; `map.find` (UI command) centres the map on the first and shows the search pin (`""` removes it) → the map state |
+| `engine.execute {command: "map.search"}`, `map.find` | `{query, limit?}`, `map.find {query}` | The map's search: typed coordinates, else places from the offline place names (name prefix first, then a later word's, most populous first) → typed coordinates: `{coordinates: {lat, lon}, places: []}`; a place name: `{places: [{name, state, country, iso, lat, lon, population}], attribution}`; `map.find` (UI command) centres the map on the first and shows the search pin (`""` removes it) → the map state |
 | `engine.execute {command: "map.lockMarkers"}` | `{on?}` | Lock Markers on / off, toggles without `on` (UI command; ⌘K / Ctrl+K in the Map view; `map.toggleLock` and `map.lock` are older names) → `{on}` |
 | `engine.execute {command: "map.showPins"}` | `{on?}`; `map.showLocations {on?}`; `map.settings` | Hide Pins (H in the Map view) and the saved locations list (O) on / off, toggling without `on` → `{on}`; `map.settings` opens Settings ▸ Map (UI commands) |
 | `engine.execute {command: "map.locationFilter"}` | `{mode?: visible\|tagged\|untagged\|none}` | The Map view's location filter (UI command): narrows the photos in view over the library's filter while the Map view is shown → `{mode, visible, tagged, untagged, all, area, countMs, shown}`. See `docs/map.md` → Location filter |
 | `engine.execute {command: "map.locations"}` | `map.location.add {name, lat, lon, radius?, private?}` or `{name, fromSelection: true}`, `map.location.update {id, …}`, `map.location.remove {id}`, `map.location.photos {id, inView?}`, `map.locations.confirm {}` (keep the list after entries were left out: `incomplete`); app: `map.location.show {id}`, `map.location.select {id}`, `map.location.new {name?}` | The library's saved locations (`locations.json`) → `{locations: [{id, name, lat, lon, radius, private, folder, photos, inView}], count, folders: [{id, name, parent, open, photos, inView}], incomplete, countMs}`. Not undo steps. See `docs/map.md` → Saved locations |
-| `engine.execute {command: "map.folder.add"}` | `{name, parent?}`; `map.folder.update {id, name?, parent?, open?}`, `map.folder.remove {id}`, `map.folder.photos {id, inView?}`; `map.location.add` / `.update` take `folder` (null: the top level) | Folders of saved locations, nested at most 16 deep: a folder never goes inside itself or a folder it holds; deleting one moves what it holds up to its parent; a folder's counts cover every location inside it, at any depth, each photo once. Not undo steps |
+| `engine.execute {command: "map.folder.add"}` | `{name, parent?}`; `map.folder.update {id, name?, parent?, open?}`, `map.folder.remove {id}`, `map.folder.photos {id, inView?}`; `map.location.add` / `.update` take `folder` (null: the top level) | Folders of saved locations, nested at most 16 deep: a folder never goes inside itself or a folder it holds; deleting one moves what it holds up to its parent; a folder's counts cover every location inside it, at any depth, each photo once. `map.folder.add` / `.update` → the folder `{id, name, parent, open, photos, inView}`, `map.folder.remove` → `{removed, name, movedTo}`; when `locations.json` can't be written they still succeed with the change made in memory only and add `notSaved`: the error (the write is retried until it lands, and the library won't close before it does). Not undo steps |
 | `engine.execute {command: "map.trackLog"}` | `{path?, gpx?, active?, offset?, clear?}`; app: `map.loadTrackLog {path?}` (a worker thread), `map.trackLog.autoTag {offset?}`, `map.trackLog.setOffset {offset?}`, `map.trackLog.fit` | The Map view's track log (session only) → `{loaded, path, name, points, tracks, active, start, end, duration, offset, startLocal, endLocal, generation, …}`; `photo.autoTagTracklog {loaded: true}` tags from it. See `docs/map.md` → Track logs |
 | `engine.execute {command: "photo.setGps"}` | `{ids?, lat, lon}` | Sets the photos' position (default: the selection), one undo step "Set GPS Coordinates"; lat −90…90, lon wrapped into −180…180, unknown ids refused → `{updated, lat, lon}`; what a drop on the Map view runs |
 | `engine.execute {command: "photo.removeGps"}` | `{ids?}` | Clears the photos' position (default: the selection), one undo step "Remove GPS Coordinates"; unknown ids are refused; `photo.clearGps` is its older name → `{changed, cleared}` |
@@ -191,6 +191,19 @@ balance mode answers its own white — `As Shot`, or a named preset on a raw edi
 out as `Custom` values first, because a number merged into such a mode would otherwise be stored where no render
 reads it (the panel would show 5800 while the photo stayed at as shot); a partial that names a `mode` itself stays
 authoritative. Partials naming both fields mean the same as before.
+
+The desktop UI command `app.copyPhoto` sends the active edited photo to the clipboard
+as 8-bit sRGB pixels without file metadata. Set `longEdge`, `shortEdge`, `width`, `height`,
+`megapixels`, `percent` or the `resize` object as for `app.export`. With both width and height,
+`fit` can be `dimensions` (either orientation) or `widthHeight` (each edge bound separately).
+Omitted or null sizes default to a 2048-pixel long edge. Use `longEdge: 0` for full size.
+`dontEnlarge` defaults to true and applies to the default size too. The command also accepts
+`sharpen`, `sharpenAmount` and `watermark`. A `rights` object may override only the creator
+and copyright that a text watermark shows; other rights fields are rejected.
+The image must fit within 8 megapixels and 8192 pixels per side. The reply contains
+`status: "pending"`, `id`, `width` and `height`. Read `ui.inspect` → `clipboardPhoto` for
+`sent` (handed to the desktop host), `cancelled` or `failed` with `error`. The headless
+host uses its own in-memory clipboard. Browser builds refuse this command.
 
 With a photo open in Detail and the Masking panel visible, `view.maskEffects` toggles
 its mask adjustments for preview.
@@ -239,12 +252,26 @@ With several photos selected, the Info panel's Show Metadata For is `view.infoSe
 shows the values the selected photos share, leaves each text field and GPS where they differ empty with a Mixed hint,
 and shows Mixed as the Copyright Status when the statuses differ.
 
-The second display accepts `view.secondWindow {show?, mode?, id?}`. With no arguments it
-toggles the window. Choosing a mode opens it unless `show` is false. In `normal` it follows
-the active photo. In `live` a hovered or focused grid or filmstrip thumbnail takes precedence.
-In `locked` it holds the current selection's active photo or the given photo `id` until
-another mode or reference is chosen. Changing libraries clears the lock. The command and
-`ui.inspect.secondWindow` report `{show, mode, id}` with the target photo or null.
+Choose an independent view on a second display with `view.secondWindow {view?, mode?, id?, show?}`.
+The views are `loupe`, `grid`, `compare` and `survey`. Choosing a view or mode opens the window
+unless `show` is false. With no arguments the window toggles. The two windows share the selection,
+filters and sort order. In an embedded second window, including headless mode, activate
+`secondPhoto:<id>` to select a grid photo or make a compared or surveyed photo active.
+A queued tile click is canceled if another library opens before activation, even when it reuses
+the photo id. A separate native window handles its own pointer input. Its tiles are absent
+from `ui.widgets`. Use `library.select` to change the shared selection.
+
+The second comparison keeps its left and right photos as you switch between them.
+When the main window is in Compare, activating a tile puts that photo on screen.
+Compare and Survey keep the other photos selected (`compare.set` with `keepSelection: true`).
+Grid replaces the selection with the new pair, like the main filmstrip.
+Tab and Shift+Tab scroll through the second grid without changing the selection.
+
+A mode by itself selects Loupe. In `normal` it follows the active photo. In `live` a hovered or
+focused grid or filmstrip thumbnail takes precedence. In `locked` it holds the current selection's
+active photo or the given photo `id` until another mode or reference is chosen. Switching views
+keeps the Loupe mode. Changing libraries clears the lock. The command and `ui.inspect.secondWindow`
+report `{show, view, mode, id}` with the Loupe target photo or null.
 
 The interface theme is `view.appearance {mode?: "auto" | "light" | "dark"}` (no mode: the next one,
 Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) and `view.theme {theme:
@@ -380,6 +407,46 @@ empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"l
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
 
+### Lab histogram
+
+Right-click the Edit panel histogram or focus it and press Shift+F10 to switch
+between **RGB Histogram** and **Lab Histogram**. In Lab mode each channel
+has its own scale. The checkboxes choose which rows to show. The distribution
+uses the edited scope preview as it appears in sRGB, with D65 white, like
+Pixel Values. Switch back to RGB for the clipping buttons and status, EXIF strip,
+tonal-zone drags and HDR stop scale. J still toggles clipping warnings in Lab.
+Hiding the plot or switching to Lab during a tonal-zone drag commits the edit
+as one undo step. If saving fails, the command reports the error and keeps the
+RGB plot visible. The edit remains in memory.
+
+Use `engine.execute` with `view.setHistogram` and
+`{"show":true,"mode":"lab","l":true,"a":false,"b":true}` for L* and b*.
+At least one Lab channel must stay selected. The choices persist across
+mode changes. Omitted settings stay as they are. An empty object returns
+the current settings. Check for `view.setHistogram` in `engine.commands`
+before configuring an older window. Use `view.histogram` with no arguments
+to toggle visibility. This toggle returns `null`.
+
+### Measuring part of a photo
+
+`photo.vectorscope` and `photo.waveform` accept `area: [left, top, right, bottom]` in fractions of
+the edited photo's width and height, measured from its top left after cropping. Both intervals
+must increase and stay in the range 0 to 1. For example, `{"area":[0.25,0.25,0.75,0.75]}`
+measures the centre quarter of the picture. Counts include pixels touched by the rectangle.
+The result echoes the rectangle as `area` when one was given, and its counts (`total`, `peak`, `columns`
+and the cells) are of that rectangle only. `at` still takes photo coordinates. A point outside the
+rectangle returns `null`.
+
+The same `area` on `view.vectorscope` or `view.waveform` sets the shared rectangle on the active
+photo. Omit it to keep the current measurement or use `area: null` for the whole photo.
+Changing photos or libraries clears the selection, even between commands queued in the same frame.
+Changes that reshape the image, such as a crop or disabling a perspective correction, also clear it.
+While a new measurement is pending, the marker follows the area and pixel columns of the displayed plot.
+In the Edit panel choose **Select Area…** (`selectArea: true`)
+to drag on a single photo or enter the four edges as percentages. **Done** closes the controls
+and keeps the measurement live during edits. **Whole Photo** clears it. Pixel Values continues
+to read anywhere on the photo.
+
 ## External controllers
 
 External apps can use this channel to send commands and poll the running desktop app for feedback
@@ -512,7 +579,10 @@ one pixel.
 
   `tour.jsonl` holds one request per line (`#` comments allowed), e.g.
   `{"method": "ui.set", "params": {"view": "detail", "right": "edit", "openSections": ["optics"]}}`
-  then `{"method": "ui.screenshot"}`. Replies are printed to stdout. A failed request
+  then `{"method": "ui.screenshot"}`. The Masking panel's groups of sliders open the same way:
+  `"maskOpenGroups": ["maskLight", "maskColor", "maskEffectsGroup", "maskDetail"]` (Light alone is open at first;
+  the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
+  `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
   run — but the exit status is non-zero when any request failed, as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
@@ -557,6 +627,24 @@ confirmation instead of submitting the deleted ID.
 or initializes that name, edited through `field:importAlbumName`. Choosing an existing album clears
 the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
+
+## Add to Album menus
+
+Photo → Add to Album and the photo context menu share the sidebar's album-folder hierarchy and
+custom sibling order. Only ordinary albums are destinations; folders with no ordinary descendant
+are omitted. New Album… stays at the top level. User-entered folder and album names are never
+translated.
+
+`ui.menu.tree` adds an optional, opaque, nonempty string `id` to user-named submenu
+nodes. This is a backward-compatible addition to the unversioned control channel.
+Built-in submenus keep their existing shape. See the [menu tree result schema](control-menu-tree.schema.json).
+The menu includes album destinations at depth 0 through 64, with top-level entries at depth 0.
+Deeper descendants are omitted without hiding other branches.
+
+Use the returned submenu ID as the suffix of `menusub:<id>` to hover the submenu. Treat it
+as a whole string, even when it resembles `albumFolder:<number>`. Destination rows have
+`menuitem:album.addPhotos|{"id":<id>}` and the existing `button:contextAlbum:<id>` alias on both
+surfaces. `button:contextNewAlbum` opens New Album… on either surface.
 
 ## Panel docking
 

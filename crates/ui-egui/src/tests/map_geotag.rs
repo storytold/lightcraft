@@ -650,6 +650,28 @@ fn a_clusters_hover_card_steps_through_its_photos() {
     assert!(state(&mut h)["hoverCard"].is_null());
     assert!(h.app.run("map.hoverCard", json!({"step": 1})).is_err(), "nothing to step");
     assert!(h.app.run("map.hoverCard", json!({"photo": 987_654_321})).is_err(), "no such pin");
+    // a refused step opens no card
+    assert!(h.app.run("map.hoverCard", json!({"photo": card[1], "step": "bad"})).is_err());
+    assert!(h.app.ui.map.hover_card.is_none(), "the refused request left the card closed");
+}
+
+/// Given a card held (`map.hoverCard`) on a group's photo, When zooming in splits the group, Then the
+/// card stays open and held on that photo, now on its own pin.
+#[test]
+fn a_held_card_follows_its_photo_when_zoom_splits_the_group() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": [ids[0]], "lat": 46.2, "lon": 6.15})).unwrap();
+    h.app.run("photo.setGps", json!({"ids": [ids[1]], "lat": 46.21, "lon": 6.16})).unwrap();
+    view(&mut h, 46.205, 6.155, 3.0);
+    assert!(ids_of(&pin_of(&state(&mut h), ids[1])).contains(&ids[0]), "one group at a low zoom");
+    h.app.run("map.hoverCard", json!({"photo": ids[1]})).unwrap();
+    frames(&mut h, 3);
+    assert_eq!(state(&mut h)["hoverPhoto"].as_u64(), Some(ids[1]));
+    view(&mut h, 46.205, 6.155, 14.0);
+    let s = state(&mut h);
+    assert!(!ids_of(&pin_of(&s, ids[1])).contains(&ids[0]), "split: {s}");
+    assert_eq!(s["hoverPhoto"].as_u64(), Some(ids[1]), "the card stays on its photo: {}", s["hoverCard"]);
+    assert!(h.app.ui.map.hover_card.as_ref().is_some_and(|c| c.held), "and stays held");
 }
 
 /// A focused group shows its hover card, and Shift+← / Shift+→ step through its photos (wrapping)
@@ -683,6 +705,60 @@ fn a_focused_group_steps_its_card_by_keyboard() {
     let before = index(&mut h);
     step(&mut h, "ArrowRight");
     assert!(before.is_some() && index(&mut h) != before, "Shift+→ steps after Return: {before:?}");
+}
+
+/// Given a cluster's card, When its Next button is clicked, Then the frame of the click reports the
+/// photo it drew as the card's own (the one stepped to shows from the next frame).
+#[test]
+fn a_card_reports_the_photo_it_drew_on_the_frame_of_a_click() {
+    let (mut h, ids) = demo();
+    h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
+    view(&mut h, 46.2, 6.15, 8.0);
+    let pin = xy(&pin_of(&state(&mut h), ids[0]));
+    h.app.synthetic.push(egui::Event::PointerMoved(pin));
+    frames(&mut h, 3);
+    let next = widget(&h, "icon:map:hoverThumb:next").expect("the card's Next button").center();
+    press(&mut h, next, true);
+    press(&mut h, next, false);
+    let shown = |s: &Value| {
+        let index = s["hoverCard"]["index"].as_u64().and_then(|i| usize::try_from(i).ok());
+        index.and_then(|i| s["hoverCard"]["ids"].get(i)).and_then(Value::as_u64)
+    };
+    let s = state(&mut h);
+    assert_eq!(shown(&s), s["hoverPhoto"].as_u64(), "the card's photo is the one drawn: {s}");
+    let first = s["hoverPhoto"].as_u64();
+    frames(&mut h, 2);
+    let s = state(&mut h);
+    assert!(shown(&s) == s["hoverPhoto"].as_u64() && s["hoverPhoto"].as_u64() != first, "then the next one: {s}");
+}
+
+/// Given a focused group and the pointer on another pin, When Shift+→ is pressed twice, Then the
+/// second press goes on from the photo the first one showed.
+#[test]
+fn a_focused_group_steps_on_from_its_photo_under_another_pins_card() {
+    let (mut h, _) = demo();
+    view(&mut h, 45.0, -36.0, 3.0);
+    let s = state(&mut h);
+    let group = pins(&s).into_iter().find(|p| p["count"].as_u64() > Some(1)).expect("a group of photos");
+    let other = pins(&s).into_iter().find(|p| p["ids"] != group["ids"] && canvas(&s).contains(xy(p))).expect("another pin");
+    h.view.ctx.memory_mut(|m| m.request_focus(crate::panels::map::pin_focus_id(group["ids"][0].as_u64().unwrap())));
+    h.app.synthetic.push(egui::Event::PointerMoved(xy(&other)));
+    frames(&mut h, 3);
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            let modifiers = egui::Modifiers::SHIFT;
+            h.app.synthetic.push(egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers });
+            h.step();
+            if pressed {
+                shown.push(state(&mut h)["hoverPhoto"].as_u64());
+            }
+        }
+        frames(&mut h, 3);
+        assert_eq!(state(&mut h)["hoverCard"]["ids"], other["ids"], "the pointer's card again");
+    }
+    let in_group = |p: &Option<u64>| ids_of(&group).iter().any(|id| Some(*id) == *p);
+    assert!(shown.iter().all(in_group) && shown[0] != shown[1], "each press steps the group's own card: {shown:?}");
 }
 
 /// Given a single photo's pin being moved, When Hide Pins takes effect before it is let go, Then the

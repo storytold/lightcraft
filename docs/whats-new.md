@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Save or read the metadata of a whole folder from a script
+- `folder.saveMetadata {path}` and `folder.readMetadata {path}` (CLI and MCP) do what Save Metadata to File and Read
+  Metadata from File do for the selection, for every library photo imported from a folder and the folders inside it.
+  Each run shows a row in the activity stack. With `background: true` the work only advances while the caller runs
+  `folder.metadataPump` again and again (the app doesn't yet), and then the row's ✕ stops it between photos: a stopped
+  save keeps the sidecars it wrote, a stopped read commits what it read as one undo step. A photo whose file can't be
+  written or read is listed in `failed` and the rest go on. The Folders menu items that use them come later.
+
+### Lens profile for photos browsed under Local
+- A lens profile can now be chosen by hand for raws you are only browsing under Local, not just those in the library.
+- When a lens profile can't be applied, a message now says why.
+
+### Stacks added to albums keep all their photos
+- A collapsed stack added to an album now brings every photo in the stack: dragged onto an album, with Add to Album,
+  with B (Add to Target Album, the Quick Collection unless another album is the target) and with New Album's Include
+  selected photos. B on a collapsed stack that's all in the album takes the whole stack out. This holds when a filter
+  hides the stack's top photo too. Before, only one photo went in, and the album still showed the stack badge until
+  the stack was ungrouped (issue #4977).
+
+### Automatic sources for spots near a photo's edge
+- A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
+  that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
+  (issue #5622). Spots already saved without a source look as they did.
+
 ### Saturated colours keep their depth with imported camera profiles (process 23)
 - A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour
   channel instead of to brightness alone, the way the profile was made to be applied. Saturated colours under a
@@ -17,6 +41,14 @@
 - A black-and-white photo no longer changes with Color Mixer settings left over from when it was in colour.
 - A floating-point DNG that LightCraft writes stores its white level as a whole number, as the DNG format requires,
   so strict readers accept it.
+
+### One Enter Full Screen row in the macOS View menu
+- On macOS the View menu showed two "Enter Full Screen" rows: LightCraft's and the one macOS adds itself (not with
+  LightCraft in German). Now there is one, LightCraft's. It reads "Exit Full Screen" while the window is full screen
+  and uses the system's key, ⌃⌘F, instead of ⇧⌘F. Windows and Linux are unchanged (⇧Ctrl+F). (A `--memory` session
+  doesn't change the setting that switches macOS's row off, so on a Mac where LightCraft only ever ran that way,
+  macOS's row stays. When a launch argument or an installed profile keeps macOS's row on, LightCraft says so at
+  start.)
 
 ### Captions from a Lightroom catalog
 - A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
@@ -77,9 +109,20 @@
   now share one heading instead of each getting their own, such as "September 2026" or "September 2026, 1–18". Days
   with more photos keep their own heading, and choosing Day, Month or Year yourself works as before.
 
+### A few consistent text sizes
+- Text in the Edit and Info panels now comes in a few consistent sizes, and small text is slightly larger.
+- Menus, buttons and other controls across the app follow.
+- The About dialog's font credit names the embedded craft-fonts as one group instead of listing every family, so
+  the dialog fits a short window at the larger text size (issue #5114).
+
 ### `library.groups` follows the grid in Recently Added and Recently Deleted
 - In Recently Added the command now returns import-date headings, as the grid shows, and in Recently Deleted it
   returns none (issue #5926).
+
+### Lens profile corrections for strongly distorting zooms
+- Raws from the Sony E PZ 18-105mm F4 G OSS between about 19 and 24 mm showed "No lens profile found" because the
+  barrel distortion could not be fitted closely enough. A strong distortion now accepts a slightly looser fit, and
+  raws remembered as having no profile are read again when a library opens (#4208).
 
 ### Canon RF 24–240mm lens profile corrections at 24 mm
 - A raw taken at 24 mm with the Canon RF24-240mm F4-6.3 IS USM could show "No lens profile found" even with the
@@ -150,13 +193,33 @@
 - Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
   to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
+- Crop to Frame in the Convert Negative panel finds the exposed frame of the scan, crops to it (turned by up to 10°)
+  and measures the scan again in the same step. The Film holder method reads the holder, the sprocket holes and the
+  standard frame sizes of 35 mm and 120 film (the Film format choice states the format, or Auto detects it) and
+  declines when unsure; the Picture method reads the picture against the film base, for scans with no film structure
+  such as a flatbed scan of one frame. Auto tries the holder first.
 - Convert Negative acts on the selection: every selected frame that is not yet converted, shown and measured is converted and measured on its own scan, in one undo step, and the app says how many frames could not be measured. A frame already converted, shown and measured is left as it is.
 - Copy Settings, Sync and Create Preset list **Negative Measurement** apart from **Convert Negative**, both ticked by default. Pasting the conversion alone keeps each frame's own measurement and measures a frame that has none.
 - **Measure Selection as a Roll** measures the selected frames together and gives every frame that gave pixels that one measurement (`develop.negativeRoll`).
+- The Advanced panel adds Border (how much of each edge the measurement leaves out, measured again when you release the slider), Color Separation, highlight, shadow and mid-tone tints (Hue, Amount and, for highlights and shadows, Reach) and Highlight and Shadow Roll-off. Border is `develop.negative`'s `border`; the others are `negative.*` controls. All are part of the photo's edit, and at their defaults the picture does not change.
+- The catalog format is now version 24 (the new Convert Negative controls). Once this version has opened a library,
+  older versions refuse it, as with every format change.
+- An import that converts a negative (an import preset, a default preset, Auto Import or a sidecar) measures each scan that has no measurement of its own, on the import's worker, and an Auto white balance is worked out on the measured positive. A frame with no tonal range imports converted without a measurement, and the import says so (`notMeasured`).
 
 ### Close or group panels from their tool icons
 - Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
   Click the icon to reopen its panel at its saved place.
+
+### Film stock, film camera and film lens
+- Scanned film can record the stock it was shot on, the camera that exposed it and that camera's lens: three fields
+  in the Info panel's new Film group, also for several selected photos at once, with the values already in the library
+  a click away. They are kept in the XMP sidecar, copied with the other metadata, and found by the filter bar, text
+  search and smart album rules.
+- Exports carry the film fields in their XMP, as far as the metadata setting allows: All writes the three, All except
+  camera writes the film stock only, and Copyright and None write none. AVIF files hold no XMP, so they carry no film
+  fields. The export dialog's **Film camera and lens in Exif** option, off by default, writes the film camera and lens
+  as the file's camera model and lens, keeping the scanner's own in the XMP so importing the file again restores it. It
+  works only with the All setting and not for AVIF.
 
 ### Lightroom catalogs import into libraries on exFAT drives
 - Importing a Lightroom catalog into a library on an exFAT or FAT drive (or a network share without hard links) no
@@ -202,6 +265,23 @@
   screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
 
 ## 0.23.0 (2026-12-13)
+
+### Profile XMP files import as profiles
+- A creative profile shipped as an XMP file (`crs:PresetType="Look"`) is now imported as a profile, from Import
+  Profiles and from Import Presets, alone, in a folder or inside a zip pack, instead of becoming a preset that
+  listed its colour table as "not carried over". Its own settings apply at the profile's Amount, and presets of the
+  same pack that name it (by UUID, else by name and group) pick it up in either order. Its colour table applies
+  too, in the table's own colour space and within the Amount range the file allows; a table that is damaged or of a
+  kind not known leaves the profile with its settings, and the import says why in one line (issue #1001).
+- A profile file that also carries local adjustment fields stays a profile; a zip's damaged entry is reported next to
+  what the zip gave; a profile made for one camera is offered for that camera's photos only (and for photos whose
+  camera isn't recorded, which keep the profile they name), Sync, Paste, Auto Sync,
+  presets, importing with a preset and reading a sidecar leave other cameras' photos their own profile and Amount and
+  say how many, and Apply Settings JSON refuses it for another camera's photo as Set Profile does; a photo using such a
+  profile names it in its XMP sidecar; and an export under way keeps its profiles when another library opens.
+- A profile whose file can't be read when the library opens (an offline drive) says so once, in its menu entry and
+  in the profile browser, and gets its colour table back on a later open; colour tables take less memory and no
+  longer make first renders wait on one another.
 
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
@@ -400,6 +480,10 @@
   the photos' exposure times and a bracket with a range of tones; when the curve can't be worked out, the bracket
   merges as before and the dialog says why. An HDR panorama's brackets share one curve (#4853).
 
+### Second Window from the toolbar
+- The monitor icon marked **2** in the bottom toolbar opens or closes the second window. It shows whether the
+  window is open and stays in sync with Window ▸ Second Window, its shortcut and the window’s close button.
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
@@ -416,6 +500,17 @@
 - With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
+### Rating and flagging from the right-click menu, and P / U in the Crop panel, follow the culling rules
+- In Compare and Survey, choosing Set Rating or Set Flag from a photo's right-click menu changed every selected
+  photo, and Set Color Label the active photo, which was not always the one you clicked. All three now change only the
+  photo you right-clicked, in the pane or tile and in the filmstrip: choosing one of them on a selected photo there
+  makes it the active one and keeps the selection (opening and closing the menu changes nothing), as the keys,
+  the bottom bar and the Info panel judge the active photo. The three rows now go the way the Photo menu's rows do,
+  so Auto Advance moves on after them, once, as it does after a key; in the grid they still change every selected
+  photo.
+- With the Crop panel open, P (Pick) and U (Unflag) skipped the culling rules in Detail: Auto Advance did
+  not move on. They now behave as with the panel closed. X still swaps the crop's aspect there.
 
 ### Lens profiles for compact cameras that name no lens
 - Raws from compact cameras that record no lens name, such as the Canon PowerShot G7 X or the Sony RX100 II, now get

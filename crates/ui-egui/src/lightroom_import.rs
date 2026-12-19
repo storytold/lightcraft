@@ -514,6 +514,8 @@ fn result_dialog(value: &Value, summary: &str, catalog: &lightcraft_catalog::Cat
             skipped = skipped
         ));
     }
+    // photos that kept their own profile (made for another camera), said as a file import says it
+    details.extend(crate::app::kept_own_profile_text(crate::app::kept_own_profile_count(value)));
     if let Some(warning) = value.get("indexWarning").and_then(Value::as_str) {
         details.push(warning.to_string());
     }
@@ -1054,6 +1056,25 @@ mod tests {
         assert_eq!(en.len(), 4, "{en:?}");
         assert_eq!(en[1], "3 catalog images were not imported because their records in the catalog are incomplete.");
         assert_eq!(&en[2..], ["w1", "w2"]);
+    }
+
+    /// The photos a catalog import left with their own profile (its count is in the report) are one line, said as a
+    /// file import says it. Before, the result window never said so.
+    #[test]
+    fn photos_that_kept_their_own_profile_are_one_line() {
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let value = json!({"report": {"photos": 3, "collections": 0, "keptOwnProfile": 2}});
+        let crate::state::Dialog::LightroomResult { details, .. } = result_dialog(&value, "done", &Default::default()) else {
+            panic!("not a catalog import result")
+        };
+        let line = crate::app::kept_own_profile_text(2).unwrap();
+        assert!(details.contains(&line), "{details:?}");
+        assert!(line.starts_with("2 photos kept their own profile"), "{line}");
+        let value = json!({"report": {"photos": 3, "collections": 0}});
+        let crate::state::Dialog::LightroomResult { details, .. } = result_dialog(&value, "done", &Default::default()) else {
+            panic!("not a catalog import result")
+        };
+        assert_eq!(details.len(), 1, "no line when none did: {details:?}");
     }
 
     #[test]

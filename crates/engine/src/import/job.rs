@@ -69,6 +69,10 @@ pub struct ImportJob {
     /// ones read so far: the step before they are handled.
     pub read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// How the files that may end on a preset's Auto white balance are read ([`super::auto_read`]).
+    auto_reader: super::auto_read::AutoReader,
+    /// How the scans a converting import measures are read ([`super::negative_read`]).
+    scan_reader: super::negative_read::ScanReader,
 }
 
 /// The outcome of [`ImportJob::prepare`] for one batch, in file order.
@@ -97,6 +101,9 @@ pub(super) enum PreparedItem {
         file: Option<Box<FileFacts>>,
     },
     Failed(String, String),
+    /// A file a Cancel stopped before its Auto white balance or scan was read: what the import wrote for it is removed,
+    /// and it is neither imported nor reported as a failure (the file is as good as it was).
+    Cancelled,
     Kept(Kept),
     Ready(Box<ReadyFile>),
 }
@@ -110,9 +117,63 @@ pub(super) struct ReadyFile {
     pub(super) placed: Option<crate::import_move::Placed>,
     /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
     pub(super) backup: Option<Result<String, String>>,
+    /// What this import wrote at the destination for the file and a cancelled import removes: a Copy's photo and each
+    /// backup copy this import made (not a backup that was already there). A Move's photo is `placed`.
+    pub(super) written: Vec<crate::import_move::Written>,
+    /// The file's thumbnail source, read for the Auto white balance of a preset ([`super::auto_read`]); `None` when
+    /// no preset of the import names Auto and the file's sidecar does not select Auto alone, or the file did not decode.
+    pub(super) auto_read: Option<super::auto_read::AutoRead>,
+    /// The measurement of the scan, when the settings the file is predicted to end with convert a negative without one
+    /// ([`super::negative_read`]).
+    pub(super) scan: Option<super::negative_read::ScanRead>,
+}
+
+impl ReadyFile {
+    /// Remove what this import put on disk for the file, each only while it is still the file this import wrote: a
+    /// Move's placed copy, a Copy's photo, the backup copies made.
+    pub(super) fn undo_disk(&self) {
+        if let Some(pl) = &self.placed {
+            crate::import_move::rollback(pl);
+        }
+        crate::import_move::remove_written(&self.written);
+    }
 }
 
 impl Prepared {
+    /// Forget the thumbnail sources read for Auto white balance, as when no file decoded.
+    #[cfg(test)]
+    pub(crate) fn forget_auto_reads(&mut self) {
+        for it in &mut self.items {
+            if let PreparedItem::Ready(r) = it {
+                r.auto_read = None;
+            }
+        }
+    }
+
+    /// Per ready file with an Auto read: whether its Auto is that of a converted negative.
+    #[cfg(test)]
+    pub(crate) fn auto_reads_converting(&self) -> Vec<bool> {
+        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.converts()) } else { None }).collect()
+    }
+
+    /// Per ready file with an Auto read: whether its pixels were kept (a negative conversion may need them).
+    #[cfg(test)]
+    pub(crate) fn auto_reads_with_pixels(&self) -> Vec<bool> {
+        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.has_pixels()) } else { None }).collect()
+    }
+
+    /// Read the Auto white balance pixels of the batch again, as [`ImportJob::prepare`] does with `cancel` as it is now:
+    /// whether a Cancel left a file unread.
+    #[cfg(test)]
+    pub(crate) fn read_autos(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        job.auto_reader.read(&mut self.items, cancel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_scans(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        job.scan_reader.read(&job.auto_reader, &mut self.items, cancel)
+    }
+
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
     /// Move (their sources were never touched). Copies stay, like copies of a failed commit.
     pub fn rollback(&self) {
@@ -153,7 +214,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, backup } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read, scan } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -175,7 +236,7 @@ impl Prepared {
                     })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read, scan })));
             }
         }
         self.items = items;
@@ -251,6 +312,8 @@ impl ImportJob {
             return Err(crate::cmd::bad("library.import", e));
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
+        let auto_reader = super::auto_read::AutoReader::new(s, &opts);
+        let scan_reader = super::negative_read::ScanReader::new(s, &opts);
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
@@ -274,6 +337,8 @@ impl ImportJob {
             done: Default::default(),
             read_total: Default::default(),
             read_done: Default::default(),
+            auto_reader,
+            scan_reader,
         })
     }
 
@@ -598,7 +663,8 @@ impl ImportJob {
                     q.captured = info.captured.clone();
                     q.meta = info.meta.clone();
                     if let Some(sc) = &sidecar {
-                        crate::sidecar::merge_into(&mut q, sc, &self.now);
+                        // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)
+                        crate::sidecar::merge_into(&mut q, sc, &[], &self.now);
                     }
                     let name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
                         let Some(seq) = self.seq else {
@@ -662,9 +728,27 @@ impl ImportJob {
                 .backup_root
                 .as_ref()
                 .map(|_| Err("already inside the destination or the library: added where it is, so no backup copy was made".into()));
-            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed: None, backup }))));
+            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile {
+                path,
+                stored,
+                info,
+                sidecar,
+                placed: None,
+                backup,
+                written: Vec::new(),
+                auto_read: None,
+                scan: None,
+            }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
+        // (the slow part of Auto white balance for the preset's photos: here, not in the commit on the session's thread)
+        if self.auto_reader.read(&mut out.items, cancel) {
+            out.cut_short = true;
+        }
+        // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
+        if self.scan_reader.read(&self.auto_reader, &mut out.items, cancel) {
+            out.cut_short = true;
+        }
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
         out
@@ -734,7 +818,7 @@ impl Session {
             level,
             source,
             origin: p.source.clone(),
-            info: crate::media::source_info(&p),
+            info: self.media.with_profiles_for(&p, crate::media::source_info(&p)),
             settings: p.develop.clone(),
             request: lightcraft_pipeline::RenderRequest::fit(render_edge, render_edge),
             key,

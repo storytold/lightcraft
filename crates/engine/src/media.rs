@@ -36,6 +36,7 @@ mod source;
 mod tone_match;
 
 pub use cache::DenoiseIndex;
+pub(crate) use cache::chosen_lens;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
 pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
@@ -110,6 +111,10 @@ pub struct MediaCache {
     pub denoise: DenoiseIndex,
     /// Imported camera profiles by id ([`crate::cmd::dcp_profiles`]), handed to the decoder of photos using them.
     pub camera_profiles: std::collections::HashMap<String, LoadedCameraProfile>,
+    /// The imported creative profiles (`.cube` LUTs, profiles read from XMP) a render can resolve a profile id to
+    /// ([`crate::cmd::lut_profiles`]): this session's own catalogue. Each render job takes a snapshot of it
+    /// ([`MediaCache::with_profiles`]) for its pixels and its cache keys alike.
+    pub imported_profiles: lightcraft_pipeline::imported::ImportedProfiles,
 }
 
 /// An imported camera profile ready for the decoder, with a fingerprint of its file: decoded sources and cached renders

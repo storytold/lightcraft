@@ -14,6 +14,8 @@ use crate::LightcraftApp;
 use crate::menus::MenuEntry;
 use crate::state::{Dialog, RightPanel, ViewMode};
 
+mod album_destinations;
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MenuNode {
@@ -31,6 +33,9 @@ pub enum MenuNode {
     },
     Separator,
     Submenu {
+        /// A stable identity for a user-named submenu. Its label is data, not a translation key.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         label: String,
         children: Vec<MenuNode>,
     },
@@ -40,6 +45,15 @@ impl MenuNode {
     /// `id|params` — a stable key for one item (native menu ids).
     pub fn key(id: &str, params: &Value) -> String {
         if params.is_null() { id.to_string() } else { format!("{id}|{params}") }
+    }
+}
+
+/// User-named submenus keep their names in every UI language, including native menus.
+pub fn display_submenu_label<'a>(id: Option<&str>, label: &'a str) -> &'a str {
+    if id.and_then(|id| id.strip_prefix("albumFolder:")).is_some_and(|id| id.parse::<u64>().is_ok() && id.bytes().all(|b| b.is_ascii_digit())) {
+        label
+    } else {
+        crate::i18n::tr(label)
     }
 }
 
@@ -89,32 +103,56 @@ pub fn native_item_presentation<'a>(
 /// a direct grid binding to a borrowed cycle hint must rebuild native handles and republish
 /// their owned shortcuts even when the visible menu model is identical.
 pub fn native_menu_structure(bar: &[(String, Vec<MenuNode>)], keymap: &crate::shortcuts::Keymap) -> String {
-    /// Add stable identities and effective native keys; live checked values stay outside the cache key.
+    /// Prefix variable-sized fields with their byte length or element count.
+    fn size(out: &mut String, value: usize) {
+        out.push_str(&value.to_string());
+        out.push(':');
+    }
+    /// User text may contain any structural marker, so delimiters alone cannot frame it.
+    fn text(out: &mut String, value: &str) {
+        size(out, value.len());
+        out.push_str(value);
+    }
+    /// Preserve the distinction between an absent value and an explicitly empty value.
+    fn optional_text(out: &mut String, value: Option<&str>) {
+        match value {
+            Some(value) => {
+                out.push('1');
+                text(out, value);
+            }
+            None => out.push('0'),
+        }
+    }
+    /// Add stable identities and effective native keys. The native host syncs live item labels,
+    /// enabled state and checked values in place, so those do not trigger a rebuild.
     fn walk(n: &[MenuNode], out: &mut String, keymap: &crate::shortcuts::Keymap) {
+        size(out, n.len());
         for x in n {
             match x {
                 MenuNode::Item { id, params, label, checked, shortcut, .. } => {
-                    out.push_str(&MenuNode::key(id, params));
+                    out.push('i');
+                    text(out, id);
+                    text(out, &params.to_string());
                     out.push(if checked.is_some() { 'c' } else { 'i' });
-                    out.push_str(shortcut.as_deref().unwrap_or(""));
+                    optional_text(out, shortcut.as_deref());
                     // A key can change owners while both visible hints stay identical.
-                    out.push('|');
-                    out.push_str(native_item_presentation(keymap, id, params, label, shortcut.as_deref()).1.unwrap_or(""));
+                    optional_text(out, native_item_presentation(keymap, id, params, label, shortcut.as_deref()).1);
                 }
                 MenuNode::Separator => out.push('-'),
-                MenuNode::Submenu { label, children } => {
-                    out.push('[');
-                    out.push_str(label);
+                MenuNode::Submenu { id, label, children } => {
+                    out.push('s');
+                    optional_text(out, id.as_deref());
+                    text(out, label);
                     walk(children, out, keymap);
-                    out.push(']');
                 }
             }
-            out.push(';');
         }
     }
-    let mut s = format!("{};", crate::i18n::language().code());
+    let mut s = String::new();
+    text(&mut s, crate::i18n::language().code());
+    size(&mut s, bar.len());
     for (t, items) in bar {
-        s.push_str(t);
+        text(&mut s, t);
         walk(items, &mut s, keymap);
     }
     s
@@ -154,6 +192,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.exportKeywords",
             "---",
             "dialog.export",
+            "app.copyPhoto",
             "app.exportPrevious",
             "@Export with Preset",
             "---",
@@ -497,9 +536,10 @@ fn map_menu(app: &LightcraftApp) -> Vec<MenuNode> {
         entry("map.showPins", "Map Pins", Some("H"), in_map),
         entry("map.lockMarkers", "Lock Markers", Some("Cmd+K"), in_map),
         item("map.filterBar", Value::Null, "Location Filter Bar", Some("\\"), in_map, Some(u.map.show_filter_bar)),
-        MenuNode::Submenu { label: "Location Filter".into(), children: filter },
+        MenuNode::Submenu { id: None, label: "Location Filter".into(), children: filter },
         MenuNode::Separator,
         MenuNode::Submenu {
+            id: None,
             label: "Saved Locations".into(),
             children: vec![
                 entry("map.location.new", "New Location…", None, in_map),
@@ -507,6 +547,7 @@ fn map_menu(app: &LightcraftApp) -> Vec<MenuNode> {
             ],
         },
         MenuNode::Submenu {
+            id: None,
             label: "Tracklog".into(),
             children: vec![
                 entry("map.loadTrackLog", "Load Tracklog…", None, true),
@@ -580,7 +621,8 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "library.holdView" => Some(app.session.hold_view),
         "view.fullScreenPreview" => Some(u.fullscreen),
         "view.lightsOut" => Some(u.lights_out != crate::state::LightsOut::On),
-        "view.enterFullScreen" => Some(app.window_is_fullscreen),
+        // macOS says it in the label instead (`live_label`), as AppKit's own row does
+        "view.enterFullScreen" => (!cfg!(target_os = "macos")).then_some(app.window_is_fullscreen),
         "panel.edit" => panel(RightPanel::Edit),
         "panel.profiles" => panel(RightPanel::Profiles),
         "panel.crop" => panel(RightPanel::Crop),
@@ -599,6 +641,11 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
     }
 }
 
+/// The macOS window full-screen row's label while the window is full screen: a message key that
+/// [`live_label`] returns untranslated, like the row's own label, and [`display_item_label`]
+/// translates. No `tr("…")` literal names it, so the translation-gaps report lists it from here.
+pub(crate) const EXIT_FULL_SCREEN: &str = "Exit Full Screen";
+
 /// Labels that follow the state ("Undo Exposure", "Delete 3 Photos").
 fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
     let n = app.session.selection.ids.len();
@@ -613,6 +660,7 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
         "photo.virtualCopy" if n > 1 => crate::i18n::tr_format!("Create {n} Virtual Copies", n = n),
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
+        "view.enterFullScreen" if cfg!(target_os = "macos") && app.window_is_fullscreen => EXIT_FULL_SCREEN.into(),
         _ => label.to_string(),
     }
 }
@@ -932,7 +980,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 v.push(MenuNode::Separator);
                 // one entry at a time, missing ones too: only the list forgets it (issue #1290)
                 let forget = recent.iter().map(|r| item("app.recentLibraries", json!({"remove": r}), label(r), None, true, None)).collect();
-                v.push(MenuNode::Submenu { label: "Remove from List".into(), children: forget });
+                v.push(MenuNode::Submenu { id: None, label: "Remove from List".into(), children: forget });
                 v.push(item("app.clearRecentLibraries", Value::Null, "Clear Recent Libraries", None, true, None));
             }
             v
@@ -1011,17 +1059,16 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             v
         }
         "Add to Album" => {
-            let targets = app.session.selected();
+            let targets = app.session.selected_with_stacks();
             let sel = !targets.is_empty();
             // albums hold library photos (issue #684): a Local-only selection finds them off, and Add to My
             // Photos is the Photo menu's own item right below this submenu (not repeated in it: one command,
             // one row)
             let local_only = crate::panels::grid::local_only(app, &targets);
             let mut v: Vec<MenuNode> = vec![];
-            let mut albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.name.clone(), a.id.0)).collect();
-            albums.sort_by_key(|(n, _)| n.to_lowercase());
+            let albums = album_destinations::nodes(&app.session.catalog, sel && !local_only);
             let any = !albums.is_empty();
-            v.extend(albums.into_iter().map(|(name, id)| item("album.addPhotos", json!({"id": id}), name, None, sel && !local_only, None)));
+            v.extend(albums);
             if any {
                 v.push(MenuNode::Separator);
             }
@@ -1056,12 +1103,12 @@ fn tidy(v: Vec<MenuNode>) -> Vec<MenuNode> {
     let mut out: Vec<MenuNode> = Vec::with_capacity(v.len());
     for n in v {
         let n = match n {
-            MenuNode::Submenu { label, children } => {
+            MenuNode::Submenu { id, label, children } => {
                 let children = tidy(children);
                 if children.is_empty() {
                     continue;
                 }
-                MenuNode::Submenu { label, children }
+                MenuNode::Submenu { id, label, children }
             }
             n => n,
         };
@@ -1094,7 +1141,7 @@ fn submenu_items(app: &LightcraftApp, entries: &[MenuEntry], used: &mut [bool], 
         } else if let Some(nested) = slot.strip_prefix('@') {
             if depth < MAX_SUBMENU_DEPTH {
                 let items = submenu_items(app, entries, used, title, nested, depth + 1);
-                children.push(MenuNode::Submenu { label: nested.to_string(), children: items });
+                children.push(MenuNode::Submenu { id: None, label: nested.to_string(), children: items });
             }
         } else if let Some(i) = entries.iter().position(|e| e.id == *slot && here(e)) {
             if let Some(u) = used.get_mut(i) {
@@ -1137,7 +1184,7 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
                 items.push(MenuNode::Separator);
             } else if let Some(name) = slot.strip_prefix('@') {
                 let children = submenu_items(app, &entries, &mut used, title, name, 1);
-                items.push(MenuNode::Submenu { label: name.to_string(), children });
+                items.push(MenuNode::Submenu { id: None, label: name.to_string(), children });
             } else if let Some(i) = entries.iter().position(|e| e.id == *slot && e.menu.first().map(String::as_str) == Some(title)) {
                 used[i] = true;
                 if LAST.contains(slot) { last.push(node(app, &entries[i])) } else { items.push(node(app, &entries[i])) }
@@ -1159,7 +1206,7 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
         }
         for name in extra_subs {
             let children = submenu_items(app, &entries, &mut used, title, &name, 1);
-            items.push(MenuNode::Submenu { label: name, children });
+            items.push(MenuNode::Submenu { id: None, label: name, children });
         }
         if !last.is_empty() {
             items.push(MenuNode::Separator);
@@ -1256,6 +1303,12 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     NativeCommand::Run
 }
 
+/// Menu commands that can refuse after the click (no folder to export to, unsaved changes before a
+/// restore, a photo that can't be copied): their refusal is shown instead of doing nothing.
+fn says_why_it_refused(id: &str) -> bool {
+    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "file.backupLibrary" | "file.restoreLibrary")
+}
+
 /// Run one command resolved from a native menu event under [`native_command_policy`].
 ///
 /// The host calls this for every queued native command, so a macOS accelerator, click or About/
@@ -1265,7 +1318,11 @@ pub fn run_native_command(app: &mut LightcraftApp, id: &str, params: Value) -> N
     let policy = native_command_policy(app, id);
     match policy {
         NativeCommand::Run => {
-            let _ = run_item(app, id, params);
+            if let Err(e) = run_item(app, id, params)
+                && says_why_it_refused(id)
+            {
+                app.toast_error_now(e);
+            }
         }
         NativeCommand::Blocked => log::debug!("native menu: {id} is blocked while another window owns input"),
         NativeCommand::Quit => {}
@@ -1403,7 +1460,7 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary")
+            && says_why_it_refused(&id)
         {
             app.toast(ui.ctx(), e);
         }
@@ -1423,10 +1480,12 @@ fn nodes_ui(ui: &mut egui::Ui, nodes: &[MenuNode], mac: bool, clicked: &Clicked,
             MenuNode::Separator => {
                 Divider::horizontal().show(ui);
             }
-            MenuNode::Submenu { label, children } => {
-                let head = Menu::submenu_row(ui, literal(crate::i18n::tr(label)), |ui, _| nodes_ui(ui, children, mac, clicked, depth + 1));
+            MenuNode::Submenu { id, label, children } => {
+                let caption = display_submenu_label(id.as_deref(), label);
+                let head = Menu::submenu_row(ui, literal(caption), |ui, _| nodes_ui(ui, children, mac, clicked, depth + 1));
                 if !measuring(ui) {
-                    crate::widgets::register_response(format!("menusub:{label}"), head.response.rect, &head.response);
+                    let key = id.as_deref().unwrap_or(label);
+                    crate::widgets::register_response(format!("menusub:{key}"), head.response.rect, &head.response);
                 }
             }
             MenuNode::Item { id, params, label, shortcut, enabled, checked } => {
@@ -1443,6 +1502,7 @@ fn nodes_ui(ui: &mut egui::Ui, nodes: &[MenuNode], mac: bool, clicked: &Clicked,
                     continue;
                 }
                 crate::widgets::register_response(format!("menuitem:{id}"), out.response.rect, &out.response);
+                register_album_item(id, params, &out.response);
                 if *enabled && out.ran {
                     *clicked.borrow_mut() = Some((id.clone(), params.clone()));
                 }
@@ -1457,9 +1517,32 @@ fn nodes_ui(ui: &mut egui::Ui, nodes: &[MenuNode], mac: bool, clicked: &Clicked,
     }
 }
 
+/// Parameter-qualified destination IDs, plus the photo context menu's existing aliases.
+fn register_album_item(id: &str, params: &Value, response: &egui::Response) {
+    if id == "album.addPhotos" {
+        crate::widgets::register_response(format!("menuitem:{}", MenuNode::key(id, params)), response.rect, response);
+        if let Some(album) = params.get("id").and_then(Value::as_u64) {
+            crate::widgets::register_response(format!("button:contextAlbum:{album}"), response.rect, response);
+        }
+    } else if id == "dialog.newAlbum" {
+        crate::widgets::register_response("button:contextNewAlbum", response.rect, response);
+    }
+}
+
+/// Draw the same album destinations as the Photo menu, inside a photo's context menu.
+pub(crate) fn album_destinations_menu(app: &LightcraftApp, ui: &mut egui::Ui) -> Option<(String, Value)> {
+    let nodes = expanded(app, "Add to Album").unwrap_or_default();
+    let clicked = Clicked::default();
+    nodes_ui(ui, &nodes, cfg!(target_os = "macos"), &clicked, 1);
+    clicked.into_inner()
+}
+
 #[cfg(test)]
 #[path = "menubar/in_window_title_flow_tests.rs"]
 mod in_window_title_flow_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod album_destinations_tests;

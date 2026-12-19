@@ -121,6 +121,7 @@ fn group_delete_confirmation_refuses_a_group_that_changed_since_it_was_asked() {
         name: "Late".into(),
         group: "Imported".into(),
         file: String::new(),
+        look: None,
     };
     h.state_mut().session.lut_profiles.push(other);
     assert!(crate::dialogs::confirm_dialog(h.state_mut(), &dlg).is_err());
@@ -197,7 +198,8 @@ fn the_group_menu_opens_from_the_keyboard_on_an_imported_group_only() {
 fn a_move_the_group_refuses_is_shown_to_the_user() {
     let (mut h, id) = harness();
     let name = h.state().session.profile_info(&id).map(|(n, _)| n.to_string()).unwrap();
-    let twin = lightcraft_engine::cmd::lut_profiles::LutProfile { id: "lut:twin".into(), name, group: "Other".into(), file: String::new() };
+    let twin =
+        lightcraft_engine::cmd::lut_profiles::LutProfile { id: "lut:twin".into(), name, group: "Other".into(), file: String::new(), look: None };
     h.state_mut().session.lut_profiles.push(twin);
     h.run_steps(3);
     right_click(&mut h, &format!("profileCell:{id}"));

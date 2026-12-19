@@ -151,6 +151,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "hoverPreview": app.hover_preview.as_ref().map(|h| h.label.clone()),
         "status": app.ui.status,
         "copied": app.copied,
+        "clipboardPhoto": app.clipboard_photo,
         "notices": app.notices.iter().map(|n| &n.text).collect::<Vec<_>>(),
         // the heading (English key) of the notice on screen, the first in the queue unless a quit prompt
         // or the previous library's low-disk notice keeps it off screen
@@ -392,6 +393,22 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
         || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))
 }
 
+/// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
+fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
+    if !u.lab_channels.contains(&true) {
+        return Some("ui.set: keep at least one Lab channel visible".to_string());
+    }
+    // the programs Edit In starts are the user's to choose, never a client's (#2551)
+    let (now, asked) = (&app.ui.settings, &u.settings);
+    if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
+        return Some(
+            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings → External Editing, not by a client"
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -493,12 +510,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             lightcraft_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
-                    // the programs Edit In starts are the user's to choose, never a client's (#2551)
-                    let (now, asked) = (&app.ui.settings, &u.settings);
-                    if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
-                        return err(
-                            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings → External Editing, not by a client",
-                        );
+                    if let Some(refused) = ui_set_refusal(app, &u) {
+                        return err(refused);
                     }
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
@@ -523,10 +536,17 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         }
                     }
                     u.collapsed_sidebar.clear();
+                    if let Err(e) = crate::panels::histogram::prepare_change(app, u.histogram, u.histogram_mode) {
+                        ctx.request_repaint();
+                        return err(e);
+                    }
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
+                    u.keep_second_compare(&app.ui);
+                    u.metadata_failed_toast = app.ui.metadata_failed_toast.clone();
                     u.second_follow = app.ui.second_follow;
                     u.masks_hidden = app.ui.masks_hidden.clone();
+                    u.mask_create_open = app.ui.mask_create_open;
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;
@@ -544,6 +564,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
                     u.keep_picked_aspect(&app.ui);
+                    u.scope_region = app.ui.scope_region;
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;

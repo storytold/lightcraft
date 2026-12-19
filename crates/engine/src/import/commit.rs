@@ -1,7 +1,7 @@
 use super::defaults::apply_import_defaults;
 use super::files::copy_into;
 use super::job::{Prepared, PreparedItem, ReadyFile};
-use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
+use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
@@ -145,6 +145,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let Transfer { path, mut info, sidecar, dir, how, dng, backup } = t;
     let mut placed = None;
     let mut converted = false;
+    let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
             Ok(pl) => {
@@ -177,9 +178,14 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
     }
-    let backup =
-        backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup }))
+    let mut written = Vec::new();
+    if copied {
+        written.extend(crate::import_move::Written::of(Path::new(&stored)));
+    }
+    let backup = backup.map(|(root, to)| {
+        back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }, &mut written)
+    });
+    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read: None, scan: None }))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -195,6 +201,7 @@ fn back_up(
     root: &Path,
     to: &Path,
     probe_hash: Option<&str>,
+    written: &mut Vec<crate::import_move::Written>,
 ) -> Result<String, String> {
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
     let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
@@ -204,12 +211,18 @@ fn back_up(
             || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
     };
     let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
-    let copy = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+    let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+    if made {
+        written.extend(crate::import_move::Written::of(&copy));
+    }
     if is_source(&copy) {
         return Err(refuse(&copy));
     }
     for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
-        let c = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+        let (c, made) = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+        if made {
+            written.extend(crate::import_move::Written::of(&c));
+        }
         if is_source(&c) {
             return Err(refuse(&c));
         }
@@ -230,18 +243,24 @@ fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool 
 /// What a new record takes from its file, as a file import gives it: the file's metadata and
 /// capture time, the import defaults, then its XMP sidecar. Returns the sidecar when it said
 /// anything (labels read through the library's label names).
-pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str) -> Option<crate::sidecar::SidecarData> {
+///
+/// `kept` says whether the photo kept its own profile because the profile the default preset or the sidecar carried
+/// is made for another camera ([`crate::presets::kept_own_profile`], through the steps by
+/// [`crate::presets::still_kept`]), for the import's `keptOwnProfile`.
+pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str, kept: &mut bool) -> Option<crate::sidecar::SidecarData> {
     let FileFacts { meta, captured, orientation, stated_orientation, sidecar, .. } = file;
     p.meta = meta;
     p.captured = captured;
-    apply_import_defaults(s, p);
+    *kept = apply_import_defaults(s, p);
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
     // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
     let orientation = if sc.stored_regions { stated_orientation } else { orientation.or(sc.orientation) };
     let sc = crate::sidecar::SidecarData { orientation, ..sc };
-    crate::sidecar::merge_into(p, &sc, now);
+    let before = p.develop.profile.clone();
+    let merged = crate::sidecar::merge_into(p, &sc, &s.lut_profiles, now);
+    *kept = crate::presets::still_kept(*kept, &before, &p.develop.profile, merged.kept_own_profile);
     Some(sc)
 }
 
@@ -363,9 +382,13 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 }
             }
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
+            PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, backup } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, written: _, auto_read, scan } = *r;
+                // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
+                let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
+                let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
@@ -387,6 +410,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.embedded_lens = info.embedded_lens.map(Box::new);
                 p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
+                // (the photo kept its own profile: a preset's or its sidecar's is made for another camera)
+                let mut kept_own_profile = false;
                 if let Some(sc) = start_from_file(
                     s,
                     &mut p,
@@ -399,6 +424,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         proraw_local_tone: info.proraw_local_tone,
                     },
                     &now,
+                    &mut kept_own_profile,
                 ) {
                     report.sidecars += 1;
                     report.warnings.extend(sc.warnings.into_iter().map(|mut warning| {
@@ -415,11 +441,21 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         p.meta.keywords.push(k);
                     }
                 }
+                // Where the white balance came from: an Auto a preset brought carries the numbers of the photo the preset
+                // was saved from, and is this photo's Auto only once worked out on its pixels (below). A sidecar's
+                // (read after the default preset) and the recipe's are the photo's own.
+                let mut preset_auto = PresetAutos::after_defaults(s, &p, sidecar_wb, sidecar_auto);
                 if let Some(preset) = &opts.preset {
-                    let d = std::sync::Arc::new(crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p)));
+                    let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
+                    let (d, preset_kept) =
+                        crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
+                    kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, preset_kept);
+                    let d = std::sync::Arc::new(d);
+                    preset_auto.after_preset(preset, &d);
                     let label = format!("Preset: {}", preset.name);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());
+                    preset_auto.note_step(&p);
                     p.history.push(lightcraft_catalog::HistoryStep { label, settings: d, start: false });
                 }
                 // the batch-edit recipe goes on top of everything above (sidecar, camera default,
@@ -429,17 +465,28 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     for (id, v) in &opts.recipe {
                         // (`ImportJob::new` refused any id `set` would not write, and `set` clamps to the range)
                         lightcraft_develop::controls::set(&mut d, id, *v);
+                        preset_auto.develop &= !id.starts_with("wb.");
                     }
+                    kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, false);
                     let d = std::sync::Arc::new(d);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());
+                    preset_auto.note_step(&p);
                     p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d, start: false });
                 }
                 report.imported.push(id.0);
+                report.kept_own_profile += usize::from(kept_own_profile);
+                if kept_own_profile {
+                    report.kept_own_profile_photos.insert(id.0);
+                }
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
+                // (before the Auto white balance: it is worked out on the positive, which the measurement shapes)
+                report.not_measured.extend(super::negative_read::store(s, scan, &mut p).map(|reason| NotMeasured { id: id.0, reason }));
+                preset_auto.work_out(s, &mut p, auto_read.as_ref());
                 p.local = opts.local;
                 if opts.local {
-                    // the state as browsed: a later change keeps the record from being forgotten
+                    // the state as browsed, after every change the import made: a later change keeps the record from
+                    // being forgotten
                     p.set_local_baseline();
                 }
                 ops.push(Op::AddPhoto { photo: Box::new(p) });
@@ -467,6 +514,94 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
         finish_moves(s, placed, log0, &mut report);
     }
     Ok(report)
+}
+
+/// Which of a new photo's settings hold an Auto white balance that a preset brought: the numbers of the photo the preset
+/// was saved from. Each is replaced by the Auto of the photo's pixels, worked out on that settings' own conversion.
+#[derive(Default)]
+struct PresetAutos {
+    /// The photo's settings.
+    develop: bool,
+    /// Its import look (a default preset's result).
+    look: bool,
+    /// The History steps (indexes) that carry the settings' white balance.
+    steps: Vec<usize>,
+}
+
+impl PresetAutos {
+    /// After the default preset and the sidecar: `p` has the import look the default preset gave, then the sidecar's
+    /// settings (`sidecar_wb`: it states a white balance of its own; `sidecar_auto`: it selects Auto without numbers).
+    fn after_defaults(s: &Session, p: &Photo, sidecar_wb: bool, sidecar_auto: bool) -> Self {
+        let mut autos = PresetAutos::default();
+        let default_auto =
+            crate::import::defaults::default_preset_of(s, &p.meta.camera, p.develops_raw()).is_some_and(crate::presets::preset_brings_auto_wb);
+        if default_auto && p.import_look.as_ref().is_some_and(|l| l.wb.mode == lightcraft_develop::WbMode::Auto) {
+            autos.look = true;
+            autos.develop = !sidecar_wb && p.develop.wb.mode == lightcraft_develop::WbMode::Auto;
+        }
+        if sidecar_auto && p.develop.wb.mode == lightcraft_develop::WbMode::Auto {
+            autos.develop = true;
+        }
+        autos
+    }
+
+    /// After the import's own preset gave the photo settings `d`: its Auto replaces the settings' white balance; one
+    /// that names other white balance numbers is the preset's own.
+    fn after_preset(&mut self, preset: &lightcraft_develop::Preset, d: &lightcraft_develop::DevelopSettings) {
+        if crate::presets::preset_brings_auto_wb(preset) && d.wb.mode == lightcraft_develop::WbMode::Auto {
+            self.develop = true;
+        } else if crate::presets::preset_names_wb(preset) {
+            self.develop = false;
+        }
+    }
+
+    /// The History step the photo's settings are about to be pushed as carries their white balance.
+    fn note_step(&mut self, p: &Photo) {
+        if self.develop {
+            self.steps.push(p.history.len());
+        }
+    }
+
+    /// Replace those Auto white balances by the photo's own, worked out on the thumbnail source the import's worker read
+    /// ([`super::auto_read`]): nothing is decoded here. Each holder (the settings, the import look, a History step) is
+    /// measured when the read is the source its own camera profile develops from; one without such a read keeps the
+    /// preset's numbers.
+    fn work_out(&self, s: &Session, p: &mut Photo, read: Option<&super::auto_read::AutoRead>) {
+        use std::sync::Arc;
+        if !(self.develop || self.look || !self.steps.is_empty()) {
+            return;
+        }
+        let id = p.id.0;
+        let own = |d: &Arc<lightcraft_develop::DevelopSettings>, p: &Photo, what: &str| {
+            let mut d = (**d).clone();
+            if !read.is_some_and(|r| r.apply(s, p, &mut d)) {
+                log::warn!("Auto white balance on imported photo {id}: no read of the source its {what} develop from, the preset's numbers stay");
+                return None;
+            }
+            Some(d.wb)
+        };
+        if self.develop
+            && let Some(wb) = own(&p.develop, p, "settings")
+        {
+            Arc::make_mut(&mut p.develop).wb = wb;
+        }
+        if self.look
+            && let Some(look) = p.import_look.clone()
+            && let Some(wb) = own(&look, p, "import look")
+            && let Some(look) = &mut p.import_look
+        {
+            Arc::make_mut(look).wb = wb;
+        }
+        // (a step recorded while the settings were on the preset's Auto keeps it even when the settings left it since)
+        for i in &self.steps {
+            if let Some(step) = p.history.get(*i).map(|st| st.settings.clone())
+                && let Some(wb) = own(&step, p, "History step")
+                && let Some(step) = p.history.get_mut(*i)
+            {
+                Arc::make_mut(&mut step.settings).wb = wb;
+            }
+        }
+    }
 }
 
 /// A file's backup outcome into the report; the outcome again, for a Move to check before it removes
