@@ -963,7 +963,7 @@ impl<'a> Worker<'a> {
         if !self.survey.deferred || (self.matches_erase_mark(p) && others.iter().all(|q| self.matches_erase_mark(q))) {
             return true;
         }
-        self.fail(p, format!("{}: the original file changed or could not be verified, so it was left in place", p.path));
+        self.fail(p, format!("{}: the original file changed or could not be verified, so it was not erased or moved to the Trash", p.path));
         false
     }
 
