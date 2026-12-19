@@ -4,6 +4,7 @@ use super::{
 };
 use crate::state::InteractionOwner;
 use crate::widgets::{PANEL_LEFT, panel_row, slider_on};
+use craft::theme::TypeRole;
 
 /// Commit a slider interaction: begin → live updates → end, so a drag is one undo step, and a typed value, a key
 /// step or a reset (which begin and stop at once) is one too. An abandoned drag cancels the interaction it began,
@@ -127,8 +128,18 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     let cur = d.profile.id.as_str();
     // (clicked, hovered)
     let mut pick: (Option<String>, Option<String>) = (None, None);
+    let notes: Vec<(String, String)> = app
+        .session
+        .lut_profiles
+        .iter()
+        .filter_map(|p| app.session.imported_profile_report(&p.id).as_ref().and_then(crate::menus::profile_row_note).map(|n| (p.id.clone(), n)))
+        .collect();
     let item = |ui: &mut egui::Ui, key: &str, id: &str, name: &str, pick: &mut (Option<String>, Option<String>)| {
         let row = MenuItem::new(crate::i18n::profile_label(id, name).to_string()).id_salt(("profile-row", key, id)).entry_checked(id == cur).show(ui);
+        // what can't be used of an imported profile (its colour table, and why) or the camera it is for
+        if let Some(note) = notes.iter().find(|(p, _)| p == id).map(|(_, n)| n.clone()) {
+            let _ = row.response.clone().on_hover_text(note);
+        }
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
             crate::widgets::register_response(format!("profileMenu:{key}:{id}"), row.response.rect, &row.response);
             if row.ran {
@@ -236,7 +247,13 @@ fn publish_level(ui: &egui::Ui, depth: usize) {
 pub fn sub_title(ui: &mut egui::Ui, title: &str) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + PANEL_LEFT, r.center().y + 4.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.semibold(13.0), t.text_label);
+    ui.painter().text(
+        pos2(r.left() + PANEL_LEFT, r.center().y + 4.0),
+        Align2::LEFT_CENTER,
+        crate::i18n::tr(title),
+        Tokens::role(ui, TypeRole::BodyStrong),
+        t.text_label,
+    );
 }
 
 pub(super) fn section(
@@ -487,7 +504,11 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
     let t = Tokens::get(ui.ctx());
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.section)).show(ui, |ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr_format!("Quick Develop · {n} photos", n = n)).color(t.text_label).size(12.5));
+        ui.label(
+            egui::RichText::new(crate::i18n::tr_format!("Quick Develop · {n} photos", n = n))
+                .font(Tokens::role(ui, TypeRole::Body))
+                .color(t.text_label),
+        );
         ui.add_space(gap.row);
         let rows: [(&str, &str, f64, f64); 9] = [
             ("Exposure", "light.exposure", 1.0 / 3.0, 1.0),
@@ -502,7 +523,7 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
         ];
         egui::Grid::new("quick-develop").num_columns(5).spacing([gap.inline, gap.row]).show(ui, |ui| {
             for (label, ctl, small, big) in rows {
-                ui.label(egui::RichText::new(crate::i18n::tr(label)).size(11.5).color(t.text_dim));
+                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
                 // Keep the existing automation ids while drawing all step arrows as vectors.
                 for (txt, icon, d) in [
                     ("◀◀", Icon::ChevronDoubleLeft, -big),
