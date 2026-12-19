@@ -270,7 +270,10 @@ fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
 fn a_drop_and_its_hover_card_wait_behind_a_notice_prompt() {
     let dir = Scratch::new("prompt");
     let mut h = app(&dir);
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:noticeOk"), "the notice is laid out");
@@ -655,6 +658,23 @@ fn a_queued_drop_waits_for_a_running_lightroom_import_instead_of_being_refused()
         h.app.dropped_files,
         photos(&h)
     );
+}
+
+/// The review's OK is refused while a Lightroom catalog import owns the catalog, as a drop is: nothing is imported
+/// beside it (CodeRabbit on #2971).
+#[test]
+fn an_import_review_is_not_confirmed_while_a_lightroom_import_runs() {
+    let dir = Scratch::new("review-lightroom");
+    let mut h = app_with_library(&dir);
+    h.app.ui.settings.import_dropped_directly = false;
+    drop_files(&mut h, &[dir.path("trip/a.png")], false);
+    assert!(h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))), "the review opens");
+    let task = crate::lightroom_import::stall_import(&mut h.app);
+    let reply = h.request("ui.dialog.confirm", json!({}), T);
+    assert_ne!(reply["ok"], true, "{reply}");
+    assert!(h.app.import.is_none(), "no import started");
+    assert_eq!(photos(&h), 0);
+    drop(task);
 }
 
 /// Cancelling Open Another…'s asynchronous picker keeps the launch list up; the queued photo is
@@ -1195,7 +1215,7 @@ fn second_auto_import_listing(h: &mut Headless, dir: &Scratch) {
 /// Apply Auto Import's listing now, before another frame can change what runs.
 fn apply_auto_import_listing(h: &mut Headless) {
     let ctx = h.view.ctx.clone();
-    assert!(crate::tasks::wait_for(&mut h.app, &ctx, "Auto Import", T), "the listing ends");
+    assert!(crate::tasks::wait_for(&mut h.app, &ctx, "Auto Import", crate::headless::test_wait(T)), "the listing ends");
 }
 
 /// An import that starts while Auto Import lists its watched folder: the new photo isn't marked as
@@ -1230,6 +1250,7 @@ fn auto_import_waits_for_a_browse_that_starts_during_its_listing() {
         truncated: false,
         unreadable: 0,
         unsupported: 0,
+        listed: Default::default(),
     }))
     .unwrap();
     drop(tx);

@@ -62,6 +62,17 @@ if STEPS + 1 >= KEPT_STEPS:
     sys.exit(f"--steps {STEPS}: the app keeps {KEPT_STEPS} loupe steps, so at most {KEPT_STEPS - 2}; {USAGE}")
 LABEL = opt("--label", "run")
 OVERWRITE = "--overwrite" in args
+# validate --size before connecting: a bad size stops with the usage line, not after a
+# connection attempt to the desktop (or a connection failure when none is running)
+SIZE = opt("--size", "")
+SIZE_W = SIZE_H = None
+if "--size" in args:
+    try:
+        SIZE_W, SIZE_H = (int(v) for v in SIZE.split("x"))
+    except ValueError:
+        sys.exit(f"--size {SIZE!r}: not WIDTHxHEIGHT; {USAGE}")
+    if SIZE_W < 1 or SIZE_H < 1:
+        sys.exit(f"--size {SIZE!r}: both sides must be 1 or more; {USAGE}")
 # a run takes minutes: refuse an existing result (or a link there, even a dangling one) before it
 # starts, not after
 if not OVERWRITE and os.path.lexists(LABEL + ".json"):
@@ -124,15 +135,8 @@ def steps_since(n0):
 SKIP_BROWSE = "--skip-browse" in args
 # (--skip-browse times whatever view the app shows: no folder is claimed for it)
 out = {"label": LABEL, "folder": None if SKIP_BROWSE else FOLDER, "skipBrowse": SKIP_BROWSE, "holdMs": HOLD_MS}
-SIZE = opt("--size", "")
 if SIZE:
-    try:
-        w, h = (int(v) for v in SIZE.split("x"))
-    except ValueError:
-        sys.exit(f"--size {SIZE!r}: not WIDTHxHEIGHT; {USAGE}")
-    if w < 1 or h < 1:
-        sys.exit(f"--size {SIZE!r}: both sides must be 1 or more; {USAGE}")
-    C.call("ui.resize", {"width": w, "height": h})
+    C.call("ui.resize", {"width": SIZE_W, "height": SIZE_H})
     time.sleep(1.0)
 out["window"] = C.call("ui.inspect").get("window")
 rtt = []
