@@ -713,7 +713,7 @@ fn fs_cached_ctx<T: Clone + Send + 'static>(ctx: &egui::Context, kind: &'static 
         // When all slots are busy, keep the entry due. A completing worker requests a repaint.
         let start = !e.running
             && e.at.is_none_or(|at| now - at >= every || now < at)
-            && running.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_LOCAL_FS_WORKERS).then(|| n + 1)).is_ok();
+            && running.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_LOCAL_FS_WORKERS).then(|| n + 1)).is_ok();
         if start {
             e.running = true;
             e.at = Some(now);
