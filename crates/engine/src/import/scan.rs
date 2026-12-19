@@ -370,7 +370,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     }
     // The import restores a deleted DNG photo from its own file only when the file has the recorded bytes (the
     // stored DNG is verified before it is relinked, and a file that differs fails). Those files are read here, so
-    // the review does not offer a restore by path that the import then refuses.
+    // the review can say which restores by path the import would refuse (`ImportCandidate::restore_refused`).
     let deleted_dngs: Vec<(String, String)> = files
         .iter()
         .filter_map(|f| {
@@ -428,12 +428,12 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         if let Some((_, c, hash)) = by_path.get(Path::new(&f)) {
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
-            // a deleted photo's file that cannot be verified as its own is not a restore by path
-            if let Some(why) = unverified.remove(Path::new(&f)) {
+            // a deleted photo's file that cannot be verified as its own is not a restore by path. It is not an error
+            // either: importing it as new does not need the verification, and the scan does not know whether the
+            // deleted photos are restored, so the reason is kept for the review to apply then
+            c.restore_refused = unverified.remove(Path::new(&f));
+            if c.restore_refused.is_some() {
                 c.duplicate = None;
-                c.error = Some(why);
-                out.push(c);
-                continue;
             }
             // a browsed file the library has the content of (or an earlier file here promotes) is a duplicate
             if c.local

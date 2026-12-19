@@ -358,8 +358,12 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
             app.session.forget_gone_from(&b.path, b.subfolders, &listed);
         }
         // what the library doesn't know yet joins the Local view
-        let queue: Vec<String> =
-            out.candidates.iter().filter(|c| c.duplicate != Some("path".into()) && !c.local && c.error.is_none()).map(|c| c.path.clone()).collect();
+        let queue: Vec<String> = out
+            .candidates
+            .iter()
+            .filter(|c| c.duplicate != Some("path".into()) && !c.local && c.error.is_none() && c.restore_refused.is_none())
+            .map(|c| c.path.clone())
+            .collect();
         if !queue.is_empty() {
             let undo0 = app.session.undo.len();
             let total = queue.len();
@@ -386,7 +390,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         .candidates
         .iter()
         .map(|c| {
-            c.duplicate.is_some()
+            (c.duplicate.is_some() || c.restore_refused.is_some())
                 && c.existing.is_some_and(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).is_some_and(|p| p.deleted))
         })
         .collect();
