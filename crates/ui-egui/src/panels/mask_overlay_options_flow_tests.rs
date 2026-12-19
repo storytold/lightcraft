@@ -12,6 +12,8 @@ const MODE: &str = "dropdown:maskOverlayMode";
 const TRACK: &str = "slider:ui.maskOverlayOpacity";
 const FIELD: &str = "sliderField:ui.maskOverlayOpacity";
 const PINS: &str = "check:maskPins";
+/// The button of the overlay row that opens the options these tests drive.
+const OPTIONS: &str = "button:maskOverlayOptions";
 
 #[derive(Clone, Copy, Debug)]
 enum Probe {
@@ -79,8 +81,24 @@ impl Fixture {
             f.frame(vec![]);
         }
         assert_eq!(f.snapshot(), before, "passive installed parent preserves photo/develop/history and view preferences");
+        f.show_options();
         assert!(f.rects.contains_key(MODE) && f.rects.contains_key(PINS));
         f
+    }
+    /// Opens the overlay options as a user does, with their button in the overlay row (nothing when they are open).
+    fn show_options(&mut self) {
+        if !self.rects.contains_key(MODE) {
+            self.click(OPTIONS);
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+        }
+    }
+    /// Lets a popover that closed finish fading out: until then it is painted, but takes no click.
+    fn fade_out(&mut self) {
+        for _ in 0..40 {
+            self.frame(vec![]);
+        }
     }
     fn frame(&mut self, mut events: Vec<Event>) {
         assert!(self.app.session.library.is_none() && self.app.session.library_folder.is_none());
@@ -175,10 +193,11 @@ impl Fixture {
         self.click(MODE);
     }
     fn choice(&mut self, view: MaskView) {
-        let layer = self.hits.get(MODE).unwrap().layer_id;
+        // (neither the mode's own face nor the overlay row's button, which names the mode too)
+        let faces = [MODE, OPTIONS].map(|id| self.hits.get(id).unwrap().layer_id);
         let caption = super::menu_label(view.label());
         let rows: Vec<_> =
-            self.texts.iter().filter(|(s, r)| s == caption && self.ctx.layer_id_at(r.center()).is_some_and(|at| at != layer)).collect();
+            self.texts.iter().filter(|(s, r)| s == caption && self.ctx.layer_id_at(r.center()).is_some_and(|at| !faces.contains(&at))).collect();
         assert_eq!(rows.len(), 1, "one actual popup row {caption:?}: {:?}", self.texts);
         self.click_at(rows[0].1.center());
     }
@@ -440,6 +459,9 @@ fn overlay_parent_disabled_measurement_and_sizing_cannot_edit_or_replay() {
         f.probe = Probe::Real;
         f.frame(vec![]);
         assert_eq!(f.snapshot(), before, "speculative input must not replay after normal rendering resumes");
+        // (a popover that was not drawn for real comes back closed)
+        f.fade_out();
+        f.show_options();
         // A deliberate fresh action, not a state setter, still works after the inert passes.
         f.click(PINS);
         let mut expected = before["prefs"].clone();
