@@ -6,7 +6,7 @@ use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, 
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, opt_crop, str_param};
-use crate::{Result, Session, media::SourceLevel};
+use crate::{Result, Session, SettingsClipboard, media::SourceLevel};
 
 /// Strokes one Lens Blur refinement brush keeps (a document can't grow without bound).
 const MAX_LENS_BLUR_STROKES: usize = 2000;
@@ -52,14 +52,37 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     }
 }
 
-/// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
+/// The settings `partial` (groups taken from a photo `from` in size, as oriented) pasted onto photo
+/// `id`'s settings `to`, with the camera rule for the profile ([`Session::carried_onto`], `source`). A
+/// pasted crop keeps its shape on a photo of another shape, as in Lightroom
+/// ([`lightcraft_develop::Crop::refit`]); without both sizes it is pasted as it is. The size of `id`
+/// is taken with the pasted orientation (the Crop group carries it).
+fn paste_onto(s: &Session, source: Option<&str>, partial: &Value, from: Option<(f64, f64)>, id: PhotoId, to: &DevelopSettings) -> DevelopSettings {
+    let mut d = s.carried_onto(id, source, to, partial);
+    if partial.get("crop").is_some()
+        && let (Some(from), Some(dims)) = (from, s.oriented_dims(id, d.orientation))
+    {
+        d.crop = d.crop.refit(from, dims);
+    }
+    d
+}
+
+/// The ops that put the settings `partial` names on `ids` (a paste or a sync), taken from a photo `from` in size (as
+/// oriented), so a pasted crop is refitted to each photo's shape ([`paste_onto`]). A conversion that comes without its
 /// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
 /// the photos that could not be measured are returned with the reason.
-fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
+fn paste_ops(
+    s: &mut Session,
+    ids: &[PhotoId],
+    source: Option<&str>,
+    partial: &Value,
+    from: Option<(f64, f64)>,
+    label: &str,
+) -> (Vec<Op>, super::negative::NotMeasured) {
     // (a profile made for another camera than a photo's stays off it: `source` is the profile of the photo the
     // settings come from, when known, [`Session::carried_onto`])
     let mut items: Vec<(PhotoId, DevelopSettings)> =
-        ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, s.carried_onto(*id, source, &d, partial)))).collect();
+        ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, paste_onto(s, source, partial, from, *id, &d)))).collect();
     let failed = super::negative::measure_unmeasured(s, &mut items, partial);
     let keep = crate::LensBlurKeep::of_partial(partial);
     // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
@@ -1333,7 +1356,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let aspect = match p.get("aspect") {
                     Some(Value::String(a)) if a == "toggle" => None,
                     Some(Value::String(a)) if a == "free" => None,
-                    Some(Value::String(a)) if a == "original" => Some(((w * 100.0) as u32, (h * 100.0) as u32)),
+                    Some(Value::String(a)) if a == "original" => Some(lightcraft_develop::Crop::original_aspect(w, h)),
                     Some(Value::String(a)) => {
                         let (x, y) = a.split_once('x').ok_or_else(|| bad("crop.aspect", "use WxH"))?;
                         let (x, y): (f64, f64) =
@@ -1468,8 +1491,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(g) = groups_param(p, c)? {
                     s.copy_groups = g;
                 }
-                let d = s.develop_of(id).unwrap_or_default();
-                s.clipboard = Some(lightcraft_develop::extract_groups(&d, &s.copy_groups));
+                // the whole settings: Paste Selected can paste a group the copy left out (#3056)
+                let settings = s.develop_of(id).unwrap_or_default();
+                let dims = s.oriented_dims(id, settings.orientation);
+                s.clipboard = Some(SettingsClipboard::new(settings, dims));
                 Ok(json!({"groups": s.copy_groups}))
             }
         ),
@@ -1487,9 +1512,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
                 let prev_settings = s.develop_of(prev).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
+                let dims = s.oriented_dims(prev, prev_settings.orientation);
                 let prev_profile = prev_settings.profile.id.clone();
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let (ops, failed) = paste_ops(s, &ids, Some(&prev_profile), &partial, "Paste from Previous");
+                let (ops, failed) = paste_ops(s, &ids, Some(&prev_profile), &partial, dims, "Paste from Previous");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
@@ -1506,19 +1532,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed)",
+            "{ids?, groups?: [settingsGroup] (default: the groups chosen when copying; any group of the copied photo, Paste Selected Settings)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed)",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
-                let mut clip = s.clipboard.clone().unwrap_or_default();
-                if let Some(only) = groups_param(p, c)? {
-                    // the clipboard holds whole groups: rebuild it with just the chosen (copied) ones
-                    let only: Vec<_> = only.into_iter().filter(|g| s.copy_groups.contains(g)).collect();
-                    let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), &clip, 1.0);
-                    clip = lightcraft_develop::extract_groups(&full, &only);
-                }
+                let clip = s.clipboard.clone().ok_or_else(|| bad(c, "no settings copied"))?;
+                let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
+                let partial = lightcraft_develop::extract_groups(clip.settings(), &groups);
                 let ids = s.targets(p)?;
-                let (ops, failed) = paste_ops(s, &ids, None, &clip, "Paste Settings");
+                let (ops, failed) = paste_ops(s, &ids, None, &partial, clip.dims(), "Paste Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
@@ -1541,8 +1563,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
+                let dims = s.oriented_dims(id, d.orientation);
                 let ids: Vec<PhotoId> = s.selection.ids.clone().into_iter().filter(|x| *x != id).collect();
-                let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, "Sync Settings");
+                let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, dims, "Sync Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
@@ -1660,6 +1683,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
                 // `id` names the preset here: the photos are `ids`, else the selection
                 let ids = s.targets(&json!({"ids": p.get("ids")}))?;
+                // a preset's crop is applied as stored: it has no source photo whose shape a refit
+                // could start from (unlike Paste and Sync, issue #3056)
                 let (mut ops, mut kept_noop) = (Vec::new(), false);
                 let (mut kept, mut masks_skipped) = (0usize, 0usize);
                 for id in ids {

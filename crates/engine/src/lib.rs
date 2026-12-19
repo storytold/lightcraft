@@ -403,6 +403,64 @@ pub(crate) enum AutoWb {
     Keep,
 }
 
+/// Copied develop settings (Copy Edit Settings). The copied photo's settings are kept whole, so
+/// Paste Selected Settings can paste any group, also one the copy left out (crop, Remove, …; issue
+/// #3056); a plain Paste applies [`Session::copy_groups`].
+///
+/// Made once per Copy, so it carries a hash of its contents made then: the bottom bar hashes the
+/// clipboard every frame, and must not serialize the whole settings (masks, strokes, …) to do it.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SettingsClipboard {
+    /// The copied photo's settings, every group.
+    settings: Arc<DevelopSettings>,
+    /// The copied photo's size as oriented, to refit a pasted crop to a photo of another shape;
+    /// `None` when unknown (the crop is then pasted as it is).
+    dims: Option<(f64, f64)>,
+    /// FNV-1a over the settings' JSON ([`DevelopSettings::hash64`]) and then over `dims`' bits:
+    /// the same contents give the same hash in any session, unlike a counter.
+    #[serde(skip)]
+    hash: u64,
+}
+
+impl SettingsClipboard {
+    pub fn new(settings: Arc<DevelopSettings>, dims: Option<(f64, f64)>) -> Self {
+        // continue the settings' FNV-1a over the size: a tag byte for `None` / `Some`, then both bits
+        let size = dims.map_or([0u8; 17], |(w, h)| {
+            let mut b = [1u8; 17];
+            b[1..9].copy_from_slice(&w.to_bits().to_le_bytes());
+            b[9..].copy_from_slice(&h.to_bits().to_le_bytes());
+            b
+        });
+        let hash = size.iter().fold(settings.hash64(), |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+        Self { settings, dims, hash }
+    }
+
+    /// The copied photo's settings, every group.
+    pub fn settings(&self) -> &Arc<DevelopSettings> {
+        &self.settings
+    }
+
+    /// The copied photo's size as oriented; `None` when unknown.
+    pub fn dims(&self) -> Option<(f64, f64)> {
+        self.dims
+    }
+}
+
+/// Equal contents: the same hash (so equal clipboards hash alike, as [`Hash`] needs), then the
+/// same settings and size.
+impl PartialEq for SettingsClipboard {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.dims == other.dims && self.settings == other.settings
+    }
+}
+
+/// Hashes the hash made at Copy: O(1), however large the copied settings are.
+impl std::hash::Hash for SettingsClipboard {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
 pub struct Session {
     library_generation: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
@@ -518,8 +576,8 @@ pub struct Session {
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
-    /// Copied develop settings (partial JSON) for Paste.
-    pub clipboard: Option<Value>,
+    /// Copied develop settings for Paste (Copy Edit Settings).
+    pub clipboard: Option<SettingsClipboard>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
     pub browse: Option<Browse>,
     /// The folder the [`LibrarySource::LibraryFolder`] view shows: the library's photos imported
@@ -529,7 +587,7 @@ pub struct Session {
     pub meta_clipboard: Option<Value>,
     /// The photo that was active before the current one (Paste Settings from Previous).
     pub previous_active: Option<PhotoId>,
-    /// Groups last used for Copy (Lightroom remembers them).
+    /// Groups last used for Copy (Lightroom remembers them): what a plain Paste applies.
     pub copy_groups: Vec<lightcraft_develop::SettingsGroup>,
     /// Built-in then user presets; its generation tells savers and caches when it changed.
     pub presets: presets::PresetList,
@@ -2077,8 +2135,12 @@ impl Session {
     /// With Auto Sync on, the ops that carry an edit of the active photo `id` (to `new`, as asked,
     /// before its crop is fitted) over to the other selected photos: only the settings that changed;
     /// never spot removal or red eye (they belong to one photo's pixels), nor the rendering process
-    /// (Sync doesn't carry it either), nor history / snapshot restores. Constrain Crop then fits each
-    /// photo's own crop: the active photo's fitted crop is never copied over another's.
+    /// (Sync doesn't carry it either), nor history / snapshot restores. A changed crop geometry (the
+    /// rect and its angle go together, [`Session::auto_sync_delta`]) or aspect lock is refitted to
+    /// each photo's shape as Sync does ([`lightcraft_develop::Crop::refit`]); the flips, and a lock
+    /// the edit didn't change, stay each photo's own.
+    /// Constrain Crop then fits each photo's own crop: the active photo's fitted crop is never
+    /// copied over another's.
     ///
     /// White balance goes on each photo as the active photo's mode or value on the photo's own
     /// scale ([`sync_same`]): As Shot its own camera white, Auto its own (`own_auto`, worked out on
@@ -2109,11 +2171,38 @@ impl Session {
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
+                // a changed crop takes this photo's shape, as Sync and Paste give it (issue #3056).
+                // The refit starts from this photo's crop with the delta applied (a changed geometry
+                // arrives whole, the active photo's rect with its angle, issue #5909) under the lock the
+                // edit was made with, and sets only the rect and lock the edit changed (the refit keeps
+                // the angle and the flips).
+                let crop = delta.get("crop");
+                let rect_changed = crop.and_then(|c| c.get("geometry")).is_some_and(|g| g.get("rect").is_some());
+                let aspect_changed = crop.is_some_and(|c| c.get("aspect").is_some());
+                if (rect_changed || aspect_changed)
+                    && let (Some(from), Some(to)) = (self.oriented_dims(id, new.orientation), self.oriented_dims(x, synced.orientation))
+                {
+                    let start = lightcraft_develop::Crop { aspect: new.crop.aspect, ..synced.crop };
+                    let fit = start.refit(from, to);
+                    if rect_changed {
+                        synced.crop.geometry.rect = fit.geometry.rect;
+                    }
+                    if aspect_changed {
+                        synced.crop.aspect = fit.aspect;
+                    }
+                }
                 let synced = self.fit_constrained_crop(x, synced);
                 let keep = LensBlurKeep::of_partial(&delta);
                 (synced != *d).then(|| self.develop_op_with_lens_blur(x, synced, label, keep)).flatten()
             })
             .collect()
+    }
+
+    /// Photo `id`'s size as oriented with `orientation`; `None` when the catalog doesn't know it.
+    pub(crate) fn oriented_dims(&self, id: PhotoId, orientation: lightcraft_geom::Orientation) -> Option<(f64, f64)> {
+        let p = self.catalog.photo(id)?;
+        let (w, h) = (p.width as f64, p.height as f64);
+        (w > 0.0 && h > 0.0).then_some(if orientation.swaps_axes() { (h, w) } else { (w, h) })
     }
 
     /// Auto Sync carries an edit of photo `id` labelled `label` to the other selected photos: it is
