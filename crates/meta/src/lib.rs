@@ -25,8 +25,9 @@ mod xmp;
 
 pub use craft_metadata::DateTime;
 pub use craft_metadata::cr3;
+pub use craft_metadata::sequence;
+pub use craft_metadata::{CaptureSequence, Drive, Flash, Gps, RegionKind};
 pub use craft_metadata::{Embedded, jpeg_segments, png_chunks, webp_chunks};
-pub use craft_metadata::{Flash, Gps, RegionKind};
 pub use craft_metadata::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use craft_metadata::{TagRow, tag_rows};
 
@@ -167,6 +168,10 @@ pub struct Metadata {
     /// Where the camera focused, from its maker notes ([`focus`]; Sony only for now), on the upright photo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusPoint>,
+    /// The drive mode and the photo's frame number within one press of the shutter, from its maker notes (Sony only
+    /// for now). Read-only camera data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_sequence: Option<CaptureSequence>,
 }
 
 macro_rules! fill {
@@ -264,6 +269,9 @@ impl Metadata {
         }
         if self.focus.is_none() {
             self.focus = other.focus.clone();
+        }
+        if self.capture_sequence.is_none() {
+            self.capture_sequence = other.capture_sequence;
         }
     }
 

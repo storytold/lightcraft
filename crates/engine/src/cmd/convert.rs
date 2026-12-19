@@ -572,6 +572,9 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
     if m.focus.is_none() {
         m.focus = src.focus.clone();
     }
+    if m.capture_sequence.is_none() {
+        m.capture_sequence = src.capture_sequence;
+    }
     let mut ops = Vec::new();
     if m != before {
         ops.push(Op::SetMeta { id, meta: Box::new(m) });

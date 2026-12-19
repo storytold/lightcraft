@@ -61,6 +61,31 @@ re-reads and hashes whole files and runs while you wait, so it is for a few phot
   unavailable, bytesRead, seconds, cancelled}}` (`lightcraft-cli run --library DIR photo.readFocusPoints wait=true`).
   The app's frame loop calls `focus.pump {pace}`, which also starts the job once per library opening.
 
+## Frame numbers within a press of the shutter
+
+The same few kilobytes hold a Sony body's drive mode and the photo's frame number within one press of the shutter
+(maker-note tags `0xb049` ReleaseMode: 0 single shot, 2 continuous; `0xb04a` SequenceNumber: 1, 2, 3… within a press,
+back to 1 on the next; names from the public ExifTool tag-name documentation, meanings from 911 + 220 a7 V HIFs;
+`lightcraft_meta::sequence`, issue #5050). They are read at import, by Reload from Disk, and by the background read
+above, which now also opens a Sony photo that has a focus point but no frame number (once: the record's tag names both
+decoders, so a record made before frame numbers were read starts afresh). They are stored as `meta.capture_sequence`
+(`{drive: "single" | "continuous" | {"other": n}, frame}`), absent when unknown, so older catalogs read unchanged;
+never written to XMP. On the 911 HIFs the header read gave the same values as an independent survey for every file.
+
+Assisted Culling uses them (`photo.analyze` `shutterPresses`):
+
+- **`join`** (default): when two neighbouring photos both carry a frame number in continuous drive, the next frame of
+  a press joins its burst whatever the time gap and however it looks (a press's frames were up to 11 s apart at night,
+  past the 10 s gap); a new press joins the previous photo's burst only by the time gap and similarity, as before. So
+  this only adds the joins the camera vouches for and never separates photos the time-and-look rule groups.
+- **`split`**: also, a new press never joins the previous one, so each press is its own burst.
+- **`ignore`**: the time gap and similarity alone.
+
+The frame numbers are not taken on trust when they can't tell: the same frame number twice at the same capture time,
+to the millisecond the file states (a raw and its HIF), frames missing between two photos, or "the next frame" more than a minute later fall back to the time
+gap and similarity. The reply's `shutterPresses: {joined, split}` counts the neighbours the frame numbers joined, and
+kept apart, against the time-and-look rule.
+
 ## Cameras
 
 Sony first, on bodies whose files have been checked: **ILCE-1 (α1)** and **ILCE-7SM3 (A7S III)**
@@ -112,7 +137,7 @@ DMF (AF, then manual touch-up) keeps its point.
   including an opt-in test over real files (`LIGHTCRAFT_FOCUS_SAMPLES=<photo folder>`).
 - `crates/meta/src/focus_read.rs`: the header-only read; its tests check it against the whole-file read on intact,
   truncated and corrupted files and count what it reads.
-- `crates/engine/src/focus_scan.rs`: the background job (`photo.readFocusPoints`, `focus.pump`) and
+- `crates/engine/src/focus_scan.rs`: the background job (focus points and frame numbers) (`photo.readFocusPoints`, `focus.pump`) and
   `crates/engine/src/tests/focus_scan.rs`, with an opt-in comparison over real files
   (`LIGHTCRAFT_FOCUS_FILES=<a list of paths>`); `crates/ui-egui/src/focus_scan.rs` drives it from the frame loop.
 - `crates/ui-egui/src/panels/detail.rs` (`focus_box`, `focus_pan`, `draw_focus_point`): mapping through the user's
