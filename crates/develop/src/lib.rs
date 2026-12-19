@@ -84,6 +84,24 @@ impl DevelopSettings {
                     n.entry(k).or_insert(Value::Null);
                 }
                 n.entry("measure_neutral").or_insert(Value::Bool(self.negative.measure_neutral));
+                n.entry("measure_border").or_insert(serde_json::json!(self.negative.measure_border));
+                // (the Advanced toning controls are left out at their defaults too: state them, so a copy resets them)
+                let d = &self.negative;
+                for (k, v) in [
+                    ("separation", d.separation),
+                    ("highlight_hue", d.highlight_hue),
+                    ("highlight_amount", d.highlight_amount),
+                    ("highlight_reach", d.highlight_reach),
+                    ("shadow_hue", d.shadow_hue),
+                    ("shadow_amount", d.shadow_amount),
+                    ("shadow_reach", d.shadow_reach),
+                    ("mid_hue", d.mid_hue),
+                    ("mid_amount", d.mid_amount),
+                    ("highlight_rolloff", d.highlight_rolloff),
+                    ("shadow_rolloff", d.shadow_rolloff),
+                ] {
+                    n.entry(k).or_insert(serde_json::json!(v));
+                }
             }
             o.insert("negative".into(), n);
         }
@@ -105,6 +123,8 @@ impl DevelopSettings {
     /// `channel_mixer` names single coefficients, not zero-filled rows. Out-of-range values are brought back
     /// into range ([`DevelopSettings::keep_in_range`]).
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
+        // a measurement that comes without its border was made at the default one: the photo's own border stays with its own measurement
+        let partial = &*presets::with_measurement_border(partial);
         let mut v = self.to_json_for_merge();
         presets::deep_merge(&mut v, partial);
         // An exact model identity is a single choice; a partial must never retain the

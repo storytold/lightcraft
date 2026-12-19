@@ -36,6 +36,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("HS_RANGE_HI", 1),
     ("STAGE_WHITES", 1),
     ("GAIN", 1),
+    ("EXPO_KNEE", 1),
     ("EV", 1),
     ("AIR", 1),
     ("AIR_PRE", 1),
@@ -80,6 +81,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("VIG_POWER", 1),
     ("VIG_HL", 1),
     ("VIG_STYLE", 1),
+    // darken only up to SDR white, keeping the excess (`Vig::keep_headroom`: an HDR render with an SDR-only profile)
+    ("VIG_KEEP", 1),
     // the window's offset in the whole output and the whole output's size (pixels)
     ("VIG_VIEW", 4),
     ("GRAIN", 1),
@@ -408,6 +411,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.b("STAGE_WHITES", fp.curve_stage.as_ref().is_some_and(|c| c.whites.is_some()));
     p.f("REFINE_SAT", fp.refine_sat);
     p.f("GAIN", fp.gain);
+    p.f("EXPO_KNEE", fp.expo_knee);
     p.f("EV", fp.ev);
     p.f("AIR", fp.air);
     p.f("AIR_PRE", fp.air_pre);
@@ -460,11 +464,14 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.f("VIG_ASPECT_MIX", v.aspect_mix);
         p.f("VIG_POWER", v.power);
         p.f("VIG_HL", v.highlights);
+        p.b("VIG_KEEP", v.keep_headroom);
         p.u(
             "VIG_STYLE",
             match v.style {
                 VignetteStyle::HighlightPriority => 1,
-                VignetteStyle::PaintOverlay => 2,
+                // 2 is the flat paint (process V24 and later); before that Paint renders like Color
+                VignetteStyle::PaintOverlay if v.paint_flat => 2,
+                VignetteStyle::PaintOverlay => 0,
                 VignetteStyle::ColorPriority => 0,
             },
         );

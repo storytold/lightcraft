@@ -1,8 +1,10 @@
 //! Lens correction profiles: distortion, transverse chromatic aberration (TCA) and vignetting.
 //!
-//! - [`model`]: the radial models (distortion poly3 / poly5 / PTLens, TCA linear / poly3, vignetting `pa`), and the
-//!   least-squares conversion to the DNG opcode polynomials (`WarpRectilinear`, `FixVignetteRadial`) the pipeline
-//!   already applies in its single geometry resample.
+//! - [`model`]: the radial models (distortion poly3 / poly5 / PTLens, TCA linear / poly3, vignetting `pa`), and their
+//!   conversion to the DNG opcode form the pipeline already applies in its single geometry resample: a radial warp
+//!   polynomial (`WarpRectilinear`) from a least-squares fit, reweighted toward the largest errors when the plain
+//!   fit misses [`MAX_WARP_ERROR`], and shading (`FixVignetteRadial`) as a fitted gain polynomial or, when that
+//!   misses [`MAX_VIGNETTE_ERROR`], as the measured attenuation curve whose reciprocal is taken at render time.
 //! - [`LensDb`]: profiles read from lensfun-format XML files in a directory the user supplies. The lensfun database
 //!   is CC-BY-SA; it is never bundled with the code or the binary, only read at run time from where the user put it.
 //! - [`LensDb::find_camera`] / [`LensDb::find_lens`]: identification from EXIF make / model / lens model strings,
@@ -35,10 +37,23 @@ const MAX_FILES: usize = 2000;
 const MAX_PROFILE_COPY_BYTES: usize = 32 << 20;
 /// What one copied name costs besides its bytes: the `String` slot in its `Vec` and the allocator's header and rounding.
 const NAME_ALLOCATION: usize = std::mem::size_of::<String>() + 32;
-/// Largest radial error (half-diagonal units) accepted when converting a distortion to the DNG polynomial.
+/// Radial error (half-diagonal units) always accepted when converting a distortion to the DNG polynomial; a plain
+/// fit that misses it switches to the reweighted one.
 pub const MAX_WARP_ERROR: f64 = 0.001;
+/// Share of the displacement a warp removes that its radial error may reach, when that is above [`MAX_WARP_ERROR`].
+const WARP_ERROR_SHARE: f64 = 0.05;
+/// Largest radial error (half-diagonal units) accepted however strong the distortion.
+pub const MAX_STRONG_WARP_ERROR: f64 = 0.002;
 /// Largest relative error accepted when converting vignetting to the DNG polynomial.
 pub const MAX_VIGNETTE_ERROR: f64 = 0.01;
+
+/// The radial fit error accepted for a warp that removes up to `removed` of displacement (half-diagonal units).
+fn warp_error_limit(removed: f64) -> f64 {
+    if !removed.is_finite() {
+        return MAX_WARP_ERROR;
+    }
+    (WARP_ERROR_SHARE * removed).clamp(MAX_WARP_ERROR, MAX_STRONG_WARP_ERROR)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -266,9 +281,11 @@ impl LensDb {
 
     /// Compact cameras with a built-in lens: lensfun names the lens after the camera and gives it the camera's own
     /// mount, while EXIF reports only a focal / aperture range ("6.0-72.0 mm f/2.7-3.5"). Match by mount, then by
-    /// how much of the calibrated focal range lies inside the EXIF focal range.
+    /// how much of the calibrated focal range lies inside the EXIF focal range. `None` for a body whose lens can be
+    /// changed (a mount name that starts with a capital, see [`find_built_in_lens`](Self::find_built_in_lens)): a lens
+    /// the database does not know by name is not one of the mount's few profiles named without a focal length (#6058).
     fn find_fixed_lens(&self, exif: &[String], cam: &Camera) -> Option<&Profile> {
-        if cam.mount.is_empty() {
+        if !cam.mount.starts_with(char::is_lowercase) {
             return None;
         }
         let eligible = |l: &Profile| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)) && !l.named_by_focal_length();
@@ -644,11 +661,15 @@ impl Profile {
     /// Vignetting attenuation at radius `r` (half-diagonal units): linear in focal length, in stops of aperture and
     /// in 1 / distance between the calibrated points.
     pub fn vignetting_attenuation(&self, focal: f64, aperture: Option<f64>, distance: Option<f64>, r: f64) -> Option<f64> {
+        Some(self.vignetting_model(focal, aperture, distance)?.attenuation(r))
+    }
+
+    fn vignetting_model(&self, focal: f64, aperture: Option<f64>, distance: Option<f64>) -> Option<Vignetting> {
         let mut focals: Vec<f64> = self.vignetting.iter().map(|v| v.focal).collect();
         focals.sort_by(f64::total_cmp);
         focals.dedup();
         let (lo, hi, t) = bracket(&focals, focal)?;
-        let at = |f: f64| -> Option<f64> {
+        let at = |f: f64| -> Option<Vignetting> {
             let pts: Vec<&VignettingPoint> = self.vignetting.iter().filter(|v| v.focal == f).collect();
             // the calibrated distance nearest the shot's (in 1/d; infinity when unknown)
             let inv = |d: f64| 1.0 / d.max(0.01);
@@ -660,16 +681,18 @@ impl Profile {
             // unknown aperture: the widest calibrated one (the strongest falloff)
             let n = aperture.filter(|a| *a > 0.0).map_or(stops.first().copied()?, f64::log2);
             let (i, j, u) = bracket(&stops, n)?;
-            let (a, b) = (at_d.get(i)?.model.attenuation(r), at_d.get(j)?.model.attenuation(r));
-            Some(a + (b - a) * u)
+            Some(at_d.get(i)?.model.lerp(at_d.get(j)?.model, u))
         };
         let (a, b) = (at(*focals.get(lo)?)?, at(*focals.get(hi)?)?);
-        Some(a + (b - a) * t)
+        Some(a.lerp(b, t))
     }
 
-    /// The correction for `shot`, as the DNG opcode polynomials the pipeline applies, centred on the image.
-    /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
-    /// ([`MAX_WARP_ERROR`], [`MAX_VIGNETTE_ERROR`]) or that would fold the image is left out.
+    /// The correction for `shot`, centred on the image, with warp and shading fitted independently.
+    /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely enough or
+    /// that would fold the image is left out. The warp polynomial comes from a least-squares fit, reweighted for all
+    /// planes when any plane's plain fit misses [`MAX_WARP_ERROR`]. A plane's error may then reach a twentieth of the
+    /// largest displacement it removes, never more than [`MAX_STRONG_WARP_ERROR`]. Shading is a gain polynomial, or,
+    /// when none follows it, the attenuation curve itself (its reciprocal is taken at render time).
     /// An unknown or invalid calibration crop factor cannot be converted.
     pub fn correction(&self, shot: &Shot) -> Option<EmbeddedLens> {
         let (w, h) = (shot.width, shot.height);
@@ -687,28 +710,60 @@ impl Profile {
         let mut lens = EmbeddedLens::default();
         let has_dist = self.rectilinear && !self.distortion.is_empty();
         if has_dist || !self.tca.is_empty() {
-            let plane = |ch: usize| -> Option<[f64; 6]> {
-                let ratio = |r: f64| {
-                    let rl = r * to_dist;
-                    let d = self.distortion_ratio(f, rl);
-                    d * self.tca_ratio(f, ch, rl * d)
-                };
-                let (k, err) = model::fit_even4(ratio)?;
-                (err <= MAX_WARP_ERROR).then_some([k[0], k[1], k[2], k[3], 0.0, 0.0])
+            let ratio = |ch: usize, r: f64| {
+                let rl = r * to_dist;
+                let d = self.distortion_ratio(f, rl);
+                d * self.tca_ratio(f, ch, rl * d)
             };
-            if let (Some(r), Some(g), Some(b)) = (plane(0), plane(1), plane(2)) {
-                lens.warp = Some(EmbeddedWarp { planes: [r, g, b], center, radius });
+            // All planes use one fit method: planes fitted differently would differ by more than the
+            // calibrated lateral CA. If any plane misses the limit with plain least squares, all are reweighted.
+            let fit = |method: model::WarpFit| -> Option<[[f64; 6]; 3]> {
+                let mut planes = [[0.0; 6]; 3];
+                for (ch, plane) in planes.iter_mut().enumerate() {
+                    let plane_ratio = |r| ratio(ch, r);
+                    let (k, err) = model::fit_even4_as(&plane_ratio, method)?;
+                    if err > warp_error_limit(model::max_displacement(&plane_ratio)) {
+                        return None;
+                    }
+                    *plane = [k[0], k[1], k[2], k[3], 0.0, 0.0];
+                }
+                Some(planes)
+            };
+            let plain_fits = (0..3).map(|ch| model::fit_even4_as(&|r| ratio(ch, r), model::WarpFit::Plain)).collect::<Option<Vec<_>>>();
+            let method = match plain_fits {
+                Some(fits) if fits.iter().all(|(_, err)| *err <= MAX_WARP_ERROR) => Some(model::WarpFit::Plain),
+                Some(_) => Some(model::WarpFit::Reweighted),
+                None => None,
+            };
+            if let Some(planes) = method.and_then(fit) {
+                lens.warp = Some(EmbeddedWarp { planes, center, radius });
             }
         }
-        if !self.vignetting.is_empty() {
-            let att = |r: f64| self.vignetting_attenuation(f, shot.aperture, shot.distance, r * to_vig).unwrap_or(1.0);
-            if let Some((k, err)) = model::fit_gain5(|r| 1.0 / att(r).max(0.05))
-                && err <= MAX_VIGNETTE_ERROR
-            {
-                lens.vignette = Some(EmbeddedVignette { k, center, radius });
-            }
+        if let Some(model) = self.vignetting_model(f, shot.aperture, shot.distance) {
+            lens.vignette = model.to_vignette(to_vig, center, radius);
         }
         (lens.warp.is_some() || lens.vignette.is_some()).then_some(lens)
+    }
+}
+
+impl Vignetting {
+    fn to_vignette(self, scale: f64, center: Point, radius: f64) -> Option<EmbeddedVignette> {
+        let gain = |r: f64| 1.0 / self.attenuation(r * scale).max(EmbeddedVignette::MIN_ATTENUATION);
+        let (k, error) = model::fit_gain5(gain)?;
+        if error <= MAX_VIGNETTE_ERROR {
+            return Some(EmbeddedVignette { k: k.into(), center, radius });
+        }
+
+        // A gain polynomial cannot follow the knee where strong shading reaches the gain cap.
+        // Carry the measured attenuation in half-diagonal units and take its reciprocal at render time.
+        let attenuation = [self.k1 * scale.powi(2), self.k2 * scale.powi(4), self.k3 * scale.powi(6)];
+        // Bound cancellation in the f32 shader: even at the 0.05 floor, rounding a sum
+        // of this size over the unit radius stays comfortably within the 1% gain tolerance.
+        (attenuation.iter().map(|x| x.abs()).sum::<f64>() <= 128.0).then_some(EmbeddedVignette {
+            k: lightcraft_develop::VignettePolynomial::Attenuation { attenuation },
+            center,
+            radius,
+        })
     }
 }
 

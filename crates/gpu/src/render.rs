@@ -121,6 +121,7 @@ impl GpuStages {
             p.texture.iter().for_each(|(_, b)| add(b));
             p.sharpen.iter().for_each(|(_, b)| add(b));
             p.dark.iter().for_each(|(_, b, _)| add(b));
+            p.chroma.iter().for_each(|(_, b)| add(b));
         }
         if let Some((_, b)) = &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
             add(b);
@@ -623,9 +624,13 @@ fn warp_params(
     p.extend([f(w.center.x), f(w.center.y), f(w.radius)]);
     p.extend([f(wp.vig_stops), f(wp.vig_power), f(wp.lens_vig)]);
     let vig = wp.lens.and_then(|l| l.vignette);
-    p.push(vig.is_some() as u32);
+    p.push(match vig.map(|v| v.k) {
+        None => 0,
+        Some(lightcraft_develop::VignettePolynomial::Gain(_)) => 1,
+        Some(lightcraft_develop::VignettePolynomial::Attenuation { .. }) => 2,
+    });
     let v = vig.unwrap_or_default();
-    p.extend(v.k.map(f));
+    p.extend(v.k.coefficients().map(f));
     p.extend([f(v.center.x), f(v.center.y), f(v.radius)]);
     p.push(wp.per_channel() as u32);
     p.push(wp.has_gain() as u32);
@@ -1043,7 +1048,7 @@ pub fn render(
     // without reporting it — issue #78's all-black exports).
     let unwritten = unwritten(&image.data);
     if unwritten > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
+        fail(FailKind::Incomplete, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
         return None;
     }
     let region = plan.keep.map_or((0, 0, w, h), |k| (k.x, k.y, k.w, k.h));
@@ -1094,7 +1099,7 @@ fn read_deep(cx: &mut Cx<'_>, out: &Buf, plan: &Plan<'_>, req: &RenderRequest) -
     }
     let unwritten = words.as_chunks::<3>().0.iter().filter(|p| p.iter().any(|v| v & DEEP_WRITTEN == 0)).count();
     if unwritten > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
+        fail(FailKind::Incomplete, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
         return None;
     }
     let samples = words.into_iter().map(|v| f32::from_bits(v & !DEEP_WRITTEN)).collect();
@@ -1125,7 +1130,7 @@ fn to_texture(cx: &mut Cx<'_>, out: &Buf, w: usize, h: usize) -> Option<(Display
         return None;
     }
     if left > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({left} of {n} pixels unwritten)"));
+        fail(FailKind::Incomplete, format!("the GPU returned an incomplete image ({left} of {n} pixels unwritten)"));
         return None;
     }
     if n >= 4096 && [&histogram.r, &histogram.g, &histogram.b].iter().all(|c| c.first() == Some(&histogram.total)) {

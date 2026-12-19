@@ -146,7 +146,7 @@ mod tests {
         assert_eq!(reply["photos"], 3);
         assert_eq!(app.session.commits(), before, "decoding cannot mutate the UI session");
         assert!(app.tasks.is_running(LABEL));
-        assert!(crate::tasks::wait_for(&mut app, &egui::Context::default(), LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &egui::Context::default(), LABEL, crate::headless::test_wait(std::time::Duration::from_secs(60))));
         assert_eq!(app.session.commits(), before + 1);
         for id in ids {
             assert_eq!(app.session.develop_of(id).unwrap().color.vibrance, 30.0);
