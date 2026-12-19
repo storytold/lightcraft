@@ -43,6 +43,9 @@ pub struct ImportDefaults {
     /// album they go to.
     pub auto_folder: Option<String>,
     pub auto_copy: bool,
+    /// The same preset or folder template as manual import. Older libraries file by day.
+    pub auto_organize: Option<String>,
+    pub auto_missing_date: super::MissingDate,
     pub auto_album: Option<String>,
     /// Open the import review when a camera or memory card is connected.
     pub show_on_card: bool,
