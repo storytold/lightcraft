@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
 use crate::activity::{Cancel, TaskGuard};
-use crate::sidecar::{SidecarNaming, StemOwners};
+use crate::sidecar::{SidecarLookup, StemOwners};
 use crate::{Result, Session};
 
 /// What a job does with each photo's file.
@@ -78,8 +78,8 @@ struct Item {
 enum Naming {
     /// The owners of the stems the photos share with other files.
     Save(StemOwners),
-    /// The sidecar naming of each item, in order.
-    Read(Vec<SidecarNaming>),
+    /// Where to look for the sidecar of each item, in order.
+    Read(Vec<SidecarLookup>),
 }
 
 /// A photo read: its catalog entry as it was then, and what came of the file. The op is dropped
@@ -140,7 +140,7 @@ impl FolderMetadataJob {
         let ids: Vec<PhotoId> = items.iter().map(|i| i.id).collect();
         let naming = match direction {
             Direction::Save => Naming::Save(StemOwners::among(&s.catalog, &ids)),
-            Direction::Read => Naming::Read(s.sidecar_namings(&ids)),
+            Direction::Read => Naming::Read(s.sidecar_lookups(&ids)),
         };
         let (kind, label) = match direction {
             Direction::Save => ("saveMetadata", "Saving metadata to files"),
@@ -195,7 +195,7 @@ impl FolderMetadataJob {
             let ids: Vec<PhotoId> = self.items.iter().map(|i| i.id).collect();
             self.naming = match &self.naming {
                 Naming::Save(_) => Naming::Save(StemOwners::among(&s.catalog, &ids)),
-                Naming::Read(_) => Naming::Read(s.sidecar_namings(&ids)),
+                Naming::Read(_) => Naming::Read(s.sidecar_lookups(&ids)),
             };
             self.revision = s.catalog.revision;
         }
@@ -222,10 +222,10 @@ impl FolderMetadataJob {
                     }
                     Err(e) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
                 },
-                Naming::Read(namings) => {
-                    let naming = namings.get(self.next).copied().unwrap_or(s.xmp.naming);
+                Naming::Read(lookups) => {
+                    let lookup = lookups.get(self.next).copied().unwrap_or_else(|| s.sidecar_lookup(id));
                     let photo = s.catalog.photo(id).cloned();
-                    match (s.read_sidecar_op_named(id, naming), photo) {
+                    match (s.read_sidecar_op_named(id, lookup), photo) {
                         (Ok(Some((op, from, mut warnings))), Some(photo)) => {
                             self.reads.push(Read { id, photo, op, from: from.display().to_string() });
                             self.warnings.append(&mut warnings);

@@ -263,7 +263,13 @@ fn a_photo_relinked_while_the_job_runs_is_not_written() {
     f.s.execute_fn("test.relink", |s| {
         for id in &ids {
             let path = s.catalog.photo(*id).map(|p| p.file_name.clone()).unwrap_or_default();
-            s.apply_system(Op::Relink { id: *id, file_name: path.clone(), source: Source::File { path: format!("/nowhere/{path}") }, format: None })?;
+            s.apply_system(Op::Relink {
+                id: *id,
+                file_name: path.clone(),
+                source: Source::File { path: format!("/nowhere/{path}") },
+                format: None,
+                kind: None,
+            })?;
         }
         Ok(Value::Null)
     })
