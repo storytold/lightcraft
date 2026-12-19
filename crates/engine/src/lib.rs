@@ -2484,6 +2484,13 @@ impl Session {
         if self.filter.album.as_ref().is_some_and(gone) {
             self.filter.album = None;
         }
+        // the filter Enable Filters put aside is checked the same way, or turning filters back
+        // on would bring back an album that returned by undo
+        if let Some(f) = self.shelved_filter.as_mut()
+            && f.album.as_ref().is_some_and(gone)
+        {
+            f.album = None;
+        }
     }
 
     /// Photos shown in the grid/filmstrip for the current source, filter and sort, narrowed by

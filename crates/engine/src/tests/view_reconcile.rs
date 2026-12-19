@@ -181,6 +181,25 @@ fn a_filter_lets_go_of_an_album_that_went_away() {
     assert_eq!(s.filter.album, None);
 }
 
+/// The filter Enable Filters puts aside is checked too: an album that comes back by undo while
+/// filters are off does not narrow the grid when they are turned on.
+#[test]
+fn a_filter_put_aside_lets_go_of_an_album_that_went_away() {
+    let mut s = Session::new();
+    photos(&mut s, 3);
+    let id = run(&mut s, "album.create", json!({"name": "Named"}))["id"].as_u64().unwrap();
+    run(&mut s, "library.filter", json!({"album": id}));
+    run(&mut s, "library.toggleFilters", json!({}));
+    assert!(s.filters_off());
+    run(&mut s, "album.delete", json!({"id": id}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.catalog.album(AlbumId(id)).is_some(), "the album came back");
+    run(&mut s, "library.toggleFilters", json!({}));
+    assert!(!s.filters_off());
+    assert_eq!(s.filter.album, None);
+    assert_eq!(s.visible_cloned().len(), 3);
+}
+
 /// The view can come to name a missing album with the library unchanged: a saved filter applied
 /// after its album was deleted. And a filter is not set to an album that isn't there.
 #[test]
