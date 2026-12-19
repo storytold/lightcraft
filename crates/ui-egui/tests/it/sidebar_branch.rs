@@ -209,13 +209,15 @@ fn folder_shortcut_keeps_other_shortcuts_in_the_same_input_batch() {
     assert!(has(&h, raw), "the captured arrow expands the branch");
     assert_ne!(h.app.ui.show_clipping, clipping, "J also toggles clipping");
 
-    for pressed in [true, false] {
-        for key in [egui::Key::ArrowLeft, egui::Key::ArrowRight] {
-            h.app.synthetic.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: command });
+    for (keys, expected_open) in [([egui::Key::ArrowLeft, egui::Key::ArrowRight], true), ([egui::Key::ArrowRight, egui::Key::ArrowLeft], false)] {
+        for pressed in [true, false] {
+            for key in keys {
+                h.app.synthetic.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: command });
+            }
         }
+        frames(&mut h);
+        assert_eq!(has(&h, raw), expected_open, "both chords must run in input order");
     }
-    frames(&mut h);
-    assert!(has(&h, raw), "collapse then expand in one batch leaves the branch open");
 }
 
 /// Selecting a folder in the Library pane and pressing Ctrl/Cmd+Right expands the folder and
@@ -379,18 +381,29 @@ fn cmd_arrows_operate_on_focused_item_not_selected_item() {
     // Click 2025 so it is selected, then move keyboard focus down to 2026 without selecting it.
     click(&mut h, y2025, false);
     assert_eq!(h.app.session.library_folder.as_deref(), Some("/2025"), "2025 is selected");
-    press_key(&mut h, "Down", &[]);
-    // Extra idle frames ensure focus tracking persists across frames after LeadMoved has drained.
+    let command = egui::Modifiers::COMMAND | if h.view.ctx.os().is_mac() { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL };
+    for pressed in [true, false] {
+        for (key, modifiers) in [(egui::Key::ArrowDown, egui::Modifiers::NONE), (egui::Key::ArrowRight, command)] {
+            h.app.synthetic.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+        }
+    }
     frames(&mut h);
     assert_eq!(h.app.session.library_folder.as_deref(), Some("/2025"), "Down moved focus only; 2025 remains selected");
 
-    press_key(&mut h, "Right", &["cmd"]);
     assert!(has(&h, y2026_raw) && has(&h, y2026_exports), "Cmd/Ctrl+Right expands the focused folder (2026) and all subfolders");
     assert!(!has(&h, y2025_child), "the selected folder (2025) stays untouched");
 
     press_key(&mut h, "Left", &["cmd"]);
     assert!(!has(&h, y2026_raw) && !has(&h, y2026_exports), "Cmd/Ctrl+Left collapses the focused folder (2026) and all subfolders");
     assert!(!has(&h, y2025_child), "the selected folder (2025) stays untouched");
+
+    // A named collapse removes the focused child without moving focus outside the sidebar.
+    press_key(&mut h, "Right", &["cmd"]);
+    press_key(&mut h, "Down", &[]);
+    h.app.run("folder.collapseAll", json!({"path": "/2026", "kind": "libraryFolder"})).unwrap();
+    assert!(h.app.run("folder.expandAll", json!({})).unwrap_err().contains("no subfolders"));
+    frames(&mut h);
+    assert!(!has(&h, y2025_child), "queued commands must not fall back to the selected folder");
 
     // Local tree: select root A, move keyboard focus down to root B, and verify Ctrl/Cmd+Right/Left act on B.
     let base = std::env::temp_dir().join(format!("lc-focus-local-{}", std::process::id()));
@@ -453,12 +466,14 @@ fn local_automation_selects_and_returns_overlapping_place() {
     frames(&mut h);
     assert!(!has(&h, &raw_row), "top-level Pictures occurrence collapsed");
 
-    // Open `base` one level so `Pictures` inside `base` is drawn, then expand that occurrence via `place: base_s`.
-    click(&mut h, &toggle("folder", &base_s), false);
-    assert!(h.step_until(T, |h| h.app.widgets.iter().filter(|(w, _)| w == &format!("source:local:{pics_s}")).count() == 2));
+    // Target the nested occurrence with its ancestor closed. Opening that ancestor later applies the saved instruction.
     let r = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": pics_s, "place": base_s}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["place"], base_s, "explicit place addresses the Home/base occurrence");
+    assert_eq!(r["result"]["deferred"], true, "the nested occurrence is under a closed ancestor");
+    frames(&mut h);
+    assert!(!has(&h, &raw_row), "the request does not automatically open the ancestor");
+    click(&mut h, &toggle("folder", &base_s), false);
     assert!(h.step_until(T, |h| has(h, &raw_row)), "overlapping Pictures occurrence inside base expanded");
     click(&mut h, &toggle("folder", &base_s), false);
     assert!(h.step_until(T, |h| !has(h, &raw_row)), "closing Home/base hides the inner Pictures expansion");
@@ -523,6 +538,14 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["error"].as_str().unwrap_or_default().contains("deepest level Local shows"), "{r}");
     }
+
+    h.app.run("library.browse", json!({"path": deepest})).unwrap();
+    frames(&mut h);
+    h.view.ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("outside-library")));
+    let r = execute(&mut h, "folder.expandAll", json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap_or_default().contains("deepest level Local shows"), "the selected folder reports the depth limit: {r}");
+    h.app.run("library.source", json!({"kind": "all"})).unwrap();
 
     let spelled = format!("{}/", base.join("shoot").join(".").to_string_lossy());
     let r = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": spelled}));
@@ -826,6 +849,34 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
 }
 
 #[test]
+fn by_date_keeps_its_focused_branch_when_scrolled_out_of_view() {
+    let photos: Vec<_> = (1926..=2025).map(|year| (format!("/folder-{year}/one.jpg"), format!("{year}-01-05T10:00:00"))).collect();
+    let refs: Vec<_> = photos.iter().map(|(path, date)| (path.as_str(), &[][..], date.as_str())).collect();
+    let mut h = start(library(&refs));
+    let r = h.request(
+        "ui.set",
+        json!({"sidebar": [{"id": "albums", "hidden": true}, "byDate", "folders", {"id": "local", "hidden": true}, {"id": "keywords", "hidden": true}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+    click(&mut h, "source:date:2025", false);
+    let result = h.app.run("folder.expandAll", json!({})).unwrap();
+    assert_eq!(result["kind"], "date");
+    assert_eq!(result["path"], "2025");
+    frames(&mut h);
+
+    let r = h.request("ui.scroll", json!({"dy": -10000.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+    let last = h.app.widgets.iter().find(|(id, _)| id == "source:date:1926").expect("By Date is still present in the sidebar").1;
+    assert!(last.bottom() < 0.0, "even the last date row scrolled above the window: {last:?}");
+    let result = h.app.run("folder.collapseAll", json!({})).unwrap();
+    assert_eq!(result["kind"], "date");
+    assert_eq!(result["path"], "2025", "the out-of-view list still owns focus");
+}
+
+#[test]
 fn focused_album_folder_refuses_after_its_last_child_is_deleted() {
     let mut h = start(library(&[("/2025/01/RAW/one.jpg", &[], "2025-01-05T10:00:00")]));
     let folder = make(&mut h, json!({"name": "Trips", "folder": true}));
@@ -888,6 +939,9 @@ fn library_collapse_before_draw_wins_over_selection_reveal() {
     frames(&mut h);
     assert!(!has(&h, "source:libfolder:/2025/01"), "a pending Show in Folders must not undo an explicit collapse");
 
+    h.app.run("folder.collapseAll", json!({"kind": "libraryFolder", "path": "/2026"})).unwrap();
+    frames(&mut h);
+    assert!(!has(&h, "source:libfolder:/2026/01"), "the other branch starts closed");
     h.app.run("app.showInFolders", json!({"id": 3})).unwrap();
     h.app.run("library.source", json!({"kind": "libraryFolder", "path": "/2025/02"})).unwrap();
     h.app.run("folder.collapseAll", json!({"kind": "libraryFolder", "path": "/2025"})).unwrap();

@@ -123,8 +123,8 @@ pub(super) fn tree_inside_at(ctx: &egui::Context, key: egui::Id, above: Option<S
 }
 
 /// The newest recursive collapse, including one superseded by an expansion.
-pub(super) fn tree_inside_close(ui: &egui::Ui, key: egui::Id, above: Option<Said>) -> Option<Said> {
-    newest(ui.data(|d| d.get_temp(key.with("last-inside-close"))), above)
+pub(super) fn tree_inside_close_at(ctx: &egui::Context, key: egui::Id, above: Option<Said>) -> Option<Said> {
+    newest(ctx.data(|d| d.get_temp(key.with("last-inside-close"))), above)
 }
 
 /// Open or close the tree row `key` from now on.

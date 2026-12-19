@@ -95,9 +95,9 @@ In the Library sidebar (**Folders**, **Local**, **Albums**, **Keywords**, and **
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:9ccc66846976faf9df8c01864b3cea27d6490b873dc5ddf6c0bdacc4bfdb5c16 -->
+<!-- coderabbit-ai-generated-section:v1:f967083f97a666dca5b3331c0c4e5676aaf9251e7b867862b32183a83ae97c8a -->
 
-Local shows folders up to eight levels below each place. Within that depth, it opens up to 256 descendant folders automatically per expansion. If the expansion reaches the 256-folder cap, expand the remaining branches separately. Automation returns this cap as `descendantLimit`; listings load in the background. An expansion reply acknowledges the request. While the Local section is open, `ui.inspect` reports `localExpansion.pending` and `localExpansion.errors` for the current tree. Readable folders remain visible if a listing fails in part; a toast reports those failures after the remaining listings settle.
+Local shows folders up to eight levels below each place. Within that depth, it opens up to 256 descendant folders automatically per expansion. If the expansion reaches the 256-folder cap, expand the remaining branches separately. Automation returns this cap as `descendantLimit`; listings load in the background. An expansion reply acknowledges the request. A named expansion returns `deferred: true` if an ancestor is closed (including when the expansion reaches its folder cap) or the Local section is hidden or collapsed. The saved expansion takes effect once the branch is visible. While the Local section is open, `ui.inspect` reports `localExpansion.pending` and `localExpansion.errors` for the current tree, including failed ancestor listings that hide an active expansion. Readable folders remain visible if a listing fails in part; a toast reports those failures after the remaining listings settle.
 
 <!-- /coderabbit-ai-generated:v1 -->
 

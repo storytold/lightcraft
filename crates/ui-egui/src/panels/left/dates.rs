@@ -154,7 +154,17 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // size guard (32,768 points) has room for, and a list that measured them all would stop showing (see
     // `rows::rows_in_view`). The rows in view are built, the rest stand as the space above and below them.
     let height = super::rows::row_height(ui, SALT);
-    let (built, above, below) = super::rows::rows_in_view(ui, all.shown.len(), height, None);
+    let lead_id = egui::Id::unique(("left-list-lead", SALT));
+    let total = all.shown.len();
+    let (built, above, below) = super::rows::rows_in_view(ui, total, height, None);
+    let (built, above, below) = if built.is_empty() {
+        // Keep the collection's focus owner alive even when no rows intersect the clip.
+        let lead = ui.data(|d| d.get_temp::<String>(lead_id));
+        let at = lead.as_ref().and_then(|key| all.index.get(key)).copied().unwrap_or_else(|| built.start.min(total - 1));
+        (at..at + 1, at as f32 * height, (total - at - 1) as f32 * height)
+    } else {
+        (built, above, below)
+    };
     let (left, top) = (ui.cursor().left(), ui.cursor().top());
     // Deeper source trees may widen the shared scroll content. Date rows don't need that width:
     // leave the extra room to the other trees rather than putting the date counts offscreen.
@@ -171,10 +181,6 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let picked = app.session.filter.date.as_ref();
     if above > 0.0 {
         ui.add_space(above);
-    }
-    if source.shown.is_empty() {
-        ui.add_space(below);
-        return;
     }
     let out = library_rows(ui, SALT, egui::vec2(width, source.shown.len() as f32 * ROW_HEIGHT), |ui| {
         let env = Env::of(ui);
@@ -235,7 +241,6 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !live {
         return;
     }
-    let lead_id = egui::Id::unique(("left-list-lead", SALT));
     let moved_lead = out.events.iter().rev().find_map(|event| match event {
         CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
         _ => None,

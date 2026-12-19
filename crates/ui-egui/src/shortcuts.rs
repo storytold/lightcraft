@@ -756,10 +756,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     {
         return;
     }
-    // The runtime already removed the captured chords from input. Keep processing the other
-    // keys in this frame through the normal focus and shortcut checks.
-    for (id, _, _) in claimed_branch {
-        fire_command(app, ctx, id, false);
+    // The sidebar applies navigation as it draws. Resolve captured commands afterwards
+    // so a lead move in this input batch can update the branch target.
+    if !claimed_branch.is_empty() {
+        ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Vec<&'static str>>(deferred_branch_key()).extend(claimed_branch.into_iter().map(|(id, _, _)| id));
+        });
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
@@ -801,6 +803,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[derive(Clone, Default)]
 struct Deferred(Vec<egui::Event>);
 
+fn deferred_branch_key() -> egui::Id {
+    egui::Id::unique("lc-deferred-folder-branch-keys")
+}
+
 fn deferred_key() -> egui::Id {
     egui::Id::unique("lc-deferred-hover-keys")
 }
@@ -814,6 +820,12 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     crate::panels::edit::guard_value_nudge(app, ctx);
     crate::widgets::drop_value_nudge(ctx);
+    let branches = ctx.data_mut(|data| data.remove_temp::<Vec<&'static str>>(deferred_branch_key())).unwrap_or_default();
+    if !branches.is_empty() && folder_branch_shortcuts_live(app, ctx) && !crate::library_open::blocks_input(app) {
+        for id in branches {
+            fire_command(app, ctx, id, false);
+        }
+    }
     let Some(Deferred(held)) = ctx.data_mut(|data| data.remove_temp::<Deferred>(deferred_key())) else { return };
     // The dialogs and prompts of `handle` own the keys still.
     if app.ui.dialog.is_some()

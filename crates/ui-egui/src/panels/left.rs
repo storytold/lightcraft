@@ -274,7 +274,7 @@ fn local_target(
 ) -> Result<FocusedFolder, local::RowLookupError> {
     let (place, path) = local::row_for(app, ctx, path, place, lookup)?;
     if local::at_disclosure_limit(&place, &path) {
-        return Err(local::RowLookupError::Failure(format!("`{path}` is at the deepest level Local shows")));
+        return Err(local::RowLookupError::Failure(local::disclosure_limit_message(&path)));
     }
     if open || !local::branch_is_open(ctx, &place, &path) {
         local::require_listing(ctx, &path, lookup)?;
@@ -482,7 +482,12 @@ pub(crate) fn folder_branch_command(
     };
 
     if !open && focused_folder(ctx).is_some_and(|focused| collapsed_descendant(&target, &focused)) {
-        clear_focused_folder(ctx);
+        let section = match target {
+            FocusedFolder::Library(_) => SidebarSection::Folders,
+            FocusedFolder::Local { .. } => SidebarSection::Local,
+            _ => SidebarSection::ByDate,
+        };
+        set_focused_folder(ctx, FocusedFolder::SectionLeaf(section));
     }
 
     match target {
@@ -501,11 +506,14 @@ pub(crate) fn folder_branch_command(
             Ok(json!({"kind": "libraryFolder", "path": path, "open": open}))
         }
         FocusedFolder::Local { place, path } => {
-            local::set_branch_open(app, ctx, &place, &path, open);
+            let reachable = local::set_branch_open(app, ctx, &place, &path, open);
             ctx.request_repaint();
             let mut result = json!({"kind": "local", "place": place, "path": path, "open": open});
             if open {
                 result["descendantLimit"] = json!(local::MAX_LOCAL_EXPAND_DIRS);
+                if named.is_some() && (!reachable || !library_visible(app) || !section_open(app, SidebarSection::Local)) {
+                    result["deferred"] = json!(true);
+                }
             }
             Ok(result)
         }
